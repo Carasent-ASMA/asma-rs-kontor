@@ -28,7 +28,10 @@ export function createHostClient(){
     providerSwitching:true,agentMessageProvenance:true,agentMessageQueue:true
   }}),
   fetchAgentTimeline:async()=>load().page,
-  fetchAgent:async()=>({agent:load().agent}),
+  fetchAgent:async(options)=>{
+    const doc=load(), id=options?.agentId;
+    return {agent:(doc.agents && id && doc.agents[id]) || doc.agent};
+  },
   listAgentQueue:async()=>{
     const {queue,held}=load();
     fs.writeFileSync("queue-read","");
@@ -36,8 +39,14 @@ export function createHostClient(){
   },
   listPlugins:async()=>load().plugin?[load().plugin]:[],
   invokePluginRpc:async(id,method,input)=>{
-    if(id!=="zerosub" || method!=="zerosub.state" || JSON.stringify(input)!=="{}") throw Error();
-    return load().pool;
+    if(id!=="zerosub" || JSON.stringify(input)!=="{}") throw Error();
+    const doc=load();
+    if(method==="zerosub.state") return doc.pool;
+    if(method==="settings.preferences.read"){
+      if(doc.preferencesUnreadable) throw Error("unreadable");
+      return {status:"ready",values:{forkOtherProvider:doc.forkOtherProvider??false}};
+    }
+    throw Error();
   },
   sendAgentMessage:async(id,text,options)=>{
     const reserved=fs.existsSync("reserved");
@@ -158,6 +167,23 @@ await assert.rejects(proof([input,answer],{},{},{sid:"ses_../../other"}));
         )
 
 
+CLAUDE_LIMIT_TEXTS = (
+    "You've hit your org's monthly spend limit · run /usage-credits to raise it, or visit "
+    "https://claude.ai/admin-settings/usage · your 5-hour limit resets 6:30am (Europe/Oslo)",
+    "You've hit your monthly spend limit",
+    "You've hit your 5-hour limit · resets 2:10am (Europe/Oslo)",
+    "You're out of usage credits",
+)
+CODEX_LIMIT_TEXTS = (
+    "You've hit your usage limit",
+    "Your workspace is out of credits",
+)
+SAVED_MODEL_GONE = (
+    "The saved OpenCode model is no longer in this host's catalog. "
+    "Pick one in ZeroSub's settings."
+)
+
+
 class QuotaNotices(unittest.TestCase):
     def test_idle_claude_waits_for_plugin_evidence(self):
         for text in (
@@ -175,6 +201,77 @@ class QuotaNotices(unittest.TestCase):
                 self.assertIsNone(
                     d.continuation.trigger(dict(goal_id="test"), "idle", [row], pool="claude")
                 )
+
+    def test_zero_sub_limit_texts_with_and_without_the_code_line(self):
+        cases = (
+            ("claude", CLAUDE_LIMIT_TEXTS, (("idle", ""), ("error", "[System Error] "))),
+            ("codex", CODEX_LIMIT_TEXTS, (("error", "[System Error] "),)),
+        )
+        for provider, texts, states in cases:
+            for text in texts:
+                for status, prefix in states:
+                    for code in (False, True):
+                        with self.subTest(
+                            provider=provider, text=text, status=status, code=code
+                        ):
+                            row_text = prefix + text
+                            if code:
+                                row_text += "\n\ncode: rate_limit"
+                            row = dict(type="assistant_message", text=row_text)
+                            self.assertTrue(
+                                d.continuation.quota_notice(provider, status, row)
+                            )
+                            if status == "idle":
+                                other = "codex" if provider == "claude" else "claude"
+                                self.assertFalse(
+                                    d.continuation.quota_notice(other, "idle", row)
+                                )
+                            quoted = dict(
+                                type="assistant_message",
+                                text=prefix + "The reply quotes it: " + text
+                                + ("\n\ncode: rate_limit" if code else ""),
+                            )
+                            self.assertFalse(
+                                d.continuation.quota_notice(provider, status, quoted)
+                            )
+
+    def test_limit_trigger_ignores_finished_commands_but_refuses_running(self):
+        fields = dict(goal_id="test", brief="test")
+        failed = dict(
+            type="tool_call",
+            callId="grep",
+            name="shell",
+            status="failed",
+            error={"message": "Command exited with code 1"},
+            detail=dict(
+                type="shell", command="grep -rn absent .", cwd="/work", exitCode=1, output=""
+            ),
+        )
+        completed = dict(type="tool_call", callId="read", name="Read", status="completed")
+        row = dict(
+            type="assistant_message",
+            text="[System Error] "
+            + CLAUDE_LIMIT_TEXTS[0]
+            + "\n\ncode: rate_limit",
+        )
+        plugin = dict(type="plugin", pluginId="zerosub", kind="zerosub-switch")
+        self.assertEqual(
+            d.continuation.trigger(fields, "error", [failed, completed, row, plugin], pool="claude"),
+            "pool_exhausted",
+        )
+        running = dict(failed, callId="running", status="running")
+        self.assertIsNone(
+            d.continuation.trigger(fields, "error", [running, completed, row, plugin], pool="claude")
+        )
+        pending = dict(failed, callId="pending", status="pending")
+        self.assertIsNone(
+            d.continuation.trigger(fields, "error", [pending, row, plugin], pool="claude")
+        )
+        # Unknown errors and crashes keep the old refusal on a failed command.
+        unknown = dict(type="assistant_message", text="[System Error] Something went wrong")
+        self.assertIsNone(
+            d.continuation.trigger(fields, "error", [failed, unknown, plugin], pool="claude")
+        )
 
     def test_prose_and_warnings_do_not_imply_a_refusal(self):
         for text in (
@@ -334,6 +431,7 @@ class NativeResume(unittest.TestCase):
         base = proof(self.agent)
         self.assertEqual(len(base), 64)
         self.assertEqual(proof(dict(self.agent, waitingOn=1)), base)
+        self.assertEqual(proof(dict(self.agent, status="error")), base)
         no_runtime = dict(self.agent)
         no_runtime.pop("runtimeInfo")
         self.assertEqual(proof(no_runtime), base)
@@ -350,6 +448,7 @@ class NativeResume(unittest.TestCase):
             dict(self.agent, persistence={"sessionId": ""}),
             dict(self.agent, persistence={"sessionId": " "}),
             dict(self.agent, archivedAt="2024-01-01T00:00:00Z"),
+            dict(self.agent, status="closed"),
             dict(self.agent, pendingPermissions=[{"id": "permission"}]),
         ):
             with self.subTest(agent=agent):
@@ -901,10 +1000,15 @@ class NativeHandoff(unittest.TestCase):
             persistence={"sessionId": "before"},
         )
 
+        preferences = {}
+
         def save(queue=None):
             (cli / "page.json").write_text(
                 json.dumps(
-                    dict(page=page, agent=agent, queue=queue or [], plugin=plugin, pool=pool)
+                    dict(
+                        page=page, agent=agent, queue=queue or [], plugin=plugin, pool=pool,
+                        **preferences,
+                    )
                 )
             )
 
@@ -935,8 +1039,12 @@ class NativeHandoff(unittest.TestCase):
                     save()
                     self.assertEqual(len(d.supervision.parent_identity("id")), 64)
         save()
-        with self.assertRaises(ValueError):
-            d.supervision.parent_identity("id")
+        self.assertEqual(len(d.supervision.parent_identity("id")), 64)
+        with patch.dict(agent, status="closed"):
+            save()
+            with self.assertRaises(ValueError):
+                d.supervision.parent_identity("id")
+        save()
 
         def read():
             checksum = None
@@ -950,11 +1058,32 @@ class NativeHandoff(unittest.TestCase):
 
         session, seq = read()
         if pooled:
-            with patch.dict(
-                data, detail="Or continue on Claude in a new agent from the account button."
+            for detail in (
+                "Or continue on Claude in a new agent from the account button.",
+                SAVED_MODEL_GONE,
             ):
+                with patch.dict(data, detail=detail):
+                    save()
+                    self.assertEqual(read(), (session, seq))
+            with patch.dict(data, resetsAt="2099-12-01T00:00:00.000Z"):
                 save()
                 self.assertEqual(read(), (session, seq))
+            extras = [
+                dict(
+                    id="disabled-account", label="disabled", family="codex",
+                    status="disabled", disabled=True, ceilingHit=False, limitedUntil=None,
+                ),
+                dict(
+                    id="signed-out-account", label="signed-out", family="codex",
+                    status="signed_out", disabled=False, ceilingHit=False, limitedUntil=None,
+                ),
+            ]
+            pool["accounts"].extend(extras)
+            try:
+                save()
+                self.assertEqual(read(), (session, seq))
+            finally:
+                del pool["accounts"][-len(extras):]
             for target, field, value in [
                 (install, "currentRevision", "1.35.0"),
                 (install, "currentRevision", "1.34.0"),
@@ -1025,6 +1154,12 @@ class NativeHandoff(unittest.TestCase):
         def call(step):
             return d.continuation.native_switch(attempt, place, "Task", record, step)
 
+        for change in (dict(forkOtherProvider=True), dict(preferencesUnreadable=True)):
+            with patch.dict(preferences, change):
+                save()
+                with self.assertRaises(ValueError):
+                    call("plan")
+            save()
         switch["intent"] = call("plan")
         if not pooled:
             self.assertNotIn("pool", switch["intent"])
@@ -1093,6 +1228,14 @@ class NativeHandoff(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         call("switch")
                     self.assertFalse((cli / "sent.json").exists())
+        save()
+        for change in (dict(forkOtherProvider=True), dict(preferencesUnreadable=True)):
+            with patch.dict(preferences, change):
+                save()
+                with self.assertRaises(ValueError):
+                    call("switch")
+                self.assertFalse((cli / "sent.json").exists())
+        save()
         self.assertNotEqual(switch["intent"]["composed"], record["prompt_hash"])
         save(["other work"])
         with self.assertRaises(ValueError):
@@ -1202,6 +1345,398 @@ class NativeHandoff(unittest.TestCase):
             self.check_running_switch(cli, place, attempt, record, page, agent, observed)
             self.assertEqual((cli / "switch-calls").read_text(), ".")
             self.assertFalse((cli / "requests").exists())
+
+    def test_december_24_replay_switches_once_with_passed_proof(self):
+        cli = fake_cli(self)
+        native = Path(os.environ["PASEO_HANDOFF_FORMATTER"]).resolve(strict=True)
+        formatter = (
+            cli.parent / "server/dist/server/server/agent/provider-switch/handoff-context.js"
+        )
+        formatter.parent.mkdir(parents=True)
+        formatter.symlink_to(native)
+        (cli / "formatter.js").symlink_to(native)
+        tool = cli / "opencode"
+        tool.write_text(
+            "#!" + sys.executable + "\n" + r"""
+import json, sys
+from pathlib import Path
+if sys.argv[1:] == ["api", "server.info"]:
+    print(json.dumps({"version": "2.0.0"}))
+else:
+    data = json.loads(Path("observed.json").read_text())
+    sid = data["sid"]
+    if sys.argv[1:] == ["api", "session.get", "--param", "sessionID=" + sid]:
+        print(json.dumps(data["info"]))
+    elif sys.argv[1:] == ["api", "GET", "/api/session/" + sid + "/message?limit=16&order=asc"]:
+        print(json.dumps(data["page"]))
+    else:
+        sys.exit(1)
+"""
+        )
+        tool.chmod(0o700)
+        path = patch.dict(
+            os.environ, PATH=str(cli) + os.pathsep + os.environ.get("PATH", "")
+        )
+        path.start()
+        self.addCleanup(path.stop)
+
+        lead_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        probe_id = "11111111-1111-4111-8111-111111111111"
+        work_id = "22222222-2222-4222-8222-222222222222"
+        reserved_id = "33333333-3333-4333-8333-333333333333"
+        limit_text = CLAUDE_LIMIT_TEXTS[0]
+        limit_row_text = "[System Error] " + limit_text + "\n\ncode: rate_limit"
+        rows = []
+
+        def push(turn, row_type, provider, timestamp, **item):
+            seq = len(rows) + 1
+            payload = dict(item)
+            if "type" in payload:
+                self.assertEqual(payload.pop("type"), row_type)
+            rows.append(
+                dict(
+                    seqStart=seq,
+                    seqEnd=seq,
+                    turnId=turn,
+                    provider=provider,
+                    timestamp=timestamp,
+                    item=dict(type=row_type, **payload),
+                )
+            )
+
+        def peer(turn, timestamp, message_id, text):
+            return dict(
+                type="tool_call",
+                callId="paseo-agent-message:" + message_id,
+                name="agent_message",
+                status="completed",
+                error=None,
+                agentMessage=dict(
+                    event="message",
+                    sender=dict(id=lead_id),
+                    text=text,
+                ),
+            )
+
+        push(
+            "initial", "tool_call", "claude", "2024-12-24T05:15:00.000Z",
+            **peer("initial", "2024-12-24T05:15:00.000Z", probe_id, "Spawn the worker"),
+        )
+        push("initial", "assistant_message", "claude", "2024-12-24T05:15:01.000Z", text="READY")
+        push(
+            "initial", "tool_call", "claude", "2024-12-24T05:15:02.000Z",
+            **peer("initial", "2024-12-24T05:15:02.000Z", work_id, "Lead assignment"),
+        )
+        for n in range(3, 138):
+            item = (
+                dict(type="assistant_message", text=f"Progress {n}")
+                if n % 2 == 0
+                else dict(
+                    type="tool_call",
+                    callId=f"read-{n}",
+                    name="Read",
+                    status="completed",
+                    detail=dict(type="unknown"),
+                )
+            )
+            if n == 10:
+                item = dict(
+                    type="tool_call",
+                    callId="grep-missing",
+                    name="shell",
+                    status="failed",
+                    error={"message": "Command exited with code 1"},
+                    detail=dict(
+                        type="shell",
+                        command="grep -rn absent .",
+                        cwd="/work",
+                        exitCode=1,
+                        output="",
+                    ),
+                )
+            push("initial", "assistant_message" if item["type"] == "assistant_message" else "tool_call",
+                 "claude", "2024-12-24T05:16:00.000Z", **{k: v for k, v in item.items() if k != "type"})
+        push(
+            None,
+            "assistant_message",
+            "claude",
+            "2024-12-24T05:17:00.000Z",
+            text=limit_row_text,
+        )
+        expiry = "2099-12-31T23:59:59.000Z"
+        plugin_row = dict(
+            seqStart=140,
+            seqEnd=140,
+            turnId=None,
+            provider="claude",
+            timestamp="2024-12-24T05:17:00.000Z",
+            item=dict(
+                type="plugin",
+                pluginId="zerosub",
+                kind="zerosub-switch",
+                version=1,
+                id="switch-1735017420000",
+                data=dict(
+                    family="claude",
+                    reason="exhausted",
+                    outcome="stayed",
+                    continued=False,
+                    continuedIn=None,
+                    toProvider=None,
+                    toFamily=None,
+                    resetsAt=expiry,
+                    detail=SAVED_MODEL_GONE,
+                    at="2024-12-24T05:17:00.000Z",
+                    **{"from": "Primary", "to": "Primary"},
+                ),
+            ),
+        )
+        rows.append(plugin_row)
+        self.assertEqual(len(rows), 140)
+        self.assertEqual(rows[10]["item"]["status"], "failed")
+        page = dict(agentId="agent", epoch="generation", activeSegmentStartSeq=0, entries=rows)
+        install = dict(
+            identity=dict(kind="npm", packageName="@kapybara/zerosub"),
+            currentRevision="1.46.0",
+        )
+        plugin = dict(id="zerosub", enabled=True, status="running", installation=install)
+        account = dict(
+            id="claude-a",
+            label="Primary",
+            family="claude",
+            auth="subscription",
+            status="limited",
+            disabled=False,
+            limitedUntil=expiry,
+            ceilingHit=False,
+        )
+        backup = dict(
+            account,
+            id="claude-b",
+            label="Backup",
+            limitedUntil="2100-01-01T00:00:00.000Z",
+        )
+        disabled = dict(
+            id="claude-disabled",
+            label="Disabled",
+            family="claude",
+            status="disabled",
+            disabled=True,
+            limitedUntil=None,
+            ceilingHit=False,
+        )
+        pool = dict(
+            version=1,
+            autoSwitch=True,
+            providers={"claude": "claude", "codex": "codex"},
+            agents=[
+                dict(
+                    agentId="agent",
+                    family="claude",
+                    accountId="claude-a",
+                    pendingAccountId=None,
+                    waiting=None,
+                    allowLimited=False,
+                )
+            ],
+            accounts=[account, backup, disabled],
+        )
+        agent = dict(
+            id="agent",
+            title="Task",
+            provider="claude",
+            model="claude-sonnet",
+            currentModeId="auto-review",
+            effectiveThinkingOptionId="xhigh",
+            status="error",
+            lastError=limit_text,
+            cwd="/work",
+            workspaceId="workspace",
+            pendingPermissions=[],
+            waitingOn=0,
+            runtimeInfo={"sessionId": "claude-session"},
+            persistence={"sessionId": "claude-session"},
+            labels={"paseo.parent-agent-id": lead_id},
+            parentAgentId=lead_id,
+        )
+        lead = dict(
+            id=lead_id,
+            status="error",
+            pendingPermissions=[],
+            persistence={"sessionId": "lead-session"},
+            workspaceId="workspace",
+            cwd="/work",
+            provider="claude",
+            model="claude-opus",
+        )
+        page["agent"] = agent
+        host = dict(
+            page=page,
+            agent=agent,
+            agents={lead_id: lead},
+            queue=[],
+            plugin=plugin,
+            pool=pool,
+        )
+
+        def save():
+            (cli / "page.json").write_text(json.dumps(host))
+
+        save()
+        self.assertEqual(len(d.supervision.parent_identity(lead_id)), 64)
+        place = dict(cwd="/work", workspace_id="workspace")
+        attempt = dict(
+            agent_id="agent",
+            ready_id=probe_id,
+            parent_input=dict(owner=lead_id, id=work_id),
+            accepted_id=work_id,
+            provider="claude",
+            model="claude-sonnet",
+            mode="auto-review",
+            effort="xhigh",
+            account="claude-a",
+        )
+        checksum = d.continuation.pool_hash(plugin_row["item"])
+        session, seq = d.continuation.session(
+            place, attempt, "error", rows[-2]["item"], work_id, checksum
+        )
+        self.assertEqual(seq, 140)
+        fields = dict(goal_id="task", brief="Review the evidence.")
+        self.assertEqual(
+            d.continuation.trigger(
+                fields, "error", [row["item"] for row in rows[3:]], pool="claude"
+            ),
+            "pool_exhausted",
+        )
+        brief = "Review the evidence.\nReturn the verified result."
+        text = d.continuation.instruction({"message_id": work_id}, "nonce", brief=brief)
+        self.assertIn(brief, text)
+        switch = dict(
+            id=reserved_id,
+            source={k: attempt[k] for k in ("provider", "model", "mode", "effort", "account")},
+            target=dict(
+                account="opencode-deepseek",
+                provider="opencode",
+                model="deepseek/deepseek-flash",
+                mode="build",
+                effort="max",
+            ),
+            session=session,
+            last=d._sha(limit_row_text),
+            error=d._sha(limit_text),
+            prior_input=work_id,
+            expiry=4102444800000,
+            pool=checksum,
+        )
+        record = dict(
+            switch=switch,
+            nonce="nonce",
+            seq=seq,
+            prompt_hash=d._sha(text),
+            brief=brief,
+            reason="pool_exhausted",
+        )
+
+        def call(step, **kwargs):
+            return d.continuation.native_switch(attempt, place, "Task", record, step, **kwargs)
+
+        switch["intent"] = call("plan")
+
+        def release():
+            (cli / "reserved").touch(exist_ok=False)
+            return lambda: None
+
+        call("switch", reserve=release)
+        self.assertEqual((cli / "switch-calls").read_text(), ".")
+        sent = json.loads((cli / "sent.json").read_text())
+        self.assertEqual(sent["options"]["messageId"], reserved_id)
+        self.assertEqual(sent["options"]["text"], text)
+        self.assertTrue(sent["summary"]["truncated"])
+        self.assertGreater(sent["summary"]["includedItems"], 0)
+        new_sid = "ses_" + "a" * 24
+        agent.update(
+            provider="opencode",
+            model=switch["target"]["model"],
+            status="idle",
+            currentModeId=switch["target"]["mode"],
+            effectiveThinkingOptionId=switch["target"]["effort"],
+            lastError=None,
+            runtimeInfo={"sessionId": new_sid},
+            persistence={"sessionId": new_sid},
+        )
+        rows.append(
+            dict(
+                seqStart=141,
+                seqEnd=141,
+                turnId=None,
+                provider="opencode",
+                timestamp="2024-12-24T05:17:03.000Z",
+                item=dict(
+                    type="provider_switch",
+                    fromProvider="claude",
+                    fromModel="claude-sonnet",
+                    toProvider="opencode",
+                    toModel=switch["target"]["model"],
+                    fromSessionId="claude-session",
+                    toSessionId=new_sid,
+                    context=sent["summary"],
+                ),
+            )
+        )
+        page["activeSegmentStartSeq"] = 141
+        rows.append(
+            dict(
+                seqStart=142,
+                seqEnd=142,
+                turnId="next",
+                provider="opencode",
+                timestamp="2024-12-24T05:17:04.000Z",
+                item=dict(type="user_message", messageId=reserved_id, text=text),
+            )
+        )
+        rows.append(
+            dict(
+                seqStart=143,
+                seqEnd=143,
+                turnId="next",
+                provider="opencode",
+                timestamp="2024-12-24T05:17:05.000Z",
+                item=dict(type="assistant_message", messageId="reply", text="Completed"),
+            )
+        )
+        ref = dict(providerID="deepseek", id="deepseek-flash", variant="max")
+        (cli / "observed.json").write_text(
+            json.dumps(
+                dict(
+                    sid=new_sid,
+                    info=dict(
+                        id=new_sid,
+                        location=dict(directory="/work"),
+                        time=dict(created=1),
+                        model=ref,
+                    ),
+                    page=dict(
+                        data=[
+                            dict(type="user", id="first", text="\n".join(sent["blocks"])),
+                            dict(
+                                type="assistant",
+                                id="second",
+                                model=ref,
+                                content=[dict(type="text", text="Completed")],
+                            ),
+                        ],
+                        cursor=dict(previous=None),
+                    ),
+                )
+            )
+        )
+        save()
+        proof = call("proof")
+        self.assertEqual((proof["marker"], proof["first"]), (141, 142))
+        self.assertEqual(proof["destination"]["blocks"], switch["intent"]["blocks"])
+        self.assertNotEqual(proof["session"], session)
+        self.assertEqual((cli / "switch-calls").read_text(), ".")
+        self.assertFalse((cli / "requests").exists())
 
     def check_running_switch(self, cli, place, attempt, record, page, agent, observed):
         # Only a second running snapshot after the SDK read can arm the witness.

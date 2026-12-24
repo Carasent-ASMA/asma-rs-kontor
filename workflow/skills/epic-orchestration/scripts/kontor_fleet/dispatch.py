@@ -1372,7 +1372,9 @@ def _supervise(
             return {**receipt, "status": "held", "reason": "continuation_preflight"}
         # Distinguish new reservations from legacy records even if a field goes missing.
         nonce = ("" if switching else "resume-") + os.urandom(16).hex()
-        message = continuation.instruction(receipt, nonce)
+        message = continuation.instruction(
+            receipt, nonce, brief=fields["brief"] if switching else None
+        )
         record = dict(
             nonce=nonce,
             reason=reason,
@@ -1393,11 +1395,12 @@ def _supervise(
             last=_sha(error),
             error=None
             if info["Status"] == "idle"
-            else _sha(error.removeprefix("[System Error] ")),
+            else _sha(continuation.error_text(error)),
             session=recovery["session"],
             expiry=int(deadline.timestamp() * 1000),
         )
         if switching:
+            record["brief"] = fields["brief"]
             source = {k: attempt[k] for k in ("provider", "model", "mode", "effort", "account")}
             record["switch"] = dict(transport, source=source, target=target)
             if pool:

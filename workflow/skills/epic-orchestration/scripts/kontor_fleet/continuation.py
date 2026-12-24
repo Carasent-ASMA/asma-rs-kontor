@@ -530,7 +530,8 @@ try {
           i.status!=="completed" || i.error!=null || m?.event!=="message" ||
           m.sender?.id!==parent.owner || m.sender.serverId!=null ||
           typeof m.text!=="string" || !m.text.trim()) throw Error();
-      return {...e,item:{type:"parent_input",messageId:match[1],text:m.text} };
+      const mapped={...e,item:{type:"parent_input",messageId:match[1],text:m.text} };
+      return ["plan","switch","proof"].includes(operation?.step) ? {...mapped,originalItem:i} : mapped;
     });
     const [probe,work]=entries.filter(isInput);
     if (probe?.item.type!=="parent_input" || probe.item.messageId!==parent.probe ||
@@ -669,13 +670,14 @@ try {
     const boundary = proof ? page.entries.findIndex(e=>e.seqStart===page.activeSegmentStartSeq) : page.entries.length;
     const history=page.entries.slice(0,boundary);
     const cause=history.at(operation.pool ? -2 : -1)?.item;
-    if (boundary<=0 || history.length>80 || history.at(-1).seqEnd!==operation.seq ||
-        history.findLast(e=>e.item.type==="user_message")?.item.messageId!==operation.priorInput ||
+    if (boundary<=0 || history.at(-1).seqEnd!==operation.seq ||
+        history.findLast(isInput)?.item.messageId!==operation.priorInput ||
         cause?.type!=="assistant_message" || hash(cause.text)!==operation.last ||
         (operation.pool && pluginHash(history.at(-1).item)!==operation.pool)) throw Error();
-    const context=buildProviderSwitchHandoff({rows:history,hasOlder:false,
+    const handoff=history.map(e=>({...e,item:e.originalItem??e.item}));
+    const context=buildProviderSwitchHandoff({rows:handoff,hasOlder:false,
       fromProvider:source.provider,toProvider:target.provider,agentTitle:agent.title,cwd:agent.cwd});
-    if (!context.attachment || context.summary.truncated || !context.summary.includedItems) throw Error();
+    if (!context.attachment || !context.summary.includedItems) throw Error();
     const composed=renderProviderPromptText(prependHandoffAttachment(text,context.attachment));
     const blocks=[context.attachment.text,text];
     const intent = {history:hash(JSON.stringify(history)),composed:hash(composed),blocks:hash(JSON.stringify(blocks)),
@@ -694,7 +696,8 @@ try {
           hash(marker.fromSessionId)!==intent.sourceSession ||
           (marker.toSessionId!=null && marker.toSessionId!==sid) ||
           marker.context?.includedItems!==context.summary.includedItems ||
-          marker.context?.charCount!==context.summary.charCount || marker.context?.truncated!==false ||
+          marker.context?.charCount!==context.summary.charCount ||
+          marker.context?.truncated!==context.summary.truncated ||
           first!==accepted || accepted.rejected || input.messageId!==messageId || input.text!==text ||
           first.seqStart<=page.activeSegmentStartSeq) throw Error();
       // Compare the native provider record, not another rendering of the Paseo timeline.
@@ -715,7 +718,7 @@ try {
     const runtimeSid = parent?.runtimeInfo?.sessionId;
     const now = await readDaemonInstance(home);
     if (!now || !isSameDaemonInstance(instance,now) || parent?.id!==id ||
-        parent.archivedAt || !["idle","running"].includes(parent.status) ||
+        parent.archivedAt || !["idle","running","error"].includes(parent.status) ||
         parent.pendingPermissions?.length!==0 ||
         typeof sid!=="string" || !sid.trim() ||
         (runtimeSid!=null && runtimeSid!==sid) ||
@@ -973,6 +976,13 @@ try {
         response.toString()!=="!") throw Error();
   }
   async function inspect() {
+  if (["plan","switch"].includes(operation?.step)) {
+    // ZeroSub's provider move must be off before Kontor moves a seat. Read the
+    // live preference only; an unreadable setting refuses the switch.
+    const raw=await client.invokePluginRpc("zerosub","settings.preferences.read",{});
+    const prefs=raw?.output??raw?.result??raw;
+    if (prefs?.status!=="ready" || prefs.values?.forkOtherProvider!==false) throw Error();
+  }
   // ZeroSub owns account changes. A terminal refusal and the live family must
   // agree. Read public metadata only, without triggering a usage refresh.
   const inspectPool = operation?.pool && operation.step!=="proof";
@@ -1291,6 +1301,7 @@ try {
     const family=agent.provider, item=tail.item, row=item.data;
     const other=family==="claude" ? "ChatGPT" : "Claude";
     const suggestion="Or continue on "+other+" in a new agent from the account button.";
+    const savedModelGone="The saved OpenCode model is no longer in this host's catalog. Pick one in ZeroSub's settings.";
     const at=Date.parse(row.at), stamp=Date.parse(tail.timestamp), time=Date.now();
     // The plugin writes its row after the turn ends. Some Paseo versions
     // omit the turn ID on that row. Correlate both chronology and ordering.
@@ -1308,16 +1319,18 @@ try {
         row.continued!==false || row.continuedIn!==null || row.toProvider!==null ||
         row.toFamily!==null || "delivery" in row || "allowLimited" in row ||
         "sameConversation" in row || typeof row.from!=="string" || !row.from || row.from!==row.to ||
-        (row.detail!==null && row.detail!==suggestion)) throw Error();
+        (row.detail!==null && row.detail!==suggestion && row.detail!==savedModelGone)) throw Error();
     const seats=pool.agents.filter(a=>a.agentId===id), seat=seats[0];
     const members=pool.accounts.filter(a=>a.family===family);
+    const usable=members.filter(a=>a.disabled!==true && a.status!=="disabled" && a.status!=="signed_out");
     const current=members.find(a=>a.id===seat?.accountId);
     if (seats.length!==1 || seat.family!==family || seat.allowLimited!==false ||
         seat.pendingAccountId!==null || seat.waiting!==null || !current ||
-        current.label!==row.from || current.limitedUntil!==row.resetsAt ||
-        members.some(a=>a.status!=="limited" || a.disabled!==false || a.ceilingHit!==false ||
-                     typeof a.limitedUntil!=="string" || !(Date.parse(a.limitedUntil)>time))) throw Error();
-    reset=Math.min(...members.map(a=>Date.parse(a.limitedUntil)));
+        current.label!==row.from || typeof current.limitedUntil!=="string" ||
+        !(Date.parse(current.limitedUntil)>=Date.parse(row.resetsAt)) ||
+        usable.some(a=>a.status!=="limited" || a.disabled!==false || a.ceilingHit!==false ||
+                  typeof a.limitedUntil!=="string" || !(Date.parse(a.limitedUntil)>time))) throw Error();
+    reset=Math.min(...usable.map(a=>Date.parse(a.limitedUntil)));
     if (operation.target && !destination && operation.target.provider!=="opencode") throw Error();
     // Only a digest leaves this process. A change before effect invalidates
     // the plan, even if every account is still limited.
@@ -1651,6 +1664,11 @@ def _native(attempt, operation=None, *, reserve=None):
     return direct._mapping(json.loads(raw.stdout, object_pairs_hook=direct._unique))
 
 
+def error_text(text: str) -> str:
+    """Paseo's stored error without the system prefix or transport code line."""
+    return text.removeprefix("[System Error] ").removesuffix("\n\ncode: rate_limit")
+
+
 def session(
     place: dict, attempt: dict, status: str, last: dict, input_id: str, pool=None
 ) -> tuple[str, int]:
@@ -1661,7 +1679,7 @@ def session(
         guidance._sha(evidence.get("pool"))
     expected_error = None
     if status == "error":
-        error = guidance._text(last.get("text")).removeprefix("[System Error] ")
+        error = error_text(guidance._text(last.get("text")))
         expected_error = hashlib.sha256(error.encode()).hexdigest()
     if (
         evidence.get("status") != status
@@ -1703,11 +1721,45 @@ def checkpoint(fields: dict, row: dict) -> bool:
     return _requested(fields, row, "KONTOR_CHECKPOINT") or _requested(fields, row, "KONTOR_HANDOFF")
 
 
+_CLAUDE_LIMITS = tuple(
+    re.compile(pattern, re.I)
+    for pattern in (
+        r"^You['’]ve hit your (?:5-hour |session |weekly |Opus |Sonnet |Fable )?limit"
+        r"(?=\s*(?:·|\.|$))",
+        r"^You['’]ve reached your (?:Fable|Opus|Sonnet|Haiku)(?: [\w.]{1,10})? limit"
+        r"(?=\s*(?:·|\.|$))",
+        r"Claude AI usage limit reached\|\d{9,}",
+        r"^You['’]ve hit your (?:usage limit|usage credit limit|team['’]s shared budget|"
+        r"(?:monthly|individual) spend limit|individual usage limit|"
+        r"(?:org|channel)['’]s monthly (?:usage|spend) limit)(?=\s*(?:·|\.|$))",
+        r"^You['’]re out of (?:usage credits|extra usage)(?=\s*(?:·|\.|$))",
+        r"^Your org is out of usage\s*·",
+        r"^Request rejected \(429\)\s*·\s*This request would exceed your account['’]s "
+        r"monthly spend limit(?=\s*(?:·|\.|$))",
+        r"^Your seat type doesn['’]t include (?:usage credits|extra usage|usage)\b",
+        r"^Your usage allocation has been disabled by your admin",
+        r"^Your group['’]s usage limit is set to \$0",
+        r"^Fable(?: [^·\n]{1,40})? requires usage credits\.",
+    )
+)
+_CODEX_LIMITS = tuple(
+    re.compile(pattern, re.I)
+    for pattern in (
+        r"^You['’]ve hit your usage limit\b",
+        r"^The usage limit has been reached\b",
+        r'"type"\s*:\s*"usage_limit_reached"',
+        r"^Your workspace is out of credits\b",
+        r"^You hit your spend cap\b",
+    )
+)
+
+
 def quota_notice(provider, status, row):
     """A narrow candidate signal, never sufficient authority for a switch."""
     text = row.get("text")
     if row.get("type") != "assistant_message" or not isinstance(text, str):
         return False
+    text = text.removesuffix("\n\ncode: rate_limit")
     if status == "error" and text.startswith("[System Error] "):
         text = text.removeprefix("[System Error] ")
         if re.fullmatch(
@@ -1720,20 +1772,8 @@ def quota_notice(provider, status, row):
         # A tool boundary can precede Claude's final limit message. Only a
         # terminal ZeroSub decision can authorize a provider change.
         text = text.rsplit("\n\n---\n\n", 1)[-1]
-        return bool(
-            re.match(
-                r"^(?:You['’]ve hit your (?:5-hour |session |weekly |usage |Opus |Sonnet |Fable )?limit"
-                r"|You['’]ve reached your (?:Opus|Sonnet|Fable|Haiku)(?: [\w.]{1,10})? limit"
-                r"|Claude AI usage limit reached\|[0-9]{9,})(?=\s*(?:·|\.|$))",
-                text,
-                re.I,
-            )
-        )
-    return provider == "codex" and bool(
-        re.match(
-            r"^(?:You['’]ve hit your usage limit|The usage limit has been reached)\b", text, re.I
-        )
-    )
+        return any(pattern.search(text) for pattern in _CLAUDE_LIMITS)
+    return provider == "codex" and any(pattern.search(text) for pattern in _CODEX_LIMITS)
 
 
 def pool_hash(row):
@@ -1866,10 +1906,12 @@ def trigger(
     fields: dict, status: str, rows: list[dict], *, pool=None, cwd: str | None = None
 ) -> str | None:
     """Only a positively identified failure or an explicitly requested checkpoint."""
+    limit = False
     if pool:
         if len(rows) < 2 or not quota_notice(pool, status, rows[-2]):
             return None
         rows = rows[:-1]  # The bridge independently verifies the terminal plugin row.
+        limit = True
     if not rows or rows[-1].get("type") != "assistant_message":
         return None
     # Only a requested stop can use a later completed recheck as evidence.
@@ -1890,6 +1932,10 @@ def trigger(
         ):
             return None
         calls.add(call)
+        if limit:
+            if row.get("status") not in ("completed", "failed"):
+                return None
+            continue
         check = _assertion_check(row, cwd) if repairs else None
         if row.get("status") == "completed" and not row.get("error"):
             detail = row.get("detail")
@@ -1941,8 +1987,8 @@ def trigger(
     return None
 
 
-def instruction(receipt: dict, nonce: str) -> str:
-    return (
+def instruction(receipt: dict, nonce: str, *, brief: str | None = None) -> str:
+    message = (
         f"Continue unfinished work on the original task {receipt['message_id']} "
         f"in this same session. Continuation {nonce}.\n"
         "First inspect existing work and reconcile previous effects. Preserve edits. "
@@ -1950,6 +1996,9 @@ def instruction(receipt: dict, nonce: str) -> str:
         "If already complete, return the evidence only. Respect any stop, permission, "
         "or ownership hold. Otherwise finish the remaining work and verify the outcome."
     )
+    if brief is not None:
+        message += "\n\nFull assignment:\n" + brief
+    return message
 
 
 def native_resume(attempt, place, title, record, *, reserve=None):
@@ -1995,7 +2044,9 @@ def native_resume(attempt, place, title, record, *, reserve=None):
 def switch_request(attempt, place, title, record, step):
     """Reconstruct only the operation bound to this reservation."""
     switch = record["switch"]
-    message = instruction({"message_id": attempt["accepted_id"]}, record["nonce"])
+    message = instruction(
+        {"message_id": attempt["accepted_id"]}, record["nonce"], brief=record.get("brief")
+    )
     if hashlib.sha256(message.encode()).hexdigest() != record["prompt_hash"]:
         raise ValueError("Changed continuation.")
     pool = switch.get("pool")

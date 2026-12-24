@@ -195,13 +195,15 @@ def test_exact_live_observations_and_selected_bytes(catalog: Catalog) -> None:
 
 
 @pytest.mark.parametrize(
-    "scenario", ["disabled", "unknown", "duplicate", "exhausted", "excluded"]
+    "scenario", ["disabled", "unknown", "unavailable", "duplicate", "exhausted", "excluded"]
 )
 def test_alternative_on_native_alias(catalog: Catalog, scenario: str) -> None:
     if scenario == "disabled":
         catalog.providers[0]["enabled"] = "Disabled"
     if scenario == "unknown":
         catalog.providers[0]["status"] = "unknown"
+    if scenario == "unavailable":
+        catalog.providers[0]["status"] = "unavailable"
     if scenario == "duplicate":
         catalog.models["codex"].append(catalog.models["codex"][1])
     catalog.rung = {"provider": "opencode-deep", "model": "deep/green", "effort": "max"}
@@ -219,6 +221,43 @@ def test_alternative_on_native_alias(catalog: Catalog, scenario: str) -> None:
     )
     if scenario != "duplicate":
         assert catalog.queries == ["opencode"]
+
+
+def test_claude_checker_never_lands_on_a_deepseek_builder_vendor(catalog: Catalog) -> None:
+    policy = yaml.safe_load(catalog.policy.read_bytes())
+    policy["models"]["green"]["vendor"] = "deepseek"
+    policy["models"]["sonnet"] = {
+        "domain": "checker",
+        "id": "claude/sonnet",
+        "vendor": "claude",
+        "efforts": ["max"],
+    }
+    policy["domains"]["checker"] = {"provider": "claude", "accounts": ["claude-checker"]}
+    policy["chains"]["check"] = [["sonnet@max"], ["green@max"]]
+    policy["bindings"][KEY] = "check"
+    catalog.policy.write_text(yaml.safe_dump(policy))
+    host = yaml.safe_load(catalog.host.read_text())
+    host["provider_accounts"]["claude-checker"] = {
+        "provider": "claude",
+        "native_alias": "claude",
+        "serves": {"sonnet": "claude/sonnet"},
+        "efforts": ["max"],
+    }
+    host["routes"]["checker"] = ["claude-checker"]
+    catalog.host.write_text(yaml.safe_dump(host))
+    catalog.providers.append({"provider": "claude", "status": "available", "enabled": "Enabled"})
+    catalog.models["claude"] = [{"id": "claude/sonnet", "thinkingOptionIds": ["max"]}]
+    catalog.rung = {"provider": "claude-checker", "model": "claude/sonnet", "effort": "max"}
+    result = resolve_direct(catalog.folder, catalog.host, KEY, excluded_vendors=("deepseek",))
+    assert result["provider"] == "claude" and result["account"] == "claude-checker"
+    assert result["model"] == "claude/sonnet"
+    health = json.loads(catalog.options["--route-health"])
+    observations = {(o["account"], o["model"]) for o in health["observations"]}
+    assert ("claude-checker", "claude/sonnet") in observations
+    assert ("opencode-deep", "deep/green") not in observations
+    catalog.rung = {"provider": "opencode-deep", "model": "deep/green", "effort": "max"}
+    with pytest.raises(DirectRouteError, match="native evidence"):
+        resolve_direct(catalog.folder, catalog.host, KEY, excluded_vendors=("deepseek",))
 
 
 @pytest.mark.parametrize(
