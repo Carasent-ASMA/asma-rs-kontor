@@ -182,7 +182,7 @@ impl<'a> Desk<'a> {
         };
         let checked = check_session(&created["agent"], model, &self.room, &limits, false);
         let result = match checked {
-            Ok(_) => self.converse(&agent, model, &limits, read).await,
+            Ok(_) => self.converse(&agent, model, &limits, prompt, read).await,
             Err(reason) => Err(reason),
         };
         match result {
@@ -209,6 +209,7 @@ impl<'a> Desk<'a> {
         agent: &str,
         model: &Model,
         limits: &Value,
+        prompt: &str,
         read: impl Fn(&str) -> Result<T, String>,
     ) -> Result<(T, bool), String> {
         let mut seen = 0;
@@ -226,8 +227,9 @@ impl<'a> Desk<'a> {
                 Err(problem) => problem,
             };
             corrected = true;
+            // A long session shortens its own memory and loses the requested form.
             let body = format!(
-                "The desk has no usable answer from you: {problem}. Finish the review if you had not, then answer with the complete JSON object and nothing else."
+                "The desk has no usable answer from you: {problem}. Finish the review if you had not, then answer with the complete JSON object and nothing else. These were your instructions:\n\n{prompt}"
             );
             let accepted: PaseoMessageAccepted = self
                 .call(
@@ -456,6 +458,13 @@ mod tests {
                     serde_json::json!({"status": "agent_created", "agent": agent})
                 }
                 "send_agent_message_request" => {
+                    // The second chance repeats the instructions.
+                    assert!(
+                        request.message["text"]
+                            .as_str()
+                            .unwrap()
+                            .ends_with("\n\ngo")
+                    );
                     self.sent.fetch_add(1, Ordering::Relaxed);
                     serde_json::json!({"agentId": "a", "accepted": true})
                 }
