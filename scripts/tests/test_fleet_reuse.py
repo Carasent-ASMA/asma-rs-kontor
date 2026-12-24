@@ -205,6 +205,21 @@ class SettledSeat(unittest.TestCase):
         with patch.object(d.continuation, "snapshot", return_value=("new-checkout", d._sha(""))):
             self.assert_blocked()
 
+    def test_reused_seat_requires_exact_assigned_commit(self):
+        self.prepare()
+        seen = []
+
+        def snapshot(place, *args, **kwargs):
+            seen.append(kwargs)
+            if kwargs.get("allow_descendant"):
+                return "anchor", d._sha("")
+            raise ValueError("Checkout or branch changed.")
+
+        with patch.object(d.continuation, "snapshot", snapshot):
+            self.assert_blocked()
+        self.assertTrue(seen)
+        self.assertTrue(all("allow_descendant" not in kwargs for kwargs in seen))
+
     def test_new_enrollment_has_to_match_the_observed_session(self):
         self.prepare()
         enroll = d.continuation.enroll

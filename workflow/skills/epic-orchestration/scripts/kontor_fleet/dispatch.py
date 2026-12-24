@@ -34,6 +34,10 @@ _SEND_READBACK_NOTE = (
     "The work was handed to Paseo, is not confirmed yet, Kontor keeps checking, "
     "do not send it again."
 )
+_ZERO_SUB_CONTINUE = (
+    "You were interrupted by a usage limit; that has been sorted out. "
+    "Continue exactly where you left off."
+)
 _PARENT_IDENTITY_SECONDS = 10.0
 _PARENT_IDENTITY_INTERVAL = 0.5
 _CHECKOUT_SECONDS = 60
@@ -783,7 +787,83 @@ def _effective(state):
     return original
 
 
-def _correlate(state, rows, receipt, place, title, accept, *, running):
+def _usage_limit(state, info, rows):
+    attempts = state.get("attempts") or []
+    if not attempts or not rows:
+        return False
+    provider = _effective(state).get("provider")
+    recovery = state.get("recovery") or {}
+    if (
+        len(rows) >= 2
+        and rows[-1].get("type") == "plugin"
+        and rows[-1].get("pluginId") == "zerosub"
+        and rows[-1].get("kind") == "zerosub-switch"
+        and recovery.get("zerosub")
+        and provider in _POOL_PROVIDERS
+        and info.get("Status") in ("idle", "error")
+        and continuation.quota_notice(provider, info["Status"], rows[-2])
+    ):
+        return True
+    return (
+        info.get("Status") == "error"
+        and rows[-1].get("type") == "assistant_message"
+        and continuation.quota_notice(provider, "error", rows[-1])
+    )
+
+
+def _allows_descendant(reason, state, info, rows):
+    return (
+        reason in ("transport", "pool_exhausted")
+        or _usage_limit(state, info, rows)
+    )
+
+
+def _recovery_descendant(recovery):
+    attempts = (recovery or {}).get("attempts") or []
+    if not attempts:
+        return False
+    record = attempts[-1]
+    if "allow_descendant" in record:
+        return record["allow_descendant"] is True
+    return record.get("reason") in ("transport", "pool_exhausted")
+
+
+def _registered_parent(state):
+    attempts = state.get("attempts") or []
+    if not attempts:
+        return None
+    parent = attempts[-1].get("parent_input")
+    if isinstance(parent, dict) and isinstance(parent.get("owner"), str) and parent["owner"]:
+        return parent
+    return None
+
+
+def _lead_messages(rows, state, attempt):
+    parent = _registered_parent(state)
+    if parent is None or not isinstance(attempt, dict):
+        return []
+    baseline = {parent.get("id"), attempt.get("ready_id"), attempt.get("accepted_id")}
+    for record in (state.get("recovery") or {}).get("attempts", []):
+        if not isinstance(record, dict):
+            continue
+        if isinstance(record.get("accepted_id"), str):
+            baseline.add(record["accepted_id"])
+        if isinstance(record.get("switch"), dict):
+            baseline.add(record["switch"].get("id"))
+    messages = []
+    seen = set()
+    for row in rows:
+        if row.get("type") != "parent_input":
+            continue
+        identity = row.get("messageId")
+        if identity in baseline or identity in seen:
+            continue
+        seen.add(identity)
+        messages.append(guidance._text(row.get("text")))
+    return messages
+
+
+def _correlate(state, rows, receipt, place, title, accept, *, running, limit=False):
     """Only our reserved continuation may explain another native work input."""
     if any(reply.peer(item) for item in rows[3:]):
         receipt.update(status="later_input")
@@ -902,9 +982,23 @@ def _correlate(state, rows, receipt, place, title, accept, *, running):
             receipt.update(state)
         seen.add(identity)
         cursor = index + 1
-    if any(row.get("type") in reply.INPUT_TYPES for row in rows[cursor:]):
-        receipt.update(status="later_input")
-        return None
+    parent = _registered_parent(state)
+    for row in rows[cursor:]:
+        kind = row.get("type")
+        if kind not in reply.INPUT_TYPES:
+            continue
+        if not limit:
+            receipt.update(status="later_input")
+            return None
+        if kind == "parent_input":
+            if parent is None:
+                receipt.update(status="later_input")
+                return None
+            continue
+        text = row.get("text")
+        if not isinstance(text, str) or text.strip() != _ZERO_SUB_CONTINUE:
+            receipt.update(status="later_input")
+            return None
     return rows[cursor:]
 
 
@@ -929,13 +1023,19 @@ def _wait_turn(info, place, attempt):
     return True
 
 
-def _guard_work(place, attempt, info, rows, recovery, pool=None):
+def _guard_work(place, attempt, info, rows, recovery, pool=None, *, allow_descendant=False):
     if not info["placement_unchanged"]:
         raise DispatchError("Seat changed or permission pending.")
-    anchor, work = continuation.snapshot(place)
+    anchor, work = continuation.snapshot(place, allow_descendant=allow_descendant)
     require(anchor == recovery["checkout"], "Checkout identity changed.")
-    last_input = (
-        recovery["attempts"][-1]["accepted_id"] if recovery["attempts"] else attempt["accepted_id"]
+    last_input = next(
+        (row.get("messageId") for row in reversed(rows)
+         if row.get("type") in reply.INPUT_TYPES),
+        None,
+    )
+    require(
+        isinstance(last_input, str) and bool(last_input.strip()),
+        "Missing continuation input.",
     )
     if pool:
         session, seq = continuation.session(
@@ -1208,7 +1308,10 @@ def _supervise(
                         and checkpoint["seq"] == proof["through"]
                         and checkpoint["history"] == guidance._hash(rows)
                         and (checkpoint["work"], checkpoint["seq"])
-                        == _guard_work(place, attempt, info, rows, recovery),
+                        == _guard_work(
+                            place, attempt, info, rows, recovery,
+                            allow_descendant=_recovery_descendant(recovery),
+                        ),
                         "Checkpoint changed.",
                     )
             except (OSError, ValueError, KeyError, TypeError, AttributeError):
@@ -1220,7 +1323,10 @@ def _supervise(
         status = receipt["status"]
         if status == "reply_observed" and recovery and recovery["attempts"]:
             try:
-                work, _ = _guard_work(place, attempt, info, rows, recovery)
+                work, _ = _guard_work(
+                    place, attempt, info, rows, recovery,
+                    allow_descendant=_recovery_descendant(recovery),
+                )
                 receipt["worktree_changed"] = work != recovery["attempts"][-1]["work"]
             except (OSError, ValueError):
                 receipt.update(status="held", reason="continuation_readback")
@@ -1336,6 +1442,7 @@ def _supervise(
             rows[offset + 1 :],
             cwd=place["cwd"],
             pool=attempt["provider"] if pool else None,
+            provider=attempt["provider"],
         )
         if reason is None:
             return receipt
@@ -1349,10 +1456,15 @@ def _supervise(
         if reason == "provider_exit" and attempt["provider"] != "codex":
             return receipt
         previous = recovery["attempts"]
+        allow_descendant = _allows_descendant(reason, state, info, rows)
+        restart = False
         try:
             before = guidance._hash(rows)
             if checkpoint is None:
-                work, seq = _guard_work(place, attempt, info, rows, recovery, pool)
+                work, seq = _guard_work(
+                    place, attempt, info, rows, recovery, pool,
+                    allow_descendant=allow_descendant,
+                )
             else:
                 work, seq = checkpoint["work"], checkpoint["seq"]
             # A different failure or provider can require a different action
@@ -1393,8 +1505,7 @@ def _supervise(
                 authorize()
             # A confirmed capacity failure can change provider only under the
             # original binding. Re-read ownership and history after resolution.
-            message = rows[-2 if pool else -1]["text"]
-            route, target, valid_until = renew(reason, message)
+            failure_text = rows[-2 if pool else -1]["text"]
             failed = {a["agent_id"] for a in state["attempts"][:-1]}
 
             def recheck():
@@ -1414,73 +1525,108 @@ def _supervise(
                 require(
                     latest["Status"] == info["Status"]
                     and guidance._hash(events) == before
-                    and _guard_work(place, attempt, latest, events, recovery, pool) == (work, seq),
+                    and _guard_work(
+                        place, attempt, latest, events, recovery, pool,
+                        allow_descendant=allow_descendant,
+                    ) == (work, seq),
                     "New evidence appeared. Reconcile again.",
                 )
 
-            recheck()
-            route()
-            require(_remaining(place, attempt) > 0, "Expired continuation.")
+            # Distinguish new reservations from legacy records even if a field goes missing.
+            nonce = ("" if switching else "resume-") + os.urandom(16).hex()
+            leads = _lead_messages(rows, state, attempt) if switching else []
+            instruction_text = continuation.instruction(
+                receipt,
+                nonce,
+                brief=fields["brief"] if switching else None,
+                leads=leads or None,
+            )
+            skipped = set()
+            while True:
+                route, target, valid_until = renew(reason, failure_text, skipped)
+                recheck()
+                route()
+                require(_remaining(place, attempt) > 0, "Expired continuation.")
+                record = dict(
+                    nonce=nonce,
+                    reason=reason,
+                    route_id=route_id,
+                    work=work,
+                    before=before,
+                    offset=len(rows),
+                    prompt_hash=_sha(instruction_text),
+                    seq=seq,
+                    trigger_hash=guidance._hash(rows[-1]),
+                    allow_descendant=allow_descendant,
+                )
+                until = min(place["expires_at"], attempt["send_expiry"], valid_until)
+                deadline = datetime.strptime(until, "%Y-%m-%dT%H:%M:%SZ").replace(
+                    tzinfo=timezone.utc
+                )
+                error = rows[-2 if pool else -1]["text"]
+                transport = dict(
+                    id=str(uuid.uuid4()),
+                    prior_input=rows[offset]["messageId"],
+                    last=_sha(error),
+                    error=None
+                    if info["Status"] == "idle"
+                    else _sha(continuation.error_text(error)),
+                    session=recovery["session"],
+                    expiry=int(deadline.timestamp() * 1000),
+                )
+                if not switching:
+                    record["resume"] = transport
+                    break
+                record["brief"] = fields["brief"]
+                if leads:
+                    record["leads"] = leads
+                source = {
+                    k: attempt[k] for k in ("provider", "model", "mode", "effort", "account")
+                }
+                record["switch"] = dict(transport, source=source, target=target)
+                if pool:
+                    record["switch"]["pool"] = pool
+                try:
+                    record["switch"]["intent"] = continuation.native_switch(
+                        attempt, place, title, record, "plan"
+                    )
+                except continuation.DestinationUnavailable:
+                    if target["provider"] in skipped:
+                        return {**receipt, "status": "held", "reason": "native_switch_preflight"}
+                    skipped.add(target["provider"])
+                    continue
+                except (OSError, ValueError):
+                    # Planning is read-only. A transient local RPC failure must not
+                    # strand the foreground caller. Start again with a fresh native
+                    # observation and recheck every fence before reserving. A watcher
+                    # already gets its next observation on the following tick.
+                    if (
+                        not single
+                        and rechecked != state["revision"]
+                        and _remaining(place, attempt) > 0
+                    ):
+                        rechecked = state["revision"]
+                        authorize()
+                        info, rows = _inspect(place, attempt, labels, title, owner)
+                        restart = True
+                        break
+                    return {**receipt, "status": "held", "reason": "native_switch_preflight"}
+                except (TypeError, KeyError):
+                    return {**receipt, "status": "held", "reason": "native_switch_preflight"}
+                try:
+                    require(
+                        continuation.snapshot(place, allow_descendant=allow_descendant)
+                        == (recovery["checkout"], work),
+                        "Work changed.",
+                    )
+                    route()
+                except (OSError, TypeError, KeyError, ValueError):
+                    return {**receipt, "status": "held", "reason": "native_switch_preflight"}
+                break
         except (ValueError, OSError):
             return {**receipt, "status": "held", "reason": "continuation_preflight"}
-        # Distinguish new reservations from legacy records even if a field goes missing.
-        nonce = ("" if switching else "resume-") + os.urandom(16).hex()
-        message = continuation.instruction(receipt, nonce)
-        record = dict(
-            nonce=nonce,
-            reason=reason,
-            route_id=route_id,
-            work=work,
-            before=before,
-            offset=len(rows),
-            prompt_hash=_sha(message),
-            seq=seq,
-            trigger_hash=guidance._hash(rows[-1]),
-        )
-        until = min(place["expires_at"], attempt["send_expiry"], valid_until)
-        deadline = datetime.strptime(until, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
-        error = rows[-2 if pool else -1]["text"]
-        transport = dict(
-            id=str(uuid.uuid4()),
-            prior_input=rows[offset]["messageId"],
-            last=_sha(error),
-            error=None
-            if info["Status"] == "idle"
-            else _sha(error.removeprefix("[System Error] ")),
-            session=recovery["session"],
-            expiry=int(deadline.timestamp() * 1000),
-        )
-        if switching:
-            source = {k: attempt[k] for k in ("provider", "model", "mode", "effort", "account")}
-            record["switch"] = dict(transport, source=source, target=target)
-            if pool:
-                record["switch"]["pool"] = pool
-            try:
-                record["switch"]["intent"] = continuation.native_switch(
-                    attempt, place, title, record, "plan"
-                )
-            except (OSError, ValueError):
-                # Planning is read-only. A transient local RPC failure must not
-                # strand the foreground caller. Start again with a fresh native
-                # observation and recheck every fence before reserving. A watcher
-                # already gets its next observation on the following tick.
-                if not single and rechecked != state["revision"] and _remaining(place, attempt) > 0:
-                    rechecked = state["revision"]
-                    authorize()
-                    info, rows = _inspect(place, attempt, labels, title, owner)
-                    continue
-                return {**receipt, "status": "held", "reason": "native_switch_preflight"}
-            except (TypeError, KeyError):
-                return {**receipt, "status": "held", "reason": "native_switch_preflight"}
-            try:
-                require(
-                    continuation.snapshot(place) == (recovery["checkout"], work), "Work changed."
-                )
-                route()
-            except (OSError, TypeError, KeyError, ValueError):
-                return {**receipt, "status": "held", "reason": "native_switch_preflight"}
-        else:
-            record["resume"] = transport
+        if restart:
+            continue
         # The slow, read-only checks must survive process death without making
         # an unsent proposal look like a lost transport acknowledgement.
         authorize()
@@ -1523,7 +1669,8 @@ def _supervise(
             require(
                 not reserved
                 and datetime.now(timezone.utc) < deadline
-                and continuation.snapshot(place) == (recovery["checkout"], work),
+                and continuation.snapshot(place, allow_descendant=allow_descendant)
+                == (recovery["checkout"], work),
                 "Native continuation preconditions changed.",
             )
             previous.append(record)
@@ -1531,7 +1678,11 @@ def _supervise(
             _save(project, goal, state, "resuming")
 
             def confirm():
-                require(continuation.snapshot(place) == (recovery["checkout"], work), "Work changed.")
+                require(
+                    continuation.snapshot(place, allow_descendant=allow_descendant)
+                    == (recovery["checkout"], work),
+                    "Work changed.",
+                )
                 _release_guarded(project, goal, state, authorize)
                 require(datetime.now(timezone.utc) < deadline, "Continuation expired.")
 
@@ -1608,7 +1759,14 @@ def _observe(state, info, rows, check, place, title, accept) -> dict:
                 status="switch_unconfirmed" if pending and "switch" in pending[-1] else "held"
             )
         elif _correlate(
-            state, rows, receipt, place, title, accept, running=info.get("Status") == "running"
+            state,
+            rows,
+            receipt,
+            place,
+            title,
+            accept,
+            running=info.get("Status") == "running",
+            limit=_usage_limit(state, info, rows),
         ) is None:
             return receipt
         elif (
@@ -2253,7 +2411,7 @@ def _dispatch(
             "Account pool exhaustion unproven.",
         )
 
-    def renew(reason, message):
+    def renew(reason, message, skip_providers=()):
         switching = reason in _SWITCH_REASONS
         active = _effective(state)
         rejected = set(unavailable + failed)
@@ -2294,8 +2452,11 @@ def _dispatch(
             if settings.get("recovery_scope") == "fleet" and "opencode" in modes:
                 destinations = destinations | {"opencode"}
             for key, value in accounts.items():
-                alias = direct._mapping(value).get("native_alias")
-                if alias == active["provider"]:
+                account = direct._mapping(value)
+                alias = account.get("native_alias")
+                if alias in skip_providers or account.get("provider") in skip_providers:
+                    rejected.add(key)
+                elif alias == active["provider"]:
                     # An explicit transfer requests another provider. A usage
                     # failure cannot bypass a better-ranked eligible account.
                     if reason in ("handoff", "pool_exhausted") or outage:
