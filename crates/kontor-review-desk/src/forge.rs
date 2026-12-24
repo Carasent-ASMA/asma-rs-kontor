@@ -551,7 +551,7 @@ mod tests {
         let long = node(Value::Null, Value::Array(long)).earlier().unwrap();
         let bare = |line: &&str| !line.is_empty() && !line.starts_with(['>', '#']);
         assert_eq!(long.lines().find(bare), None);
-        assert!(long.contains("> newest"));
+        assert!(long.contains("> newest") && !long.contains("forged"));
         // Not when it was for another commit, or somebody asked again since.
         let other = post(&result, "other").unwrap();
         assert_eq!(node(Value::Null, comment(&other, "MEMBER")).posted(), None);
