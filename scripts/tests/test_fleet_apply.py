@@ -783,3 +783,127 @@ def test_unreadable_old_entry_shows_file_and_restarts(kontor):
             "individual settings cannot be compared.") in text
     assert result["status"] == "applied" and result["restarted"]
     assert kontor.runs(kontor.original, entry=entry)
+
+
+def swap_entry(kontor, old_text, new_text):
+    old = old_text.encode()
+    new = new_text.encode()
+    kontor.entry.write_bytes(old)
+    (kontor.folder / "orchestration/orchestration.yml").write_bytes(old)
+    kontor.stand(kontor.manifest(kontor.original, old))
+    kontor.project.current(force=True)
+    kontor.entry.write_bytes(new)
+    return old, new
+
+
+def test_dotted_key_is_not_the_same_setting_as_a_nested_key(kontor):
+    old, new = swap_entry(
+        kontor,
+        "schema_version: 1\nfleet: orchestration/fleet.yml\nproject:\n"
+        "  key: ONE\n  fleet: orchestration/fleet.yml\n"
+        "  resource_roots: {project: org/ONE}\n  a: {b: 1}\n",
+        "schema_version: 1\nfleet: orchestration/fleet.yml\nproject:\n"
+        "  key: ONE\n  fleet: orchestration/fleet.yml\n"
+        "  resource_roots: {project: org/ONE}\n  \"a.b\": 1\n",
+    )
+    result, text = change(kontor)
+    assert "project.a.b: removed, 1 becomes not set" in text
+    assert 'project."a.b": added, not set becomes 1' in text
+    assert "Only comments or layout changed" not in text
+    assert result["status"] == "applied" and result["restarted"]
+    assert kontor.runs(kontor.original, entry=new)
+
+
+def test_top_level_dotted_key_is_not_hidden_beside_the_nested_key(kontor):
+    old, new = swap_entry(
+        kontor,
+        "schema_version: 1\n\"project.name\": old top\n"
+        "fleet: orchestration/fleet.yml\nproject:\n"
+        "  key: ONE\n  name: old nested\n  fleet: orchestration/fleet.yml\n"
+        "  resource_roots: {project: org/ONE}\n",
+        "schema_version: 1\n\"project.name\": new top\n"
+        "fleet: orchestration/fleet.yml\nproject:\n"
+        "  key: ONE\n  name: new nested\n  fleet: orchestration/fleet.yml\n"
+        "  resource_roots: {project: org/ONE}\n",
+    )
+    result, text = change(kontor)
+    assert '"project.name": changed, "old top" becomes "new top"' in text
+    assert 'project.name: changed, "old nested" becomes "new nested"' in text
+    assert "Only comments or layout changed" not in text
+    assert result["status"] == "applied" and result["restarted"]
+    assert kontor.runs(kontor.original, entry=new)
+
+
+def test_integer_and_string_keys_are_different_settings(kontor):
+    old, new = swap_entry(
+        kontor,
+        "schema_version: 1\nfleet: orchestration/fleet.yml\nproject:\n"
+        "  key: ONE\n  fleet: orchestration/fleet.yml\n"
+        "  resource_roots: {project: org/ONE}\n  a: {1: old}\n",
+        "schema_version: 1\nfleet: orchestration/fleet.yml\nproject:\n"
+        "  key: ONE\n  fleet: orchestration/fleet.yml\n"
+        "  resource_roots: {project: org/ONE}\n  a: {\"1\": new}\n",
+    )
+    result, text = change(kontor)
+    assert "project.a.1: removed, \"old\" becomes not set" in text
+    assert 'project.a."1": added, not set becomes "new"' in text
+    assert "Only comments or layout changed" not in text
+    assert result["status"] == "applied" and result["restarted"]
+    assert kontor.runs(kontor.original, entry=new)
+
+
+def test_top_level_project_cli_key_restarts_once(kontor):
+    old, new = swap_entry(
+        kontor,
+        "schema_version: 1\nfleet: orchestration/fleet.yml\n"
+        "\"project.cli\":\n  command: old\nproject:\n"
+        "  key: ONE\n  fleet: orchestration/fleet.yml\n"
+        "  resource_roots: {project: org/ONE}\n",
+        "schema_version: 1\nfleet: orchestration/fleet.yml\n"
+        "\"project.cli\":\n  command: new\nproject:\n"
+        "  key: ONE\n  fleet: orchestration/fleet.yml\n"
+        "  resource_roots: {project: org/ONE}\n",
+    )
+    result, text = change(kontor)
+    assert '"project.cli".command: changed, "old" becomes "new"' in text
+    assert "Only comments or layout changed" not in text
+    assert result["status"] == "applied" and result["restarted"]
+    assert "restarts once" in text
+    assert kontor.runs(kontor.original, entry=new)
+
+
+@pytest.mark.parametrize("name, write", [
+    ("entry", lambda kontor: kontor.entry.write_text(
+        "schema_version: 1\n? [1, 2]\n: value\n")),
+    ("host", lambda kontor: (kontor.config / "host.yml").write_text(
+        "? [1, 2]\n: value\n")),
+])
+def test_list_key_is_refused_before_any_change(kontor, name, write):
+    before = kontor.project.selected()
+    accounts = (kontor.folder / "host.yml").read_bytes()
+    write(kontor)
+    with pytest.raises(direct.DirectRouteError, match="single values"):
+        change(kontor)
+    assert not kontor.events and kontor.runs(kontor.original)
+    assert (kontor.folder / "host.yml").read_bytes() == accounts
+    assert kontor.project.selected() == before
+    assert "? [1, 2]" in (
+        (kontor.entry if name == "entry" else kontor.config / "host.yml").read_text()
+    )
+
+
+def test_unreadable_new_entry_is_refused_by_file_name_before_any_change(kontor):
+    before = kontor.project.selected()
+    kontor.entry.write_text("project: [unreadable\n")
+    shown, asked = [], []
+
+    def ask(question):
+        asked.append(question)
+        return True
+
+    with pytest.raises(apply.ApplyError, match="orchestration/orchestration.yml"):
+        apply.command(kontor.config, show=shown.append, ask=ask)
+    assert not shown and not asked
+    assert not kontor.events and kontor.runs(kontor.original)
+    assert (kontor.folder / "orchestration/orchestration.yml").read_bytes() == kontor.original_entry
+    assert kontor.project.selected() == before

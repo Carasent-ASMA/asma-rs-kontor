@@ -32,8 +32,6 @@ _HOST = Path("host.yml")
 _FILES = (_FLEET, Path("orchestration/fleet-metadata.yml"), _HOST, _ENTRY)
 # Kontor's own immutable copy of the orchestration source, addressed by hash.
 _SOURCE_HISTORY = Path("orchestration-history/sources")
-# Settings read only by command-line programs, never by the running service.
-_CLI_ONLY = ("project.cli", "project.repository_catalog")
 # A busy computer needs minutes for its own checks before the service answers.
 _WAIT = 300.0
 _GONE = 15.0
@@ -192,25 +190,44 @@ def _settings(old: dict[str, list], new: dict[str, list]) -> list[str]:
     ]
 
 
-def _cli_only(key: str) -> bool:
-    return key in _CLI_ONLY or key.startswith("project.cli.")
+def _cli_only(path: tuple[object, ...]) -> bool:
+    return (
+        (len(path) >= 2 and path[:2] == ("project", "cli"))
+        or path == ("project", "repository_catalog")
+    )
 
 
-def _flatten(value: object, prefix: str = "") -> dict[str, object]:
+def _flatten(
+    value: object, path: tuple[object, ...] = ()
+) -> dict[tuple[object, ...], object]:
     if isinstance(value, dict):
-        if not value and prefix:
+        if not value and path:
             empty: dict[str, object] = {}
-            return {prefix: empty}
-        result: dict[str, object] = {}
+            return {path: empty}
+        result: dict[tuple[object, ...], object] = {}
         for key, item in value.items():
-            name = f"{prefix}.{key}" if prefix else str(key)
-            result.update(_flatten(item, name))
+            result.update(_flatten(item, (*path, key)))
         return result
-    return {prefix: value} if prefix else {}
+    return {path: value} if path else {}
 
 
 def _show(value: object) -> str:
     return json.dumps(value, sort_keys=True, ensure_ascii=False, default=str)
+
+
+def _key_name(path: tuple[object, ...]) -> str:
+    """Join a real key path for display; quote keys that need it."""
+    parts = []
+    for key in path:
+        if isinstance(key, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", key):
+            parts.append(key)
+        else:
+            parts.append(json.dumps(key, ensure_ascii=False, default=str))
+    return ".".join(parts)
+
+
+def _key_order(path: tuple[object, ...]) -> tuple[tuple[str, str], ...]:
+    return tuple((type(key).__name__, repr(key)) for key in path)
 
 
 def _same(left: object, right: object) -> bool:
@@ -218,9 +235,18 @@ def _same(left: object, right: object) -> bool:
     if type(left) is not type(right):
         return False
     if isinstance(left, dict):
-        return left.keys() == right.keys() and all(
-            _same(left[key], right[key]) for key in left
-        )
+        if len(left) != len(right):
+            return False
+        remaining = list(right.items())
+        for key, value in left.items():
+            for index, (other, other_value) in enumerate(remaining):
+                if (type(key) is type(other) and key == other
+                        and _same(value, other_value)):
+                    remaining.pop(index)
+                    break
+            else:
+                return False
+        return True
     if isinstance(left, list):
         return len(left) == len(right) and all(
             _same(item, other) for item, other in zip(left, right)
@@ -233,25 +259,33 @@ def _changed_settings(old: bytes, new: bytes) -> tuple[list[str], list[str], boo
     if old == new:
         return [], [], False
     try:
-        before, after = _flatten(_yaml(old)), _flatten(_yaml(new))
+        after_document = _yaml(new)
+    except ValueError:
+        raise ApplyError(
+            "orchestration/orchestration.yml is not valid YAML; nothing was changed."
+        ) from None
+    try:
+        before_document = _yaml(old)
     except ValueError:
         return [
             "The old orchestration/orchestration.yml cannot be read, so the "
             "individual settings cannot be compared."
-        ], [str(_ENTRY)], False
-    if _same(before, after):
+        ], [("orchestration/orchestration.yml",)], False
+    if _same(before_document, after_document):
         return ["Only comments or layout changed in orchestration/orchestration.yml."], [], True
+    before, after = _flatten(before_document), _flatten(after_document)
     lines, keys = [], []
-    for key in sorted(before.keys() | after.keys()):
-        if key not in before:
-            lines.append(f"{key}: added, not set becomes {_show(after[key])}")
-            keys.append(key)
-        elif key not in after:
-            lines.append(f"{key}: removed, {_show(before[key])} becomes not set")
-            keys.append(key)
-        elif not _same(before[key], after[key]):
-            lines.append(f"{key}: changed, {_show(before[key])} becomes {_show(after[key])}")
-            keys.append(key)
+    for path in sorted(before.keys() | after.keys(), key=_key_order):
+        name = _key_name(path)
+        if path not in before:
+            lines.append(f"{name}: added, not set becomes {_show(after[path])}")
+            keys.append(path)
+        elif path not in after:
+            lines.append(f"{name}: removed, {_show(before[path])} becomes not set")
+            keys.append(path)
+        elif not _same(before[path], after[path]):
+            lines.append(f"{name}: changed, {_show(before[path])} becomes {_show(after[path])}")
+            keys.append(path)
     return lines, keys, False
 
 
@@ -351,6 +385,21 @@ def _route(config: Path, binding: str) -> str:
 
 def prepare(config: Path) -> Plan:
     """Check the edited folder against the running service, without any change."""
+    try:
+        entry_data = _regular(config / _ENTRY)
+    except (OSError, ValueError):
+        entry_data = None
+    if entry_data is not None:
+        try:
+            loaded = direct.yaml.load(entry_data, Loader=direct._UniqueKeyLoader)
+        except direct.yaml.YAMLError:
+            raise ApplyError(
+                "orchestration/orchestration.yml is not valid YAML; nothing was changed."
+            ) from None
+        if not isinstance(loaded, dict):
+            raise ApplyError(
+                "orchestration/orchestration.yml must be a mapping; nothing was changed."
+            )
     project = Project(config, create_state=False)
     profile = project._profile()
     _require(

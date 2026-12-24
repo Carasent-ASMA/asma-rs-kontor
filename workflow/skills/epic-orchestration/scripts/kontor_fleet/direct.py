@@ -123,7 +123,13 @@ class _UniqueKeyLoader(yaml.SafeLoader):
         keys: set[object] = set()
         for key_node, _ in node.value:
             key = self.construct_object(key_node, deep=deep)
-            if key in keys:
+            try:
+                duplicate = key in keys
+            except TypeError:
+                raise DirectRouteError(
+                    "Configuration keys must be single values, not lists or mappings."
+                ) from None
+            if duplicate:
                 raise DirectRouteError("Duplicate configuration key.")
             keys.add(key)
         return super().construct_mapping(node, deep=deep)
