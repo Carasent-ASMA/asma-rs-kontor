@@ -1,4 +1,4 @@
-//! Try the desk by hand. Nothing here writes to the forge.
+//! Try the desk by hand. Only `live` writes to the forge.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -10,14 +10,12 @@ use clap::{Args, Parser, Subcommand};
 use futures::future::join_all;
 use kontor_review_desk::check::{Review, check};
 use kontor_review_desk::room::{self, PullRequest};
-use kontor_review_desk::session::Desk;
+use kontor_review_desk::session::{self, Desk};
 use kontor_review_desk::settings::{Model, Settings};
 use kontor_runtime_paseo::PaseoLiveTransport;
-use kontor_runtime_paseo::client::PASEO_DEFAULT_ENDPOINT;
-use secrecy::SecretString;
 
 #[derive(Parser)]
-#[command(about = "Check a pull request without posting anything")]
+#[command(about = "Try the pull request review desk by hand")]
 struct Cli {
     #[command(subcommand)]
     command: Action,
@@ -34,6 +32,12 @@ enum Action {
         /// The Paseo project that shows the review room.
         #[arg(long)]
         project: String,
+    },
+    /// Work as inside the Kontor server until Ctrl-C. This posts results.
+    Live {
+        /// The settings file.
+        #[arg(long)]
+        settings: PathBuf,
     },
     /// Try to break out of a review session, once for every model.
     Probe {
@@ -116,39 +120,12 @@ fn pull_request(target: &Target) -> Result<PullRequest, String> {
     })
 }
 
-fn paseo() -> Result<PaseoLiveTransport, String> {
-    PaseoLiveTransport::new(
-        "paseo",
-        SecretString::from("127.0.0.1:6767".to_owned()),
-        PASEO_DEFAULT_ENDPOINT,
-        &format!("kontor-review-desk-{}", std::process::id()),
-        60,
-    )
-    .map_err(|e| e.to_string())
-}
-
-/// Fetch and unpack the pull request into a new room.
-fn open_room(target: &Target) -> Result<(PullRequest, PathBuf, Vec<room::ChangedFile>), String> {
-    let pr = pull_request(target)?;
-    let url = format!("https://github.com/{}.git", pr.repository);
-    let bare = room::fetch(&target.work.join("repos"), &url, &pr)?;
-    let name = format!(
-        "{}-{}-{}",
-        pr.repository.replace('/', "__"),
-        pr.number,
-        uuid::Uuid::now_v7().simple()
-    );
-    let folder = target.work.join("rooms").join(name);
-    let files = room::prepare(&bare, &pr, &folder)?;
-    Ok((pr, folder, files))
-}
-
 #[tokio::main]
 async fn main() -> Result<(), String> {
     match Cli::parse().command {
         Action::Rules(target) => {
             let settings = settings(&target.settings)?;
-            let (_, folder, files) = open_room(&target)?;
+            let (folder, files) = room::open(&target.work, &pull_request(&target)?, None)?;
             let risks = room::risks(&files, &settings);
             fs::remove_dir_all(folder).map_err(|e| e.to_string())?;
             println!(
@@ -158,8 +135,9 @@ async fn main() -> Result<(), String> {
         }
         Action::Check { target, project } => {
             let settings = settings(&target.settings)?;
-            let (pr, folder, files) = open_room(&target)?;
-            let paseo = paseo()?;
+            let pr = pull_request(&target)?;
+            let (folder, files) = room::open(&target.work, &pr, None)?;
+            let paseo = session::paseo("paseo", &format!("review-desk-{}", std::process::id()))?;
             let short = pr.repository.rsplit('/').next().unwrap_or_default();
             let reference = format!("{short}#{}", pr.number);
             let title = format!("{} • TRIAL", room::title(&pr.title, &reference));
@@ -194,13 +172,20 @@ async fn main() -> Result<(), String> {
                 file.display()
             );
         }
+        Action::Live { settings } => {
+            let (stop, stopping) = tokio::sync::watch::channel(false);
+            let desk = tokio::spawn(kontor_review_desk::live::run(settings, stopping));
+            tokio::signal::ctrl_c().await.map_err(|e| e.to_string())?;
+            stop.send(true).map_err(|e| e.to_string())?;
+            desk.await.map_err(|e| e.to_string())?;
+        }
         Action::Probe {
             settings: path,
             work,
             project,
         } => {
             let settings = settings(&path)?;
-            let paseo = paseo()?;
+            let paseo = session::paseo("paseo", &format!("review-desk-{}", std::process::id()))?;
             let models = settings.checkers.iter().chain(&settings.specialists);
             for result in join_all(models.map(|m| probe(&paseo, &project, m, &work))).await {
                 println!("{}", result?);

@@ -143,8 +143,7 @@ impl Report {
         let (real, harmless): (Vec<_>, Vec<_>) = std::mem::take(&mut self.questions)
             .into_iter()
             .partition(|q| q.harm != Harm::None);
-        self.questions = real;
-        self.questions.extend(grave.into_iter().map(|s| Question {
+        let grave = grave.into_iter().map(|s| Question {
             ask: match s.harm {
                 Harm::Leak => Specialist::Security,
                 _ => Specialist::Database,
@@ -153,7 +152,13 @@ impl Report {
             line: s.line,
             question: s.text,
             harm: s.harm,
-        }));
+        });
+        // Said twice, it is still one question with one answer.
+        for question in real.into_iter().chain(grave) {
+            if !self.questions.contains(&question) {
+                self.questions.push(question);
+            }
+        }
         self.suggestions = small;
         self.suggestions
             .extend(harmless.into_iter().map(|q| Suggestion {
@@ -640,6 +645,15 @@ mod tests {
         let harmless = r#"{"file":"a","line":1,"question":"q","harm":"none","ask":"security"}"#;
         let report = read("questions", harmless).unwrap();
         assert_eq!((report.suggestions.len(), report.questions.len()), (1, 0));
+        // The same thing in both lists is one question.
+        let question = r#"{"file":"a","line":7,"question":"t","harm":"leak","ask":"security"}"#;
+        let both = EMPTY
+            .replace("\"questions\": []", &format!("\"questions\": [{question}]"))
+            .replace(
+                "\"suggestions\": []",
+                &format!("\"suggestions\": [{remark}]"),
+            );
+        assert_eq!(Report::read(&both, None, &[]).unwrap().questions.len(), 1);
         // A remark without a harm, or a grave one without words, is sent back.
         assert!(read("suggestions", &remark.replace(",\"harm\":\"leak\"", "")).is_err());
         assert!(read("suggestions", &remark.replace("\"t\"", "\" \"")).is_err());

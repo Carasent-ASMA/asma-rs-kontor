@@ -16,6 +16,7 @@ workspace = true
 kontor-runtime-paseo = { path = "../kontor-runtime-paseo", version = "=0.3.0" }
 clap = { workspace = true }
 futures = { workspace = true }
+jiff = { workspace = true }
 # Risk rules are the project's own patterns, read from its settings file.
 regex = { workspace = true }
 secrecy = { workspace = true }
@@ -23,6 +24,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml_ng = { workspace = true }
 tokio = { workspace = true }
+tracing = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]

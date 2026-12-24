@@ -2923,6 +2923,7 @@ dependencies = [
  "async-trait",
  "clap",
  "futures",
+ "jiff",
  "kontor-runtime",
  "kontor-runtime-paseo",
  "regex",
@@ -2932,6 +2933,7 @@ dependencies = [
  "serde_yaml_ng",
  "tempfile",
  "tokio",
+ "tracing",
  "uuid",
 ]
 

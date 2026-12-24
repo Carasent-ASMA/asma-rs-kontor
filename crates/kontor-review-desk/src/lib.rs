@@ -12,6 +12,8 @@
 //! one folder below the session's own directory.
 
 pub mod check;
+pub mod forge;
+pub mod live;
 pub mod report;
 pub mod room;
 pub mod session;

@@ -33,6 +33,9 @@ const LONGEST_LINE: usize = 50_000;
 /// follows them can look like the rest of a comment.
 const HIDDEN_BREAKS: [char; 3] = ['\r', '\u{2028}', '\u{2029}'];
 
+const ATTRIBUTES: &str =
+    "* -export-ignore -export-subst !diff !text !filter !working-tree-encoding\n";
+
 /// The pull request as the forge describes it.
 #[derive(Debug, Clone)]
 pub struct PullRequest {
@@ -113,11 +116,11 @@ pub fn fetch(cache: &Path, url: &str, pr: &PullRequest) -> Result<PathBuf, Strin
     // The change under review may carry attributes that hide a file from the
     // archive or from the diff. This file outranks them.
     fs::create_dir_all(bare.join("info")).map_err(|e| e.to_string())?;
-    fs::write(
-        bare.join("info/attributes"),
-        "* -export-ignore -export-subst !diff !text !filter !working-tree-encoding\n",
-    )
-    .map_err(|e| e.to_string())?;
+    let attributes = bare.join("info/attributes");
+    // Written once, because another review may be reading it right now.
+    if fs::read_to_string(&attributes).ok().as_deref() != Some(ATTRIBUTES) {
+        fs::write(attributes, ATTRIBUTES).map_err(|e| e.to_string())?;
+    }
     for commit in [&pr.base, &pr.head] {
         if commit.len() != 40 || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("a complete commit id is needed".to_owned());
@@ -125,6 +128,8 @@ pub fn fetch(cache: &Path, url: &str, pr: &PullRequest) -> Result<PathBuf, Strin
     }
     output(
         git(&bare)
+            // A connection that brings nothing for a minute is given up.
+            .args(["-c", "http.lowSpeedLimit=1", "-c", "http.lowSpeedTime=60"])
             .args(["fetch", "--quiet", "--no-tags", url, &pr.base, &pr.head])
             // The login for the forge is a personal setting.
             .env_remove("GIT_CONFIG_GLOBAL")
@@ -147,7 +152,6 @@ pub fn refuse_repository(folder: &Path) -> Result<(), String> {
 }
 
 /// Refuse a commit that would unpack to more than a room may hold.
-// ponytail: no time limit on Git and tar; needed before the desk runs unattended.
 fn refuse_huge(bare: &Path, commit: &str) -> Result<(), String> {
     let mut list = git(bare)
         .args(["ls-tree", "-r", "--format=%(objectsize)", commit])
@@ -172,6 +176,41 @@ fn refuse_huge(bare: &Path, commit: &str) -> Result<(), String> {
     } else {
         Err("the files of the commit could not be listed".to_owned())
     }
+}
+
+/// Fetch the pull request and build a new room for it under `work`. `earlier` is
+/// the last review with the answers to it.
+///
+/// # Errors
+/// Names the step that failed.
+pub fn open(
+    work: &Path,
+    pr: &PullRequest,
+    earlier: Option<&str>,
+) -> Result<(PathBuf, Vec<ChangedFile>), String> {
+    let url = format!("https://github.com/{}.git", pr.repository);
+    let bare = fetch(&work.join("repos"), &url, pr)?;
+    let name = uuid::Uuid::now_v7().simple();
+    let room = work
+        .join("rooms")
+        .join(format!("{}-{name}", key(&pr.repository, pr.number)));
+    let files = prepare(&bare, pr, &room)?;
+    if let Some(earlier) = earlier {
+        let about = room.join("about.md");
+        let text = fs::read_to_string(&about).map_err(|e| e.to_string())?;
+        fs::write(
+            about,
+            format!("{text}\n## Earlier review, and the answers to it\n\n{earlier}\n"),
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok((room, files))
+}
+
+/// How the folder names of one pull request's rooms begin.
+#[must_use]
+pub fn key(repository: &str, number: u64) -> String {
+    format!("{}-{number}", repository.replace('/', "__"))
 }
 
 /// Build the room and return the changed files.
@@ -317,10 +356,10 @@ pub fn disarm(folder: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// The visible name of the room, with the ticket the title names.
+/// The ticket a pull request title names.
 #[must_use]
-pub fn title(pull_request: &str, reference: &str) -> String {
-    let ticket = pull_request
+pub fn ticket(pull_request: &str) -> Option<&str> {
+    pull_request
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
         .find(|word| {
             word.split_once('-').is_some_and(|(key, number)| {
@@ -329,8 +368,13 @@ pub fn title(pull_request: &str, reference: &str) -> String {
                     && !number.is_empty()
                     && number.bytes().all(|b| b.is_ascii_digit())
             })
-        });
-    match ticket {
+        })
+}
+
+/// The visible name of the room.
+#[must_use]
+pub fn title(pull_request: &str, reference: &str) -> String {
+    match ticket(pull_request) {
         Some(ticket) => format!("RSW • {ticket} • {reference}"),
         None => format!("RSW • {reference}"),
     }

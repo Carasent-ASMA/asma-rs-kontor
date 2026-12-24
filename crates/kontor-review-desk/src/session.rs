@@ -4,11 +4,15 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use kontor_runtime_paseo::client::{PaseoCommand, PaseoRpc, PaseoTransport, ReviewCreate};
+use kontor_runtime_paseo::client::{
+    PASEO_DEFAULT_ENDPOINT, PaseoCommand, PaseoLiveTransport, PaseoRpc, PaseoTransport,
+    ReviewCreate,
+};
 use kontor_runtime_paseo::wire::{
     PaseoAgent, PaseoAgentCreated, PaseoAgentStatus, PaseoDirection, PaseoMessageAccepted,
     PaseoProjection, PaseoTimelinePage, PaseoWorkspaceCreated,
 };
+use secrecy::SecretString;
 use serde::Serialize;
 use serde_json::Value;
 use tokio::time::Instant;
@@ -20,6 +24,8 @@ const POLL: Duration = Duration::from_secs(5);
 const SILENCE: Duration = Duration::from_secs(90);
 /// How many times in a row a question to Paseo may fail.
 const PATIENCE: u32 = 4;
+/// Why there is no report when the company refuses more work for now.
+pub const LIMIT: &str = "usage limit reached";
 
 /// One review room in Paseo: a workspace whose folder is the prepared room.
 #[derive(Debug)]
@@ -41,6 +47,16 @@ pub struct Seat {
     pub corrected: bool,
     /// Seconds from start to report.
     pub seconds: u64,
+}
+
+/// Talk to the Paseo server of this computer.
+///
+/// # Errors
+/// Refuses an empty command or name.
+pub fn paseo(command: &str, name: &str) -> Result<PaseoLiveTransport, String> {
+    let host = SecretString::from("127.0.0.1:6767".to_owned());
+    PaseoLiveTransport::new(command, host, PASEO_DEFAULT_ENDPOINT, name, 60)
+        .map_err(|e| e.to_string())
 }
 
 fn id() -> String {
@@ -204,6 +220,8 @@ impl<'a> Desk<'a> {
                 &read,
             ) {
                 Ok(report) => return Ok((report, corrected)),
+                // A refusal is one short sentence. Asking again changes nothing.
+                Err(_) if text.as_deref().is_some_and(refuses) => return Err(LIMIT.to_owned()),
                 Err(problem) if corrected => return Err(problem),
                 Err(problem) => problem,
             };
@@ -313,6 +331,11 @@ fn check_session(
         return Err("the session did not start in its room".to_owned());
     }
     Ok(agent.status)
+}
+
+/// Whether an answer that holds no report says that the usage limit is reached.
+fn refuses(text: &str) -> bool {
+    text.len() < 300 && text.to_lowercase().contains("limit")
 }
 
 /// The assistant text at the end of the page, if it is newer than `seen`.

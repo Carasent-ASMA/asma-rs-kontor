@@ -1,5 +1,7 @@
 //! The project's own choices: models, limits and risk rules.
 
+use std::path::PathBuf;
+
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
@@ -23,6 +25,37 @@ pub struct Settings {
     pub no_text: Pattern,
     /// What needs a specialist.
     pub rules: Vec<Rule>,
+    /// Where the desk works by itself. Without it the desk only answers to a
+    /// command.
+    #[serde(default)]
+    pub live: Option<Live>,
+}
+
+/// Where the desk works by itself.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Live {
+    /// The id of the one Paseo server this desk works with. The same settings on
+    /// another computer do nothing, so there are never two desks.
+    pub server: String,
+    /// The `paseo` command.
+    pub paseo: PathBuf,
+    /// The `gh` command, logged in with the desk's account.
+    pub gh: PathBuf,
+    /// The Paseo project that shows the review rooms.
+    pub project: String,
+    /// The desk's own folder. It must exist, and never inside a repository.
+    pub folder: PathBuf,
+    /// The reviewed repositories, as `owner/name`.
+    pub repositories: Vec<String>,
+    /// The most model sessions in 24 hours.
+    pub sessions_per_day: usize,
+    /// How many pull requests are reviewed at the same time.
+    pub at_once: usize,
+    /// The scheduled job of the desk that this one replaces. This desk does
+    /// nothing while that job is still loaded.
+    #[serde(default)]
+    pub replaces: Option<String>,
 }
 
 impl Settings {
