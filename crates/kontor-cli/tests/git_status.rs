@@ -399,36 +399,55 @@ fn clean_workspace_has_exact_tree_json_and_exit_zero() {
 fn modified_untracked_and_deleted_files_are_counted_and_exit_one() {
     let fixture = fixture(&["shared/one"]);
     let module_path = fixture.module("shared/one");
-    fs::write(module_path.join("tracked.txt"), "changed\n").unwrap();
-    fs::write(module_path.join("new file.txt"), "new\n").unwrap();
-    fs::write(module_path.join("deleted.txt"), "delete\n").unwrap();
-    git(&module_path, &["add", "deleted.txt"]);
-    git(&module_path, &["commit", "-qm", "add deleted"]);
+    for index in 1..=3 {
+        fs::write(module_path.join(format!("modified-{index}.txt")), "base\n").unwrap();
+    }
+    for index in 1..=4 {
+        fs::write(module_path.join(format!("deleted-{index}.txt")), "delete\n").unwrap();
+    }
+    git(&module_path, &["add", "-A"]);
+    git(&module_path, &["commit", "-qm", "counted files"]);
     git(&module_path, &["push", "-q", "origin", "master"]);
-    fs::remove_file(module_path.join("deleted.txt")).unwrap();
+
+    for index in 1..=3 {
+        fs::write(
+            module_path.join(format!("modified-{index}.txt")),
+            "changed\n",
+        )
+        .unwrap();
+    }
+    for index in 1..=4 {
+        fs::remove_file(module_path.join(format!("deleted-{index}.txt"))).unwrap();
+    }
+    fs::write(module_path.join("new file.txt"), "new\n").unwrap();
+    fs::write(module_path.join("untracked-2.txt"), "new\n").unwrap();
 
     let output = fixture.status_with_config(&fixture.root, &["--json", "--all"]);
     assert_eq!(output.status.code(), Some(0));
     let payload = json(&output);
     let one = module(&payload, "shared/one");
     assert_eq!(one["dirty"], true);
-    assert_eq!(one["counts"]["M"], 1);
-    assert_eq!(one["counts"]["?"], 1);
-    assert_eq!(one["counts"]["D"], 1);
+    assert_eq!(one["counts"]["M"], 3);
+    assert_eq!(one["counts"]["?"], 2);
+    assert_eq!(one["counts"]["D"], 4);
     let files: Vec<_> = one["files"]
         .as_array()
         .unwrap()
         .iter()
         .map(|value| value.as_str().unwrap())
         .collect();
-    assert!(files.contains(&" M tracked.txt"));
+    assert!(files.contains(&" M modified-1.txt"));
+    assert!(files.contains(&" M modified-2.txt"));
+    assert!(files.contains(&" M modified-3.txt"));
     assert!(files.contains(&"?? \"new file.txt\""));
-    assert!(files.contains(&" D deleted.txt"));
+    assert!(files.contains(&"?? untracked-2.txt"));
+    assert!(files.contains(&" D deleted-1.txt"));
+    assert!(files.contains(&" D deleted-4.txt"));
 
     let tree = fixture.status_with_config(&fixture.root, &[]);
     assert_eq!(tree.status.code(), Some(1));
     let text = String::from_utf8(tree.stdout).unwrap();
-    assert!(text.contains("one  master  M1 ?1 D1"), "{text}");
+    assert!(text.contains("one  master  M3 ?2 D4"), "{text}");
     assert!(text.contains("?? \"new file.txt\""), "{text}");
 }
 
@@ -514,9 +533,13 @@ fn ahead_and_behind_are_parsed_from_the_branch_header() {
     );
     git(&behind_clone, &["config", "user.name", "Test"]);
     git(&behind_clone, &["config", "user.email", "test@example.com"]);
-    fs::write(behind_clone.join("remote.txt"), "remote\n").unwrap();
-    git(&behind_clone, &["add", "remote.txt"]);
-    git(&behind_clone, &["commit", "-qm", "remote ahead"]);
+    for index in 1..=2 {
+        let file = format!("remote-{index}.txt");
+        let message = format!("remote ahead {index}");
+        fs::write(behind_clone.join(&file), format!("remote {index}\n")).unwrap();
+        git(&behind_clone, &["add", &file]);
+        git(&behind_clone, &["commit", "-qm", &message]);
+    }
     git(&behind_clone, &["push", "-q", "origin", "master"]);
     git(&module_path, &["fetch", "-q", "origin"]);
 
@@ -526,7 +549,7 @@ fn ahead_and_behind_are_parsed_from_the_branch_header() {
     let behind_payload = json(&behind_output);
     let behind = module(&behind_payload, "shared/one");
     assert_eq!(behind["ahead"], 0);
-    assert_eq!(behind["behind"], 1);
+    assert_eq!(behind["behind"], 2);
     assert_eq!(behind["dirty"], false);
     assert_eq!(behind["unpushed"], 0);
     let behind_tree = fixture.status_with_config(&fixture.root, &["--all"]);
@@ -534,24 +557,34 @@ fn ahead_and_behind_are_parsed_from_the_branch_header() {
     assert!(
         String::from_utf8(behind_tree.stdout)
             .unwrap()
-            .contains("one  master  ↓1")
+            .contains("one  master  ↓2")
     );
 
-    // A local commit is both ahead and unpublished.
-    fs::write(module_path.join("local.txt"), "local\n").unwrap();
-    git(&module_path, &["add", "local.txt"]);
-    git(&module_path, &["commit", "-qm", "local ahead"]);
+    // Three local commits on master and one on another branch are all
+    // unpublished, while two remote commits remain behind.
+    git(&module_path, &["switch", "-q", "-c", "other"]);
+    fs::write(module_path.join("other.txt"), "other\n").unwrap();
+    git(&module_path, &["add", "other.txt"]);
+    git(&module_path, &["commit", "-qm", "other unpushed"]);
+    git(&module_path, &["switch", "-q", "master"]);
+    for index in 1..=3 {
+        let file = format!("local-{index}.txt");
+        let message = format!("local ahead {index}");
+        fs::write(module_path.join(&file), format!("local {index}\n")).unwrap();
+        git(&module_path, &["add", &file]);
+        git(&module_path, &["commit", "-qm", &message]);
+    }
     let output = fixture.status_with_config(&fixture.root, &["--json", "--all"]);
     assert_eq!(output.status.code(), Some(0));
     let payload = json(&output);
     let ahead = module(&payload, "shared/one");
-    assert_eq!(ahead["ahead"], 1);
-    assert_eq!(ahead["behind"], 1);
-    assert_eq!(ahead["unpushed"], 1);
+    assert_eq!(ahead["ahead"], 3);
+    assert_eq!(ahead["behind"], 2);
+    assert_eq!(ahead["unpushed"], 4);
     let tree = fixture.status_with_config(&fixture.root, &[]);
     assert_eq!(tree.status.code(), Some(1));
     let text = String::from_utf8(tree.stdout).unwrap();
-    assert!(text.contains("one  master  ↑1 ↓1 ↑1 unpushed"), "{text}");
+    assert!(text.contains("one  master  ↑3 ↓2 ↑4 unpushed"), "{text}");
 }
 
 #[test]
@@ -614,9 +647,13 @@ fn unpushed_other_branch_and_deep_dangling_need_attention() {
     let fixture = fixture(&["shared/one"]);
     let module_path = fixture.module("shared/one");
     git(&module_path, &["switch", "-q", "-c", "other"]);
-    fs::write(module_path.join("other.txt"), "other\n").unwrap();
-    git(&module_path, &["add", "other.txt"]);
-    git(&module_path, &["commit", "-qm", "other unpushed"]);
+    for index in 1..=2 {
+        let file = format!("other-{index}.txt");
+        let message = format!("other unpushed {index}");
+        fs::write(module_path.join(&file), format!("other {index}\n")).unwrap();
+        git(&module_path, &["add", &file]);
+        git(&module_path, &["commit", "-qm", &message]);
+    }
     git(&module_path, &["switch", "-q", "master"]);
 
     let output = fixture.status_with_config(&fixture.root, &["--json", "--all"]);
@@ -624,14 +661,14 @@ fn unpushed_other_branch_and_deep_dangling_need_attention() {
     let payload = json(&output);
     let one = module(&payload, "shared/one");
     assert_eq!(one["dirty"], false);
-    assert_eq!(one["unpushed"], 1);
+    assert_eq!(one["unpushed"], 2);
     assert_eq!(one["dangling"], 0);
     let tree = fixture.status_with_config(&fixture.root, &[]);
     assert_eq!(tree.status.code(), Some(1));
     assert!(
         String::from_utf8(tree.stdout)
             .unwrap()
-            .contains("one  master  ↑1 unpushed")
+            .contains("one  master  ↑2 unpushed")
     );
 
     fs::write(module_path.join("dangling.txt"), "dangling\n").unwrap();
@@ -642,17 +679,22 @@ fn unpushed_other_branch_and_deep_dangling_need_attention() {
     let without_deep = fixture.status_with_config(&fixture.root, &["--json", "--all"]);
     assert_eq!(without_deep.status.code(), Some(0));
     let payload = json(&without_deep);
-    assert_eq!(module(&payload, "shared/one")["dangling"], 0);
+    let one = module(&payload, "shared/one");
+    assert_eq!(one["dangling"], 0);
+    assert_eq!(one["unpushed"], 2);
     let with_deep = fixture.status_with_config(&fixture.root, &["--json", "--all", "--deep"]);
     assert_eq!(with_deep.status.code(), Some(0));
     let payload = json(&with_deep);
     let one = module(&payload, "shared/one");
     assert_eq!(one["dangling"], 1);
-    assert_eq!(one["unpushed"], 1);
+    assert_eq!(one["unpushed"], 2);
     let deep_tree = fixture.status_with_config(&fixture.root, &["--deep"]);
     assert_eq!(deep_tree.status.code(), Some(1));
     let text = String::from_utf8(deep_tree.stdout).unwrap();
-    assert!(text.contains("⚠1 dangling"), "{text}");
+    assert!(
+        text.contains("one  master  ↑2 unpushed ⚠1 dangling"),
+        "{text}"
+    );
 }
 
 #[test]
