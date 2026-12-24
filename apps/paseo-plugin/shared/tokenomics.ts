@@ -2,7 +2,7 @@ import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 
 export const TOKENOMICS_PAGES = {
-  overview: ["Tokenomics", "Overview"], progress: ["Tokenomics", "Progress between checks"],
+  ledger: ["Tokenomics", "Overview"], overview: ["Tokenomics", "Epic progress"], progress: ["Tokenomics", "Progress between checks"],
   activity: ["Tokenomics", "Activity"], roles: ["Tokenomics", "Roles & models"],
   pivot: ["Tokenomics", "Pivot"], usage: ["Tokenomics", "All usage"], data: ["Tokenomics", "Coverage & prices"],
   "cr-overview": ["Code Review", "Overview"], "cr-fix": ["Code Review", "Fix rate"],
@@ -22,6 +22,7 @@ const record = <T extends z.ZodType>(value: T) => z.record(z.string().max(512), 
 const optionalText = text.nullish();
 const validDay = (s: string) => Number.isFinite(Date.parse(`${s}T00:00:00Z`)) && new Date(`${s}T00:00:00Z`).toISOString().slice(0, 10) === s;
 const day = z.string().regex(/^\d{4}-\d{2}-\d{2}$/).refine(validDay, "Invalid calendar date");
+const usageGroup = z.enum(["ws", "epic", "ticket", "role", "model", "tool", "session"]);
 export const tokenomicsQuerySchema = z.object({
   page: z.enum(Object.keys(TOKENOMICS_PAGES) as [TokenomicsPage, ...TokenomicsPage[]]).default("overview"),
   period: z.string().regex(/^(all|custom|prevm|\d{1,3}|m:\d{4}-\d{2}|w:\d{4}-\d{2}-\d{2})$/)
@@ -44,6 +45,10 @@ export const tokenomicsQuerySchema = z.object({
   search: text.default(""), sort: text.default(""), descending: z.boolean().default(true),
   offset: z.number().int().min(0).max(1_000_000).default(0),
   offsets: z.record(text, z.number().int().min(0).max(1_000_000)).default({}),
+  /** The Overview's own selection: its period, how usage is grouped, what colours it, and the rows opened on the way down. */
+  usage: z.object({ period: z.string().regex(/^(1|7|14|30|90|all|m:\d{4}-\d{2})$/).refine((s) => !s.startsWith("m:") || validDay(`${s.slice(2)}-01`)).default("30"),
+    by: usageGroup.default("ws"), split: z.enum(["role", "vendor", "tool"]).default("role"), measure: z.enum(["tok", "cost"]).default("tok"),
+    path: z.array(z.object({ by: usageGroup, value: text })).max(16).default([]), rows: z.number().int().min(1).max(100_000).default(10) }).strict().prefault({}),
 }).strict();
 export type TokenomicsQuery = z.infer<typeof tokenomicsQuerySchema>;
 

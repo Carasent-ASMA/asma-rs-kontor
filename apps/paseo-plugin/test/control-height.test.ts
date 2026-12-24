@@ -37,6 +37,7 @@ const OTHER: Record<string, readonly [number, string]> = {
   "tokenomics-mobile-table.tsx": [1, "table row"],
   "tokenomics-mobile.tsx": [1, "page row"],
   "tokenomics-page.tsx": [6, "table headers, cells and rows, links in text, notices"],
+  "usage-overview.tsx": [2, "chart column and usage row"],
 };
 
 /** Kontor's one control height: every button, select and single-line field takes CONTROL_HEIGHT, never a number of its own. */

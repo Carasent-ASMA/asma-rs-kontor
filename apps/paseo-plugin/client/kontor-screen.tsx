@@ -376,7 +376,7 @@ function HostScreen(props: PluginScreenProps) {
     onOpen={props.navigation && directory.state.live ? open : undefined} initialOpen={route.tab === "Overview"} hostId={host.id} online={hostStatus === "online"} colors={colors} />;
   let page;
   if (route.tab === "Tokenomics") page = <TokenomicsPage key={routeViewKey(route)} hostId={host.id} online={hostStatus === "online"} colors={colors} compact={layout.compact}
-    initialQuery={readPageView(host.id, route, tokenomicsQuerySchema.parse({}))} onQuery={(value) => writePageView(host.id, route, value)} onCopy={copyText}
+    initialQuery={readPageView(host.id, route, tokenomicsQuerySchema.parse({ page: "ledger" }))} onQuery={(value) => writePageView(host.id, route, value)} onCopy={copyText}
     initialOffset={readRouteView(host.id, route).offset} onScroll={(offset) => writeRouteView(host.id, route, { offset })} />;
   else if (folder && !folder.project) page = <View testID="sessions-folder-unavailable" style={{ gap: 8, padding: 12 }}>
     <Text style={{ color: colors.foreground }}>{organization.state.status === "loading" ? "Reading saved project…" : "Saved project unavailable on this host."}</Text>
