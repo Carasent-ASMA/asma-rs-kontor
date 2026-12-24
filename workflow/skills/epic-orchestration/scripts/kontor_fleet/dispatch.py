@@ -50,6 +50,11 @@ _ENROLLMENT_FAILED = (
     "seat, no work was sent, and running the same command again continues with the "
     "same seat."
 )
+_WORKER_FRESH = "Archive this worker and run the command again. A fresh worker starts then."
+_WORKER_LIMIT = (
+    "This worker reached a usage limit. Archive this worker and run the command again. "
+    "A fresh worker starts then."
+)
 
 
 class DispatchError(ValueError):
@@ -539,6 +544,53 @@ def _reuse(project, state, seat, pin):
     )
 
 
+def _settled(project, state, seat, pin, owner):
+    """The worker's newest job is settled and matches this lead and route."""
+    with guidance._history(project, wait=False) as db:
+        newest = db.execute(
+            """SELECT goal, body FROM dispatch
+               WHERE json_extract(body,'$.slot')=?
+                 AND json_extract(body,'$.attempts[#-1].agent_id')=?
+               ORDER BY rowid DESC LIMIT 1""",
+            (state["slot"], seat["id"]),
+        ).fetchone()
+        if newest is None:
+            raise DispatchError(_WORKER_FRESH)
+        previous_goal, body = newest
+        result = db.execute(
+            """SELECT p.assignment_id, p.prompt_hash, r.outcome
+               FROM dispatch d JOIN pins p ON d.goal=p.goal_id
+               JOIN results r USING(assignment_id)
+               WHERE d.goal=? ORDER BY r.sequence DESC LIMIT 1""",
+            (previous_goal,),
+        ).fetchone()
+    if result is None:
+        raise DispatchError(f"Record the result of job {previous_goal} first.")
+    require(result[2] in ("verified", "failed"), _WORKER_FRESH)
+    previous = direct._mapping(json.loads(body, object_pairs_hook=direct._unique))
+    prior = _effective(previous)
+    parent = prior.get("parent_input")
+    require(
+        previous.get("phase") == "accepted"
+        and previous.get("parent_delivery") is True
+        and result[0] == prior.get("assignment_id")
+        and result[1] == prior.get("prompt_hash")
+        and not any(
+            key in previous
+            for key in ("review_required", "review_binding", "review_supersession")
+        )
+        and isinstance(parent, dict)
+        and parent.get("owner") == owner
+        and prior.get("agent_id") == seat["id"]
+        and all(
+            prior.get(k) == pin[k]
+            for k in ("account", "provider", "model", "effort", "mode")
+        ),
+        _WORKER_FRESH,
+    )
+    return previous_goal
+
+
 def _same_checkout(place, reuse):
     checkout, status = continuation.snapshot(place)
     require(
@@ -591,6 +643,26 @@ def _send_reused(place, attempt, title, prompt, release):
     return continuation._native(attempt, operation, reserve=lambda: release)
 
 
+def _send_ready(place, attempt, check, owner, release):
+    correction = attempt["correction"]
+    expiry = datetime.strptime(place["expires_at"], "%Y-%m-%dT%H:%M:%SZ").replace(
+        tzinfo=timezone.utc
+    )
+    operation = dict(
+        step="ready",
+        titleHash=correction["title"],
+        labels=correction["labels"],
+        owner=owner,
+        messageId=correction["message_id"],
+        text=check,
+        workspace=place["workspace_id"],
+        cwd=place["cwd"],
+        source={k: attempt[k] for k in ("provider", "model", "mode", "effort")},
+        expiry=int(expiry.timestamp() * 1000),
+    )
+    return continuation._native(attempt, operation, reserve=lambda: release)
+
+
 def _vacant(
     place: dict,
     role: str,
@@ -599,6 +671,7 @@ def _vacant(
     *,
     expected: str = "idle",
     allow_reuse=False,
+    allow_correction=False,
     known=None,
 ) -> dict | None:
     candidate = None
@@ -611,19 +684,41 @@ def _vacant(
             "Known occupant changed or disappeared. Reconcile its placement.",
         )
     for seat in seats:
-        if seat.get("workspaceId") != place["workspace_id"] or seat.get("status") == "closed":
-            continue
-        if ready and seat.get("id") == ready and seat.get("status") == expected:
-            continue
-        if seat.get("id") in failed and seat.get("status") in {"failed", "error"}:
+        if seat.get("workspaceId") != place["workspace_id"]:
             continue
         labels = direct._mapping(seat.get("labels"))
-        if allow_reuse and labels.get("role") == role and seat.get("status") == "idle":
+        status = seat.get("status")
+        if allow_correction and labels.get("role") == role and seat.get("archivedAt"):
+            continue
+        if allow_correction and labels.get("role") == role:
+            require(candidate is None, _WORKER_FRESH)
+            candidate = seat
+            if ready and seat.get("id") == ready and status == expected:
+                continue
+            finished = status == "closed" and (
+                seat.get("attentionReason") == "finished"
+                and seat.get("waitingOn") == 0
+            )
+            require(
+                (status == "idle" or finished)
+                and not seat.get("lastError")
+                and not seat.get("providerUnavailable")
+                and not seat.get("archivedAt"),
+                _WORKER_FRESH,
+            )
+            continue
+        if ready and seat.get("id") == ready and status == expected:
+            continue
+        if status == "closed":
+            continue
+        if seat.get("id") in failed and status in {"failed", "error"}:
+            continue
+        if allow_reuse and labels.get("role") == role and status == "idle":
             require(candidate is None, "Multiple existing seats for this role.")
             candidate = seat
             continue
         require(
-            labels.get("role") != role and seat.get("status") == "idle",
+            labels.get("role") != role and status == "idle",
             "An existing seat needs reuse or reconciliation.",
         )
     return candidate
@@ -653,8 +748,11 @@ def _inspect(
     """Check full native identity, session labels and the timeline independently."""
     _workspace(place)
     reuse = attempt.get("reuse")
+    correction = attempt.get("correction")
     if reuse:
         labels = reuse["labels"]
+    elif correction:
+        labels = correction["labels"]
     seats = [
         s
         for s in _native(labels["operation"])
@@ -680,7 +778,9 @@ def _inspect(
     require(
         info.get("Id") == identity
         and (_sha(guidance._text(info.get("Name"))) == reuse["title"]
-             if reuse else info.get("Name") == title)
+             if reuse else
+             _sha(guidance._text(info.get("Name"))) == correction["title"]
+             if correction else info.get("Name") == title)
         and info.get("Cwd") == place["cwd"]
         and info.get("Archived") is False
         and info.get("ParentAgentId") == owner,
@@ -711,6 +811,18 @@ def _inspect(
     rows = [direct._mapping(row) for row in timeline["items"]]
     rows = [row for row in rows if row.get("type") != "reasoning"]
     require(all(r.get("type") != "parent_input" for r in rows), "Unexpected input type.")
+    if correction:
+        start = next(
+            (
+                i for i, row in enumerate(rows)
+                if row.get("type") == "tool_call"
+                and row.get("name") == "agent_message"
+                and row.get("callId") == "paseo-agent-message:" + correction["message_id"]
+            ),
+            None,
+        )
+        require(start is not None, "Readiness message missing.")
+        rows = rows[start:]
     # Only a prospective watched placement can reserve a parent delivery.
     # Never infer a new reservation while reconciling work already sent.
     if (attempt.get("parent_probe") and "ready_id" not in attempt
@@ -1119,7 +1231,11 @@ def _closed_reply(
     # A lost send acknowledgment leaves no accepted_id. Reuse the CLI
     # correlation on a copy until the SDK proves the same committed turn.
     attempt = dict(state["attempts"][-1])
-    title = info["Name"] if "reuse" in attempt else fields["brief"].splitlines()[0]
+    title = (
+        info["Name"]
+        if "reuse" in attempt or "correction" in attempt
+        else fields["brief"].splitlines()[0]
+    )
     shadow = dict(state, attempts=[*state["attempts"][:-1], attempt])
     observed = _observe(shadow, info, rows, check, place, title, lambda: None)
     require(observed["status"] == "accepted", "Unconfirmed original input.")
@@ -1202,7 +1318,12 @@ def _supervise(
     attempt = _effective(state)
     goal = fields["goal_id"]
     recovery = state.get("recovery")
-    title = info["Name"] if "reuse" in attempt else fields["brief"].splitlines()[0]
+    brief_title = fields["brief"].splitlines()[0]
+    title = (
+        info["Name"]
+        if "reuse" in attempt or "correction" in attempt
+        else brief_title
+    )
     pending_until = None
     rechecked = None
     just_issued = False
@@ -1223,7 +1344,7 @@ def _supervise(
         nonlocal stopped
         authorize(observing=True)
         current, events = _inspect(place, attempt, labels, title, owner)
-        status = _turn_status(state, current, events, place, title, issuing=single)
+        status = _turn_status(state, current, events, place, brief_title, issuing=single)
         authorize(observing=True)
         if status in ("running", "idle"):
             return status
@@ -1554,7 +1675,11 @@ def _supervise(
             def recheck():
                 require(
                     {s["id"] for s in _native(goal)}
-                    == (failed if "reuse" in attempt else failed | {attempt["agent_id"]}),
+                    == (
+                        failed
+                        if "reuse" in attempt or "correction" in attempt
+                        else failed | {attempt["agent_id"]}
+                    ),
                     "Ambiguous operation.",
                 )
                 _vacant(
@@ -1563,6 +1688,7 @@ def _supervise(
                     failed,
                     ready=attempt["agent_id"],
                     expected=info["Status"],
+                    allow_correction="correction" in attempt,
                 )
                 latest, events = _inspect(place, attempt, labels, title, owner)
                 require(
@@ -2552,6 +2678,7 @@ def _dispatch(
     while True:
         failed = tuple(a["account"] for a in attempts if a.get("refusal_id"))
         placing = state.get("phase") in (None, "capacity")
+        allow_correction = False
         if observe and state.get("phase") == "capacity":
             return {**state, "status": "capacity"}
         if placing:
@@ -2562,6 +2689,16 @@ def _dispatch(
                 "Existing operation needs reconciliation.",
             )
             _checkout(place)
+            allow_correction = bool(
+                not attempts
+                and owner
+                and watch
+                and bind_review is None
+                and not state.get("review_required")
+                and not state.get("review_binding")
+                and state.get("watch_intent") == guidance._hash(watch)
+                and eligible()
+            )
             seat = _vacant(
                 place, role, {a["agent_id"] for a in attempts},
                 known=_last_seat(project, state) if not attempts and "seat_scope" in state else None,
@@ -2569,6 +2706,7 @@ def _dispatch(
                     not attempts and not owner and "seat_scope" in state and watch
                     and state.get("watch_intent") == guidance._hash(watch) and eligible()
                 ),
+                allow_correction=allow_correction,
             )
         else:
             attempt = _effective(state)
@@ -2641,6 +2779,8 @@ def _dispatch(
             if observe:
                 return {**state, "status": status}
             if status == "capacity":
+                if "correction" in attempt:
+                    raise DispatchError(_WORKER_LIMIT)
                 check_refusal(attempt)
                 attempt.update(agent_id=info["Id"], refusal_id=rows[0]["messageId"])
                 _save(project, goal, state, "capacity")
@@ -2681,16 +2821,51 @@ def _dispatch(
             if state.get("parent_delivery"):
                 attempt["parent_probe"] = True
             if seat:
-                reuse = _reuse(project, state, seat, pin)
-                attempt.update(reuse=reuse, agent_id=reuse["agent_id"])
-                current, events = _inspect(place, attempt, labels, title, owner)
-                _reuse_ready(current, events, attempt)
-                _same_checkout(place, reuse)
-                require(
-                    continuation.session(place, attempt, "idle", events[-1], events[0]["messageId"])
-                    == (reuse["anchor"]["session_sha256"], reuse["anchor"]["through"]),
-                    "Retained native session changed.",
-                )
+                if allow_correction:
+                    _settled(project, state, seat, pin, owner)
+                    current = direct._mapping(_paseo("inspect", seat["id"]))
+                    require(
+                        current.get("Id") == seat["id"]
+                        and current.get("Archived") is False
+                        and current.get("ParentAgentId") == owner
+                        and current.get("Cwd") == place["cwd"]
+                        and current.get("Status") == seat.get("status")
+                        and current.get("Status") in ("idle", "closed")
+                        and current.get("PendingPermissions") == []
+                        and all(
+                            current.get(key.title()) == attempt[key]
+                            for key in ("provider", "model", "mode")
+                        )
+                        and current.get("Thinking") == attempt["effort"]
+                        and isinstance(current.get("Name"), str)
+                        and bool(current["Name"].strip())
+                        and not (
+                            current.get("Status") == "closed"
+                            and seat.get("attentionReason") != "finished"
+                        ),
+                        _WORKER_FRESH,
+                    )
+                    attempt.update(
+                        correction=dict(
+                            labels=direct._mapping(seat.get("labels")),
+                            title=_sha(current["Name"]),
+                            message_id=str(uuid.uuid4()),
+                        ),
+                        agent_id=seat["id"],
+                    )
+                else:
+                    reuse = _reuse(project, state, seat, pin)
+                    attempt.update(reuse=reuse, agent_id=reuse["agent_id"])
+                    current, events = _inspect(place, attempt, labels, title, owner)
+                    _reuse_ready(current, events, attempt)
+                    _same_checkout(place, reuse)
+                    require(
+                        continuation.session(
+                            place, attempt, "idle", events[-1], events[0]["messageId"]
+                        )
+                        == (reuse["anchor"]["session_sha256"], reuse["anchor"]["through"]),
+                        "Retained native session changed.",
+                    )
             attempts.append(attempt)
         else:
             attempt = attempts[-1]
@@ -2718,7 +2893,37 @@ def _dispatch(
                 route_window = route["receipt"]["body"]["selected_validity"]
                 _deadline({"expires_at": route_window["valid_until"]})
             if "reuse" not in attempt:
-                _start(path, place, attempt, labels, title, check)
+                if "correction" in attempt:
+                    def ready_release():
+                        check_handoff(path, host, route)
+                        guard()
+                        check_inputs()
+                        _deadline(place)
+                        _checkout(place)
+                        candidate = _vacant(
+                            place,
+                            role,
+                            {a["agent_id"] for a in attempts if a is not attempt},
+                            allow_correction=True,
+                        )
+                        require(
+                            candidate is not None
+                            and candidate.get("id") == attempt["agent_id"],
+                            _WORKER_FRESH,
+                        )
+
+                    result = _send_ready(place, attempt, check, owner, ready_release)
+                    if result == {"withheld": True}:
+                        raise DispatchError(
+                            "The worker changed before the readiness message; nothing was "
+                            "sent. " + _WORKER_FRESH
+                        )
+                    try:
+                        _paseo("wait", attempt["agent_id"], "--timeout", "12")
+                    except direct.DirectRouteError:
+                        pass
+                else:
+                    _start(path, place, attempt, labels, title, check)
         info, rows = _inspect(place, attempt, labels, title, owner)
         while supervise and info.get("Status") == "running" and _wait_turn(info, place, attempt):
             if initiator is not None:
@@ -2728,12 +2933,20 @@ def _dispatch(
                    else _probe(info, rows, check))
         attempt["agent_id"] = info["Id"]
         if outcome == "capacity":
+            if "correction" in attempt:
+                raise DispatchError(_WORKER_LIMIT)
             check_refusal(attempt)
             attempt["refusal_id"] = rows[0]["messageId"]
             _save(project, goal, state, "capacity")
             continue
         _checkout(place)
-        _vacant(place, role, {a["agent_id"] for a in attempts[:-1]}, ready=info["Id"])
+        _vacant(
+            place,
+            role,
+            {a["agent_id"] for a in attempts[:-1]},
+            ready=info["Id"],
+            allow_correction="correction" in attempt,
+        )
         # Readiness may span a route validity window. Renew the same route,
         # never silently transfer a reservation to a different account.
         fresh = direct.resolve_direct(
@@ -2816,14 +3029,21 @@ def _dispatch(
                 _same_checkout(place, attempt["reuse"])
             expected = {a["agent_id"] for a in attempts}
             seats = _native(goal)
+            retained = "reuse" in attempt or "correction" in attempt
             require(
                 len(expected) == len(attempts)
-                and len(seats) == len(attempts) - int("reuse" in attempt)
+                and len(seats) == len(attempts) - int(retained)
                 and {s.get("id") for s in seats}
-                == (expected - {info["Id"]} if "reuse" in attempt else expected),
+                == (expected - {info["Id"]} if retained else expected),
                 "Ambiguous placement.",
             )
-            _vacant(place, role, expected - {info["Id"]}, ready=info["Id"])
+            _vacant(
+                place,
+                role,
+                expected - {info["Id"]},
+                ready=info["Id"],
+                allow_correction="correction" in attempt,
+            )
             latest, events = _inspect(place, attempt, labels, title, owner)
             require(
                 latest["placement_unchanged"]
@@ -2864,7 +3084,13 @@ def _dispatch(
                         require(owner and watch and bind_review is None,
                                 "Parent work requires the original watch.")
                     result = reply.send(
-                        state, attempt, place, title, rows[-1], guide["prompt"], release
+                        state,
+                        attempt,
+                        place,
+                        info["Name"] if "correction" in attempt else title,
+                        rows[-1],
+                        guide["prompt"],
+                        release,
                     )
                     # Only the native pre-call refusal can undo a release.
                     # Lost replies and process exits remain reserved.

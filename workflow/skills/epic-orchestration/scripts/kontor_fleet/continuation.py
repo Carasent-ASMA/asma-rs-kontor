@@ -539,9 +539,15 @@ try {
     if (!parent) return page;
     checkParent(page.agent);
     if (reuse || operation.step==="review" || operation.reviewId!==undefined) throw Error();
+    let raw=page.entries;
+    const start=raw.findIndex(e=>
+      e.item?.callId==="paseo-agent-message:"+parent.probe ||
+      (isInput(e) && e.item?.messageId===parent.probe));
+    if (start<0) throw Error();
+    if (start>0) raw=raw.slice(start);
     // Keep native turn and source ranges. A peer has no clientMessageId and
     // cannot establish a committed reply just by delivering a message.
-    const entries=page.entries.map(e=>{
+    const entries=raw.map(e=>{
       const i=e.item, m=i.agentMessage;
       if (m===undefined && i.name!=="agent_message" &&
           !i.callId?.startsWith("paseo-agent-message:")) return e;
@@ -556,7 +562,8 @@ try {
     const [probe,work]=entries.filter(isInput);
     if (probe?.item.type!=="parent_input" || probe.item.messageId!==parent.probe ||
         (work && (work.item.type!=="parent_input" || work.item.messageId!==parent.id))) throw Error();
-    return {...page,entries};
+    return {...page,entries,hasOlder:false,
+      window:{...page.window,minSeq:entries[0].seqStart}};
   }
 
   function sameSeat(a,agent,sid,settled) {
@@ -849,6 +856,88 @@ try {
           fs.writeSync(gate,"="+pluginHash(ack));
       }
     }
+  } else if (operation?.step==="ready") {
+    const fs=await import("node:fs");
+    function gate(signal) {
+      const response=Buffer.alloc(1);
+      if (fs.writeSync(operation.gate,signal)!==1 ||
+          fs.readSync(operation.gate,response)!==1 || response.toString()!=="!") throw Error();
+    }
+    const {owner, titleHash, labels, text, messageId, source, workspace, cwd} = operation;
+    const named=s=>typeof s==="string" && !!s.trim();
+    const settled=a=>a?.status==="idle" || (a?.status==="closed" &&
+      a.attentionReason==="finished" && !a.providerUnavailable);
+    const matches=a=>named(id) && a?.id===id && !a.archivedAt && !a.internal &&
+      settled(a) && !a.lastError && !a.providerUnavailable &&
+      !a.activeTurn && !a.nextTurnPending && a.waitingOn===0 &&
+      Array.isArray(a.pendingPermissions) && a.pendingPermissions.length===0 &&
+      (a.backgroundWork?.runningCount ?? a.backgroundWork?.count ?? 0)===0 &&
+      named(a.provider) && named(a.model) && a.provider===source.provider &&
+      a.model===source.model && a.currentModeId===source.mode &&
+      (a.effectiveThinkingOptionId??a.thinkingOptionId??null)===source.effort &&
+      a.workspaceId===workspace && a.cwd===cwd &&
+      (a.parentAgentId==null || a.parentAgentId===owner) &&
+      a.persistence?.provider===a.provider && a.persistence?.sessionId===a.runtimeInfo?.sessionId &&
+      named(a.runtimeInfo?.sessionId) && a.runtimeInfo?.provider===a.provider &&
+      a.runtimeInfo?.model===a.model &&
+      Object.entries(labels).every(([k,v])=>a.labels?.[k]===v) &&
+      process.env.PASEO_AGENT_ID===owner;
+    async function inspectReady() {
+      if (!named(id) || !named(owner) || !named(text) || !named(titleHash) ||
+          !/^[a-f0-9]{64}$/.test(titleHash) || !labels || typeof labels!=="object" ||
+          Array.isArray(labels) || !Object.values(labels).every(named) ||
+          !named(messageId) ||
+          !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(messageId) ||
+          !source || !Number.isFinite(operation.expiry) ||
+          typeof client.sendAgentMessage!=="function") return null;
+      const page=await client.fetchAgentTimeline(id,{direction:"tail",limit:1000,
+        projection:"projected",timeout:5000});
+      const seat=(await client.fetchAgent({agentId:id,timeout:5000}))?.agent;
+      const now=await readDaemonInstance(home);
+      if (!now || !isSameDaemonInstance(instance,now) || page.agentId!==id ||
+          page.projection!=="projected" || page.direction!=="tail" || page.error!==null ||
+          [page.gap,page.reset,page.staleCursor,page.hasOlder,page.hasNewer].some(v=>v!==false) ||
+          !Array.isArray(page.retirements) || page.retirements.length ||
+          !Array.isArray(page.entries) || !matches(seat) || !matches(page.agent) ||
+          hash(seat?.title??"")!==titleHash || hash(page.agent?.title??"")!==titleHash ||
+          seat?.updatedAt!==page.agent?.updatedAt || seat?.status!==page.agent?.status ||
+          (seat?.attentionReason??null)!==(page.agent?.attentionReason??null) ||
+          seat?.labels?.["paseo.parent-agent-id"]!==owner ||
+          (Object.hasOwn(seat?.labels??{},"paseo.parent-server-id") &&
+           seat.labels["paseo.parent-server-id"]!==instance.serverId)) return null;
+      if (page.entries.length) {
+        if (!page.window || page.window.minSeq!==page.entries[0].seqStart ||
+            page.window.maxSeq!==page.entries.at(-1).seqEnd ||
+            page.window.nextSeq!==page.window.maxSeq+1) return null;
+      } else if (!page.window || page.window.minSeq!==0 || page.window.maxSeq!==0 ||
+                 page.window.nextSeq!==1) return null;
+      if (page.entries.some(e=>{
+          const i=e.item;
+          return i?.messageId===messageId || i?.clientMessageId===messageId ||
+            i?.callId==="paseo-agent-message:"+messageId;
+        })) return null;
+      const inbox=await client.listAgentQueue(id,{timeout:5000});
+      if (!inbox || inbox.held!==false || !Array.isArray(inbox.items) || inbox.items.length)
+        return null;
+      return pluginHash([instance.serverId,page.epoch,page.activeSegmentStartSeq,page.window,
+        seat,page.entries,inbox]);
+    }
+    const initial=await inspectReady().catch(()=>null);
+    if (!initial) throw Error();
+    gate("?");
+    let ready=false;
+    try {
+      const fresh=await inspectReady();
+      ready=fresh===initial;
+    } catch {}
+    if (ready) gate("+");
+    if (!ready || Date.now()>=operation.expiry) {
+      fs.writeSync(operation.gate,"-");
+      throw Error();
+    }
+    const sourceAgentId=process.env.PASEO_AGENT_ID?.trim() || undefined;
+    await client.sendAgentMessage(id,text,{messageId,activeTurnBehavior:"queue",sourceAgentId});
+    console.log(JSON.stringify({messageId}));
   } else if (operation?.step==="terminal") {
     // A bounded foreground wait. The stream carries the outcome. A second
     // read must find its newly saved metrics on the exact assistant row.

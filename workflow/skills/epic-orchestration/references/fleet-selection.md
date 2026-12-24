@@ -137,6 +137,11 @@ reconciliation. Never create a replacement to evade that check. Existing
 assignments without a recorded seat scope and separately bound formal
 reviews retain their original procedures.
 
+Send a correction with `fleet dispatch` to the same worker: new goal ID,
+current commit, the findings in the brief. First record the result of the
+job that holds the workspace. Use a chat message only for a hint while the
+job is open. A new goal does not reset a rejection counter.
+
 ```sh
 {{ project.cli.command }} fleet dispatch --binding-key KEY --host-file HOST \
   --assignment assignment.json --placement placement.json
