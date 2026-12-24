@@ -7,7 +7,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-fn command() -> Command {
+fn base_command() -> Command {
     let mut command = Command::new("git");
     // A caller's inherited Git context must not redirect this selected
     // workspace to another repository, index or object store.
@@ -17,10 +17,40 @@ fn command() -> Command {
         }
     }
     command
-        .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_NO_LAZY_FETCH", "1")
         .stdin(Stdio::null());
+    command
+}
+
+fn command() -> Command {
+    let mut command = base_command();
+    command.env("GIT_OPTIONAL_LOCKS", "0");
+    command
+}
+
+/// A read-only Git command in one worktree that cannot refresh the index,
+/// recurse into submodules or follow the caller's Git environment.
+pub(crate) fn read_only(cwd: &Path) -> Command {
+    let mut command = command();
+    command
+        .arg("-C")
+        .arg(cwd)
+        .args(["-c", "submodule.recurse=false"])
+        .args(["-c", "fetch.recurseSubmodules=false"]);
+    command
+}
+
+/// A Git command in one worktree that may change refs, the index or files.
+/// Submodule recursion stays off so a chosen repository is the only one
+/// changed by its own command.
+pub(crate) fn write(cwd: &Path) -> Command {
+    let mut command = base_command();
+    command
+        .arg("-C")
+        .arg(cwd)
+        .args(["-c", "submodule.recurse=false"])
+        .args(["-c", "fetch.recurseSubmodules=false"]);
     command
 }
 

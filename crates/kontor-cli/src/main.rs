@@ -33,6 +33,9 @@ fn main() -> std::process::ExitCode {
     // Handle it before building a runtime, parsing arguments or touching any
     // local or realm state. Only Kontor's own variable selects completion, so
     // another program's COMPLETE variable cannot replace a normal command.
+    if std::env::var_os(KONTOR_COMPLETE).is_some() {
+        git::capture_completion_context();
+    }
     CompleteEnv::with_factory(commands::build)
         .var(KONTOR_COMPLETE)
         .complete();
