@@ -46,6 +46,8 @@ pub struct Suggestion {
     pub line: u32,
     /// The suggestion.
     pub text: String,
+    /// The worst that follows when nobody acts on it.
+    pub harm: Harm,
 }
 
 /// The harm of a problem, or of a bad answer to a question, worst first.
@@ -131,6 +133,37 @@ pub struct Report {
 }
 
 impl Report {
+    /// The harm decides where an entry belongs, not the list the reviewer put it
+    /// in. A suggestion about a leak or lost data is a question, and a question
+    /// without harm is a suggestion.
+    fn sort_by_harm(&mut self) {
+        let (grave, small): (Vec<_>, Vec<_>) = std::mem::take(&mut self.suggestions)
+            .into_iter()
+            .partition(|s| s.harm.is_grave());
+        let (real, harmless): (Vec<_>, Vec<_>) = std::mem::take(&mut self.questions)
+            .into_iter()
+            .partition(|q| q.harm != Harm::None);
+        self.questions = real;
+        self.questions.extend(grave.into_iter().map(|s| Question {
+            ask: match s.harm {
+                Harm::Leak => Specialist::Security,
+                _ => Specialist::Database,
+            },
+            file: s.file,
+            line: s.line,
+            question: s.text,
+            harm: s.harm,
+        }));
+        self.suggestions = small;
+        self.suggestions
+            .extend(harmless.into_iter().map(|q| Suggestion {
+                file: q.file,
+                line: q.line,
+                text: q.question,
+                harm: q.harm,
+            }));
+    }
+
     /// Find and check the report in a reviewer's last message.
     ///
     /// `asked` is how many questions a specialist was given, and `None` for the
@@ -173,8 +206,9 @@ impl Report {
             ));
         }
         // From the text, because the object above already lost what is given twice.
-        let report: Self = serde_json::from_str(raw)
+        let mut report: Self = serde_json::from_str(raw)
             .map_err(|e| format!("the JSON object has the wrong form: {e}"))?;
+        report.sort_by_harm();
         let mut unread = report.unread.clone();
         unread.retain(|path| !unreadable.contains(&path.as_str()));
         if !unread.is_empty() {
@@ -318,6 +352,7 @@ pub fn decide(
                 file: f.file.clone(),
                 line: f.line,
                 text: format!("{} {}", f.problem, f.failure),
+                harm: f.harm,
             };
             (seat.to_owned(), suggestion)
         }));
@@ -335,22 +370,10 @@ pub fn decide(
             Err(_) => missing.push(consultation.specialist.seat()),
         }
     }
-    let own = consultations.iter().flat_map(|c| {
-        let questions = c.report.iter().flat_map(|report| &report.questions);
-        questions.map(|q| (c.specialist.seat(), q))
-    });
-    for (seat, question) in own.chain(checker.questions.iter().map(|q| (CHECKER, q))) {
-        if question.harm == Harm::None {
-            suggestions.push((
-                seat.to_owned(),
-                Suggestion {
-                    file: question.file.clone(),
-                    line: question.line,
-                    text: question.question.clone(),
-                },
-            ));
-            continue;
-        }
+    let own = consultations
+        .iter()
+        .flat_map(|c| c.report.iter().flat_map(|report| &report.questions));
+    for question in own.chain(&checker.questions) {
         let answer = consultations.iter().find_map(|consultation| {
             let number = consultation.questions.iter().position(|q| q == question)? + 1;
             let report = consultation.report.as_ref().ok()?;
@@ -582,9 +605,44 @@ mod tests {
         ] {
             assert!(asks(&good.replace(part, other)).is_err(), "{part} {other}");
         }
-        // The harm would be lost with the list it does not belong to.
-        let remark = r#""suggestions": [{"file":"a","line":1,"text":"t","harm":"leak"}]"#;
-        assert!(Report::read(&EMPTY.replace("\"suggestions\": []", remark), None, &[]).is_err());
+    }
+
+    #[test]
+    fn the_harm_decides_the_list() {
+        let read = |list: &str, entry: &str| {
+            let text = EMPTY.replace(
+                &format!("\"{list}\": []"),
+                &format!("\"{list}\": [{entry}]"),
+            );
+            Report::read(&text, None, &[])
+        };
+        let remark = r#"{"file":"a","line":7,"text":"t","harm":"leak"}"#;
+        for (harm, ask) in [
+            ("leak", Specialist::Security),
+            ("data", Specialist::Database),
+        ] {
+            let report = read("suggestions", &remark.replace("leak", harm)).unwrap();
+            assert!(report.suggestions.is_empty());
+            let q = &report.questions[0];
+            assert_eq!(
+                (q.file.as_str(), q.line, q.question.as_str()),
+                ("a", 7, "t")
+            );
+            assert_eq!(q.ask, ask);
+            // It calls the specialist, and stays open when nobody settles it.
+            assert_eq!(specialists(&[], &report.questions, 2).0, vec![ask]);
+            assert_eq!(decide(&report, &[]).open_questions.len(), 1);
+        }
+        for harm in ["user_error", "broken_service", "none"] {
+            let report = read("suggestions", &remark.replace("leak", harm)).unwrap();
+            assert_eq!((report.suggestions.len(), report.questions.len()), (1, 0));
+        }
+        let harmless = r#"{"file":"a","line":1,"question":"q","harm":"none","ask":"security"}"#;
+        let report = read("questions", harmless).unwrap();
+        assert_eq!((report.suggestions.len(), report.questions.len()), (1, 0));
+        // A remark without a harm, or a grave one without words, is sent back.
+        assert!(read("suggestions", &remark.replace(",\"harm\":\"leak\"", "")).is_err());
+        assert!(read("suggestions", &remark.replace("\"t\"", "\" \"")).is_err());
     }
 
     #[test]
@@ -625,17 +683,15 @@ mod tests {
                 (Mark::Passed, 1)
             );
         }
-        // Neither is a specialist's own question, and it keeps its name.
-        let small = question("b", Harm::None, Specialist::Security);
+        // Neither is a specialist's own question.
         let q = question("a", Harm::Leak, Specialist::Security);
         let doubt = Consultation {
             specialist: q.ask,
             questions: vec![],
-            report: Ok(report(vec![], vec![q, small], vec![])),
+            report: Ok(report(vec![], vec![q], vec![])),
         };
         let outcome = decide(&report(vec![], vec![], vec![]), &[doubt]);
         assert_eq!(outcome.open_questions.len(), 1);
-        assert_eq!(outcome.suggestions[0].0, "REV SEC");
     }
 
     #[test]

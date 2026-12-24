@@ -20,7 +20,7 @@ A leak or lost data stops the merge even when it is rare. Everything else stops 
 
 `questions`: you see how real harm could follow from your subject, but these files do not settle it. Do not turn it into a suggestion because you are unsure. Give the `harm` in the same words, and in `ask` who can settle it: `security`, `database` or `contracts`.
 
-`suggestions`: everything else that is worth the author's time. Leave out trivia.
+`suggestions`: everything else that is worth the author's time. Leave out trivia. Give each one a `harm` in the same five words: the worst that can follow when nobody acts on it, also when that is unlikely. Here too, take the first that fits. `none` is right for style, naming, missing tests and clean code.
 
 `answers`: one answer for each numbered question, with `verdict` and `proof`. `proof` names the files and lines that show it.
 - `problem`: the feared harm can really happen, even if rarely. `proof` also says how. Do not repeat it in `blocking`. If you find another problem on the way, put that in `blocking`.
@@ -31,4 +31,4 @@ List every changed file you did not read in `unread`. Generated files and lock f
 
 When you are done, answer with one JSON object and nothing else. File paths are relative to `code/`, without `code/` in front. Empty lists are a good answer when the change is fine.
 
-{"blocking": [{"file": "", "line": 0, "problem": "", "failure": "", "harm": "user_error", "normal_use": true}], "questions": [{"file": "", "line": 0, "question": "", "harm": "leak", "ask": "security"}], "answers": [{"question": 1, "verdict": "no_problem", "proof": ""}], "suggestions": [{"file": "", "line": 0, "text": ""}], "unread": []}
+{"blocking": [{"file": "", "line": 0, "problem": "", "failure": "", "harm": "user_error", "normal_use": true}], "questions": [{"file": "", "line": 0, "question": "", "harm": "leak", "ask": "security"}], "answers": [{"question": 1, "verdict": "no_problem", "proof": ""}], "suggestions": [{"file": "", "line": 0, "text": "", "harm": "none"}], "unread": []}
