@@ -16,6 +16,12 @@ use crate::output::{self, ExitClass};
 
 const ENTRY: &str = "orchestration/orchestration.yml";
 const COMPLETE_VAR: &str = "COMPLETE";
+const ALIAS_MARKER: &str = "kontor-shell-init-alias";
+const ZSH_COMPINIT_GUARD: &str = "\
+if ! (( $+functions[compdef] )); then
+    autoload -Uz compinit && compinit -i
+fi
+";
 
 /// Render the requested shell setup, or write one diagnostic and no shell code.
 pub(super) fn run(_tool: &'static ToolSpec, arguments: &Value) -> ExitClass {
@@ -48,8 +54,17 @@ fn render(arguments: &Value) -> Result<String, &'static str> {
     let mut code = Vec::new();
     match shell {
         "zsh" => {
-            Zsh.write_registration(COMPLETE_VAR, "kontor", "kontor", &completer, &mut code)
-                .map_err(|_| "shell completion registration could not be rendered")?;
+            let mut registration = Vec::new();
+            Zsh.write_registration(
+                COMPLETE_VAR,
+                "kontor",
+                "kontor",
+                &completer,
+                &mut registration,
+            )
+            .map_err(|_| "shell completion registration could not be rendered")?;
+            code.extend_from_slice(ZSH_COMPINIT_GUARD.as_bytes());
+            code.extend_from_slice(&registration);
             if let Some(alias) = alias {
                 append_zsh_alias(&mut code, &alias)?;
             }
@@ -79,7 +94,7 @@ fn append_zsh_alias(code: &mut Vec<u8>, alias: &str) -> Result<(), &'static str>
         .ok_or("shell completion registration could not be rendered")?;
     write!(
         code,
-        "\nif (( $+functions[{alias}] || $+aliases[{alias}] )); then\n    print -ru2 -- 'kontor: alias {alias} is already defined; left unchanged'\nelse\n    function {alias} {{\n        command kontor \"$@\"\n    }}\n    compdef {function} {alias}\nfi\n"
+        "\nif (( $+aliases[{alias}] )); then\n    print -ru2 -- 'kontor: alias {alias} is already defined; left unchanged'\nelif (( $+functions[{alias}] )) && [[ $functions[{alias}] != *{ALIAS_MARKER}* ]]; then\n    print -ru2 -- 'kontor: alias {alias} is already defined; left unchanged'\nelse\n    function {alias} {{\n        : {ALIAS_MARKER}\n        command kontor \"$@\"\n    }}\n    compdef {function} {alias}\nfi\n"
     )
     .map_err(|_| "shell completion registration could not be rendered")?;
     Ok(())
@@ -94,7 +109,16 @@ fn append_fish_alias(code: &mut Vec<u8>, alias: &str, completer: &str) -> Result
     let registration = registration.trim_end_matches('\n');
     write!(
         code,
-        "\nif functions -q {alias}\n    echo 'kontor: alias {alias} is already defined; left unchanged' >&2\nelse\n    function {alias}\n        command kontor $argv\n    end\n"
+        "\nif functions -q {alias}\n    if functions {alias} | string match -q -- '*{ALIAS_MARKER}*'\n        function {alias}\n            : {ALIAS_MARKER}\n            command kontor $argv\n        end\n"
+    )
+    .map_err(|_| "shell completion registration could not be rendered")?;
+    for line in registration.lines() {
+        writeln!(code, "        {line}")
+            .map_err(|_| "shell completion registration could not be rendered")?;
+    }
+    writeln!(
+        code,
+        "    else\n        echo 'kontor: alias {alias} is already defined; left unchanged' >&2\n    end\nelse\n    function {alias}\n        : {ALIAS_MARKER}\n        command kontor $argv\n    end"
     )
     .map_err(|_| "shell completion registration could not be rendered")?;
     for line in registration.lines() {
@@ -150,20 +174,9 @@ fn read_alias(root: &Path) -> Result<Option<String>, &'static str> {
             .as_mapping()
             .ok_or("invalid project configuration")?,
     };
-    let Some(cli) = project.get("cli") else {
+    let Some(cli) = project.get("cli").and_then(Yaml::as_mapping) else {
         return Ok(None);
     };
-    let cli = cli
-        .as_mapping()
-        .ok_or("invalid project.cli configuration")?;
-    for key in cli.keys() {
-        if !matches!(
-            key.as_str(),
-            Some("command" | "verbs" | "operations" | "alias")
-        ) {
-            return Err("unknown project.cli field");
-        }
-    }
     let Some(alias) = cli.get("alias") else {
         return Ok(None);
     };
@@ -177,7 +190,7 @@ fn read_alias(root: &Path) -> Result<Option<String>, &'static str> {
 }
 
 /// One lowercase, shell-safe alias name; `kontor` is the binary itself.
-pub(in crate::local) fn valid_alias(alias: &str) -> bool {
+fn valid_alias(alias: &str) -> bool {
     let bytes = alias.as_bytes();
     !bytes.is_empty()
         && bytes.len() <= 32

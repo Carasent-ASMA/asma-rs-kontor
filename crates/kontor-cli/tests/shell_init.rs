@@ -118,6 +118,8 @@ fn shell_init_prints_plain_code_and_refuses_bad_setup_without_stdout() {
         assert!(!code.contains("\"tool\""));
         assert!(!code.contains("already defined"));
         if shell == "zsh" {
+            assert!(code.starts_with("if ! (( $+functions[compdef] )); then\n"));
+            assert!(code.contains("autoload -Uz compinit && compinit -i"));
             assert!(code.contains("_clap_dynamic_completer_kontor"));
             assert!(code.contains("compdef _clap_dynamic_completer_kontor kontor"));
         } else {
@@ -144,6 +146,7 @@ fn shell_init_prints_plain_code_and_refuses_bad_setup_without_stdout() {
         let code = String::from_utf8(output.stdout).unwrap();
         assert!(code.contains("example-cli"));
         assert!(code.contains("already defined"));
+        assert!(code.contains(": kontor-shell-init-alias"));
         if shell == "zsh" {
             assert!(code.contains("compdef _clap_dynamic_completer_kontor example-cli"));
             assert!(code.contains("command kontor \"$@\""));
@@ -208,12 +211,6 @@ fn shell_init_prints_plain_code_and_refuses_bad_setup_without_stdout() {
             );
         }
     }
-    let unknown = config_yaml(None, Some(("unknown-field", "true")));
-    let output = shell_init("zsh", Some(unknown.path()), None);
-    assert_ne!(output.status.code(), Some(0));
-    assert!(output.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("unknown project.cli field"));
-
     for (shell, missing, expected) in [
         (
             "zsh",
@@ -262,6 +259,33 @@ fn shell_init_prints_plain_code_and_refuses_bad_setup_without_stdout() {
         assert_ne!(output.status.code(), Some(0), "{arguments:?}");
         assert!(output.stdout.is_empty(), "{arguments:?}");
         assert!(!output.stderr.is_empty(), "{arguments:?}");
+    }
+}
+
+#[test]
+fn unknown_project_cli_keys_do_not_change_shell_init_output() {
+    for shell in ["zsh", "fish"] {
+        let plain = config_yaml(None, None);
+        let plain_extra = config_yaml(None, Some(("future-key", "{enabled: true}")));
+        let plain_out = shell_init(shell, Some(plain.path()), None);
+        let extra_out = shell_init(shell, Some(plain_extra.path()), None);
+        assert_eq!(plain_out.status.code(), Some(0));
+        assert_eq!(extra_out.status.code(), Some(0));
+        assert!(extra_out.stderr.is_empty());
+        assert_eq!(plain_out.stdout, extra_out.stdout, "{shell}: no alias");
+
+        let aliased = config_yaml(Some("demo"), None);
+        let aliased_extra = config_yaml(Some("demo"), Some(("future-key", "{enabled: true}")));
+        let aliased_out = shell_init(shell, Some(aliased.path()), None);
+        let aliased_extra_out = shell_init(shell, Some(aliased_extra.path()), None);
+        assert_eq!(aliased_out.status.code(), Some(0));
+        assert_eq!(aliased_extra_out.status.code(), Some(0));
+        assert!(aliased_extra_out.stderr.is_empty());
+        assert_eq!(
+            aliased_out.stdout, aliased_extra_out.stdout,
+            "{shell}: alias"
+        );
+        assert!(String::from_utf8_lossy(&aliased_out.stdout).contains("demo"));
     }
 }
 
@@ -356,6 +380,15 @@ fn run_script(shell: &Path, script: &str) -> Output {
     }
 }
 
+fn run_zsh_with_home(zsh: &Path, script: &str, home: &Path) -> Output {
+    Command::new(zsh)
+        .args(["-f", "-c", script])
+        .env("HOME", home)
+        .env_remove("ZDOTDIR")
+        .output()
+        .unwrap()
+}
+
 #[test]
 fn real_fish_process_completes_command_option_alias_and_values() {
     let Some(fish) = shell_path("fish") else {
@@ -443,6 +476,140 @@ fn real_zsh_process_completes_command_option_alias_and_values() {
     let (demo, kontor) = map.split_once('|').unwrap();
     assert_eq!(demo, kontor, "{map}");
     assert_eq!(kontor, "_clap_dynamic_completer_kontor");
+}
+
+#[test]
+fn second_load_is_silent_and_refreshes_own_alias_in_real_shells() {
+    let folder = config_yaml(Some("demo"), None);
+    let temp = tempfile::tempdir().unwrap();
+
+    if let Some(zsh) = shell_path("zsh") {
+        let init = write_init("zsh", folder.path(), temp.path());
+        let dump = temp.path().join("zcompdump-reload");
+        let script = format!(
+            "autoload -Uz compinit\ncompinit -u -d '{}'\nsource '{}'\n\
+             function demo {{\n    : kontor-shell-init-alias\n    print STALE\n}}\n\
+             source '{}'\n\
+             print -r -- '===DEF==='; typeset -f demo\n\
+             print -r -- '===COMP==='; print -r -- \"${{_comps[demo]:-none}}\"",
+            dump.display(),
+            init.display(),
+            init.display()
+        );
+        let output = run_script(&zsh, &script);
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            output.stderr.is_empty(),
+            "zsh second load wrote stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let definition = stdout.split("===DEF===").nth(1).unwrap();
+        assert!(definition.contains("command kontor \"$@\""), "{stdout}");
+        assert!(!definition.contains("STALE"), "{definition}");
+        assert!(
+            stdout.contains("===COMP===\n_clap_dynamic_completer_kontor"),
+            "{stdout}"
+        );
+    } else {
+        eprintln!("SKIPPED: zsh is not installed; real zsh reload test was not run");
+    }
+
+    if let Some(fish) = shell_path("fish") {
+        let init = write_init("fish", folder.path(), temp.path());
+        let script = format!(
+            "source '{}'\nfunction demo\n    : kontor-shell-init-alias\n    echo STALE\nend\n\
+             source '{}'\n\
+             echo ===DEF===; functions demo\n\
+             echo ===COMP===; complete -C 'demo shell-'",
+            init.display(),
+            init.display()
+        );
+        let output = run_script(&fish, &script);
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            output.stderr.is_empty(),
+            "fish second load wrote stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let definition = stdout
+            .split("===DEF===")
+            .nth(1)
+            .unwrap()
+            .split("===COMP===")
+            .next()
+            .unwrap();
+        assert!(definition.contains("command kontor $argv"), "{stdout}");
+        assert!(!definition.contains("STALE"), "{definition}");
+        let completion = stdout.split("===COMP===").nth(1).unwrap();
+        assert!(completion.contains("shell-init"), "{completion}");
+    } else {
+        eprintln!("SKIPPED: fish is not installed; real fish reload test was not run");
+    }
+}
+
+#[test]
+fn real_zsh_process_without_compinit_starts_completion_and_stays_quiet() {
+    let Some(zsh) = shell_path("zsh") else {
+        eprintln!("SKIPPED: zsh is not installed; real zsh no-compinit test was not run");
+        return;
+    };
+    let folder = config_yaml(Some("demo"), None);
+    let temp = tempfile::tempdir().unwrap();
+    let init = write_init("zsh", folder.path(), temp.path());
+    let home = temp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let script = format!(
+        "source '{}'\n\
+         print -r -- \"===COMPDEF===${{+functions[compdef]}}\"\n\
+         _describe() {{ local _name=\"$3\"; local -a _a; _a=(\"${{(@P)_name}}\"); print -rl -- \"${{_a[@]}}\"; }}\n\
+         _complete() {{ local _cmd=\"$1\"; shift; local _fn=\"${{_comps[$_cmd]}}\"; [[ -n $_fn ]] || return 1; words=(\"$_cmd\" \"$@\"); CURRENT=${{#words}}; $_fn }}\n\
+         print -r -- '===COMMAND==='; _complete kontor shell-\n\
+         print -r -- '===ALIAS==='; _complete demo shell-\n",
+        init.display()
+    );
+    let output = run_zsh_with_home(&zsh, &script, &home);
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        output.stderr.is_empty(),
+        "zsh without compinit wrote stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("===COMPDEF===1"), "{stdout}");
+    let command = stdout
+        .split("===COMMAND===")
+        .nth(1)
+        .unwrap()
+        .split("===")
+        .next()
+        .unwrap();
+    assert!(command.contains("shell-init"), "{command}");
+    let alias = stdout
+        .split("===ALIAS===")
+        .nth(1)
+        .unwrap()
+        .split("===")
+        .next()
+        .unwrap();
+    assert!(alias.contains("shell-init"), "{alias}");
+
+    let existing = format!(
+        "function compdef {{ :; }}\nfunction compinit {{ print -r -- COMPINIT_CALLED }}\n\
+         source '{}'\nprint -r -- '===OK==='\n",
+        init.display()
+    );
+    let output = run_script(&zsh, &existing);
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        output.stderr.is_empty(),
+        "zsh with existing compdef wrote stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(!stdout.contains("COMPINIT_CALLED"), "{stdout}");
+    assert!(stdout.contains("===OK==="), "{stdout}");
 }
 
 #[test]

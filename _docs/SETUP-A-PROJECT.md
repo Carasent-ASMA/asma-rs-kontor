@@ -723,7 +723,7 @@ workflow: kontor
 the installed binary for candidates each time, so commands and options follow
 the binary without a second list. Add one line to the shell startup file:
 
-- zsh (`~/.zshrc`, after completion is initialized):
+- zsh (`~/.zshrc`; the line starts completion itself when `compdef` is missing):
 
   ```sh
   source <(kontor shell-init --shell zsh)
@@ -738,11 +738,14 @@ the binary without a second list. Add one line to the shell startup file:
 The selected configuration comes from `--config-dir` or
 `KONTOR_CONFIG_DIR` (the flag wins when both are set). Without a selected
 folder, or when `project.cli.alias` is unset, the command still prints completion
-and emits no alias. `project.cli.alias` accepts only
-`^[a-z][a-z0-9-]{0,31}$` and refuses `kontor`; a refused value prints no shell
-code and exits nonzero. An alias is installed only when no function or alias
-with that name already exists; an existing definition is left unchanged with a
-warning on standard error. An older daemon may refuse `project.cli.alias`.
+and emits no alias; other `project.cli` keys are ignored. `project.cli.alias`
+accepts only `^[a-z][a-z0-9-]{0,31}$` and refuses `kontor`; a refused value
+prints no shell code and exits nonzero. The zsh output runs `autoload -Uz
+compinit && compinit -i` only when `compdef` is missing and does not
+reinitialize an existing completion setup. Loading the output again refreshes
+the generated alias silently. A function or alias defined by the user is left
+unchanged with a warning on standard error. An older daemon ignores the setting,
+and an older `kontor` has no `shell-init`.
 
 ## Pack source
 

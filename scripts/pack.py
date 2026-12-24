@@ -125,46 +125,7 @@ NESTED_REQUIRED = {
     "merge_authority": ("role", "policy"),
     "capacity": ("max_delivery_seats", "max_parallel_tasks", "start_admission"),
 }
-CLI_KEYS = {"command", "verbs", "operations", "alias"}
 CLI_ALIAS_RE = re.compile(r"^[a-z][a-z0-9-]{0,31}\Z")
-
-
-def _cli_refusals(orchestration: Path, cli: object) -> None:
-    if not isinstance(cli, dict):
-        raise PackError(f"{orchestration}: project.cli must be a mapping")
-    unknown = sorted(set(cli) - CLI_KEYS)
-    if unknown:
-        raise PackError(f"{orchestration}: unknown project.cli key {unknown[0]}")
-    command = cli.get("command")
-    if not isinstance(command, str) or not command.strip():
-        raise PackError(f"{orchestration}: project.cli.command is non-empty text")
-    verbs = cli.get("verbs")
-    if (
-        not isinstance(verbs, list)
-        or not verbs
-        or any(not isinstance(value, str) or not value.strip() for value in verbs)
-    ):
-        raise PackError(f"{orchestration}: project.cli.verbs is a non-empty list of names")
-    operations = cli.get("operations")
-    if operations is not None and (
-        not isinstance(operations, dict)
-        or set(operations) != {"git-task-integrate"}
-        or operations["git-task-integrate"] != "kontor"
-    ):
-        raise PackError(
-            f"{orchestration}: project.cli.operations may delegate only git-task-integrate to kontor"
-        )
-    if "alias" in cli:
-        alias = cli["alias"]
-        if (
-            not isinstance(alias, str)
-            or alias == "kontor"
-            or not CLI_ALIAS_RE.fullmatch(alias)
-        ):
-            raise PackError(
-                f"{orchestration}: project.cli.alias must match "
-                "^[a-z][a-z0-9-]{0,31}$ and must not be kontor"
-            )
 
 
 def _file_refusals(path: str, content: bytes):
@@ -674,7 +635,18 @@ def load_config(folder: Path) -> Config:
                 f"{orchestration}: project.{name} is missing {', '.join(missing)}"
             )
 
-    _cli_refusals(orchestration, project.get("cli"))
+    cli = project.get("cli")
+    if isinstance(cli, dict) and "alias" in cli:
+        alias = cli["alias"]
+        if (
+            not isinstance(alias, str)
+            or alias == "kontor"
+            or not CLI_ALIAS_RE.fullmatch(alias)
+        ):
+            raise PackError(
+                f"{orchestration}: project.cli.alias must match "
+                "^[a-z][a-z0-9-]{0,31}$ and must not be kontor"
+            )
 
     key = project.get("key")
     tracker = project["tracker"]

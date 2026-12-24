@@ -251,7 +251,6 @@ pub fn resolve_bundle(
         return Err(invalid(O04));
     }
     crate::project_branch::parse(sources.orchestration).map_err(invalid)?;
-    crate::project_cli::validate(sources.orchestration).map_err(invalid)?;
     let publication_policy =
         crate::project_policy::parse(sources.orchestration).map_err(invalid)?;
     let selector: OrchestrationSource =
@@ -564,48 +563,6 @@ mod tests {
         assert_eq!(
             refused(resolve_bundle(&source.sources(), &source.catalog, &domain)),
             "invalid project.consultation_layout"
-        );
-    }
-
-    #[test]
-    fn a_cli_alias_is_accepted_by_the_bundle_reader_and_unknown_cli_fields_refuse() {
-        let mut source = authoring();
-        source.orchestration = edited(&source.orchestration, |value| {
-            value["project"] = serde_yaml_ng::from_str(
-                "cli:\n  command: example\n  verbs: [git]\n  alias: example-cli\n",
-            )
-            .unwrap();
-        });
-        let domain = kontor_profiles::bundled_operational_domain().unwrap();
-        resolve_bundle(&source.sources(), &source.catalog, &domain)
-            .expect("the optional cli alias resolves in a bundle");
-        let unknown = edited(&source.orchestration, |value| {
-            value["project"]["cli"]["unknown-canary"] = true.into();
-        });
-        assert_eq!(
-            refused(resolve_bundle(
-                &BundleSources {
-                    orchestration: &unknown,
-                    ..source.sources()
-                },
-                &source.catalog,
-                &domain,
-            )),
-            "unknown project.cli field"
-        );
-        let unsafe_alias = edited(&source.orchestration, |value| {
-            value["project"]["cli"]["alias"] = "kontor".into();
-        });
-        assert_eq!(
-            refused(resolve_bundle(
-                &BundleSources {
-                    orchestration: &unsafe_alias,
-                    ..source.sources()
-                },
-                &source.catalog,
-                &domain,
-            )),
-            "invalid project.cli.alias"
         );
     }
 

@@ -37,39 +37,6 @@ fn selection_is_explicit_and_the_flag_wins_over_the_environment() {
 }
 
 #[test]
-fn selected_cli_alias_is_accepted_and_invalid_cli_fields_refuse_by_source() {
-    let root = tempfile::tempdir().unwrap();
-    let folder = support::write_config_folder(root.path());
-    let path = folder.join(ENTRY);
-    let original: serde_yaml_ng::Value =
-        serde_yaml_ng::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-    let mut with_alias = original.clone();
-    with_alias["project"]["cli"]["alias"] = "example-cli".into();
-    std::fs::write(&path, serde_yaml_ng::to_string(&with_alias).unwrap()).unwrap();
-    ConfigFolder::select(Some(&folder), None).expect("the optional cli alias is accepted");
-
-    for alias in ["kontor", "Bad", "example_cli", "example cli"] {
-        let mut entry = original.clone();
-        entry["project"]["cli"]["alias"] = alias.into();
-        std::fs::write(&path, serde_yaml_ng::to_string(&entry).unwrap()).unwrap();
-        let error = ConfigFolder::select(Some(&folder), None).unwrap_err();
-        assert_eq!(error.path, path.canonicalize().unwrap());
-        assert!(error.problem.contains("project.cli.alias"), "{error}");
-        assert!(!error.to_string().contains(alias), "{error}");
-    }
-    let mut unknown = original;
-    unknown["project"]["cli"]["unknown-canary"] = true.into();
-    std::fs::write(&path, serde_yaml_ng::to_string(&unknown).unwrap()).unwrap();
-    let error = ConfigFolder::select(Some(&folder), None).unwrap_err();
-    assert_eq!(error.path, path.canonicalize().unwrap());
-    assert!(
-        error.problem.contains("unknown project.cli field"),
-        "{error}"
-    );
-    assert!(!error.to_string().contains("unknown-canary"), "{error}");
-}
-
-#[test]
 fn selected_branch_templates_refuse_invalid_or_cross_project_fields_by_source() {
     let root = tempfile::tempdir().unwrap();
     let folder = support::write_config_folder(root.path());

@@ -368,7 +368,7 @@ class RenderTests(PackCase):
         self.assertNotEqual(checked.returncode, 0)
         self.assertIn("project.cli.command", checked.stderr)
 
-    def test_cli_alias_is_validated_and_unknown_cli_keys_are_refused(self) -> None:
+    def test_cli_alias_is_validated_while_other_cli_keys_are_ignored(self) -> None:
         config = self.config()
         orchestration = config / "orchestration" / "orchestration.yml"
         original = orchestration.read_text(encoding="utf-8")
@@ -376,6 +376,14 @@ class RenderTests(PackCase):
         self.assertIn(verbs, original)
         orchestration.write_text(
             original.replace(verbs, verbs + "    alias: example-cli\n"),
+            encoding="utf-8",
+        )
+        pack.load_config(config)
+        orchestration.write_text(
+            original.replace(
+                verbs,
+                verbs + "    alias: example-cli\n    future-key: {enabled: true}\n",
+            ),
             encoding="utf-8",
         )
         pack.load_config(config)
@@ -387,10 +395,10 @@ class RenderTests(PackCase):
             with self.assertRaisesRegex(pack.PackError, "project.cli.alias"):
                 pack.load_config(config)
         orchestration.write_text(
-            original.replace(verbs, verbs + "    extra-key: true\n"),
+            original.replace(verbs, verbs + "    alias: [example]\n"),
             encoding="utf-8",
         )
-        with self.assertRaisesRegex(pack.PackError, "unknown project.cli key"):
+        with self.assertRaisesRegex(pack.PackError, "project.cli.alias"):
             pack.load_config(config)
 
     def test_an_unclosed_flow_sequence_is_refused(self) -> None:

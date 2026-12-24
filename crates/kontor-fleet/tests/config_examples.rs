@@ -450,31 +450,6 @@ fn validate_project(value: &Value, path: &str) -> Mapping {
         )
         .is_empty()
     );
-    let cli = required_map(value, "cli", path);
-    for key in cli.keys() {
-        assert!(
-            matches!(
-                key.as_str(),
-                Some("command" | "verbs" | "operations" | "alias")
-            ),
-            "{path}.cli.{key:?} is a documented key"
-        );
-    }
-    if let Some(alias) = cli.get("alias") {
-        let alias = string(alias, &format!("{path}.cli.alias"));
-        assert!(
-            alias != "kontor"
-                && alias.len() <= 32
-                && alias.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
-                && alias
-                    .as_bytes()
-                    .get(1..)
-                    .is_some_and(|rest| rest.iter().all(|byte| {
-                        byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-'
-                    })),
-            "{path}.cli.alias follows the closed alias rule"
-        );
-    }
 
     for key in ["role", "policy"] {
         assert!(
@@ -683,7 +658,8 @@ fn the_schema_file_and_both_examples_agree() {
     );
     assert!(cli_rule.contains("^[a-z][a-z0-9-]{0,31}$"));
     assert!(cli_rule.contains("kontor"));
-    assert!(cli_rule.contains("older daemon may refuse"));
+    assert!(cli_rule.contains("older daemon ignores"));
+    assert!(cli_rule.contains("older kontor has no shell-init"));
     assert_eq!(
         required_keys,
         [
