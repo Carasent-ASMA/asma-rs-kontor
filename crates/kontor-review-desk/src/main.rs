@@ -173,6 +173,7 @@ async fn main() -> Result<(), String> {
             );
         }
         Action::Live { settings } => {
+            tracing_subscriber::fmt().init();
             let (stop, stopping) = tokio::sync::watch::channel(false);
             let desk = tokio::spawn(kontor_review_desk::live::run(settings, stopping));
             tokio::signal::ctrl_c().await.map_err(|e| e.to_string())?;

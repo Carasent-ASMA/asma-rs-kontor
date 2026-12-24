@@ -126,11 +126,14 @@ pub fn fetch(cache: &Path, url: &str, pr: &PullRequest) -> Result<PathBuf, Strin
             return Err("a complete commit id is needed".to_owned());
         }
     }
+    // Under a name, so the next fetch only brings what is new.
+    let named = |commit, end| format!("+{commit}:refs/desk/{}-{end}", pr.number);
     output(
         git(&bare)
             // A connection that brings nothing for a minute is given up.
             .args(["-c", "http.lowSpeedLimit=1", "-c", "http.lowSpeedTime=60"])
-            .args(["fetch", "--quiet", "--no-tags", url, &pr.base, &pr.head])
+            .args(["fetch", "--quiet", "--no-tags", url])
+            .args([named(&pr.base, "base"), named(&pr.head, "head")])
             // The login for the forge is a personal setting.
             .env_remove("GIT_CONFIG_GLOBAL")
             .env_remove("GIT_CONFIG_NOSYSTEM"),
