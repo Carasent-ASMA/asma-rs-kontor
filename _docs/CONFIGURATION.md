@@ -2877,9 +2877,12 @@ because the selected snapshot contains them.
 
 After the yes it activates the fleet, updates the service's own copy of these
 three files, checks the changed lead roles and selects the new snapshot. The
-service restarts only when it has not yet loaded the current accounts. If a
-step fails, the previous activation, accounts, folder and selection return. The
-command names the private folder that keeps the failed edits. A file that
+service restarts only when it has not yet loaded the current accounts. The
+command waits up to five minutes for it, and stops earlier when the service
+ends during its start.
+
+If a step fails, the previous activation, accounts, folder and selection return.
+The command names the private folder that keeps the failed edits. A file that
 changed again during the update is left alone, and the command names it.
 
 New Paseo-direct work follows the folder itself. An edit that is not applied,

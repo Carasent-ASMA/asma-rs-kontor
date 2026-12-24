@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -41,6 +42,7 @@ class Kontor:
         self.program.parent.mkdir()
         self.program.with_name("kontor").touch(mode=0o700)
         self.pid, self.events, self.fault, self.bundles = 7, [], "", {}
+        self.now = self.ready = 0.0
         self.fleet = self.config / "orchestration/fleet.yml"
         self.original = self.fleet.read_bytes()
         self.stand(self.manifest(self.original))
@@ -75,6 +77,8 @@ class Kontor:
         args = ["/bin/guard", str(self.program), "--state-root", str(self.state), "--port",
                 "7717", "--config-dir", str(self.folder)]
         lines = "".join(f"\t\t{arg}\n" for arg in args)
+        if self.pid and self.ready == float("inf"):
+            self.pid += 1
         pid = f"\tpid = {self.pid}\n" if self.pid else ""
         return f"{target} = {{\n\targuments = {{\n{lines}\t}}\n{pid}}}\n"
 
@@ -84,10 +88,18 @@ class Kontor:
             if args[1] == "kill":
                 assert args[2] == "SIGINT"
                 self.pid = None
-            elif self.fault != "start" or b"broken" not in (self.folder / "host.yml").read_bytes():
+            elif b"broken" not in (self.folder / "host.yml").read_bytes():
+                self.pid = 8
+                self.ready = self.now + (200 if self.fault == "slow" else 0)
+                self.started()
+            elif self.fault == "loop":
+                self.pid, self.ready = 9, float("inf")
+            elif self.fault != "start":
                 self.pid = 8
                 self.started()
             return subprocess.CompletedProcess(args, 0, b"", b"")
+        if self.now < self.ready:
+            return subprocess.CompletedProcess(args, 1, b"", b"private-marker")
         name = args[7] if args[5] == "--tier" else args[5]
         body = self.reply(name, dict(zip(args[8::2], args[9::2])))
         body["realm_id"] = REALM
@@ -152,6 +164,9 @@ class Kontor:
         path.write_text(yaml.safe_dump(dict(self.host, note=note)))
         return path.read_bytes()
 
+    def sleep(self, seconds):
+        self.now += seconds
+
     def runs(self, fleet, accounts=None):
         """The active bundle, the service copy and the loaded accounts agree."""
         host = (self.folder / "host.yml").read_bytes()
@@ -170,8 +185,8 @@ def kontor(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_STATE_HOME", str(home / "xdg"))
     (home / "xdg").mkdir()
     service = Kontor(home)
-    monkeypatch.setattr(apply, "_WAIT", 1.0)
-    monkeypatch.setattr(apply.time, "sleep", lambda _: None)
+    clock = SimpleNamespace(monotonic=lambda: service.now, sleep=service.sleep)
+    monkeypatch.setattr(apply, "time", clock)
     monkeypatch.setattr(watcher, "_job_report", service.report)
     monkeypatch.setattr(direct, "resolve_direct", service.resolve)
     monkeypatch.setattr(subprocess, "run", service.run)
@@ -222,6 +237,38 @@ def test_changed_accounts_restart_the_service_once(kontor):
     os.utime(kontor.folder / "host.yml", (1, 1))
     assert change(kontor)[0]["restarted"]
     assert change(kontor)[0]["status"] == "unchanged"
+
+
+def test_slow_start_is_not_a_failure(kontor, monkeypatch):
+    accounts = kontor.account()
+    kontor.fault = "slow"
+    calls = iter(range(10**6))
+
+    def late(target):
+        """Every third answer of a busy launchd comes too late."""
+        if next(calls) % 3 == 1:
+            raise ValueError("private-marker")
+        return kontor.report(target)
+
+    monkeypatch.setattr(watcher, "_job_report", late)
+    assert change(kontor)[0]["restarted"] and kontor.now >= 200
+    assert kontor.runs(kontor.original, accounts) and kontor.events == ["kill", "kickstart"]
+
+
+@pytest.mark.parametrize("fault", ["start", "loop"])
+def test_refused_accounts_are_noticed_soon(kontor, fault):
+    kontor.account("broken")
+    kontor.fault = fault
+    with pytest.raises(apply.ApplyError, match="stopped during its start.*is back") as reason:
+        change(kontor)
+    assert kontor.now < 60 and kontor.runs(kontor.original)
+
+
+def test_unreachable_launchd_is_reported(kontor, monkeypatch):
+    service = apply.prepare(kontor.config).service
+    monkeypatch.setattr(watcher, "_job_report", lambda target: (_ for _ in ()).throw(ValueError()))
+    with pytest.raises(apply.ApplyError, match="launchd does not answer"):
+        service.process()
 
 
 def test_same_steps_with_another_model_or_account_name_the_difference(kontor):

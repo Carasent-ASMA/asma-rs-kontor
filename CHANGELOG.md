@@ -75,8 +75,8 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   private fleet with one command. It checks the files, lists every role whose
   models change, asks for a yes, and puts the previous fleet, accounts and files
   back when a later step fails. The failed edits are kept aside. It also updates
-  the service's own copy and restarts the service only when accounts changed
-  (ASMA-9773).
+  the service's own copy and restarts the service only when accounts changed. A
+  slow start is not a failure (ASMA-9773).
 
 ### Changed
 
