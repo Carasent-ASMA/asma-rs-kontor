@@ -886,7 +886,9 @@ def _lead_messages(rows, state, attempt):
     return messages
 
 
-def _correlate(state, rows, receipt, place, title, accept, *, running, limit=False):
+def _correlate(
+    state, rows, receipt, place, title, accept, *, running, limit=False, lead_follow=False
+):
     """Only our reserved continuation may explain another native work input."""
     if any(reply.peer(item) for item in rows[3:]):
         receipt.update(status="later_input")
@@ -951,7 +953,9 @@ def _correlate(state, rows, receipt, place, title, accept, *, running, limit=Fal
                         receipt.update(status="later_input")
                         return None
                     if kind in reply.INPUT_TYPES and not (
-                        limit and kind == "parent_input" and parent is not None
+                        kind == "parent_input"
+                        and parent is not None
+                        and (limit or lead_follow)
                     ):
                         receipt.update(status="later_input")
                         return None
@@ -1022,7 +1026,7 @@ def _correlate(state, rows, receipt, place, title, accept, *, running, limit=Fal
         kind = row.get("type")
         if kind not in reply.INPUT_TYPES:
             continue
-        if not limit:
+        if not (limit or lead_follow):
             receipt.update(status="later_input")
             return None
         if kind == "parent_input":
@@ -1030,6 +1034,10 @@ def _correlate(state, rows, receipt, place, title, accept, *, running, limit=Fal
                 receipt.update(status="later_input")
                 return None
             continue
+        # ZeroSub's exact continuation text is only allowed after a proven usage limit.
+        if not limit:
+            receipt.update(status="later_input")
+            return None
         text = row.get("text")
         if not isinstance(text, str) or text.strip() != _ZERO_SUB_CONTINUE:
             receipt.update(status="later_input")
@@ -1805,7 +1813,8 @@ def _observe(state, info, rows, check, place, title, accept) -> dict:
             title,
             accept,
             running=info.get("Status") == "running",
-            limit=_lead_follow_limit(state, info, rows),
+            limit=_usage_limit(state, info, rows),
+            lead_follow=_lead_follow_limit(state, info, rows),
         ) is None:
             return receipt
         elif (

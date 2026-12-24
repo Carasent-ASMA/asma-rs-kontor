@@ -2778,6 +2778,211 @@ class LimitFollowUps(unittest.TestCase):
             )
         )
 
+    def test_transport_failed_tool_ignores_input_command_path_and_diffs(self):
+        fields = dict(goal_id="goal", brief="Task")
+        error = dict(type="assistant_message", text=self.TIMEOUT_ROW)
+        for failed in (
+            dict(
+                type="tool_call",
+                name="Edit",
+                callId="edit",
+                status="failed",
+                error={"message": "String not found"},
+                detail={
+                    "type": "edit",
+                    "path": "src/cancel-permission.ts",
+                    "oldString": "token.cancel(); // abort on timeout and interrupt",
+                    "newString": "if (!permission.denied) refused.request()",
+                },
+            ),
+            dict(
+                type="tool_call",
+                name="shell",
+                callId="shell",
+                status="failed",
+                error={"message": "Command exited with code 1"},
+                detail={
+                    "type": "shell",
+                    "command": "grep -rn cancel src/ --exclude=permission.ts",
+                    "cwd": "/work",
+                    "exitCode": 1,
+                    "output": "grep: refused: No such file or directory",
+                },
+            ),
+        ):
+            with self.subTest(failed=failed):
+                self.assertEqual(
+                    d.continuation.trigger(fields, "error", [failed, error], provider="opencode"),
+                    "transport",
+                )
+
+    def test_transport_refusal_texts_and_unreadable_errors_stop_resume(self):
+        fields = dict(goal_id="goal", brief="Task")
+        error = dict(type="assistant_message", text=self.TIMEOUT_ROW)
+        failed = dict(
+            type="tool_call",
+            name="Edit",
+            callId="edit",
+            status="failed",
+            error={"message": "String not found"},
+        )
+        for blocked in (
+            dict(
+                failed,
+                error={
+                    "type": "tool_result",
+                    "tool_use_id": "edit",
+                    "is_error": True,
+                    "content": "The user doesn't want to proceed with this tool use.",
+                },
+            ),
+            dict(
+                failed,
+                error={
+                    "message": "The user answered with a message instead of approving. "
+                    "Their message follows."
+                },
+            ),
+            dict(failed, error={"message": "Tool call failed"}),
+            dict(failed, error={"message": "Removed by rewind"}),
+            dict(failed, error={"message": "Blocked by policy: the user dismissed the approval request"}),
+            dict(failed, error={"message": "Tool use was not allowed by the user"}),
+            dict(failed, error={"message": "Invocation denied", "code": "DENIED"}),
+            dict(
+                failed,
+                error="The user rejected permission to use this specific tool call.",
+            ),
+            dict(failed, error="Tool execution aborted"),
+            dict(failed, error="Permission denied"),
+            dict(failed, error={"message": "This request was refused automatically: no person is available to approve tools or answer questions."}),
+            dict(failed, error=None),
+            dict(failed, error={}),
+            dict(failed, error={"message": 5}),
+            dict(
+                failed,
+                error={"message": "Custom refusal"},
+                metadata={"denied": True},
+            ),
+        ):
+            with self.subTest(blocked=blocked):
+                self.assertIsNone(
+                    d.continuation.trigger(
+                        fields, "error", [blocked, error], provider="opencode"
+                    )
+                )
+        claude_error = dict(type="assistant_message", text="[System Error] Connection reset by peer")
+        for blocked in (
+            dict(failed, error={"message": "Custom policy denial"}),
+            dict(failed, error={"message": "Denied by user"}),
+            dict(
+                failed,
+                error={
+                    "type": "tool_result",
+                    "tool_use_id": "edit",
+                    "is_error": True,
+                    "content": "The user doesn't want to proceed with this tool use.",
+                },
+            ),
+        ):
+            with self.subTest(claude=blocked):
+                self.assertIsNone(
+                    d.continuation.trigger(
+                        fields, "error", [blocked, claude_error], provider="claude"
+                    )
+                )
+        normal_claude = dict(
+            failed,
+            error={
+                "type": "tool_result",
+                "tool_use_id": "edit",
+                "is_error": True,
+                "content": "String not found",
+            },
+        )
+        self.assertEqual(
+            d.continuation.trigger(
+                fields, "error", [normal_claude, claude_error], provider="claude"
+            ),
+            "transport",
+        )
+
+    def test_transport_refuses_zerosub_continue_without_usage_limit(self):
+        for parent in (True, False):
+            state = self.transport_state(parent=parent)
+            rows = self.transport_rows(
+                dict(type="user_message", messageId="zerosub", text=self.CONTINUE)
+            )
+            with self.subTest(parent=parent):
+                receipt = self.observe_transport(state, rows)
+                self.assertEqual(receipt["status"], "later_input")
+                self.assertEqual(state["attempts"][-1]["accepted_id"], self.WORK)
+
+    def test_resume_refuses_later_parent_input_without_registered_lead(self):
+        from test_fleet_native_handoff import fake_cli
+
+        self.cli = fake_cli(self)
+        text = self.resume_text()
+        prefix = [
+            dict(type="parent_input", messageId=self.PROBE, text="probe"),
+            dict(type="assistant_message", text="READY"),
+            dict(type="parent_input", messageId=self.WORK, text=self.WORK_TEXT),
+        ]
+        error_text = "[System Error] The operation timed out."
+        session = d.guidance._hash(["host", "agent", "session", "generation", 0])
+        record = dict(
+            nonce="resume-" + "a" * 32,
+            reason="transport",
+            prompt_hash=d._sha(text),
+            seq=2,
+            offset=len(prefix),
+            before=d.guidance._hash(prefix),
+            lead_follow=True,
+            resume=dict(
+                id=self.RESUME_ID,
+                prior_input=self.WORK,
+                last=d._sha(error_text),
+                error=d._sha("The operation timed out."),
+                session=session,
+                expiry=4102444800000,
+            ),
+        )
+        state = self.transport_state(parent=False)
+        state["phase"] = "resuming"
+        state["recovery"] = dict(session=session, attempts=[record])
+        self.write_bridge(
+            [
+                (
+                    "work-turn",
+                    dict(type="user_message", messageId=self.WORK, text=self.WORK_TEXT),
+                ),
+                (None, dict(type="assistant_message", text=error_text)),
+                (
+                    "resumed-turn",
+                    dict(type="user_message", messageId=self.RESUME_ID, text=text),
+                ),
+                ("resumed-turn", dict(type="assistant_message", text="Done.")),
+            ],
+            status="idle",
+        )
+        rows = [
+            *prefix,
+            dict(type="user_message", messageId=self.RESUME_ID, text=text),
+            dict(type="parent_input", messageId=self.LATER, text="Unregistered lead note"),
+        ]
+        accepted = []
+        receipt = d._observe(
+            state,
+            dict(Status="idle", placement_unchanged=True),
+            rows,
+            "probe",
+            dict(cwd="/work", workspace_id="workspace"),
+            "Task",
+            lambda: accepted.append(True),
+        )
+        self.assertEqual(receipt["status"], "later_input")
+        self.assertEqual(accepted, [])
+        self.assertNotIn("accepted_id", record)
+
     def test_transport_error_classifies_only_known_connection_failures(self):
         for error in (
             "Connection reset by peer",

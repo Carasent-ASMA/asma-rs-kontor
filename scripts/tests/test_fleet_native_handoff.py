@@ -1389,7 +1389,7 @@ else:
         )
         (self.cli / "page.json").write_text(json.dumps(self.host))
 
-    def fail(self, error, *, code=None):
+    def fail_turn(self, error, *, code=None):
         self.a["rows"].append(
             dict(type="assistant_message", text="[System Error] " + error)
         )
@@ -1405,7 +1405,7 @@ else:
     def test_transport_after_commit_resumes(self):
         self.start_world("opencode")
         self.commit_file()
-        self.fail("The operation timed out.", code="unknown")
+        self.fail_turn("The operation timed out.", code="unknown")
         result = self.advance()
         requests = self.cli / "requests"
         self.assertTrue(requests.exists(), result)
@@ -1414,7 +1414,7 @@ else:
     def test_codex_crash_after_commit_holds(self):
         self.start_world("codex")
         self.commit_file()
-        self.fail("Codex app-server exited with code 1 and signal null\nprovider crashed")
+        self.fail_turn("Codex app-server exited with code 1 and signal null\nprovider crashed")
         result = self.advance()
         self.assertEqual(
             (result["status"], result.get("reason")),
@@ -1428,7 +1428,7 @@ else:
             with self.subTest(error=error):
                 self.start_world("opencode")
                 self.commit_file()
-                self.fail(error)
+                self.fail_turn(error)
                 plugin, pool = self.switch_pool()
                 result = self.advance(plugin=plugin, pool=pool)
                 self.assertEqual(
@@ -1441,7 +1441,7 @@ else:
     def test_unknown_error_after_commit_sends_nothing(self):
         self.start_world("opencode")
         self.commit_file()
-        self.fail("Unknown backend failure.")
+        self.fail_turn("Unknown backend failure.")
         result = self.advance()
         self.assertNotIn(result["status"], ("accepted", "resume_unconfirmed"))
         self.assertFalse((self.cli / "requests").exists())
@@ -1449,7 +1449,7 @@ else:
 
     def test_commit_between_timeouts_is_progress(self):
         self.start_world("opencode")
-        self.fail("The operation timed out.", code="unknown")
+        self.fail_turn("The operation timed out.", code="unknown")
         self.advance()
         requests = self.cli / "requests"
         first = json.loads(requests.read_text().splitlines()[0])
@@ -1478,7 +1478,7 @@ else:
 
     def test_same_timeout_without_new_work_stops(self):
         self.start_world("opencode")
-        self.fail("The operation timed out.", code="unknown")
+        self.fail_turn("The operation timed out.", code="unknown")
         self.advance()
         requests = self.cli / "requests"
         first = json.loads(requests.read_text().splitlines()[0])
@@ -1503,7 +1503,7 @@ else:
 
     def test_commit_between_plan_and_send_is_noticed(self):
         self.start_world("opencode")
-        self.fail("The operation timed out.", code="unknown")
+        self.fail_turn("The operation timed out.", code="unknown")
         save = d._save
         committed = []
 
@@ -1561,7 +1561,7 @@ else:
         self.a["rows"].append(
             self.delivery(self.PARENT, "Please correct the work", self.CORRECTION)
         )
-        self.fail("The operation timed out.", code="unknown")
+        self.fail_turn("The operation timed out.", code="unknown")
         result = self.advance()
         self.assertIn(result["status"], ("resume_unconfirmed", "accepted"))
         lines = self.request_lines()
@@ -1591,7 +1591,7 @@ else:
                 error={"message": "String not found"},
             )
         )
-        self.fail("The operation timed out.", code="unknown")
+        self.fail_turn("The operation timed out.", code="unknown")
         self.advance()
         lines = self.request_lines()
         self.assertEqual(len(lines), 2)
@@ -1634,7 +1634,7 @@ else:
         self.a["rows"].append(
             self.delivery(self.PARENT, "Please correct the work", self.CORRECTION)
         )
-        self.fail("The operation timed out.", code="unknown")
+        self.fail_turn("The operation timed out.", code="unknown")
         save = d._save
         injected = []
 

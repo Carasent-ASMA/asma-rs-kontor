@@ -1973,26 +1973,46 @@ def _assertion_check(row: dict, cwd: str | None) -> str | None:
     return None
 
 
-def _tool_refused(row: dict) -> bool:
-    """A failed tool call stops recovery when a permission refused or it was cancelled."""
+_REFUSAL_TEXT = re.compile(
+    r"permission|denied|refus|reject|cancel|abort|interrupt|"
+    r"doesn'?t want to proceed|instead of approving|"
+    r"dismiss|not allowed|not permitted|approval|blocked by policy|"
+    r"removed by rewind",
+    re.IGNORECASE,
+)
 
-    def strings(value):
-        if isinstance(value, str):
-            yield value
-        elif isinstance(value, dict):
-            for item in value.values():
-                yield from strings(item)
-        elif isinstance(value, list):
-            for item in value:
-                yield from strings(item)
 
-    return bool(
-        re.search(
-            r"permission|denied|refused|rejected|cancel|abort|interrupt",
-            " ".join([*strings(row.get("error")), *strings(row.get("detail"))]),
-            re.IGNORECASE,
+def _tool_refused(row: dict, provider: str | None = None) -> bool:
+    """A refused, cancelled or unreadable failed tool call stops recovery.
+
+    Only the error Paseo reports for the call counts, plus its explicit
+    denied marker. Tool input, command, path, diff and output never count.
+    """
+    metadata = row.get("metadata")
+    if isinstance(metadata, dict) and metadata.get("denied") is True:
+        return True
+    error = row.get("error")
+    if provider == "claude" and not (
+        isinstance(error, dict)
+        and error.get("type") == "tool_result"
+        and error.get("is_error") is True
+    ):
+        # Claude writes live failed calls only when a permission was denied.
+        return True
+    if isinstance(error, str):
+        text = error
+    elif isinstance(error, dict):
+        parts = [error.get(key) for key in ("message", "content")]
+        if any(part is not None and not isinstance(part, str) for part in parts):
+            return True
+        text = "\n".join(
+            part.strip() for part in parts if isinstance(part, str) and part.strip()
         )
-    )
+    else:
+        return True
+    if not text or text.strip() == "Tool call failed":
+        return True
+    return bool(_REFUSAL_TEXT.search(text))
 
 
 def trigger(
@@ -2054,7 +2074,7 @@ def trigger(
                 passes[check] = passes.get(check, 0) + 1
         elif check and passes.get(check):
             passes[check] -= 1
-        elif transport and row.get("status") == "failed" and not _tool_refused(row):
+        elif transport and row.get("status") == "failed" and not _tool_refused(row, provider):
             continue
         elif not _failed_read(row) and not (
             repairs and later_success and _missing_shell_read(row, cwd)
