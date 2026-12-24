@@ -7,7 +7,7 @@ import { ModelPicker } from "./model-picker";
 import { Action, Card, Copy, type Colors } from "./page-controls";
 import { modelAlias } from "./session-usage";
 
-const same = (a: NextVendor, b: NextVendor) => a.provider === b.provider && a.model === b.model && a.effort === b.effort;
+const same = (a: NextVendor, b: NextVendor) => a.provider === b.provider && a.model === b.model && a.effort === b.effort && a.mode === b.mode;
 
 /** Where a chat goes, in order, once every account of its vendor is used up. An empty list is the off state. */
 export function LimitSwitchSettingsCard({ colors, compact }: { colors: Colors; compact: boolean }) {
@@ -31,7 +31,7 @@ export function LimitSwitchSettingsCard({ colors, compact }: { colors: Colors; c
       : "Off. A chat stops when every account of its vendor is used up."}</Copy>
     {next.map((entry, index) => <View key={JSON.stringify(entry)} style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
       <View style={{ flex: 1, minWidth: 0 }}>
-        <Copy colors={colors}>{`${index + 1}. ${modelAlias(entry.model)} · ${entry.provider}${entry.effort ? ` · ${entry.effort}` : ""}`}</Copy>
+        <Copy colors={colors}>{`${index + 1}. ${modelAlias(entry.model)} · ${entry.provider}${entry.effort ? ` · ${entry.effort}` : ""}${entry.mode ? ` · ${entry.mode} mode` : ""}`}</Copy>
       </View>
       {index ? <Action small colors={colors} label="Move up" accessibilityLabel={`Move ${entry.model} up`} disabled={state.saving}
         onPress={() => save(next.flatMap((other, at) => at === index - 1 ? [entry, other] : at === index ? [] : [other]))} /> : null}
@@ -41,12 +41,13 @@ export function LimitSwitchSettingsCard({ colors, compact }: { colors: Colors; c
     {typeof providers === "string"
       ? <View style={{ flexDirection: "row" }}><Action small colors={colors} label={providers === "loading" ? "Reading models…" : "Add vendor"} disabled={!ready || state.saving || providers === "loading" || next.length >= 8} onPress={open} /></View>
       : <ModelPicker hostScrolls colors={colors} compact={compact} providers={providers} projectId={null} value={null} codex={null}
-          subtitle="Next vendor" permissions={{ seats: 1 }} note="A moved chat never gets looser permissions." action={() => "Add"} onCancel={() => setProviders("closed")}
-          onUse={({ provider, model, effort }) => {
-            const added = { provider, model, effort };
+          subtitle="Next vendor" note="A moved chat runs in this mode, under that vendor's own rules." action={() => "Add"} onCancel={() => setProviders("closed")}
+          onUse={({ provider, model, effort, modeId }) => {
+            const added = { provider, model, effort, mode: modeId };
             setProviders("closed");
             if (!next.some((entry) => same(entry, added))) void save([...next, added]);
           }} />}
+    <Copy colors={colors} muted small>Chats that ask you before they run commands stay where they are.</Copy>
     <Copy colors={colors} muted small>ZeroSub still switches accounts within one vendor. Keep its option to continue on another provider off.</Copy>
   </Card>;
 }

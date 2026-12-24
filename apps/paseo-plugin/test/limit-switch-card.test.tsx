@@ -23,24 +23,24 @@ const elements = (value: ReactNode): Element[] => Array.isArray(value) ? value.f
 const render = () => harness.current.render(() => elements(LimitSwitchSettingsCard({ colors: {} as never, compact: true })));
 const press = async (label: string) => { await (render().find(({ props }) => (props.accessibilityLabel ?? props.label) === label)!.props.onPress as () => unknown)(); };
 const text = () => render().filter(({ type }) => type === "Copy").map(({ props }) => String(props.children)).join("\n");
-const GPT = { provider: "codex", model: "gpt", effort: "high" }, FLASH = { provider: "opencode", model: "flash", effort: null };
+const GPT = { provider: "codex", model: "gpt", effort: "high", mode: "auto-review" }, FLASH = { provider: "opencode", model: "flash", effort: null, mode: "build" };
 
 describe("LimitSwitchSettingsCard", () => {
   const save = vi.fn(async (_values: unknown, _revision: unknown) => true);
   beforeEach(() => { harness.fresh(); save.mockClear(); host.options.mockReset(); host.state = { status: "ready", values: { next: [] }, revision: "r1", saving: false, save }; });
 
-  it("says it is off while the list is empty, and adds the picked vendor without a mode", async () => {
+  it("says it is off while the list is empty, and adds the picked vendor with the mode chosen for it", async () => {
     expect(text()).toContain("Off. A chat stops");
     host.options.mockResolvedValue({ providers: [] });
     await press("Add vendor");
     const picker = render().find(({ type }) => type === "ModelPicker")!;
-    (picker.props.onUse as (choice: unknown) => void)({ ...GPT, modeId: "full-access", featureValues: {} });
+    (picker.props.onUse as (choice: unknown) => void)({ provider: "codex", model: "gpt", effort: "high", modeId: "auto-review", featureValues: {} });
     expect(save).toHaveBeenCalledExactlyOnceWith({ next: [GPT] }, "r1");
   });
 
   it("shows the order, moves a vendor up and removes one", async () => {
     host.state.values = { next: [GPT, FLASH] };
-    expect(text()).toMatch(/1\. gpt · codex · high\n2\. flash · opencode/);
+    expect(text()).toMatch(/1\. gpt · codex · high · auto-review mode\n2\. flash · opencode · build mode/);
     await press("Move flash up");
     expect(save).toHaveBeenLastCalledWith({ next: [FLASH, GPT] }, "r1");
     await press("Remove gpt");

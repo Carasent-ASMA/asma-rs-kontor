@@ -2,7 +2,11 @@ import { defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
 
 const id = z.string().min(1).max(200);
-const nextVendor = z.object({ provider: id, model: z.string().min(1).max(500), effort: id.nullable() }).strict();
+const nextVendor = z.object({
+  provider: id, model: z.string().min(1).max(500), effort: id.nullable(),
+  /** The permission mode a moved chat runs in, chosen by the person who lists the vendor. */
+  mode: id.nullable(),
+}).strict();
 export type NextVendor = z.infer<typeof nextVendor>;
 
 export const limitSwitchSettingsSchema = z.object({

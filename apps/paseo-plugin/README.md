@@ -358,20 +358,28 @@ no new chat. The list is empty, and the move is off, until you add a vendor.
   provider switch. Turn off ZeroSub's option to continue on another provider.
   While that option is on, ZeroSub makes its copy and Kontor moves nothing.
 - **Kontor's own workers stay out.** A chat with a `fleet` label belongs to
-  Kontor's worker continuation. It is not moved and gets no note.
-- **Permissions never get looser.** The chat gets the closest mode on the next
-  vendor that is at least as strict. Plan mode only moves to plan mode. A
-  vendor without such a mode is skipped.
+  Kontor's worker continuation, and one with a `kontor.*` label to `kontord`.
+  Neither is moved or gets a note.
+- **You choose the permissions.** Each vendor in the list has the mode a moved
+  chat runs in. Kontor skips a vendor whose mode Paseo ranks looser than the
+  chat's own. That ranking has four levels and does not compare the vendors'
+  rules: OpenCode's Build follows your OpenCode configuration and can allow
+  more than Claude's Auto mode.
+- **Chats that ask you stay.** Only a chat that already runs without asking a
+  person moves: Claude in Auto or Bypass, ChatGPT in Auto-review or Full Access.
+  A chat with its own vendor settings, such as blocked tools or a read-only
+  sandbox, also stays, because Paseo's switch does not carry them.
 - **One attempt per limit.** Kontor skips a vendor whose accounts are used up,
   one it cannot check and one the chat left in the last 30 minutes. It checks
-  the chat again just before the move, so a new message from you wins. If the
-  chat stays, one note in it says why.
+  the chat again just before the move, so a new message from you or a choice at
+  ZeroSub's account button wins. If the chat stays, one note in it says why.
 - **What the chat loses.** The next model receives the latest part of the
   history and the command that reads all of it. Commands that ran in the
   background may stop with the move; the first message says so.
 - **Limits.** Kontor waits up to five minutes for ZeroSub's row. A plugin
   reload during that wait leaves the chat where it stopped. A ZeroSub row that
-  Kontor does not recognise never moves a chat.
+  Kontor does not recognise never moves a chat. ZeroSub does not report a limit
+  that covers one model only, so a chat can move to such a model and stop again.
 
 `test/limit-switch.test.ts` covers the decisions and `test/limit-switch-card.test.tsx`
 the settings card.

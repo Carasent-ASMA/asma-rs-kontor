@@ -1,8 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { contributeLimitSwitch, matchingMode } from "../server/limit-switch";
-import { limitNoteKind, limitSwitchSettingsSchema } from "../shared/limit-switch";
-import { createProviders } from "../shared/session-create";
+import { contributeLimitSwitch } from "../server/limit-switch";
+import { limitNoteKind, limitSwitchSettingsSchema, type NextVendor } from "../shared/limit-switch";
 import type { SwitchInput, SwitchOptions, SwitchSession } from "../server/session-switch";
 
 const AGENT = "538b2b51-e681-4f12-a1ae-1ed3644518ca", TURN = "turn-1", AT = Date.parse("2030-01-01T10:00:00.000Z");
@@ -15,7 +14,7 @@ const ENTRIES = [
   provider("codex", "auto-review", [["auto", "moderate"], ["auto-review", "moderate"], ["full-access", "dangerous"]], ["gpt"]),
   provider("opencode", null, [["build", "moderate"], ["plan", "planning"]], ["deepseek/flash"]),
 ];
-const NEXT = [{ provider: "codex", model: "gpt", effort: "high" }, { provider: "claude", model: "opus", effort: "high" }, { provider: "opencode", model: "deepseek/flash", effort: "high" }];
+const NEXT: NextVendor[] = [{ provider: "codex", model: "gpt", effort: "high", mode: "auto-review" }, { provider: "claude", model: "opus", effort: "high", mode: "auto" }, { provider: "opencode", model: "deepseek/flash", effort: "high", mode: "build" }];
 type Entry = { item: Record<string, unknown> & { type: string }; turnId?: string; timestamp: string };
 const says = (type: string, text: string, turnId = TURN): Entry => ({ item: { type, text }, turnId, timestamp: iso(AT - 1000) });
 const zerosubRow = (patch: Record<string, unknown> = {}): Entry => ({ timestamp: iso(AT), item: { type: "plugin", pluginId: "zerosub", id: `switch-${AT}`, kind: "zerosub-switch", version: 1,
@@ -24,9 +23,9 @@ const zerosubRow = (patch: Record<string, unknown> = {}): Entry => ({ timestamp:
 const stops: (() => void)[] = [];
 afterEach(() => { for (const stop of stops.splice(0)) stop(); });
 
-function fixture({ next = NEXT, ready = new Set(["codex", "claude"]) as ReadonlySet<string> | null, provider: from = "claude", mode = "auto", labels = {} as Record<string, string> } = {}) {
+function fixture({ next = NEXT, ready = new Set(["codex", "claude"]) as ReadonlySet<string> | null, provider: from = "claude", mode = "auto", labels = {} as Record<string, string>, options = {} as Record<string, unknown> } = {}) {
   const entries: Entry[] = [says("user_message", "Fix the bug"), says("assistant_message", "You've hit your limit · resets 3pm")];
-  const agent = { id: AGENT, provider: from, model: "opus", workspaceId: "wks", currentModeId: mode, labels, archivedAt: null as string | null, activeTurn: null as { turnId: string } | null };
+  const agent = { id: AGENT, provider: from, model: "opus", workspaceId: "wks", currentModeId: mode, labels, options, archivedAt: null as string | null, activeTurn: null as { turnId: string } | null };
   const appended: Entry["item"][] = [];
   const onWait: (() => void)[] = [];
   let clock = AT;
@@ -54,11 +53,12 @@ function fixture({ next = NEXT, ready = new Set(["codex", "claude"]) as Readonly
     switchSession as unknown as SwitchSession, { readyVendors: async () => ready, now: () => clock, wait: async (ms) => { clock += ms; onWait.shift()?.(); await new Promise((done) => setImmediate(done)); } });
   stops.push(stop);
   const settle = async () => { for (let i = 0; i < 400; i += 1) await new Promise((done) => setImmediate(done)); };
+  const ended = (turnId: string) => hook({ agent: { id: AGENT, provider: agent.provider, background: false }, turnId, outcome: { kind: "completed" } }, { paseo });
   const end = async (outcome: Record<string, unknown> = { kind: "completed" }, patch = {}) => {
     await hook({ agent: { id: AGENT, provider: agent.provider, background: false, ...patch }, turnId: TURN, outcome }, { paseo });
     await settle();
   };
-  return { entries, agent, appended, onWait, providers, switchSession, create, end, stop };
+  return { entries, agent, appended, onWait, providers, switchSession, create, end, hook: ended, stop };
 }
 
 describe("contributeLimitSwitch", () => {
@@ -80,6 +80,7 @@ describe("contributeLimitSwitch", () => {
   it.each([
     ["an empty list", { next: [] }],
     ["a worker's fleet label", { labels: { fleet: "policy" } }],
+    ["a kontord seat's label", { labels: { "kontor.seat_binding_id": "seat" } }],
     ["a vendor ZeroSub does not manage", { provider: "opencode" }],
   ])("leaves the chat alone with %s", async (_name, options) => {
     const f = fixture(options);
@@ -105,11 +106,12 @@ describe("contributeLimitSwitch", () => {
     ["a failed copy", zerosubRow({ detail: "Couldn't continue on ChatGPT: timeout" }), 1],
     ["a chat pinned past its limit", zerosubRow({ reason: "limit", allowLimited: true }), 0],
     ["an account switch", zerosubRow({ reason: "limit", outcome: "switched", to: "B" }), 0],
+    ["a chat that ZeroSub moved by hand afterwards", [zerosubRow(), zerosubRow({ reason: "manual", outcome: "switched", to: "B" })], 0],
     ["a newer row version", { ...zerosubRow(), item: { ...zerosubRow().item, version: 2 } }, 1],
     ["an old row", { ...zerosubRow(), timestamp: iso(AT - 11 * 60_000) }, 0],
   ])("never moves a chat on %s", async (_name, row, notes) => {
     const f = fixture();
-    f.entries.push(row);
+    f.entries.push(...[row].flat());
     await f.end();
     expect(f.switchSession).not.toHaveBeenCalled();
     expect(f.appended).toHaveLength(notes);
@@ -127,6 +129,14 @@ describe("contributeLimitSwitch", () => {
     await g.end();
     expect(g.agent.provider).toBe("claude");
     expect(g.appended).toEqual([]);
+    // Somebody picks another account at ZeroSub's button in that moment.
+    const h = fixture();
+    h.entries.push(zerosubRow());
+    const thenSwitch = h.switchSession.getMockImplementation()!;
+    h.switchSession.mockImplementationOnce((...args) => { h.entries.push(zerosubRow({ reason: "manual", outcome: "switched", to: "B" })); return thenSwitch(...args); });
+    await h.end();
+    expect(h.agent.provider).toBe("claude");
+    expect(h.appended).toEqual([]);
   });
 
   it("skips a vendor without room, one it just left and one ZeroSub did not answer for", async () => {
@@ -155,13 +165,13 @@ describe("contributeLimitSwitch", () => {
   });
 
   it("leaves one note when no vendor fits, and none is repeated for the same row", async () => {
-    const f = fixture({ mode: "default" });
+    const f = fixture({ next: [{ ...NEXT[0]!, mode: "full-access" }, { ...NEXT[2]!, mode: null }] });
     f.entries.push(zerosubRow());
     await f.end();
     await f.end();
     expect(f.switchSession).not.toHaveBeenCalled();
     expect(f.appended).toHaveLength(1);
-    expect(f.appended[0]).toMatchObject({ kind: limitNoteKind, data: { message: expect.stringContaining("no permission mode as strict") } });
+    expect(f.appended[0]).toMatchObject({ kind: limitNoteKind, data: { message: expect.stringMatching(/ChatGPT: its permission mode .*opencode: its permission mode/) } });
   });
 
   it.each(["refused", "uncertain"] as const)("tries one vendor only when the answer is %s, and says so", async (state) => {
@@ -173,18 +183,54 @@ describe("contributeLimitSwitch", () => {
     expect(f.appended).toMatchObject([{ data: { message: "Kontor could not move this chat to ChatGPT. Resolve the pending permission request." } }]);
   });
 
+  it.each([
+    ["Claude's Always Ask", { mode: "default" }, "asks before it runs commands"],
+    ["Claude's Accept File Edits", { mode: "acceptEdits" }, "asks before it runs commands"],
+    ["Codex's Default Permissions", { provider: "codex", mode: "auto" }, "asks before it runs commands"],
+    ["Plan mode", { mode: "plan" }, "asks before it runs commands"],
+    ["an unknown mode", { mode: "new" }, "asks before it runs commands"],
+    ["blocked tools", { options: { disallowedTools: ["Bash"], fast_mode: true } }, "its own vendor settings"],
+    ["a read-only sandbox", { provider: "codex", mode: "auto-review", options: { sandbox_mode: "read-only" } }, "its own vendor settings"],
+  ])("leaves a chat with %s where it is and says why", async (_name, options, reason) => {
+    const f = fixture(options);
+    f.entries.push(zerosubRow({ family: f.agent.provider }));
+    await f.end();
+    expect(f.switchSession).not.toHaveBeenCalled();
+    expect(f.appended).toMatchObject([{ data: { message: expect.stringContaining(reason) } }]);
+  });
+
+  it.each([
+    ["codex", "auto-review", "claude", "auto"], ["codex", "full-access", "claude", "auto"], ["claude", "bypassPermissions", "codex", "auto-review"],
+  ])("moves a %s chat in %s to %s in the listed mode", async (from, mode, to, listed) => {
+    const f = fixture({ provider: from, mode, options: { fast_mode: true } });
+    f.entries.push(zerosubRow({ family: from }));
+    await f.end();
+    expect(f.switchSession.mock.calls[0]![0]).toMatchObject({ provider: to, modeId: listed });
+  });
+
+  it("looks at a turn that ended at the limit while an earlier one was still followed", async () => {
+    const f = fixture();
+    f.onWait.push(() => {
+      f.agent.activeTurn = { turnId: "turn-2" };
+      f.entries.push(says("user_message", "Your worker finished", "turn-2"), says("assistant_message", "You've hit your limit · resets 3pm", "turn-2"));
+      void f.hook("turn-2");
+    }, () => { f.agent.activeTurn = null; f.entries.push(zerosubRow()); });
+    await f.end();
+    expect(f.switchSession).toHaveBeenCalledOnce();
+  });
+
+  it("says that a move waits behind queued messages", async () => {
+    const f = fixture();
+    f.entries.push(zerosubRow());
+    f.switchSession.mockResolvedValueOnce({ state: "queued", message: "Queued.", agentId: AGENT, provider: null, model: null } as never);
+    await f.end();
+    expect(f.appended).toMatchObject([{ data: { message: "Messages are waiting in this chat's queue. It moves to ChatGPT after them." } }]);
+  });
+
   it("starts nothing once the plugin stops", async () => {
     const f = fixture();
     f.onWait.push(() => { f.entries.push(zerosubRow()); f.stop(); });
     await f.end();
     expect(f.switchSession).not.toHaveBeenCalled();
   });
-});
-
-describe("matchingMode", () => {
-  const [claude, codex, opencode] = createProviders({ entries: ENTRIES });
-  it.each([
-    ["auto-review", codex, claude, "auto"], ["full-access", codex, claude, "bypassPermissions"], ["acceptEdits", claude, codex, "auto-review"],
-    ["plan", claude, opencode, "plan"], ["plan", claude, codex, null], ["default", claude, opencode, null], ["unknown", claude, codex, null], [null, claude, codex, null],
-  ])("maps %s without loosening it", (mode, source, target, expected) => { expect(matchingMode(source, mode, target!)).toBe(expected); });
 });

@@ -4,6 +4,7 @@ import { z } from "zod";
 import { limitNoteKind, limitSwitchSettings, type NextVendor } from "../shared/limit-switch";
 import { createChoiceProblem, createProviders, type CreateProvider } from "../shared/session-create";
 import { connected, openLocal } from "./capacity-host";
+import { hasKontorLabels } from "./labels";
 import type { SwitchSession } from "./session-switch";
 
 /** The vendors whose accounts ZeroSub manages, by Paseo provider. Only their limits end in a ZeroSub row. */
@@ -18,6 +19,10 @@ const VENDORS_FOR_MS = 45_000;
 const ROW_MAX_AGE_MS = 10 * 60_000;
 /** A chat does not return to a vendor it left this recently, so two empty vendors never pass it back and forth. */
 const RETURN_AFTER_MS = 30 * 60_000;
+/** The modes in which no person is asked before a command runs. In any other mode somebody approves, and the chat stays. */
+const UNATTENDED: Readonly<Record<string, readonly string[]>> = { claude: ["auto", "bypassPermissions"], codex: ["auto-review", "full-access"] };
+/** Vendor settings that restrict nothing. Paseo's switch drops every vendor setting, so a chat with any other one stays. */
+const HARMLESS_SETTINGS: readonly string[] = ["fast_mode"];
 /** Paseo's order from strictest to loosest. */
 const TIERS = ["planning", "safe", "moderate", "dangerous"];
 
@@ -66,25 +71,13 @@ const pause = (ms: number, signal: AbortSignal) => new Promise<void>((resolve) =
   signal.addEventListener("abort", done);
 });
 
-/**
- * The strictest-preserving mode on the next vendor: never looser than the chat's own, as close to it as the vendor
- * offers, and its default among equals. Plan mode only ever pairs with plan mode. Null: the vendor has none.
- */
-export function matchingMode(source: CreateProvider | undefined, modeId: string | null, target: CreateProvider): string | null {
-  const tier = (mode: { colorTier?: string | null } | undefined) => TIERS.indexOf(mode?.colorTier ?? "");
-  const ceiling = tier(source?.modes.find((mode) => mode.id === modeId));
-  if (ceiling < 0) return null;
-  const fits = target.modes.filter((mode) => tier(mode) >= 0 && tier(mode) <= ceiling && (tier(mode) === 0) === (ceiling === 0));
-  const best = Math.max(...fits.map(tier));
-  const equals = fits.filter((mode) => tier(mode) === best);
-  return (equals.find((mode) => mode.id === target.defaultMode) ?? equals[0])?.id ?? null;
-}
+const tierOf = (provider: CreateProvider | undefined, modeId: string | null) => TIERS.indexOf(provider?.modes.find((mode) => mode.id === modeId)?.colorTier ?? "");
 
-/** The ZeroSub row this chat stopped on, while nothing but notes follows it and Kontor has not answered it yet. */
+/** The ZeroSub row this chat stopped on, while it is ZeroSub's latest, only other plugins' notes follow it and Kontor has not answered it yet. */
 function openRow(entries: readonly Entry[], provider: string, now: number): { id: string } | "none" | "unknown" {
-  const index = entries.findLastIndex(({ item }) => item.type === "plugin" && item.pluginId === "zerosub" && item.kind === "zerosub-switch"
-    && (item.data as { reason?: unknown } | undefined)?.reason === "exhausted");
-  if (index < 0 || entries.slice(index + 1).some(({ item }) => item.type !== "plugin" || item.kind === limitNoteKind)) return "none";
+  const index = entries.findLastIndex(({ item }) => item.type === "plugin" && item.pluginId === "zerosub" && item.kind === "zerosub-switch");
+  // A later row means ZeroSub or a person at its account button acted after the limit. Kontor must not act as well.
+  if ((entries[index]?.item.data as { reason?: unknown } | undefined)?.reason !== "exhausted" || entries.slice(index + 1).some(({ item }) => item.type !== "plugin" || item.kind === limitNoteKind)) return "none";
   const at = Date.parse(entries[index]!.timestamp);
   if (!(now - at <= ROW_MAX_AGE_MS)) return "none";
   const row = stayedRow.safeParse(entries[index]!.item);
@@ -106,13 +99,15 @@ function handoff(agentId: string, from: string, to: string): string {
 /**
  * Moves a chat to the next vendor in place when ZeroSub reports that every account of its vendor is used up. ZeroSub
  * keeps switching accounts within one vendor; this only answers its final row, once, with Paseo's own provider switch.
- * It never opens a chat. A chat with a `fleet` label belongs to Kontor's worker continuation and is left alone.
+ * It never opens a chat. A chat with a `fleet` label belongs to Kontor's worker continuation and one with a `kontor.*`
+ * label to kontord; both are left alone.
  */
 export function contributeLimitSwitch(server: PluginServerContext, switchSession: SwitchSession, deps: Deps = {}): () => void {
   const { readyVendors = zerosubReady, wait = pause, now = Date.now } = deps;
   const settings = server.registerSettings(limitSwitchSettings);
   const stopping = new AbortController();
-  const following = new Set<string>();
+  /** The chats being followed, each with the turn end that came meanwhile. */
+  const following = new Map<string, (() => Promise<void>) | null>();
 
   const tail = async (paseo: PaseoApi, agentId: string) => (await paseo.agents.ref(agentId).timeline
     .refetch({ direction: "tail", projection: "canonical", limit: 100 })).entries as unknown as readonly Entry[];
@@ -134,7 +129,7 @@ export function contributeLimitSwitch(server: PluginServerContext, switchSession
     for (const until = now() + POLL_FOR_MS; now() < until && !stopping.signal.aborted;) {
       await wait(POLL_MS, stopping.signal);
       const agent = (await paseo.agents.ref(agentId).refresh())?.agent;
-      if (stopping.signal.aborted || !agent || agent.archivedAt || agent.provider !== provider || agent.activeTurn || agent.labels?.fleet?.trim()) return;
+      if (stopping.signal.aborted || !agent || agent.archivedAt || agent.provider !== provider || agent.activeTurn || agent.labels?.fleet?.trim() || hasKontorLabels(agent.labels)) return;
       const row = openRow(await tail(paseo, agentId), provider, now());
       if (row === "none") continue;
       const problem = row === "unknown" ? "Kontor does not recognise ZeroSub's answer, so it did not move this chat."
@@ -145,37 +140,41 @@ export function contributeLimitSwitch(server: PluginServerContext, switchSession
   }
 
   /** Null once the chat moved or no longer needs it, else the sentence for the person who opens the chat. */
-  async function move(paseo: PaseoApi, agent: { id: string; provider: string; model?: string | null; workspaceId?: string | null; currentModeId?: string | null; runtimeInfo?: { modeId?: string | null } | null },
+  async function move(paseo: PaseoApi, agent: { id: string; provider: string; model?: string | null; workspaceId?: string | null; currentModeId?: string | null; runtimeInfo?: { modeId?: string | null } | null; options?: Record<string, unknown> },
     rowId: string): Promise<string | null> {
+    const modeId = agent.currentModeId ?? agent.runtimeInfo?.modeId ?? null;
+    if (!UNATTENDED[agent.provider]?.includes(modeId ?? "")) return "Kontor left this chat here, because it asks before it runs commands. You can move it yourself with Take over.";
+    if (Object.keys(agent.options ?? {}).some((key) => !HARMLESS_SETTINGS.includes(key))) return "Kontor left this chat here, because a move would drop its own vendor settings.";
     const self = (await paseo.hosts.list()).self.serverId ?? "";
     // Paseo lists a vendor as loading for a while after it refreshes. One that hangs must not hide the others.
     const vendors = paseo.providers.waitForReady({ timeoutMs: VENDORS_FOR_MS }).catch(() => paseo.providers.snapshot());
     const [entries, snapshot, ready] = await Promise.all([tail(paseo, agent.id), vendors, readyVendors(self)]);
     const providers = createProviders(snapshot), source = providers.find((entry) => entry.id === agent.provider);
     const left = new Set(entries.filter(({ item, timestamp }) => item.type === "provider_switch" && now() - Date.parse(timestamp) < RETURN_AFTER_MS).map(({ item }) => item.fromProvider));
-    const modeId = agent.currentModeId ?? agent.runtimeInfo?.modeId ?? null;
+    const ceiling = tierOf(source, modeId);
     const skipped: string[] = [];
     for (const choice of await next()) {
       if (choice.provider === agent.provider) continue;
       const target = providers.find((entry) => entry.id === choice.provider), name = VENDORS[choice.provider] ?? target?.label ?? choice.provider;
-      const mode = target ? matchingMode(source, modeId, target) : null;
+      const tier = tierOf(target, choice.mode);
       const why = !target ? "it is not on this host"
         : left.has(choice.provider) ? "this chat left it in the last 30 minutes"
         : !target.available ? "it is not available"
         : choice.provider in VENDORS && !ready ? "ZeroSub did not say whether it has room"
         : choice.provider in VENDORS && !ready!.has(choice.provider) ? "all its accounts are used up"
-        : target.modes.length && !mode ? "it has no permission mode as strict as this chat's"
-        : createChoiceProblem([target], { provider: choice.provider, model: choice.model, effort: choice.effort, modeId: mode });
+        : tier < 0 || tier > ceiling ? "its permission mode in Settings is not known to be as strict as this chat's"
+        : createChoiceProblem([target], { provider: choice.provider, model: choice.model, effort: choice.effort, modeId: choice.mode });
       if (why) { skipped.push(`${name}: ${why.replace(/\.$/, "")}`); continue; }
       const outcome = await switchSession({
         agentId: agent.id, expectedProvider: agent.provider, expectedModel: agent.model ?? null, expectedWorkspaceId: agent.workspaceId ?? null,
-        provider: choice.provider, model: choice.model, thinkingOptionId: choice.effort, modeId: mode,
+        provider: choice.provider, model: choice.model, thinkingOptionId: choice.effort, modeId: choice.mode,
         text: handoff(agent.id, VENDORS[agent.provider] ?? agent.provider, name),
       }, paseo, { allowBackground: true, recheck: async () => {
         const row = openRow(await tail(paseo, agent.id), agent.provider, now());
         return typeof row === "object" && row.id === rowId ? null : "The chat changed.";
       } });
-      if (outcome.state === "switched" || outcome.state === "queued") return null;
+      if (outcome.state === "switched") return null;
+      if (outcome.state === "queued") return `Messages are waiting in this chat's queue. It moves to ${name} after them.`;
       // The chat went on without this row: it moved after all, or a person took it over. Paseo shows both.
       const row = openRow(await tail(paseo, agent.id), agent.provider, now());
       if (typeof row !== "object" || row.id !== rowId) return null;
@@ -189,13 +188,21 @@ export function contributeLimitSwitch(server: PluginServerContext, switchSession
     await paseo.agents.ref(agentId).timeline.append({ type: "plugin", id: `limit-${now()}`, kind: limitNoteKind, version: 1, data: { message: message.slice(0, 1000) } });
   }
 
+  /** One at a time per chat. A turn that ends meanwhile is looked at afterwards, so its limit is not missed. */
+  function start(agentId: string, run: () => Promise<void>): void {
+    if (following.has(agentId)) { following.set(agentId, run); return; }
+    following.set(agentId, null);
+    void run().catch(() => console.warn("Kontor could not follow a chat that may have reached a usage limit.")).finally(() => {
+      const later = following.get(agentId);
+      following.delete(agentId);
+      if (later && !stopping.signal.aborted) start(agentId, later);
+    });
+  }
+
   const stopHook = server.addHook("agent.turn.after", async ({ agent, outcome, turnId }, { paseo }) => {
-    if (stopping.signal.aborted || agent.background || outcome.kind === "canceled" || !(agent.provider in VENDORS) || following.has(agent.id)) return;
-    following.add(agent.id);
+    if (stopping.signal.aborted || agent.background || outcome.kind === "canceled" || !(agent.provider in VENDORS)) return;
     // Not awaited: the wait for ZeroSub's row outlives this hook.
-    void follow(paseo, agent.id, agent.provider, turnId, outcome.kind === "failed")
-      .catch(() => console.warn("Kontor could not follow a chat that may have reached a usage limit."))
-      .finally(() => following.delete(agent.id));
+    start(agent.id, () => follow(paseo, agent.id, agent.provider, turnId, outcome.kind === "failed"));
   });
   return () => { stopHook(); stopping.abort(); };
 }
