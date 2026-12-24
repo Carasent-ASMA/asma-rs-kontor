@@ -48,6 +48,8 @@ pub struct Suggestion {
     pub text: String,
     /// The worst that follows when nobody acts on it.
     pub harm: Harm,
+    /// The author says that it is solved or cannot happen, and that is wrong.
+    pub claimed_solved: bool,
 }
 
 /// The harm of a problem, or of a bad answer to a question, worst first.
@@ -134,19 +136,21 @@ pub struct Report {
 
 impl Report {
     /// The harm decides where an entry belongs, not the list the reviewer put it
-    /// in. A suggestion about a leak or lost data is a question, and a question
-    /// without harm is a suggestion.
+    /// in. A suggestion about a leak or lost data is a question, and so is real
+    /// harm that the author wrongly calls solved. A question without harm is a
+    /// suggestion.
     fn sort_by_harm(&mut self) {
         let (grave, small): (Vec<_>, Vec<_>) = std::mem::take(&mut self.suggestions)
             .into_iter()
-            .partition(|s| s.harm.is_grave());
+            .partition(|s| s.harm.is_grave() || (s.claimed_solved && s.harm != Harm::None));
         let (real, harmless): (Vec<_>, Vec<_>) = std::mem::take(&mut self.questions)
             .into_iter()
             .partition(|q| q.harm != Harm::None);
         let grave = grave.into_iter().map(|s| Question {
             ask: match s.harm {
                 Harm::Leak => Specialist::Security,
-                _ => Specialist::Database,
+                Harm::Data => Specialist::Database,
+                _ => Specialist::Contracts,
             },
             file: s.file,
             line: s.line,
@@ -166,6 +170,7 @@ impl Report {
                 line: q.line,
                 text: q.question,
                 harm: q.harm,
+                claimed_solved: false,
             }));
     }
 
@@ -367,6 +372,7 @@ pub fn decide(
                 line: f.line,
                 text: format!("{} {}", f.problem, f.failure),
                 harm: f.harm,
+                claimed_solved: false,
             };
             (seat.to_owned(), suggestion)
         }));
@@ -632,7 +638,8 @@ mod tests {
             );
             Report::read(&text, None, &[])
         };
-        let remark = r#"{"file":"a","line":7,"text":"t","harm":"leak"}"#;
+        let report_of = |entry: &str| read("suggestions", entry).unwrap().questions.len();
+        let remark = r#"{"file":"a","line":7,"text":"t","harm":"leak","claimed_solved":false}"#;
         for (harm, ask) in [
             ("leak", Specialist::Security),
             ("data", Specialist::Database),
@@ -652,6 +659,10 @@ mod tests {
         for harm in ["user_error", "broken_service", "none"] {
             let report = read("suggestions", &remark.replace("leak", harm)).unwrap();
             assert_eq!((report.suggestions.len(), report.questions.len()), (1, 0));
+            // Real harm that the author wrongly calls solved is a question.
+            let claimed = remark.replace("leak", harm).replace("false", "true");
+            let open = report_of(&claimed);
+            assert_eq!(open, usize::from(harm != "none"));
         }
         let harmless = r#"{"file":"a","line":1,"question":"q","harm":"none","ask":"security"}"#;
         let report = read("questions", harmless).unwrap();

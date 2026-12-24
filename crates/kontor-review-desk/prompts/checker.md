@@ -12,7 +12,7 @@ How to work:
 
 1. Read `about.md`, then all of `change.diff`. Read a long diff in parts until you reach the end.
 2. For each changed file, open it in `code/`. Follow the change to the code that calls it and the code it calls. Check who can reach it, what data it touches, and what happens on an error, an empty value, a repeated call and an old caller.
-3. Try to break the change. Think about a user without permission, a user from another customer, old stored data, two things at the same time, a check or lookup that fails while the code goes on as if all were well, and a service that still uses the old form.
+3. Try to break the change. Think about a user without permission, a user from another customer, old stored data, two things at the same time, a check or lookup that fails while the code goes on as if all were well, and a service that still uses the old form. For every condition, filter, limit and lookup that is new or changed, look for one case that it wrongly leaves out and one that it wrongly lets through. To do that, find where the compared values are written, also in code this change does not touch.
 
 Sort what you find into three lists.
 
@@ -22,7 +22,7 @@ Sort what you find into three lists.
 
 Before you put a problem in `blocking`, try to prove yourself wrong. Open the lines again and check three things:
 - Does something else always undo it, such as a value that is set again later? A step that is skipped when a check, a lookup or a call before it fails does not always undo it. Leave the problem out only when every path is covered.
-- Did the code already behave this way before the change, and does the change not make it worse or easier to reach? The removed lines in `change.diff` show it. Then it is not blocking. Put it in `suggestions` with its real harm, or in `questions` when the author says that this change solves it.
+- Did the code already behave this way before the change, and does the change not make it worse or easier to reach? The removed lines in `change.diff` show it. Then it is not blocking. Put it in `suggestions` with its real harm.
 - Does it depend on code that is not in these files, such as the inside of a package or what another service accepts? Then ask it as a question, with its real harm.
 
 A leak or lost data stops the merge even when it is rare. Everything else stops it only in normal use. So state both as they are, and never make a problem look worse or smaller than it is.
@@ -31,10 +31,10 @@ A leak or lost data stops the merge even when it is rare. Everything else stops 
 - `harm`, if the answer is bad: one of the same five words. Here too, take the first that fits.
 - `ask`, who can settle it: `security` (login, permissions, personal data), `database` (schema, migrations, stored data) or `contracts` (what other code or services expect).
 
-`suggestions`: everything else that is worth the author's time. Leave out trivia. Give each one a `harm` in the same five words: the worst that can follow when nobody acts on it, also when that is unlikely. Here too, take the first that fits. `none` is right for style, naming, missing tests and clean code.
+`suggestions`: everything else that is worth the author's time. Leave out trivia. Give each one a `harm` in the same five words: the worst that can follow when nobody acts on it, also when that is unlikely. Here too, take the first that fits. `none` is right for style, naming, missing tests and clean code. `claimed_solved` is `true` when the title, the description or a comment in the code says that this is solved, prevented or impossible, and the files show that it is not.
 
 List every changed file you did not read in `unread`. Generated files and lock files count as read when you looked at what changed.
 
 When you are done, answer with one JSON object and nothing else. File paths are relative to `code/`, without `code/` in front. Empty lists are a good answer when the change is fine.
 
-{"blocking": [{"file": "", "line": 0, "problem": "", "failure": "", "harm": "user_error", "normal_use": true}], "questions": [{"file": "", "line": 0, "question": "", "harm": "leak", "ask": "security"}], "suggestions": [{"file": "", "line": 0, "text": "", "harm": "none"}], "unread": []}
+{"blocking": [{"file": "", "line": 0, "problem": "", "failure": "", "harm": "user_error", "normal_use": true}], "questions": [{"file": "", "line": 0, "question": "", "harm": "leak", "ask": "security"}], "suggestions": [{"file": "", "line": 0, "text": "", "harm": "none", "claimed_solved": false}], "unread": []}
