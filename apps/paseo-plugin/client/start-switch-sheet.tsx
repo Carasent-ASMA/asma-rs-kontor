@@ -5,8 +5,8 @@ import { ProjectChip, ProjectPanel, type ProjectMode } from "./project-panel";
 import { Capacity } from "./ai-capacity";
 import type { TakeoverOutcome } from "../shared/session-lifecycle";
 import { SummaryAttachmentHelp } from "./summary-attachments";
-import { useCallback, useEffect, useRef, useState, type ReactNode, type Ref, type RefObject } from "react";
-import { Platform, Pressable, ScrollView, Text, View, useWindowDimensions } from "react-native";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type Ref, type RefObject } from "react";
+import { FlatList, Platform, Pressable, ScrollView, Text, View, useWindowDimensions } from "react-native";
 import { Icon, TextInput, useToast } from "@getpaseo/plugin/client/react-native";
 import { getPaseoClient, useHosts, useRpc, type PluginHostProps, type PluginHostSummary, type PluginOpenScreenInput } from "@getpaseo/plugin/client";
 import { organizationPresentation, DEFAULT_ORGANIZATION_SETTINGS } from "../shared/organization";
@@ -27,7 +27,7 @@ import { Action, COARSE_POINTER, CONTROL_HEIGHT, IconButton, type Colors } from 
 import { clearRecent, readSavedEntries, recentRows, RECENT_SHOWN, useRecent, type RecentRecord, type RecentState } from "./recent-sessions";
 import { copySessionId, SessionActionsMenu, type SessionAction } from "./session-actions-menu";
 import type { DirectoryEntry, DirectoryState } from "./session-directory";
-import { buildOrganizationTree, flattenOrganizationTree, sessionState } from "./session-organization";
+import { buildOrganizationTree, flattenOrganizationTree, sessionState, type OrganizationRow } from "./session-organization";
 import { byLastActivity, totalsDetail, type SessionTotals } from "./session-row-format";
 import { heldOrder, type HeldOrder } from "./list-order";
 import { backgroundUnavailable, type SessionStateCount } from "./session-state-counts";
@@ -150,6 +150,12 @@ export function sessionPlace(entry: DirectoryEntry): string {
 }
 
 export type SwitchRow = { readonly entry: DirectoryEntry; readonly detail: string };
+
+type SwitchListRow = { readonly kind: "entry"; readonly entry: DirectoryEntry } | Exclude<OrganizationRow, { readonly kind: "empty" }>;
+const switchListRowKey = (row: SwitchListRow): string =>
+  row.kind === "entry" ? `entry:${row.entry.id}`
+    : row.kind === "group" ? `group:${row.group.key}`
+      : `session:${row.parentKey}:${row.entry.id}`;
 
 /**
  * Last visited in its own order: the first 8 without a query, the first 20 of its matches with one, every one with
@@ -411,14 +417,14 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
   const nativeGated = Platform.OS !== "web";
   const nativeHostScrolls = popover && nativeGated;
   const pulseGate = useRowVisibility();
-  const pulseBody = useRef<ScrollView>(null);
+  const pulseBody = useRef<MeasurableView | null>(null);
   const pulseEvaluate = useCallback(() => {
     if (!nativeGated || nativeHostScrolls) return;
-    // react-native's ScrollView type omits measureInWindow, but every mounted instance carries it.
-    pulseGate.measure(pulseBody.current as MeasurableView | null);
+    pulseGate.measure(pulseBody.current);
   }, [nativeGated, nativeHostScrolls, pulseGate]);
   // Filter display only. Archive preflight still needs every child on the host.
-  const entries = folder ? archive.directory.entries.filter(folder.includes) : archive.directory.entries;
+  const directoryEntries = archive.directory.entries;
+  const entries = useMemo(() => folder ? directoryEntries.filter(folder.includes) : directoryEntries, [directoryEntries, folder]);
   const recentIds = recentRows(entries, recent.record).map((row) => row.entry.id);
   const opened = new Map(recent.record.visits.map((visit) => [visit.id, visit.at]));
   const freshness = nativeFreshnessLabel({ hostStatus, status: directory.status, live: directory.live, source: directory.source, inventoryComplete: directory.inventoryComplete });
@@ -435,8 +441,10 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
   useEffect(() => { order.current = held; });
   const listedById = new Map(listed.rows.map((entry) => [entry.id, entry]));
   const rows = held.ids.map((id) => listedById.get(id)!);
-  // Selection covers every known match, shown or not, and keeps its exact IDs when the state or search changes.
-  const matches = switchList(entries, status, query, clock.now, recent.record, preferences.favorites, true).rows.filter((entry) => entry.archivedAt === null).map((entry) => entry.id);
+  // Selection and the grouped tree cover every known match, shown or not; the flat list still caps its rows.
+  const matchedEntries = useMemo(() => switchList(entries, status, query, clock.now, recent.record, preferences.favorites, true).rows.filter((entry) => entry.archivedAt === null),
+    [entries, status, query, recent.record, preferences.favorites]);
+  const matches = matchedEntries.map((entry) => entry.id);
   const [detailsId, setDetailsId] = useState<string | null>(null);
   const selectionScope = JSON.stringify([hostId, project?.id]);
   const selection = useArchiveSelection(selectionScope, matches, folder ? entries : undefined);
@@ -614,12 +622,24 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
   else if (!rows.length && recent.record.clearedAt !== null) empty = `Cleared on this device at ${new Date(recent.record.clearedAt).toLocaleTimeString()}. Sessions you open from Kontor after that appear here.`;
   else if (!rows.length) empty = "Sessions you open from Kontor appear here, most recent first.";
   const persistence = persistenceNote(recent.persistence);
-  const tree = layout === "grouped"
-    ? flattenOrganizationTree(buildOrganizationTree({ entries: rows, favorites: preferences.favorites, siblingOrder: preferences.siblingOrder, displayMappings: preferences.displayMappings, grouping: presentation.grouping }),
+  const tree = useMemo(() => layout === "grouped"
+    ? flattenOrganizationTree(buildOrganizationTree({ entries: matchedEntries, favorites: preferences.favorites, siblingOrder: preferences.siblingOrder, displayMappings: preferences.displayMappings, grouping: presentation.grouping }),
       // Every match shows: groups open until collapsed here, and Kontor's saved disclosure is left alone.
       expanded, false, () => true)
-    : null;
-  const items = <>
+    : null, [layout, matchedEntries, preferences.favorites, preferences.siblingOrder, preferences.displayMappings, presentation.grouping, expanded]);
+  const listRows: SwitchListRow[] = tree
+    ? tree.filter((item): item is Exclude<OrganizationRow, { readonly kind: "empty" }> => item.kind !== "empty")
+    : rows.map((entry) => ({ kind: "entry" as const, entry }));
+  const shownCount = tree ? matchedEntries.length : rows.length;
+  const renderListRow = (item: SwitchListRow) => {
+    if (item.kind === "entry") return row(item.entry);
+    const key = item.kind === "group" ? item.group.key : `${item.parentKey}:${item.entry.id}`;
+    return <OrganizationRowView key={key} row={item} colors={colors} compact={compact} disabled={false} arranging={false} selected={false} favorite={false}
+      onToggle={() => { if (item.kind === "group") setExpanded((current) => ({ ...current, [item.group.key]: !item.expanded })); }} onMove={() => undefined} onSelect={() => undefined}>
+      {item.kind === "session" ? row(item.entry, `session-row-${item.entry.id}`) : null}
+    </OrganizationRowView>;
+  };
+  const listHead = <>
     {freshness === "Live" ? null : <Text testID="kontor-switch-freshness" style={muted}>Last known · {freshness}</Text>}
     {canOpen ? null : <Text style={muted}>This Paseo app does not let plugins open sessions; rows are listed only.</Text>}
     {/* The row keeps its menu while one archive runs, so progress is said here until its result replaces it. */}
@@ -628,19 +648,13 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
     {archive.notice ? <Text testID="kontor-switch-archive-result" accessibilityRole={archive.notice.error ? "alert" : undefined} role={archive.notice.error ? undefined : "status"} accessibilityLiveRegion="polite" style={{ ...muted, color: archive.notice.error ? colors.statusWarning : colors.foreground }}>{archive.notice.message}</Text> : null}
     {archive.notice?.review ? <Action small label="Open Sessions to review archive" colors={colors} onPress={() => showView("sessions", "all", "")} /> : null}
     {status === "recent" ? <DeviceNote colors={colors} help={COVERAGE} /> : null}
-    {tree ? tree.map((item) => {
-      if (item.kind === "empty") return null;
-      const key = item.kind === "group" ? item.group.key : `${item.parentKey}:${item.entry.id}`;
-      return <OrganizationRowView key={key} row={item} colors={colors} compact={compact} disabled={false} arranging={false} selected={false} favorite={false}
-        onToggle={() => { if (item.kind === "group") setExpanded((current) => ({ ...current, [item.group.key]: !item.expanded })); }} onMove={() => undefined} onSelect={() => undefined}>
-        {item.kind === "session" ? row(item.entry, `session-row-${item.entry.id}`) : null}
-      </OrganizationRowView>;
-    }) : rows.map((entry) => row(entry))}
+  </>;
+  const listFoot = <>
     {empty ? <Text testID="kontor-switch-empty" style={{ ...muted, fontSize: 12, lineHeight: 16, paddingVertical: 10 }}>{empty}</Text> : null}
     <View style={{ borderTopWidth: 1, borderColor: colors.border, marginTop: 6, paddingTop: 4, gap: 2 }}>
       <View style={{ flexDirection: "row", alignItems: "center", gap: 6, minHeight: 32 }}>
-        <Text testID="kontor-switch-count" style={{ ...muted, flex: 1 }}>{unread ? "Total unavailable" : backgroundGap ? `${rows.length} shown · total unavailable` : `${rows.length} of ${total}`}</Text>
-        {rows.length < total ? <Action small label={`Show ${total - rows.length} more`} accessibilityLabel={`Show the other ${total - rows.length} of ${total}`} colors={colors} onPress={() => setRevealed(true)} /> : null}
+        <Text testID="kontor-switch-count" style={{ ...muted, flex: 1 }}>{unread ? "Total unavailable" : backgroundGap ? `${shownCount} shown · total unavailable` : `${shownCount} of ${total}`}</Text>
+        {!tree && rows.length < total ? <Action small label={`Show ${total - rows.length} more`} accessibilityLabel={`Show the other ${total - rows.length} of ${total}`} colors={colors} onPress={() => setRevealed(true)} /> : null}
         {status === "recent" ? <Action small label="Clear recent" accessibilityLabel="Clear recent on this device" colors={colors} onPress={() => clearRecent(hostId)} /> : null}
       </View>
       {saved.ids.length ? <Text style={muted}>{`Saved entries from an earlier version (${saved.ids.length}), visit time and host unknown, are listed under Last visited in Sessions.`}</Text> : null}
@@ -652,9 +666,17 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
   </>;
   const list = { testID: "kontor-switch-list", role: "list", accessibilityLabel: `${quickFilterLabel(status)} sessions${query.trim() ? ` matching ${query.trim()}` : ""}` } as const;
   const offered = project && create.state.status === "ready" ? create.state.options.desks[0] : null;
-  // The host's popover already scrolls; a second vertical scroller inside it would fight it on touch.
-  const sessions = popover ? <View {...list}>{items}</View>
-    : <ScrollView {...list} ref={pulseBody} keyboardShouldPersistTaps="handled" scrollEventThrottle={120} onScroll={pulseEvaluate} onLayout={pulseEvaluate} style={{ flexGrow: sidebar ? 1 : 0, flexShrink: 1 }}>{items}</ScrollView>;
+  // The host's popover already scrolls; a second vertical scroller inside it would fight it on touch. The
+  // screen and sidebar own their scroll, so a virtualized FlatList mounts only the rows in view.
+  const sessions = popover ? <View {...list}>{listHead}{listRows.map(renderListRow)}{listFoot}</View>
+    : <FlatList {...list} ref={(node) => {
+      // FlatList exposes the underlying ScrollView host ref, which carries measureInWindow.
+      const scroll = (node as unknown as { getNativeScrollRef?: () => unknown } | null)?.getNativeScrollRef?.() ?? node;
+      pulseBody.current = scroll as MeasurableView | null;
+    }} data={listRows} keyExtractor={switchListRowKey}
+      renderItem={({ item }) => renderListRow(item)} ListHeaderComponent={listHead} ListFooterComponent={listFoot}
+      initialNumToRender={24} windowSize={11} keyboardShouldPersistTaps="handled" scrollEventThrottle={120}
+      onScroll={pulseEvaluate} onLayout={pulseEvaluate} style={{ flexGrow: sidebar ? 1 : 0, flexShrink: 1 }} />;
   const body = mode === "new"
     ? <NewLsaForm key={lead.key} quickChat={lead.quick} quickTarget={lead.quickTarget} initialSource={lead.source}
       hostId={hostId} colors={colors} compact={compact} hostScrolls={popover} options={create.state} onRefresh={create.refresh} canOpen={canOpen}

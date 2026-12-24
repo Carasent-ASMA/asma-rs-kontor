@@ -3069,7 +3069,7 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
   // One archive from the row menu: no sheet and no focus move; the toast and the row's own line report it, and Review
   // archive on the recovery line opens what stays unresolved.
   const archiveOne = (entry: DirectoryEntry) => {
-    if (!canStart) return;
+    if (!canStart || (folder && !folder.includes(entry))) return;
     lifecycle.clear();
     setArchivingId(entry.id);
     void lifecycle.prepare("archive", "filtered", [entry.id]).then((result) => {

@@ -32,10 +32,11 @@ export function sessionPageEntry({ agent, project }: NativeEntry): NonNullable<S
 
 /**
  * Paseo leaves sessions without a project out for a client that does not say it can show them. The app says so and the
- * plugin's own connection does not, so its list would silently lack them.
+ * plugin's own connection does not, so its list would silently lack them. The client SDK also defaults all_providers to
+ * true, which adds rows for provider ids Paseo's own list leaves out; turn that off so Kontor counts the same sessions.
  */
 function openSessions() {
-  try { return openLocal({ clientId: "kontor-session-page", capabilities: { projectless_workspaces: true } }); }
+  try { return openLocal({ clientId: "kontor-session-page", capabilities: { projectless_workspaces: true, all_providers: false } }); }
   catch { return null; }
 }
 
