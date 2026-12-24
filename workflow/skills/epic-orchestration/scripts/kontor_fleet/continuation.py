@@ -994,9 +994,10 @@ try {
         response.toString()!=="!") throw Error();
   }
   async function inspect() {
-  if (["plan","switch"].includes(operation?.step)) {
-    // ZeroSub's provider move must be off before Kontor moves a seat. Read the
-    // live preference only; an unreadable setting refuses the switch.
+  if (["plan","switch"].includes(operation?.step) &&
+      ["claude","codex"].includes(operation.source?.provider)) {
+    // ZeroSub moves only Claude and Codex sessions itself. Its fork preference
+    // must be off before Kontor moves one of those providers. Read only.
     const raw=await client.invokePluginRpc("zerosub","settings.preferences.read",{});
     const prefs=raw?.output??raw?.result??raw;
     if (prefs?.status!=="ready" || prefs.values?.forkOtherProvider!==false) throw Error();
