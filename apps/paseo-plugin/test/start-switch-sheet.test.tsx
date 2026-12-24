@@ -88,6 +88,7 @@ import { Action, IconButton } from "../client/page-controls";
 import { ProjectChip, ProjectPanel } from "../client/project-panel";
 import { SessionActionsMenu, type SessionAction } from "../client/session-actions-menu";
 import { SessionLayoutControl } from "../client/session-layout-control";
+import type { OrganizationGroup } from "../client/session-organization";
 import { joinInstallations } from "../client/installations";
 import { selectSessionServer, ServerChoices, sessionServer } from "../client/session-server";
 import { sessionEntry } from "./session-fixtures";
@@ -121,6 +122,15 @@ const measure = (view: { tree: Element[]; render(): unknown }, width: number) =>
 /** The drawn subtree under a testID, such as one session row. */
 const within = (tree: Element[], id: string) => elements(byTestId(tree, id));
 const rowIds = (tree: Element[]) => tree.filter((node) => node.type === DenseSessionRow).map((node) => (node.props.entry as DirectoryEntry).id);
+const topGroups = (tree: Element[]) => tree.filter((node) => node.type === OrganizationRowView && (node.props.row as { kind: string }).kind === "group"
+  && (node.props.row as { readonly group: OrganizationGroup }).group.depth === 0)
+  .map((node) => (node.props.row as { readonly group: OrganizationGroup }).group);
+const groupHeader = (tree: Element[], label: string) => {
+  const node = tree.find((candidate) => candidate.type === OrganizationRowView && (candidate.props.row as { kind: string }).kind === "group"
+    && (candidate.props.row as { readonly group: OrganizationGroup }).group.depth === 0
+    && (candidate.props.row as { readonly group: OrganizationGroup }).group.label === label)!;
+  return elements(node).find((child) => child.props["aria-expanded"] !== undefined)!;
+};
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 const NOW = Date.parse("2026-10-22T12:00:00.000Z");
@@ -138,6 +148,8 @@ const outcome = (state: CreateOutcome["state"], patch: Partial<CreateOutcome> = 
 const prompted = (id: string, at: number, overrides: Parameters<typeof sessionEntry>[1] = {}) => ({ ...sessionEntry(id, overrides), lastUserMessageAt: new Date(at).toISOString() });
 const directory = (entries: DirectoryEntry[], live = true): DirectoryState => ({ entries, status: "ready", live, lastUpdatedAt: NOW, error: null, staleReason: null, pages: 1, includeArchived: false });
 const complete = (entries: DirectoryEntry[]): DirectoryState => ({ ...directory(entries), inventoryComplete: true });
+const firstPage = (entries: DirectoryEntry[]): DirectoryState => ({ ...directory(entries), status: "loading", live: false, lastUpdatedAt: null, inventoryComplete: false, source: "direct" });
+const reconnected = (entries: DirectoryEntry[]): DirectoryState => ({ ...complete(entries), status: "stale", live: false, inventoryComplete: false, source: "direct" });
 /** 23 running sessions, two of them Billing; one idle and one archived. */
 const RUNNING = [
   ...Array.from({ length: 21 }, (_, index) => sessionEntry(`run-${index}`, { status: "running", title: `Route review ${index}` })),
@@ -1217,9 +1229,9 @@ describe("Start or switch sheet", () => {
     expect(model.settings.save).toHaveBeenLastCalledWith(expect.objectContaining({ layout: "flat" }), "rev-1");
   });
 
-  it("opens every group of a grouped state until it is collapsed here, with no favorite stars", () => {
+  it("opens every group of a short grouped state until it is collapsed here, with no favorite stars", () => {
     model.settings.values = { ...DEFAULT_ORGANIZATION_SETTINGS, layout: "grouped" };
-    const s = sheet({ directory: complete(RUNNING) });
+    const s = sheet({ directory: complete(RUNNING.slice(0, 10)) });
     choose(s, "kontor-switch-state-running");
     const headers = () => s.tree.filter((node) => node.type === OrganizationRowView && (node.props.row as { kind: string }).kind === "group")
       .map((node) => elements(node).find((child) => child.props["aria-expanded"] !== undefined)!);
@@ -1229,6 +1241,101 @@ describe("Start or switch sheet", () => {
     press(headers()[0]); s.render();
     expect(headers()[0]!.props["aria-expanded"]).toBe(false);
     expect(rowIds(s.tree)).toEqual([]);
+  });
+
+  it("closes top-level desks on a long grouped list, caps each opened desk separately, and keeps the chosen state", () => {
+    model.settings.values = { ...DEFAULT_ORGANIZATION_SETTINGS, layout: "grouped" };
+    const adam = Array.from({ length: 25 }, (_, index) => sessionEntry(`adam-${index}`, { status: "idle", projectKey: "prj_adam", projectName: "DESK • ADAM", workspaceId: "wks_adam", title: `Adam review ${index}` }));
+    const review = Array.from({ length: 25 }, (_, index) => sessionEntry(`review-${index}`, { status: "idle", projectKey: "prj_review", projectName: "DESK • PR REVIEW", workspaceId: "wks_review", title: `Review ${index}` }));
+    const s = sheet({ sidebar: true, directory: complete([...adam, ...review]) });
+    measure(s, 600);
+    choose(s, "kontor-switch-state-all");
+    expect(topGroups(s.tree).map((group) => group.label).sort()).toEqual(["DESK • ADAM", "DESK • PR REVIEW"]);
+    for (const group of topGroups(s.tree)) expect(group.aggregate.total).toBe(25);
+    expect(rowIds(s.tree)).toEqual([]);
+    expect(groupHeader(s.tree, "DESK • ADAM").props["aria-expanded"]).toBe(false);
+    expect(groupHeader(s.tree, "DESK • PR REVIEW").props["aria-expanded"]).toBe(false);
+    choose(s, "kontor-switch-state-recent"); choose(s, "kontor-switch-state-all");
+    press(groupHeader(s.tree, "DESK • PR REVIEW")); s.render();
+    expect(groupHeader(s.tree, "DESK • PR REVIEW").props["aria-expanded"]).toBe(true);
+    expect(groupHeader(s.tree, "DESK • ADAM").props["aria-expanded"]).toBe(false);
+    const reviewShown = rowIds(s.tree);
+    expect(reviewShown).toHaveLength(19);
+    expect(reviewShown.every((id) => id.startsWith("review-"))).toBe(true);
+    press(groupHeader(s.tree, "DESK • PR REVIEW")); s.render();
+    expect(rowIds(s.tree)).toEqual([]);
+    press(groupHeader(s.tree, "DESK • ADAM")); s.render();
+    const adamShown = rowIds(s.tree);
+    expect(adamShown).toHaveLength(19);
+    expect(adamShown.every((id) => id.startsWith("adam-"))).toBe(true);
+    press(groupHeader(s.tree, "DESK • PR REVIEW")); s.render();
+    expect(rowIds(s.tree).filter((id) => id.startsWith("review-"))).toEqual(reviewShown);
+    expect(rowIds(s.tree).filter((id) => id.startsWith("adam-"))).toEqual(adamShown);
+    press(groupHeader(s.tree, "DESK • ADAM")); s.render();
+    expect(groupHeader(s.tree, "DESK • ADAM").props["aria-expanded"]).toBe(false);
+    expect(rowIds(s.tree).filter((id) => id.startsWith("review-"))).toEqual(reviewShown);
+  });
+
+  it("starts a short grouped list open with every matching row shown", () => {
+    model.settings.values = { ...DEFAULT_ORGANIZATION_SETTINGS, layout: "grouped" };
+    const entries = [
+      ...Array.from({ length: 3 }, (_, index) => sessionEntry(`adam-${index}`, { status: "idle", projectKey: "prj_adam", projectName: "DESK • ADAM", workspaceId: "wks_adam" })),
+      ...Array.from({ length: 3 }, (_, index) => sessionEntry(`review-${index}`, { status: "idle", projectKey: "prj_review", projectName: "DESK • PR REVIEW", workspaceId: "wks_review" })),
+    ];
+    const s = sheet({ sidebar: true, directory: complete(entries) });
+    measure(s, 600);
+    choose(s, "kontor-switch-state-all");
+    expect(rowIds(s.tree)).toHaveLength(6);
+    expect(groupHeader(s.tree, "DESK • ADAM").props["aria-expanded"]).toBe(true);
+    expect(groupHeader(s.tree, "DESK • PR REVIEW").props["aria-expanded"]).toBe(true);
+    const headers = s.tree.filter((node) => node.type === OrganizationRowView && (node.props.row as { kind: string }).kind === "group")
+      .map((node) => elements(node).find((child) => child.props["aria-expanded"] !== undefined)!);
+    expect(headers.every((header) => header.props["aria-expanded"] === true)).toBe(true);
+    expect(byTestId(s.tree, "kontor-switch-count")?.props.children).toBe("6 sessions");
+    expect(action(s.tree, "Show more")).toBeUndefined();
+  });
+
+  it("shows matching sessions and an unnumbered Show more under a grouped list", () => {
+    model.settings.values = { ...DEFAULT_ORGANIZATION_SETTINGS, layout: "grouped" };
+    const entries = [
+      ...Array.from({ length: 25 }, (_, index) => sessionEntry(`adam-${index}`, { status: "idle", projectKey: "prj_adam", projectName: "DESK • ADAM", workspaceId: "wks_adam" })),
+      ...Array.from({ length: 25 }, (_, index) => sessionEntry(`review-${index}`, { status: "idle", projectKey: "prj_review", projectName: "DESK • PR REVIEW", workspaceId: "wks_review" })),
+    ];
+    const s = sheet({ sidebar: true, directory: complete(entries) });
+    measure(s, 600);
+    choose(s, "kontor-switch-state-all");
+    expect(byTestId(s.tree, "kontor-switch-count")?.props.children).toBe("50 sessions");
+    expect(action(s.tree, "Show more")).toBeUndefined();
+    press(groupHeader(s.tree, "DESK • ADAM")); s.render();
+    press(groupHeader(s.tree, "DESK • PR REVIEW")); s.render();
+    expect(rowIds(s.tree)).toHaveLength(38);
+    const more = action(s.tree, "Show more");
+    expect(more).toBeDefined();
+    expect(more!.props.label).toBe("Show more");
+    expect(more!.props.accessibilityLabel).toBe("Show all hidden rows in the open groups");
+    expect(byTestId(s.tree, "kontor-switch-count")?.props.children).toBe("50 sessions");
+    press(more); s.render();
+    expect(rowIds(s.tree)).toHaveLength(50);
+    expect(action(s.tree, "Show more")).toBeUndefined();
+    expect(byTestId(s.tree, "kontor-switch-count")?.props.children).toBe("50 sessions");
+  });
+
+  it("caps a long grouped sidebar to its top-level desks and a short row window", () => {
+    model.settings.values = { ...DEFAULT_ORGANIZATION_SETTINGS, layout: "grouped" };
+    const desks = [["prj_review", "DESK • PR REVIEW", "wks_review", "review"], ["prj_adam", "DESK • ADAM", "wks_adam", "adam"], ["prj_tickets", "DESK • TICKETS", "wks_tickets", "tickets"]] as const;
+    const entries = desks.flatMap(([projectKey, projectName, workspaceId, prefix]) =>
+      Array.from({ length: 400 }, (_, index) => sessionEntry(`${prefix}-${index}`, { status: "idle", projectKey, projectName, workspaceId, title: `${prefix} ${index}` })));
+    const s = sheet({ sidebar: true, directory: complete(entries) });
+    measure(s, 600);
+    choose(s, "kontor-switch-state-all");
+    expect(byTestId(s.tree, "kontor-switch-list")?.type).toBe("ScrollView");
+    expect(rowIds(s.tree)).toEqual([]);
+    expect(topGroups(s.tree).map((group) => group.label).sort()).toEqual(["DESK • ADAM", "DESK • PR REVIEW", "DESK • TICKETS"]);
+    for (const group of topGroups(s.tree)) expect(group.aggregate.total).toBe(400);
+    expect(byTestId(s.tree, "kontor-switch-count")?.props.children).toBe("1200 sessions");
+    press(groupHeader(s.tree, "DESK • PR REVIEW")); s.render();
+    expect(rowIds(s.tree)).toHaveLength(19);
+    expect(action(s.tree, "Show more")).toBeDefined();
   });
 
   it("offers Clear recent only on Last visited", () => {
@@ -1567,6 +1674,127 @@ describe("Start or switch sheet", () => {
     s.render(); s.render();
     expect(rowIds(s.tree)).toHaveLength(entries.length);
     expect(model.rpc["sessions.create"]).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])("includes native desk-room sessions in a chosen project unless another saved project owns their folder, and keeps counts, groups, selection and archive on that same set (sidebar %s)", async sidebar => {
+    const root = { id: "folder:" + "a".repeat(64), name: "ASMA", path: "/work/catalog", icon: "Building2", color: "#75bb8b" };
+    const other = { id: "folder:" + "b".repeat(64), name: "Garden", path: "/work/garden", icon: "House", color: "#75bb8b" };
+    model.settings.values = { ...DEFAULT_ORGANIZATION_SETTINGS, layout: "grouped",
+      projectLibrary: { hostId: "host-a", selected: root.id, projects: [root, other], roots: [], ignored: [] } };
+    const entries = [
+      sessionEntry("desk-running", { status: "running", cwd: "/desk/PR-REVIEW/fix", workspaceId: "desk-ws", projectKey: "prj_review", projectName: "DESK • PR REVIEW" }),
+      sessionEntry("desk-attention", { status: "idle", requiresAttention: true, attentionReason: "finished", cwd: "/desk/ADAM/fix", workspaceId: "desk-ws-adam", projectKey: "prj_adam", projectName: "DESK • ADAM" }),
+      sessionEntry("selected-idle", { status: "idle", cwd: "/work/catalog/subdir", workspaceId: "wks-selected", projectKey: "prj_selected", projectName: "Project" }),
+      sessionEntry("desk-elsewhere", { status: "running", cwd: "/work/garden/desk", workspaceId: "desk-ws-other", projectKey: "prj_other", projectName: "DESK • TICKETS" }),
+      sessionEntry("outside", { status: "running", cwd: "/external/other", workspaceId: "wks-other", projectKey: "prj_outside", projectName: "Project" }),
+    ];
+    const archive = archiveFixture();
+    const s = sheet({ sidebar, directory: complete(entries) });
+    await settle(); s.render();
+    measure(s, 600);
+    const cases = [["all", ["desk-attention", "desk-running", "selected-idle"]], ["running", ["desk-running"]], ["attention", ["desk-attention"]]] as const;
+    for (const [state, expected] of cases) {
+      choose(s, `kontor-switch-state-${state}`);
+      expect(rowIds(s.tree).sort()).toEqual([...expected]);
+      expect(byTestId(s.tree, `kontor-switch-state-${state}`)?.props.count).toMatchObject({ text: String(expected.length) });
+      const top = s.tree.filter((node) => node.type === OrganizationRowView && (node.props.row as { kind: string }).kind === "group"
+        && (node.props.row as { readonly group: OrganizationGroup }).group.depth === 0)
+        .map((node) => (node.props.row as { readonly group: OrganizationGroup }).group);
+      expect(top.reduce((total, group) => total + group.aggregate.total, 0)).toBe(expected.length);
+    }
+    choose(s, "kontor-switch-state-all");
+    const row = s.tree.find((node) => node.type === DenseSessionRow && (node.props.entry as DirectoryEntry).id === "desk-running")!;
+    (row.props.onSelectStart as () => void)(); s.render();
+    const bar = s.tree.find((node) => node.type === SelectionBar)!.props as Parameters<typeof SelectionBar>[0];
+    expect(bar.count).toBe(1);
+    bar.archive.onPress(); await settle(); s.render();
+    expect(archive.preview).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ agentIds: ["desk-running"] }));
+  });
+
+  it.each([true, false])("shows a desk's unowned rooms only in saved projects owning a session of that desk, and an unowned desk in both (sidebar %s)", async sidebar => {
+    const alpha = { id: "folder:" + "a".repeat(64), name: "Alpha", path: "/work/alpha", icon: "Building2", color: "#75bb8b" };
+    const beta = { id: "folder:" + "b".repeat(64), name: "Beta", path: "/work/beta", icon: "House", color: "#75bb8b" };
+    const library = { hostId: "host-a", selected: alpha.id as string | null, projects: [alpha, beta], roots: [], ignored: [] };
+    model.settings.values = { ...DEFAULT_ORGANIZATION_SETTINGS, projectLibrary: library };
+    const entries = [
+      sessionEntry("owned-a", { status: "idle", cwd: "/work/alpha/desk", workspaceId: "w-owned-a", projectKey: "prj_a", projectName: "DESK • PR REVIEW" }),
+      sessionEntry("room-pr", { status: "running", cwd: "/desk/pr/fix", workspaceId: "w-room-pr", projectKey: "prj_pr", projectName: "DESK • PR REVIEW" }),
+      sessionEntry("loose-ticket", { status: "idle", cwd: "/desk/tickets/one", workspaceId: "w-ticket", projectKey: "prj_tickets", projectName: "DESK • TICKETS" }),
+      sessionEntry("owned-b", { status: "idle", cwd: "/work/beta/thing", workspaceId: "w-owned-b", projectKey: "prj_b", projectName: "Project" }),
+    ];
+    const s = sheet({ sidebar, directory: complete(entries) });
+    await settle(); s.render(); measure(s, 600); choose(s, "kontor-switch-state-all");
+    expect(rowIds(s.tree).sort()).toEqual(["loose-ticket", "owned-a", "room-pr"]);
+    expect(byTestId(s.tree, "kontor-switch-state-all")?.props.count).toMatchObject({ text: "3" });
+    library.selected = beta.id;
+    s.render(); s.render();
+    expect(rowIds(s.tree).sort()).toEqual(["loose-ticket", "owned-b"]);
+    expect(byTestId(s.tree, "kontor-switch-state-all")?.props.count).toMatchObject({ text: "2" });
+  });
+
+  it("holds an unowned desk room back on the first page and shows it after the full read", async () => {
+    const alpha = { id: "folder:" + "a".repeat(64), name: "Alpha", path: "/work/alpha", icon: "Building2", color: "#75bb8b" };
+    model.settings.values = { ...DEFAULT_ORGANIZATION_SETTINGS, projectLibrary: { hostId: "host-a", selected: alpha.id, projects: [alpha], roots: [], ignored: [] } };
+    const entries = [sessionEntry("room-pr", { status: "idle", cwd: "/desk/pr/fix", workspaceId: "w-room", projectKey: "prj_pr", projectName: "DESK • PR REVIEW" })];
+    const s = sheet({ sidebar: true, directory: firstPage(entries) });
+    await settle(); s.render(); measure(s, 600); choose(s, "kontor-switch-state-all");
+    expect(rowIds(s.tree)).toEqual([]);
+    expect(byTestId(s.tree, "kontor-switch-empty")?.props.children).toBe("No match yet. The session list is not complete.");
+    s.props.directory = complete(entries); s.render();
+    expect(rowIds(s.tree)).toEqual(["room-pr"]);
+    s.props.directory = complete([sessionEntry("outside", { status: "idle", cwd: "/elsewhere", workspaceId: "w-outside", projectName: "Project" })]); s.render();
+    expect(rowIds(s.tree)).toEqual([]);
+    expect(byTestId(s.tree, "kontor-switch-empty")?.props.children).toBe("No sessions in this view for Alpha.");
+  });
+
+  it("shows a desk's rooms on the first page when that desk's owner is already in the page", async () => {
+    const alpha = { id: "folder:" + "a".repeat(64), name: "Alpha", path: "/work/alpha", icon: "Building2", color: "#75bb8b" };
+    model.settings.values = { ...DEFAULT_ORGANIZATION_SETTINGS, projectLibrary: { hostId: "host-a", selected: alpha.id, projects: [alpha], roots: [], ignored: [] } };
+    const entries = [
+      sessionEntry("owned-a", { status: "idle", cwd: "/work/alpha/desk", workspaceId: "w-owned", projectKey: "prj_a", projectName: "DESK • PR REVIEW" }),
+      sessionEntry("room-pr", { status: "idle", cwd: "/desk/pr/fix", workspaceId: "w-room", projectKey: "prj_pr", projectName: "DESK • PR REVIEW" }),
+      sessionEntry("room-other", { status: "idle", cwd: "/desk/other/fix", workspaceId: "w-other", projectKey: "prj_t", projectName: "DESK • TICKETS" }),
+    ];
+    const s = sheet({ sidebar: true, directory: firstPage(entries) });
+    await settle(); s.render(); measure(s, 600); choose(s, "kontor-switch-state-all");
+    expect(rowIds(s.tree).sort()).toEqual(["owned-a", "room-pr"]);
+  });
+
+  it("keeps unowned desk rooms visible on reconnect when the direct full read is kept", async () => {
+    const alpha = { id: "folder:" + "a".repeat(64), name: "Alpha", path: "/work/alpha", icon: "Building2", color: "#75bb8b" };
+    model.settings.values = { ...DEFAULT_ORGANIZATION_SETTINGS, layout: "grouped", projectLibrary: { hostId: "host-a", selected: alpha.id, projects: [alpha], roots: [], ignored: [] } };
+    const entries = [sessionEntry("room-pr", { status: "idle", cwd: "/desk/pr/fix", workspaceId: "w-room", projectKey: "prj_pr", projectName: "DESK • PR REVIEW" })];
+    const s = sheet({ sidebar: true, directory: firstPage(entries) });
+    await settle(); s.render(); measure(s, 600); choose(s, "kontor-switch-state-all");
+    expect(rowIds(s.tree)).toEqual([]);
+    s.props.directory = complete(entries); s.render();
+    expect(rowIds(s.tree)).toEqual(["room-pr"]);
+    s.props.directory = reconnected(entries); s.render();
+    expect(rowIds(s.tree)).toEqual(["room-pr"]);
+    expect(byTestId(s.tree, "kontor-switch-count")?.props.children).toBe("1 session");
+  });
+
+  it.each(["catalog", "catalog-snapshot"] as const)("holds unowned desk rooms back for a partial %s inventory", async source => {
+    const alpha = { id: "folder:" + "a".repeat(64), name: "Alpha", path: "/work/alpha", icon: "Building2", color: "#75bb8b" };
+    model.settings.values = { ...DEFAULT_ORGANIZATION_SETTINGS, layout: "grouped", projectLibrary: { hostId: "host-a", selected: alpha.id, projects: [alpha], roots: [], ignored: [] } };
+    const entries = [sessionEntry("room-pr", { status: "idle", cwd: "/desk/pr/fix", workspaceId: "w-room", projectKey: "prj_pr", projectName: "DESK • PR REVIEW" })];
+    const s = sheet({ sidebar: true, directory: { ...complete(entries), status: "stale", live: false, inventoryComplete: false, source } });
+    await settle(); s.render(); measure(s, 600); choose(s, "kontor-switch-state-all");
+    expect(rowIds(s.tree)).toEqual([]);
+    expect(byTestId(s.tree, "kontor-switch-empty")?.props.children).toBe("No match yet. The session list is not complete.");
+    expect(byTestId(s.tree, "kontor-switch-count")?.props.children).toBe("0 sessions so far");
+  });
+
+  it("says how many sessions so far until the grouped list has completed a read", () => {
+    model.settings.values = { ...DEFAULT_ORGANIZATION_SETTINGS, layout: "grouped" };
+    const entries = [sessionEntry("one"), sessionEntry("two")];
+    const s = sheet({ sidebar: true, directory: firstPage(entries) });
+    measure(s, 600); choose(s, "kontor-switch-state-all");
+    expect(byTestId(s.tree, "kontor-switch-count")?.props.children).toBe("2 sessions so far");
+    s.props.directory = reconnected(entries); s.render();
+    expect(byTestId(s.tree, "kontor-switch-count")?.props.children).toBe("2 sessions");
+    s.props.directory = complete(entries); s.render();
+    expect(byTestId(s.tree, "kontor-switch-count")?.props.children).toBe("2 sessions");
   });
 
   it("orders Last activity afresh when leaving a project with a linked workspace", async () => {
@@ -2128,6 +2356,24 @@ describe("Start or switch popover from the composer pill", () => {
     expect(p.tree.filter((node) => node.type === "ScrollView")).toEqual([]);
     expect(byTestId(p.tree, "kontor-switch-search")?.props.autoFocus).toBe(true);
     expect(byTestId(pop({ compact: true }).tree, "kontor-switch-search")?.props.autoFocus).toBe(false);
+  });
+
+  it("keeps every top-level desk closed and draws few rows when a grouped popover opens with more than 1000 sessions", () => {
+    model.settings.values = { ...DEFAULT_ORGANIZATION_SETTINGS, layout: "grouped" };
+    const desks = [["prj_review", "DESK • PR REVIEW", "wks_review", "review"], ["prj_adam", "DESK • ADAM", "wks_adam", "adam"], ["prj_tickets", "DESK • TICKETS", "wks_tickets", "tickets"]] as const;
+    const entries = desks.flatMap(([projectKey, projectName, workspaceId, prefix]) =>
+      Array.from({ length: 400 }, (_, index) => sessionEntry(`${prefix}-${index}`, { status: "idle", projectKey, projectName, workspaceId, title: `${prefix} ${index}` })));
+    const p = pop({ entries });
+    measure(p, 600);
+    press(byTestId(p.tree, "kontor-switch-state-all")); p.render();
+    expect(rowIds(p.tree)).toEqual([]);
+    expect(topGroups(p.tree).map((group) => group.label).sort()).toEqual(["DESK • ADAM", "DESK • PR REVIEW", "DESK • TICKETS"]);
+    for (const group of topGroups(p.tree)) expect(group.aggregate.total).toBe(400);
+    expect(byTestId(p.tree, "kontor-switch-count")?.props.children).toBe("1200 sessions");
+    expect(action(p.tree, "Show more")).toBeUndefined();
+    press(groupHeader(p.tree, "DESK • PR REVIEW")); p.render();
+    expect(rowIds(p.tree)).toHaveLength(19);
+    expect(action(p.tree, "Show more")?.props.label).toBe("Show more");
   });
 
   it("follows the composer agent when Paseo passes agentId without the button context", () => {

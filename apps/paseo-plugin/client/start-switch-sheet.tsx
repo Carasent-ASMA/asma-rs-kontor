@@ -1,11 +1,11 @@
 import { openSessionServer, selectSessionServer, useSessionServer } from "./session-server";
-import { useSessionFolder } from "./use-session-folder";
+import { directoryReadComplete, useSessionFolder } from "./use-session-folder";
 import { isFolderProject, readProjectHost } from "../shared/project-folders";
 import { ProjectChip, ProjectPanel, type ProjectMode } from "./project-panel";
 import { Capacity } from "./ai-capacity";
 import type { TakeoverOutcome } from "../shared/session-lifecycle";
 import { SummaryAttachmentHelp } from "./summary-attachments";
-import { useCallback, useEffect, useRef, useState, type ReactNode, type Ref, type RefObject } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type Ref, type RefObject } from "react";
 import { Platform, Pressable, ScrollView, Text, View, useWindowDimensions } from "react-native";
 import { Icon, TextInput, useToast } from "@getpaseo/plugin/client/react-native";
 import { getPaseoClient, useHosts, useRpc, type PluginHostProps, type PluginHostSummary, type PluginOpenScreenInput } from "@getpaseo/plugin/client";
@@ -27,7 +27,7 @@ import { Action, COARSE_POINTER, CONTROL_HEIGHT, IconButton, type Colors } from 
 import { clearRecent, readSavedEntries, recentRows, RECENT_SHOWN, useRecent, type RecentRecord, type RecentState } from "./recent-sessions";
 import { copySessionId, SessionActionsMenu, type SessionAction } from "./session-actions-menu";
 import type { DirectoryEntry, DirectoryState } from "./session-directory";
-import { buildOrganizationTree, flattenOrganizationTree, sessionState } from "./session-organization";
+import { buildOrganizationTree, flattenOrganizationTree, sessionState, type OrganizationRow } from "./session-organization";
 import { byLastActivity, totalsDetail, type SessionTotals } from "./session-row-format";
 import { heldOrder, type HeldOrder } from "./list-order";
 import { backgroundUnavailable, type SessionStateCount } from "./session-state-counts";
@@ -384,7 +384,8 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
   const chosenState = remote && (picked === "favorites" || picked === "provider_blocked") ? null : picked;
   const status = chosenState ?? (!sidebar ? "recent" : promptless || (remote && opensOnAll === hostId) ? "all" : "activity");
   const sameHost = !hostMismatch && (!library || library.hostId === hostId);
-  const folder = useSessionFolder(hostId, sameHost ? library : undefined, hostMismatch ? undefined : library?.selected ?? undefined);
+  const folder = useSessionFolder(hostId, sameHost ? library : undefined, hostMismatch ? undefined : library?.selected ?? undefined, directory);
+  const readComplete = directoryReadComplete(directory);
   const project = folder?.project;
   const [panel, setPanel] = useState<ProjectMode | null>(null);
   const [requested, setRequested] = useState<{ id: string; quick: boolean } | null>(null);
@@ -418,7 +419,8 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
     pulseGate.measure(pulseBody.current as MeasurableView | null);
   }, [nativeGated, nativeHostScrolls, pulseGate]);
   // Filter display only. Archive preflight still needs every child on the host.
-  const entries = folder ? archive.directory.entries.filter(folder.includes) : archive.directory.entries;
+  const directoryEntries = archive.directory.entries;
+  const entries = useMemo(() => folder ? directoryEntries.filter(folder.includes) : directoryEntries, [directoryEntries, folder]);
   const recentIds = recentRows(entries, recent.record).map((row) => row.entry.id);
   const opened = new Map(recent.record.visits.map((visit) => [visit.id, visit.at]));
   const freshness = nativeFreshnessLabel({ hostStatus, status: directory.status, live: directory.live, source: directory.source, inventoryComplete: directory.inventoryComplete });
@@ -435,8 +437,10 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
   useEffect(() => { order.current = held; });
   const listedById = new Map(listed.rows.map((entry) => [entry.id, entry]));
   const rows = held.ids.map((id) => listedById.get(id)!);
-  // Selection covers every known match, shown or not, and keeps its exact IDs when the state or search changes.
-  const matches = switchList(entries, status, query, clock.now, recent.record, preferences.favorites, true).rows.filter((entry) => entry.archivedAt === null).map((entry) => entry.id);
+  // Selection and the grouped tree cover every known match, shown or not; the flat list still caps its rows.
+  const matchedEntries = useMemo(() => switchList(entries, status, query, clock.now, recent.record, preferences.favorites, true).rows.filter((entry) => entry.archivedAt === null),
+    [entries, status, query, clock.now, recent.record, preferences.favorites]);
+  const matches = matchedEntries.map((entry) => entry.id);
   const [detailsId, setDetailsId] = useState<string | null>(null);
   const selectionScope = JSON.stringify([hostId, project?.id]);
   const selection = useArchiveSelection(selectionScope, matches, folder ? entries : undefined);
@@ -608,17 +612,41 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
   const unread = status !== "recent" && !directory.entries.length && directory.lastUpdatedAt === null;
   if (unread) empty = "No sessions have been read from this host yet.";
   else if (!rows.length && backgroundGap) empty = `No Background tasks shown: ${backgroundGap}.`;
+  else if (!rows.length && !readComplete && status !== "recent") empty = "No match yet. The session list is not complete.";
   else if (!rows.length && query.trim()) empty = `No ${status === "recent" ? "" : `${quickFilterLabel(status)} `}session matches “${query.trim()}”.`;
   else if (!rows.length && project) empty = "No sessions in this view for " + project.name + ".";
   else if (!rows.length && status !== "recent") empty = `No ${quickFilterLabel(status)} sessions on this host.`;
   else if (!rows.length && recent.record.clearedAt !== null) empty = `Cleared on this device at ${new Date(recent.record.clearedAt).toLocaleTimeString()}. Sessions you open from Kontor after that appear here.`;
   else if (!rows.length) empty = "Sessions you open from Kontor appear here, most recent first.";
   const persistence = persistenceNote(recent.persistence);
-  const tree = layout === "grouped"
-    ? flattenOrganizationTree(buildOrganizationTree({ entries: rows, favorites: preferences.favorites, siblingOrder: preferences.siblingOrder, displayMappings: preferences.displayMappings, grouping: presentation.grouping }),
-      // Every match shows: groups open until collapsed here, and Kontor's saved disclosure is left alone.
-      expanded, false, () => true)
-    : null;
+  const closeTopLevel = matchedEntries.length > MATCHES_SHOWN;
+  const tree = useMemo(() => layout === "grouped"
+    ? flattenOrganizationTree(buildOrganizationTree({ entries: matchedEntries, favorites: preferences.favorites, siblingOrder: preferences.siblingOrder, displayMappings: preferences.displayMappings, grouping: presentation.grouping }),
+      // Long lists start with top-level groups closed so every desk fits; choices made here win.
+      expanded, false, (group) => !(closeTopLevel && group.depth === 0))
+    : null, [layout, matchedEntries, preferences.favorites, preferences.siblingOrder, preferences.displayMappings, presentation.grouping, expanded, closeTopLevel]);
+  // Top-level groups always show with their complete numbers; each open group caps its own descendants until Show more.
+  const grouped = useMemo(() => {
+    if (!tree) return null;
+    const all: Exclude<OrganizationRow, { readonly kind: "empty" }>[] = tree.filter((item): item is Exclude<OrganizationRow, { readonly kind: "empty" }> => item.kind !== "empty");
+    if (revealed) return { rows: all, hidden: 0 };
+    const rows: typeof all = [];
+    const counts = new Map<string, number>();
+    let parent = "";
+    for (const item of all) {
+      if (item.kind === "group" && item.depth === 0) {
+        parent = item.group.key;
+        rows.push(item);
+      } else if ((counts.get(parent) ?? 0) < MATCHES_SHOWN) {
+        rows.push(item);
+        counts.set(parent, (counts.get(parent) ?? 0) + 1);
+      }
+    }
+    return { rows, hidden: all.length - rows.length };
+  }, [tree, revealed]);
+  const shownCount = tree ? matchedEntries.length : rows.length;
+  const hiddenCount = grouped ? grouped.hidden : total - rows.length;
+  const groupedCount = `${matchedEntries.length} ${matchedEntries.length === 1 ? "session" : "sessions"}${readComplete ? "" : " so far"}`;
   const items = <>
     {freshness === "Live" ? null : <Text testID="kontor-switch-freshness" style={muted}>Last known · {freshness}</Text>}
     {canOpen ? null : <Text style={muted}>This Paseo app does not let plugins open sessions; rows are listed only.</Text>}
@@ -628,8 +656,7 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
     {archive.notice ? <Text testID="kontor-switch-archive-result" accessibilityRole={archive.notice.error ? "alert" : undefined} role={archive.notice.error ? undefined : "status"} accessibilityLiveRegion="polite" style={{ ...muted, color: archive.notice.error ? colors.statusWarning : colors.foreground }}>{archive.notice.message}</Text> : null}
     {archive.notice?.review ? <Action small label="Open Sessions to review archive" colors={colors} onPress={() => showView("sessions", "all", "")} /> : null}
     {status === "recent" ? <DeviceNote colors={colors} help={COVERAGE} /> : null}
-    {tree ? tree.map((item) => {
-      if (item.kind === "empty") return null;
+    {grouped ? grouped.rows.map((item) => {
       const key = item.kind === "group" ? item.group.key : `${item.parentKey}:${item.entry.id}`;
       return <OrganizationRowView key={key} row={item} colors={colors} compact={compact} disabled={false} arranging={false} selected={false} favorite={false}
         onToggle={() => { if (item.kind === "group") setExpanded((current) => ({ ...current, [item.group.key]: !item.expanded })); }} onMove={() => undefined} onSelect={() => undefined}>
@@ -639,8 +666,9 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
     {empty ? <Text testID="kontor-switch-empty" style={{ ...muted, fontSize: 12, lineHeight: 16, paddingVertical: 10 }}>{empty}</Text> : null}
     <View style={{ borderTopWidth: 1, borderColor: colors.border, marginTop: 6, paddingTop: 4, gap: 2 }}>
       <View style={{ flexDirection: "row", alignItems: "center", gap: 6, minHeight: 32 }}>
-        <Text testID="kontor-switch-count" style={{ ...muted, flex: 1 }}>{unread ? "Total unavailable" : backgroundGap ? `${rows.length} shown · total unavailable` : `${rows.length} of ${total}`}</Text>
-        {rows.length < total ? <Action small label={`Show ${total - rows.length} more`} accessibilityLabel={`Show the other ${total - rows.length} of ${total}`} colors={colors} onPress={() => setRevealed(true)} /> : null}
+        <Text testID="kontor-switch-count" style={{ ...muted, flex: 1 }}>{unread ? "Total unavailable" : backgroundGap ? `${shownCount} shown · total unavailable` : tree ? groupedCount : `${shownCount} of ${total}`}</Text>
+        {hiddenCount > 0 ? <Action small label={tree ? "Show more" : `Show ${hiddenCount} more`}
+          accessibilityLabel={tree ? "Show all hidden rows in the open groups" : `Show the other ${hiddenCount} of ${total}`} colors={colors} onPress={() => setRevealed(true)} /> : null}
         {status === "recent" ? <Action small label="Clear recent" accessibilityLabel="Clear recent on this device" colors={colors} onPress={() => clearRecent(hostId)} /> : null}
       </View>
       {saved.ids.length ? <Text style={muted}>{`Saved entries from an earlier version (${saved.ids.length}), visit time and host unknown, are listed under Last visited in Sessions.`}</Text> : null}

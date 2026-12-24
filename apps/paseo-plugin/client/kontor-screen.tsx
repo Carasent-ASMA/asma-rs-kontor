@@ -93,7 +93,6 @@ function HostScreen(props: PluginScreenProps) {
   const keyboard = useKeyboardSettings();
   const hostMonitor = useHostMonitorSettings();
   const [route, setRoute] = useState(() => hostNavigation(host.id).route);
-  const folder = useSessionFolder(host.id, saved.projectLibrary, route.folderId);
   const [sessionsRevision, setSessionsRevision] = useState(0);
   const [menu, setMenu] = useState<"more" | "context" | "switch" | null>(null);
   // Attach summary's New lead opens the switcher's New lead with that source pinned; any other open starts clean.
@@ -125,6 +124,7 @@ function HostScreen(props: PluginScreenProps) {
   const linked = useMemo(() => new WeakMap<DirectoryEntry, DirectoryEntry>(), [jira]);
   const directory = useMemo(() => ({ refresh: native.refresh, retry: native.retry, state: { ...native.state, entries: withJiraCapture(native.state.entries, jira, linked) } }),
     [native.refresh, native.retry, native.state, jira, linked]);
+  const folder = useSessionFolder(host.id, saved.projectLibrary, route.folderId, directory.state);
   const projectEpics = useMemo(() => projectEpicKeys(route.projectId, directory.state.entries), [route.projectId, directory.state.entries]);
   const taskTeams = useMemo(() => taskTeamReader(sourceState.sources, sourceState.teamsSnapshots), [sourceState.sources, sourceState.teamsSnapshots]);
   const workspaces = inventory.workspaces;
