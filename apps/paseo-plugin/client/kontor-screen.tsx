@@ -124,7 +124,7 @@ function HostScreen(props: PluginScreenProps) {
   const linked = useMemo(() => new WeakMap<DirectoryEntry, DirectoryEntry>(), [jira]);
   const directory = useMemo(() => ({ refresh: native.refresh, retry: native.retry, state: { ...native.state, entries: withJiraCapture(native.state.entries, jira, linked) } }),
     [native.refresh, native.retry, native.state, jira, linked]);
-  const folder = useSessionFolder(host.id, saved.projectLibrary, route.folderId, directory.state.entries);
+  const folder = useSessionFolder(host.id, saved.projectLibrary, route.folderId, directory.state);
   const projectEpics = useMemo(() => projectEpicKeys(route.projectId, directory.state.entries), [route.projectId, directory.state.entries]);
   const taskTeams = useMemo(() => taskTeamReader(sourceState.sources, sourceState.teamsSnapshots), [sourceState.sources, sourceState.teamsSnapshots]);
   const workspaces = inventory.workspaces;

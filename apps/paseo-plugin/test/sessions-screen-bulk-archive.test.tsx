@@ -196,10 +196,10 @@ describe.each(["full", "slim", "compact"] as const)("bulk archive on the %s Sess
       sessionEntry("owned-b", { cwd: "/work/beta/thing", projectKey: "prj_b", projectName: "Project", workspaceId: "w-b" }),
     ];
     fake.state = { ...fake.state as object, entries };
-    folder = createSessionFolder(alpha, [alpha, beta], entries, new Set());
+    folder = createSessionFolder(alpha, [alpha, beta], entries, new Set(), true);
     mount(); await settle();
     expect(listed().sort()).toEqual(["loose-ticket", "owned-a", "room-pr"]);
-    folder = createSessionFolder(beta, [alpha, beta], entries, new Set());
+    folder = createSessionFolder(beta, [alpha, beta], entries, new Set(), true);
     harness.flush(); await settle();
     expect(listed().sort()).toEqual(["loose-ticket", "owned-b"]);
   });

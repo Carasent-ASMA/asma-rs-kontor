@@ -1,5 +1,5 @@
 import { openSessionServer, selectSessionServer, useSessionServer } from "./session-server";
-import { useSessionFolder } from "./use-session-folder";
+import { directoryReadComplete, useSessionFolder } from "./use-session-folder";
 import { isFolderProject, readProjectHost } from "../shared/project-folders";
 import { ProjectChip, ProjectPanel, type ProjectMode } from "./project-panel";
 import { Capacity } from "./ai-capacity";
@@ -384,7 +384,8 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
   const chosenState = remote && (picked === "favorites" || picked === "provider_blocked") ? null : picked;
   const status = chosenState ?? (!sidebar ? "recent" : promptless || (remote && opensOnAll === hostId) ? "all" : "activity");
   const sameHost = !hostMismatch && (!library || library.hostId === hostId);
-  const folder = useSessionFolder(hostId, sameHost ? library : undefined, hostMismatch ? undefined : library?.selected ?? undefined, directory.entries);
+  const folder = useSessionFolder(hostId, sameHost ? library : undefined, hostMismatch ? undefined : library?.selected ?? undefined, directory);
+  const readComplete = directoryReadComplete(directory);
   const project = folder?.project;
   const [panel, setPanel] = useState<ProjectMode | null>(null);
   const [requested, setRequested] = useState<{ id: string; quick: boolean } | null>(null);
@@ -644,7 +645,7 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
   }, [tree, revealed]);
   const shownCount = tree ? matchedEntries.length : rows.length;
   const hiddenCount = grouped ? grouped.hidden : total - rows.length;
-  const groupedCount = `${matchedEntries.length} ${matchedEntries.length === 1 ? "session" : "sessions"}`;
+  const groupedCount = `${matchedEntries.length} ${matchedEntries.length === 1 ? "session" : "sessions"}${readComplete ? "" : " read so far"}`;
   const items = <>
     {freshness === "Live" ? null : <Text testID="kontor-switch-freshness" style={muted}>Last known · {freshness}</Text>}
     {canOpen ? null : <Text style={muted}>This Paseo app does not let plugins open sessions; rows are listed only.</Text>}
