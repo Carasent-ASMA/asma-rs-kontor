@@ -21,7 +21,7 @@ const ALIAS_MARKER: &str = "kontor-shell-init-alias";
 const ZSH_FALLBACK_FUNCTION: &str = "_kontor_complete";
 const FISH_FALLBACK_FUNCTION: &str = "__kontor_complete";
 const ZSH_COMPINIT_GUARD: &str = "\
-if ! (( $+functions[compdef] )); then
+if ! (( ${+functions[compdef]} )); then
     autoload -Uz compinit && compinit -i
 fi
 ";
@@ -97,7 +97,7 @@ fn append_zsh_path_fallback(code: &mut Vec<u8>) -> Result<(), &'static str> {
         .ok_or("shell completion registration could not be rendered")?;
     write!(
         code,
-        "\nfunction {ZSH_FALLBACK_FUNCTION}() {{\n    {function} \"$@\"\n    (( $compstate[nmatches] )) || _files\n}}\ncompdef {ZSH_FALLBACK_FUNCTION} kontor\n"
+        "\nfunction {ZSH_FALLBACK_FUNCTION}() {{\n    {function} \"$@\"\n    if (( ! ${{compstate[nmatches]}} )); then\n        if [[ ${{words[CURRENT]}} == --*=* ]]; then\n            compset -P 1 '*='\n        fi\n        _files\n    fi\n}}\ncompdef {ZSH_FALLBACK_FUNCTION} kontor\n"
     )
     .map_err(|_| "shell completion registration could not be rendered")?;
     Ok(())
@@ -106,7 +106,7 @@ fn append_zsh_path_fallback(code: &mut Vec<u8>) -> Result<(), &'static str> {
 fn append_zsh_alias(code: &mut Vec<u8>, alias: &str) -> Result<(), &'static str> {
     write!(
         code,
-        "\nif [[ -o interactive ]]; then\n    if (( $+aliases[{alias}] || $+galiases[{alias}] || $+builtins[{alias}] || ${{+reswords[(r){alias}]}} )); then\n        print -ru2 -- 'kontor: alias {alias} is already defined; left unchanged'\n    elif (( $+functions[{alias}] )) && [[ $functions[{alias}] != *{ALIAS_MARKER}* ]]; then\n        print -ru2 -- 'kontor: alias {alias} is already defined; left unchanged'\n    else\n        function {alias} {{\n            : {ALIAS_MARKER}\n            command kontor \"$@\"\n        }}\n        compdef {ZSH_FALLBACK_FUNCTION} {alias}\n    fi\nfi\n"
+        "\nif [[ -o interactive ]]; then\n    if (( ${{+aliases[{alias}]}} || ${{+galiases[{alias}]}} || ${{+builtins[{alias}]}} || ${{+reswords[(r){alias}]}} )); then\n        print -ru2 -- 'kontor: alias {alias} is already defined; left unchanged'\n    elif (( ${{+functions[{alias}]}} )) && [[ ${{functions[{alias}]}} != *{ALIAS_MARKER}* ]]; then\n        print -ru2 -- 'kontor: alias {alias} is already defined; left unchanged'\n    else\n        function {alias} {{\n            : {ALIAS_MARKER}\n            command kontor \"$@\"\n        }}\n        compdef {ZSH_FALLBACK_FUNCTION} {alias}\n    fi\nfi\n"
     )
     .map_err(|_| "shell completion registration could not be rendered")?;
     Ok(())
