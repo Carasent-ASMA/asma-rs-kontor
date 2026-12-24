@@ -811,6 +811,29 @@ def _usage_limit(state, info, rows):
     )
 
 
+def _lead_follow_limit(state, info, rows):
+    """The usage-limit follow-up rule also covers a watched connection failure."""
+    if _usage_limit(state, info, rows):
+        return True
+    attempts = state.get("attempts") or []
+    if not attempts or not rows:
+        return False
+    recovery = state.get("recovery") or {}
+    resumed = recovery.get("attempts") or []
+    if resumed and isinstance(resumed[-1], dict) and resumed[-1].get("reason") == "transport":
+        return True
+    if info.get("Status") != "error" or rows[-1].get("type") != "assistant_message":
+        return False
+    text = rows[-1].get("text")
+    return (
+        isinstance(text, str)
+        and text.startswith("[System Error] ")
+        and continuation.transport_error(
+            continuation.error_text(text), _effective(state).get("provider")
+        )
+    )
+
+
 def _allows_descendant(reason, state, info, rows):
     return (
         reason in ("transport", "pool_exhausted")
@@ -863,7 +886,9 @@ def _lead_messages(rows, state, attempt):
     return messages
 
 
-def _correlate(state, rows, receipt, place, title, accept, *, running, limit=False):
+def _correlate(
+    state, rows, receipt, place, title, accept, *, running, limit=False, lead_follow=False
+):
     """Only our reserved continuation may explain another native work input."""
     if any(reply.peer(item) for item in rows[3:]):
         receipt.update(status="later_input")
@@ -920,15 +945,29 @@ def _correlate(state, rows, receipt, place, title, accept, *, running, limit=Fal
             # A native admission read can be unavailable until the turn is
             # idle. Never let that mask a conflicting CLI read, even if the
             # next page again ends with the expected input.
-            if record is resumes[-1] and any(
-                row.get("type") in (*reply.INPUT_TYPES, "provider_switch") for row in rows[index + 1 :]
-            ):
-                receipt.update(status="later_input")
-                return None
+            if record is resumes[-1]:
+                parent = _registered_parent(state)
+                for row in rows[index + 1 :]:
+                    kind = row.get("type")
+                    if kind == "provider_switch":
+                        receipt.update(status="later_input")
+                        return None
+                    if kind in reply.INPUT_TYPES and not (
+                        kind == "parent_input"
+                        and parent is not None
+                        and (limit or lead_follow)
+                    ):
+                        receipt.update(status="later_input")
+                        return None
+            prior = next(
+                (row for row in reversed(rows[:index]) if row.get("type") in reply.INPUT_TYPES),
+                None,
+            )
             try:
                 if (
                     not re.fullmatch(r"resume-[a-f0-9]{32}", record["nonce"])
-                    or resume["prior_input"] != rows[cursor - 1]["messageId"]
+                    or prior is None
+                    or resume["prior_input"] != prior.get("messageId")
                     or (record is resumes[-1] and resume["session"] != state["recovery"]["session"])
                 ):
                     raise ValueError("Changed continuation session.")
@@ -987,7 +1026,7 @@ def _correlate(state, rows, receipt, place, title, accept, *, running, limit=Fal
         kind = row.get("type")
         if kind not in reply.INPUT_TYPES:
             continue
-        if not limit:
+        if not (limit or lead_follow):
             receipt.update(status="later_input")
             return None
         if kind == "parent_input":
@@ -995,6 +1034,10 @@ def _correlate(state, rows, receipt, place, title, accept, *, running, limit=Fal
                 receipt.update(status="later_input")
                 return None
             continue
+        # ZeroSub's exact continuation text is only allowed after a proven usage limit.
+        if not limit:
+            receipt.update(status="later_input")
+            return None
         text = row.get("text")
         if not isinstance(text, str) or text.strip() != _ZERO_SUB_CONTINUE:
             receipt.update(status="later_input")
@@ -1534,12 +1577,14 @@ def _supervise(
 
             # Distinguish new reservations from legacy records even if a field goes missing.
             nonce = ("" if switching else "resume-") + os.urandom(16).hex()
-            leads = _lead_messages(rows, state, attempt) if switching else []
+            leads = _lead_messages(rows, state, attempt)
+            lead_follow = bool(leads) and not switching
             instruction_text = continuation.instruction(
                 receipt,
                 nonce,
                 brief=fields["brief"] if switching else None,
-                leads=leads or None,
+                leads=leads if switching and leads else None,
+                lead_follow=lead_follow,
             )
             skipped = set()
             while True:
@@ -1575,6 +1620,8 @@ def _supervise(
                     expiry=int(deadline.timestamp() * 1000),
                 )
                 if not switching:
+                    if lead_follow:
+                        record["lead_follow"] = True
                     record["resume"] = transport
                     break
                 record["brief"] = fields["brief"]
@@ -1767,6 +1814,7 @@ def _observe(state, info, rows, check, place, title, accept) -> dict:
             accept,
             running=info.get("Status") == "running",
             limit=_usage_limit(state, info, rows),
+            lead_follow=_lead_follow_limit(state, info, rows),
         ) is None:
             return receipt
         elif (
@@ -2369,6 +2417,9 @@ def _dispatch(
         guard()
         if not (state.get("review_binding") and "terminal_commit_sha256" in proof):
             _deadline({"expires_at": attempts[-1]["send_expiry"]})
+        if checkpoint is None and state.get("parent_delivery"):
+            # Keep an ordinary lead job watched until its result is recorded.
+            return
         with guidance._history(project, wait=False) as db:
             _check_pending(db, goal, slot, state)
             _check_watch(db, goal, watch)

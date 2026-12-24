@@ -1754,7 +1754,7 @@ class Supervised(unittest.TestCase):
             (-1, "text", "[System Error] Canceled"),
             (-1, "text", "incomplete"),
             (-2, "status", "running"),
-            (-2, "status", "failed"),
+            (-2, "status", "canceled"),
         ]:
             with patch.dict(self.a["rows"][row], {key: value}):
                 self.deliver(supervise=True)
@@ -2405,6 +2405,619 @@ class LimitFollowUps(unittest.TestCase):
                         provider="opencode",
                     )
                 )
+
+    PROBE = "00000000-0000-4000-8000-000000000142"
+    WORK = "00000000-0000-4000-8000-000000000143"
+    LEAD = "00000000-0000-4000-8000-000000000141"
+    CORRECTION = "00000000-0000-4000-8000-000000000144"
+    CORRECTION2 = "00000000-0000-4000-8000-000000000145"
+    LATER = "00000000-0000-4000-8000-000000000146"
+    RESUME_ID = "62b5b1e1-ad2a-4479-98c8-999cb2eef45a"
+    WORK_TEXT = "Finish the task"
+    TIMEOUT_ROW = "[System Error] The operation timed out.\n\ncode: unknown"
+
+    def transport_state(self, *, parent=True):
+        attempt = dict(
+            agent_id="agent",
+            provider="opencode",
+            model="source",
+            mode="build",
+            effort="max",
+            account="one",
+            accepted_id=self.WORK,
+            ready_id=self.PROBE,
+            prompt_hash=d._sha(self.WORK_TEXT),
+        )
+        if parent:
+            attempt["parent_input"] = dict(owner=self.LEAD, id=self.WORK)
+        return dict(attempts=[attempt], recovery=dict(attempts=[]), phase="accepted")
+
+    def transport_rows(self, *extra, failed=False):
+        rows = [
+            dict(type="parent_input", messageId=self.PROBE, text="probe"),
+            dict(type="assistant_message", text="READY"),
+            dict(type="parent_input", messageId=self.WORK, text=self.WORK_TEXT),
+            *extra,
+        ]
+        if failed:
+            rows.append(
+                dict(
+                    type="tool_call",
+                    name="Edit",
+                    callId="edit",
+                    status="failed",
+                    error={"message": "String not found"},
+                )
+            )
+        rows.append(dict(type="assistant_message", text=self.TIMEOUT_ROW))
+        return rows
+
+    def observe_transport(self, state, rows, status="error"):
+        return d._observe(
+            state,
+            dict(Status=status, placement_unchanged=True),
+            rows,
+            "probe",
+            dict(cwd="/work", workspace_id="workspace"),
+            "Task",
+            lambda: None,
+        )
+
+    def peer_row(self, sender, text, identity):
+        return dict(
+            type="tool_call",
+            name="agent_message",
+            callId="paseo-agent-message:" + identity,
+            status="completed",
+            error=None,
+            agentMessage=dict(event="message", sender=dict(id=sender), text=text),
+        )
+
+    def write_bridge(self, entries_spec, *, status, last_error=None):
+        entries = [
+            dict(
+                seqStart=n,
+                seqEnd=n,
+                provider="opencode",
+                timestamp=f"2024-12-24T05:00:{n:02d}.000Z",
+                turnId=turn,
+                item=item,
+            )
+            for n, (turn, item) in enumerate(entries_spec, 1)
+        ]
+        agent = dict(
+            id="agent",
+            title="Task",
+            provider="opencode",
+            model="source",
+            currentModeId="build",
+            effectiveThinkingOptionId="max",
+            status=status,
+            lastError=last_error,
+            workspaceId="workspace",
+            cwd="/work",
+            pendingPermissions=[],
+            waitingOn=0,
+            runtimeInfo=dict(sessionId="session", provider="opencode", model="source"),
+            persistence=dict(sessionId="session", provider="opencode"),
+            labels={"paseo.parent-agent-id": self.LEAD},
+            parentAgentId=self.LEAD,
+        )
+        page = dict(
+            agentId="agent",
+            epoch="generation",
+            activeSegmentStartSeq=0,
+            entries=entries,
+            agent=agent,
+            error=None,
+            reset=False,
+            staleCursor=False,
+            gap=False,
+            hasOlder=False,
+            hasNewer=False,
+            window=dict(minSeq=1, maxSeq=len(entries), nextSeq=len(entries) + 1),
+        )
+        (self.cli / "page.json").write_text(
+            json.dumps(dict(agent=agent, agents={"agent": agent}, page=page, queue=[]))
+        )
+
+    def bridge_prefix(self):
+        return [
+            ("probe-turn", self.peer_row(self.LEAD, "probe", self.PROBE)),
+            ("probe-turn", dict(type="assistant_message", text="READY")),
+            ("work-turn", self.peer_row(self.LEAD, self.WORK_TEXT, self.WORK)),
+            (
+                "correction-turn",
+                self.peer_row(self.LEAD, "Please correct the work", self.CORRECTION),
+            ),
+            (
+                "correction-turn",
+                dict(
+                    type="tool_call",
+                    name="Edit",
+                    callId="edit",
+                    status="failed",
+                    error={"message": "String not found"},
+                ),
+            ),
+            (None, dict(type="assistant_message", text=self.TIMEOUT_ROW)),
+        ]
+
+    def bridge_cli_rows(self, entries_spec):
+        rows = []
+        for _, item in entries_spec:
+            if item.get("type") == "tool_call" and d.reply.peer(item):
+                rows.append(
+                    dict(
+                        type="parent_input",
+                        messageId=item["callId"].split(":", 1)[1],
+                        text=item["agentMessage"]["text"],
+                    )
+                )
+            else:
+                rows.append(dict(item))
+        return rows
+
+    def resume_record(self, prefix, text):
+        session = d.guidance._hash(["host", "agent", "session", "generation", 0])
+        record = dict(
+            nonce="resume-" + "a" * 32,
+            reason="transport",
+            prompt_hash=d._sha(text),
+            seq=6,
+            offset=len(prefix),
+            before=d.guidance._hash(prefix),
+            lead_follow=True,
+            resume=dict(
+                id=self.RESUME_ID,
+                prior_input=self.CORRECTION,
+                last=d._sha(self.TIMEOUT_ROW),
+                error=d._sha("The operation timed out."),
+                session=session,
+                expiry=4102444800000,
+            ),
+        )
+        state = self.transport_state()
+        state["phase"] = "resuming"
+        state["recovery"] = dict(session=session, attempts=[record])
+        return state, record
+
+    def resume_text(self):
+        return d.continuation.instruction(
+            {"message_id": self.WORK}, "resume-" + "a" * 32, lead_follow=True
+        )
+
+    def test_transport_follows_registered_lead_messages_before_resume(self):
+        state = self.transport_state()
+        rows = self.transport_rows(
+            dict(type="parent_input", messageId=self.CORRECTION, text="Please correct the work"),
+            failed=True,
+        )
+        receipt = self.observe_transport(state, rows)
+        self.assertEqual(receipt["status"], "interrupted")
+        self.assertEqual(state["attempts"][-1]["accepted_id"], self.WORK)
+
+    def test_transport_resume_accepts_later_lead_message_and_error(self):
+        from test_fleet_native_handoff import fake_cli
+
+        self.cli = fake_cli(self)
+        raw = self.bridge_prefix()
+        text = self.resume_text()
+        prefix = self.bridge_cli_rows(raw)
+        state, _ = self.resume_record(prefix, text)
+        resume_item = dict(type="user_message", messageId=self.RESUME_ID, text=text)
+        second = self.peer_row(self.LEAD, "One more change", self.CORRECTION2)
+        error2 = dict(type="assistant_message", text=self.TIMEOUT_ROW)
+        rows = [
+            *prefix,
+            resume_item,
+            dict(type="parent_input", messageId=self.CORRECTION2, text="One more change"),
+            error2,
+        ]
+        self.write_bridge(
+            [
+                *raw,
+                ("resumed-turn", resume_item),
+                ("second-turn", second),
+                (None, error2),
+            ],
+            status="error",
+            last_error="The operation timed out.",
+        )
+        accepted = []
+        receipt = d._observe(
+            state,
+            dict(Status="error", placement_unchanged=True),
+            rows,
+            "probe",
+            dict(cwd="/work", workspace_id="workspace"),
+            "Task",
+            lambda: accepted.append(True),
+        )
+        self.assertEqual(receipt["status"], "interrupted")
+        self.assertEqual(receipt["recovery"]["attempts"][-1]["accepted_id"], self.RESUME_ID)
+        self.assertEqual(accepted, [True])
+
+    def test_lead_message_right_after_resume_reconciles_the_reservation(self):
+        from test_fleet_native_handoff import fake_cli
+
+        self.cli = fake_cli(self)
+        raw = self.bridge_prefix()
+        text = self.resume_text()
+        prefix = self.bridge_cli_rows(raw)
+        state, _ = self.resume_record(prefix, text)
+        resume_item = dict(type="user_message", messageId=self.RESUME_ID, text=text)
+        later = self.peer_row(self.LEAD, "Also update the docs", self.LATER)
+        answer = dict(type="assistant_message", text="Done.")
+        rows = [
+            *prefix,
+            resume_item,
+            dict(type="parent_input", messageId=self.LATER, text="Also update the docs"),
+            answer,
+        ]
+        self.write_bridge(
+            [
+                *raw,
+                ("resumed-turn", resume_item),
+                ("later-turn", later),
+                ("later-turn", answer),
+            ],
+            status="idle",
+        )
+        accepted = []
+        receipt = d._observe(
+            state,
+            dict(Status="idle", placement_unchanged=True),
+            rows,
+            "probe",
+            dict(cwd="/work", workspace_id="workspace"),
+            "Task",
+            lambda: accepted.append(True),
+        )
+        self.assertEqual(receipt["status"], "reply_candidate")
+        self.assertEqual(receipt["recovery"]["attempts"][-1]["accepted_id"], self.RESUME_ID)
+        self.assertEqual(accepted, [True])
+
+    def test_transport_refuses_other_senders_without_registered_lead(self):
+        for name in ("person", "other agent", "no registered lead"):
+            state = self.transport_state(parent=name != "no registered lead")
+            if name == "person":
+                rows = self.transport_rows(
+                    dict(type="user_message", messageId="human", text="Please stop")
+                )
+            elif name == "other agent":
+                rows = self.transport_rows(
+                    self.peer_row(
+                        "00000000-0000-4000-8000-000000000199",
+                        "Peer note",
+                        self.CORRECTION,
+                    )
+                )
+            else:
+                rows = self.transport_rows(
+                    dict(type="parent_input", messageId=self.CORRECTION, text="Lead note")
+                )
+            with self.subTest(name=name):
+                receipt = self.observe_transport(state, rows)
+                self.assertEqual(receipt["status"], "later_input")
+                self.assertEqual(state["attempts"][-1]["accepted_id"], self.WORK)
+
+    def test_transport_failed_tool_and_refusals(self):
+        fields = dict(goal_id="goal", brief="Task")
+        error = dict(type="assistant_message", text=self.TIMEOUT_ROW)
+        failed = dict(
+            type="tool_call",
+            name="Edit",
+            callId="edit",
+            status="failed",
+            error={"message": "String not found"},
+        )
+        self.assertEqual(
+            d.continuation.trigger(fields, "error", [failed, error], provider="opencode"),
+            "transport",
+        )
+        for blocked in (
+            dict(failed, error={"message": "Permission denied"}),
+            dict(
+                failed,
+                error={"type": "tool_result", "content": "The user rejected permission"},
+            ),
+            dict(failed, error={"message": "The operation was cancelled"}),
+            dict(failed, status="running"),
+            dict(failed, status="canceled"),
+            dict(failed, status="pending"),
+        ):
+            with self.subTest(blocked=blocked):
+                self.assertIsNone(
+                    d.continuation.trigger(
+                        fields, "error", [blocked, error], provider="opencode"
+                    )
+                )
+        for text in (
+            "[System Error] Insufficient Balance",
+            "[System Error] Provider unavailable",
+            "[System Error] Model retired",
+        ):
+            with self.subTest(text=text):
+                self.assertIsNone(
+                    d.continuation.trigger(
+                        fields,
+                        "error",
+                        [failed, dict(error, text=text)],
+                        provider="opencode",
+                    )
+                )
+        self.assertIsNone(
+            d.continuation.trigger(
+                fields,
+                "error",
+                [
+                    failed,
+                    dict(
+                        error,
+                        text="[System Error] Codex app-server exited with code 1 and signal null",
+                    ),
+                ],
+                provider="codex",
+            )
+        )
+        checkpoint = "KONTOR_CHECKPOINT goal"
+        self.assertIsNone(
+            d.continuation.trigger(
+                dict(goal_id="goal", brief=checkpoint),
+                "idle",
+                [failed, dict(type="assistant_message", text=checkpoint)],
+            )
+        )
+        handoff = "KONTOR_HANDOFF goal"
+        self.assertIsNone(
+            d.continuation.trigger(
+                dict(goal_id="goal", brief=handoff),
+                "idle",
+                [failed, dict(type="assistant_message", text=handoff)],
+            )
+        )
+
+    def test_transport_failed_tool_ignores_input_command_path_and_diffs(self):
+        fields = dict(goal_id="goal", brief="Task")
+        error = dict(type="assistant_message", text=self.TIMEOUT_ROW)
+        for failed in (
+            dict(
+                type="tool_call",
+                name="Edit",
+                callId="edit",
+                status="failed",
+                error={"message": "String not found"},
+                detail={
+                    "type": "edit",
+                    "path": "src/cancel-permission.ts",
+                    "oldString": "token.cancel(); // abort on timeout and interrupt",
+                    "newString": "if (!permission.denied) refused.request()",
+                },
+            ),
+            dict(
+                type="tool_call",
+                name="shell",
+                callId="shell",
+                status="failed",
+                error={"message": "Command exited with code 1"},
+                detail={
+                    "type": "shell",
+                    "command": "grep -rn cancel src/ --exclude=permission.ts",
+                    "cwd": "/work",
+                    "exitCode": 1,
+                    "output": "grep: refused: No such file or directory",
+                },
+            ),
+        ):
+            with self.subTest(failed=failed):
+                self.assertEqual(
+                    d.continuation.trigger(fields, "error", [failed, error], provider="opencode"),
+                    "transport",
+                )
+
+    def test_transport_refusal_texts_and_unreadable_errors_stop_resume(self):
+        fields = dict(goal_id="goal", brief="Task")
+        error = dict(type="assistant_message", text=self.TIMEOUT_ROW)
+        failed = dict(
+            type="tool_call",
+            name="Edit",
+            callId="edit",
+            status="failed",
+            error={"message": "String not found"},
+        )
+        for blocked in (
+            dict(
+                failed,
+                error={
+                    "type": "tool_result",
+                    "tool_use_id": "edit",
+                    "is_error": True,
+                    "content": "The user doesn't want to proceed with this tool use.",
+                },
+            ),
+            dict(
+                failed,
+                error={
+                    "message": "The user answered with a message instead of approving. "
+                    "Their message follows."
+                },
+            ),
+            dict(failed, error={"message": "Tool call failed"}),
+            dict(failed, error={"message": "Removed by rewind"}),
+            dict(failed, error={"message": "Blocked by policy: the user dismissed the approval request"}),
+            dict(failed, error={"message": "Tool use was not allowed by the user"}),
+            dict(failed, error={"message": "Invocation denied", "code": "DENIED"}),
+            dict(
+                failed,
+                error="The user rejected permission to use this specific tool call.",
+            ),
+            dict(failed, error="Tool execution aborted"),
+            dict(failed, error="Permission denied"),
+            dict(failed, error={"message": "This request was refused automatically: no person is available to approve tools or answer questions."}),
+            dict(failed, error=None),
+            dict(failed, error={}),
+            dict(failed, error={"message": 5}),
+            dict(
+                failed,
+                error={"message": "Custom refusal"},
+                metadata={"denied": True},
+            ),
+        ):
+            with self.subTest(blocked=blocked):
+                self.assertIsNone(
+                    d.continuation.trigger(
+                        fields, "error", [blocked, error], provider="opencode"
+                    )
+                )
+        claude_error = dict(type="assistant_message", text="[System Error] Connection reset by peer")
+        for blocked in (
+            dict(failed, error={"message": "Custom policy denial"}),
+            dict(failed, error={"message": "Denied by user"}),
+            dict(
+                failed,
+                error={
+                    "type": "tool_result",
+                    "tool_use_id": "edit",
+                    "is_error": True,
+                    "content": "The user doesn't want to proceed with this tool use.",
+                },
+            ),
+        ):
+            with self.subTest(claude=blocked):
+                self.assertIsNone(
+                    d.continuation.trigger(
+                        fields, "error", [blocked, claude_error], provider="claude"
+                    )
+                )
+        normal_claude = dict(
+            failed,
+            error={
+                "type": "tool_result",
+                "tool_use_id": "edit",
+                "is_error": True,
+                "content": "String not found",
+            },
+        )
+        self.assertEqual(
+            d.continuation.trigger(
+                fields, "error", [normal_claude, claude_error], provider="claude"
+            ),
+            "transport",
+        )
+
+    def test_transport_refuses_zerosub_continue_without_usage_limit(self):
+        for parent in (True, False):
+            state = self.transport_state(parent=parent)
+            rows = self.transport_rows(
+                dict(type="user_message", messageId="zerosub", text=self.CONTINUE)
+            )
+            with self.subTest(parent=parent):
+                receipt = self.observe_transport(state, rows)
+                self.assertEqual(receipt["status"], "later_input")
+                self.assertEqual(state["attempts"][-1]["accepted_id"], self.WORK)
+
+    def test_resume_refuses_later_parent_input_without_registered_lead(self):
+        from test_fleet_native_handoff import fake_cli
+
+        self.cli = fake_cli(self)
+        text = self.resume_text()
+        prefix = [
+            dict(type="parent_input", messageId=self.PROBE, text="probe"),
+            dict(type="assistant_message", text="READY"),
+            dict(type="parent_input", messageId=self.WORK, text=self.WORK_TEXT),
+        ]
+        error_text = "[System Error] The operation timed out."
+        session = d.guidance._hash(["host", "agent", "session", "generation", 0])
+        record = dict(
+            nonce="resume-" + "a" * 32,
+            reason="transport",
+            prompt_hash=d._sha(text),
+            seq=2,
+            offset=len(prefix),
+            before=d.guidance._hash(prefix),
+            lead_follow=True,
+            resume=dict(
+                id=self.RESUME_ID,
+                prior_input=self.WORK,
+                last=d._sha(error_text),
+                error=d._sha("The operation timed out."),
+                session=session,
+                expiry=4102444800000,
+            ),
+        )
+        state = self.transport_state(parent=False)
+        state["phase"] = "resuming"
+        state["recovery"] = dict(session=session, attempts=[record])
+        self.write_bridge(
+            [
+                (
+                    "work-turn",
+                    dict(type="user_message", messageId=self.WORK, text=self.WORK_TEXT),
+                ),
+                (None, dict(type="assistant_message", text=error_text)),
+                (
+                    "resumed-turn",
+                    dict(type="user_message", messageId=self.RESUME_ID, text=text),
+                ),
+                ("resumed-turn", dict(type="assistant_message", text="Done.")),
+            ],
+            status="idle",
+        )
+        rows = [
+            *prefix,
+            dict(type="user_message", messageId=self.RESUME_ID, text=text),
+            dict(type="parent_input", messageId=self.LATER, text="Unregistered lead note"),
+        ]
+        accepted = []
+        receipt = d._observe(
+            state,
+            dict(Status="idle", placement_unchanged=True),
+            rows,
+            "probe",
+            dict(cwd="/work", workspace_id="workspace"),
+            "Task",
+            lambda: accepted.append(True),
+        )
+        self.assertEqual(receipt["status"], "later_input")
+        self.assertEqual(accepted, [])
+        self.assertNotIn("accepted_id", record)
+
+    def test_transport_error_classifies_only_known_connection_failures(self):
+        for error in (
+            "Connection reset by peer",
+            "ECONNRESET",
+            "ETIMEDOUT",
+            "Request timed out",
+            "Service unavailable",
+            "Bad Gateway",
+            "Gateway Timeout",
+            "stream disconnected before completion: connection reset by peer",
+            "Connection reset by peer (request_id: abc)",
+        ):
+            with self.subTest(error=error):
+                self.assertTrue(d.continuation.transport_error(error))
+        self.assertTrue(d.continuation.transport_error("The operation timed out.", "opencode"))
+        self.assertFalse(d.continuation.transport_error("The operation timed out.", "codex"))
+        for error in (
+            "Insufficient Balance",
+            "Provider unavailable",
+            "Model retired",
+            "Codex app-server exited with code 1 and signal null",
+            "Unknown backend failure.",
+        ):
+            with self.subTest(error=error):
+                self.assertFalse(d.continuation.transport_error(error, "opencode"))
+
+    def test_resume_instruction_flags_the_lead_follow_sentence(self):
+        plain = d.continuation.instruction({"message_id": self.WORK}, "nonce")
+        flagged = d.continuation.instruction(
+            {"message_id": self.WORK}, "nonce", lead_follow=True
+        )
+        self.assertEqual(len(flagged.splitlines()), len(plain.splitlines()) + 1)
+        self.assertNotIn("lead's latest message", plain)
+        self.assertIn("lead's latest message counts", flagged)
+        self.assertIn("nothing is done twice", flagged)
 
 
 class NativeRecovery(unittest.TestCase):
