@@ -36,6 +36,7 @@ vi.mock("../client/use-session-directory", () => ({
     return { state: { entries: [] } };
   },
 }));
+vi.mock("../client/sidebar-failure", () => ({ SidebarFailureBoundary: "SidebarFailureBoundary" }));
 vi.mock("../client/control-help", () => ({ ControlHelpProvider: "ControlHelpProvider" }));
 vi.mock("../client/start-switch-sheet", () => ({ useStartSwitch: () => ({ header: null, body: null, footer: null }) }));
 vi.mock("../client/recent-sessions", () => ({ recordVisit: () => {} }));
@@ -61,10 +62,10 @@ describe("Kontor sidebar view directory ownership", () => {
     model.hosts = [{ serverId: "srv_b", label: "TEST", status: "online" }];
     model.directoryCalls = [];
     harness.current.render(() => {
-      const element = KontorSidebarView(VIEW_PROPS) as unknown as {
+      const { children: element } = KontorSidebarView(VIEW_PROPS)!.props as { children: {
         type: (props: unknown) => unknown;
         props: unknown;
-      };
+      } };
       return element.type(element.props);
     });
     expect(model.directoryCalls).toEqual([

@@ -16,6 +16,7 @@ import { AnchoredMenu } from "./anchored-menu";
 import { ControlHelpProvider } from "./control-help";
 import { drawSidebarFor, useInstallations, type Installation } from "./installations";
 import { recordVisit } from "./recent-sessions";
+import { SidebarFailureBoundary } from "./sidebar-failure";
 import { handOffOpen, openCreatedSession, openSessionById, openTakeoverSuccessor, withdrawHandOff, type HandOffTarget, type SessionNavigation } from "./session-actions";
 import { useStartSwitch } from "./start-switch-sheet";
 import { useSessionDirectory } from "./use-session-directory";
@@ -89,7 +90,10 @@ export function KontorSidebarView(props: PluginSidebarViewProps & { onOpenKontor
   // joined it cannot step aside, so it goes on listing that server's sessions instead of leaving the sidebar empty.
   const drawer = installations.get(host.hostId);
   if (drawer && drawer !== props.installation && [...installations.values()].includes(props.installation)) return null;
-  return <HostSidebar key={host.hostId} {...props} hosts={hosts} hostId={host.hostId} hostLabel={host.label} hostStatus={host.status} />;
+  // Inside the hand-over above: a list that fails must not keep another server's own Kontor from taking the sidebar.
+  return <SidebarFailureBoundary colors={props.theme.colors} resetKey={JSON.stringify([host.hostId, props.active.agent?.id])}>
+    <HostSidebar key={host.hostId} {...props} hosts={hosts} hostId={host.hostId} hostLabel={host.label} hostStatus={host.status} />
+  </SidebarFailureBoundary>;
 }
 
 /**
