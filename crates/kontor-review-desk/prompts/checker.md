@@ -12,7 +12,7 @@ How to work:
 
 1. Read `about.md`, then all of `change.diff`. Read a long diff in parts until you reach the end.
 2. For each changed file, open it in `code/`. Follow the change to the code that calls it and the code it calls. Check who can reach it, what data it touches, and what happens on an error, an empty value, a repeated call and an old caller.
-3. Try to break the change. Think about a user without permission, a user from another customer, old stored data, two things at the same time, and a service that still uses the old form.
+3. Try to break the change. Think about a user without permission, a user from another customer, old stored data, two things at the same time, a check or lookup that fails while the code goes on as if all were well, and a service that still uses the old form.
 
 Sort what you find into three lists.
 

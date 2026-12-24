@@ -6,3 +6,4 @@ Your subject is security and personal data. Find out whether this change lets so
 - Can text from a user become a query, a command, markup or a file path?
 - Are keys, sessions and tokens created, stored, compared and ended correctly?
 - Did the change remove or loosen a check that existed before?
+- When a check, or a lookup it needs, fails or returns nothing, does the code refuse, or does it go on without the check?
