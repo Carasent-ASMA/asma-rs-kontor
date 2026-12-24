@@ -320,21 +320,33 @@ def test_file_deleted_during_the_update_comes_back(kontor, monkeypatch):
     assert kontor.fleet.read_bytes() == kontor.original and "previous fleet is back" in text
 
 
-def test_unreadable_later_edit_is_not_a_failed_restore(kontor, monkeypatch):
-    kontor.edit()
-    tooling = kontor.config / "orchestration/tooling.yml"
-    kontor.account()
-    monkeypatch.setattr(apply.Service, "restart", lambda *args: tooling.write_text("- broken"))
+@pytest.mark.parametrize("name, text", [
+    ("tooling.yml", "- broken"), ("orchestration.yml", "schema_version: 1\nproject: {}\n"),
+])
+def test_unreadable_later_edit_is_not_a_failed_restore(kontor, monkeypatch, name, text):
+    kontor.edit(LEAD)
+    kontor.fault = LEAD
+    path = kontor.config / "orchestration" / name
+    # The faulty edit lands after the service itself is back.
+    activate = apply._activate
+    def late(plan, root, policy):
+        activate(plan, root, policy)
+        if root == plan.service.folder:
+            path.write_text(text)
+    monkeypatch.setattr(apply, "_activate", late)
     with pytest.raises(apply.ApplyError, match="previous fleet is back in Kontor") as reason:
         change(kontor)
     assert "cannot be selected" in str(reason.value) and "Your edits are in" in str(reason.value)
+    assert "folder is back" not in str(reason.value)
     assert kontor.runs(kontor.original) and kontor.fleet.read_bytes() == kontor.original
 
 
 def test_unseen_settings_are_never_selected_as_applied(kontor, monkeypatch):
     kontor.edit()
     tooling = kontor.config / "orchestration/tooling.yml"
-    during(kontor, monkeypatch, lambda: tooling.write_text("note: unseen"))
+    text = during(kontor, monkeypatch, lambda: tooling.write_text("note: unseen"))
+    assert "stay as they are now: orchestration/tooling.yml." in text
+    assert "folder is back" not in text
     assert kontor.fleet.read_bytes() == kontor.original
     assert tooling.read_text() == "note: unseen"
 

@@ -188,10 +188,15 @@ class Plan:
     copies: dict[Path, bytes]
     active: bytes
     bundle: str
-    snapshot: str
+    folder: dict[Path, bytes]
     roles: dict[str, dict]
     restart: bool
     activate: bool
+
+    @property
+    def snapshot(self) -> str:
+        """The selection that this folder becomes, with every other setting in it."""
+        return _digest(self.folder)
 
     @property
     def approval(self) -> str:
@@ -204,7 +209,7 @@ class Plan:
     def current(self) -> bool:
         """Is the edited folder, with every other setting, still the checked one?"""
         return (_load(self.project.config) == self.files
-                and _digest(_read_local(self.project.config, None)) == self.snapshot)
+                and _read_local(self.project.config, None) == self.folder)
 
     @property
     def nothing(self) -> bool:
@@ -253,7 +258,7 @@ def prepare(config: Path) -> Plan:
         profile["source"] == "local" and "shared_fleet" not in profile,
         "This project follows another fleet source. Change the fleet there.",
     )
-    files, snapshot = _load(project.config), _digest(_read_local(project.config, None))
+    files, folder = _load(project.config), _read_local(project.config, None)
     _require(_FLEET in files and _HOST in files, "The folder needs fleet.yml and host.yml.")
     host = _yaml(files[_HOST])
     labels = direct._mapping(direct._mapping(host.get("launchd")).get("labels"))
@@ -303,7 +308,7 @@ def prepare(config: Path) -> Plan:
         roles[role] = dict(before=" > ".join(old[0]) or "none", after=" > ".join(new[0]) or "none",
                            settings=_settings(old[1], new[1]), now=now)
     plan = Plan(project, service, realm, files, copies, running,
-                guidance._text(active["source_bundle_hash"]), snapshot, roles, restart, activate)
+                guidance._text(active["source_bundle_hash"]), folder, roles, restart, activate)
     _require(plan.current(), "The files changed during the check. Run it again.")
     return plan
 
@@ -349,15 +354,24 @@ def _undo(plan: Plan, *, restarted: bool) -> str:
                 _put(path, data)
         elif now != data:
             later.append(str(name))
-    folder = "The configuration folder is back too."
-    if later:
-        folder = (f"These files changed again during the update and stay as they are now: "
-                  f"{', '.join(later)}. New work follows them.")
+    broken = False
     try:
         plan.project.current(force=True)
-    except (OSError, ValueError):
-        folder += " The folder has another mistake and cannot be selected. Correct it and run again."
-    return f"The previous fleet is back in Kontor. {folder} Your edits are in {aside}"
+        now = _read_local(plan.project.config, None)
+        later += [str(name) for name in sorted(now.keys() | plan.folder.keys())
+                  if name not in before and now.get(name) != plan.folder.get(name)]
+    except Exception:  # Kontor is back, so a later mistake in the folder is only reported.
+        broken = True
+    text = ["The previous fleet is back in Kontor."]
+    if later:
+        text.append("These files changed again during the update and stay as they are now: "
+                    f"{', '.join(later)}. New work follows them.")
+    if broken:
+        text.append("The configuration folder has another mistake and cannot be selected. "
+                    "Correct it and run again.")
+    if not later and not broken:
+        text.append("The configuration folder is back too.")
+    return " ".join([*text, f"Your edits are in {aside}"])
 
 
 def execute(plan: Plan, approval: str) -> dict:
