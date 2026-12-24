@@ -246,11 +246,9 @@ fn not_reviewed(reason: &str, again: bool) -> String {
 
 /// The mark for one result, in GitHub's words and in ours.
 fn verdict(outcome: &Outcome, again: bool) -> (&'static str, String) {
-    let open = &outcome.open_questions;
-    match (&outcome.mark, open.len()) {
+    match (&outcome.mark, outcome.open_questions.len()) {
         (Mark::Passed, 0) => ("success", "Passed".to_owned()),
-        // A question blocks nothing, but this one must not look settled.
-        (Mark::Passed, _) if open.iter().any(|question| question.harm.is_grave()) => (
+        (Mark::Passed, _) if outcome.doubts() => (
             "success",
             "Nothing proven, but an open question about a leak or lost data".to_owned(),
         ),

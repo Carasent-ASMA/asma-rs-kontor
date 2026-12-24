@@ -318,6 +318,7 @@ fn plain(text: &str) -> String {
 #[must_use]
 pub fn post(outcome: &Outcome, head: &str) -> Option<String> {
     let (word, title) = match &outcome.mark {
+        Mark::Passed if outcome.doubts() => ("passed", "Nothing proven, one doubt open".to_owned()),
         Mark::Passed => ("passed", "Passed".to_owned()),
         Mark::ChangesNeeded => ("changes", "Changes needed".to_owned()),
         Mark::NotReviewed(reason) => ("none", format!("Not reviewed ({})", plain(reason))),
@@ -470,6 +471,13 @@ mod tests {
         let text = post(&result, "h").unwrap();
         assert!(!text.contains("@everyone") && !text.contains("<img") && !text.contains("![x]"));
         assert!(text.contains("`a.ts:3`") && text.contains("Who may read it?"));
+
+        // An open question about a leak never stands under the word Passed.
+        let mut doubt = result.clone();
+        doubt.mark = Mark::Passed;
+        doubt.blocking.clear();
+        let doubt = post(&doubt, "h").unwrap();
+        assert!(doubt.contains("one doubt open") && !doubt.contains("Passed"));
 
         // The desk stopped between the post and the mark, or GitHub refused the
         // mark. Neither leads to a second post.
