@@ -15,7 +15,7 @@ When `about.md` ends with a section `Earlier review, and the answers to it`, che
 Read `about.md` and all of `change.diff` first. Then follow your subject through `code/` as far as needed, also outside the changed files. For every condition, filter, limit and lookup that is new or changed, look for one case that it wrongly leaves out and one that it wrongly lets through. To do that, find where the compared values are written, also in code this change does not touch.
 
 `blocking`: a problem that this change introduces and that must be solved before the merge. You can name the line, how it fails and who is harmed. A problem that was there before the change is not blocking. Style, naming, missing tests and possible improvements are not blocking. For each problem give:
-- `harm`: `leak` (someone sees or does what they must not), `data` (data is lost, silently not saved, stored wrongly or shown for the wrong patient), `user_error` (a user meets an error or a wrong result), `broken_service` (another service stops working) or `none`. If several fit, take the first.
+- `harm`: `leak` (someone sees or does what they must not), `data` (data is lost, silently not saved, stored wrongly or shown for the wrong patient), `user_error` (a user meets an error or a wrong result), `broken_service` (another service stops working) or `none`. If several fit, take the first. A task that gets stuck or an action that is refused is `user_error` and not `data`, as long as nothing that was stored is lost or wrong.
 - `normal_use`: `true` when it happens to someone who does ordinary things with ordinary data. `false` when it takes bad luck or unusual steps, such as a second failure at the same moment, exact timing or an extreme size. A normal release is normal use, also while old and new versions run side by side.
 
 Before you put a problem in `blocking`, try to prove yourself wrong. Open the lines again and check three things:
@@ -30,8 +30,8 @@ A leak or lost data stops the merge even when it is rare. Everything else stops 
 `suggestions`: everything else that is worth the author's time. Leave out trivia. Give each one a `harm` in the same five words: the worst that can follow when nobody acts on it, also when that is unlikely. Here too, take the first that fits. `none` is right for style, naming, missing tests and clean code. `claimed_solved` is `true` when the title, the description or a comment in the code says that this is solved, prevented or impossible, and the files show that it is not.
 
 `answers`: one answer for each numbered question, with `verdict` and `proof`. `proof` names the files and lines that show it.
-- `problem`: this change makes the feared harm possible, more likely or worse, even if it stays rare. `proof` also says how. Do not repeat it in `blocking`. If you find another problem on the way, put that in `blocking`.
-- `no_problem`: the files show that the feared harm cannot happen, or that it was the same before this change. In the second case, also describe it in `suggestions`, as above.
+- `problem`: this change makes the harm possible, more likely or worse. For `leak` and `data` also when it stays rare. For any other harm only when it happens in normal use, as described above. `proof` also says how. Do not repeat it in `blocking`. If you find another problem on the way, put that in `blocking`.
+- `no_problem`: the files show that the harm cannot happen, that it was the same before this change, or, when it is neither `leak` nor `data`, that it is rare. In the last two cases, also describe it in `suggestions`, as above.
 - `cannot_tell`: the files do not settle it. Never guess.
 
 List every changed file you did not read in `unread`. Generated files and lock files count as read when you looked at what changed.

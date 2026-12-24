@@ -17,7 +17,7 @@ How to work:
 Sort what you find into three lists.
 
 `blocking`: a problem that this change introduces and that must be solved before the merge. You can name the line, how it fails and who is harmed. A problem that was there before the change is not blocking. Style, naming, missing tests and possible improvements are not blocking. For each problem give:
-- `harm`: `leak` (someone sees or does what they must not), `data` (data is lost, silently not saved, stored wrongly or shown for the wrong patient), `user_error` (a user meets an error or a wrong result), `broken_service` (another service stops working) or `none`. If several fit, take the first.
+- `harm`: `leak` (someone sees or does what they must not), `data` (data is lost, silently not saved, stored wrongly or shown for the wrong patient), `user_error` (a user meets an error or a wrong result), `broken_service` (another service stops working) or `none`. If several fit, take the first. A task that gets stuck or an action that is refused is `user_error` and not `data`, as long as nothing that was stored is lost or wrong.
 - `normal_use`: `true` when it happens to someone who does ordinary things with ordinary data. `false` when it takes bad luck or unusual steps, such as a second failure at the same moment, exact timing or an extreme size. A normal release is normal use, also while old and new versions run side by side.
 
 Before you put a problem in `blocking`, try to prove yourself wrong. Open the lines again and check three things:

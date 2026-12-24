@@ -34,6 +34,10 @@ impl Finding {
     pub fn blocks(&self) -> bool {
         self.harm.is_grave() || (self.normal_use && self.harm != Harm::None)
     }
+
+    fn needs_confirming(&self) -> bool {
+        self.blocks() && !self.harm.is_grave()
+    }
 }
 
 /// Something worth saying that blocks nothing.
@@ -172,6 +176,23 @@ impl Report {
                 harm: q.harm,
                 claimed_solved: false,
             }));
+    }
+
+    /// Problems of the checker that stop a merge only when somebody confirms
+    /// them. A leak or lost data needs no second opinion.
+    #[must_use]
+    pub fn claims(&self) -> Vec<Question> {
+        self.blocking
+            .iter()
+            .filter(|f| f.needs_confirming())
+            .map(|f| Question {
+                file: f.file.clone(),
+                line: f.line,
+                question: format!("{} {}", f.problem, f.failure),
+                harm: f.harm,
+                ask: Specialist::Contracts,
+            })
+            .collect()
     }
 
     /// Find and check the report in a reviewer's last message.
@@ -349,9 +370,10 @@ pub const CHECKER: &str = "REV A";
 
 /// Turn the reports into one result.
 ///
-/// Nobody overrules a problem that [`Finding::blocks`]. The only thing a specialist can settle
-/// is a question the checker itself asked, and only with proof. A change with
-/// `unreadable` files is never called reviewed.
+/// Nobody overrules a leak, lost data or what a specialist found. Any other problem
+/// of the checker is one of its [`Report::claims`] and needs a specialist's yes.
+/// A specialist settles only what the checker asked or claimed, and only with
+/// proof. A change with `unreadable` files is never called reviewed.
 #[must_use]
 pub fn decide(
     checker: &Report,
@@ -383,7 +405,9 @@ pub fn decide(
                 .map(|s| (seat.to_owned(), s.clone())),
         );
     };
-    add(CHECKER, checker);
+    let mut certain = checker.clone();
+    certain.blocking.retain(|f| !f.needs_confirming());
+    add(CHECKER, &certain);
     for consultation in consultations {
         match &consultation.report {
             Ok(report) => add(consultation.specialist.seat(), report),
@@ -395,7 +419,7 @@ pub fn decide(
         .iter()
         .flat_map(|c| c.report.iter().flat_map(|report| &report.questions));
     open_questions.extend(own.cloned());
-    for question in &checker.questions {
+    for question in checker.questions.iter().chain(&checker.claims()) {
         let answer = consultations.iter().find_map(|consultation| {
             let number = consultation.questions.iter().position(|q| q == question)? + 1;
             let report = consultation.report.as_ref().ok()?;
@@ -413,8 +437,8 @@ pub fn decide(
                         problem: question.question.clone(),
                         failure: answer.proof.clone(),
                         harm: question.harm,
-                        // Only questions about a leak or lost data are asked.
-                        normal_use: false,
+                        // Anything else is confirmed only for normal use.
+                        normal_use: !question.harm.is_grave(),
                     },
                 ));
             }
@@ -467,6 +491,15 @@ mod tests {
             failure: text,
             harm: Harm::UserError,
             normal_use: true,
+        }
+    }
+
+    /// Lost data, and rare.
+    fn grave(file: &str) -> Finding {
+        Finding {
+            harm: Harm::Data,
+            normal_use: false,
+            ..finding(file)
         }
     }
 
@@ -684,18 +717,17 @@ mod tests {
     #[test]
     fn small_or_rare_problems_become_suggestions() {
         let blocks = |harm, normal_use| {
-            let outcome = decide(
-                &report(
-                    vec![Finding {
-                        harm,
-                        normal_use,
-                        ..finding("a")
-                    }],
-                    vec![],
-                    vec![],
-                ),
-                &[],
-            );
+            let found = Finding {
+                harm,
+                normal_use,
+                ..finding("a")
+            };
+            let specialist = Consultation {
+                specialist: Specialist::Contracts,
+                questions: vec![],
+                report: Ok(report(vec![found], vec![], vec![])),
+            };
+            let outcome = decide(&report(vec![], vec![], vec![]), &[specialist]);
             assert_eq!(outcome.blocking.len() + outcome.suggestions.len(), 1);
             assert!(outcome.suggestions.iter().all(|(_, s)| s.text == "x x"));
             outcome.mark == Mark::ChangesNeeded
@@ -731,9 +763,9 @@ mod tests {
     }
 
     #[test]
-    fn nobody_overrules_a_blocking_problem() {
+    fn nobody_overrules_a_grave_problem() {
         let q = question("a", Harm::Leak, Specialist::Security);
-        let checker = report(vec![finding("b")], vec![q.clone()], vec![]);
+        let checker = report(vec![grave("b")], vec![q.clone()], vec![]);
         let outcome = decide(&checker, &[answered(&q, Verdict::NoProblem)]);
         assert_eq!(outcome.mark, Mark::ChangesNeeded);
         assert!(outcome.open_questions.is_empty());
@@ -775,7 +807,7 @@ mod tests {
             questions: vec![],
             report: Err("no answer".to_owned()),
         };
-        let outcome = decide(&report(vec![finding("a")], vec![], vec![]), &[lost]);
+        let outcome = decide(&report(vec![grave("a")], vec![], vec![]), &[lost]);
         assert_eq!(
             outcome.mark,
             Mark::NotReviewed("specialist missing: REV DB".to_owned())
@@ -790,5 +822,29 @@ mod tests {
             outcome.mark,
             Mark::NotReviewed("nobody can read: a.bin".to_owned())
         );
+    }
+
+    #[test]
+    fn a_problem_only_the_checker_saw_needs_a_yes_unless_it_is_grave() {
+        let checker = report(vec![finding("a")], vec![], vec![]);
+        let claim = checker.claims().remove(0);
+        assert_eq!(
+            (claim.question.as_str(), claim.harm),
+            ("x x", Harm::UserError)
+        );
+
+        let marks = [
+            (Verdict::Problem, (Mark::ChangesNeeded, 1, 0)),
+            (Verdict::NoProblem, (Mark::Passed, 0, 0)),
+            (Verdict::CannotTell, (Mark::Passed, 0, 1)),
+        ];
+        for (verdict, expected) in marks {
+            let o = decide(&checker, &[answered(&claim, verdict)]);
+            assert_eq!((o.mark, o.blocking.len(), o.open_questions.len()), expected);
+        }
+        // Nobody answered: it stays visible and blocks nothing.
+        let alone = decide(&checker, &[]);
+        assert_eq!((alone.mark, alone.open_questions.len()), (Mark::Passed, 1));
+        assert!(report(vec![grave("a")], vec![], vec![]).claims().is_empty());
     }
 }
