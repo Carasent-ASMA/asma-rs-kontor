@@ -36,6 +36,7 @@ use kontor_catalog::native::{
 };
 use kontor_runtime::adapter::{RuntimeError, RuntimeResult};
 use secrecy::SecretString;
+use serde_json::Value;
 
 use crate::client::{PaseoLiveTransport, PaseoRpc, PaseoTransport};
 use crate::wire::{
@@ -372,7 +373,7 @@ impl PaseoCensus {
                 cursor.as_deref(),
             );
             let frame = self.transport.request(&request).await?;
-            let page: PaseoAgentPage = frame.resolve(&request, "PaseoAgentPage")?;
+            let CensusAgentPage(page) = frame.resolve(&request, "PaseoAgentPage")?;
             census.pages.session_pages += 1;
             if page.error.is_some() {
                 return Err(RuntimeError::Transport {
@@ -422,6 +423,30 @@ impl NativeCensusSource for PaseoCensus {
 
     async fn observe(&self) -> NativeCensus {
         self.census().await
+    }
+}
+
+// Paseo can report model: null when no model was selected.
+// Treat only that value like an absent model for observation. Keep the
+// operational decoder strict for launch, adoption and recovery.
+#[derive(serde::Deserialize)]
+#[serde(try_from = "serde_json::Value")]
+struct CensusAgentPage(PaseoAgentPage);
+
+impl TryFrom<Value> for CensusAgentPage {
+    type Error = serde_json::Error;
+
+    fn try_from(mut page: Value) -> Result<Self, Self::Error> {
+        if let Some(entries) = page.get_mut("entries").and_then(Value::as_array_mut) {
+            for entry in entries {
+                if let Some(agent) = entry.get_mut("agent").and_then(Value::as_object_mut)
+                    && agent.get("model").is_some_and(Value::is_null)
+                {
+                    agent.remove("model");
+                }
+            }
+        }
+        serde_json::from_value(page).map(Self)
     }
 }
 
