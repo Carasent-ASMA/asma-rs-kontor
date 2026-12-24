@@ -387,10 +387,13 @@ def command(
                 return dict(status="cancelled")
             approval = plan.approval
         result = execute(plan, approval)
+        show("Done. Kontor runs this fleet now.")
     if owner is not None:
         try:
             count, total = watched(owner, plan.project.selected())
             result.update(watched=count, approved=total)
+            show(f"{count} of {total} approved roles are watched.")
         except (OSError, ValueError):
             result.update(watched=None)
+            show("The watch permission could not be read.")
     return result
