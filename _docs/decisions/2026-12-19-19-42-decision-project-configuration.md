@@ -66,9 +66,7 @@ Kontor version does the same work. The old code is removed in a later release.
 The installed program supplies its own shell completion from its command list.
 Nobody maintains a second list. A project can configure one alias name for
 `kontor`. Without that setting there is no alias. The project turns it on when
-Kontor covers the commands its people use. The alias exists only in interactive
-shells; scripts and non-interactive invocations never replace a program with
-that name.
+Kontor covers the commands its people use.
 
 ## Consequences
 

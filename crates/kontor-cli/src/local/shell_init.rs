@@ -8,7 +8,7 @@
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
-use clap_complete::env::{EnvCompleter, Fish, Zsh};
+use clap_complete::env::{EnvCompleter, Zsh};
 use kontor_mcp::ToolSpec;
 use serde_json::Value;
 use serde_yaml_ng::Value as Yaml;
@@ -18,6 +18,8 @@ use crate::output::{self, ExitClass};
 
 const ENTRY: &str = "orchestration/orchestration.yml";
 const ALIAS_MARKER: &str = "kontor-shell-init-alias";
+const ZSH_FALLBACK_FUNCTION: &str = "_kontor_complete";
+const FISH_FALLBACK_FUNCTION: &str = "__kontor_complete";
 const ZSH_COMPINIT_GUARD: &str = "\
 if ! (( $+functions[compdef] )); then
     autoload -Uz compinit && compinit -i
@@ -66,15 +68,15 @@ fn render(arguments: &Value) -> Result<String, &'static str> {
             .map_err(|_| "shell completion registration could not be rendered")?;
             code.extend_from_slice(ZSH_COMPINIT_GUARD.as_bytes());
             code.extend_from_slice(&registration);
+            append_zsh_path_fallback(&mut code)?;
             if let Some(alias) = alias {
                 append_zsh_alias(&mut code, &alias)?;
             }
         }
         "fish" => {
-            Fish.write_registration(KONTOR_COMPLETE, "kontor", "kontor", &completer, &mut code)
-                .map_err(|_| "shell completion registration could not be rendered")?;
+            append_fish_path_fallback(&mut code, &completer)?;
             if let Some(alias) = alias {
-                append_fish_alias(&mut code, &alias, &completer)?;
+                append_fish_alias(&mut code, &alias)?;
             }
         }
         _ => return Err("shell setup supports only zsh and fish"),
@@ -82,7 +84,7 @@ fn render(arguments: &Value) -> Result<String, &'static str> {
     String::from_utf8(code).map_err(|_| "shell completion registration could not be rendered")
 }
 
-fn append_zsh_alias(code: &mut Vec<u8>, alias: &str) -> Result<(), &'static str> {
+fn append_zsh_path_fallback(code: &mut Vec<u8>) -> Result<(), &'static str> {
     let rendered = std::str::from_utf8(code)
         .map_err(|_| "shell completion registration could not be rendered")?;
     let function = rendered
@@ -95,46 +97,50 @@ fn append_zsh_alias(code: &mut Vec<u8>, alias: &str) -> Result<(), &'static str>
         .ok_or("shell completion registration could not be rendered")?;
     write!(
         code,
-        "\nif [[ -o interactive ]]; then\n    if (( $+aliases[{alias}] || $+galiases[{alias}] )); then\n        print -ru2 -- 'kontor: alias {alias} is already defined; left unchanged'\n    elif (( $+functions[{alias}] )) && [[ $functions[{alias}] != *{ALIAS_MARKER}* ]]; then\n        print -ru2 -- 'kontor: alias {alias} is already defined; left unchanged'\n    else\n        function {alias} {{\n            : {ALIAS_MARKER}\n            command kontor \"$@\"\n        }}\n        compdef {function} {alias}\n    fi\nfi\n"
+        "\nfunction {ZSH_FALLBACK_FUNCTION}() {{\n    {function} \"$@\"\n    (( $compstate[nmatches] )) || _files\n}}\ncompdef {ZSH_FALLBACK_FUNCTION} kontor\n"
     )
     .map_err(|_| "shell completion registration could not be rendered")?;
     Ok(())
 }
 
-fn append_fish_alias(code: &mut Vec<u8>, alias: &str, completer: &str) -> Result<(), &'static str> {
-    let mut registration = Vec::new();
-    Fish.write_registration(
-        KONTOR_COMPLETE,
-        "kontor",
-        alias,
-        completer,
-        &mut registration,
-    )
-    .map_err(|_| "shell completion registration could not be rendered")?;
-    let registration = String::from_utf8(registration)
-        .map_err(|_| "shell completion registration could not be rendered")?;
-    let registration = registration.trim_end_matches('\n');
+fn append_zsh_alias(code: &mut Vec<u8>, alias: &str) -> Result<(), &'static str> {
     write!(
         code,
-        "\nif status is-interactive\n    if functions -q {alias}\n        if functions {alias} | string match -q -- '*{ALIAS_MARKER}*'\n            function {alias}\n                : {ALIAS_MARKER}\n                command kontor $argv\n            end\n"
+        "\nif [[ -o interactive ]]; then\n    if (( $+aliases[{alias}] || $+galiases[{alias}] || $+builtins[{alias}] || ${{+reswords[(r){alias}]}} )); then\n        print -ru2 -- 'kontor: alias {alias} is already defined; left unchanged'\n    elif (( $+functions[{alias}] )) && [[ $functions[{alias}] != *{ALIAS_MARKER}* ]]; then\n        print -ru2 -- 'kontor: alias {alias} is already defined; left unchanged'\n    else\n        function {alias} {{\n            : {ALIAS_MARKER}\n            command kontor \"$@\"\n        }}\n        compdef {ZSH_FALLBACK_FUNCTION} {alias}\n    fi\nfi\n"
     )
     .map_err(|_| "shell completion registration could not be rendered")?;
-    for line in registration.lines() {
-        writeln!(code, "            {line}")
-            .map_err(|_| "shell completion registration could not be rendered")?;
-    }
-    writeln!(
-        code,
-        "        else\n            echo 'kontor: alias {alias} is already defined; left unchanged' >&2\n        end\n    else\n        function {alias}\n            : {ALIAS_MARKER}\n            command kontor $argv\n        end"
-    )
-    .map_err(|_| "shell completion registration could not be rendered")?;
-    for line in registration.lines() {
-        writeln!(code, "        {line}")
-            .map_err(|_| "shell completion registration could not be rendered")?;
-    }
-    writeln!(code, "    end\nend")
-        .map_err(|_| "shell completion registration could not be rendered")?;
     Ok(())
+}
+
+fn append_fish_path_fallback(code: &mut Vec<u8>, completer: &str) -> Result<(), &'static str> {
+    let quoted = fish_quote(completer);
+    write!(
+        code,
+        "function {FISH_FALLBACK_FUNCTION}\n    set -l found ({KONTOR_COMPLETE}=fish {quoted} -- (commandline --current-process --tokenize --cut-at-cursor) (commandline --current-token))\n    if set -q found[1]\n        string join \\n -- $found\n    else\n        __fish_complete_path (commandline --current-token)\n    end\nend\ncomplete --keep-order --exclusive --command kontor --arguments \"({FISH_FALLBACK_FUNCTION})\"\n"
+    )
+    .map_err(|_| "shell completion registration could not be rendered")?;
+    Ok(())
+}
+
+fn append_fish_alias(code: &mut Vec<u8>, alias: &str) -> Result<(), &'static str> {
+    write!(
+        code,
+        "\nif status is-interactive\n    if builtin --query {alias}\n        echo 'kontor: alias {alias} is already defined; left unchanged' >&2\n    else if functions -q {alias}\n        if functions {alias} | string match -q -- '*{ALIAS_MARKER}*'\n            function {alias}\n                : {ALIAS_MARKER}\n                command kontor $argv\n            end\n            complete --keep-order --exclusive --command {alias} --arguments \"({FISH_FALLBACK_FUNCTION})\"\n        else\n            echo 'kontor: alias {alias} is already defined; left unchanged' >&2\n        end\n    else\n        function {alias}\n            : {ALIAS_MARKER}\n            command kontor $argv\n        end\n        complete --keep-order --exclusive --command {alias} --arguments \"({FISH_FALLBACK_FUNCTION})\"\n    end\nend\n"
+    )
+    .map_err(|_| "shell completion registration could not be rendered")?;
+    Ok(())
+}
+
+fn fish_quote(value: &str) -> String {
+    let mut quoted = String::from("'");
+    for character in value.chars() {
+        if character == '\\' || character == '\'' {
+            quoted.push('\\');
+        }
+        quoted.push(character);
+    }
+    quoted.push('\'');
+    quoted
 }
 
 /// Apply the same flag-over-environment selection as the shared config readers.

@@ -14,7 +14,7 @@
 //! become hyphens — mechanically, in [`command_name`], which is a pure function
 //! over the registry rather than a second naming decision per command.
 
-use clap::{Arg, ArgAction, ArgMatches, Command, ValueHint};
+use clap::{Arg, ArgAction, ArgMatches, Command};
 use clap_complete::engine::{ArgValueCandidates, CompletionCandidate};
 use kontor_mcp::{ArgType, CallerTier, REGISTRY, ToolSpec};
 
@@ -28,17 +28,6 @@ fn closed_values(values: &'static [&'static str]) -> ArgValueCandidates {
             .map(|value| CompletionCandidate::new(*value))
             .collect()
     })
-}
-
-/// Folder arguments on this machine end in `_dir` or `_root`; completion
-/// supplies directory candidates because the generated registration replaces
-/// the shell's own file completion.
-fn with_local_folder_hint(arg: Arg, name: &str) -> Arg {
-    if name.ends_with("_dir") || name.ends_with("_root") {
-        arg.value_hint(ValueHint::DirPath)
-    } else {
-        arg
-    }
 }
 
 /// Give one generated name the `'static` lifetime clap's builder requires.
@@ -76,7 +65,7 @@ pub(crate) fn build() -> Command {
         .about("Set up a Kontor project or operate one realm.")
         .subcommand_required(true)
         .arg_required_else_help(true)
-        .arg(with_local_folder_hint(
+        .arg(
             Arg::new("state_root")
                 .long("state-root")
                 .value_name("PATH")
@@ -85,8 +74,7 @@ pub(crate) fn build() -> Command {
                 // Only operations on a realm require this path.
                 .global(true)
                 .help("The realm's state root: the directory holding its credential file."),
-            "state_root",
-        ))
+        )
         .arg(
             Arg::new("tier")
                 .long("tier")
@@ -127,7 +115,6 @@ fn subcommand(tool: &'static ToolSpec) -> Command {
             .required(argument.required)
             .action(ArgAction::Set)
             .help(argument.about);
-        let arg = with_local_folder_hint(arg, argument.name);
         // Complete a closed set's values without changing the parser: the
         // dispatcher still validates the declared type and reports one envelope.
         let arg = match argument.ty {

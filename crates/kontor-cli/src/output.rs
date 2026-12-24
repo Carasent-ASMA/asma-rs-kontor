@@ -153,7 +153,10 @@ pub(crate) fn emit_local(tool: &str, code: &str, rule: &str, action: &str) -> Ex
 /// envelope. The caller builds the complete text before calling this.
 #[must_use]
 pub(crate) fn emit_plain(text: &str) -> ExitClass {
-    let mut out = std::io::stdout();
+    write_plain(&mut std::io::stdout(), text)
+}
+
+fn write_plain(out: &mut impl std::io::Write, text: &str) -> ExitClass {
     match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
         Ok(()) => ExitClass::Success,
         Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => ExitClass::Success,
@@ -343,6 +346,22 @@ mod tests {
             ),
             ExitClass::Unexpected
         );
+    }
+
+    #[test]
+    fn a_closed_pipe_while_emitting_plain_code_is_a_clean_exit() {
+        assert_eq!(
+            write_plain(&mut Refusing(std::io::ErrorKind::BrokenPipe), "code"),
+            ExitClass::Success,
+            "a closed pipe while printing shell setup is not an error"
+        );
+        assert_eq!(
+            write_plain(&mut Refusing(std::io::ErrorKind::PermissionDenied), "code"),
+            ExitClass::Unexpected
+        );
+        let mut sink = Vec::new();
+        assert_eq!(write_plain(&mut sink, "code"), ExitClass::Success);
+        assert_eq!(sink, b"code");
     }
 
     #[test]

@@ -734,7 +734,7 @@ the binary without a second list. Add one line to the shell startup file:
 - fish (`~/.config/fish/config.fish`):
 
   ```fish
-  kontor shell-init --shell fish | source
+  status is-interactive; and kontor shell-init --shell fish | source
   ```
 
 The selected configuration comes from `--config-dir` or
@@ -745,12 +745,13 @@ accepts only `^[a-z][a-z0-9-]{0,31}$` and refuses `kontor`; a refused value
 prints no shell code and exits nonzero. The zsh output runs `autoload -Uz
 compinit && compinit -i` only when `compdef` is missing and does not
 reinitialize an existing completion setup. Loading the output again refreshes
-the generated alias silently. A function or alias defined by the user is left
-unchanged with a warning on standard error. The alias function and its warning
-exist only in interactive shells: scripts and `-c` invocations keep running any
-program with that name, and the zsh line is safe in `.zshenv`. Completion of
-`kontor` itself remains registered in every shell. In fish, remove any older
-completion file for a program with the alias's name (for example
+the generated alias silently. A name already used by the user or the shell — a
+function, alias, builtin or reserved word — is left unchanged with a warning on
+standard error. The alias function and its warning exist only in interactive
+shells: scripts and other non-interactive shells keep running any program with
+that name. The alias runs `kontor` from `PATH`. Completion of `kontor` itself
+remains registered in every shell. In fish, remove any older completion file
+for a program with the alias's name (for example
 `~/.config/fish/completions/<alias>.fish`); otherwise it keeps adding its own
 suggestions. An older daemon ignores the setting, and an older `kontor` has no
 `shell-init`.

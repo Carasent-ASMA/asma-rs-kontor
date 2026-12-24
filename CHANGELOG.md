@@ -11,10 +11,12 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - The `project.cli` block accepts an optional `alias` for `kontor shell-init`.
   The alias must match `^[a-z][a-z0-9-]{0,31}$` and must not be `kontor`, and it
-  exists only in interactive shells; scripts and `-c` invocations leave any
-  program with that name alone. An older daemon ignores the setting, and an
-  older `kontor` has no `shell-init`; without the setting or a selected folder,
-  completion is still emitted without an alias.
+  exists only in interactive shells; scripts and non-interactive shells leave
+  any program with that name alone. The alias runs `kontor` from `PATH`. A name
+  already defined as a function, alias, shell builtin, global alias or reserved
+  word is left unchanged with a warning. An older daemon ignores the setting,
+  and an older `kontor` has no `shell-init`; without the setting or a selected
+  folder, completion is still emitted without an alias.
 - **Install and upgrade the Paseo plugin with `apps/paseo-plugin/scripts/install.mjs
   --config-dir "$CONFIG" --paseo-project <id>`.** It plans and validates first,
   installs through `paseo plugin install`, then seeds, activates and binds the
@@ -70,11 +72,12 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `kontor shell-init --shell zsh|fish` prints plain shell setup for dynamic
   completion driven by the installed binary, plus a guarded alias function and
   completion when the selected configuration sets `project.cli.alias`. The alias
-  exists only in interactive shells; scripts and `-c` invocations keep any
-  program of that name, and `kontor` completion remains in every shell. Loading
-  the output again is silent and refreshes the generated alias; zsh runs
-  `compinit` itself only when `compdef` is missing. It needs no daemon,
-  credential or state root, and MCP neither lists nor runs it.
+  exists only in interactive shells; scripts and non-interactive shells keep any
+  program of that name, the alias runs `kontor` from `PATH`, and `kontor`
+  completion remains in every shell. Loading the output again is silent and
+  refreshes the generated alias; zsh runs `compinit` itself only when `compdef`
+  is missing. It needs no daemon, credential or state root, and MCP neither
+  lists nor runs it.
 - Configurable Kontor sessions: `packs/session-prompts.yml` defines the Paseo
   plugin's LSA and TPM role cards, handoff and bootstrap messages, per-launch
   switches, the desk-chat fleet seat and the New lead default.

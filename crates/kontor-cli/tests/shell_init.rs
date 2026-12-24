@@ -140,12 +140,6 @@ fn complete(shell: &str, words: &[&str]) -> Vec<String> {
     run_completion(command(), shell, words)
 }
 
-fn complete_in(directory: &Path, shell: &str, words: &[&str]) -> Vec<String> {
-    let mut cmd = command();
-    cmd.current_dir(directory);
-    run_completion(cmd, shell, words)
-}
-
 fn tool_command(name: &str) -> String {
     name.strip_prefix("kontor_")
         .unwrap_or(name)
@@ -170,10 +164,15 @@ fn shell_init_prints_plain_code_and_refuses_bad_setup_without_stdout() {
             assert!(code.contains("autoload -Uz compinit && compinit -i"));
             assert!(code.contains("KONTOR_COMPLETE=\"zsh\""));
             assert!(code.contains("_clap_dynamic_completer_kontor"));
-            assert!(code.contains("compdef _clap_dynamic_completer_kontor kontor"));
+            assert!(code.contains("compdef _kontor_complete kontor"));
+            assert!(code.contains("(( $compstate[nmatches] )) || _files"));
         } else {
             assert!(code.contains("KONTOR_COMPLETE=fish"));
-            assert!(code.contains("complete --keep-order --exclusive --command kontor"));
+            assert!(code.contains("__kontor_complete"));
+            assert!(code.contains("__fish_complete_path"));
+            assert!(code.contains(
+                "complete --keep-order --exclusive --command kontor --arguments \"(__kontor_complete)\""
+            ));
         }
         assert!(code.contains(binary()));
     }
@@ -199,11 +198,16 @@ fn shell_init_prints_plain_code_and_refuses_bad_setup_without_stdout() {
         assert!(code.contains(": kontor-shell-init-alias"));
         if shell == "zsh" {
             assert!(code.contains("if [[ -o interactive ]]; then"));
-            assert!(code.contains("compdef _clap_dynamic_completer_kontor example-cli"));
+            assert!(code.contains("$+builtins[example-cli]"));
+            assert!(code.contains("reswords[(r)example-cli]"));
+            assert!(code.contains("compdef _kontor_complete example-cli"));
             assert!(code.contains("command kontor \"$@\""));
         } else {
             assert!(code.contains("if status is-interactive"));
-            assert!(code.contains("complete --keep-order --exclusive --command example-cli"));
+            assert!(code.contains("builtin --query example-cli"));
+            assert!(code.contains(
+                "complete --keep-order --exclusive --command example-cli --arguments \"(__kontor_complete)\""
+            ));
             assert!(code.contains("command kontor $argv"));
         }
     }
@@ -342,6 +346,53 @@ fn unknown_project_cli_keys_do_not_change_shell_init_output() {
 }
 
 #[test]
+fn orchestration_entry_outside_the_config_folder_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let config = root.path().join("config");
+    fs::create_dir_all(config.join("orchestration")).unwrap();
+    let outside = root.path().join("outside.yml");
+    fs::write(
+        &outside,
+        "schema_version: 1\nproject:\n  key: EXM\n  cli:\n    command: example\n    verbs: [git]\n    alias: demo\n",
+    )
+    .unwrap();
+    symlink(&outside, config.join("orchestration/orchestration.yml")).unwrap();
+    for shell in ["zsh", "fish"] {
+        let output = shell_init(shell, Some(&config), None);
+        assert_ne!(output.status.code(), Some(0), "{shell}: {output:?}");
+        assert!(output.stdout.is_empty(), "{shell} printed shell code");
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains("must be a file inside the selected config folder"),
+            "{shell}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+fn unsupported_orchestration_schema_version_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path().join("orchestration");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(
+        folder.join("orchestration.yml"),
+        "schema_version: 2\nproject:\n  key: EXM\n  cli:\n    command: example\n    verbs: [git]\n    alias: demo\n",
+    )
+    .unwrap();
+    for shell in ["zsh", "fish"] {
+        let output = shell_init(shell, Some(root.path()), None);
+        assert_ne!(output.status.code(), Some(0), "{shell}: {output:?}");
+        assert!(output.stdout.is_empty(), "{shell} printed shell code");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("schema_version"),
+            "{shell}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
 fn leftover_complete_variable_does_not_replace_a_normal_command() {
     let baseline = command().arg("--version").output().unwrap();
     assert!(baseline.status.success(), "{baseline:?}");
@@ -437,41 +488,6 @@ fn completion_walks_every_closed_value_option_including_bools_and_global_tier_in
             }
         }
     }
-}
-
-#[test]
-fn folder_arguments_complete_a_temporary_directory_in_both_shells() {
-    let parent = tempfile::tempdir().unwrap();
-    fs::create_dir(parent.path().join("some-folder")).unwrap();
-    let expected = "some-folder/";
-    let mut matched = std::collections::BTreeSet::new();
-    for shell in ["zsh", "fish"] {
-        let found = complete_in(parent.path(), shell, &["kontor", "--state-root", "some"]);
-        assert!(
-            found.iter().any(|candidate| candidate == expected),
-            "{shell}: --state-root did not complete {expected}: {found:?}"
-        );
-        matched.insert("state_root");
-        for tool in REGISTRY {
-            let command = tool_command(tool.name);
-            for argument in tool.args {
-                if !(argument.name.ends_with("_dir") || argument.name.ends_with("_root")) {
-                    continue;
-                }
-                let flag = format!("--{}", flag_name(argument.name));
-                let found = complete_in(parent.path(), shell, &["kontor", &command, &flag, "some"]);
-                assert!(
-                    found.iter().any(|candidate| candidate == expected),
-                    "{shell}: {command} {flag} did not complete {expected}: {found:?}"
-                );
-                matched.insert(argument.name);
-            }
-        }
-    }
-    assert_eq!(
-        matched.into_iter().collect::<Vec<_>>(),
-        ["config_dir", "project_root", "state_root"]
-    );
 }
 
 fn shell_path(name: &str) -> Option<PathBuf> {
@@ -594,8 +610,8 @@ fn real_zsh_process_completes_command_option_alias_and_values() {
     let dump = temp.path().join("zcompdump");
     let (bool_command, bool_flag) = first_bool_option();
     let script = format!(
-        "autoload -Uz compinit\ncompinit -u -d '{}'\nsource '{}'\n\
-         _describe() {{ local _name=\"$3\"; local -a _a; _a=(\"${{(@P)_name}}\"); print -rl -- \"${{_a[@]}}\"; }}\n\
+        "autoload -Uz compinit\ncompinit -u -d '{}'\nsource '{}'\ntypeset -A compstate\n\
+         _describe() {{ local _name=\"$3\"; local -a _a; _a=(\"${{(@P)_name}}\"); compstate[nmatches]=${{#_a}}; print -rl -- \"${{_a[@]}}\"; }}\n\
          _complete() {{ local _cmd=\"$1\"; shift; local _fn=\"${{_comps[$_cmd]}}\"; [[ -n $_fn ]] || return 1; words=(\"$_cmd\" \"$@\"); CURRENT=${{#words}}; $_fn }}\n\
          print -r -- '===COMMAND==='; _complete kontor shell-\n\
          print -r -- '===OPTION==='; _complete kontor shell-init --\n\
@@ -640,7 +656,7 @@ fn real_zsh_process_completes_command_option_alias_and_values() {
     let map = section("===MAP===").trim().to_owned();
     let (demo, kontor) = map.split_once('|').unwrap();
     assert_eq!(demo, kontor, "{map}");
-    assert_eq!(kontor, "_clap_dynamic_completer_kontor");
+    assert_eq!(kontor, "_kontor_complete");
 }
 
 #[test]
@@ -672,10 +688,7 @@ fn second_load_is_silent_and_refreshes_own_alias_in_real_shells() {
         let definition = stdout.split("===DEF===").nth(1).unwrap();
         assert!(definition.contains("command kontor \"$@\""), "{stdout}");
         assert!(!definition.contains("STALE"), "{definition}");
-        assert!(
-            stdout.contains("===COMP===\n_clap_dynamic_completer_kontor"),
-            "{stdout}"
-        );
+        assert!(stdout.contains("===COMP===\n_kontor_complete"), "{stdout}");
     } else {
         eprintln!("SKIPPED: zsh is not installed; real zsh reload test was not run");
     }
@@ -726,9 +739,9 @@ fn real_zsh_process_without_compinit_starts_completion_and_stays_quiet() {
     let home = temp.path().join("home");
     fs::create_dir_all(&home).unwrap();
     let script = format!(
-        "source '{}'\n\
+        "source '{}'\ntypeset -A compstate\n\
          print -r -- \"===COMPDEF===${{+functions[compdef]}}\"\n\
-         _describe() {{ local _name=\"$3\"; local -a _a; _a=(\"${{(@P)_name}}\"); print -rl -- \"${{_a[@]}}\"; }}\n\
+         _describe() {{ local _name=\"$3\"; local -a _a; _a=(\"${{(@P)_name}}\"); compstate[nmatches]=${{#_a}}; print -rl -- \"${{_a[@]}}\"; }}\n\
          _complete() {{ local _cmd=\"$1\"; shift; local _fn=\"${{_comps[$_cmd]}}\"; [[ -n $_fn ]] || return 1; words=(\"$_cmd\" \"$@\"); CURRENT=${{#words}}; $_fn }}\n\
          print -r -- '===COMMAND==='; _complete kontor shell-\n",
         init.display()
@@ -1014,105 +1027,310 @@ fn real_shells_keep_real_program_named_like_alias_in_scripts_and_c() {
     }
 }
 
+const PTY_TAB_KEYS: [&str; 7] = [
+    "kontor shell-init --config-dir ~/til\t",
+    "kontor shell-init --config-dir $HOME/til\t",
+    "kontor git-policy --catalog cat\t",
+    "demo project-ensure --root-path til\t",
+    "kontor shell-init --config-dir sp\t",
+    "kontor shell-i\t",
+    "demo shell-init --shell \t",
+];
+
+const PTY_TABS_SCRIPT: &str = r#"import fcntl
+import os
+import pty
+import re
+import select
+import struct
+import sys
+import termios
+import time
+
+shell, root = sys.argv[1], sys.argv[2]
+keys = sys.argv[3:]
+env = os.environ.copy()
+env.update(
+    {
+        "HOME": root,
+        "ZDOTDIR": root,
+        "XDG_CONFIG_HOME": os.path.join(root, "xdg"),
+        "XDG_DATA_HOME": os.path.join(root, "data"),
+        "TERM": "xterm",
+        "LANG": "en_US.UTF-8",
+    }
+)
+for name in ("KONTOR_CONFIG_DIR", "KONTOR_COMPLETE", "COMPLETE"):
+    env.pop(name, None)
+
+
+def clean(data):
+    text = data.decode("utf8", "replace")
+    text = re.sub(
+        r"\x1b(\[[0-9;?>=]*[A-Za-z]|\][^\x07\x1b]*(\x07|\x1b\\)|[()][A-Z0-9]|[=>])|[\x07\x08]",
+        "",
+        text,
+    )
+    return text.replace("\r", "")
+
+
+pid, fd = pty.fork()
+if pid == 0:
+    os.chdir(root)
+    os.execvpe(shell, [shell, "-i"], env)
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 60, 200, 0, 0))
+
+
+def read_until_quiet(quiet, maximum):
+    out = b""
+    started = last = time.time()
+    while time.time() - started < maximum and time.time() - last < quiet:
+        if select.select([fd], [], [], 0.1)[0]:
+            try:
+                chunk = os.read(fd, 65536)
+            except OSError:
+                break
+            out += chunk
+            last = time.time()
+    return out
+
+
+started = time.time()
+banner = b""
+while b"R> " not in banner and time.time() - started < 20:
+    banner += read_until_quiet(0.4, 2)
+for index, key in enumerate(keys):
+    os.write(fd, key.encode())
+    output = clean(read_until_quiet(0.8, 5))
+    sys.stdout.write(f"__CASE_{index}_START__\n{output}\n__CASE_{index}_END__\n")
+    sys.stdout.flush()
+    os.write(fd, b"\x03")
+    read_until_quiet(0.15, 1)
+try:
+    os.kill(pid, 9)
+except ProcessLookupError:
+    pass
+os.close(fd)
+os.waitpid(pid, 0)
+"#;
+
+fn run_pty_tabs(shell: &str, executable: &Path, root: &Path) -> Vec<String> {
+    let python = shell_path("python3").expect("python3 is required for the real-Tab test");
+    let script = root.join("pty_tabs.py");
+    fs::write(&script, PTY_TABS_SCRIPT).unwrap();
+    let bin = root.join("bin");
+    let output = Command::new(python)
+        .arg(&script)
+        .arg(executable)
+        .arg(root)
+        .args(PTY_TAB_KEYS)
+        .env("PATH", path_with_first(&bin))
+        .env_remove("KONTOR_CONFIG_DIR")
+        .env_remove("KONTOR_COMPLETE")
+        .env_remove("COMPLETE")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{shell}: {output:?}");
+    assert!(
+        output.stderr.is_empty(),
+        "{shell} pty helper wrote stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8(output.stdout).unwrap();
+    (0..PTY_TAB_KEYS.len())
+        .map(|index| {
+            let start = format!("__CASE_{index}_START__\n");
+            let end = format!("\n__CASE_{index}_END__");
+            text.split(&start)
+                .nth(1)
+                .unwrap_or_else(|| panic!("{shell}: missing case {index} in {text}"))
+                .split(&end)
+                .next()
+                .unwrap()
+                .to_owned()
+        })
+        .collect()
+}
+
 #[test]
-fn real_shells_complete_temporary_folders_through_kontor_and_alias() {
+fn real_shells_complete_paths_commands_and_values_with_tab() {
     let folder = config_yaml(Some("demo"), None);
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let bin = root.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    symlink(binary(), bin.join("kontor")).unwrap();
+    fs::create_dir_all(root.join("tildedir")).unwrap();
+    fs::create_dir_all(root.join("sp ace")).unwrap();
+    fs::create_dir_all(root.join("xdg/fish")).unwrap();
+    fs::write(root.join("catalog.yml"), "x").unwrap();
+    let init_zsh = write_init("zsh", folder.path(), root);
+    let init_fish = write_init("fish", folder.path(), root);
+    fs::write(
+        root.join(".zshrc"),
+        format!("PROMPT='R> '\nsource '{}'\n", init_zsh.display()),
+    )
+    .unwrap();
+    fs::write(
+        root.join("xdg/fish/config.fish"),
+        format!(
+            "function fish_prompt; echo -n 'R> '; end\nfunction fish_greeting; end\nsource '{}'\n",
+            init_fish.display()
+        ),
+    )
+    .unwrap();
+
+    for (name, executable) in [("zsh", shell_path("zsh")), ("fish", shell_path("fish"))] {
+        let Some(executable) = executable else {
+            eprintln!("SKIPPED: {name} is not installed; real-Tab completion was not run");
+            continue;
+        };
+        let cases = run_pty_tabs(name, &executable, root);
+        assert!(
+            cases[0].contains("~/tildedir/") && !cases[0].contains("\\~/"),
+            "{name}: ~/ detail failed: {:?}",
+            cases[0]
+        );
+        assert!(
+            cases[1].contains("$HOME/tildedir/"),
+            "{name}: $HOME detail failed: {:?}",
+            cases[1]
+        );
+        assert!(
+            cases[2].contains("catalog.yml"),
+            "{name}: file option failed: {:?}",
+            cases[2]
+        );
+        assert!(
+            cases[3].contains("demo project-ensure --root-path tildedir/"),
+            "{name}: alias path failed: {:?}",
+            cases[3]
+        );
+        assert!(
+            cases[4].contains("sp\\ ace/"),
+            "{name}: spaced name failed: {:?}",
+            cases[4]
+        );
+        assert!(
+            cases[5].contains("shell-init"),
+            "{name}: command failed: {:?}",
+            cases[5]
+        );
+        assert!(
+            cases[6].contains("zsh") && cases[6].contains("fish"),
+            "{name}: fixed values failed: {:?}",
+            cases[6]
+        );
+    }
+}
+
+#[test]
+fn shell_words_are_left_unchanged_with_warning_in_real_shells() {
     let temp = tempfile::tempdir().unwrap();
-    let work = temp.path().join("work");
-    fs::create_dir_all(work.join("some-folder")).unwrap();
-    let home = temp.path().join("home");
-    fs::create_dir_all(&home).unwrap();
+    let words = ["cd", "test", "time", "if", "source"];
 
     if let Some(zsh) = shell_path("zsh") {
-        let init = write_init("zsh", folder.path(), temp.path());
-        let dump = temp.path().join("zcompdump-folders");
-        let script = format!(
-            "autoload -Uz compinit\ncompinit -u -d '{}'\nsource '{}'\n\
-             _describe() {{ local _name=\"$3\"; local -a _a; _a=(\"${{(@P)_name}}\"); print -rl -- \"${{_a[@]}}\"; }}\n\
-             _complete() {{ local _cmd=\"$1\"; shift; local _fn=\"${{_comps[$_cmd]}}\"; [[ -n $_fn ]] || return 1; words=(\"$_cmd\" \"$@\"); CURRENT=${{#words}}; $_fn }}\n\
-             print -r -- '===KONTOR==='; _complete kontor shell-init --config-dir some\n\
-             print -r -- '===ALIAS==='; _complete demo shell-init --config-dir some\n\
-             print -r -- '===STATE==='; _complete kontor --state-root some\n\
-             print -r -- '===ALIAS_STATE==='; _complete demo --state-root some\n\
-             true\n",
-            dump.display(),
-            init.display()
-        );
-        let output = shell_command(&zsh)
-            .args(["-f", "-i", "-c", &script])
-            .current_dir(&work)
-            .env("HOME", &home)
-            .env_remove("ZDOTDIR")
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{output:?}");
-        assert!(
-            output.stderr.is_empty(),
-            "zsh folder completion wrote stderr: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let text = String::from_utf8(output.stdout).unwrap();
-        for section in [
-            "===KONTOR===",
-            "===ALIAS===",
-            "===STATE===",
-            "===ALIAS_STATE===",
-        ] {
-            let value = text
-                .split(section)
-                .nth(1)
-                .unwrap_or_else(|| panic!("missing section {section} in {text}"))
-                .split("===")
-                .next()
-                .unwrap();
-            assert!(
-                value.contains("some-folder"),
-                "zsh {section} did not complete the folder: {value:?}"
+        let dump = temp.path().join("zcompdump-words");
+        for word in words {
+            let folder = config_yaml(Some(word), None);
+            let init = write_init("zsh", folder.path(), temp.path());
+            let script = format!(
+                "autoload -Uz compinit\ncompinit -u -d '{}'\ntypeset -A compstate\n\
+                 _describe() {{ local _name=\"$3\"; local -a _a; _a=(\"${{(@P)_name}}\"); compstate[nmatches]=${{#_a}}; print -rl -- \"${{_a[@]}}\"; }}\n\
+                 _complete() {{ local _cmd=\"$1\"; shift; local _fn=\"${{_comps[$_cmd]}}\"; [[ -n $_fn ]] || return 1; words=(\"$_cmd\" \"$@\"); CURRENT=${{#words}}; $_fn }}\n\
+                 print -r -- '===BEFORE==='; whence -w {word}; typeset -f {word} 2>/dev/null\n\
+                 source '{}'\n\
+                 print -r -- '===AFTER1==='; whence -w {word}; typeset -f {word} 2>/dev/null\n\
+                 print -r -- '===COMP1==='; print -r -- \"$_comps[kontor]\"; _complete kontor shell-\n\
+                 source '{}'\n\
+                 print -r -- '===AFTER2==='; whence -w {word}; typeset -f {word} 2>/dev/null\n\
+                 print -r -- '===COMP2==='; print -r -- \"$_comps[kontor]\"; _complete kontor shell-\n",
+                dump.display(),
+                init.display(),
+                init.display()
             );
+            let output = run_interactive(&zsh, &script);
+            assert!(output.status.success(), "{word}: {output:?}");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                stderr.matches("already defined").count(),
+                2,
+                "{word}: {stderr}"
+            );
+            assert!(!stderr.contains("syntax error"), "{word}: {stderr}");
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            let section = |name: &str| -> String {
+                stdout
+                    .split(name)
+                    .nth(1)
+                    .unwrap_or_else(|| panic!("{word}: missing {name} in {stdout}"))
+                    .split("===")
+                    .next()
+                    .unwrap()
+                    .trim()
+                    .to_owned()
+            };
+            let before = section("===BEFORE===");
+            assert_eq!(before, section("===AFTER1==="), "{word}: {stdout}");
+            assert_eq!(before, section("===AFTER2==="), "{word}: {stdout}");
+            assert!(!before.is_empty(), "{word}: {stdout}");
+            for marker in ["===COMP1===", "===COMP2==="] {
+                let completion = section(marker);
+                assert!(completion.contains("_kontor_complete"), "{word}: {stdout}");
+                assert!(completion.contains("shell-init"), "{word}: {stdout}");
+            }
         }
     } else {
-        eprintln!("SKIPPED: zsh is not installed; real zsh folder completion was not run");
+        eprintln!("SKIPPED: zsh is not installed; shell-word alias guard was not run");
     }
 
     if let Some(fish) = shell_path("fish") {
-        let init = write_init("fish", folder.path(), temp.path());
-        let script = format!(
-            "source '{}'; echo ===KONTOR===; complete -C 'kontor shell-init --config-dir some'; echo ===ALIAS===; complete -C 'demo shell-init --config-dir some'; echo ===STATE===; complete -C 'kontor --state-root some'; echo ===ALIAS_STATE===; complete -C 'demo --state-root some'",
-            init.display()
-        );
-        let output = shell_command(&fish)
-            .args(["--no-config", "-i", "-c", &script])
-            .current_dir(&work)
-            .env("HOME", &home)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{output:?}");
-        assert!(
-            output.stderr.is_empty(),
-            "fish folder completion wrote stderr: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let text = String::from_utf8(output.stdout).unwrap();
-        for section in [
-            "===KONTOR===",
-            "===ALIAS===",
-            "===STATE===",
-            "===ALIAS_STATE===",
-        ] {
-            let value = text
-                .split(section)
-                .nth(1)
-                .unwrap_or_else(|| panic!("missing section {section} in {text}"))
-                .split("===")
-                .next()
-                .unwrap();
-            assert!(
-                value.contains("some-folder"),
-                "fish {section} did not complete the folder: {value:?}"
+        for word in words {
+            let folder = config_yaml(Some(word), None);
+            let init = write_init("fish", folder.path(), temp.path());
+            let script = format!(
+                "echo ===BEFORE===; type -t {word}; if functions -q {word}; functions {word}; end\n\
+                 source '{}'\n\
+                 echo ===AFTER1===; type -t {word}; if functions -q {word}; functions {word}; end\n\
+                 echo ===COMP1===; complete -C 'kontor shell-'\n\
+                 source '{}'\n\
+                 echo ===AFTER2===; type -t {word}; if functions -q {word}; functions {word}; end\n\
+                 echo ===COMP2===; complete -C 'kontor shell-'\n",
+                init.display(),
+                init.display()
             );
+            let output = run_interactive(&fish, &script);
+            assert!(output.status.success(), "{word}: {output:?}");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                stderr.matches("already defined").count(),
+                2,
+                "{word}: {stderr}"
+            );
+            assert!(!stderr.contains("syntax error"), "{word}: {stderr}");
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            let section = |name: &str| -> String {
+                stdout
+                    .split(name)
+                    .nth(1)
+                    .unwrap_or_else(|| panic!("{word}: missing {name} in {stdout}"))
+                    .split("===")
+                    .next()
+                    .unwrap()
+                    .trim()
+                    .to_owned()
+            };
+            let before = section("===BEFORE===");
+            assert_eq!(before, section("===AFTER1==="), "{word}: {stdout}");
+            assert_eq!(before, section("===AFTER2==="), "{word}: {stdout}");
+            assert!(!before.is_empty(), "{word}: {stdout}");
+            for marker in ["===COMP1===", "===COMP2==="] {
+                let completion = section(marker);
+                assert!(completion.contains("shell-init"), "{word}: {stdout}");
+            }
         }
     } else {
-        eprintln!("SKIPPED: fish is not installed; real fish folder completion was not run");
+        eprintln!("SKIPPED: fish is not installed; shell-word alias guard was not run");
     }
 }
 
