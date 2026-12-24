@@ -248,17 +248,72 @@ def test_edit_outside_the_fleet_needs_its_own_release(kontor):
     assert kontor.runs(kontor.original) and not kontor.events
 
 
-@pytest.mark.parametrize("fault", ["lost", "start", "lead"])
-def test_failure_after_the_yes_restores_the_previous_service(kontor, fault):
+@pytest.mark.parametrize("fault", ["lost", "start", "lead", "stop"])
+def test_failure_after_the_yes_restores_everything_and_keeps_the_edits(
+    kontor, fault, monkeypatch
+):
     accounts = (kontor.folder / "host.yml").read_bytes()
-    fleet = kontor.edit(LEAD)
-    kontor.account("broken")
+    before = kontor.project.selected()
+    fleet, broken = kontor.edit(LEAD), kontor.account("broken")
+    # New work follows the folder, so it can select the edit before the command runs.
+    assert kontor.project.current(force=True) != before
     kontor.fault = LEAD if fault == "lead" else fault
-    with pytest.raises(apply.ApplyError, match="previous fleet again") as reason:
+    if fault == "stop":
+        route = apply._route
+        monkeypatch.setattr(apply, "_route", lambda config, role: (_ for _ in ()).throw(
+            KeyboardInterrupt()) if role == LEAD else route(config, role))
+    with pytest.raises(apply.ApplyError, match="previous fleet is back") as reason:
         change(kontor)
     assert "private-marker" not in str(reason.value)
     assert kontor.runs(kontor.original, accounts) and kontor.pid
-    assert kontor.fleet.read_bytes() == fleet
+    assert kontor.fleet.read_bytes() == kontor.original
+    assert (kontor.config / "host.yml").read_bytes() == accounts
+    # A watcher needs the folder, the selection and the activation to agree.
+    assert kontor.project.selected() == before
+    assert kontor.project.local_watch_origin(before, retained=False)
+    aside = Path(str(reason.value).split("Your edits are in ")[1])
+    assert (aside / "orchestration/fleet.yml").read_bytes() == fleet
+    assert (aside / "host.yml").read_bytes() == broken
+    assert not (aside / "host.yml").stat().st_mode & 0o077
+    kontor.fault = ""
+    assert change(kontor)[0]["status"] == "unchanged"
+
+
+def test_failure_never_replaces_a_later_edit(kontor, monkeypatch):
+    kontor.edit()
+    later = []
+
+    def restart(*args, **kwargs):
+        kontor.fleet.write_text(kontor.fleet.read_text() + "\n# typed during the update\n")
+        later.append(kontor.fleet.read_bytes())
+
+    kontor.account()
+    monkeypatch.setattr(apply.Service, "restart", restart)
+    with pytest.raises(apply.ApplyError, match="changed during the update"):
+        change(kontor)
+    assert kontor.fleet.read_bytes() == later[-1] and later[0] in later[-1]
+    assert (kontor.folder / "orchestration/fleet.yml").read_bytes() == kontor.original
+
+
+def test_another_activation_after_the_check_is_never_replaced(kontor):
+    kontor.edit()
+    plan = apply.prepare(kontor.config)
+    other = kontor.original + b"\n# released elsewhere\n"
+    kontor.stand(kontor.manifest(other))
+    with pytest.raises(apply.ApplyError, match="Another fleet became active"):
+        apply.execute(plan, plan.approval)
+    assert kontor.current["policy_hash"] == digest(other) and not kontor.events
+
+
+def test_next_run_repairs_a_selection_that_a_crash_left_behind(kontor):
+    fleet = kontor.edit()
+    kontor.record(fleet)
+    kontor.stand(kontor.manifest(fleet))
+    (kontor.folder / "orchestration/fleet.yml").write_bytes(fleet)
+    before = kontor.project.selected()
+    assert change(kontor)[0]["status"] == "unchanged"
+    selected = kontor.project.selected()
+    assert selected != before and kontor.project.local_watch_origin(selected, retained=False)
 
 
 def test_failed_restore_is_never_reported_as_restored(kontor, monkeypatch):
@@ -297,9 +352,9 @@ def test_failure_after_an_interrupted_update_keeps_the_active_fleet(kontor):
     kontor.stand(kontor.manifest(second))
     kontor.edit(LEAD)
     kontor.fault = LEAD
-    with pytest.raises(apply.ApplyError, match="previous fleet again"):
+    with pytest.raises(apply.ApplyError, match="previous fleet is back"):
         change(kontor)
-    assert kontor.runs(second)
+    assert kontor.runs(second) and kontor.fleet.read_bytes() == second
 
 
 def test_older_jobs_keep_the_accounts_file_they_read(kontor, monkeypatch):

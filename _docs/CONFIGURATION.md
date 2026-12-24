@@ -2875,11 +2875,15 @@ before and after. Nothing changes until the answer is yes. Without a terminal it
 those files.
 
 After the yes it activates the fleet, updates the service's own copy of these
-three files, selects the new snapshot for new work and checks the changed lead
-roles. The service restarts only when it has not yet loaded the current
-accounts. If a step fails, the previous copy, accounts and activation return
-and the edits stay in the folder. Unlike the service, new Paseo-direct work
-follows the folder itself, so correct or revert an edit that failed.
+three files, checks the changed lead roles and selects the new snapshot. The
+service restarts only when it has not yet loaded the current accounts. If a
+step fails, the previous activation, accounts, folder and selection return. The
+command names the private folder that keeps the failed edits. A file that
+changed again during the update is left alone.
+
+New Paseo-direct work follows the folder itself. An edit that is not applied,
+or that the command refuses before the question, already counts for new work,
+and the watcher waits until it is selected. Apply or revert such an edit soon.
 
 The command holds while governed work is active and when another source, such as
 the roster, differs from the active bundle. Those changes need their own release.

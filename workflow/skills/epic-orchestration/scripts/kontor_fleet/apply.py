@@ -3,7 +3,7 @@
 The person edits the project's own configuration folder. This module compares it
 with the fleet that the local Kontor service runs, asks for one decision, and
 moves the service to exactly the shown files. A failure restores the previous
-service state. It never changes the person's edits or a watch permission.
+service and folder, and keeps the edits aside. It never changes a watch permission.
 """
 
 from __future__ import annotations
@@ -181,9 +181,9 @@ class Plan:
 
     @property
     def approval(self) -> str:
-        """One digest names every shown file and the fleet it replaces."""
+        """One digest names every shown file, the fleet it replaces and the effects."""
         return guidance._hash([
-            _sha(self.active),
+            _sha(self.active), self.activate, self.restart,
             *({str(k): _sha(v) for k, v in files.items()} for files in (self.files, self.copies)),
         ])
 
@@ -302,12 +302,27 @@ def _copy(plan: Plan, files: dict[Path, bytes]) -> None:
             _put(plan.service.folder / name, data)
 
 
-def _undo(plan: Plan, *, restarted: bool) -> None:
-    """Return the service to the accounts and the fleet it had before."""
-    _copy(plan, {**plan.copies, _FLEET: plan.active})
+def _undo(plan: Plan, *, restarted: bool) -> Path:
+    """Return the service, the folder and the selection to what they were before.
+
+    New work follows the folder, so a failed edit must not stay there. Keep it
+    aside for the person, and never replace a file that they changed again.
+    """
+    before = {**plan.copies, _FLEET: plan.active}
+    _copy(plan, before)
     if restarted:
         plan.service.restart(plan.realm)
     _activate(plan, plan.service.folder, _sha(plan.active))
+    aside = plan.project.state / "failed-edits" / plan.approval[:12]
+    for name, data in plan.files.items():
+        (aside / name).parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        (aside / name).write_bytes(data)
+        (aside / name).chmod(0o600)
+    for name, data in before.items():
+        if data != plan.files[name] and _regular(plan.project.config / name) == plan.files[name]:
+            _put(plan.project.config / name, data)
+    plan.project.current(force=True)
+    return aside
 
 
 def execute(plan: Plan, approval: str) -> dict:
@@ -321,6 +336,12 @@ def execute(plan: Plan, approval: str) -> dict:
             and _load(plan.service.folder) == plan.copies,
             "The files changed after the check. Run it again.",
         )
+        try:
+            _, active = _target(plan.service, plan.realm).current()
+        except replica._Hold as reason:
+            raise ApplyError(f"Kontor did not accept this change: {reason}.") from None
+        _require(active["policy_hash"] == _sha(plan.active),
+                 "Another fleet became active after the check. Run it again.")
         restarted = False
         try:
             _activate(plan, plan.project.config, _sha(plan.files[_FLEET]))
@@ -328,25 +349,23 @@ def execute(plan: Plan, approval: str) -> dict:
             if plan.restart:
                 restarted = True
                 plan.service.restart(plan.realm)
-            pin = plan.project.current(force=True)
-            _require(_sha(_regular(pin / _FLEET)) == _sha(plan.files[_FLEET]),
-                     "The files changed during the update.")
             for role, change in plan.roles.items():
                 if role.startswith("leadership/") and change["after"] != "none":
                     _route(plan.project.config, role)
+            _require(_load(plan.project.config) == plan.files,
+                     "The files changed during the update.")
+            pin = plan.project.current(force=True)
         except BaseException as reason:
             try:
-                _undo(plan, restarted=restarted)
-            except Exception as failure:
+                aside = _undo(plan, restarted=restarted)
+            except BaseException as failure:
                 raise ApplyError(
                     f"{_reason(reason)} The previous fleet could NOT be restored: "
-                    f"{_reason(failure)}"
+                    f"{_reason(failure)} Run the same command again to see what is active."
                 ) from None
-            if not isinstance(reason, Exception):
-                raise
             raise ApplyError(
-                f"{_reason(reason)} Kontor runs the previous fleet again. Your edits are still "
-                "in the configuration folder."
+                f"{_reason(reason)} The previous fleet is back in Kontor and in the "
+                f"configuration folder. Your edits are in {aside}"
             ) from None
     return dict(status="applied", snapshot=pin.name, policy_hash=_sha(plan.files[_FLEET]),
                 roles=len(plan.roles), restarted=plan.restart)
@@ -356,6 +375,8 @@ def _reason(error: BaseException) -> str:
     """Only this package's own messages are known to hold no private text."""
     if isinstance(error, (ApplyError, direct.DirectRouteError)):
         return str(error)
+    if isinstance(error, KeyboardInterrupt):
+        return "Stopped."
     return f"Unexpected {type(error).__name__}."
 
 
@@ -379,7 +400,10 @@ def command(
     for line in plan.lines():
         show(line)
     result = dict(status="unchanged")
-    if not plan.nothing:
+    if plan.nothing:
+        # An interrupted run or another edited setting can leave an old selection.
+        plan.project.current(force=True)
+    else:
         if approval is None:
             if ask is None:
                 return dict(status="approval_required", approval=plan.approval)
