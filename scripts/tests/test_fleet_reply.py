@@ -496,6 +496,28 @@ class NativeReply(unittest.TestCase):
             observe(failed, passed)
         self.assert_unresolved()
 
+    def test_guarded_recheck_requires_exact_assignment_commit(self):
+        state, attempt, labels, place, failed, passed = self.guarded_calls()
+        self.write(failed, passed, answer())
+        rows = self.a["rows"]
+        event = reply.wait(state, attempt, labels, rows, 3)
+        self.assertTrue(event)
+        seen = []
+
+        def snapshot(target, *args, **kwargs):
+            seen.append(kwargs)
+            if kwargs.get("allow_descendant"):
+                return "anchor", "changed"
+            raise ValueError("Checkout or branch changed.")
+
+        with patch.object(d.continuation, "snapshot", snapshot):
+            with self.assertRaisesRegex(ValueError, "Checkout or branch changed"):
+                reply.proof(
+                    state, attempt, place, fixture.TITLE, labels, rows,
+                    terminal=event, guarded_final=True,
+                )
+        self.assertEqual(seen, [{}])
+
     def test_repaired_probe_cannot_authorize_a_checkpoint_or_handoff(self):
         state, attempt, labels, place, failed, passed = self.guarded_calls(
             "python3 -I -B - <<'PY'\nassert ok\nPY"

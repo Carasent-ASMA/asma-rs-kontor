@@ -758,6 +758,23 @@ def _usage_limit(state, info, rows):
     )
 
 
+def _allows_descendant(reason, state, info, rows):
+    return (
+        reason in ("transport", "pool_exhausted")
+        or _usage_limit(state, info, rows)
+    )
+
+
+def _recovery_descendant(recovery):
+    attempts = (recovery or {}).get("attempts") or []
+    if not attempts:
+        return False
+    record = attempts[-1]
+    if "allow_descendant" in record:
+        return record["allow_descendant"] is True
+    return record.get("reason") in ("transport", "pool_exhausted")
+
+
 def _registered_parent(state):
     attempts = state.get("attempts") or []
     if not attempts:
@@ -953,10 +970,10 @@ def _wait_turn(info, place, attempt):
     return True
 
 
-def _guard_work(place, attempt, info, rows, recovery, pool=None):
+def _guard_work(place, attempt, info, rows, recovery, pool=None, *, allow_descendant=False):
     if not info["placement_unchanged"]:
         raise DispatchError("Seat changed or permission pending.")
-    anchor, work = continuation.snapshot(place, allow_descendant=True)
+    anchor, work = continuation.snapshot(place, allow_descendant=allow_descendant)
     require(anchor == recovery["checkout"], "Checkout identity changed.")
     last_input = next(
         (row.get("messageId") for row in reversed(rows)
@@ -1238,7 +1255,10 @@ def _supervise(
                         and checkpoint["seq"] == proof["through"]
                         and checkpoint["history"] == guidance._hash(rows)
                         and (checkpoint["work"], checkpoint["seq"])
-                        == _guard_work(place, attempt, info, rows, recovery),
+                        == _guard_work(
+                            place, attempt, info, rows, recovery,
+                            allow_descendant=_recovery_descendant(recovery),
+                        ),
                         "Checkpoint changed.",
                     )
             except (OSError, ValueError, KeyError, TypeError, AttributeError):
@@ -1250,7 +1270,10 @@ def _supervise(
         status = receipt["status"]
         if status == "reply_observed" and recovery and recovery["attempts"]:
             try:
-                work, _ = _guard_work(place, attempt, info, rows, recovery)
+                work, _ = _guard_work(
+                    place, attempt, info, rows, recovery,
+                    allow_descendant=_recovery_descendant(recovery),
+                )
                 receipt["worktree_changed"] = work != recovery["attempts"][-1]["work"]
             except (OSError, ValueError):
                 receipt.update(status="held", reason="continuation_readback")
@@ -1380,11 +1403,15 @@ def _supervise(
         if reason == "provider_exit" and attempt["provider"] != "codex":
             return receipt
         previous = recovery["attempts"]
+        allow_descendant = _allows_descendant(reason, state, info, rows)
         restart = False
         try:
             before = guidance._hash(rows)
             if checkpoint is None:
-                work, seq = _guard_work(place, attempt, info, rows, recovery, pool)
+                work, seq = _guard_work(
+                    place, attempt, info, rows, recovery, pool,
+                    allow_descendant=allow_descendant,
+                )
             else:
                 work, seq = checkpoint["work"], checkpoint["seq"]
             # A different failure or provider can require a different action
@@ -1445,7 +1472,10 @@ def _supervise(
                 require(
                     latest["Status"] == info["Status"]
                     and guidance._hash(events) == before
-                    and _guard_work(place, attempt, latest, events, recovery, pool) == (work, seq),
+                    and _guard_work(
+                        place, attempt, latest, events, recovery, pool,
+                        allow_descendant=allow_descendant,
+                    ) == (work, seq),
                     "New evidence appeared. Reconcile again.",
                 )
 
@@ -1474,6 +1504,7 @@ def _supervise(
                     prompt_hash=_sha(instruction_text),
                     seq=seq,
                     trigger_hash=guidance._hash(rows[-1]),
+                    allow_descendant=allow_descendant,
                 )
                 until = min(place["expires_at"], attempt["send_expiry"], valid_until)
                 deadline = datetime.strptime(until, "%Y-%m-%dT%H:%M:%SZ").replace(
@@ -1531,7 +1562,7 @@ def _supervise(
                     return {**receipt, "status": "held", "reason": "native_switch_preflight"}
                 try:
                     require(
-                        continuation.snapshot(place, allow_descendant=True)
+                        continuation.snapshot(place, allow_descendant=allow_descendant)
                         == (recovery["checkout"], work),
                         "Work changed.",
                     )
@@ -1585,7 +1616,8 @@ def _supervise(
             require(
                 not reserved
                 and datetime.now(timezone.utc) < deadline
-                and continuation.snapshot(place, allow_descendant=True) == (recovery["checkout"], work),
+                and continuation.snapshot(place, allow_descendant=allow_descendant)
+                == (recovery["checkout"], work),
                 "Native continuation preconditions changed.",
             )
             previous.append(record)
@@ -1594,7 +1626,7 @@ def _supervise(
 
             def confirm():
                 require(
-                    continuation.snapshot(place, allow_descendant=True)
+                    continuation.snapshot(place, allow_descendant=allow_descendant)
                     == (recovery["checkout"], work),
                     "Work changed.",
                 )

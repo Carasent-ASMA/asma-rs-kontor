@@ -1991,7 +1991,7 @@ class ContinuationEvidence(unittest.TestCase):
                 place, allow_descendant=True
             )
             self.assertEqual(accepted_anchor, anchor)
-            self.assertEqual(accepted_work, d._sha(""))
+            self.assertNotEqual(accepted_work, initial)
             git("checkout", "-q", "-b", "other")
             with self.assertRaisesRegex(ValueError, "Checkout identity changed"):
                 d._guard_work(
@@ -2000,6 +2000,7 @@ class ContinuationEvidence(unittest.TestCase):
                     {"placement_unchanged": True},
                     [],
                     {"checkout": anchor, "attempts": []},
+                    allow_descendant=True,
                 )
             git("checkout", "-q", "test")
             tree = git("rev-parse", "HEAD^{tree}")
@@ -2016,6 +2017,52 @@ class ContinuationEvidence(unittest.TestCase):
                 d.continuation.snapshot(place)
             with self.assertRaisesRegex(ValueError, "Checkout or branch changed"):
                 d.continuation.snapshot(place, allow_descendant=True)
+
+    def test_enrollment_requires_exact_assigned_commit(self):
+        with tempfile.TemporaryDirectory() as folder:
+            repo = Path(folder).resolve()
+
+            def git(*args):
+                return subprocess.check_output(
+                    [
+                        "git", "-C", str(repo),
+                        "-c", "user.name=Test", "-c", "user.email=test@example.org",
+                        "-c", "commit.gpgsign=false", *args,
+                    ]
+                ).decode().strip()
+
+            git("init", "-q", "-b", "test")
+            (repo / "base.txt").write_text("base\n")
+            git("add", "--", "base.txt")
+            git("commit", "-qm", "Base")
+            place = dict(cwd=str(repo), commit=git("rev-parse", "HEAD"))
+            attempt = dict(
+                agent_id="agent",
+                provider="codex",
+                model="model",
+                mode="auto",
+                effort="high",
+                ready_id="ready",
+                accepted_id="work",
+            )
+            last = dict(type="assistant_message", text="READY")
+            with patch.object(d.continuation, "session", return_value=("session", 2)):
+                self.assertIsNotNone(d.continuation.enroll(place, attempt, last))
+                (repo / "work.py").write_text("work\n")
+                git("add", "--", "work.py")
+                git("commit", "-qm", "Worker change")
+                self.assertIsNone(d.continuation.enroll(place, attempt, last))
+                seen = []
+
+                def snapshot(target, *args, **kwargs):
+                    seen.append(kwargs)
+                    if kwargs.get("allow_descendant"):
+                        return "checkout", hashlib.sha256(b"").hexdigest()
+                    raise ValueError("Checkout or branch changed.")
+
+                with patch.object(d.continuation, "snapshot", snapshot):
+                    self.assertIsNone(d.continuation.enroll(place, attempt, last))
+                self.assertEqual(seen, [{}])
 
     def test_snapshot_uses_short_default_and_explicit_timeout(self):
         with tempfile.TemporaryDirectory() as folder:

@@ -308,6 +308,8 @@ def snapshot(
             digest.update(file_hash.digest())
     if data:
         digest.update(git("diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "-z"))
+    if head != place["commit"]:
+        digest.update(head.encode())
     return anchor, digest.hexdigest()
 
 
@@ -1762,10 +1764,11 @@ _CLAUDE_LIMITS = tuple(
         r"^You['’]ve hit your (?:usage limit|usage credit limit|team['’]s shared budget|"
         r"(?:monthly|individual) spend limit|individual usage limit|"
         r"(?:org|channel)['’]s monthly (?:usage|spend) limit)(?=\s*(?:·|\.|$))",
+        r"^You['’]ve hit your monthly spend limit(?=[ \t]*(?:·|\.|\r?\n|$))",
         r"^You['’]re out of (?:usage credits|extra usage)(?=\s*(?:·|\.|$))",
         r"^Your org is out of usage\s*·",
-        r"^Request rejected \(429\)\s*·\s*This request would exceed your account['’]s "
-        r"monthly spend limit(?=\s*(?:·|\.|$))",
+        r"^(?:API Error: )?Request rejected \(429\)\s*·\s*This request would exceed "
+        r"your account['’]s monthly spend limit(?=\s*(?:·|\.|\r?\n|$))",
         r"^Your seat type doesn['’]t include (?:usage credits|extra usage|usage)\b",
         r"^Your usage allocation has been disabled by your admin",
         r"^Your group['’]s usage limit is set to \$0",
@@ -1791,7 +1794,12 @@ def _codex_usage_limit(text: str) -> bool:
         value = json.loads(stripped)
     except (TypeError, ValueError):
         return False
-    return isinstance(value, dict) and value.get("type") == "usage_limit_reached"
+    if not isinstance(value, dict):
+        return False
+    if value.get("type") == "usage_limit_reached":
+        return True
+    error = value.get("error")
+    return isinstance(error, dict) and error.get("type") == "usage_limit_reached"
 
 
 def quota_notice(provider, status, row):

@@ -17,6 +17,8 @@ sys.path.insert(
 import test_fleet_dispatch as fixture  # noqa: E402
 from kontor_fleet import dispatch as d  # noqa: E402
 
+REAL_CHECK_OUTPUT = subprocess.check_output
+
 # No connection to a running host or real provider. The SDK client and daemon
 # discovery modules are fixtures. Only the installed pure handoff formatter is shared.
 CLIENT = r"""
@@ -236,6 +238,64 @@ class QuotaNotices(unittest.TestCase):
                             self.assertFalse(
                                 d.continuation.quota_notice(provider, status, quoted)
                             )
+
+    def test_additional_anchored_limit_texts(self):
+        claude_texts = (
+            "API Error: Request rejected (429) · This request would exceed your "
+            "account's monthly spend limit",
+            "You've hit your monthly spend limit\nRun /usage-credits to continue.",
+        )
+        for text in claude_texts:
+            for status, prefix in (("idle", ""), ("error", "[System Error] ")):
+                for code in (False, True):
+                    with self.subTest(text=text, status=status, code=code):
+                        row_text = prefix + text
+                        if code:
+                            row_text += "\n\ncode: rate_limit"
+                        row = dict(type="assistant_message", text=row_text)
+                        self.assertTrue(
+                            d.continuation.quota_notice("claude", status, row)
+                        )
+                        self.assertFalse(
+                            d.continuation.quota_notice(
+                                "claude",
+                                status,
+                                dict(
+                                    type="assistant_message",
+                                    text=prefix + "The reply quotes it: " + text,
+                                ),
+                            )
+                        )
+        for text in (
+            '{"error":{"type":"usage_limit_reached"}}',
+        ):
+            row = dict(
+                type="assistant_message",
+                text="[System Error] " + text + "\n\ncode: rate_limit",
+            )
+            with self.subTest(text=text):
+                self.assertTrue(d.continuation.quota_notice("codex", "error", row))
+                self.assertFalse(
+                    d.continuation.quota_notice(
+                        "codex",
+                        "error",
+                        dict(
+                            type="assistant_message",
+                            text="[System Error] The reply quotes " + text + ".",
+                        ),
+                    )
+                )
+        for text in (
+            "API Error: Request rejected (429) · This request would exceed your "
+            "account's monthly spend limit line in this file.",
+            "You've hit your monthly spend limit line in this file.",
+        ):
+            with self.subTest(text=text):
+                self.assertFalse(
+                    d.continuation.quota_notice(
+                        "claude", "idle", dict(type="assistant_message", text=text)
+                    )
+                )
 
     def test_limit_trigger_ignores_finished_commands_but_refuses_running(self):
         fields = dict(goal_id="test", brief="test")
@@ -784,7 +844,7 @@ class TransportReplay(unittest.TestCase):
             place_entry, allow_descendant=True
         )
         self.assertEqual(committed_anchor, anchor)
-        self.assertEqual(committed_work, d._sha(""))
+        self.assertNotEqual(committed_work, initial)
         git("checkout", "-q", "-b", "other")
         with self.assertRaisesRegex(ValueError, "Checkout identity changed"):
             d._guard_work(
@@ -793,6 +853,7 @@ class TransportReplay(unittest.TestCase):
                 {"placement_unchanged": True},
                 [],
                 {"checkout": anchor, "attempts": []},
+                allow_descendant=True,
             )
         git("checkout", "-q", "test")
         session_id, seq = d.continuation.session(
@@ -810,9 +871,18 @@ class TransportReplay(unittest.TestCase):
                 {"placement_unchanged": True, "Status": "error"},
                 mapped,
                 {"checkout": anchor, "session": session_id, "seq": 1, "attempts": []},
+                allow_descendant=True,
             ),
-            (d._sha(""), 2),
+            (committed_work, 2),
         )
+        with self.assertRaisesRegex(ValueError, "Checkout or branch changed"):
+            d._guard_work(
+                place_entry,
+                attempt,
+                {"placement_unchanged": True, "Status": "error"},
+                mapped,
+                {"checkout": anchor, "session": session_id, "seq": 1, "attempts": []},
+            )
         fields = dict(goal_id="goal", brief="Task")
         self.assertEqual(
             d.continuation.trigger(fields, "error", [rows[-1]["item"]], provider="opencode"),
@@ -888,6 +958,410 @@ class TransportReplay(unittest.TestCase):
             d.continuation.snapshot(place_entry)
         with self.assertRaisesRegex(ValueError, "Checkout or branch changed"):
             d.continuation.snapshot(place_entry, allow_descendant=True)
+
+
+@unittest.skipUnless(
+    os.environ.get("PASEO_HANDOFF_FORMATTER") and shutil.which("node"),
+    "needs the qualified Paseo formatter and Node",
+)
+class CommitRecovery(unittest.TestCase):
+    """Real dispatch, real Git checkout and the real bridge against fake Paseo."""
+
+    AGENT = "12345678-0000-0000-0000-000000000000"
+    SESSION_ID = "source-session"
+
+    def start_world(self, source="opencode"):
+        self.source = source
+        owner = self.owner = fixture.Dispatch()
+        owner.setUp()
+        self.addCleanup(owner.doCleanups)
+        real = patch.object(subprocess, "check_output", REAL_CHECK_OUTPUT)
+        real.start()
+        self.addCleanup(real.stop)
+        cli = self.cli = fake_cli(self)
+        native = Path(os.environ["PASEO_HANDOFF_FORMATTER"]).resolve(strict=True)
+        formatter = (
+            cli.parent / "server/dist/server/server/agent/provider-switch/handoff-context.js"
+        )
+        formatter.parent.mkdir(parents=True)
+        formatter.symlink_to(native)
+        (cli / "formatter.js").symlink_to(native)
+        tool = cli / "opencode"
+        tool.write_text(
+            "#!" + sys.executable + "\n" + r"""
+import json, sys
+if sys.argv[1:] == ["api", "server.info"]:
+    print(json.dumps({"version": "2.0.0"}))
+else:
+    sys.exit(1)
+"""
+        )
+        tool.chmod(0o700)
+        env = patch.dict(
+            os.environ, PATH=str(cli) + os.pathsep + os.environ.get("PATH", "")
+        )
+        env.start()
+        self.addCleanup(env.stop)
+        repo = self.repo = owner.cwd
+        shutil.rmtree(repo)
+        origin = owner.root / "source-repo"
+        origin.mkdir()
+        self.git_at(origin, "init", "-q", "-b", "test")
+        (origin / "base.txt").write_text("base\n")
+        self.git_at(origin, "add", "--", "base.txt")
+        self.git_at(
+            origin, "-c", "user.name=Test", "-c", "user.email=test@example.org",
+            "-c", "commit.gpgsign=false", "commit", "-qm", "Base",
+        )
+        self.git_at(origin, "worktree", "add", "-q", "-b", "task", str(repo))
+        base = self.git("rev-parse", "HEAD")
+        owner.placement["commit"] = base
+        owner.place.write_text(json.dumps(owner.placement))
+        owner.reject = False
+        config = owner.root / "orchestration/tooling.yml"
+        config.write_text(
+            "direct_delivery:\n  recovery_scope: fleet\n  slot_roles: {make: DEV}\n"
+            "  modes: {claude: auto-review, codex: auto-review, opencode: build}\n"
+        )
+        (owner.root / "orchestration/fleet.yml").write_text(
+            "schema_version: 2\nbindings: {team/example/make: configured}\n"
+        )
+        owner.host.write_text(
+            "provider_accounts:\n"
+            "  one: {provider: claude, native_alias: claude}\n"
+            "  two: {provider: codex, native_alias: codex}\n"
+            "  three: {provider: opencode, native_alias: opencode}\n"
+        )
+        chain = {
+            "claude": (("claude", "one"), ("codex", "two"), ("opencode", "three")),
+            "codex": (("codex", "two"), ("claude", "one"), ("opencode", "three")),
+            "opencode": (("opencode", "three"), ("claude", "one"), ("codex", "two")),
+        }[source]
+        self.session_hash = d.guidance._hash(
+            ["host", self.AGENT, self.SESSION_ID, "epoch", 0]
+        )
+        self.seq = 2
+
+        def resolve(path, host, binding, *, unavailable_accounts, excluded_vendors):
+            for provider, account in chain:
+                if account in unavailable_accounts:
+                    continue
+                return dict(
+                    provider=provider,
+                    account=account,
+                    model="a/b",
+                    effort="high",
+                    policy_hash=d._sha(
+                        (owner.root / "orchestration/fleet.yml").read_text()
+                    ),
+                    host_hash=d._sha(owner.host.read_text()),
+                    receipt={
+                        "body": {
+                            "selected_validity": {
+                                "valid_until": owner.placement["expires_at"]
+                            }
+                        }
+                    },
+                )
+            raise d.direct.DirectRouteError("No eligible route.")
+
+        def session(place, attempt, status, last, input_id, pool=None):
+            return self.session_hash, self.seq
+
+        def enroll(place, attempt, last):
+            checkout, work = d.continuation.snapshot(place)
+            if work != d._sha(""):
+                return None
+            return dict(
+                session=self.session_hash, seq=2, attempts=[], checkout=checkout,
+                initial=work,
+            )
+
+        for module, attr, value in (
+            (d.direct, "resolve_direct", resolve),
+            (d.continuation, "session", session),
+            (d.continuation, "enroll", enroll),
+            (d.reply, "proof", lambda *args, **kwargs: dict(result_sha256=d._sha(args[-1][-1]["text"]))),
+            (d.reply, "wait", lambda *args, **kwargs: None),
+            (d, "_SWITCH_READBACK_SECONDS", 0),
+        ):
+            mock = patch.object(module, attr, value)
+            mock.start()
+            self.addCleanup(mock.stop)
+        self.assertEqual(self.deliver()["status"], "accepted")
+        self.a = owner.agents[-1]
+        self.write_host()
+
+    def deliver(self):
+        return self.owner.deliver(supervise=True)
+
+    def git_at(self, cwd, *args):
+        return subprocess.check_output(
+            [
+                "git", "-C", str(cwd),
+                "-c", "user.name=Test", "-c", "user.email=test@example.org",
+                *args,
+            ],
+            stderr=subprocess.DEVNULL,
+        ).decode().strip()
+
+    def git(self, *args):
+        return self.git_at(self.repo, *args)
+
+    def commit_file(self, name="work.txt"):
+        (self.repo / name).write_text("work\n")
+        self.git("add", "--", name)
+        self.git(
+            "-c", "user.name=Test", "-c", "user.email=test@example.org",
+            "-c", "commit.gpgsign=false", "commit", "-qm", "Worker change",
+        )
+
+    def entries(self):
+        provider = self.a["info"]["Provider"]
+        entries = []
+        turn = "probe-turn"
+        number = 0
+        for index, row in enumerate(self.a["rows"], 1):
+            if index > 2 and row.get("type") in ("user_message", "parent_input"):
+                number += 1
+                turn = f"turn-{number}"
+            item = deepcopy(row)
+            text = item.get("text")
+            error = (
+                isinstance(text, str) and text.startswith("[System Error] ")
+            )
+            entries.append(
+                dict(
+                    seqStart=index,
+                    seqEnd=index,
+                    provider=provider,
+                    timestamp=f"2024-12-24T05:00:{index:02d}.000Z",
+                    turnId=None if item.get("type") == "plugin" or error else turn,
+                    item=item,
+                )
+            )
+        return entries
+
+    def switch_pool(self):
+        expiry = "2099-12-31T23:59:59.000Z"
+        accounts = [
+            dict(
+                id=f"{family}-a",
+                label="Primary" if family == "claude" else "Secondary",
+                family=family,
+                auth="subscription",
+                status="ready",
+                disabled=False,
+                limitedUntil=None,
+                ceilingHit=False,
+            )
+            for family in ("claude", "codex")
+        ]
+        pool = dict(
+            version=1,
+            autoSwitch=True,
+            providers={"claude": "claude", "codex": "codex"},
+            agents=[],
+            accounts=accounts,
+        )
+        install = dict(
+            identity=dict(kind="npm", packageName="@kapybara/zerosub"),
+            currentRevision="1.46.0",
+        )
+        plugin = dict(id="zerosub", enabled=True, status="running", installation=install)
+        return plugin, pool
+
+    def write_host(self, *, plugin=None, pool=None, **extra):
+        info = self.a["info"]
+        entries = self.entries()
+        last_error = None
+        if info["Status"] == "error":
+            errors = [
+                row for row in self.a["rows"]
+                if row.get("type") == "assistant_message"
+                and isinstance(row.get("text"), str)
+                and row["text"].startswith("[System Error] ")
+            ]
+            if errors:
+                last_error = d.continuation.error_text(errors[-1]["text"])
+        agent = dict(
+            id=info["Id"],
+            title=fixture.TITLE,
+            labels=deepcopy(self.a["seat"]["labels"]),
+            cwd=info["Cwd"],
+            provider=info["Provider"],
+            model=info["Model"],
+            currentModeId=info["Mode"],
+            effectiveThinkingOptionId=info["Thinking"],
+            workspaceId="w",
+            status=info["Status"],
+            lastError=last_error,
+            waitingOn=0,
+            pendingPermissions=[],
+            runtimeInfo=dict(
+                sessionId=self.SESSION_ID,
+                provider=info["Provider"],
+                model=info["Model"],
+            ),
+            persistence=dict(
+                sessionId=self.SESSION_ID, provider=info["Provider"]
+            ),
+        )
+        page = dict(
+            agentId=info["Id"],
+            epoch="epoch",
+            activeSegmentStartSeq=0,
+            entries=entries,
+            direction="tail",
+            projection="projected",
+            error=None,
+            reset=False,
+            staleCursor=False,
+            gap=False,
+            hasOlder=False,
+            hasNewer=False,
+            window=dict(minSeq=1, maxSeq=len(entries), nextSeq=len(entries) + 1),
+            agent=deepcopy(agent),
+        )
+        self.host = dict(
+            agent=agent,
+            page=page,
+            queue=[],
+            plugin=plugin,
+            pool=pool,
+            **extra,
+        )
+        (self.cli / "page.json").write_text(json.dumps(self.host))
+
+    def fail(self, error, *, code=None):
+        self.a["rows"].append(
+            dict(type="assistant_message", text="[System Error] " + error)
+        )
+        if code:
+            self.a["rows"][-1]["text"] += "\n\ncode: " + code
+        self.a["info"]["Status"] = self.a["seat"]["status"] = "error"
+        self.seq = len(self.a["rows"])
+
+    def advance(self, *, plugin=None, pool=None, **extra):
+        self.write_host(plugin=plugin, pool=pool, **extra)
+        return self.deliver()
+
+    def test_transport_after_commit_resumes(self):
+        self.start_world("opencode")
+        self.commit_file()
+        self.fail("The operation timed out.", code="unknown")
+        result = self.advance()
+        requests = self.cli / "requests"
+        self.assertTrue(requests.exists(), result)
+        self.assertEqual(len(requests.read_text().splitlines()), 1)
+
+    def test_codex_crash_after_commit_holds(self):
+        self.start_world("codex")
+        self.commit_file()
+        self.fail("Codex app-server exited with code 1 and signal null\nprovider crashed")
+        result = self.advance()
+        self.assertEqual(
+            (result["status"], result.get("reason")),
+            ("held", "continuation_preflight"),
+        )
+        self.assertFalse((self.cli / "requests").exists())
+        self.assertFalse((self.cli / "switch-calls").exists())
+
+    def test_opencode_non_limit_failures_after_commit_hold(self):
+        for error in ("Model retired", "Provider unavailable", "Insufficient Balance"):
+            with self.subTest(error=error):
+                self.start_world("opencode")
+                self.commit_file()
+                self.fail(error)
+                plugin, pool = self.switch_pool()
+                result = self.advance(plugin=plugin, pool=pool)
+                self.assertEqual(
+                    (result["status"], result.get("reason")),
+                    ("held", "continuation_preflight"),
+                )
+                self.assertFalse((self.cli / "requests").exists())
+                self.assertFalse((self.cli / "switch-calls").exists())
+
+    def test_unknown_error_after_commit_sends_nothing(self):
+        self.start_world("opencode")
+        self.commit_file()
+        self.fail("Unknown backend failure.")
+        result = self.advance()
+        self.assertNotIn(result["status"], ("accepted", "resume_unconfirmed"))
+        self.assertFalse((self.cli / "requests").exists())
+        self.assertFalse((self.cli / "switch-calls").exists())
+
+    def test_commit_between_timeouts_is_progress(self):
+        self.start_world("opencode")
+        self.fail("The operation timed out.", code="unknown")
+        self.advance()
+        requests = self.cli / "requests"
+        first = json.loads(requests.read_text().splitlines()[0])
+        self.a["rows"].append(
+            dict(
+                type="user_message",
+                text=first["text"],
+                messageId=first["options"]["messageId"],
+            )
+        )
+        self.a["rows"].append(
+            dict(
+                type="assistant_message",
+                text="[System Error] The operation timed out.\n\ncode: unknown",
+            )
+        )
+        self.a["info"]["Status"] = self.a["seat"]["status"] = "error"
+        self.seq = len(self.a["rows"])
+        self.commit_file()
+        self.advance()
+        lines = [json.loads(line) for line in requests.read_text().splitlines()]
+        self.assertEqual(len(lines), 2)
+        self.assertNotEqual(
+            lines[0]["options"]["messageId"], lines[1]["options"]["messageId"]
+        )
+
+    def test_same_timeout_without_new_work_stops(self):
+        self.start_world("opencode")
+        self.fail("The operation timed out.", code="unknown")
+        self.advance()
+        requests = self.cli / "requests"
+        first = json.loads(requests.read_text().splitlines()[0])
+        self.a["rows"].append(
+            dict(
+                type="user_message",
+                text=first["text"],
+                messageId=first["options"]["messageId"],
+            )
+        )
+        self.a["rows"].append(
+            dict(
+                type="assistant_message",
+                text="[System Error] The operation timed out.\n\ncode: unknown",
+            )
+        )
+        self.a["info"]["Status"] = self.a["seat"]["status"] = "error"
+        self.seq = len(self.a["rows"])
+        result = self.advance()
+        self.assertEqual(result["status"], "no_progress")
+        self.assertEqual(len(requests.read_text().splitlines()), 1)
+
+    def test_commit_between_plan_and_send_is_noticed(self):
+        self.start_world("opencode")
+        self.fail("The operation timed out.", code="unknown")
+        save = d._save
+        committed = []
+
+        def commit_before_send(*args, **kwargs):
+            save(*args, **kwargs)
+            if args[3] == "resuming" and not committed:
+                committed.append(True)
+                self.commit_file()
+
+        with patch.object(d, "_save", commit_before_send):
+            with self.assertRaises(ValueError):
+                self.advance()
+        self.assertEqual(committed, [True])
+        self.assertFalse((self.cli / "requests").exists())
 
 
 @unittest.skipUnless(
@@ -1046,11 +1520,41 @@ class ForkGate(unittest.TestCase):
     "needs the qualified Paseo formatter and Node",
 )
 class ChainedProviderSwitch(unittest.TestCase):
-    def run_chain(self, excluded=(), codex=None):
+    def run_chain(self, excluded=(), codex=None, real_git=False, worker_commit=False):
         owner = fixture.Dispatch()
         owner.setUp()
         self.addCleanup(owner.doCleanups)
+        anchor = "anchor"
+        if real_git:
+            real = patch.object(subprocess, "check_output", REAL_CHECK_OUTPUT)
+            real.start()
+            self.addCleanup(real.stop)
         cli = fake_cli(self)
+        if real_git:
+            repo = owner.cwd
+            shutil.rmtree(repo)
+            origin = owner.root / "source-repo"
+            origin.mkdir()
+
+            def git(cwd, *args):
+                return subprocess.check_output(
+                    [
+                        "git", "-C", str(cwd),
+                        "-c", "user.name=Test", "-c", "user.email=test@example.org",
+                        "-c", "commit.gpgsign=false", *args,
+                    ],
+                    stderr=subprocess.DEVNULL,
+                ).decode().strip()
+
+            git(origin, "init", "-q", "-b", "test")
+            (origin / "base.txt").write_text("base\n")
+            git(origin, "add", "--", "base.txt")
+            git(origin, "commit", "-qm", "Base")
+            git(origin, "worktree", "add", "-q", "-b", "task", str(repo))
+            base = git(repo, "rev-parse", "HEAD")
+            owner.placement["commit"] = base
+            owner.place.write_text(json.dumps(owner.placement))
+            anchor = d.continuation.snapshot(dict(cwd=str(repo), commit=base))[0]
         config = owner.root / "orchestration/tooling.yml"
         config.write_text(
             "direct_delivery:\n  recovery_scope: fleet\n  slot_roles: {make: DEV}\n"
@@ -1104,9 +1608,8 @@ class ChainedProviderSwitch(unittest.TestCase):
                 )
             raise d.direct.DirectRouteError("No eligible route.")
 
-        for module, attr, value in (
+        patches = [
             (d.direct, "resolve_direct", resolve),
-            (d.continuation, "snapshot", lambda *a, **kw: ("anchor", work)),
             (
                 d.continuation,
                 "session",
@@ -1116,7 +1619,7 @@ class ChainedProviderSwitch(unittest.TestCase):
                 d.continuation,
                 "enroll",
                 lambda place, attempt, last: dict(
-                    session=session_hash, seq=2, attempts=[], checkout="anchor", initial=work
+                    session=session_hash, seq=2, attempts=[], checkout=anchor, initial=work
                 ),
             ),
             (
@@ -1126,7 +1629,12 @@ class ChainedProviderSwitch(unittest.TestCase):
             ),
             (d.reply, "wait", lambda *args, **kwargs: None),
             (d, "_SWITCH_READBACK_SECONDS", 0),
-        ):
+        ]
+        if not real_git:
+            patches.append(
+                (d.continuation, "snapshot", lambda *a, **kw: ("anchor", work))
+            )
+        for module, attr, value in patches:
             mock = patch.object(module, attr, value)
             mock.start()
             self.addCleanup(mock.stop)
@@ -1146,6 +1654,10 @@ class ChainedProviderSwitch(unittest.TestCase):
 
         self.assertEqual(deliver()["status"], "accepted")
         a = owner.agents[0]
+        if worker_commit:
+            (repo / "work.txt").write_text("work\n")
+            git(repo, "add", "--", "work.txt")
+            git(repo, "commit", "-qm", "Worker change")
         agent_id = a["info"]["Id"]
         limit_text = CLAUDE_LIMIT_TEXTS[0]
         limit_row = "[System Error] " + limit_text + "\n\ncode: rate_limit"
@@ -1348,6 +1860,16 @@ else:
         self.assertEqual(state["phase"], "resuming")
         self.assertEqual(calls[-1]["excluded"], ())
         self.assertTrue({"one", "two"} <= set(calls[-1]["unavailable"]))
+
+    def test_usage_limit_after_commit_still_switches(self):
+        result, cli, calls, state = self.run_chain(real_git=True, worker_commit=True)
+        self.assertEqual(result["status"], "switch_unconfirmed", result)
+        self.assertEqual((cli / "switch-calls").read_text(), ".")
+        sent = json.loads((cli / "sent.json").read_text())
+        self.assertEqual(
+            (sent["options"]["provider"], sent["options"]["model"]),
+            ("opencode", "deepseek/deepseek-flash"),
+        )
 
     def test_checker_that_cannot_use_deepseek_stays_held(self):
         result, cli, calls, state = self.run_chain(excluded=("deepseek",))
