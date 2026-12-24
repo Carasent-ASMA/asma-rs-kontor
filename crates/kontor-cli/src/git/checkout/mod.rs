@@ -315,7 +315,10 @@ pub(super) fn run(git_matches: &ArgMatches, matches: &ArgMatches) -> ExitClass {
             ));
             continue;
         };
+        let already_on_desired =
+            current_branch(&inspection.path, options.verbose).as_deref() == Some(desired.as_str());
         if local_exists
+            && !already_on_desired
             && let Some(owner) = other_worktree_owner(&inspection.path, &desired, options.verbose)
         {
             branch_errors.push(format!(
@@ -1013,36 +1016,105 @@ fn branch_exists_on_origin(path: &Path, branch: &str, verbose: bool) -> bool {
     .success()
 }
 
+fn resolve_git_relative(path: &Path, value: &str) -> PathBuf {
+    let candidate = Path::new(value);
+    let joined = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        path.join(candidate)
+    };
+    joined.canonicalize().unwrap_or(joined)
+}
+
+struct WorktreeListEntry {
+    path: String,
+    branch: Option<String>,
+}
+
+fn parse_worktree_list(output: &str) -> Vec<WorktreeListEntry> {
+    let mut entries = Vec::new();
+    let mut path: Option<String> = None;
+    let mut branch: Option<String> = None;
+    for line in output.lines().chain(std::iter::once("")) {
+        if line.trim().is_empty() {
+            if let Some(path) = path.take() {
+                entries.push(WorktreeListEntry {
+                    path,
+                    branch: branch.take(),
+                });
+            } else {
+                branch = None;
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("worktree ") {
+            path = Some(rest.to_owned());
+        } else if let Some(rest) = line.strip_prefix("branch ") {
+            branch = Some(rest.trim().to_owned());
+        }
+    }
+    entries
+}
+
+fn main_worktree_owner(path: &Path, common_dir: &Path, listed: &str, verbose: bool) -> String {
+    let configured = process::read_git(path, &["config", "--get", "core.worktree"], verbose);
+    if configured.success() {
+        let value = configured.stdout.trim();
+        if !value.is_empty() {
+            let relative = Path::new(value);
+            let resolved = if relative.is_absolute() {
+                relative.to_path_buf()
+            } else {
+                common_dir.join(relative)
+            };
+            let resolved = resolved.canonicalize().unwrap_or(resolved);
+            return resolved.to_string_lossy().into_owned();
+        }
+    }
+    listed.to_owned()
+}
+
 fn other_worktree_owner(path: &Path, branch: &str, verbose: bool) -> Option<String> {
     let result = process::read_git(path, &["worktree", "list", "--porcelain"], verbose);
     if !result.success() {
         return None;
     }
+    let git_dir = process::read_git(path, &["rev-parse", "--git-dir"], verbose);
+    let common = process::read_git(path, &["rev-parse", "--git-common-dir"], verbose);
+    let is_main_worktree = git_dir.success()
+        && common.success()
+        && !git_dir.stdout.trim().is_empty()
+        && !common.stdout.trim().is_empty()
+        && resolve_git_relative(path, git_dir.stdout.trim())
+            == resolve_git_relative(path, common.stdout.trim());
+    let common_dir = if common.success() && !common.stdout.trim().is_empty() {
+        Some(resolve_git_relative(path, common.stdout.trim()))
+    } else {
+        None
+    };
     let wanted = format!("refs/heads/{branch}");
     let repo_path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    let mut current_worktree: Option<String> = None;
-    let mut current_branch: Option<String> = None;
-    for line in result.stdout.lines().chain(std::iter::once("")) {
-        if line.trim().is_empty() {
-            if current_branch.as_deref() == Some(wanted.as_str())
-                && let Some(worktree) = current_worktree.take()
-            {
-                let worktree_path = Path::new(&worktree);
-                let canonical = worktree_path
-                    .canonicalize()
-                    .unwrap_or_else(|_| worktree_path.to_path_buf());
-                if canonical != repo_path && worktree_path != path {
-                    return Some(worktree);
-                }
-            }
-            current_worktree = None;
-            current_branch = None;
+    for (position, entry) in parse_worktree_list(&result.stdout).into_iter().enumerate() {
+        if entry.branch.as_deref() != Some(wanted.as_str()) {
             continue;
         }
-        if let Some(rest) = line.strip_prefix("worktree ") {
-            current_worktree = Some(rest.to_owned());
-        } else if let Some(rest) = line.strip_prefix("branch ") {
-            current_branch = Some(rest.trim().to_owned());
+        if position == 0 && is_main_worktree {
+            continue;
+        }
+        let owner = if position == 0 {
+            match &common_dir {
+                Some(common_dir) => main_worktree_owner(path, common_dir, &entry.path, verbose),
+                None => entry.path.clone(),
+            }
+        } else {
+            entry.path.clone()
+        };
+        let owner_path = Path::new(&owner);
+        let canonical = owner_path
+            .canonicalize()
+            .unwrap_or_else(|_| owner_path.to_path_buf());
+        if canonical != repo_path && Path::new(&entry.path) != path {
+            return Some(canonical.to_string_lossy().into_owned());
         }
     }
     None
