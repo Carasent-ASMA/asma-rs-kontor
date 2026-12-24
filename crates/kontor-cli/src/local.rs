@@ -36,6 +36,7 @@ mod guidance;
 mod named_chain;
 mod prestart;
 mod project_init;
+mod shell_init;
 
 /// The refusals that mean "nothing the activation names answers this", rather
 /// than an activation or artifact that failed a check.
@@ -63,6 +64,10 @@ pub(crate) fn run(
     arguments: &serde_json::Value,
 ) -> ExitClass {
     if let Err(denied) = Gate::new(tier).admit(tool.name, tool.required_tier(arguments)) {
+        if operation == LocalOperation::ShellInit {
+            output::note(&denied);
+            return ExitClass::Local;
+        }
         return output::emit_local(
             tool.name,
             denied.code(),
@@ -71,6 +76,10 @@ pub(crate) fn run(
         );
     }
     if let Err(denied) = kontor_mcp::validate(tool, arguments) {
+        if operation == LocalOperation::ShellInit {
+            output::note(&denied);
+            return ExitClass::Local;
+        }
         if operation == LocalOperation::Guidance {
             return invalid_guidance(tool);
         }
@@ -87,6 +96,7 @@ pub(crate) fn run(
         LocalOperation::GitTaskIntegrate => git_policy::integrate(tool, arguments),
         LocalOperation::Guidance => evaluate_guidance(tool),
         LocalOperation::ProjectInit => project_init::run(tool, arguments),
+        LocalOperation::ShellInit => shell_init::run(tool, arguments),
         LocalOperation::FleetPolicyResolve => match state_root {
             Some(root) => fleet_policy_resolve(tool, root, arguments),
             None => missing_state_root(),

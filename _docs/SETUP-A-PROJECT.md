@@ -717,6 +717,45 @@ workflow: kontor
 > **Summary:** The pack revision, the portable selection and the location of
 > the local absolute-path record.
 
+### Shell completion and alias
+
+`kontor shell-init` prints dynamic completion for zsh or fish. The shell asks
+the installed binary for candidates each time, so commands and options follow
+the binary without a second list. Add one line to the shell startup file:
+
+- zsh (`~/.zshrc`; put the line at the end of the shell file, after any
+  `compinit`, because a later `compinit` removes the completion without a
+  message; the line starts completion itself when `compdef` is missing):
+
+  ```sh
+  source <(kontor shell-init --shell zsh)
+  ```
+
+- fish (`~/.config/fish/config.fish`):
+
+  ```fish
+  status is-interactive; and kontor shell-init --shell fish | source
+  ```
+
+The selected configuration comes from `--config-dir` or
+`KONTOR_CONFIG_DIR` (the flag wins when both are set). Without a selected
+folder, or when `project.cli.alias` is unset, the command still prints completion
+and emits no alias; other `project.cli` keys are ignored. `project.cli.alias`
+accepts only `^[a-z][a-z0-9-]{0,31}$` and refuses `kontor`; a refused value
+prints no shell code and exits nonzero. The zsh output runs `autoload -Uz
+compinit && compinit -i` only when `compdef` is missing and does not
+reinitialize an existing completion setup. Loading the output again refreshes
+the generated alias silently. A name already used by the user or the shell — a
+function, alias, builtin or reserved word — is left unchanged with a warning on
+standard error. The alias function and its warning exist only in interactive
+shells: scripts and other non-interactive shells keep running any program with
+that name. The alias runs `kontor` from `PATH`. Completion of `kontor` itself
+remains registered in every shell. In fish, remove any older completion file
+for a program with the alias's name (for example
+`~/.config/fish/completions/<alias>.fish`); otherwise it keeps adding its own
+suggestions. An older daemon ignores the setting, and an older `kontor` has no
+`shell-init`.
+
 ## Pack source
 
 | Fact | Value |

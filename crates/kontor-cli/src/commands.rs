@@ -15,7 +15,20 @@
 //! over the registry rather than a second naming decision per command.
 
 use clap::{Arg, ArgAction, ArgMatches, Command};
-use kontor_mcp::{ArgType, REGISTRY, ToolSpec};
+use clap_complete::engine::{ArgValueCandidates, CompletionCandidate};
+use kontor_mcp::{ArgType, CallerTier, REGISTRY, ToolSpec};
+
+/// The only spellings `str::parse::<bool>` accepts.
+const BOOL_VALUES: &[&str] = &["true", "false"];
+
+fn closed_values(values: &'static [&'static str]) -> ArgValueCandidates {
+    ArgValueCandidates::new(move || {
+        values
+            .iter()
+            .map(|value| CompletionCandidate::new(*value))
+            .collect()
+    })
+}
 
 /// Give one generated name the `'static` lifetime clap's builder requires.
 ///
@@ -68,6 +81,12 @@ pub(crate) fn build() -> Command {
                 .value_name("TIER")
                 .global(true)
                 .default_value("observer")
+                .add(ArgValueCandidates::new(|| {
+                    CallerTier::ALL
+                        .iter()
+                        .map(|tier| CompletionCandidate::new(tier.as_str()))
+                        .collect()
+                }))
                 .help(
                     "Which of the realm's secrets to act with. Defaults to observer, so a \
                      command that mutates has to say so.",
@@ -90,14 +109,20 @@ pub(crate) fn build() -> Command {
 fn subcommand(tool: &'static ToolSpec) -> Command {
     let command = Command::new(leak(command_name(tool.name))).about(tool.about);
     tool.args.iter().fold(command, |command, argument| {
-        command.arg(
-            Arg::new(argument.name)
-                .long(leak(flag_name(argument.name)))
-                .value_name(value_name(argument.ty))
-                .required(argument.required)
-                .action(ArgAction::Set)
-                .help(argument.about),
-        )
+        let arg = Arg::new(argument.name)
+            .long(leak(flag_name(argument.name)))
+            .value_name(value_name(argument.ty))
+            .required(argument.required)
+            .action(ArgAction::Set)
+            .help(argument.about);
+        // Complete a closed set's values without changing the parser: the
+        // dispatcher still validates the declared type and reports one envelope.
+        let arg = match argument.ty {
+            ArgType::Enum(values) => arg.add(closed_values(values)),
+            ArgType::Bool => arg.add(closed_values(BOOL_VALUES)),
+            _ => arg,
+        };
+        command.arg(arg)
     })
 }
 
@@ -230,6 +255,7 @@ mod tests {
                 "git-task-integrate",
                 "guidance",
                 "project-init",
+                "shell-init",
                 "fleet-policy-resolve"
             ]
         );

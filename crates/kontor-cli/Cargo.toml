@@ -17,6 +17,7 @@ path = "src/main.rs"
 
 [dependencies]
 clap = { workspace = true }
+clap_complete = { workspace = true }
 # Offline project settings, staged privately and published without replacing a destination.
 tempfile = { workspace = true }
 rustix = { workspace = true }

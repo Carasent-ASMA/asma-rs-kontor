@@ -646,6 +646,22 @@ fn the_schema_file_and_both_examples_agree() {
     let project_schema = &schema["project"];
     let required_keys = schema_keys(&project_schema["required"], "project.required");
     assert_eq!(
+        schema_keys(
+            &project_schema["nested"]["cli"]["optional"],
+            "project.nested.cli.optional"
+        ),
+        ["operations", "alias"]
+    );
+    let cli_rule = string(
+        &project_schema["nested"]["cli"]["rule"],
+        "project.nested.cli.rule",
+    );
+    assert!(cli_rule.contains("^[a-z][a-z0-9-]{0,31}$"));
+    assert!(cli_rule.contains("kontor"));
+    assert!(cli_rule.contains("interactive shells"));
+    assert!(cli_rule.contains("older daemon ignores"));
+    assert!(cli_rule.contains("older kontor has no shell-init"));
+    assert_eq!(
         required_keys,
         [
             "key",

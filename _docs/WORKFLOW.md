@@ -57,7 +57,7 @@ The glossary explains the [two uses of `kontor` in a plan](GLOSSARY.md#the-konto
 
 The [constitution](PRINCIPLES.md#constitution) protects organizational
 integrity as the [structure evolves](decisions/2026-12-19-14-03-decision-organizational-integrity.md#DEC-01).
-The [project configuration proposal](decisions/2026-12-19-19-42-decision-project-configuration.md#DEC-01)
+The [project configuration decision](decisions/2026-12-19-19-42-decision-project-configuration.md#DEC-01)
 describes the division of responsibility between a project and reusable services.
 Keep three questions separate when arranging work.
 

@@ -125,6 +125,7 @@ NESTED_REQUIRED = {
     "merge_authority": ("role", "policy"),
     "capacity": ("max_delivery_seats", "max_parallel_tasks", "start_admission"),
 }
+CLI_ALIAS_RE = re.compile(r"^[a-z][a-z0-9-]{0,31}\Z")
 
 
 def _file_refusals(path: str, content: bytes):
@@ -632,6 +633,19 @@ def load_config(folder: Path) -> Config:
         if missing:
             raise PackError(
                 f"{orchestration}: project.{name} is missing {', '.join(missing)}"
+            )
+
+    cli = project.get("cli")
+    if isinstance(cli, dict) and "alias" in cli:
+        alias = cli["alias"]
+        if (
+            not isinstance(alias, str)
+            or alias == "kontor"
+            or not CLI_ALIAS_RE.fullmatch(alias)
+        ):
+            raise PackError(
+                f"{orchestration}: project.cli.alias must match "
+                "^[a-z][a-z0-9-]{0,31}$ and must not be kontor"
             )
 
     key = project.get("key")

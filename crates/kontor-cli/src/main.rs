@@ -15,12 +15,32 @@ mod commands;
 mod local;
 mod output;
 
-use kontor_mcp::{CallerTier, connect};
+pub(crate) const KONTOR_COMPLETE: &str = "KONTOR_COMPLETE";
+
+use clap_complete::CompleteEnv;
+use kontor_mcp::{CallerTier, LocalOperation, connect};
 use output::ExitClass;
 
-#[tokio::main]
-async fn main() -> std::process::ExitCode {
-    std::process::ExitCode::from(run().await.code())
+fn main() -> std::process::ExitCode {
+    // A completion request is the shell asking the installed command list.
+    // Handle it before building a runtime, parsing arguments or touching any
+    // local or realm state. Only Kontor's own variable selects completion, so
+    // another program's COMPLETE variable cannot replace a normal command.
+    CompleteEnv::with_factory(commands::build)
+        .var(KONTOR_COMPLETE)
+        .complete();
+
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(_) => {
+            output::note("the async runtime could not be created");
+            return std::process::ExitCode::from(ExitClass::Unexpected.code());
+        }
+    };
+    std::process::ExitCode::from(runtime.block_on(run()).code())
 }
 
 /// Parse, connect, dispatch one tool and print exactly one document.
@@ -49,6 +69,10 @@ async fn run() -> ExitClass {
     let arguments = match commands::arguments(tool, sub) {
         Ok(arguments) => arguments,
         Err(rule) => {
+            if tool.local() == Some(LocalOperation::ShellInit) {
+                output::note(rule);
+                return ExitClass::Local;
+            }
             return output::emit_local(
                 tool.name,
                 "invalid_request",
@@ -62,6 +86,10 @@ async fn run() -> ExitClass {
     // connects: it has no route, so no daemon, base URL or credential is used.
     if let Some(operation) = tool.local() {
         if base_url.is_some() {
+            if operation == LocalOperation::ShellInit {
+                output::note("a local operation calls no daemon, so it takes no --base-url");
+                return ExitClass::Local;
+            }
             return output::emit_local(
                 tool.name,
                 "invalid_request",
