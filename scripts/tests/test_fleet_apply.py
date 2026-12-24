@@ -907,3 +907,46 @@ def test_unreadable_new_entry_is_refused_by_file_name_before_any_change(kontor):
     assert not kontor.events and kontor.runs(kontor.original)
     assert (kontor.folder / "orchestration/orchestration.yml").read_bytes() == kontor.original_entry
     assert kontor.project.selected() == before
+
+
+def test_unshowable_key_change_is_shown_and_restarts(kontor):
+    lines, keys, layout = apply._changed_settings(
+        b"project: {1: x}\n", b"project: {true: x}\n"
+    )
+    assert lines and keys and not layout
+    old, new = swap_entry(
+        kontor,
+        "schema_version: 1\nfleet: orchestration/fleet.yml\nproject:\n"
+        "  key: ONE\n  fleet: orchestration/fleet.yml\n"
+        "  resource_roots: {project: org/ONE}\n  a: {1: x}\n",
+        "schema_version: 1\nfleet: orchestration/fleet.yml\nproject:\n"
+        "  key: ONE\n  fleet: orchestration/fleet.yml\n"
+        "  resource_roots: {project: org/ONE}\n  a: {true: x}\n",
+    )
+    result, text = change(kontor)
+    assert ("orchestration/orchestration.yml changed in a way that cannot be "
+            "shown setting by setting.") in text
+    assert "Only comments or layout changed" not in text
+    assert result["status"] == "applied" and result["restarted"]
+    assert kontor.runs(kontor.original, entry=new)
+
+
+def test_duplicate_key_in_entry_is_refused_by_file_name_before_any_change(kontor):
+    before = kontor.project.selected()
+    kontor.entry.write_text(
+        "schema_version: 1\nfleet: orchestration/fleet.yml\nproject:\n"
+        "  key: ONE\n  fleet: orchestration/fleet.yml\n"
+        "  resource_roots: {project: org/ONE}\n  a: 1\n  a: 2\n"
+    )
+    shown, asked = [], []
+
+    def ask(question):
+        asked.append(question)
+        return True
+
+    with pytest.raises(apply.ApplyError, match="orchestration/orchestration.yml"):
+        apply.command(kontor.config, show=shown.append, ask=ask)
+    assert not shown and not asked
+    assert not kontor.events and kontor.runs(kontor.original)
+    assert (kontor.folder / "orchestration/orchestration.yml").read_bytes() == kontor.original_entry
+    assert kontor.project.selected() == before

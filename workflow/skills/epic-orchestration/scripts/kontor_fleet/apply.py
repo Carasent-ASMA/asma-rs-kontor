@@ -286,6 +286,11 @@ def _changed_settings(old: bytes, new: bytes) -> tuple[list[str], list[str], boo
         elif not _same(before[path], after[path]):
             lines.append(f"{name}: changed, {_show(before[path])} becomes {_show(after[path])}")
             keys.append(path)
+    if not lines:
+        return [
+            "orchestration/orchestration.yml changed in a way that cannot be "
+            "shown setting by setting."
+        ], [("orchestration/orchestration.yml",)], False
     return lines, keys, False
 
 
@@ -396,6 +401,13 @@ def prepare(config: Path) -> Plan:
             raise ApplyError(
                 "orchestration/orchestration.yml is not valid YAML; nothing was changed."
             ) from None
+        except direct.DirectRouteError as reason:
+            if str(reason) == "Duplicate configuration key.":
+                raise ApplyError(
+                    "orchestration/orchestration.yml has a duplicate key; "
+                    "nothing was changed."
+                ) from None
+            raise
         if not isinstance(loaded, dict):
             raise ApplyError(
                 "orchestration/orchestration.yml must be a mapping; nothing was changed."
