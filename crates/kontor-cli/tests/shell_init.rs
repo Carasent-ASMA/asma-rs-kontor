@@ -991,7 +991,10 @@ fn fish_quotes_program_path_with_space_quote_and_backslash_in_real_fish() {
     let bin = temp.path().join("bin dir");
     fs::create_dir_all(&bin).unwrap();
     let program = bin.join("kon'tor\\");
-    symlink(binary(), &program).unwrap();
+    fs::copy(binary(), &program).unwrap();
+    let mut permissions = fs::metadata(&program).unwrap().permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&program, permissions).unwrap();
     let generated = Command::new(&program)
         .args(["shell-init", "--shell", "fish"])
         .arg("--config-dir")
@@ -1244,6 +1247,10 @@ const PTY_TAB_CASES: &[PtyTabCase] = &[
         key: "kontor shell-init --config-dir eq=fi\t",
         expected: &["eq=file.txt"],
     },
+    PtyTabCase {
+        key: "kontor shell-init --shell=zs\t",
+        expected: &["--shell=zsh"],
+    },
 ];
 
 const PTY_TABS_SCRIPT: &str = r#"import fcntl
@@ -1472,6 +1479,11 @@ fn real_shells_complete_paths_commands_and_values_with_tab() {
             cases[8].contains("eq=file.txt"),
             "{name}: file name with = failed: {:?}",
             cases[8]
+        );
+        assert!(
+            cases[9].contains("--shell=zsh"),
+            "{name}: fixed value after = failed: {:?}",
+            cases[9]
         );
     }
 }
