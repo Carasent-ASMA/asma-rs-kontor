@@ -29,7 +29,9 @@ _HOST = Path("host.yml")
 # The service folder keeps its own copy of these files. Every other source is
 # pinned by the active bundle, so an edit there needs its own release.
 _FILES = (_FLEET, Path("orchestration/fleet-metadata.yml"), _HOST)
-_WAIT = 60.0
+# A busy computer needs minutes for its own checks before the service answers.
+_WAIT = 300.0
+_GONE = 15.0
 
 
 class ApplyError(ValueError):
@@ -112,13 +114,23 @@ class Service:
         if not self.process():
             _launchctl("kickstart", self.target)
 
+        seen, alive = set(), time.monotonic()
+
         def ready() -> bool:
+            nonlocal alive
+            pid = self.process()
+            if pid:
+                seen.add(pid)
+                alive = time.monotonic()
+            # launchd starts a service that failed again, as another process.
+            _require(len(seen) < 2 and time.monotonic() - alive < _GONE,
+                     "The Kontor service stopped during its start.")
             try:
                 return self.realm() == realm
             except ApplyError:
                 return False
 
-        _until(ready, "The Kontor service did not start with these accounts.")
+        _until(ready, "The Kontor service did not answer after its start.")
 
 
 def _launchctl(*args: str) -> None:
@@ -228,7 +240,8 @@ class Plan:
         if not self.roles:
             text.append("No role gets another model.")
         if self.restart:
-            text.append("The accounts changed, so the Kontor service restarts once.")
+            text.append("The accounts changed, so the Kontor service restarts once. "
+                        "That can take a few minutes.")
         return text
 
 
