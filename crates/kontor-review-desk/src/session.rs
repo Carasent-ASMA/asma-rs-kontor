@@ -489,6 +489,8 @@ mod tests {
             (vec!["bad", "bad", "good"], "m", true, false),
             (vec!["", "", "good"], "m", true, false),
             (vec!["good"], "free", false, false),
+            // Nobody asks again when the company refuses.
+            (vec!["You've hit your limit", "good"], "m", false, false),
         ] {
             let script = Script {
                 turns: turns.clone(),

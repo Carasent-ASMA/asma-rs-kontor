@@ -19,7 +19,7 @@ Read `about.md` and all of `change.diff` first. Then follow your subject through
 - `normal_use`: `true` when it happens to someone who does ordinary things with ordinary data. `false` when it takes bad luck or unusual steps, such as a second failure at the same moment, exact timing or an extreme size. A normal release is normal use, also while old and new versions run side by side.
 
 Before you put a problem in `blocking`, try to prove yourself wrong. Open the lines again and check three things:
-- Does something else undo it on every path, also when a check, a lookup or a call in between fails? A value that is set again later is such a case. Only then leave it out.
+- Does something else always undo it, such as a value that is set again later? A step that is skipped when a check, a lookup or a call before it fails does not always undo it. Leave the problem out only when every path is covered.
 - Did the code already behave this way before the change, and does the change not make it worse or easier to reach? The removed lines in `change.diff` show it. Then it is not blocking. Put it in `suggestions` with its real harm.
 - Does it depend on code that is not in these files, such as the inside of a package? Then ask it as a question, with its real harm.
 

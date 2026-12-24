@@ -246,8 +246,14 @@ fn not_reviewed(reason: &str, again: bool) -> String {
 
 /// The mark for one result, in GitHub's words and in ours.
 fn verdict(outcome: &Outcome, again: bool) -> (&'static str, String) {
-    match (&outcome.mark, outcome.open_questions.len()) {
+    let open = &outcome.open_questions;
+    match (&outcome.mark, open.len()) {
         (Mark::Passed, 0) => ("success", "Passed".to_owned()),
+        // A question blocks nothing, but this one must not look settled.
+        (Mark::Passed, _) if open.iter().any(|question| question.harm.is_grave()) => (
+            "success",
+            "Nothing proven, but an open question about a leak or lost data".to_owned(),
+        ),
         (Mark::Passed, open) => ("success", format!("Passed, open questions: {open}")),
         (Mark::ChangesNeeded, _) => (
             "failure",
@@ -316,11 +322,11 @@ impl Job {
             return Ok(false);
         }
         if let Some(mark) = now.posted() {
-            // A desk that was stopped had already posted this result.
+            // Only the mark is missing.
             let state = match mark {
-                Mark::Passed => ("success", "Passed"),
-                Mark::ChangesNeeded => ("failure", "Changes needed"),
-                Mark::NotReviewed(_) => ("error", "Not reviewed: see the review"),
+                Mark::Passed => ("success", "No blocking problem, see the review"),
+                Mark::ChangesNeeded => ("failure", "Changes needed, see the review"),
+                Mark::NotReviewed(_) => ("error", "Not reviewed, see the review"),
             };
             let marked = self.forge.mark(pr, state.0, state.1).await;
             return marked.map(|()| false).map_err(|e| (e, true));
@@ -395,7 +401,7 @@ impl Job {
         self.note(&json!({"event": "end", "at": Timestamp::now(), "started": started, "committed": open.committed,
             "repository": pr.repository, "number": pr.number, "head": pr.head, "mark": text, "open": after.open,
             "blocking": outcome.blocking.len(), "questions": outcome.open_questions.len(),
-            "suggestions": outcome.suggestions.len(), "specialists": review.consultations.len(), "failures": review.failures}))?;
+            "suggestions": outcome.suggestions.len(), "specialists": review.consultations.len() + review.failures.len(), "failures": review.failures}))?;
         Ok(refused)
     }
 
@@ -448,7 +454,9 @@ fn workspace_of(room: &Path) -> PathBuf {
 mod tests {
     use super::*;
     use crate::forge::Marked;
+    use crate::report::{Harm, Question};
     use crate::room::PullRequest;
+    use crate::settings::Specialist;
 
     fn now() -> Timestamp {
         "2026-01-20T12:00:00Z".parse().unwrap()
@@ -521,6 +529,32 @@ mod tests {
         let text = not_reviewed(&"long ".repeat(60), true);
         assert!(text.chars().count() <= 140 && text.ends_with(AGAIN));
         assert_eq!(not_reviewed("why", false), "Not reviewed: why.");
+    }
+
+    #[test]
+    fn only_a_complete_review_without_problems_is_green() {
+        let outcome = |mark| Outcome {
+            mark,
+            blocking: vec![],
+            suggestions: vec![],
+            open_questions: vec![],
+            left_out: vec![],
+        };
+        let mark = |mark| verdict(&outcome(mark), true);
+        assert_eq!(mark(Mark::Passed), ("success", "Passed".to_owned()));
+        assert_eq!(mark(Mark::ChangesNeeded).0, "failure");
+        let question = Question {
+            file: "a".to_owned(),
+            line: 1,
+            question: "q".to_owned(),
+            harm: Harm::Leak,
+            ask: Specialist::Security,
+        };
+        let mut open = outcome(Mark::Passed);
+        open.open_questions.push(question);
+        assert!(!verdict(&open, true).1.contains("Passed"));
+        let (state, text) = mark(Mark::NotReviewed("why".to_owned()));
+        assert_eq!((state, text.ends_with(AGAIN)), ("error", true));
     }
 
     #[test]

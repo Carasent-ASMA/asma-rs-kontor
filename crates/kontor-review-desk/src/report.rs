@@ -375,10 +375,12 @@ pub fn decide(
             Err(_) => missing.push(consultation.specialist.seat()),
         }
     }
+    // A specialist settles only what it was asked, never its own question.
     let own = consultations
         .iter()
         .flat_map(|c| c.report.iter().flat_map(|report| &report.questions));
-    for question in own.chain(&checker.questions) {
+    open_questions.extend(own.cloned());
+    for question in &checker.questions {
         let answer = consultations.iter().find_map(|consultation| {
             let number = consultation.questions.iter().position(|q| q == question)? + 1;
             let report = consultation.report.as_ref().ok()?;
@@ -733,6 +735,10 @@ mod tests {
         );
         let left_out = decide(&checker, &[]);
         assert_eq!(left_out.open_questions.len(), 1);
+        // A specialist cannot settle what it brings up itself, in any words.
+        let mut own = answered(&q, Verdict::NoProblem);
+        own.report.as_mut().unwrap().questions = vec![q.clone()];
+        assert_eq!(decide(&checker, &[own]).open_questions.len(), 1);
         let confirmed = decide(&checker, &[answered(&q, Verdict::Problem)]);
         assert_eq!(confirmed.mark, Mark::ChangesNeeded);
         assert_eq!(confirmed.blocking[0].0, "REV SEC");

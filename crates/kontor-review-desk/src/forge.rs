@@ -163,20 +163,21 @@ impl Open {
                 })
     }
 
-    /// The result a stopped desk had posted but not yet marked.
+    /// The result the desk already posted for this commit, when nobody asked for
+    /// another review since. Then only its mark is missing.
     #[must_use]
     pub fn posted(&self) -> Option<Mark> {
-        let since = self.mark.as_ref()?.at;
-        let post = self.posts.iter().rev().find(|post| post.by_desk())?;
-        let (_, rest) = post
-            .body
-            .split_once(&format!("<!-- {NAME} {} ", self.pr.head))?;
-        match rest.split_whitespace().next()? {
-            _ if post.at < since => None,
-            "passed" => Some(Mark::Passed),
-            "changes" => Some(Mark::ChangesNeeded),
-            _ => Some(Mark::NotReviewed("see the review".to_owned())),
+        let last = self.posts.iter().rposition(Post::by_desk)?;
+        if self.posts[last..].iter().any(Post::orders_review) {
+            return None;
         }
+        let start = format!("<!-- {NAME} {} ", self.pr.head);
+        let (_, rest) = self.posts[last].body.split_once(&start)?;
+        Some(match rest.split_whitespace().next()? {
+            "passed" => Mark::Passed,
+            "changes" => Mark::ChangesNeeded,
+            _ => Mark::NotReviewed("see the review".to_owned()),
+        })
     }
 
     /// The desk's last post and everything people wrote after it.
@@ -470,16 +471,25 @@ mod tests {
         assert!(!text.contains("@everyone") && !text.contains("<img") && !text.contains("![x]"));
         assert!(text.contains("`a.ts:3`") && text.contains("Who may read it?"));
 
-        // The desk stopped between the post and the mark.
-        let pending = mark("PENDING", "", "2026-01-20T11:00:00Z");
-        let found = node(pending, comment(&text, "MEMBER"));
-        assert_eq!(found.posted(), Some(Mark::ChangesNeeded));
-        assert!(found.earlier().unwrap().contains("this desk"));
-        // A post from before this check, or for another commit, is not its result.
-        let pending = mark("PENDING", "", NOW);
-        assert_eq!(node(pending, comment(&text, "MEMBER")).posted(), None);
+        // The desk stopped between the post and the mark, or GitHub refused the
+        // mark. Neither leads to a second post.
+        let posts = comment(&text, "MEMBER");
+        for state in ["PENDING", "ERROR"] {
+            let found = node(mark(state, AGAIN, NOW), posts.clone());
+            assert_eq!(found.posted(), Some(Mark::ChangesNeeded));
+            assert!(found.earlier().unwrap().contains("this desk"));
+        }
+        // Not when it was for another commit, or somebody asked again since.
         let other = post(&result, "other").unwrap();
-        let pending = mark("PENDING", "", "2026-01-20T11:00:00Z");
-        assert_eq!(node(pending, comment(&other, "MEMBER")).posted(), None);
+        assert_eq!(node(Value::Null, comment(&other, "MEMBER")).posted(), None);
+        let mut asked = posts.as_array().unwrap().clone();
+        asked.extend(
+            comment("/desk review", "MEMBER")
+                .as_array()
+                .unwrap()
+                .clone(),
+        );
+        asked[1]["createdAt"] = json!(NOW);
+        assert_eq!(node(Value::Null, Value::Array(asked)).posted(), None);
     }
 }

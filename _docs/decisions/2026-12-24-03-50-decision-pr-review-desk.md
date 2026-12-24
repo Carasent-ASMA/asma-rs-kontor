@@ -11,8 +11,7 @@
 
 The earlier decision gives a complex pull request two reviewers and a JUDGE from
 three vendors, and the reviewing side bounds and tracks every correction. In use
-this took longer than most pull requests stay open, and its bookkeeping stopped
-more reviews than its findings did.
+most results came after the pull request was already merged.
 
 <a id="DEC-01"></a>
 
