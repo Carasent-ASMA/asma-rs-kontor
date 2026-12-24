@@ -42,6 +42,8 @@ export default defineConfig({
       { find: /^@getpaseo\/plugin$/, replacement: fromPlugin.resolve("@getpaseo/plugin") },
       // The production task team reader, or simulated declarations in scenarios that ask for them.
       { find: /^\.\/task-team-source$/, replacement: host("task-team-source.ts") },
+      // The server's project selection reads files; the review-desk fixtures only need its default.
+      { find: /^\.\/project-identity$/, replacement: host("project-identity.ts") },
       // React Native renders through react-native-web; the shim only reroutes Linking.
       { find: /^react-native$/, replacement: host("react-native.ts") },
       { find: /^captured:sessions$/, replacement: capturedFile("captured-session-data.json") },

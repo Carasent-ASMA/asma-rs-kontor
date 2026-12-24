@@ -77,6 +77,12 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   back when a later step fails. The failed edits are kept aside. It also updates
   the service's own copy and restarts the service only when accounts changed. A
   slow start is not a failure (ASMA-9773).
+- Tokenomics opens on a new **Overview** of real usage. It counts every request
+  once, from the collector's optional private `_stats/usage.json`, for today, 7,
+  14, 30 or 90 days, a calendar month or all time. It ranks workstreams, epics,
+  tickets, roles, models, tools and sessions, and each row opens the next level.
+  The warning names missed checks, incomplete early records and tokens without a
+  price. The previous Overview is now **Epic progress** (ASMA-8353).
 
 ### Changed
 
@@ -102,6 +108,8 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- The plugin prototype loads again. It had tried to run a server-only file in the
+  browser (ASMA-8353).
 - A watcher keeps its permission for a lead role when the fleet changes. Before,
   every activation ended it, although the role's roster and scope were the same
   (ASMA-9773).

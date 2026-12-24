@@ -424,17 +424,33 @@ The configured native read RPC reports `sourceKind` as `environment`, `config`,
 attested category. This identifies selection precedence, not the root itself;
 installed verification also binds the configuration, current report revision
 and released source to the completed reload.
-The reader accepts `data.json` (`consumption/data@2`, at most 32 MiB) and the
-optional private `_stats/live.js` (at most 16 MiB). The latter must contain only
-`window.ASMA_LIVE = <JSON object>;`; no JavaScript runs. Reads require regular
+The reader accepts `data.json` (`consumption/data@2`, at most 32 MiB), the
+optional private `_stats/live.js` (at most 16 MiB) and the optional private
+`_stats/usage.json` (`tokenomics/usage@1`, at most 32 MiB). `live.js` must contain
+only `window.ASMA_LIVE = <JSON object>;`; no JavaScript runs. Reads require regular
 files, reject file symlinks, check size/change during reading and close descriptors.
 The source stays outside this repository. Use synthetic data for public fixtures.
 
 | Group | Native pages | Accounting and controls |
 | --- | --- | --- |
-| Tokenomics | Overview; Progress between checks; Activity; Roles & models; Pivot; All usage; Coverage & prices | Periods in Oslo time; workstream lifecycle and multi-select dimensions; revision cuts and re-cut deltas; captured progression; timeline metrics/range, parallel work, flags and dates; role shares, Adam lifecycle, model cost splits; four-level pivot with drill-down/presets; local-store categories, epic/Unknown ledger and coverage; original price bases. |
+| Tokenomics | Overview; Epic progress; Progress between checks; Activity; Roles & models; Pivot; All usage; Coverage & prices | Periods in Oslo time; workstream lifecycle and multi-select dimensions; revision cuts and re-cut deltas; captured progression; timeline metrics/range, parallel work, flags and dates; role shares, Adam lifecycle, model cost splits; four-level pivot with drill-down/presets; local-store categories, epic/Unknown ledger and coverage; original price bases. |
 | Code Review | Overview; Fix rate; Submitters; Repositories; PRs | Period only, live desk state; findings/outcomes, decided-finding fix-rate floor, reviewer/file breakdown, review/fix/coordination costs and finding details. |
 | Delivery | Overview; People; Repositories; Jira vs GitHub; Bugs & code quality; Pull requests | Period only, live collection; bot exclusion, default-branch lines, test/doc shares, merge times, churn/rework, Jira/PR joins, SZZ attribution and trace details. |
+
+**Overview** is the first page and answers who used what. It reads only
+`_stats/usage.json`, in which the collector records every request once and links it
+to its session, role, model, tool, ticket, epic and workstream. Tokens or cost are
+shown as a trend by hour, day or week, coloured by role, provider or tool, above
+one ranked list. Opening a row filters the whole page and shows the next level:
+workstream, epic, ticket, session, model. The path above the page leads back, and
+a ticket or epic links to its tracker. A period is compared with the one before it
+only when daily checks covered both. The page states missed checks, records from
+before the first check, tokens without a price and the share of tokens linked to an
+epic or workstream. Work without a link stays visible as **No epic**, **No ticket**
+or **No workstream**. The page has its own period, grouping and measure; the
+revision and filters of the other pages do not change it. A host without the file
+says so, and the other pages keep working. CSV export holds every row of the
+current grouping.
 
 Progress uses each captured check's aggregates; other Tokenomics pages re-cut the
 current extract at the selected cut. All usage ignores the main filters and

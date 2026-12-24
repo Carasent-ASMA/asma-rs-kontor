@@ -20,7 +20,7 @@ export function osloMidnight(day: string): number {
 }
 const monthEnd = (m: string) => new Date(Date.UTC(+m.slice(0, 4), +m.slice(5, 7), 0)).toISOString().slice(0, 10);
 const weekOf = (d: string) => addDays(d, -(new Date(dayMs(d)).getUTCDay() + 6) % 7);
-export function periodDays(q: TokenomicsQuery, end: string): [string | null, string] | null {
+export function periodDays(q: Pick<TokenomicsQuery, "period" | "from" | "to">, end: string): [string | null, string] | null {
   if (q.period === "all") return null;
   if (q.period === "custom") return [q.from, q.to ?? end];
   if (q.period === "prevm") { const m = addDays(`${end.slice(0, 7)}-01`, -1).slice(0, 7); return [`${m}-01`, monthEnd(m)]; }

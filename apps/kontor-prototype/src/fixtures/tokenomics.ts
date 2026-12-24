@@ -1,9 +1,13 @@
 import { tokenomicsFixture, tokenomicsLiveFixture } from "../../../paseo-plugin/test/fixtures/tokenomics";
+import { usageLedgerFixture } from "../../../paseo-plugin/test/fixtures/usage-ledger";
+import { usageCsv, usageView } from "../../../paseo-plugin/shared/usage-ledger";
 import { tokenomicsQuerySchema } from "../../../paseo-plugin/shared/tokenomics";
 import { buildTokenomics, paginateTokenomics, pivotRows, tokenomicsCsv, tokenomicsOptions, tokenomicsNotices, tokenomicsSummary, usageModel } from "../../../paseo-plugin/shared/tokenomics-model";
 
 export function tokenomicsRpc(method: string, input: unknown, manyRows: boolean) {
   const data = tokenomicsFixture(), live = tokenomicsLiveFixture(), query = tokenomicsQuerySchema.parse(input);
+  if (method === "tokenomics.usage") return usageView(usageLedgerFixture(), query, "synthetic-usage-1");
+  if (query.page === "ledger") return { filename: `usage-by-${query.usage.by}.csv`, content: usageCsv(usageLedgerFixture(), query, "synthetic-usage-1"), revision: "synthetic-usage-1" };
   if (manyRows) live.delivery!.prs = Array.from({ length: 73 }, (_, i) => ({ ...live.delivery!.prs[0]!, ref: `demo-repo#${i + 1}` }));
   if (query.compare === "previous") query.compare = data.revs.at(-2)?.id ?? null;
   if (query.rev === null) query.rev = data.revs.at(-1)?.id ?? null;

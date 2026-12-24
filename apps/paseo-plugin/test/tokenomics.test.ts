@@ -72,9 +72,10 @@ describe("native Tokenomics accounting parity", () => {
     const issues = buildTokenomics(d, live, query({ page: "dv-jira" })).tables.find((t) => t.id === "jira-issues")!;
     expect(issues.rows[0]!.cells.slice(10, 13)).toEqual([1, 2, 0]);
   });
-  it("provides all 18 real page projections with valid bounded native contracts", () => {
-    expect(Object.keys(TOKENOMICS_PAGES)).toHaveLength(18);
-    for (const page of Object.keys(TOKENOMICS_PAGES)) {
+  it("provides all 18 report page projections with valid bounded native contracts", () => {
+    const pages = Object.keys(TOKENOMICS_PAGES).filter((page) => page !== "ledger"); // served by tokenomics.usage
+    expect(pages).toHaveLength(18);
+    for (const page of pages) {
       const q = query({ page }); const result = buildTokenomics(d, live, q);
       expect(result.tables.length, page).toBeGreaterThan(0);
       expect(tokenomicsViewSchema.safeParse(tokenomicsView({ data: d, live, revision: "fixture", diagnostics: [], readAt: "2026-11-03T12:00:00Z" }, q)).success, page).toBe(true);
@@ -119,7 +120,7 @@ describe("bounded Tokenomics host source", () => {
     const p = await folder(); await writeFile(join(p, "data.json"), JSON.stringify(d)); vi.stubEnv("KONTOR_PLUGIN_TOKENOMICS_ROOT", p);
     const handlers = new Map<string, (input: ReturnType<typeof query>) => Promise<unknown>>();
     contributeTokenomics({ handle: (contract: { name: string }, handler: (input: ReturnType<typeof query>) => Promise<unknown>) => { handlers.set(contract.name, handler); } } as unknown as PluginServerContext);
-    expect([...handlers.keys()]).toEqual(["tokenomics.read", "tokenomics.export"]);
+    expect([...handlers.keys()]).toEqual(["tokenomics.read", "tokenomics.export", "tokenomics.usage"]);
     await expect(handlers.get("tokenomics.export")!(query({ page: "cr-prs" }))).rejects.toThrow("source is unavailable");
     const view = await handlers.get("tokenomics.read")!(query({ page: "pivot" })); expect(tokenomicsViewSchema.safeParse(view).success).toBe(true);
     const exported = await handlers.get("tokenomics.export")!(query({ page: "pivot", groups: ["model"], offsets: { pivot: 999 } })) as { content: string; revision: string };

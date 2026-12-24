@@ -179,7 +179,7 @@ All reference scenario IDs remain available. Each uses fictional data only.
 
 | ID | Scenario |
 | --- | --- |
-| `tokenomics` | Native Tokenomics: all 18 report pages, synthetic usage/review/delivery data |
+| `tokenomics` | Native Tokenomics: all 19 report pages, synthetic usage/review/delivery data |
 | `tokenomics-scroll` | 73 synthetic delivery rows, continuous bounded reads and complete CSV |
 | `tokenomics-local` | The same native client over the explicit bounded server-side local report source |
 | `tokenomics-offline` | Tokenomics source becomes stale when the synthetic host disconnects |
