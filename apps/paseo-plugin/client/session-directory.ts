@@ -816,7 +816,10 @@ export const SessionDirectory: SessionDirectoryConstructor = function SessionDir
         (firstPage) => {
           if (runGeneration !== generation || runEpoch !== readEpoch || disposed) return;
           if (entries.size > 0 || lastUpdatedAt !== null || firstPage.length === 0) return;
-          for (const entry of firstPage) entries.set(entry.id, entry);
+          for (const entry of firstPage) {
+            if (!includeArchived && isArchivedSession(entry)) continue;
+            entries.set(entry.id, entry);
+          }
           status = "loading";
           error = null;
           emit();
@@ -849,6 +852,8 @@ export const SessionDirectory: SessionDirectoryConstructor = function SessionDir
 
     entries.clear();
     for (const entry of collected.entries) {
+      // A narrowing to the ordinary scope while this walk ran keeps only what the scope includes.
+      if (!includeArchived && isArchivedSession(entry)) continue;
       entries.set(entry.id, entry);
     }
     applyPendingUpdates();
@@ -1048,7 +1053,7 @@ export const SessionDirectory: SessionDirectoryConstructor = function SessionDir
     }
   }
 
-  async function connect(): Promise<void> {
+  async function connect(options: { readonly reconcile?: "reading" } = {}): Promise<void> {
     if (disposed || !hostOnline) {
       return;
     }
@@ -1068,6 +1073,13 @@ export const SessionDirectory: SessionDirectoryConstructor = function SessionDir
     inventoryComplete = false;
     error = null;
     if (entries.size === 0) {
+      status = "loading";
+      staleReason = null;
+      error = null;
+      emit();
+    } else if (options.reconcile === "reading") {
+      // A wider archive scope keeps the complete rows it already read while the
+      // archive-inclusive reconciliation runs: reading, never stale.
       status = "loading";
       staleReason = null;
       error = null;
@@ -1113,10 +1125,11 @@ export const SessionDirectory: SessionDirectoryConstructor = function SessionDir
       return refreshPromise ?? Promise.resolve();
     }
     refreshing = true;
-    // Provisional bootstrap rows are not stale: they never completed a walk.
-    // A routine refresh of a live, complete, ready directory also stays calm;
-    // every other completed state keeps today's stale marking.
-    if (entries.size > 0 && lastUpdatedAt !== null && !(status === "ready" && subscriptionActive && inventoryComplete && staleReason === null)) {
+    // Provisional bootstrap rows and an archive-scope reading are not stale:
+    // neither has published a replaced inventory. A routine refresh of a live,
+    // complete, ready directory also stays calm; every other completed state
+    // keeps today's stale marking.
+    if (status !== "loading" && entries.size > 0 && lastUpdatedAt !== null && !(status === "ready" && subscriptionActive && inventoryComplete && staleReason === null)) {
       status = "stale";
       staleReason = staleReason ?? reason;
       emit();
@@ -1197,14 +1210,24 @@ export const SessionDirectory: SessionDirectoryConstructor = function SessionDir
     if (disposed || nextIncludeArchived === includeArchived) {
       return;
     }
-    includeArchived = nextIncludeArchived;
+    // Narrowing to the non-archived scope is already known from the archive-inclusive
+    // rows in hand: archived rows merely leave the view while live updates keep
+    // arriving (applyUpdate drops archived rows for this scope). Keep the one
+    // subscription and complete walk instead of reconnecting and marking a live
+    // directory stale.
+    if (!nextIncludeArchived) {
+      includeArchived = false;
+      for (const [id, entry] of entries) {
+        if (isArchivedSession(entry)) entries.delete(id);
+      }
+      emit();
+      return;
+    }
+    const calm = hostOnline && entries.size > 0 && status === "ready" && live && inventoryComplete && staleReason === null;
+    includeArchived = true;
     clearRetryTimer();
     abortRefresh();
     abortSubscriptionAttempt();
-    // The new scope applies immediately, including while its replacement read waits or fails.
-    if (!includeArchived) {
-      for (const [id, entry] of entries) if (isArchivedSession(entry)) entries.delete(id);
-    }
     generation += 1;
     pendingUpdates = [];
     pendingOverflow = false;
@@ -1214,6 +1237,15 @@ export const SessionDirectory: SessionDirectoryConstructor = function SessionDir
     releaseSubscription(generation);
     if (hostOnline) {
       inventoryComplete = false;
+      if (calm) {
+        // Widening needs the archive rows read again, but the rows in hand stay a
+        // complete ordinary inventory: read calmly instead of reporting stale.
+        status = "loading";
+        staleReason = null;
+        emit();
+        await connect({ reconcile: "reading" });
+        return;
+      }
       status = entries.size > 0 ? "stale" : "loading";
       staleReason = entries.size > 0 ? "Refreshing the archive scope." : null;
       emit();

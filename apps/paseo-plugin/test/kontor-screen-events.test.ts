@@ -282,6 +282,14 @@ describe("Kontor shell native actions", () => {
     screen.click("Overview");
     expect(model.directoryInputs.at(-1)).toMatchObject({ hostId: screen.props.host.id, includeArchived: false });
   });
+  it("draws a normal Overview entry as Overview instead of a remembered Sessions route", () => {
+    const screen = mount(true, { tab: "Sessions", ...NO_SCOPE }, { params: { tab: "Overview", at: "1" } });
+    expect(screen.elements().some((node) => node.type === SessionsScreen)).toBe(false);
+    expect(model.directoryInputs.every((input) => input.hostId === screen.props.host.id && input.includeArchived === false)).toBe(true);
+    screen.commit();
+    expect(hostNavigation(screen.props.host.id).route).toMatchObject({ tab: "Overview", ...NO_SCOPE });
+    expect(model.directoryInputs.every((input) => input.includeArchived === false)).toBe(true);
+  });
   it("forwards actual SDK host status to the shared native freshness pill", () => {
     const screen = mount(true);
     for (const status of ["idle", "connecting", "online", "offline", "error"] as const) {
