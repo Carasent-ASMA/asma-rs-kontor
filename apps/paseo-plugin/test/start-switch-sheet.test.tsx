@@ -1739,8 +1739,12 @@ describe("Start or switch sheet", () => {
     const s = sheet({ sidebar: true, directory: firstPage(entries) });
     await settle(); s.render(); measure(s, 600); choose(s, "kontor-switch-state-all");
     expect(rowIds(s.tree)).toEqual([]);
+    expect(byTestId(s.tree, "kontor-switch-empty")?.props.children).toBe("No match yet. The session list is not complete.");
     s.props.directory = complete(entries); s.render();
     expect(rowIds(s.tree)).toEqual(["room-pr"]);
+    s.props.directory = complete([sessionEntry("outside", { status: "idle", cwd: "/elsewhere", workspaceId: "w-outside", projectName: "Project" })]); s.render();
+    expect(rowIds(s.tree)).toEqual([]);
+    expect(byTestId(s.tree, "kontor-switch-empty")?.props.children).toBe("No sessions in this view for Alpha.");
   });
 
   it("shows a desk's rooms on the first page when that desk's owner is already in the page", async () => {
@@ -1777,15 +1781,16 @@ describe("Start or switch sheet", () => {
     const s = sheet({ sidebar: true, directory: { ...complete(entries), status: "stale", live: false, inventoryComplete: false, source } });
     await settle(); s.render(); measure(s, 600); choose(s, "kontor-switch-state-all");
     expect(rowIds(s.tree)).toEqual([]);
-    expect(byTestId(s.tree, "kontor-switch-count")?.props.children).toBe("0 sessions read so far");
+    expect(byTestId(s.tree, "kontor-switch-empty")?.props.children).toBe("No match yet. The session list is not complete.");
+    expect(byTestId(s.tree, "kontor-switch-count")?.props.children).toBe("0 sessions so far");
   });
 
-  it("says how many sessions were read so far until the grouped list has completed a read", () => {
+  it("says how many sessions so far until the grouped list has completed a read", () => {
     model.settings.values = { ...DEFAULT_ORGANIZATION_SETTINGS, layout: "grouped" };
     const entries = [sessionEntry("one"), sessionEntry("two")];
     const s = sheet({ sidebar: true, directory: firstPage(entries) });
     measure(s, 600); choose(s, "kontor-switch-state-all");
-    expect(byTestId(s.tree, "kontor-switch-count")?.props.children).toBe("2 sessions read so far");
+    expect(byTestId(s.tree, "kontor-switch-count")?.props.children).toBe("2 sessions so far");
     s.props.directory = reconnected(entries); s.render();
     expect(byTestId(s.tree, "kontor-switch-count")?.props.children).toBe("2 sessions");
     s.props.directory = complete(entries); s.render();

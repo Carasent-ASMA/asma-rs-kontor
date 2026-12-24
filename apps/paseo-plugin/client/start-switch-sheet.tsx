@@ -612,6 +612,7 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
   const unread = status !== "recent" && !directory.entries.length && directory.lastUpdatedAt === null;
   if (unread) empty = "No sessions have been read from this host yet.";
   else if (!rows.length && backgroundGap) empty = `No Background tasks shown: ${backgroundGap}.`;
+  else if (!rows.length && !readComplete && status !== "recent") empty = "No match yet. The session list is not complete.";
   else if (!rows.length && query.trim()) empty = `No ${status === "recent" ? "" : `${quickFilterLabel(status)} `}session matches “${query.trim()}”.`;
   else if (!rows.length && project) empty = "No sessions in this view for " + project.name + ".";
   else if (!rows.length && status !== "recent") empty = `No ${quickFilterLabel(status)} sessions on this host.`;
@@ -645,7 +646,7 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
   }, [tree, revealed]);
   const shownCount = tree ? matchedEntries.length : rows.length;
   const hiddenCount = grouped ? grouped.hidden : total - rows.length;
-  const groupedCount = `${matchedEntries.length} ${matchedEntries.length === 1 ? "session" : "sessions"}${readComplete ? "" : " read so far"}`;
+  const groupedCount = `${matchedEntries.length} ${matchedEntries.length === 1 ? "session" : "sessions"}${readComplete ? "" : " so far"}`;
   const items = <>
     {freshness === "Live" ? null : <Text testID="kontor-switch-freshness" style={muted}>Last known · {freshness}</Text>}
     {canOpen ? null : <Text style={muted}>This Paseo app does not let plugins open sessions; rows are listed only.</Text>}
