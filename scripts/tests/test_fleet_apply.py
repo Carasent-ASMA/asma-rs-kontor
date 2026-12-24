@@ -658,6 +658,40 @@ def test_next_run_repairs_service_changed_before_folders(kontor):
     assert kontor.project.local_watch_origin(kontor.project.selected(), retained=False)
 
 
+def test_restart_after_stopped_activation_before_folder_copy(kontor):
+    entry = edit_project(kontor, lambda project: project.update(name="Changed"))
+    kontor.stand(kontor.manifest(kontor.original, entry))
+    (kontor.folder / "orchestration/orchestration.yml").write_bytes(kontor.original_entry)
+    kontor.project.current(force=True)
+    selected = kontor.project.selected()
+    result, text = change(kontor)
+    assert result["status"] == "applied" and result["restarted"]
+    assert "restarts once" in text
+    assert kontor.events == ["kill", "kickstart"]
+    assert kontor.runs(kontor.original, entry=entry)
+    assert kontor.entry.read_bytes() == entry
+    assert (kontor.folder / "orchestration/orchestration.yml").read_bytes() == entry
+    assert kontor.project.selected() == selected
+    assert kontor.project.local_watch_origin(selected, retained=False)
+
+
+def test_restart_after_stopped_folder_copy_before_restart(kontor):
+    entry = edit_project(kontor, lambda project: project.update(name="Changed"))
+    kontor.stand(kontor.manifest(kontor.original, entry))
+    (kontor.folder / "orchestration/orchestration.yml").write_bytes(entry)
+    before = kontor.project.selected()
+    result, text = change(kontor)
+    assert result["status"] == "applied" and result["restarted"]
+    assert "restarts once" in text and "nothing to apply" not in text
+    assert kontor.events == ["kill", "kickstart"]
+    assert kontor.runs(kontor.original, entry=entry)
+    assert kontor.entry.read_bytes() == entry
+    assert (kontor.folder / "orchestration/orchestration.yml").read_bytes() == entry
+    selected = kontor.project.selected()
+    assert selected != before and selected.name == result["snapshot"]
+    assert kontor.project.local_watch_origin(selected, retained=False)
+
+
 def test_next_run_repairs_folders_changed_before_service(kontor):
     entry = edit_project(kontor, lambda project: project.update(name="Changed"))
     (kontor.folder / "orchestration/orchestration.yml").write_bytes(entry)
