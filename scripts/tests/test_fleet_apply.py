@@ -239,9 +239,18 @@ def test_changed_accounts_restart_the_service_once(kontor):
     assert change(kontor)[0]["status"] == "unchanged"
 
 
-def test_slow_start_is_not_a_failure(kontor):
+def test_slow_start_is_not_a_failure(kontor, monkeypatch):
     accounts = kontor.account()
     kontor.fault = "slow"
+    calls = iter(range(10**6))
+
+    def late(target):
+        """Every third answer of a busy launchd comes too late."""
+        if next(calls) % 3 == 1:
+            raise ValueError("private-marker")
+        return kontor.report(target)
+
+    monkeypatch.setattr(watcher, "_job_report", late)
     assert change(kontor)[0]["restarted"] and kontor.now >= 200
     assert kontor.runs(kontor.original, accounts) and kontor.events == ["kill", "kickstart"]
 
@@ -253,6 +262,13 @@ def test_refused_accounts_are_noticed_soon(kontor, fault):
     with pytest.raises(apply.ApplyError, match="stopped during its start.*is back") as reason:
         change(kontor)
     assert kontor.now < 60 and kontor.runs(kontor.original)
+
+
+def test_unreachable_launchd_is_reported(kontor, monkeypatch):
+    service = apply.prepare(kontor.config).service
+    monkeypatch.setattr(watcher, "_job_report", lambda target: (_ for _ in ()).throw(ValueError()))
+    with pytest.raises(apply.ApplyError, match="launchd does not answer"):
+        service.process()
 
 
 def test_same_steps_with_another_model_or_account_name_the_difference(kontor):

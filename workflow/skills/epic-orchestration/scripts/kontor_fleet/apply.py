@@ -82,8 +82,14 @@ class Service:
         )
 
     def process(self) -> str | None:
-        found = re.findall(r"^\tpid = (\d+)$", watcher._job_report(self.target), re.M)
-        return found[0] if found else None
+        """Ask launchd again when a busy computer answers too late."""
+        for left in range(4, -1, -1):
+            try:
+                found = re.findall(r"^\tpid = (\d+)$", watcher._job_report(self.target), re.M)
+                return found[0] if found else None
+            except ValueError:
+                _require(left, "launchd does not answer about the Kontor service.")
+                time.sleep(1)
 
     def realm(self) -> str:
         """The reply names the realm. Every later call must name the same one."""
