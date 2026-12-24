@@ -33,6 +33,10 @@ _SEND_READBACK_NOTE = (
     "The work was handed to Paseo, is not confirmed yet, Kontor keeps checking, "
     "do not send it again."
 )
+_ZERO_SUB_CONTINUE = (
+    "You were interrupted by a usage limit; that has been sorted out. "
+    "Continue exactly where you left off."
+)
 _PARENT_IDENTITY_SECONDS = 10.0
 _PARENT_IDENTITY_INTERVAL = 0.5
 _CHECKOUT_SECONDS = 60
@@ -730,7 +734,66 @@ def _effective(state):
     return original
 
 
-def _correlate(state, rows, receipt, place, title, accept, *, running):
+def _usage_limit(state, info, rows):
+    attempts = state.get("attempts") or []
+    if not attempts or not rows:
+        return False
+    provider = _effective(state).get("provider")
+    recovery = state.get("recovery") or {}
+    if (
+        len(rows) >= 2
+        and rows[-1].get("type") == "plugin"
+        and rows[-1].get("pluginId") == "zerosub"
+        and rows[-1].get("kind") == "zerosub-switch"
+        and recovery.get("zerosub")
+        and provider in _POOL_PROVIDERS
+        and info.get("Status") in ("idle", "error")
+        and continuation.quota_notice(provider, info["Status"], rows[-2])
+    ):
+        return True
+    return (
+        info.get("Status") == "error"
+        and rows[-1].get("type") == "assistant_message"
+        and continuation.quota_notice(provider, "error", rows[-1])
+    )
+
+
+def _registered_parent(state):
+    attempts = state.get("attempts") or []
+    if not attempts:
+        return None
+    parent = attempts[-1].get("parent_input")
+    if isinstance(parent, dict) and isinstance(parent.get("owner"), str) and parent["owner"]:
+        return parent
+    return None
+
+
+def _lead_messages(rows, state, attempt):
+    parent = _registered_parent(state)
+    if parent is None or not isinstance(attempt, dict):
+        return []
+    baseline = {parent.get("id"), attempt.get("ready_id"), attempt.get("accepted_id")}
+    for record in (state.get("recovery") or {}).get("attempts", []):
+        if not isinstance(record, dict):
+            continue
+        if isinstance(record.get("accepted_id"), str):
+            baseline.add(record["accepted_id"])
+        if isinstance(record.get("switch"), dict):
+            baseline.add(record["switch"].get("id"))
+    messages = []
+    seen = set()
+    for row in rows:
+        if row.get("type") != "parent_input":
+            continue
+        identity = row.get("messageId")
+        if identity in baseline or identity in seen:
+            continue
+        seen.add(identity)
+        messages.append(guidance._text(row.get("text")))
+    return messages
+
+
+def _correlate(state, rows, receipt, place, title, accept, *, running, limit=False):
     """Only our reserved continuation may explain another native work input."""
     if any(reply.peer(item) for item in rows[3:]):
         receipt.update(status="later_input")
@@ -849,9 +912,23 @@ def _correlate(state, rows, receipt, place, title, accept, *, running):
             receipt.update(state)
         seen.add(identity)
         cursor = index + 1
-    if any(row.get("type") in reply.INPUT_TYPES for row in rows[cursor:]):
-        receipt.update(status="later_input")
-        return None
+    parent = _registered_parent(state)
+    for row in rows[cursor:]:
+        kind = row.get("type")
+        if kind not in reply.INPUT_TYPES:
+            continue
+        if not limit:
+            receipt.update(status="later_input")
+            return None
+        if kind == "parent_input":
+            if parent is None:
+                receipt.update(status="later_input")
+                return None
+            continue
+        text = row.get("text")
+        if not isinstance(text, str) or text.strip() != _ZERO_SUB_CONTINUE:
+            receipt.update(status="later_input")
+            return None
     return rows[cursor:]
 
 
@@ -881,8 +958,14 @@ def _guard_work(place, attempt, info, rows, recovery, pool=None):
         raise DispatchError("Seat changed or permission pending.")
     anchor, work = continuation.snapshot(place)
     require(anchor == recovery["checkout"], "Checkout identity changed.")
-    last_input = (
-        recovery["attempts"][-1]["accepted_id"] if recovery["attempts"] else attempt["accepted_id"]
+    last_input = next(
+        (row.get("messageId") for row in reversed(rows)
+         if row.get("type") in reply.INPUT_TYPES),
+        None,
+    )
+    require(
+        isinstance(last_input, str) and bool(last_input.strip()),
+        "Missing continuation input.",
     )
     if pool:
         session, seq = continuation.session(
@@ -1283,6 +1366,7 @@ def _supervise(
             rows[offset + 1 :],
             cwd=place["cwd"],
             pool=attempt["provider"] if pool else None,
+            provider=attempt["provider"],
         )
         if reason is None:
             return receipt
@@ -1372,8 +1456,12 @@ def _supervise(
             return {**receipt, "status": "held", "reason": "continuation_preflight"}
         # Distinguish new reservations from legacy records even if a field goes missing.
         nonce = ("" if switching else "resume-") + os.urandom(16).hex()
+        leads = _lead_messages(rows, state, attempt) if switching else []
         message = continuation.instruction(
-            receipt, nonce, brief=fields["brief"] if switching else None
+            receipt,
+            nonce,
+            brief=fields["brief"] if switching else None,
+            leads=leads or None,
         )
         record = dict(
             nonce=nonce,
@@ -1401,6 +1489,8 @@ def _supervise(
         )
         if switching:
             record["brief"] = fields["brief"]
+            if leads:
+                record["leads"] = leads
             source = {k: attempt[k] for k in ("provider", "model", "mode", "effort", "account")}
             record["switch"] = dict(transport, source=source, target=target)
             if pool:
@@ -1558,7 +1648,14 @@ def _observe(state, info, rows, check, place, title, accept) -> dict:
                 status="switch_unconfirmed" if pending and "switch" in pending[-1] else "held"
             )
         elif _correlate(
-            state, rows, receipt, place, title, accept, running=info.get("Status") == "running"
+            state,
+            rows,
+            receipt,
+            place,
+            title,
+            accept,
+            running=info.get("Status") == "running",
+            limit=_usage_limit(state, info, rows),
         ) is None:
             return receipt
         elif (

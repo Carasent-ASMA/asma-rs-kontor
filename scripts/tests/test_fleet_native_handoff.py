@@ -641,6 +641,202 @@ class NativeResume(unittest.TestCase):
         self.assertFalse(self.requests.exists())
 
 
+@unittest.skipUnless(shutil.which("node"), "needs Node for the qualified client bridge")
+class TransportReplay(unittest.TestCase):
+    def test_timeout_after_own_commit_resumes_once_and_refuses_unknown_cases(self):
+        cli = fake_cli(self)
+        os.environ.pop("PASEO_AGENT_ID", None)
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        repo = Path(temp.name).resolve()
+
+        def git(*args):
+            return subprocess.check_output(["git", "-C", str(repo), *args]).decode().strip()
+
+        def commit(message):
+            subprocess.check_output(
+                [
+                    "git", "-C", str(repo),
+                    "-c", "user.name=Test",
+                    "-c", "user.email=test@example.org",
+                    "commit", "--no-gpg-sign", "-qm", message,
+                ]
+            )
+            return git("rev-parse", "HEAD")
+
+        git("init", "-q", "-b", "test")
+        (repo / "base.txt").write_text("base\n")
+        git("add", "--", "base.txt")
+        base_commit = commit("Base")
+        place = dict(cwd=str(repo), workspace_id="workspace")
+        place_entry = dict(place, commit=base_commit)
+        attempt = dict(
+            agent_id="agent",
+            accepted_id="original",
+            provider="opencode",
+            model="source",
+            mode="build",
+            effort="max",
+        )
+        error_text = "[System Error] The operation timed out.\n\ncode: unknown"
+        rows = [
+            dict(
+                seqStart=1,
+                seqEnd=1,
+                turnId="original-turn",
+                provider="opencode",
+                timestamp="2026-12-24T12:20:00.000Z",
+                item=dict(
+                    type="user_message",
+                    messageId="original",
+                    text="Finish the task",
+                ),
+            ),
+            dict(
+                seqStart=2,
+                seqEnd=2,
+                turnId=None,
+                provider="opencode",
+                timestamp="2026-12-24T12:26:00.000Z",
+                item=dict(type="assistant_message", text=error_text),
+            ),
+        ]
+        agent = dict(
+            id="agent",
+            title="Task",
+            provider="opencode",
+            model="source",
+            currentModeId="build",
+            effectiveThinkingOptionId="max",
+            status="error",
+            lastError="The operation timed out.",
+            cwd=str(repo),
+            workspaceId="workspace",
+            pendingPermissions=[],
+            waitingOn=0,
+            runtimeInfo={"sessionId": "opencode-session"},
+            persistence={"sessionId": "opencode-session"},
+        )
+        page = dict(
+            agentId="agent",
+            epoch="generation",
+            activeSegmentStartSeq=0,
+            entries=rows,
+        )
+        host = dict(page=page, agent=agent, queue=[])
+        (cli / "page.json").write_text(json.dumps(host))
+        anchor, initial = d.continuation.snapshot(place_entry)
+        self.assertEqual(initial, d._sha(""))
+        (repo / "work.py").write_text("one\n")
+        git("add", "--", "work.py")
+        worker_head = commit("Worker change")
+        self.assertNotEqual(worker_head, base_commit)
+        committed_anchor, committed_work = d.continuation.snapshot(place_entry)
+        self.assertEqual(committed_anchor, anchor)
+        self.assertEqual(committed_work, d._sha(""))
+        git("checkout", "-q", "-b", "other")
+        with self.assertRaisesRegex(ValueError, "Checkout identity changed"):
+            d._guard_work(
+                place_entry,
+                attempt,
+                {"placement_unchanged": True},
+                [],
+                {"checkout": anchor, "attempts": []},
+            )
+        git("checkout", "-q", "test")
+        session_id, seq = d.continuation.session(
+            place_entry, attempt, "error", rows[-1]["item"], "original"
+        )
+        self.assertEqual(seq, 2)
+        mapped = [
+            dict(type="user_message", messageId="original", text="Finish the task"),
+            rows[-1]["item"],
+        ]
+        self.assertEqual(
+            d._guard_work(
+                place_entry,
+                attempt,
+                {"placement_unchanged": True, "Status": "error"},
+                mapped,
+                {"checkout": anchor, "session": session_id, "seq": 1, "attempts": []},
+            ),
+            (d._sha(""), 2),
+        )
+        fields = dict(goal_id="goal", brief="Task")
+        self.assertEqual(
+            d.continuation.trigger(fields, "error", [rows[-1]["item"]], provider="opencode"),
+            "transport",
+        )
+        self.assertIsNone(
+            d.continuation.trigger(fields, "error", [rows[-1]["item"]], provider="codex")
+        )
+        unknown = dict(
+            rows[-1]["item"],
+            text="[System Error] The operation timed out. Please retry.\n\ncode: unknown",
+        )
+        self.assertIsNone(
+            d.continuation.trigger(fields, "error", [unknown], provider="opencode")
+        )
+        other = dict(
+            rows[-1]["item"], text="[System Error] Unknown backend failure.\n\ncode: unknown"
+        )
+        self.assertIsNone(
+            d.continuation.trigger(fields, "error", [other], provider="opencode")
+        )
+        nonce = "resume-" + "a" * 32
+        message = d.continuation.instruction({"message_id": "original"}, nonce)
+        resume_id = "62b5b1e1-ad2a-4479-98c8-999cb2eef45a"
+        record = dict(
+            nonce=nonce,
+            reason="transport",
+            prompt_hash=d._sha(message),
+            seq=seq,
+            offset=3,
+            resume=dict(
+                id=resume_id,
+                prior_input="original",
+                last=d._sha(error_text),
+                error=d._sha(d.continuation.error_text(error_text)),
+                session=session_id,
+                expiry=4102444800000,
+            ),
+        )
+        reserved = cli / "reserved"
+        requests = cli / "requests"
+
+        def reserve():
+            self.assertTrue((cli / "queue-read").exists())
+            self.assertFalse(requests.exists())
+            reserved.touch(exist_ok=False)
+
+        self.assertEqual(
+            d.continuation.native_resume(attempt, place_entry, "Task", record, reserve=reserve),
+            {},
+        )
+        self.assertTrue(reserved.exists())
+        sent = [json.loads(line) for line in requests.read_text().splitlines()]
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0]["id"], "agent")
+        self.assertEqual(sent[0]["text"], message)
+        self.assertEqual(
+            sent[0]["options"],
+            dict(messageId=resume_id, activeTurnBehavior="queue"),
+        )
+        self.assertTrue(sent[0]["reserved"])
+        tree = git("rev-parse", "HEAD^{tree}")
+        rewritten = subprocess.check_output(
+            [
+                "git", "-C", str(repo),
+                "-c", "user.name=Test",
+                "-c", "user.email=test@example.org",
+                "commit-tree", tree, "-m", "Rewritten root",
+            ]
+        ).decode().strip()
+        git("update-ref", "refs/heads/test", rewritten)
+        with self.assertRaisesRegex(ValueError, "Checkout or branch changed"):
+            d.continuation.snapshot(place_entry)
+
+
 @unittest.skipUnless(
     os.environ.get("PASEO_HANDOFF_FORMATTER"), "needs the qualified Paseo formatter"
 )
@@ -1735,6 +1931,392 @@ else:
         self.assertEqual((proof["marker"], proof["first"]), (141, 142))
         self.assertEqual(proof["destination"]["blocks"], switch["intent"]["blocks"])
         self.assertNotEqual(proof["session"], session)
+        self.assertEqual((cli / "switch-calls").read_text(), ".")
+        self.assertFalse((cli / "requests").exists())
+
+    def test_usage_limit_with_four_lead_messages_switches_once(self):
+        cli = fake_cli(self)
+        native = Path(os.environ["PASEO_HANDOFF_FORMATTER"]).resolve(strict=True)
+        formatter = (
+            cli.parent / "server/dist/server/server/agent/provider-switch/handoff-context.js"
+        )
+        formatter.parent.mkdir(parents=True)
+        formatter.symlink_to(native)
+        (cli / "formatter.js").symlink_to(native)
+        tool = cli / "opencode"
+        tool.write_text(
+            "#!" + sys.executable + "\n" + r"""
+import json, sys
+from pathlib import Path
+if sys.argv[1:] == ["api", "server.info"]:
+    print(json.dumps({"version": "2.0.0"}))
+else:
+    data = json.loads(Path("observed.json").read_text())
+    sid = data["sid"]
+    if sys.argv[1:] == ["api", "session.get", "--param", "sessionID=" + sid]:
+        print(json.dumps(data["info"]))
+    elif sys.argv[1:] == ["api", "GET", "/api/session/" + sid + "/message?limit=16&order=asc"]:
+        print(json.dumps(data["page"]))
+    else:
+        sys.exit(1)
+"""
+        )
+        tool.chmod(0o700)
+        path = patch.dict(
+            os.environ, PATH=str(cli) + os.pathsep + os.environ.get("PATH", "")
+        )
+        path.start()
+        self.addCleanup(path.stop)
+        lead_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        probe_id = "11111111-1111-4111-8111-111111111111"
+        work_id = "22222222-2222-4222-8222-222222222222"
+        lead_ids = [
+            "44444444-4444-4444-8444-444444444444",
+            "55555555-5555-4555-8555-555555555555",
+            "66666666-6666-4666-8666-666666666666",
+            "77777777-7777-4777-8777-777777777777",
+        ]
+        reserved_id = "33333333-3333-4333-8333-333333333333"
+        limit_text = CLAUDE_LIMIT_TEXTS[0]
+        limit_row_text = "[System Error] " + limit_text + "\n\ncode: rate_limit"
+        lead_texts = [f"Lead note {n}" for n in range(4)]
+        rows = []
+
+        def peer_row(seq, turn, timestamp, message_id, text):
+            rows.append(
+                dict(
+                    seqStart=seq,
+                    seqEnd=seq,
+                    turnId=turn,
+                    provider="claude",
+                    timestamp=timestamp,
+                    item=dict(
+                        type="tool_call",
+                        callId="paseo-agent-message:" + message_id,
+                        name="agent_message",
+                        status="completed",
+                        error=None,
+                        agentMessage=dict(
+                            event="message",
+                            sender=dict(id=lead_id),
+                            text=text,
+                        ),
+                    ),
+                )
+            )
+
+        peer_row(1, "initial", "2024-12-24T05:00:00.000Z", probe_id, "Probe")
+        rows.append(
+            dict(
+                seqStart=2,
+                seqEnd=2,
+                turnId="initial",
+                provider="claude",
+                timestamp="2024-12-24T05:00:01.000Z",
+                item=dict(type="assistant_message", text="READY"),
+            )
+        )
+        peer_row(3, "initial", "2024-12-24T05:00:02.000Z", work_id, "Work assignment")
+        for n, (message_id, text) in enumerate(zip(lead_ids, lead_texts)):
+            peer_row(
+                4 + n,
+                "initial",
+                f"2024-12-24T05:10:0{n}.000Z",
+                message_id,
+                text,
+            )
+        rows.append(
+            dict(
+                seqStart=8,
+                seqEnd=8,
+                turnId=None,
+                provider="claude",
+                timestamp="2024-12-24T05:15:00.000Z",
+                item=dict(type="assistant_message", text=limit_row_text),
+            )
+        )
+        expiry = "2099-12-31T23:59:59.000Z"
+        plugin_row = dict(
+            seqStart=9,
+            seqEnd=9,
+            turnId=None,
+            provider="claude",
+            timestamp="2024-12-24T05:15:00.000Z",
+            item=dict(
+                type="plugin",
+                pluginId="zerosub",
+                kind="zerosub-switch",
+                version=1,
+                id="switch-1735017300000",
+                data=dict(
+                    family="claude",
+                    reason="exhausted",
+                    outcome="stayed",
+                    continued=False,
+                    continuedIn=None,
+                    toProvider=None,
+                    toFamily=None,
+                    resetsAt=expiry,
+                    detail=SAVED_MODEL_GONE,
+                    at="2024-12-24T05:15:00.000Z",
+                    **{"from": "Primary", "to": "Primary"},
+                ),
+            ),
+        )
+        rows.append(plugin_row)
+        page = dict(agentId="agent", epoch="generation", activeSegmentStartSeq=0, entries=rows)
+        install = dict(
+            identity=dict(kind="npm", packageName="@kapybara/zerosub"),
+            currentRevision="1.46.0",
+        )
+        plugin = dict(id="zerosub", enabled=True, status="running", installation=install)
+        account = dict(
+            id="claude-a",
+            label="Primary",
+            family="claude",
+            auth="subscription",
+            status="limited",
+            disabled=False,
+            limitedUntil=expiry,
+            ceilingHit=False,
+        )
+        pool = dict(
+            version=1,
+            autoSwitch=True,
+            providers={"claude": "claude", "codex": "codex"},
+            agents=[
+                dict(
+                    agentId="agent",
+                    family="claude",
+                    accountId="claude-a",
+                    pendingAccountId=None,
+                    waiting=None,
+                    allowLimited=False,
+                )
+            ],
+            accounts=[
+                account,
+                dict(
+                    account,
+                    id="claude-b",
+                    label="Backup",
+                    limitedUntil="2100-01-01T00:00:00.000Z",
+                ),
+            ],
+        )
+        agent = dict(
+            id="agent",
+            title="Task",
+            provider="claude",
+            model="claude-sonnet",
+            currentModeId="auto-review",
+            effectiveThinkingOptionId="xhigh",
+            status="error",
+            lastError=limit_text,
+            cwd="/work",
+            workspaceId="workspace",
+            pendingPermissions=[],
+            waitingOn=0,
+            runtimeInfo={"sessionId": "claude-session"},
+            persistence={"sessionId": "claude-session"},
+            labels={"paseo.parent-agent-id": lead_id},
+            parentAgentId=lead_id,
+        )
+        lead = dict(
+            id=lead_id,
+            status="error",
+            pendingPermissions=[],
+            persistence={"sessionId": "lead-session"},
+            workspaceId="workspace",
+            cwd="/work",
+            provider="claude",
+            model="claude-opus",
+        )
+        page["agent"] = agent
+        host = dict(
+            page=page,
+            agent=agent,
+            agents={lead_id: lead},
+            queue=[],
+            plugin=plugin,
+            pool=pool,
+        )
+        (cli / "page.json").write_text(json.dumps(host))
+        place = dict(cwd="/work", workspace_id="workspace")
+        attempt = dict(
+            agent_id="agent",
+            ready_id=probe_id,
+            parent_input=dict(owner=lead_id, id=work_id),
+            accepted_id=work_id,
+            provider="claude",
+            model="claude-sonnet",
+            mode="auto-review",
+            effort="xhigh",
+            account="claude-a",
+        )
+        checksum = d.continuation.pool_hash(plugin_row["item"])
+        session, seq = d.continuation.session(
+            place, attempt, "error", rows[-2]["item"], lead_ids[-1], checksum
+        )
+        self.assertEqual(seq, 9)
+        mapped = [
+            dict(type="parent_input", messageId=probe_id, text="Probe"),
+            dict(type="assistant_message", text="READY"),
+            dict(type="parent_input", messageId=work_id, text="Work assignment"),
+            *[
+                dict(type="parent_input", messageId=message_id, text=text)
+                for message_id, text in zip(lead_ids, lead_texts)
+            ],
+            rows[-2]["item"],
+            rows[-1]["item"],
+        ]
+        state = dict(
+            attempts=[attempt],
+            recovery=dict(attempts=[], zerosub=True),
+        )
+        info = dict(Status="error")
+        self.assertTrue(d._usage_limit(state, info, mapped))
+        receipt = dict(status="accepted")
+        accepted = []
+        self.assertIsNotNone(
+            d._correlate(
+                state,
+                mapped,
+                receipt,
+                place,
+                "Task",
+                lambda: accepted.append(True),
+                running=False,
+                limit=d._usage_limit(state, info, mapped),
+            )
+        )
+        self.assertEqual((receipt["status"], accepted), ("accepted", []))
+        leads = d._lead_messages(mapped, state, attempt)
+        self.assertEqual(leads, lead_texts)
+        brief = "Review the evidence.\nReturn the verified result."
+        text = d.continuation.instruction(
+            {"message_id": work_id}, "nonce", brief=brief, leads=leads
+        )
+        self.assertIn(brief, text)
+        for lead_text in lead_texts:
+            self.assertIn(lead_text, text)
+        switch = dict(
+            id=reserved_id,
+            source={k: attempt[k] for k in ("provider", "model", "mode", "effort", "account")},
+            target=dict(
+                account="opencode-deepseek",
+                provider="opencode",
+                model="deepseek/deepseek-flash",
+                mode="build",
+                effort="max",
+            ),
+            session=session,
+            last=d._sha(limit_row_text),
+            error=d._sha(limit_text),
+            prior_input=lead_ids[-1],
+            expiry=4102444800000,
+            pool=checksum,
+        )
+        record = dict(
+            switch=switch,
+            nonce="nonce",
+            seq=seq,
+            prompt_hash=d._sha(text),
+            brief=brief,
+            leads=leads,
+            reason="pool_exhausted",
+        )
+
+        def call(step, **kwargs):
+            return d.continuation.native_switch(attempt, place, "Task", record, step, **kwargs)
+
+        switch["intent"] = call("plan")
+        call("switch", reserve=lambda: (cli / "reserved").touch(exist_ok=False))
+        self.assertEqual((cli / "switch-calls").read_text(), ".")
+        sent = json.loads((cli / "sent.json").read_text())
+        self.assertEqual(sent["options"]["text"], text)
+        for lead_text in lead_texts:
+            self.assertIn(lead_text, sent["options"]["text"])
+        new_sid = "ses_" + "b" * 24
+        agent.update(
+            provider="opencode",
+            model=switch["target"]["model"],
+            status="idle",
+            currentModeId=switch["target"]["mode"],
+            effectiveThinkingOptionId=switch["target"]["effort"],
+            lastError=None,
+            runtimeInfo={"sessionId": new_sid},
+            persistence={"sessionId": new_sid},
+        )
+        rows.append(
+            dict(
+                seqStart=10,
+                seqEnd=10,
+                turnId=None,
+                provider="opencode",
+                timestamp="2024-12-24T05:15:03.000Z",
+                item=dict(
+                    type="provider_switch",
+                    fromProvider="claude",
+                    fromModel="claude-sonnet",
+                    toProvider="opencode",
+                    toModel=switch["target"]["model"],
+                    fromSessionId="claude-session",
+                    toSessionId=new_sid,
+                    context=sent["summary"],
+                ),
+            )
+        )
+        page["activeSegmentStartSeq"] = 10
+        rows.append(
+            dict(
+                seqStart=11,
+                seqEnd=11,
+                turnId="next",
+                provider="opencode",
+                timestamp="2024-12-24T05:15:04.000Z",
+                item=dict(type="user_message", messageId=reserved_id, text=text),
+            )
+        )
+        rows.append(
+            dict(
+                seqStart=12,
+                seqEnd=12,
+                turnId="next",
+                provider="opencode",
+                timestamp="2024-12-24T05:15:05.000Z",
+                item=dict(type="assistant_message", messageId="reply", text="Completed"),
+            )
+        )
+        ref = dict(providerID="deepseek", id="deepseek-flash", variant="max")
+        (cli / "observed.json").write_text(
+            json.dumps(
+                dict(
+                    sid=new_sid,
+                    info=dict(
+                        id=new_sid,
+                        location=dict(directory="/work"),
+                        time=dict(created=1),
+                        model=ref,
+                    ),
+                    page=dict(
+                        data=[
+                            dict(type="user", id="first", text="\n".join(sent["blocks"])),
+                            dict(
+                                type="assistant",
+                                id="second",
+                                model=ref,
+                                content=[dict(type="text", text="Completed")],
+                            ),
+                        ],
+                        cursor=dict(previous=None),
+                    ),
+                )
+            )
+        )
+        (cli / "page.json").write_text(json.dumps(host))
+        proof = call("proof")
+        self.assertEqual((proof["marker"], proof["first"]), (10, 11))
         self.assertEqual((cli / "switch-calls").read_text(), ".")
         self.assertFalse((cli / "requests").exists())
 

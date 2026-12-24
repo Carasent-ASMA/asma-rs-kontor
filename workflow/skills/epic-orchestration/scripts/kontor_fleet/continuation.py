@@ -248,9 +248,18 @@ def snapshot(place: dict, timeout: float = 15) -> tuple[str, str]:
         len(location) != 3
         or location[0] != str(root)
         or location[2] == "HEAD"
-        or git("rev-parse", "HEAD").strip().decode() != place["commit"]
     ):
         raise ValueError("Checkout or branch changed.")
+    head = git("rev-parse", "HEAD").strip().decode()
+    if head != place["commit"]:
+        try:
+            ancestor = git("merge-base", place["commit"], head).strip().decode()
+        except ValueError as error:
+            if str(error) == "Checkout read timed out.":
+                raise
+            ancestor = ""
+        if ancestor != place["commit"]:
+            raise ValueError("Checkout or branch changed.")
     if any(
         (Path(location[1]) / name).exists()
         for name in (
@@ -1664,9 +1673,13 @@ def _native(attempt, operation=None, *, reserve=None):
     return direct._mapping(json.loads(raw.stdout, object_pairs_hook=direct._unique))
 
 
+def _strip_code(text: str) -> str:
+    return re.sub(r"\n\ncode: [^\n]+$", "", text)
+
+
 def error_text(text: str) -> str:
     """Paseo's stored error without the system prefix or transport code line."""
-    return text.removeprefix("[System Error] ").removesuffix("\n\ncode: rate_limit")
+    return _strip_code(text.removeprefix("[System Error] "))
 
 
 def session(
@@ -1759,7 +1772,7 @@ def quota_notice(provider, status, row):
     text = row.get("text")
     if row.get("type") != "assistant_message" or not isinstance(text, str):
         return False
-    text = text.removesuffix("\n\ncode: rate_limit")
+    text = _strip_code(text)
     if status == "error" and text.startswith("[System Error] "):
         text = text.removeprefix("[System Error] ")
         if re.fullmatch(
@@ -1903,7 +1916,13 @@ def _assertion_check(row: dict, cwd: str | None) -> str | None:
 
 
 def trigger(
-    fields: dict, status: str, rows: list[dict], *, pool=None, cwd: str | None = None
+    fields: dict,
+    status: str,
+    rows: list[dict],
+    *,
+    pool=None,
+    cwd: str | None = None,
+    provider: str | None = None,
 ) -> str | None:
     """Only a positively identified failure or an explicitly requested checkpoint."""
     limit = False
@@ -1962,7 +1981,7 @@ def trigger(
         return "checkpoint"
     if status != "error" or not isinstance(text, str) or not text.startswith("[System Error] "):
         return None
-    error = text.removeprefix("[System Error] ")
+    error = error_text(text)
     if re.fullmatch(
         r"(?:Insufficient Balance|Quota exceeded|Rate limit exceeded|Model retired|Provider unavailable)"
         r"(?: \(request_id: [a-zA-Z0-9_-]+\))?",
@@ -1970,6 +1989,8 @@ def trigger(
         re.IGNORECASE,
     ):
         return "capacity"
+    if provider == "opencode" and re.fullmatch(r"The operation timed out\.", error):
+        return "transport"
     if re.fullmatch(
         r"Codex app-server exited with code [1-9][0-9]* and signal null(?:\nprovider crashed)?",
         error,
@@ -1987,7 +2008,13 @@ def trigger(
     return None
 
 
-def instruction(receipt: dict, nonce: str, *, brief: str | None = None) -> str:
+def instruction(
+    receipt: dict,
+    nonce: str,
+    *,
+    brief: str | None = None,
+    leads: list[str] | None = None,
+) -> str:
     message = (
         f"Continue unfinished work on the original task {receipt['message_id']} "
         f"in this same session. Continuation {nonce}.\n"
@@ -1998,6 +2025,8 @@ def instruction(receipt: dict, nonce: str, *, brief: str | None = None) -> str:
     )
     if brief is not None:
         message += "\n\nFull assignment:\n" + brief
+    if leads:
+        message += "\n\nLead messages:\n" + "\n\n".join(leads)
     return message
 
 
@@ -2044,8 +2073,16 @@ def native_resume(attempt, place, title, record, *, reserve=None):
 def switch_request(attempt, place, title, record, step):
     """Reconstruct only the operation bound to this reservation."""
     switch = record["switch"]
+    leads = record.get("leads")
+    if leads is not None and (
+        not isinstance(leads, list) or not all(isinstance(item, str) for item in leads)
+    ):
+        raise ValueError("Changed continuation.")
     message = instruction(
-        {"message_id": attempt["accepted_id"]}, record["nonce"], brief=record.get("brief")
+        {"message_id": attempt["accepted_id"]},
+        record["nonce"],
+        brief=record.get("brief"),
+        leads=leads,
     )
     if hashlib.sha256(message.encode()).hexdigest() != record["prompt_hash"]:
         raise ValueError("Changed continuation.")
