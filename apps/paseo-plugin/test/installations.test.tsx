@@ -134,6 +134,18 @@ it("hands over when the shown server's Kontor loads later, whichever id sorts fi
   }
 });
 
+it("hands a failed sidebar over to another server's own Kontor without Try again", async () => {
+  vi.spyOn(console, "warn").mockImplementation(() => undefined); vi.spyOn(console, "error").mockImplementation(() => undefined);
+  const a = await install("srv_a"); await install("srv_b"); await settle();
+  runtime.listed = hostId => { if (hostId === "srv_a") throw new Error("list of srv_a broke"); };
+  await act(() => redraw());
+  expect([drawn()?.serverId, page()]).toEqual(["srv_a", expect.stringContaining("list of srv_a broke")]);
+  await act(() => a.select("srv_b"));
+  expect([drawn()?.serverId, page()]).toEqual(["srv_b", expect.stringContaining("sessions of srv_b")]);
+  expect(page()).not.toContain("stopped working");
+  vi.restoreAllMocks();
+});
+
 it("gives the sidebar back when the shown server's Kontor stops, and takes it over again after a reload", async () => {
   const a = await install("srv_a"), b = await install("srv_b");
   await act(() => a.select("srv_b"));

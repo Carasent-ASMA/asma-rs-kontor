@@ -1,26 +1,60 @@
 import { Component, type ComponentType, type ReactNode } from "react";
-import { Pressable, Text, View } from "react-native";
+import { AccessibilityInfo, Platform, Pressable, Text, View } from "react-native";
 import { CONTROL_HEIGHT, type Colors } from "./page-controls";
 
 export type SidebarFailureProps = { readonly colors: Colors; readonly resetKey: string; readonly children?: ReactNode };
-type Failure = { readonly message: string; readonly at: string };
-type State = { failure: Failure | null };
+type State = { failure: { readonly message: string; readonly at: string } | null };
 type Boundary = Component<SidebarFailureProps, State>;
 
-const names = (stack: unknown, pattern: RegExp, limit: number) =>
-  [...new Set([...String(stack ?? "").matchAll(pattern)].map((match) => match[1]!))].slice(0, limit);
+const TITLE = "Kontor’s sidebar stopped working";
+/** What a thrown value says about itself must never throw again: that would lose the failure screen too. */
+const attempt = (read: () => string, otherwise: string): string => { try { return read() || otherwise; } catch { return otherwise; } };
 
-/** The innermost functions, then the components around them: enough to find the fault from a phone screenshot. */
+/** The reason in the error's own words. */
+export const failureMessage = (error: unknown): string =>
+  attempt(() => error instanceof Error ? String(error.message) : String(error), "Unknown error");
+
+/**
+ * One stack line of V8 or Hermes (`at name (place)`, `at place`) or JavaScriptCore (`name@place`): its name with the
+ * bundle position when `located`, the position alone for an anonymous call, or null when it holds neither.
+ */
+function frame(line: string, located: boolean): string | null {
+  let name = "", place = "";
+  const native = /^\s*at (?:async |new )*(.*?)\s*$/.exec(line);
+  if (native) {
+    const call = /^(.*?)(?: \[as [^\]]*\])? \((.*)\)$/.exec(native[1]!);
+    if (call) { name = call[1]!; place = call[2]!; }
+    else if (/:\d+$/.test(native[1]!)) place = native[1]!;
+    else name = native[1]!;
+  } else {
+    const at = line.indexOf("@");
+    if (at >= 0) name = line.slice(0, at).trim();
+    place = line.slice(at + 1);
+    if (!/:\d+\s*$|^\[native code\]/.test(place)) return null;
+  }
+  const position = /:(\d+:\d+)\s*$/.exec(place)?.[1];
+  if (!name || name === "anonymous" || name === "<anonymous>") return position ? `anonymous:${position}` : null;
+  return located && position ? `${name}:${position}` : name;
+}
+
+function frames(stack: unknown, limit: number, located: boolean): string[] {
+  const lines = String(stack ?? "").split("\n"), native = lines.filter((line) => /^\s*at /.test(line));
+  // V8 and Hermes repeat the message above the frames; only their `at` lines are calls.
+  return [...new Set((native.length ? native : lines).map((line) => frame(line, located)).filter((name) => name !== null))].slice(0, limit);
+}
+
+/** The innermost calls, then the components around them: enough to find the fault from a phone screenshot. */
 export function failurePlace(error: unknown, componentStack: unknown): string {
-  const calls = names(error instanceof Error ? error.stack : "", /^\s*at (?:async )?([\w$.]+)/gm, 3);
-  const components = names(componentStack, /^\s*(?:at|in) ([A-Z][\w$]*)/gm, 4);
-  return [calls.join(" < "), components.join(" < ")].filter(Boolean).join(" · ");
+  const calls = attempt(() => frames((error as { stack?: unknown } | null | undefined)?.stack, 3, true).join(" < "), "");
+  const components = attempt(() => frames(componentStack, 4, false).join(" < "), "");
+  return [calls, components].filter(Boolean).join(" · ");
 }
 
 /**
  * Paseo replaces a sidebar view that throws with one fixed sentence and keeps the reason in the device console, which a
- * phone cannot show. This catches the fault first: it names the reason, and draws the sidebar again on Try again or as
- * soon as `resetKey` (the open session) changes. Class-free on purpose: native Paseo rejects ES6 class syntax.
+ * phone cannot show. This catches a fault in the session list first: it names the reason, and draws the list again on
+ * Try again or as soon as `resetKey` (the open session) changes. It belongs inside the part that follows the shown
+ * server, so a failed list still hands the sidebar over. Class-free on purpose: native Paseo rejects ES6 class syntax.
  */
 function Boundary(this: Boundary, props: SidebarFailureProps) {
   (Component as unknown as (this: Boundary, props: SidebarFailureProps) => void).call(this, props);
@@ -28,11 +62,12 @@ function Boundary(this: Boundary, props: SidebarFailureProps) {
 }
 Boundary.prototype = Object.create(Component.prototype) as Boundary;
 Boundary.prototype.constructor = Boundary;
-Boundary.getDerivedStateFromError = (error: unknown): State =>
-  ({ failure: { message: (error instanceof Error ? error.message : String(error)) || "Unknown error", at: "" } });
+Boundary.getDerivedStateFromError = (error: unknown): State => ({ failure: { message: failureMessage(error), at: "" } });
 Boundary.prototype.componentDidCatch = function (this: Boundary, error: unknown, info: { componentStack?: string | null }) {
-  const at = failurePlace(error, info.componentStack);
-  console.warn("Kontor sidebar failed", error, at);
+  const at = failurePlace(error, info.componentStack), message = failureMessage(error);
+  // The console and the screen reader are extras; neither may take the failure screen away.
+  attempt(() => { console.warn("Kontor sidebar failed", message, at); return ""; }, "");
+  attempt(() => { if (Platform.OS !== "web") AccessibilityInfo.announceForAccessibility(`${TITLE}. ${message}`); return ""; }, "");
   this.setState((state) => state.failure ? { failure: { ...state.failure, at } } : null);
 };
 Boundary.prototype.componentDidUpdate = function (this: Boundary, previous: SidebarFailureProps) {
@@ -41,11 +76,13 @@ Boundary.prototype.componentDidUpdate = function (this: Boundary, previous: Side
 Boundary.prototype.render = function (this: Boundary) {
   const { failure } = this.state, { colors } = this.props;
   if (!failure) return this.props.children;
-  const muted = { color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 };
+  const text = { color: colors.foreground, fontSize: 12, lineHeight: 16 };
   return <View testID="kontor-sidebar-failure" style={{ padding: 16, gap: 8, alignItems: "flex-start" }}>
-    <Text accessibilityRole="alert" style={{ color: colors.foreground, fontSize: 13, lineHeight: 18, fontWeight: "600" }}>Kontor’s sidebar stopped working</Text>
-    <Text selectable testID="kontor-sidebar-failure-reason" style={{ ...muted, color: colors.foreground }}>{failure.message}</Text>
-    {failure.at ? <Text selectable style={muted}>{failure.at}</Text> : null}
+    <View role="alert" style={{ gap: 8 }}>
+      <Text style={{ ...text, fontSize: 13, lineHeight: 18, fontWeight: "600" }}>{TITLE}</Text>
+      <Text selectable testID="kontor-sidebar-failure-reason" style={text}>{failure.message}</Text>
+    </View>
+    {failure.at ? <Text selectable style={{ ...text, color: colors.foregroundMuted }}>{failure.at}</Text> : null}
     <Pressable accessibilityRole="button" onPress={() => this.setState({ failure: null })}
       style={({ pressed }) => ({ minHeight: CONTROL_HEIGHT, justifyContent: "center", paddingHorizontal: 12, borderWidth: 1, borderColor: colors.border, borderRadius: 7,
         backgroundColor: pressed ? colors.surface2 : colors.surface1 })}>

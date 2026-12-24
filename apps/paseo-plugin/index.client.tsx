@@ -15,7 +15,6 @@ import { contributePlanControl } from "./client/plan-control";
 import { installationOf, joinInstallations, type Installation } from "./client/installations";
 import { readPagesUntilJoined } from "./client/session-pages";
 import { sessionServer } from "./client/session-server";
-import { SidebarFailureBoundary } from "./client/sidebar-failure";
 import { KONTOR_SIDEBAR_VIEW_ID, KontorSidebarView, LEGACY_SIDEBAR_VIEW_IDS, openKontor } from "./client/sidebar-view";
 import { SWITCH_SHEET } from "./client/start-switch-sheet";
 import {
@@ -154,11 +153,10 @@ export default function contribute(client: PluginClientContext): () => void {
   const sidebarView: Omit<PluginSidebarViewContribution, "id"> = {
     title: "Kontor",
     description: "Start or switch: session states, search and your desks, epics and workspaces.",
-    Component: (props) => createElement(SidebarFailureBoundary, { colors: props.theme.colors, resetKey: props.active.agent?.id ?? "" },
-      createElement(KontorSidebarView, {
-        ...props, installation,
-        onOpenKontor: (key: string, handoffHost: string) => openKontor((input) => client.openScreen(input), SESSIONS_SCREEN_ID, key, handoffHost),
-      })),
+    Component: (props) => createElement(KontorSidebarView, {
+      ...props, installation,
+      onOpenKontor: (key: string, handoffHost: string) => openKontor((input) => client.openScreen(input), SESSIONS_SCREEN_ID, key, handoffHost),
+    }),
   };
   installation.show();
   let stopped = false, leave: (() => void) | undefined, retry: ReturnType<typeof setTimeout> | undefined;

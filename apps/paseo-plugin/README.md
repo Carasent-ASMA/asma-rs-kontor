@@ -861,8 +861,9 @@ closes for the session, and reopening it shows Kontor again.
 **If the sidebar fails.** Kontor shows **Kontor’s sidebar stopped working** with
 the error, where it happened and **Try again**, instead of Paseo’s “Sidebar view
 failed to load”, which names no reason. Opening another session also draws the
-sidebar again. If Paseo’s own message still appears, the fault is outside
-Kontor’s sidebar code.
+sidebar again, and so does switching servers. If Paseo’s own message still
+appears, the fault is outside the session list: in Paseo, or in the small part of
+Kontor that picks the server.
 
 **Switch servers.** With two or more servers configured in Paseo, tap
 **All projects** or the current project at the top of Kontor, then tap a
