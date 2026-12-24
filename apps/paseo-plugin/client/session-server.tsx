@@ -9,6 +9,7 @@ import type { Colors } from "./page-controls";
 // the composer popover can come from different hosts' installations). Never persist it in the customer's settings.
 const selection = sharedStore<string | undefined>("kontor.session-server.selection@1", undefined);
 export const sessionServer = selection.get;
+export const subscribeSessionServer = selection.subscribe;
 export const useSessionServer = () => useSyncExternalStore(selection.subscribe, selection.get);
 export const selectSessionServer = selection.set;
 /** Chooses a server from `hostId`'s full Kontor page: another server's own Kontor opens when it has one in this app. */

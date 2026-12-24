@@ -14,7 +14,7 @@ import { KontorScreen } from "./client/kontor-screen";
 import { contributePlanControl } from "./client/plan-control";
 import { installationOf, joinInstallations, type Installation } from "./client/installations";
 import { readPagesUntilJoined } from "./client/session-pages";
-import { sessionServer } from "./client/session-server";
+import { sessionServer, subscribeSessionServer } from "./client/session-server";
 import { KONTOR_SIDEBAR_VIEW_ID, KontorSidebarView, LEGACY_SIDEBAR_VIEW_IDS, openKontor } from "./client/sidebar-view";
 import { SWITCH_SHEET } from "./client/start-switch-sheet";
 import {
@@ -133,12 +133,32 @@ export default function contribute(client: PluginClientContext): () => void {
         openScreen({ screenId: SESSIONS_SCREEN_ID, params: { sheet: SWITCH_SHEET, at: String(Date.now()) } });
       },
     }),
-    client.addSidebarFooterItem({
+  ];
+  let stopped = false;
+  let ownServerId: string | undefined;
+  let stopFooter: (() => void) | undefined;
+  const offerFooter = () => {
+    stopFooter ??= client.addSidebarFooterItem({
       id: HOST_MONITOR_FOOTER_ID,
       title: "Host monitor",
       Component: HostMonitorFooterItem,
-    }),
-  ];
+    });
+  };
+  const withdrawFooter = () => {
+    const stop = stopFooter;
+    stopFooter = undefined;
+    stop?.();
+  };
+  // Paseo draws a plugin footer item from the route's host or its remembered host, not from Kontor's chosen server.
+  // Only the chosen server's Kontor offers the monitor, so its readings and settings follow the server picker.
+  const followSessionServer = () => {
+    if (stopped) return;
+    const chosen = sessionServer();
+    if (ownServerId === undefined || chosen === undefined || chosen === ownServerId) offerFooter();
+    else withdrawFooter();
+  };
+  offerFooter();
+  const stopFollowingSessionServer = subscribeSessionServer(followSessionServer);
   const stopReturnControl = contributeReturnControl(client, SESSIONS_SCREEN_ID, summaryAttachments.available);
   const stopPlanControl = contributePlanControl(client, SESSIONS_SCREEN_ID);
   // Owning the old ids is what lets this installation see and move a saved choice of one.
@@ -159,10 +179,12 @@ export default function contribute(client: PluginClientContext): () => void {
     }),
   };
   installation.show();
-  let stopped = false, leave: (() => void) | undefined, retry: ReturnType<typeof setTimeout> | undefined;
+  let leave: (() => void) | undefined, retry: ReturnType<typeof setTimeout> | undefined;
   const join = () => void client.rpc(readProjectHost, {}).then(
     (serverId) => {
       if (stopped) return;
+      ownServerId = serverId;
+      followSessionServer();
       leave = joinInstallations(serverId, installation);
       readPagesUntilJoined(null);
       // The composer pills follow this server's session list. Paseo may never draw this installation's own row or screen.
@@ -192,6 +214,7 @@ export default function contribute(client: PluginClientContext): () => void {
     runCleanup("workspace directories", forgetWorkspaceDirectories);
     if (stopAdopting) runCleanup("sidebar view choice", stopAdopting);
     stopped = true;
+    runCleanup("session server choice", stopFollowingSessionServer);
     clearTimeout(retry);
     // Leaves first: the other installations offer their sidebar again before this one disappears.
     if (leave) runCleanup("installation", leave);
@@ -201,5 +224,6 @@ export default function contribute(client: PluginClientContext): () => void {
     for (const cleanup of cleanups) {
       runCleanup("contribution", cleanup);
     }
+    runCleanup("host monitor footer", withdrawFooter);
   };
 }
