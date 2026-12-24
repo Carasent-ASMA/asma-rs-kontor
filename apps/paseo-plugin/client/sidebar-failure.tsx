@@ -42,13 +42,20 @@ const namesKontor = (name: string) => /^[A-Z]/.test(name) && !/^(RCT\w*|View|Tex
 
 function frames(stack: unknown, located: boolean): string[] {
   const lines = String(stack ?? "").split("\n"), native = lines.filter((line) => /^\s*at /.test(line));
-  // V8 and Hermes repeat the message above the frames; only their `at` lines are calls.
+  // A V8 or Hermes stack may still hold other text; only its `at` lines are calls.
   return [...new Set((native.length ? native : lines).map((line) => frame(line, located)).filter((name) => name !== null))];
+}
+
+/** V8 and Hermes put the message above the frames, and its own lines may look like frames; JavaScriptCore leaves it out. */
+function withoutMessage(stack: string, message: string): string {
+  const start = message ? stack.indexOf(message) : -1, rest = stack.slice(start + message.length);
+  return start >= 0 && !stack.slice(0, start).includes("\n") && (!rest || rest.startsWith("\n")) ? rest : stack;
 }
 
 /** The innermost calls, then the components around them: enough to find the fault from a phone screenshot. */
 export function failurePlace(error: unknown, componentStack: unknown): string {
-  const calls = attempt(() => frames((error as { stack?: unknown } | null | undefined)?.stack, true).slice(0, 3).join(" < "), "");
+  const message = attempt(() => error instanceof Error ? String(error.message) : "", "");
+  const calls = attempt(() => frames(withoutMessage(String((error as { stack?: unknown } | null | undefined)?.stack ?? ""), message), true).slice(0, 3).join(" < "), "");
   const components = attempt(() => frames(componentStack, false).filter(namesKontor).slice(0, 4).join(" < "), "");
   return [calls, components].filter(Boolean).join(" · ");
 }
@@ -56,8 +63,9 @@ export function failurePlace(error: unknown, componentStack: unknown): string {
 /**
  * Paseo replaces a sidebar view that throws with one fixed sentence and keeps the reason in the device console, which a
  * phone cannot show. This catches a fault in the session list first: it names the reason, and draws the list again on
- * Try again or as soon as `resetKey` (the open session) changes. It belongs inside the part that follows the shown
- * server, so a failed list still hands the sidebar over. Class-free on purpose: native Paseo rejects ES6 class syntax.
+ * Try again or as soon as `resetKey` (the shown server and open session) changes. It belongs inside the part that
+ * follows the shown server, so a failed list still hands the sidebar over, and outside the list's own key, so it also
+ * catches a list that fails while it leaves. Class-free on purpose: native Paseo rejects ES6 class syntax.
  */
 function Boundary(this: Boundary, props: SidebarFailureProps) {
   (Component as unknown as (this: Boundary, props: SidebarFailureProps) => void).call(this, props);
@@ -73,8 +81,9 @@ Boundary.prototype.componentDidCatch = function (this: Boundary, error: unknown,
   attempt(() => { if (Platform.OS !== "web") AccessibilityInfo.announceForAccessibility(`${TITLE}. ${message}`); return ""; }, "");
   this.setState((state) => state.failure ? { failure: { ...state.failure, at } } : null);
 };
-Boundary.prototype.componentDidUpdate = function (this: Boundary, previous: SidebarFailureProps) {
-  if (this.state.failure && previous.resetKey !== this.props.resetKey) this.setState({ failure: null });
+Boundary.prototype.componentDidUpdate = function (this: Boundary, previous: SidebarFailureProps, before: State) {
+  // Only a failure from before the change: one that opening this session or server caused must stay on screen.
+  if (before.failure && this.state.failure && previous.resetKey !== this.props.resetKey) this.setState({ failure: null });
 };
 Boundary.prototype.render = function (this: Boundary) {
   const { failure } = this.state, { colors } = this.props;

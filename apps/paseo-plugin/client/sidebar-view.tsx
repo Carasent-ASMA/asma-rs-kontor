@@ -91,8 +91,8 @@ export function KontorSidebarView(props: PluginSidebarViewProps & { onOpenKontor
   const drawer = installations.get(host.hostId);
   if (drawer && drawer !== props.installation && [...installations.values()].includes(props.installation)) return null;
   // Inside the hand-over above: a list that fails must not keep another server's own Kontor from taking the sidebar.
-  return <SidebarFailureBoundary key={host.hostId} colors={props.theme.colors} resetKey={props.active.agent?.id ?? ""}>
-    <HostSidebar {...props} hosts={hosts} hostId={host.hostId} hostLabel={host.label} hostStatus={host.status} />
+  return <SidebarFailureBoundary colors={props.theme.colors} resetKey={JSON.stringify([host.hostId, props.active.agent?.id])}>
+    <HostSidebar key={host.hostId} {...props} hosts={hosts} hostId={host.hostId} hostLabel={host.label} hostStatus={host.status} />
   </SidebarFailureBoundary>;
 }
 

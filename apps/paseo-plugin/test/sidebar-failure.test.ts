@@ -10,7 +10,7 @@ vi.mock("../client/page-controls", () => ({ CONTROL_HEIGHT: 40 }));
 import { SidebarFailureBoundary, failureMessage, failurePlace } from "../client/sidebar-failure";
 
 type Instance = { state: { failure: { message: string; at: string } | null }; setState: (next: unknown) => void; render: () => unknown;
-  componentDidCatch: (error: unknown, info: { componentStack: string }) => void; componentDidUpdate: (previous: unknown) => void };
+  componentDidCatch: (error: unknown, info: { componentStack: string }) => void; componentDidUpdate: (previous: unknown, before: unknown) => void };
 const Boundary = SidebarFailureBoundary as unknown as { new (props: unknown): Instance; getDerivedStateFromError: (error: unknown) => Instance["state"] };
 const mount = (resetKey = "a") => {
   const instance = new Boundary({ colors: {}, resetKey, children: "sidebar" });
@@ -40,9 +40,11 @@ describe("Kontor sidebar failure", () => {
   it("draws the sidebar again when another session opens, and not before", () => {
     const view = mount("b");
     view.state = Boundary.getDerivedStateFromError("plain text");
-    view.componentDidUpdate({ resetKey: "b" });
+    view.componentDidUpdate({ resetKey: "b" }, view.state);
+    // A failure that opening this session caused was not there before: it stays.
+    view.componentDidUpdate({ resetKey: "a" }, { failure: null });
     expect(view.state.failure?.message).toBe("plain text");
-    view.componentDidUpdate({ resetKey: "a" });
+    view.componentDidUpdate({ resetKey: "a" }, view.state);
     expect(view.render()).toBe("sidebar");
   });
 
@@ -70,6 +72,13 @@ describe("Kontor sidebar failure", () => {
     ["JavaScriptCore", "runRow@http://host/@scope/b.js:1:82\nhttp://host/b.js:4:5\nmap@[native code]\nHostSidebar@http://host/b.js:2:1", "runRow:1:82 < anonymous:4:5 < map"],
   ])("reads %s stacks", (_engine, stack, expected) => {
     expect(failurePlace(withStack(stack), null)).toBe(expected);
+  });
+
+  it("reads past a message whose own lines look like frames, and past none in JavaScriptCore", () => {
+    const message = "bad row\n    at fakeOne (x:1:1)\n    at fakeTwo (x:2:2)\n    at fakeThree (x:3:3)";
+    const real = (function throwing() { return new Error(message); })();
+    expect(failurePlace(real, null)).toMatch(/^throwing:\d+:\d+/);
+    expect(failurePlace(Object.assign(new Error("run"), { stack: "runRow@http://host/b.js:1:82" }), null)).toBe("runRow:1:82");
   });
 
   it("keeps Kontor's own components from both stack shapes and names nothing it cannot read", () => {

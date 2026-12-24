@@ -10,7 +10,7 @@ const runtime = await vi.hoisted(async () => {
   const renderer = createRequire(resolve(process.env.RENDERER_PACKAGE_JSON ?? "../kontor-prototype/package.json"));
   const tools = createRequire(resolve(process.env.JSDOM_PACKAGE_JSON ?? "../console/package.json"));
   return { React: renderer("react"), createRoot: renderer("react-dom/client").createRoot, JSDOM: tools("jsdom").JSDOM,
-    hosts: [] as { serverId: string; label: string; status: string }[], listed: (_hostId: string) => {}, started: [] as string[] };
+    hosts: [] as { serverId: string; label: string; status: string }[], listed: (_hostId: string) => {}, left: (_hostId: string) => {}, started: [] as string[] };
 });
 vi.mock("react", () => ({ ...runtime.React, default: runtime.React }));
 vi.mock("react/jsx-runtime", async () => ({ jsx: (type: never, { key, ...props }: Record<string, unknown>, id?: string) => runtime.React.createElement(type, { ...props, key: id ?? key }),
@@ -29,6 +29,7 @@ vi.mock("../client/use-workspace-directory", () => ({ forgetWorkspaceDirectories
 vi.mock("../client/start-switch-sheet", () => ({ SWITCH_SHEET: "switch",
   useStartSwitch: ({ hostId, onOverview }: { hostId: string; onOverview(): void }) => {
     runtime.listed(hostId);
+    runtime.React.useEffect(() => () => runtime.left(hostId), [hostId]);
     return { header: null, footer: null, body: runtime.React.createElement("button", { id: "tile", onClick: onOverview }, `sessions of ${hostId}`) };
   } }));
 vi.mock("../client/kontor-screen", () => ({ KontorScreen: () => null }));
@@ -81,7 +82,7 @@ async function install(serverId: string, answer: () => Promise<string> = async (
 }
 
 beforeEach(async () => {
-  paseo = []; frames = []; listed = []; runtime.started = []; runtime.listed = hostId => { listed.push(`${drawn()?.serverId}:${hostId}`); }; redraw = () => undefined;
+  paseo = []; frames = []; listed = []; runtime.started = []; runtime.left = () => undefined; runtime.listed = hostId => { listed.push(`${drawn()?.serverId}:${hostId}`); }; redraw = () => undefined;
   runtime.hosts = [{ serverId: "srv_a", label: "Mac", status: "online" }, { serverId: "srv_b", label: "Desktop", status: "online" }];
   dom = new runtime.JSDOM("<!doctype html><div id='root'></div>");
   vi.stubGlobal("window", dom.window); vi.stubGlobal("document", dom.window.document); vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -143,6 +144,24 @@ it("hands a failed sidebar over to another server's own Kontor without Try again
   await act(() => a.select("srv_b"));
   expect([drawn()?.serverId, page()]).toEqual(["srv_b", expect.stringContaining("sessions of srv_b")]);
   expect(page()).not.toContain("stopped working");
+  vi.restoreAllMocks();
+});
+
+it("shows a list that fails as its server opens, or as it leaves, once and in Kontor's own words", async () => {
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined); vi.spyOn(console, "error").mockImplementation(() => undefined);
+  const a = await install("srv_a"); await settle();
+  runtime.listed = hostId => { if (hostId === "srv_b") throw new Error("list of srv_b broke"); };
+  await act(() => a.select("srv_b"));
+  expect([page(), warn.mock.calls.length]).toEqual([expect.stringContaining("list of srv_b broke"), 1]);
+  // The next server clears a failure that was already there.
+  await act(() => a.select("srv_a"));
+  expect(page()).toContain("sessions of srv_a");
+  runtime.listed = () => undefined; runtime.left = hostId => { if (hostId === "srv_a") throw new Error("srv_a left badly"); };
+  await act(() => a.select("srv_b"));
+  expect([page(), warn.mock.calls.length]).toEqual([expect.stringContaining("srv_a left badly"), 2]);
+  runtime.left = () => undefined;
+  await act(() => a.select("srv_a"));
+  expect(page()).toContain("sessions of srv_a");
   vi.restoreAllMocks();
 });
 
