@@ -1009,7 +1009,8 @@ try {
       if (plugins.length!==1 || plugin.enabled!==true || plugin.status!=="running" ||
           plugin.error || install?.identity?.kind!=="npm" ||
           install.identity.packageName!=="@kapybara/zerosub" ||
-          install.currentRevision!=="1.46.0") throw Error();
+          // 1.46.0 or a later 1.x. The checks below still refuse any answer they do not know.
+          !(Number(/^1[.](\d+)[.]\d+$/.exec(install.currentRevision)?.[1])>=46)) throw Error();
       pool=await client.invokePluginRpc("zerosub","zerosub.state",{});
       if (pool?.version!==1 || pool.autoSwitch!==true ||
           !Array.isArray(pool.accounts) || !pool.accounts.length ||

@@ -345,6 +345,37 @@ response limit. No credentials, raw responses or service errors are returned
 to the client or passed to OpenCode. The plugin makes no account, purchase,
 sign-in or routing changes.
 
+## When a vendor runs out
+
+**More → Settings → When a vendor runs out** holds one ordered list of vendors
+for this host. When ZeroSub reports that every account of a chat's vendor is
+used up, Kontor moves that same chat to the first vendor in the list that has
+room. The chat keeps its ID, title, labels, workspace and workers. Kontor opens
+no new chat. The list is empty, and the move is off, until you add a vendor.
+
+- **Who does what.** ZeroSub switches accounts within one vendor. Kontor acts
+  only on ZeroSub's final row, for Claude and ChatGPT chats, and uses Paseo's
+  provider switch. Turn off ZeroSub's option to continue on another provider.
+  While that option is on, ZeroSub makes its copy and Kontor moves nothing.
+- **Kontor's own workers stay out.** A chat with a `fleet` label belongs to
+  Kontor's worker continuation. It is not moved and gets no note.
+- **Permissions never get looser.** The chat gets the closest mode on the next
+  vendor that is at least as strict. Plan mode only moves to plan mode. A
+  vendor without such a mode is skipped.
+- **One attempt per limit.** Kontor skips a vendor whose accounts are used up,
+  one it cannot check and one the chat left in the last 30 minutes. It checks
+  the chat again just before the move, so a new message from you wins. If the
+  chat stays, one note in it says why.
+- **What the chat loses.** The next model receives the latest part of the
+  history and the command that reads all of it. Commands that ran in the
+  background may stop with the move; the first message says so.
+- **Limits.** Kontor waits up to five minutes for ZeroSub's row. A plugin
+  reload during that wait leaves the chat where it stopped. A ZeroSub row that
+  Kontor does not recognise never moves a chat.
+
+`test/limit-switch.test.ts` covers the decisions and `test/limit-switch-card.test.tsx`
+the settings card.
+
 ## Host monitor
 
 **More → Settings → Host monitor** adds an optional sidebar footer line for the

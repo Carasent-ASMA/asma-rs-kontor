@@ -509,7 +509,7 @@ assignment. Keep required independent review and lifecycle holds.
   eligible model, effort and mode. Never create a successor to resolve an
   ambiguous switch.
 - `zerosub_exhaustion_bindings` is a subset of `native_switch_bindings`.
-  It permits checking a terminal ZeroSub 1.46.0 exhaustion event against
+  It permits checking a terminal exhaustion event of ZeroSub 1.46.0 or a later 1.x against
   fresh pool state. Require the same assignment, routed account, future
   resets for every member and an eligible destination subscription. A
   single limit message, a ready member, a pending move or uncertain

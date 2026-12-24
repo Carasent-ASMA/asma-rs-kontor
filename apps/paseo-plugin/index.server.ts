@@ -21,6 +21,7 @@ import { contributeSessionCreate } from "./server/session-create";
 import { contributeSessionPage } from "./server/session-page";
 import { contributeSessionRename } from "./server/session-rename";
 import { contributeSessionSwitch } from "./server/session-switch";
+import { contributeLimitSwitch } from "./server/limit-switch";
 import { readConfig } from "./server/config";
 import { contributeSessionPromotion } from "./server/session-promotion";
 import { contributeResponsibility } from "./server/responsibility";
@@ -75,7 +76,8 @@ function composePlugin(server: PluginServerContext, trusted: TrustedCapabilities
   contributeSessionPromotion(server);
   const sessionConfig = readConfig();
   contributeSessionRename(server, sessionConfig);
-  const stopSwitch = contributeSessionSwitch(server, sessionConfig);
+  const sessionSwitch = contributeSessionSwitch(server, sessionConfig);
+  const stopLimitSwitch = contributeLimitSwitch(server, sessionSwitch.switchSession);
   contributeVendorUsage(server);
   const stopCapacity = contributeCapacity(server);
   contributeSessionSummaries(server, { capabilities: (paseo) => readInstalledNavigatorCapabilities(paseo, sessionConfig.paseoHost) });
@@ -99,5 +101,5 @@ function composePlugin(server: PluginServerContext, trusted: TrustedCapabilities
   const stopPlacement = contributePlacement(server, floor.enabled);
   // Inert unless trusted composition supplied the protected authority.
   const stopGoalOperations = contributeGoalOperations(server, trusted.goalOperations);
-  return () => { stopChatTitles(); stopSwitch(); stopSources(); stopStatus(); stopCatalog(); stopHooks(); stopPlacement(); stopPinnedPermissions(); stopCapacity(); stopHostMonitor(); stopGoalOperations(); };
+  return () => { stopChatTitles(); stopLimitSwitch(); sessionSwitch.stop(); stopSources(); stopStatus(); stopCatalog(); stopHooks(); stopPlacement(); stopPinnedPermissions(); stopCapacity(); stopHostMonitor(); stopGoalOperations(); };
 }

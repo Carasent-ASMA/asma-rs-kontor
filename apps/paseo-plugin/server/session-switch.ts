@@ -4,6 +4,7 @@ import type { KontorPluginConfig } from "./config";
 import { primeInBackground, withPublicHostClient, type PublicHostClient } from "./host-connector";
 import { loadPublicHostConnector, type LoadPublicNodeConnector } from "./paseo-host";
 import { readSwitchCapability, switchProvider, type SwitchOutcome } from "../shared/session-switch";
+import type { z } from "zod";
 
 /** The connector methods a native switch needs; each is verified at runtime before use. */
 type SwitchClient = PublicHostClient & {
@@ -40,8 +41,18 @@ async function selfServerId(paseo: PaseoApi): Promise<string> {
 type Expected = { provider: string; model: string | null; workspaceId: string | null };
 type Target = { provider: string; model: string | null; modeId: string | null; thinkingOptionId: string | null };
 
+export type SwitchInput = z.infer<typeof switchProvider.input>;
+/** What only Kontor's own automatic move may set; no request can. */
+export type SwitchOptions = {
+  /** Move although commands still run in the background: they stop with the old vendor's session. */
+  allowBackground?: boolean;
+  /** Runs on the last fresh read before dispatch; a sentence refuses the switch. */
+  recheck?: () => Promise<string | null>;
+};
+export type SwitchSession = (input: SwitchInput, paseo: PaseoApi, options?: SwitchOptions) => Promise<SwitchOutcome>;
+
 /** Why this exact session cannot switch right now, or null when it may. Re-checked before dispatch and after. */
-function blocked(agent: Snapshot, expected: Expected, target: Target): string | null {
+function blocked(agent: Snapshot, expected: Expected, target: Target, options: SwitchOptions): string | null {
   if (agent.archivedAt) return "Archived sessions cannot switch models.";
   if (agent.provider !== expected.provider) return agent.provider
     ? `This session moved to ${agent.provider} while the picker was open. Reopen Take over to review it.`
@@ -53,7 +64,7 @@ function blocked(agent: Snapshot, expected: Expected, target: Target): string | 
   if (agent.activeTurn?.turnId) return "Finish the running turn, then switch models.";
   if (Array.isArray(agent.pendingPermissions) && agent.pendingPermissions.length)
     return "Resolve the pending permission request, then switch models.";
-  if (backgroundActive(agent)) return "Finish the session's background work, then switch models.";
+  if (!options.allowBackground && backgroundActive(agent)) return "Finish the session's background work, then switch models.";
   // The host rejects a same-provider direct switch; same-vendor model changes belong to the session's own controls.
   if (agent.provider === target.provider)
     return `This session is already on ${target.provider}; use the session's own model controls for a same-vendor change.`;
@@ -98,7 +109,7 @@ function switchMethod(client: SwitchClient): NonNullable<SwitchClient["switchAge
  * or ambiguous outcome is reported honestly, never as switched.
  */
 export function contributeSessionSwitch(server: PluginServerContext, config: Pick<KontorPluginConfig, "paseoHost">,
-  load: LoadPublicNodeConnector = loadPublicHostConnector): () => void {
+  load: LoadPublicNodeConnector = loadPublicHostConnector): { stop(): void; switchSession: SwitchSession } {
   primeInBackground(load);
   const inFlight = new Set<string>();
   let disposed = false;
@@ -111,7 +122,7 @@ export function contributeSessionSwitch(server: PluginServerContext, config: Pic
     const gap = result.ok ? result.value : result.gap;
     return gap ? { supported: false as const, reason: gap } : { supported: true as const };
   });
-  server.handle(switchProvider, async (input, { paseo }): Promise<SwitchOutcome> => {
+  const switchSession: SwitchSession = async (input, paseo, options = {}) => {
     const { agentId } = input;
     const done = (state: SwitchOutcome["state"], message: string, agent?: Snapshot | null): SwitchOutcome =>
       ({ state, message, agentId, provider: agent?.provider ?? null, model: agent?.model ?? null });
@@ -131,7 +142,7 @@ export function contributeSessionSwitch(server: PluginServerContext, config: Pic
       if (!before || before.id !== agentId) return done("refused", "This session is not on Kontor's own host, so it cannot switch here.");
       const expected: Expected = { provider: expectedProvider, model: expectedModel, workspaceId: expectedWorkspaceId };
       const target: Target = { provider, model: model ?? null, modeId: modeId ?? null, thinkingOptionId: thinkingOptionId ?? null };
-      const refusal = blocked(before, expected, target);
+      const refusal = blocked(before, expected, target, options);
       if (refusal) return done("refused", refusal, before);
       const self = await selfServerId(paseo);
       if (disposed) return done("refused", STOPPING);
@@ -141,8 +152,9 @@ export function contributeSessionSwitch(server: PluginServerContext, config: Pic
         const latest = (await ref.refresh())?.agent as Snapshot | undefined;
         if (disposed) return { kind: "refused", message: STOPPING };
         if (!latest || latest.id !== agentId) return { kind: "refused", message: "This session is no longer on this host. Nothing was switched." };
-        const moved = blocked(latest, expected, target);
+        const moved = blocked(latest, expected, target, options) ?? await options.recheck?.();
         if (moved) return { kind: "refused", message: moved };
+        if (disposed) return { kind: "refused", message: STOPPING };
         const switchTo = switchMethod(client);
         if (typeof switchTo === "string") return { kind: "refused", message: switchTo };
         const result = await switchTo.call(client, agentId, {
@@ -164,6 +176,7 @@ export function contributeSessionSwitch(server: PluginServerContext, config: Pic
     } catch {
       return done("uncertain", UNCERTAIN);
     } finally { inFlight.delete(agentId); }
-  });
-  return () => { disposed = true; inFlight.clear(); };
+  };
+  server.handle(switchProvider, (input, { paseo }) => switchSession(input, paseo));
+  return { switchSession, stop: () => { disposed = true; inFlight.clear(); } };
 }

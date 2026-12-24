@@ -10,6 +10,7 @@ import { SidebarRow } from "@getpaseo/plugin/client/ui";
 import { contributeReturnControl } from "./client/return-control";
 import { contributePromotionCommand } from "./client/promotion-command";
 import { registerTopicOffer } from "./client/topic-offer";
+import { registerLimitNote } from "./client/limit-switch";
 import { KontorScreen } from "./client/kontor-screen";
 import { contributePlanControl } from "./client/plan-control";
 import { installationOf, joinInstallations, type Installation } from "./client/installations";
@@ -92,6 +93,7 @@ export default function contribute(client: PluginClientContext): () => void {
   contributePromotionCommand(client);
   const cleanups = [
     registerTopicOffer(client, SESSIONS_SCREEN_ID),
+    registerLimitNote(client),
     client.addScreen({
       id: SESSIONS_SCREEN_ID,
       title: "Kontor",
