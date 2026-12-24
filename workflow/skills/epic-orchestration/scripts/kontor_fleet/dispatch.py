@@ -12,6 +12,7 @@ import json
 import os
 import re
 import sqlite3
+import stat
 import subprocess
 import tempfile
 import time
@@ -252,6 +253,58 @@ def _has_reservation(project: str, goal: str) -> bool:
             return db.execute("SELECT 1 FROM dispatch WHERE goal=?", (goal,)).fetchone() is not None
     except (OSError, sqlite3.Error):
         return False
+
+
+def _kept_hosts(project: str, host: Path) -> Path:
+    """One private folder per source path, so a different host file never matches."""
+    root = guidance._state_file(project, create=False).parent / "hosts"
+    return root / hashlib.sha256(str(host.absolute()).encode()).hexdigest()
+
+
+def _started_host(project: str, goal: str, host: Path) -> Path:
+    """Return the host copy that watched work started with, without any write."""
+    try:
+        ledger = guidance._state_file(project, create=False)
+        with closing(sqlite3.connect(ledger.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+            row = db.execute("SELECT request FROM supervised WHERE goal=?", (goal,)).fetchone()
+        started = Path(json.loads(row[0])["host"]) if row else host
+        return started if started.parent == _kept_hosts(project, host) else host
+    except (OSError, sqlite3.Error):
+        return host
+
+
+def _keep_host(project: str, goal: str, host: Path) -> Path:
+    """Bind new work to a private copy of its host file.
+
+    An assignment is bound to the exact host bytes. A later account change must
+    reach new work only and leave running work with the file it started with.
+    """
+    started = _started_host(project, goal, host)
+    if started != host:
+        return started
+    require(not host.is_symlink() and host.is_file(), "Select a regular host configuration file.")
+    data = host.read_bytes()
+    folder = _kept_hosts(project, host)
+    kept = folder / (hashlib.sha256(data).hexdigest() + ".yml")
+    if not os.path.lexists(kept):
+        if _has_reservation(project, goal):
+            return host  # An earlier version started this work with the original path.
+        for path in (folder.parent, folder):
+            path.mkdir(mode=0o700, exist_ok=True)
+            info = path.lstat()
+            require(
+                stat.S_ISDIR(info.st_mode)
+                and info.st_uid == os.getuid()
+                and not info.st_mode & 0o077,
+                "Expected a private host folder.",
+            )
+        with tempfile.TemporaryDirectory(dir=folder) as staging:
+            draft = Path(staging) / kept.name
+            draft.write_bytes(data)
+            draft.chmod(0o400)
+            os.replace(draft, kept)
+    require(not kept.is_symlink() and kept.read_bytes() == data, "The kept host copy changed.")
+    return kept
 
 
 def _read_state(project: str, goal: str, observe: bool = False) -> dict:
@@ -1619,7 +1672,8 @@ def _start(path: Path, place: dict, attempt: dict, labels: dict, title: str, che
         pass  # A failed turn may return a nonzero exit. Read its actual status.
 
 
-def _policy(path: Path, binding: str, role: str) -> dict:
+def _policy(path: Path, binding: str, role: str, *, live: bool = True) -> dict:
+    """Only a check of retained work may omit the live leadership activation."""
     try:
         settings = direct._delivery(path)
         require(
@@ -1628,7 +1682,7 @@ def _policy(path: Path, binding: str, role: str) -> dict:
             and direct._mapping(settings.get("roles")).get(binding) == role,
             "This role is not enabled for direct delivery.",
         )
-        if binding.startswith("leadership/"):
+        if live and binding.startswith("leadership/"):
             direct._leadership_root(path, binding, hashlib.sha256(direct._fleet_bytes(path)).hexdigest())
         for key in ("watch_bindings", "native_switch_bindings", "zerosub_exhaustion_bindings"):
             allowed = settings.get(key, [])
@@ -1679,16 +1733,19 @@ def dispatch(
             callable(bind_review) and require_watch and not observe,
             "A formal review requires a supervised reservation.",
         )
-    args = (path, host, binding, assignment, placement, unavailable, excluded, check_handoff)
+    fields = guidance._fields(assignment, guidance._ASSIGNMENT)
+    project = guidance._config(path)[0]
+    goal = fields["goal_id"]
     if observe:
-        return _dispatch(*args, lease=None)
+        host = _started_host(project, goal, host)
+        return _dispatch(
+            path, host, binding, assignment, placement, unavailable, excluded, check_handoff,
+            lease=None,
+        )
     require(
         not require_watch or supervise,
         "Watcher enrollment requires supervision; nothing was started.",
     )
-    fields = guidance._fields(assignment, guidance._ASSIGNMENT)
-    project = guidance._config(path)[0]
-    goal = fields["goal_id"]
     lease = (project, goal)
     with supervision.owner(project, goal) as acquired:
         require(acquired, "This assignment already has a supervisor.")
@@ -1696,6 +1753,15 @@ def dispatch(
         agent_new = bool(
             parent and bind_review is None and not _has_reservation(project, goal)
         )
+        source, host = host, _keep_host(project, goal, host)
+
+        def current_host(pin, kept, route):
+            # A changed account must stop work that this caller has yet to send.
+            # The watcher alone continues accepted work with its original copy.
+            require(source.read_bytes() == kept.read_bytes(), "The host file changed.")
+            check_handoff(pin, kept, route)
+
+        args = (path, host, binding, assignment, placement, unavailable, excluded, current_host)
         settings = _policy(path, binding, fields["role"])
         if not supervise or binding not in settings.get("watch_bindings", []):
             if agent_new:
@@ -1880,7 +1946,10 @@ def _dispatch(
     check = _probe_text(title)
     project, _ = guidance._config(path)
     require(observe or lease == (project, goal), "Assignment owner changed.")
-    settings = _policy(path, binding, role)
+    # The watcher and a passive reader follow work that an earlier fleet started.
+    # The watch grant checks the current fleet. A new route still needs its own.
+    live = not observe and orphan is None
+    settings = _policy(path, binding, role, live=live)
     modes = settings["modes"]
     place = _named_place(declared, settings)
     if watch:
@@ -1909,7 +1978,7 @@ def _dispatch(
     def check_inputs():
         require(
             guidance._config(path)[0] == project
-            and _policy(path, binding, role) == settings
+            and _policy(path, binding, role, live=live) == settings
             and direct._sources(path, host)[1:] == (entry, policy, host_data)
             and guidance._fields(assignment, guidance._ASSIGNMENT) == fields
             and guidance._fields(placement, set(declared)) == declared

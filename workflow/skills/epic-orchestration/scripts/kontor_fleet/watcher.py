@@ -283,10 +283,13 @@ def _settings(pin: Path) -> dict:
         raise ValueError("Invalid direct delivery policy.") from None
 
 
-def _eligible(pin: Path, binding: str) -> tuple[str, frozenset[str], frozenset[tuple[str, str]]]:
+def _eligible(
+    pin: Path, binding: str, *, live: bool = True
+) -> tuple[str, frozenset[str], frozenset[tuple[str, str]]]:
+    """Only the selected snapshot can match the live activation, never an earlier one."""
     settings = _settings(pin)
     role = guidance._text(direct._mapping(settings.get("roles")).get(binding))
-    policy = dispatch._policy(pin, binding, role)
+    policy = dispatch._policy(pin, binding, role, live=live)
     if binding not in policy.get("watch_bindings", []):
         raise ValueError("Binding is not enabled for supervision.")
     permissions = frozenset(
@@ -490,16 +493,16 @@ class Watcher:
             source = self._source(pin, retained=retained)
             if any(grant.get(k) != v for k, v in source.items()):
                 return None
-            role, permissions, modes = _eligible(pin, binding)
+            current = self._selected()
+            role, permissions, modes = _eligible(pin, binding, live=pin == current)
             if isinstance(self.tracker, Project):
                 if not retained:
                     self.tracker.check_admission(pin)
                 approved = self.tracker.retained(grant["local_snapshot"])
                 if approved != pin:
-                    original_role, allowed, providers = _eligible(approved, binding)
+                    original_role, allowed, providers = _eligible(approved, binding, live=False)
                     if role != original_role or not permissions <= allowed or not modes <= providers:
                         return None
-            current = self._selected()
             if current != pin:
                 if not retained or self._source(current) != source:
                     return None

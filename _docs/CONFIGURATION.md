@@ -2857,6 +2857,41 @@ evidence for a missed finish. On hosts without that capability,
 an unwitnessed idle reply stays unconfirmed. Keep the assignment for
 reconciliation and verify the outcome independently.
 
+### Applying an edited private fleet
+
+A project with its own local configuration folder and a macOS launchd service
+changes its fleet in two steps. Edit `orchestration/fleet.yml`,
+`orchestration/fleet-metadata.yml` or `host.yml` in that folder, then run:
+
+```sh
+python3 -m kontor_fleet --config-dir "$CONFIG" apply
+```
+
+The command reads the service from the launchd label in
+`launchd.labels.daemon`. It previews the fleet in Kontor, checks that each
+changed chain has a usable model now, and lists every role with its models
+before and after. Nothing changes until the answer is yes. Without a terminal it returns an
+`approval` digest; repeat the command with `--yes DIGEST` to approve exactly
+those files.
+
+After the yes it activates the fleet, updates the service's own copy of these
+three files, selects the new snapshot for new work and checks the changed lead
+roles. The service restarts only when it has not yet loaded the current
+accounts. If a step fails, the previous copy, accounts and activation return
+and the edits stay in the folder. Unlike the service, new Paseo-direct work
+follows the folder itself, so correct or revert an edit that failed.
+
+The command holds while governed work is active and when another source, such as
+the roster, differs from the active bundle. Those changes need their own release.
+
+An activation does not end a watch permission. The watcher keeps each approved
+role while its roster is active and its role, permissions and provider modes
+stay within the approved scope. A wider scope still needs `authorize-recovery`.
+Running watched work keeps its fleet snapshot and a private copy of its host
+file. One limit remains: Kontor resolves lead roles from the active fleet only,
+so an interrupted lead assignment from an earlier fleet stays held for its
+owner instead of moving to another account.
+
 ### Running the project worker
 
 For new standalone grants on macOS, use the existing approved user LaunchAgent

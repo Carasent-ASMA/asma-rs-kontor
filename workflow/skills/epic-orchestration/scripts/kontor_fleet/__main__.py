@@ -5,13 +5,12 @@ from __future__ import annotations
 import argparse
 import json
 import sqlite3
+import sys
 from pathlib import Path
 
 # An existing service can run the shipped file without an installed package
 # or an import path inherited from the project.
 if __name__ == "__main__" and not __package__:
-    import sys
-
     if not sys.flags.isolated or not sys.dont_write_bytecode:
         raise SystemExit("Run this entry point with -I -B.")
     sys.path.insert(0, str(Path(__file__).resolve(strict=True).parents[1]))
@@ -20,6 +19,7 @@ if __name__ == "__main__" and not __package__:
     raise SystemExit(entry())
 
 from . import direct, dispatch, guidance, watcher  # noqa: E402
+from .apply import ApplyError, command  # noqa: E402
 from .project import Project, _identity  # noqa: E402
 
 
@@ -49,6 +49,9 @@ def _commands() -> argparse.ArgumentParser:
     choice.add_argument("--worktree", type=Path, help="Check a same-project config override.")
     upgrade = commands.add_parser("defaults", help="Preview or apply compatible default updates.")
     upgrade.add_argument("--apply", action="store_true")
+    change = commands.add_parser("apply", help="Activate the edited fleet in the local Kontor service.")
+    change.add_argument("--yes", metavar="DIGEST", help="Approve exactly the change that an earlier run showed.")
+    change.add_argument("--label", help="Also count the roles that this watcher still covers.")
     tick = commands.add_parser("tick", help="Observe enrolled orphans from an existing watcher.")
     tick.add_argument("--label", required=True)
     authorize = commands.add_parser("authorize-recovery", help="Amend an existing stopped watcher.")
@@ -99,7 +102,9 @@ def run(args: argparse.Namespace):
     project = Project(
         args.config_dir,
         create_state=(
-            not observe and acceptance is None and args.action not in ("tick", "authorize-recovery")
+            not observe
+            and acceptance is None
+            and args.action not in ("tick", "authorize-recovery", "apply")
         ),
     )
     if args.action == "bind":
@@ -128,6 +133,21 @@ def run(args: argparse.Namespace):
         owner = watcher.Watcher(source, watcher.LaunchAgent(args.label, config=args.config_dir))
     if args.action == "tick":
         return owner.tick()
+    if args.action == "apply":
+        def show(line):
+            print(line, file=sys.stderr)
+
+        def ask(question):
+            print(question, "[y/N]", end=" ", file=sys.stderr, flush=True)
+            return sys.stdin.readline().strip().lower() in ("y", "yes")
+
+        return command(
+            args.config_dir,
+            approval=args.yes,
+            owner=owner,
+            show=show,
+            ask=ask if sys.stdin.isatty() else None,
+        )
     if getattr(args, "pin", None):
         if args.action != "result" and not observe and acceptance is None:
             raise ValueError("A historical snapshot cannot grant a new dispatch.")
@@ -218,6 +238,9 @@ def main() -> int:
 
             return tpm_supervision.main(args.options, scope=Scope(args.config_dir, args.epic))
         result = run(args)
+    except ApplyError as reason:
+        print(json.dumps({"status": "held", "operation": args.action, "reason": str(reason)}))
+        return 1
     except (ValueError, KeyError, OSError, sqlite3.Error, direct.yaml.YAMLError):
         print(json.dumps({"status": "held", "operation": args.action}))
         return 1

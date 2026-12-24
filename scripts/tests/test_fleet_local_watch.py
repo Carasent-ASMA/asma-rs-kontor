@@ -1,19 +1,26 @@
 """Local project supervision with the same stopped-job and ownership checks as Git."""
 
+import hashlib
 import json
 import shutil
+from pathlib import Path
+from unittest.mock import patch
 
 import pytest
+import yaml
 
 from test_fleet_project import configure
+import test_fleet_dispatch as delivery
 import test_fleet_watcher as watches
 from test_fleet_watcher import BINDING, authorize
-from kontor_fleet import watcher
+from kontor_fleet import apply, watcher
 from kontor_fleet.project import Project
 
 
 world = watches.world
 installed = watches.installed
+enrolled = watches.enrolled
+witnessed = watches.witnessed
 
 
 def local_job(installed, root, *, shared=None):
@@ -181,3 +188,144 @@ def test_cli_authorization_reads_selected_files_without_publishing_changes(
     assert job.registration(second, BINDING) == token
     tick = ["--config-dir", str(root), "tick", "--label", watches.LABEL]
     assert cli.run(cli._commands().parse_args(tick)) == []
+
+
+class Lead:
+    """A project whose lead seat comes from a roster that a synthetic Kontor activated."""
+
+    def __init__(self, installed, root):
+        roster = json.dumps(
+            {"value": {"seats": [{"role_slot_id": "owner", "role": {"role_code": "DEV"}}]}}
+        ).encode()
+        self.roster = hashlib.sha256(roster).hexdigest()
+        self.binding = f"leadership/{self.roster}/owner"
+        self.realm = Path.home() / ".local/state/kontor/demo"
+        (self.realm / "core-team-history").mkdir(parents=True, mode=0o700)
+        (self.realm / f"core-team-history/{self.roster}.json").write_bytes(roster)
+        self.config = configure(root, "LEAD")
+        self.fleet = self.config / "orchestration/fleet.yml"
+        policy = yaml.safe_load(self.fleet.read_text())
+        chain = next(iter(policy["bindings"].values()))
+        policy["bindings"] = {self.binding: chain, BINDING: chain}
+        self.fleet.write_text(yaml.safe_dump(policy))
+        self.delivery(codex="auto-review", claude="auto")
+        self.project = Project(self.config)
+        self.pin = self.project.bind()
+        self.activate(self.pin)
+        self.job = watcher.Watcher(
+            self.project, installed[0].standing, schema=installed[0].schema
+        )
+
+    def delivery(self, **modes):
+        (self.config / "orchestration/tooling.yml").write_text(yaml.safe_dump({
+            "direct_delivery": dict(recovery_scope="fleet", activation_realm="demo",
+                                    slot_roles={"owner": "DEV", "make": "DEV"}, modes=modes)
+        }))
+
+    def activate(self, pin, roster=None):
+        policy = hashlib.sha256((pin / "orchestration/fleet.yml").read_bytes()).hexdigest()
+        (self.realm / "fleet-activation.json").write_text(json.dumps(dict(
+            schema_version=2, policy_hash=policy, core_team_revision_hash=roster or self.roster,
+        )))
+
+    def edit(self):
+        self.fleet.write_text(self.fleet.read_text() + "\n# another approved chain\n")
+        return self.project.current()
+
+    def authorize(self):
+        proof = self.job.standing()
+        stop = proof.folder / "DISABLED"
+        stop.touch()
+        token = self.job.authorize(self.pin, proof.digest, (self.binding, BINDING))["digest"]
+        stop.unlink()
+        return token
+
+
+@pytest.fixture
+def lead(installed, tmp_path):
+    return Lead(installed, tmp_path / "lead")
+
+
+def test_approved_lead_stays_watched_after_a_fleet_change(lead):
+    token = lead.authorize()
+    register = lead.job.registration
+    for _ in range(2):
+        first, latest = lead.pin, lead.edit()
+        # The lead waits for the activation. Other roles never depended on it.
+        assert register(latest, lead.binding) is None
+        assert register(first, lead.binding, retained=True) is None
+        assert register(latest, BINDING) == token
+        lead.activate(latest)
+        for role in (lead.binding, BINDING):
+            assert register(latest, role) == token
+            assert register(first, role, retained=True) == token
+            assert register(first, role) is None
+
+
+def test_lead_needs_the_active_roster_and_the_approved_scope(lead):
+    token = lead.authorize()
+    register, first = lead.job.registration, lead.pin
+    latest = lead.edit()
+    lead.activate(latest, roster="c" * 64)
+    assert register(latest, lead.binding) is None
+    assert register(first, lead.binding, retained=True) is None
+    lead.activate(latest)
+    assert register(latest, lead.binding) == token
+    lead.delivery(codex="auto-review", claude="auto", extra="write")
+    wider = lead.project.current()
+    lead.activate(wider)
+    assert register(wider, lead.binding) is None and register(wider, BINDING) is None
+    assert register(first, lead.binding, retained=True) == token
+
+
+def test_running_lead_work_is_followed_under_the_next_fleet(lead, monkeypatch):
+    lead.authorize()
+    monkeypatch.setattr(delivery, "BINDING", lead.binding)
+    fixture = watches.enrolled.__wrapped__
+    monkeypatch.setattr(watches, "authorize", lambda installed: None)
+    for client in fixture((lead.job, lead.pin)):
+        client.start()
+        latest = lead.edit()
+        lead.activate(latest)
+        state = delivery.d._read_state(client.project, delivery.GOAL, observe=True)
+        seat, info = dict(client.a["seat"]), dict(client.a["info"])
+        client.a["info"]["Status"] = client.a["seat"]["status"] = "running"
+        assert lead.job.tick() == [{"goal_id": delivery.GOAL, "status": "accepted"}]
+        # A new route still needs the fleet that is active now.
+        client.a["seat"].update(seat)
+        client.a["info"].update(info)
+        assert lead.job.tick()[0]["status"] == "held"
+        assert client.calls.count("switch") == 0 and not client.sent
+        assert delivery.d._read_state(client.project, delivery.GOAL, observe=True) == state
+
+
+@pytest.mark.parametrize("installed", ["tracked", "local"], indirect=True)
+@pytest.mark.parametrize("witnessed", ["HANDOFF", "CHECKPOINT"], indirect=True)
+def test_running_work_keeps_its_accounts_after_a_host_change(installed, witnessed):
+    job, _ = installed
+    watches.lose_owner(witnessed)
+    kept = witnessed.host.read_bytes()
+    witnessed.host.write_bytes(kept + b"\n# another account\n")
+    assert witnessed.deliver(observe=True)["status"] == "checkpoint"
+    job.tick()
+    job.tick()
+    assert witnessed.calls.count("switch") + len(witnessed.sent) == 1
+    copies = list((Path.home() / ".local/state/kontor/guidance/hosts").glob("*/*"))
+    assert [copy.read_bytes() for copy in copies] == [kept]
+    assert not copies[0].stat().st_mode & 0o277
+    (request,) = apply._open_jobs(witnessed.project)
+    assert request["goal_id"] == delivery.GOAL and Path(request["host"]).samefile(copies[0])
+
+
+def test_changed_host_copy_or_another_host_file_never_matches(installed, witnessed, tmp_path):
+    job, _ = installed
+    watches.lose_owner(witnessed)
+    other = tmp_path / "other-host.yml"
+    other.write_bytes(witnessed.host.read_bytes() + b"\n# someone else's accounts\n")
+    with patch.object(witnessed, "host", other), pytest.raises(ValueError):
+        witnessed.deliver(observe=True)
+    (copy,) = (Path.home() / ".local/state/kontor/guidance/hosts").glob("*/*")
+    copy.chmod(0o600)
+    copy.write_bytes(copy.read_bytes() + b"\n# changed\n")
+    assert job.tick()[0]["status"] == "held"
+    assert not witnessed.sent and "switch" not in witnessed.calls

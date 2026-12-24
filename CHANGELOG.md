@@ -71,6 +71,12 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - The `governed` entries project into the operational domain's
     `role_prompts` for kontord (ASMA-9561).
 
+- `python3 -m kontor_fleet --config-dir "$CONFIG" apply` activates an edited
+  private fleet with one command. It checks the files, lists every role whose
+  models change, asks for a yes, and puts the previous fleet and accounts back
+  when a later check fails. It also updates the service's own copy and restarts
+  the service only when accounts changed (ASMA-9773).
+
 ### Changed
 
 - Kontor's smallest text is 12 px, always on a 16 px line. Every button, select
@@ -95,6 +101,11 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- A watcher keeps its permission for a lead role when the fleet changes. Before,
+  every activation ended it, although the role's roster and scope were the same
+  (ASMA-9773).
+- Watched work keeps the exact host file it started with. Before, an edit of
+  `host.yml` put every running job on hold (ASMA-9773).
 - A tooltip opens again when the pointer returns to a button that was just
   clicked (ASMA-9757).
 - On Windows, the Paseo plugin reads the selected config folder and its session
