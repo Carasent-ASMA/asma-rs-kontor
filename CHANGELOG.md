@@ -78,6 +78,10 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   refreshes the generated alias; zsh runs `compinit` itself only when `compdef`
   is missing. It needs no daemon, credential or state root, and MCP neither
   lists nor runs it.
+- When every account of a chat's vendor is used up, Kontor can move the same
+  chat to the next vendor you listed under **More → Settings → When a vendor
+  runs out**. No new chat opens. The list starts empty, which keeps the move
+  off (ASMA-9780).
 - Configurable Kontor sessions: `packs/session-prompts.yml` defines the Paseo
   plugin's LSA and TPM role cards, handoff and bootstrap messages, per-launch
   switches, the desk-chat fleet seat and the New lead default.
@@ -103,6 +107,8 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Kontor's worker continuation accepts ZeroSub 1.46.0 and every later 1.x
+  release. Before, it accepted only 1.46.0 (ASMA-9780).
 - Kontor's smallest text is 12 px, always on a 16 px line. Every button, select
   and single-line field is 40 px high for a mouse and a finger; phone controls
   were 44 px (ASMA-9757).

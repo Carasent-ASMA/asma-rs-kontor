@@ -1903,7 +1903,11 @@ class NativeHandoff(unittest.TestCase):
             return d.continuation.native_switch(attempt, place, "Task", record, "plan")
 
         self.assertIn("pool", plan())
-        for revision in ("1.35.0", "1.34.0"):
+        for revision in ("1.46.3", "1.100.0"):
+            with self.subTest(revision=revision), patch.dict(install, currentRevision=revision):
+                save()
+                self.assertIn("pool", plan())
+        for revision in ("1.35.0", "1.45.9", "1.47.0-beta.1", "2.0.0", None):
             with self.subTest(revision=revision), patch.dict(install, currentRevision=revision):
                 save()
                 with self.assertRaises(ValueError):
@@ -2213,8 +2217,8 @@ class NativeHandoff(unittest.TestCase):
             finally:
                 del pool["accounts"][-len(extras):]
             for target, field, value in [
-                (install, "currentRevision", "1.35.0"),
-                (install, "currentRevision", "1.34.0"),
+                (install, "currentRevision", "1.45.9"),
+                (install, "currentRevision", "2.0.0"),
                 (plugin, "status", "disabled"),
                 (pool, "version", 2),
                 (pool, "autoSwitch", False),

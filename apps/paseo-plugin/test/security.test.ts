@@ -202,8 +202,8 @@ describe("kontord status probe", () => {
     expect(entry).toContain("const stopCatalog = contributeWorkCatalog(server);");
     expect(entry).toContain("const stopHooks = floor.enabled ? contribute(server) : () => {};");
     expect(entry).toContain("const stopPlacement = contributePlacement(server, floor.enabled);");
-    expect(entry).toContain("const stopSwitch = contributeSessionSwitch(server, sessionConfig);");
-    expect(entry).toContain("return () => { stopChatTitles(); stopSwitch(); stopSources(); stopStatus(); stopCatalog(); stopHooks(); stopPlacement(); stopPinnedPermissions(); stopCapacity(); stopHostMonitor(); stopGoalOperations(); };");
+    expect(entry).toContain("const sessionSwitch = contributeSessionSwitch(server, sessionConfig);");
+    expect(entry).toContain("return () => { stopChatTitles(); stopLimitSwitch(); sessionSwitch.stop(); stopSources(); stopStatus(); stopCatalog(); stopHooks(); stopPlacement(); stopPinnedPermissions(); stopCapacity(); stopHostMonitor(); stopGoalOperations(); };");
   });
 });
 

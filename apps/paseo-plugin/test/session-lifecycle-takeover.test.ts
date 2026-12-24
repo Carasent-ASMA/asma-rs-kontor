@@ -3053,7 +3053,7 @@ describe("created and promoted lead refresh under supported takeover", () => {
     expect(await promotion.promote({ requestId: randomUUID(), agentId: source.id, epic: "ASMA-100" })).toMatchObject({ state: "promoted" });
     if (variation === "provider-switch") {
       const handle = vi.fn();
-      const stop = contributeSessionSwitch({ handle } as unknown as PluginServerContext, { paseoHost: "fixture" }, async () => ({ createHostClient: () => ({
+      const { stop } = contributeSessionSwitch({ handle } as unknown as PluginServerContext, { paseoHost: "fixture" }, async () => ({ createHostClient: () => ({
         connect: async () => {}, close: async () => {},
         getLastServerInfoMessage: () => ({ serverId: "fixture-host", features: { providerSwitching: true } }),
         switchAgentProvider: async (id: string, options: { provider: string; model?: string | null; modeId?: string | null; thinkingOptionId?: string | null }) => {
