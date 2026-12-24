@@ -58,8 +58,8 @@ describe("Settings page draft callbacks", () => {
     const screen = mount();
     screen.click("Plain list");
     expect(screen.action("Role")).toBeUndefined();
-    screen.click("Tree view"); screen.click("Role"); screen.click("Plain list");
-    screen.click("Tree view"); expect(screen.action("Role").props.selected).toBe(true);
+    screen.click("Grouped view"); screen.click("Role"); screen.click("Plain list");
+    screen.click("Grouped view"); expect(screen.action("Role").props.selected).toBe(true);
     screen.click("Discard draft"); screen.click("Edit presentation"); screen.click("Plain list");
     screen.publish({ ...screen.saved().values, grouping: "role", appearance: "dark" });
     screen.click("Reapply local changes to latest saved values");
@@ -82,7 +82,7 @@ describe("Settings page draft callbacks", () => {
   });
   it("rejects an opening revision after a remote publication, retains the draft and explicitly reapplies onto the new revision", async () => {
     const screen = mount();
-    screen.clear("Display workstream", "Local review desk"); screen.click("Tree view"); screen.click("Role");
+    screen.clear("Display workstream", "Local review desk"); screen.click("Grouped view"); screen.click("Role");
     expect(screen.text()).toContain("Editing revision rev-a");
     const remote: OrganizationSettings = { ...screen.saved().values, appearance: "dark", favorites: ["remote-session"], expandedGroups: { "remote-group": true }, siblingOrder: { "remote-parent": ["second", "first"] }, planAssociations: { "remote-session": ["remote-plan"] }, displayMappings: { "session:native": { workstream: "Adam", epic: "ASMA-2" }, "workspace:other": { workstream: "Remote QA", epic: "ASMA-3" } } };
     // Rerender the actual page with B while its existing hook slots retain the local A draft.

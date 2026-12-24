@@ -20,6 +20,10 @@ import { VendorMark, vendorName } from "./vendor-mark";
 export const ROW_TITLE = { fontSize: 13, lineHeight: 16 };
 const SMALL = { fontSize: 12, lineHeight: 16 };
 const TARGET = 44;
+/** Room above and below every session row, inside its fill. */
+const ROW_PADDING = 4;
+/** The line under a session row: the top-level groups' own separator. */
+export const rowSeparator = (colors: Colors) => ({ borderBottomWidth: 1, borderColor: colors.border });
 /** The leading state icon and the space it stands in. */
 const STATE_ICON = 18, STATE_SPACE = 32;
 
@@ -66,9 +70,10 @@ export const rowTimes = (entry: DirectoryEntry, opened: number | null, clock: Cl
 /**
  * One session in three lines: state, title, opened age and the trailing control; the origin; the model and the
  * session's token totals. The same row serves the switcher, Kontor's flat list and tree, and the session pickers.
+ * `separated` draws the line under a row that another one follows, in the groups' own separator style.
  * Holding the row enters selection. The leading state icon is part of the row, not a control of its own.
  */
-export function DenseSessionRow({ entry, colors, clock, opened, originTime, current = false, highlighted = false, totals, note = null, spokenDetail = null, mode = { kind: "open" }, onPress, onSelectStart, testID }: {
+export function DenseSessionRow({ entry, colors, clock, opened, originTime, current = false, highlighted = false, totals, note = null, spokenDetail = null, mode = { kind: "open" }, separated = false, onPress, onSelectStart, testID }: {
   entry: DirectoryEntry; colors: Colors; clock: Clock;
   /** This device's Last visited time for the session; null when it has none. */
   opened: number | null;
@@ -85,6 +90,8 @@ export function DenseSessionRow({ entry, colors, clock, opened, originTime, curr
   /** Spoken after the row's own label, such as the exact native ID and status. */
   spokenDetail?: string | null;
   mode?: DenseRowMode;
+  /** A list row with another session under it; `sessionSeparated` decides it in the groups. */
+  separated?: boolean;
   onPress(): void;
   onSelectStart?(): void;
   testID?: string;
@@ -119,6 +126,7 @@ export function DenseSessionRow({ entry, colors, clock, opened, originTime, curr
   const marked = current || highlighted;
   // One fill for the whole row: the open session, a chosen row and the row under the mouse. Only the open one has the bar.
   return <View ref={row} testID={testID ?? `session-row-${entry.id}`} style={{ flexDirection: "row", alignItems: "flex-start", borderRadius: 0,
+    paddingVertical: ROW_PADDING, ...(separated ? rowSeparator(colors) : {}),
     backgroundColor: marked || choice || (hovered && !unavailable) ? colors.surface2 : undefined }}>
     <Pressable testID="session-row-body" role={mode.kind === "open" ? "button" : mode.kind === "select" ? "checkbox" : "radio"}
       accessibilityLabel={spoken} aria-checked={choice ?? undefined} aria-disabled={unavailable ? true : undefined}

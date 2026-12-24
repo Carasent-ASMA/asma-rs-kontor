@@ -78,7 +78,7 @@ const ROW_ANCHOR_TOLERANCE = 4;
 const EDGE = 1;
 /** The screen's declared wait after the reader's last scroll before it holds a place again. */
 const SCROLL_SETTLE_MS = 150;
-// Tree view is one toggle: off is the plain list, on is the tree.
+// Grouped view is one toggle: off is the plain list, on is the tree.
 async function treeView(page, on) {
   const toggle = page.getByTestId('sessions-tree-view');
   if ((await toggle.getAttribute('aria-pressed')) !== String(on)) await toggle.click();
@@ -247,7 +247,7 @@ async function gesture(page, trace, phase, compact, cdp, distance) {
 
 /**
  * Deliberate navigation keeps its own placement: a peek shows its session, Back from it returns to the
- * results offset, and Tree view opens at its remembered tree offset (0 here). Back returns
+ * results offset, and Grouped view opens at its remembered tree offset (0 here). Back returns
  * focus to the session's actions button, which scrolls that button into view: within the row, toward it. A state
  * change from the Filters page scrolls nothing itself; where it leaves the list is recorded, not asserted.
  */
@@ -271,7 +271,7 @@ async function deliberate(page, compact, name) {
   await treeView(page, true);
   await settle(page);
   const grouped = await metrics(page);
-  assert.equal(grouped.offset, 0, `${name}: Tree view opens at its remembered tree offset`);
+  assert.equal(grouped.offset, 0, `${name}: Grouped view opens at its remembered tree offset`);
   return { middle: middle.offset, back: back.offset, filter, grouped: grouped.offset };
 }
 

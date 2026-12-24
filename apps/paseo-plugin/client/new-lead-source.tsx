@@ -149,10 +149,10 @@ export function LeadSourcePicker({ colors, compact, sources, opened, selected, h
       onScroll={(event) => { shown.current.y = event.nativeEvent.contentOffset.y; }}
       onLayout={(event) => { shown.current.height = event.nativeEvent.layout.height; reveal(); }} style={fixed ? { flexGrow: 1, flexShrink: 1, flexBasis: 0, minHeight: 0 } : { flexGrow: 0, flexShrink: 1 }}>
       {scrolled ? <Text accessibilityRole="header" numberOfLines={1} style={{ ...heading, marginBottom: 4 }}>Choose source session</Text> : null}
-      <View role="radiogroup" accessibilityLabel="Source session" onLayout={(event) => { top.current = event.nativeEvent.layout.y; reveal(); }} style={{ gap: 1 }}>
-        {rows.length ? rows.map((row) => <View key={row.id} onLayout={(event) => { places.current.set(row.id, event.nativeEvent.layout); if (row.id === pick) reveal(); }}>
+      <View role="radiogroup" accessibilityLabel="Source session" onLayout={(event) => { top.current = event.nativeEvent.layout.y; reveal(); }} >
+        {rows.length ? rows.map((row, index) => <View key={row.id} onLayout={(event) => { places.current.set(row.id, event.nativeEvent.layout); if (row.id === pick) reveal(); }}>
           <DenseSessionRow testID={`kontor-lead-source-${row.id}`} entry={row} colors={colors} clock={clock}
-            opened={opened?.get(row.id) ?? null} mode={{ kind: "pick", selected: row.id === pick }} onPress={() => setPick(row.id)} />
+            opened={opened?.get(row.id) ?? null} mode={{ kind: "pick", selected: row.id === pick }} separated={index < rows.length - 1} onPress={() => setPick(row.id)} />
           {tight && row.id === pick ? <View style={{ marginTop: 4, borderRadius: 6, backgroundColor: colors.surface2 }}>{details}</View> : null}
         </View>)
           : <Text style={muted}>{query.trim() ? `No session matches “${query.trim()}”.` : "No session to bring context from."}</Text>}

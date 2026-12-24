@@ -1210,7 +1210,7 @@ describe("SessionsScreen toolbar events", () => {
     expect(save).toHaveBeenLastCalledWith({ expandedGroups: { [epic.group.key]: true } });
   });
 
-  it("lists sessions plainly until Tree view is turned on, and again once it is off", () => {
+  it("lists sessions plainly until Grouped view is turned on, and again once it is off", () => {
     patchSessionView("host-a", { query: "" });
     renderScreen();
     const kinds = () => [...new Set(listRows().map((row) => row.kind))];

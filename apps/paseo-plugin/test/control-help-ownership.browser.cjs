@@ -7,7 +7,7 @@ const origin = process.env.PREVIEW_ORIGIN, output = process.env.EVIDENCE_DIR;
 assert.ok(origin && output, 'Supply the isolated fixture origin and evidence directory');
 fs.mkdirSync(output, { recursive: true });
 const report = { cases: [], nativeDeviceAndScreenReaderAcceptance: 'unverified' };
-// Tree view is one toggle: off is the plain list, on is the tree.
+// Grouped view is one toggle: off is the plain list, on is the tree.
 async function treeView(page, on) {
   const toggle = page.getByTestId('sessions-tree-view');
   if ((await toggle.getAttribute('aria-pressed')) !== String(on)) await toggle.click();
@@ -82,8 +82,8 @@ async function check(browser, theme, source, next, title, mode = 'focus') {
     for (const theme of ['light', 'dark']) {
       // A row's help now comes from its state icon, and the toolbar's actions entry stands where the Select toggle did.
       await check(browser, theme, 'session-row-state', 'session-actions-toolbar', 'Actions for the sessions shown');
-      await check(browser, theme, 'sessions-notices-button', 'sessions-tree-view', 'Tree view.');
-      await check(browser, theme, 'session-row-state', 'sessions-tree-view', 'Tree view.');
+      await check(browser, theme, 'sessions-notices-button', 'sessions-tree-view', 'Grouped view.');
+      await check(browser, theme, 'session-row-state', 'sessions-tree-view', 'Grouped view.');
       await check(browser, theme, 'session-row-state', 'session-actions-toolbar', 'Actions for the sessions shown', 'hover');
     }
   } finally { await browser.close(); fs.writeFileSync(path.join(output, 'ownership-report.json'), JSON.stringify(report, null, 2) + '\n'); }

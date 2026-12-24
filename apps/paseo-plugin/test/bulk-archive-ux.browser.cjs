@@ -83,7 +83,7 @@ const row = (page, id) => page.getByTestId(`sessions-row-${id}`).getByTestId('se
 const calls = page => page.evaluate(() => window.rpcCalls);
 const footerOrder = async (page, left, right) => { const [a, b] = [await page.getByTestId(left).boundingBox(), await page.getByTestId(right).boundingBox()]; return a.x + a.width <= b.x && Math.abs(a.y - b.y) < 2; };
 
-// Tree view is one toggle: off is the plain list, on is the tree.
+// Grouped view is one toggle: off is the plain list, on is the tree.
 async function treeView(page, on) {
   const toggle = page.getByTestId('sessions-tree-view');
   if ((await toggle.getAttribute('aria-pressed')) !== String(on)) await toggle.click();

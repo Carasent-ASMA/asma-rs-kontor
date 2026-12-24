@@ -109,11 +109,11 @@ import { useSessionDirectory } from "./use-session-directory";
 import { DEFAULT_ORGANIZATION_SETTINGS, type OrganizationSettings } from "../shared/organization";
 import type { useOrganizationSettings } from "./use-organization-settings";
 import { allGroupKeys, buildOrganizationTree, declaredScope, defaultGroupExpanded, deriveDeskScopes, epicDetail, filterOrganizationTree, flattenOrganizationTree, inEpicScope, matchesScope, nativeDesk, NO_ROLE_KEY, organizationScope, organizationGroupRank, organizationWorkspaceCount, OTHER_WORKSTREAM, ROLE_ROOT_KEY, scopeKeepsGroup, sessionEpic, sessionRole, sessionState, STATE_LABELS, titleRoleCode, UNASSIGNED_EPIC, visibleSessions, workstreamRank, type OrganizationGroup, type OrganizationRow, type OrganizationWorkspace, type OrganizationProject, type RoleSource } from "./session-organization";
-import { rowKey, siblingKeys, reorderSavedSiblingOrder } from "./organization-order";
+import { rowKey, sessionSeparated, siblingKeys, reorderSavedSiblingOrder } from "./organization-order";
 import { OrganizationRowView, stateColor as sessionStateColor } from "./organization-row";
 import { SessionPulseContext, SessionStatusIcon } from "./session-state-marker";
 import { CompactRetirementNotice, compactRetirementNotice, sessionRowDetails } from "./session-compact-content";
-import { DenseSessionRow, type DenseRowMode } from "./dense-session-row";
+import { DenseSessionRow, rowSeparator, type DenseRowMode } from "./dense-session-row";
 import { sessionWork, totalsDetail } from "./session-row-format";
 import { copySessionId, SessionActionsMenu, type SessionAction } from "./session-actions-menu";
 import { AnchoredMenu, MenuItem } from "./anchored-menu";
@@ -2195,7 +2195,9 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
   const sort: SessionSort = view.sort ?? "current";
   const sortDirection: SortDirection = view.sortDirection ?? defaultSortDirection(sort);
   // An explicit sort orders sessions within each group and the flat results; it never moves a group.
-  const leafOrder = useMemo(() => explicitLeafOrder(scoped, sort, sortDirection), [scoped, sort, sortDirection]);
+  // Without one, Recent keeps its own order inside each group: most recently opened first.
+  const leafOrder = useMemo(() => explicitLeafOrder(scoped, sort, sortDirection)
+    ?? (view.status === "recent" ? new Map(recentIds.map((id, index) => [id, index])) : undefined), [scoped, sort, sortDirection, view.status, recentIds]);
   const tree = useMemo(() => relateSplitProjects(buildOrganizationTree({ entries: scoped, ...preferences, displayMappings: mappings, grouping, workspaces: scopedWorkspaces, projects: scopedProjects, leafOrder, byWorkstream: streams !== null, labelsComplete: state.labelsComplete === true }), projectRoots), [scoped, preferences, mappings, grouping, scopedWorkspaces, scopedProjects, projectRoots, leafOrder, streams, state.labelsComplete]);
   const flatTree = useMemo(() => buildOrganizationTree({ entries: scoped, ...preferences, displayMappings: mappings, grouping: "flat" }), [scoped, preferences, mappings]);
   const tokens = useMemo(() => view.query.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean), [view.query]);
@@ -3081,7 +3083,7 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
   };
   // Flat results and tree sessions share the dense row. Its menu holds favorites, the exact ID, Details, Show in tree
   // (results only), Select sessions and Archive; while selecting, the row is its own checkbox.
-  const sessionListRow = (entry: DirectoryEntry, result: boolean) => {
+  const sessionListRow = (entry: DirectoryEntry, result: boolean, separated: boolean) => {
     const id = entry.id, active = entry.archivedAt === null, selected = bulkSelection.selected.includes(id), starred = favorites.includes(id);
     const role = !result && grouping === "role" && !labelsUnavailable ? roleRowContext(entry, mappings) : null;
     const projection = retirement?.projections.get(id) ?? null;
@@ -3109,9 +3111,8 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
       : { kind: "open", actions: <SessionActionsMenu ref={(node) => { detailsButtonRef(id, node); treeButtonRef(id, node); }} entry={entry} colors={colors} actions={actions} /> };
     const feedback = outcome ?? recovery.items.find((item) => item.ref.agentId === id)?.row ?? undefined;
     const refreshable = !!outcome && (unresolvedArchive(outcome) || !!outcome.reconcileReviewId);
-    // The 2 points between sessions sit above each row, and the lines under it render only when they say something:
-    // an empty strip under a row would hold that session as the first in view while the reader sees the next one.
-    return <View testID={result ? `sessions-result-${id}` : undefined} style={{ paddingTop: 2, gap: 2 }}>
+    // The separator closes the whole item, after the lines under the row, which render only when they say something.
+    return <View testID={result ? `sessions-result-${id}` : undefined} style={{ gap: 2, ...(separated ? rowSeparator(colors) : {}) }}>
       <DenseSessionRow testID={`sessions-row-${id}`} entry={entry} colors={colors} clock={rowClock} opened={opened.get(id) ?? null} highlighted={highlighted} totals={rowTotals.get(id) ?? null}
         note={note} spokenDetail={[extras.spoken, retirementLabel, highlighted ? "Shown from search results" : null].filter(Boolean).join(". ")}
         mode={mode} onPress={() => openOrSelect(entry)} onSelectStart={active ? () => selectForArchive(entry) : undefined} />
@@ -3444,8 +3445,7 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
       {(!includeArchived || lifecycle.batch) && !bulkSelection.selecting ? <SessionActionsMenu ref={bulkToggleRef} entry={TOOLBAR_SUBJECT} colors={colors} actions={[{ key: "select", label: "Select sessions", icon: "SquareCheck",
         unavailable: !canStart ? "Selection waits for the host and any running archive." : bulkOpen ? "The archive review is open." : includeArchived ? "Archived sessions are not selected for archive." : null,
         perform: bulkSelection.start }]} /> : null}
-      <SessionLayoutControl value={view.status === "recent" ? "flat" : sessionLayout} colors={colors} onChange={chooseLayout}
-        disabled={view.status === "recent" ? "Tree view is not available in Recent, which is always one list." : undefined} />
+      <SessionLayoutControl value={sessionLayout} colors={colors} onChange={chooseLayout} />
       {compact ? noticesTrigger(allNotices, noticesHide) : null}
     </View>
   </View>;
@@ -3578,8 +3578,8 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
         scrollEventThrottle={16}
         contentContainerStyle={rows.length === 0 ? { flexGrow: 1, ...scrollSlack } : { paddingBottom: 16, ...scrollSlack }}
         ListHeaderComponent={listHeader === null ? null : <View onLayout={rowLayout.onHeaderLayout}>{listHeader}</View>}
-        renderItem={({ item }) => {
-          const row = item.kind === "result" || item.kind === "session" ? sessionListRow(item.entry, item.kind === "result") : null;
+        renderItem={({ item, index }) => {
+          const row = item.kind === "result" || item.kind === "session" ? sessionListRow(item.entry, item.kind === "result", sessionSeparated(rows[index + 1])) : null;
           const pulseRow = <SessionPulseContext.Provider value={{ live: state.live, visible: Platform.OS === "web" || pulseRows.has(listRowKey(item)) }}>{row}</SessionPulseContext.Provider>;
           if (item.kind === "result") return pulseRow;
           const key = listRowKey(item);

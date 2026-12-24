@@ -12,7 +12,7 @@ let browser;
 const primary = page => page.getByTestId('sessions-applied-filters');
 // The toolbar's actions entry holds Select sessions where the Select toggle stood.
 const ACTIONS = 'session-actions-toolbar', ACTIONS_HELP = 'Actions for the sessions shown';
-// Tree view is one toggle: off is the plain list, on is the tree.
+// Grouped view is one toggle: off is the plain list, on is the tree.
 async function treeView(page, on) {
   const toggle = page.getByTestId('sessions-tree-view');
   if ((await toggle.getAttribute('aria-pressed')) !== String(on)) await toggle.click();
@@ -83,10 +83,10 @@ async function touchHelp(page, context) {
   assert.equal(await page.getByTestId(ACTIONS).count(), 0, 'normal tap opens the actions once; Select sessions puts the selection header in its place');
   await page.getByTestId('selection-done').tap();
   await page.getByTestId(ACTIONS).waitFor();
-  await hold(page, context, 'sessions-tree-view', 'Tree view is on.');
+  await hold(page, context, 'sessions-tree-view', 'Grouped view is on.');
   await page.keyboard.press('Escape');
   await page.getByTestId('sessions-tree-view').tap();
-  await hold(page, context, 'sessions-tree-view', 'Tree view.');
+  await hold(page, context, 'sessions-tree-view', 'Grouped view.');
   await page.keyboard.press('Escape');
   await page.getByTestId('sessions-tree-view').tap();
   await hold(page, context, 'sessions-notices-button', 'Notices.');
@@ -133,7 +133,7 @@ async function check(width, height, theme, largeText = false, source = 'live') {
     if (source === 'stale') assert.match(await page.getByTestId('sessions-quick-all').getAttribute('aria-label'), /retained read/);
     assert.equal(await page.getByTestId('sessions-tree-view').getAttribute('aria-pressed'), 'false', 'the plain list is the default');
     await treeView(page, true);
-    assert.equal(await page.getByTestId('sessions-tree-view').getAttribute('aria-pressed'), 'true', 'tree view pressed state');
+    assert.equal(await page.getByTestId('sessions-tree-view').getAttribute('aria-pressed'), 'true', 'Grouped view pressed state');
     await treeView(page, false);
     assert.equal(await primary(page).innerText(), initial, 'layout preserves the matching count');
     // Rows carry whole-session totals; the latest provider report keeps its NB-locale counts in Details.
@@ -170,7 +170,7 @@ async function check(width, height, theme, largeText = false, source = 'live') {
     await page.getByTestId('sessions-tree-view').focus();
     for (const [key, pressed] of [['Space', 'true'], ['Enter', 'false'], ['Space', 'true']]) {
       await page.keyboard.press(key);
-      assert.equal(await page.getByTestId('sessions-tree-view').getAttribute('aria-pressed'), pressed, `${key} toggles tree view`);
+      assert.equal(await page.getByTestId('sessions-tree-view').getAttribute('aria-pressed'), pressed, `${key} toggles Grouped view`);
     }
     await page.keyboard.press('Escape');
     if (!largeText && source === 'live') await touchHelp(page, context);
@@ -198,7 +198,7 @@ async function check(width, height, theme, largeText = false, source = 'live') {
     assert.deepEqual(errors, []);
     await page.screenshot({ path: path.join(output, `${name}.png`) });
     if (!largeText && source === 'live') {
-      await hold(page, context, 'sessions-tree-view', 'Tree view is on.');
+      await hold(page, context, 'sessions-tree-view', 'Grouped view is on.');
       await page.evaluate(() => window.leaveSessions());
       await page.getByRole('tooltip').waitFor({ state: 'detached' });
       assert.ok((await page.locator('body').innerText()).includes('Fixture next page'), 'control unmount removes held help');
@@ -223,7 +223,7 @@ async function desktop(theme) {
     const hide = page.getByRole('button', { name: 'Hide notices', exact: true });
     if (await hide.isVisible()) await hide.click();
     const before = await toolbarState(page);
-    for (const [id, title] of [[ACTIONS, ACTIONS_HELP], ['sessions-tree-view', 'Tree view.'], ['sessions-notices-button', 'Notices.']]) {
+    for (const [id, title] of [[ACTIONS, ACTIONS_HELP], ['sessions-tree-view', 'Grouped view.'], ['sessions-notices-button', 'Notices.']]) {
       const target = page.getByTestId(id);
       await target.hover();
       const tip = page.getByRole('tooltip');
