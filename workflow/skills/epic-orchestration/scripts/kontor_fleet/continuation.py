@@ -1747,22 +1747,22 @@ def checkpoint(fields: dict, row: dict) -> bool:
     return _requested(fields, row, "KONTOR_CHECKPOINT") or _requested(fields, row, "KONTOR_HANDOFF")
 
 
+_CLAUDE_LIMIT_END = r"(?=\s*(?:·|\.|\r?\n|$))"
 _CLAUDE_LIMITS = tuple(
     re.compile(pattern, re.I)
     for pattern in (
         r"^You['’]ve hit your (?:5-hour |session |weekly |Opus |Sonnet |Fable )?limit"
-        r"(?=\s*(?:·|\.|$))",
+        + _CLAUDE_LIMIT_END,
         r"^You['’]ve reached your (?:Fable|Opus|Sonnet|Haiku)(?: [\w.]{1,10})? limit"
-        r"(?=\s*(?:·|\.|$))",
-        r"^Claude AI usage limit reached\|\d{9,}(?=\s*(?:·|\.|$))",
+        + _CLAUDE_LIMIT_END,
+        r"^Claude AI usage limit reached\|\d{9,}" + _CLAUDE_LIMIT_END,
         r"^You['’]ve hit your (?:usage limit|usage credit limit|team['’]s shared budget|"
         r"(?:monthly|individual) spend limit|individual usage limit|"
-        r"(?:org|channel)['’]s monthly (?:usage|spend) limit)(?=\s*(?:·|\.|$))",
-        r"^You['’]ve hit your monthly spend limit(?=[ \t]*(?:·|\.|\r?\n|$))",
-        r"^You['’]re out of (?:usage credits|extra usage)(?=\s*(?:·|\.|$))",
+        r"(?:org|channel)['’]s monthly (?:usage|spend) limit)" + _CLAUDE_LIMIT_END,
+        r"^You['’]re out of (?:usage credits|extra usage)" + _CLAUDE_LIMIT_END,
         r"^Your org is out of usage\s*·",
         r"^(?:API Error: )?Request rejected \(429\)\s*·\s*This request would exceed "
-        r"your account['’]s monthly spend limit(?=\s*(?:·|\.|\r?\n|$))",
+        r"your account['’]s monthly spend limit" + _CLAUDE_LIMIT_END,
         r"^Your seat type doesn['’]t include (?:usage credits|extra usage|usage)\b",
         r"^Your usage allocation has been disabled by your admin",
         r"^Your group['’]s usage limit is set to \$0",

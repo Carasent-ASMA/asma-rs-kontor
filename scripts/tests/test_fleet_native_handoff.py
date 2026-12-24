@@ -244,6 +244,10 @@ class QuotaNotices(unittest.TestCase):
             "API Error: Request rejected (429) · This request would exceed your "
             "account's monthly spend limit",
             "You've hit your monthly spend limit\nRun /usage-credits to continue.",
+            "You've hit your org's monthly usage limit\nAsk your admin",
+            "You've hit your org's monthly spend limit\nAsk your admin",
+            "You've hit your usage limit\nresets 6pm",
+            "You've hit your weekly limit\nresets 6pm",
         )
         for text in claude_texts:
             for status, prefix in (("idle", ""), ("error", "[System Error] ")):
@@ -289,6 +293,7 @@ class QuotaNotices(unittest.TestCase):
             "API Error: Request rejected (429) · This request would exceed your "
             "account's monthly spend limit line in this file.",
             "You've hit your monthly spend limit line in this file.",
+            "I saw the text: You've hit your monthly spend limit\nand fixed it",
         ):
             with self.subTest(text=text):
                 self.assertFalse(
