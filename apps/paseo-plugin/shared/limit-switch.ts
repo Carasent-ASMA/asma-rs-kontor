@@ -17,6 +17,12 @@ export type LimitSwitchSettings = z.infer<typeof limitSwitchSettingsSchema>;
 
 export const limitSwitchSettings = defineSettings({ id: "limit-switch", scope: "host", version: 1, schema: limitSwitchSettingsSchema });
 
+/** Paseo's order from strictest to loosest. */
+const LEVELS = ["planning", "safe", "moderate", "dangerous"];
+/** Where Paseo ranks a mode, or -1 when it says nothing about it: such a mode never receives a moved chat. */
+export const permissionLevel = (provider: { readonly modes: readonly { readonly id: string; readonly colorTier?: string | null }[] } | undefined, mode: string | null): number =>
+  LEVELS.indexOf(provider?.modes.find((entry) => entry.id === mode)?.colorTier ?? "");
+
 /** The note Kontor leaves in a chat it could not move. A chat that moved shows Paseo's own switch line instead. */
 export const limitNoteKind = "kontor-limit-note";
 export const limitNote = z.object({ message: z.string().min(1).max(1000) }).strict();

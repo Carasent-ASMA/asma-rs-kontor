@@ -23,9 +23,9 @@ const zerosubRow = (patch: Record<string, unknown> = {}): Entry => ({ timestamp:
 const stops: (() => void)[] = [];
 afterEach(() => { for (const stop of stops.splice(0)) stop(); });
 
-function fixture({ next = NEXT, ready = new Set(["codex", "claude"]) as ReadonlySet<string> | null, provider: from = "claude", mode = "auto", labels = {} as Record<string, string>, options = {} as Record<string, unknown> } = {}) {
+function fixture({ next = NEXT, ready = new Set(["codex", "claude"]) as ReadonlySet<string> | null, provider: from = "claude", mode = "auto", labels = {} as Record<string, string>, options = {} as Record<string, unknown> | null } = {}) {
   const entries: Entry[] = [says("user_message", "Fix the bug"), says("assistant_message", "You've hit your limit · resets 3pm")];
-  const agent = { id: AGENT, provider: from, model: "opus", workspaceId: "wks", currentModeId: mode, labels, options, archivedAt: null as string | null, activeTurn: null as { turnId: string } | null };
+  const agent = { id: AGENT, provider: from, model: "opus", workspaceId: "wks", currentModeId: mode, labels, ...(options ? { options } : {}), archivedAt: null as string | null, activeTurn: null as { turnId: string } | null };
   const appended: Entry["item"][] = [];
   const onWait: (() => void)[] = [];
   let clock = AT;
@@ -190,6 +190,8 @@ describe("contributeLimitSwitch", () => {
     ["Plan mode", { mode: "plan" }, "asks before it runs commands"],
     ["an unknown mode", { mode: "new" }, "asks before it runs commands"],
     ["blocked tools", { options: { disallowedTools: ["Bash"], fast_mode: true } }, "its own vendor settings"],
+    ["plan mode as a setting", { provider: "codex", mode: "full-access", options: { plan_mode: true } }, "its own vendor settings"],
+    ["settings Paseo did not report", { options: null }, "its own vendor settings"],
     ["a read-only sandbox", { provider: "codex", mode: "auto-review", options: { sandbox_mode: "read-only" } }, "its own vendor settings"],
   ])("leaves a chat with %s where it is and says why", async (_name, options, reason) => {
     const f = fixture(options);
@@ -200,9 +202,10 @@ describe("contributeLimitSwitch", () => {
   });
 
   it.each([
-    ["codex", "auto-review", "claude", "auto"], ["codex", "full-access", "claude", "auto"], ["claude", "bypassPermissions", "codex", "auto-review"],
-  ])("moves a %s chat in %s to %s in the listed mode", async (from, mode, to, listed) => {
-    const f = fixture({ provider: from, mode, options: { fast_mode: true } });
+    ["codex", "auto-review", "claude", "auto", { plan_mode: false }], ["codex", "full-access", "claude", "auto", { plan_mode: false, service_tier: "fast" }],
+    ["claude", "bypassPermissions", "codex", "auto-review", { fast_mode: false }],
+  ])("moves a %s chat in %s to %s in the listed mode", async (from, mode, to, listed, options) => {
+    const f = fixture({ provider: from, mode, options });
     f.entries.push(zerosubRow({ family: from }));
     await f.end();
     expect(f.switchSession.mock.calls[0]![0]).toMatchObject({ provider: to, modeId: listed });

@@ -1,8 +1,8 @@
 import type { PaseoApi } from "@getpaseo/client";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
-import { limitNoteKind, limitSwitchSettings, type NextVendor } from "../shared/limit-switch";
-import { createChoiceProblem, createProviders, type CreateProvider } from "../shared/session-create";
+import { limitNoteKind, limitSwitchSettings, permissionLevel, type NextVendor } from "../shared/limit-switch";
+import { createChoiceProblem, createProviders } from "../shared/session-create";
 import { connected, openLocal } from "./capacity-host";
 import { hasKontorLabels } from "./labels";
 import type { SwitchSession } from "./session-switch";
@@ -21,10 +21,8 @@ const ROW_MAX_AGE_MS = 10 * 60_000;
 const RETURN_AFTER_MS = 30 * 60_000;
 /** The modes in which no person is asked before a command runs. In any other mode somebody approves, and the chat stays. */
 const UNATTENDED: Readonly<Record<string, readonly string[]>> = { claude: ["auto", "bypassPermissions"], codex: ["auto-review", "full-access"] };
-/** Vendor settings that restrict nothing. Paseo's switch drops every vendor setting, so a chat with any other one stays. */
-const HARMLESS_SETTINGS: readonly string[] = ["fast_mode"];
-/** Paseo's order from strictest to loosest. */
-const TIERS = ["planning", "safe", "moderate", "dangerous"];
+/** Paseo's switch drops every vendor setting, so a chat may only have ones that restrict nothing: its speed, and plan mode when it is off. */
+const restricts = ([key, value]: [string, unknown]) => key !== "fast_mode" && key !== "service_tier" && !(key === "plan_mode" && value === false);
 
 /**
  * ZeroSub's final answer: every account of this vendor is used up, and it left the chat where it is. Anything else —
@@ -70,8 +68,6 @@ const pause = (ms: number, signal: AbortSignal) => new Promise<void>((resolve) =
   const timer = setTimeout(done, ms);
   signal.addEventListener("abort", done);
 });
-
-const tierOf = (provider: CreateProvider | undefined, modeId: string | null) => TIERS.indexOf(provider?.modes.find((mode) => mode.id === modeId)?.colorTier ?? "");
 
 /** The ZeroSub row this chat stopped on, while it is ZeroSub's latest, only other plugins' notes follow it and Kontor has not answered it yet. */
 function openRow(entries: readonly Entry[], provider: string, now: number): { id: string } | "none" | "unknown" {
@@ -144,25 +140,25 @@ export function contributeLimitSwitch(server: PluginServerContext, switchSession
     rowId: string): Promise<string | null> {
     const modeId = agent.currentModeId ?? agent.runtimeInfo?.modeId ?? null;
     if (!UNATTENDED[agent.provider]?.includes(modeId ?? "")) return "Kontor left this chat here, because it asks before it runs commands. You can move it yourself with Take over.";
-    if (Object.keys(agent.options ?? {}).some((key) => !HARMLESS_SETTINGS.includes(key))) return "Kontor left this chat here, because a move would drop its own vendor settings.";
+    if (!agent.options || Object.entries(agent.options).some(restricts)) return "Kontor left this chat here, because a move would drop its own vendor settings.";
     const self = (await paseo.hosts.list()).self.serverId ?? "";
     // Paseo lists a vendor as loading for a while after it refreshes. One that hangs must not hide the others.
     const vendors = paseo.providers.waitForReady({ timeoutMs: VENDORS_FOR_MS }).catch(() => paseo.providers.snapshot());
     const [entries, snapshot, ready] = await Promise.all([tail(paseo, agent.id), vendors, readyVendors(self)]);
     const providers = createProviders(snapshot), source = providers.find((entry) => entry.id === agent.provider);
     const left = new Set(entries.filter(({ item, timestamp }) => item.type === "provider_switch" && now() - Date.parse(timestamp) < RETURN_AFTER_MS).map(({ item }) => item.fromProvider));
-    const ceiling = tierOf(source, modeId);
+    const ceiling = permissionLevel(source, modeId);
     const skipped: string[] = [];
     for (const choice of await next()) {
       if (choice.provider === agent.provider) continue;
       const target = providers.find((entry) => entry.id === choice.provider), name = VENDORS[choice.provider] ?? target?.label ?? choice.provider;
-      const tier = tierOf(target, choice.mode);
+      const level = permissionLevel(target, choice.mode);
       const why = !target ? "it is not on this host"
         : left.has(choice.provider) ? "this chat left it in the last 30 minutes"
         : !target.available ? "it is not available"
         : choice.provider in VENDORS && !ready ? "ZeroSub did not say whether it has room"
         : choice.provider in VENDORS && !ready!.has(choice.provider) ? "all its accounts are used up"
-        : tier < 0 || tier > ceiling ? "its permission mode in Settings is not known to be as strict as this chat's"
+        : level < 0 || level > ceiling ? "its permission mode in Settings is not known to be as strict as this chat's"
         : createChoiceProblem([target], { provider: choice.provider, model: choice.model, effort: choice.effort, modeId: choice.mode });
       if (why) { skipped.push(`${name}: ${why.replace(/\.$/, "")}`); continue; }
       const outcome = await switchSession({

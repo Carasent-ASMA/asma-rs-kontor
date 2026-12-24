@@ -31,11 +31,16 @@ describe("LimitSwitchSettingsCard", () => {
 
   it("says it is off while the list is empty, and adds the picked vendor with the mode chosen for it", async () => {
     expect(text()).toContain("Off. A chat stops");
-    host.options.mockResolvedValue({ providers: [] });
+    host.options.mockResolvedValue({ providers: [{ id: "codex", modes: [{ id: "auto-review", colorTier: "moderate" }, { id: "own", colorTier: null }] }] });
     await press("Add vendor");
     const picker = render().find(({ type }) => type === "ModelPicker")!;
     (picker.props.onUse as (choice: unknown) => void)({ provider: "codex", model: "gpt", effort: "high", modeId: "auto-review", featureValues: {} });
     expect(save).toHaveBeenCalledExactlyOnceWith({ next: [GPT] }, "r1");
+    // A mode Paseo does not rank would never receive a chat, so it is refused here and not at the next limit.
+    await press("Add vendor");
+    (render().find(({ type }) => type === "ModelPicker")!.props.onUse as (choice: unknown) => void)({ provider: "codex", model: "gpt", effort: "high", modeId: "own", featureValues: {} });
+    expect(save).toHaveBeenCalledOnce();
+    expect(text()).toContain("Not added.");
   });
 
   it("shows the order, moves a vendor up and removes one", async () => {

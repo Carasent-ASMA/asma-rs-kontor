@@ -363,8 +363,8 @@ no new chat. The list is empty, and the move is off, until you add a vendor.
 - **You choose the permissions.** Each vendor in the list has the mode a moved
   chat runs in. Kontor skips a vendor whose mode Paseo ranks looser than the
   chat's own. That ranking has four levels and does not compare the vendors'
-  rules: OpenCode's Build follows your OpenCode configuration and can allow
-  more than Claude's Auto mode.
+  rules: OpenCode's Build follows your OpenCode configuration. It has neither
+  the checks of Claude's Auto mode nor the sandbox of ChatGPT's Auto-review.
 - **Chats that ask you stay.** Only a chat that already runs without asking a
   person moves: Claude in Auto or Bypass, ChatGPT in Auto-review or Full Access.
   A chat with its own vendor settings, such as blocked tools or a read-only
@@ -378,8 +378,8 @@ no new chat. The list is empty, and the move is off, until you add a vendor.
   background may stop with the move; the first message says so.
 - **Limits.** Kontor waits up to five minutes for ZeroSub's row. A plugin
   reload during that wait leaves the chat where it stopped. A ZeroSub row that
-  Kontor does not recognise never moves a chat. ZeroSub does not report a limit
-  that covers one model only, so a chat can move to such a model and stop again.
+  Kontor does not recognise never moves a chat. Kontor does not check
+  limits that cover one model only, so a chat can move to such a model and stop.
 
 `test/limit-switch.test.ts` covers the decisions and `test/limit-switch-card.test.tsx`
 the settings card.

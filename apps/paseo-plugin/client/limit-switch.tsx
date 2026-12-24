@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Text, View } from "react-native";
 import { useRpc, useSettings, type PluginClientContext } from "@getpaseo/plugin/client";
-import { limitNote, limitNoteKind, limitSwitchSettings, type NextVendor } from "../shared/limit-switch";
+import { limitNote, limitNoteKind, limitSwitchSettings, permissionLevel, type NextVendor } from "../shared/limit-switch";
 import { readCreateOptions, type CreateProvider } from "../shared/session-create";
 import { ModelPicker } from "./model-picker";
 import { Action, Card, Copy, type Colors } from "./page-controls";
@@ -45,7 +45,9 @@ export function LimitSwitchSettingsCard({ colors, compact }: { colors: Colors; c
           onUse={({ provider, model, effort, modeId }) => {
             const added = { provider, model, effort, mode: modeId };
             setProviders("closed");
-            if (!next.some((entry) => same(entry, added))) void save([...next, added]);
+            if (permissionLevel(providers.find((entry) => entry.id === provider), modeId) < 0)
+              setMessage("Not added. Paseo does not rank this mode's permissions, so Kontor would never move a chat to it.");
+            else if (!next.some((entry) => same(entry, added))) void save([...next, added]);
           }} />}
     <Copy colors={colors} muted small>Chats that ask you before they run commands stay where they are.</Copy>
     <Copy colors={colors} muted small>ZeroSub still switches accounts within one vendor. Keep its option to continue on another provider off.</Copy>
