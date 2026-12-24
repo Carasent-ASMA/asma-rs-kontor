@@ -224,11 +224,24 @@ fn kill_group(pid: u32) {
 fn kill_group(_pid: u32) {}
 
 fn execute(command: Command, display: String, verbose: bool, policy: InterruptPolicy) -> RunResult {
+    execute_with_input(command, display, verbose, policy, None)
+}
+
+fn execute_with_input(
+    command: Command,
+    display: String,
+    verbose: bool,
+    policy: InterruptPolicy,
+    input: Option<&[u8]>,
+) -> RunResult {
     if verbose {
         say(&display);
     }
     let mut command = command;
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    if input.is_some() {
+        command.stdin(Stdio::piped());
+    }
     #[cfg(unix)]
     if matches!(policy, InterruptPolicy::Local | InterruptPolicy::Network) {
         use std::os::unix::process::CommandExt as _;
@@ -245,6 +258,13 @@ fn execute(command: Command, display: String, verbose: bool, policy: InterruptPo
             };
         }
     };
+    let stdin_thread = input.map(|bytes| {
+        let mut pipe = child.stdin.take().expect("piped stdin");
+        let bytes = bytes.to_vec();
+        std::thread::spawn(move || {
+            let _ = pipe.write_all(&bytes);
+        })
+    });
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
     let stdout_thread = std::thread::spawn(move || read_all(stdout_pipe));
@@ -304,6 +324,9 @@ fn execute(command: Command, display: String, verbose: bool, policy: InterruptPo
     }
     let stdout = stdout_thread.join().unwrap_or_default();
     let stderr = stderr_thread.join().unwrap_or_default();
+    if let Some(thread) = stdin_thread {
+        let _ = thread.join();
+    }
     if verbose {
         for line in stderr.lines().chain(stdout.lines()) {
             if !line.trim().is_empty() {
@@ -354,6 +377,24 @@ pub(super) fn read_git(cwd: &Path, args: &[&str], verbose: bool) -> RunResult {
         display_command(cwd, args),
         verbose,
         InterruptPolicy::Read,
+    )
+}
+
+/// A read-only Git probe with input on stdin, such as `check-ignore --stdin`.
+pub(super) fn read_git_with_input(
+    cwd: &Path,
+    args: &[&str],
+    input: &[u8],
+    verbose: bool,
+) -> RunResult {
+    let mut command = gitcmd::read_only(cwd);
+    command.args(args);
+    execute_with_input(
+        command,
+        display_command(cwd, args),
+        verbose,
+        InterruptPolicy::Read,
+        Some(input),
     )
 }
 

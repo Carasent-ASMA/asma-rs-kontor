@@ -329,7 +329,12 @@ pub(super) fn run(git_matches: &ArgMatches, matches: &ArgMatches) -> ExitClass {
         } else {
             format!("refs/remotes/{REMOTE}/{desired}")
         };
-        match local_path_collisions(&inspection.path, &chosen_ref, options.verbose) {
+        match local_path_collisions(
+            &inspection.path,
+            &chosen_ref,
+            options.force_drop,
+            options.verbose,
+        ) {
             Ok(collisions) if !collisions.is_empty() => {
                 let shown: Vec<&str> = collisions.iter().take(5).map(String::as_str).collect();
                 let mut message = format!(
@@ -1045,6 +1050,7 @@ fn other_worktree_owner(path: &Path, branch: &str, verbose: bool) -> Option<Stri
 fn local_path_collisions(
     path: &Path,
     chosen_ref: &str,
+    force_drop: bool,
     verbose: bool,
 ) -> Result<Vec<String>, String> {
     let tracked = process::read_git(
@@ -1063,49 +1069,187 @@ fn local_path_collisions(
         let detail = tracked.detail();
         return Err(format!("git ls-tree failed{}", detail_suffix(&detail)));
     }
-    let indexed = process::read_git(path, &["ls-files", "-z", "--cached"], verbose);
+    let indexed = process::read_git(path, &["ls-files", "-s", "-z"], verbose);
     if !indexed.success() {
         let detail = indexed.detail();
         return Err(format!("git ls-files failed{}", detail_suffix(&detail)));
     }
-    let indexed_paths: HashSet<&str> = indexed
-        .stdout
-        .split('\0')
-        .filter(|value| !value.is_empty())
-        .collect();
+    let mut index_paths = HashSet::new();
+    let mut index_lower_paths = HashSet::new();
+    let mut index_file_or_link = HashSet::new();
+    for entry in indexed.stdout.split('\0').filter(|value| !value.is_empty()) {
+        let Some((metadata, indexed_path)) = entry.split_once('\t') else {
+            continue;
+        };
+        index_paths.insert(indexed_path.to_owned());
+        index_lower_paths.insert(indexed_path.to_lowercase());
+        let mode = metadata.split(' ').next().unwrap_or("");
+        if matches!(mode, "100644" | "100755" | "120000") {
+            index_file_or_link.insert(indexed_path.to_owned());
+        }
+    }
     let mut collisions = Vec::new();
     for tracked_path in tracked.stdout.split('\0').filter(|value| !value.is_empty()) {
-        if indexed_paths.contains(tracked_path) {
+        if index_paths.contains(tracked_path) {
             continue;
         }
-        if local_path_exists_or_blocks_folder(path, tracked_path) {
-            collisions.push(tracked_path.to_owned());
+        if folder_parts(tracked_path)
+            .iter()
+            .any(|part| index_file_or_link.contains(*part))
+        {
+            continue;
+        }
+        if index_lower_paths.contains(&tracked_path.to_lowercase()) {
+            continue;
+        }
+        let probe = probe_local_path(path, tracked_path);
+        match probe.kind {
+            LocalPathKind::Folder => {
+                let others = process::read_git(
+                    path,
+                    &[
+                        "--literal-pathspecs",
+                        "ls-files",
+                        "--others",
+                        "-z",
+                        "--",
+                        tracked_path,
+                    ],
+                    verbose,
+                );
+                if !others.success() {
+                    let detail = others.detail();
+                    return Err(format!("git ls-files failed{}", detail_suffix(&detail)));
+                }
+                for other in others.stdout.split('\0').filter(|value| !value.is_empty()) {
+                    collisions.push(other.to_owned());
+                }
+            }
+            LocalPathKind::Other => collisions.push(tracked_path.to_owned()),
+            LocalPathKind::Missing => {
+                if let Some(blocker) = probe.blocker {
+                    collisions.push(blocker);
+                }
+            }
         }
     }
     collisions.sort();
     collisions.dedup();
+    if force_drop && !collisions.is_empty() {
+        collisions = ignored_collisions(path, collisions, verbose)?;
+    }
     Ok(collisions)
 }
 
-fn local_path_exists_or_blocks_folder(root: &Path, relative: &str) -> bool {
-    let target = root.join(relative);
-    if std::fs::symlink_metadata(&target).is_ok() {
-        return true;
+fn folder_parts(path: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut end = 0;
+    while let Some(index) = path[end..].find('/') {
+        let slash = end + index;
+        if slash > 0 {
+            parts.push(&path[..slash]);
+        }
+        end = slash + 1;
     }
+    parts
+}
+
+enum LocalPathKind {
+    Missing,
+    Folder,
+    Other,
+}
+
+struct LocalPathProbe {
+    kind: LocalPathKind,
+    blocker: Option<String>,
+}
+
+fn probe_local_path(root: &Path, relative: &str) -> LocalPathProbe {
+    let (parents, last) = relative.rsplit_once('/').unwrap_or(("", relative));
     let mut current = PathBuf::new();
-    let mut components = Path::new(relative).components().peekable();
-    while let Some(component) = components.next() {
-        if components.peek().is_none() {
-            break;
-        }
-        current.push(component);
-        match std::fs::symlink_metadata(root.join(&current)) {
-            Ok(metadata) if !metadata.file_type().is_dir() => return true,
-            Ok(_) => {}
-            Err(_) => return false,
+    let mut label = String::new();
+    if !parents.is_empty() {
+        for part in parents.split('/') {
+            if !label.is_empty() {
+                label.push('/');
+            }
+            label.push_str(part);
+            current.push(part);
+            match std::fs::symlink_metadata(root.join(&current)) {
+                Ok(metadata) if metadata.file_type().is_dir() => {}
+                Ok(_) => {
+                    return LocalPathProbe {
+                        kind: LocalPathKind::Missing,
+                        blocker: Some(label),
+                    };
+                }
+                Err(_) => {
+                    return LocalPathProbe {
+                        kind: LocalPathKind::Missing,
+                        blocker: None,
+                    };
+                }
+            }
         }
     }
-    false
+    if !label.is_empty() {
+        label.push('/');
+    }
+    label.push_str(last);
+    current.push(last);
+    match std::fs::symlink_metadata(root.join(&current)) {
+        Ok(metadata) if metadata.file_type().is_dir() => LocalPathProbe {
+            kind: LocalPathKind::Folder,
+            blocker: None,
+        },
+        Ok(_) => LocalPathProbe {
+            kind: LocalPathKind::Other,
+            blocker: None,
+        },
+        Err(_) => LocalPathProbe {
+            kind: LocalPathKind::Missing,
+            blocker: None,
+        },
+    }
+}
+
+fn ignored_collisions(
+    path: &Path,
+    collisions: Vec<String>,
+    verbose: bool,
+) -> Result<Vec<String>, String> {
+    let mut input = Vec::new();
+    for collision in &collisions {
+        input.extend_from_slice(b"./");
+        input.extend_from_slice(collision.as_bytes());
+        input.push(0);
+    }
+    let result =
+        process::read_git_with_input(path, &["check-ignore", "-z", "--stdin"], &input, verbose);
+    if result.interrupted || (result.code != 0 && result.code != 1) {
+        let detail = result.detail();
+        return Err(format!(
+            "git check-ignore failed (exit {}){}",
+            result.code,
+            detail_suffix(&detail)
+        ));
+    }
+    if result.code == 1 {
+        return Ok(Vec::new());
+    }
+    let ignored: HashSet<&str> = result
+        .stdout
+        .split('\0')
+        .filter_map(|value| {
+            let value = value.strip_prefix("./").unwrap_or(value);
+            (!value.is_empty()).then_some(value)
+        })
+        .collect();
+    Ok(collisions
+        .into_iter()
+        .filter(|collision| ignored.contains(collision.as_str()))
+        .collect())
 }
 
 fn switch_args(local_exists: bool, branch: &str) -> Vec<String> {

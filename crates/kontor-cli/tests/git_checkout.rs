@@ -3426,7 +3426,7 @@ fn untracked_file_collisions_refuse_safe_carry_before_first_change() {
     let text = combined(&output);
     assert!(text.contains("shared/one"), "{text}");
     assert!(text.contains("branch 'develop'"), "{text}");
-    for file in ["dir/inside.txt", "exact.txt", "folderfile"] {
+    for file in ["dir", "exact.txt", "folderfile/inner.txt"] {
         assert!(text.contains(file), "{text}");
     }
     assert!(
@@ -3875,7 +3875,7 @@ fn ignored_file_and_ignored_folder_collisions_refuse_local_branch_with_safe_carr
     let output = fixture.checkout(&module, &["reverse-branch"]);
     assert_eq!(output.status.code(), Some(1), "{}", combined(&output));
     let text = combined(&output);
-    assert!(text.contains("reverse"), "{text}");
+    assert!(text.contains("reverse/private.txt"), "{text}");
     assert!(
         text.contains("not in Git here and would be overwritten"),
         "{text}"
@@ -4199,4 +4199,557 @@ fn inspect_runs_submodule_status_only_when_first_status_has_changes() {
             .any(|line| line.contains("--ignore-submodules=dirty")),
         "{dirty_log}"
     );
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum TreeEntry {
+    Dir,
+    File(Vec<u8>),
+    Symlink(PathBuf),
+}
+
+fn tree_snapshot(root: &Path) -> BTreeMap<String, TreeEntry> {
+    fn visit(root: &Path, directory: &Path, out: &mut BTreeMap<String, TreeEntry>) {
+        let mut entries: Vec<_> = fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .collect();
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let name = entry.file_name();
+            if name == ".git" {
+                continue;
+            }
+            let path = entry.path();
+            let relative = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            let file_type = entry.file_type().unwrap();
+            if file_type.is_symlink() {
+                out.insert(relative, TreeEntry::Symlink(fs::read_link(&path).unwrap()));
+            } else if file_type.is_dir() {
+                out.insert(relative, TreeEntry::Dir);
+                visit(root, &path, out);
+            } else {
+                out.insert(relative, TreeEntry::File(fs::read(&path).unwrap()));
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    if root.exists() {
+        visit(root, root, &mut out);
+    }
+    out
+}
+
+fn copy_directory_tree(source: &Path, destination: &Path) {
+    fs::create_dir_all(destination).unwrap();
+    for entry in fs::read_dir(source).unwrap() {
+        let entry = entry.unwrap();
+        let src = entry.path();
+        let dst = destination.join(entry.file_name());
+        let file_type = entry.file_type().unwrap();
+        if file_type.is_symlink() {
+            std::os::unix::fs::symlink(fs::read_link(&src).unwrap(), dst).unwrap();
+        } else if file_type.is_dir() {
+            copy_directory_tree(&src, &dst);
+        } else {
+            fs::copy(&src, &dst).unwrap();
+            let permissions = fs::metadata(&src).unwrap().permissions();
+            fs::set_permissions(&dst, permissions).unwrap();
+        }
+    }
+}
+
+fn remove_any_path(path: &Path) {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_dir() => fs::remove_dir_all(path).unwrap(),
+        Ok(_) => fs::remove_file(path).unwrap(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => panic!("could not remove {}: {error}", path.display()),
+    }
+}
+
+fn write_file_at(root: &Path, relative: &str, content: &str) {
+    let path = root.join(relative);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(path, content).unwrap();
+}
+
+fn commit_all_forced(repo: &Path, message: &str) {
+    git(repo, &["add", "-A", "-f"]);
+    git(repo, &["commit", "-qm", message]);
+}
+
+fn commit_base(repo: &Path, message: &str) {
+    commit_all_forced(repo, message);
+    git(repo, &["push", "-q", "origin", "master"]);
+}
+
+fn setup_case_only_change(module: &Path, _outside: &Path) {
+    write_file_at(module, "f.txt", "master lower\n");
+    commit_base(module, "master f");
+    git(module, &["checkout", "-q", "-b", "develop"]);
+    git(module, &["mv", "f.txt", "F.txt"]);
+    write_file_at(module, "F.txt", "target upper\n");
+    commit_all_forced(module, "target F");
+    git(module, &["checkout", "-q", "master"]);
+}
+
+fn setup_tracked_file_to_folder(module: &Path, _outside: &Path) {
+    write_file_at(module, "d", "master file d\n");
+    commit_base(module, "master file d");
+    git(module, &["checkout", "-q", "-b", "develop"]);
+    remove_any_path(&module.join("d"));
+    write_file_at(module, "d/x", "target d/x\n");
+    commit_all_forced(module, "target folder d/x");
+    git(module, &["checkout", "-q", "master"]);
+}
+
+fn setup_tracked_folder_to_file(module: &Path, _outside: &Path) {
+    write_file_at(module, "d/x", "master d/x\n");
+    commit_base(module, "master folder d/x");
+    git(module, &["checkout", "-q", "-b", "develop"]);
+    remove_any_path(&module.join("d"));
+    write_file_at(module, "d", "target file d\n");
+    commit_all_forced(module, "target file d");
+    git(module, &["checkout", "-q", "master"]);
+}
+
+fn setup_tracked_link_to_folder(module: &Path, outside: &Path) {
+    fs::create_dir_all(outside).unwrap();
+    write_file_at(outside, "keep.txt", "outside keep\n");
+    std::os::unix::fs::symlink(outside, module.join("d")).unwrap();
+    commit_base(module, "master link d");
+    git(module, &["checkout", "-q", "-b", "develop"]);
+    remove_any_path(&module.join("d"));
+    write_file_at(module, "d/x", "target d/x\n");
+    commit_all_forced(module, "target folder d/x");
+    git(module, &["checkout", "-q", "master"]);
+}
+
+fn setup_force_drop_untracked_file(module: &Path, _outside: &Path) {
+    git(module, &["checkout", "-q", "-b", "develop"]);
+    write_file_at(module, "blocker.txt", "target blocker\n");
+    commit_all_forced(module, "target blocker");
+    git(module, &["checkout", "-q", "master"]);
+    write_file_at(module, "blocker.txt", "local untracked blocker\n");
+}
+
+fn setup_tracked_folder_with_ignored_file(module: &Path, _outside: &Path) {
+    write_file_at(module, ".gitignore", "/d/private.txt\n");
+    write_file_at(module, "d/current.txt", "current\n");
+    commit_base(module, "master folder d");
+    git(module, &["checkout", "-q", "-b", "develop"]);
+    remove_any_path(&module.join("d"));
+    write_file_at(module, "d", "target file d\n");
+    commit_all_forced(module, "target file d");
+    git(module, &["checkout", "-q", "master"]);
+    write_file_at(module, "d/private.txt", "ignored private\n");
+}
+
+fn setup_ignored_file(module: &Path, _outside: &Path) {
+    write_file_at(module, ".gitignore", "/ignored.txt\n");
+    commit_base(module, "ignore file");
+    git(module, &["checkout", "-q", "-b", "develop"]);
+    write_file_at(module, "ignored.txt", "target ignored\n");
+    commit_all_forced(module, "target ignored file");
+    git(module, &["checkout", "-q", "master"]);
+    write_file_at(module, "ignored.txt", "local ignored\n");
+}
+
+fn setup_ignored_folder(module: &Path, _outside: &Path) {
+    write_file_at(module, ".gitignore", "/ignored-folder/\n");
+    commit_base(module, "ignore folder");
+    git(module, &["checkout", "-q", "-b", "develop"]);
+    write_file_at(module, "ignored-folder", "target file at ignored folder\n");
+    commit_all_forced(module, "target file at folder path");
+    git(module, &["checkout", "-q", "master"]);
+    write_file_at(
+        module,
+        "ignored-folder/private.txt",
+        "local ignored folder\n",
+    );
+}
+
+fn setup_untracked_file(module: &Path, _outside: &Path) {
+    git(module, &["checkout", "-q", "-b", "develop"]);
+    write_file_at(module, "untracked.txt", "target tracked\n");
+    commit_all_forced(module, "target untracked path");
+    git(module, &["checkout", "-q", "master"]);
+    write_file_at(module, "untracked.txt", "local untracked\n");
+}
+
+fn setup_ignored_link_outside(module: &Path, outside: &Path) {
+    write_file_at(module, ".gitignore", "/linkignored\n");
+    commit_base(module, "ignore link path");
+    fs::create_dir_all(outside).unwrap();
+    write_file_at(outside, "keep.txt", "outside keep\n");
+    git(module, &["checkout", "-q", "-b", "develop"]);
+    write_file_at(module, "linkignored", "target file at ignored link\n");
+    commit_all_forced(module, "target link path");
+    git(module, &["checkout", "-q", "master"]);
+    std::os::unix::fs::symlink(outside, module.join("linkignored")).unwrap();
+}
+
+fn setup_named_ignored_file(module: &Path, name: &str) {
+    write_file_at(module, ".gitignore", &format!("/{name}\n"));
+    commit_base(module, "ignore named file");
+    git(module, &["checkout", "-q", "-b", "develop"]);
+    write_file_at(module, name, "target named file\n");
+    commit_all_forced(module, "target named file");
+    git(module, &["checkout", "-q", "master"]);
+    write_file_at(module, name, "local named file\n");
+}
+
+fn setup_spaces_and_unicode_name(module: &Path, _outside: &Path) {
+    setup_named_ignored_file(module, "file with space ø.txt");
+}
+
+fn setup_colon_name(module: &Path, _outside: &Path) {
+    setup_named_ignored_file(module, ":colon.txt");
+}
+
+fn setup_dash_name(module: &Path, _outside: &Path) {
+    setup_named_ignored_file(module, "-dash.txt");
+}
+
+fn setup_colon_folder(module: &Path, _outside: &Path) {
+    write_file_at(module, ".gitignore", "/:folder/\n");
+    commit_base(module, "ignore colon folder");
+    git(module, &["checkout", "-q", "-b", "develop"]);
+    write_file_at(module, ":folder", "target file at colon folder\n");
+    commit_all_forced(module, "target colon folder path");
+    git(module, &["checkout", "-q", "master"]);
+    write_file_at(module, ":folder/private.txt", "local colon folder\n");
+}
+
+fn verify_force_drop_untracked_after(module: &Path, _outside: &Path) {
+    assert_eq!(branch(module), "develop");
+    assert_eq!(
+        fs::read_to_string(module.join("blocker.txt")).unwrap(),
+        "target blocker\n"
+    );
+    assert_eq!(status(module), "");
+}
+
+struct CollisionCase {
+    name: &'static str,
+    setup: fn(&Path, &Path),
+    args: &'static [&'static str],
+    plain_switches: bool,
+    kontor_switches: bool,
+    why_difference: Option<&'static str>,
+    must_name: &'static [&'static str],
+    verify_after: Option<fn(&Path, &Path)>,
+}
+
+#[test]
+fn collision_table_matches_plain_git_switch_and_preserves_files() {
+    let cases = [
+        CollisionCase {
+            name: "only name case changes f.txt -> F.txt",
+            setup: setup_case_only_change,
+            args: &["develop"],
+            plain_switches: true,
+            kontor_switches: true,
+            why_difference: None,
+            must_name: &[],
+            verify_after: None,
+        },
+        CollisionCase {
+            name: "tracked file d here, tracked d/x there",
+            setup: setup_tracked_file_to_folder,
+            args: &["develop"],
+            plain_switches: true,
+            kontor_switches: true,
+            why_difference: None,
+            must_name: &[],
+            verify_after: None,
+        },
+        CollisionCase {
+            name: "tracked d/x here, tracked file d there",
+            setup: setup_tracked_folder_to_file,
+            args: &["develop"],
+            plain_switches: true,
+            kontor_switches: true,
+            why_difference: None,
+            must_name: &[],
+            verify_after: None,
+        },
+        CollisionCase {
+            name: "tracked link d here, tracked d/x there",
+            setup: setup_tracked_link_to_folder,
+            args: &["develop"],
+            plain_switches: true,
+            kontor_switches: true,
+            why_difference: None,
+            must_name: &[],
+            verify_after: None,
+        },
+        CollisionCase {
+            name: "--force-drop untracked file tracked there",
+            setup: setup_force_drop_untracked_file,
+            args: &["develop", "--force-drop"],
+            plain_switches: false,
+            kontor_switches: true,
+            why_difference: Some(
+                "--force-drop removes the untracked, non-ignored blocker that plain git switch keeps",
+            ),
+            must_name: &["blocker.txt"],
+            verify_after: Some(verify_force_drop_untracked_after),
+        },
+        CollisionCase {
+            name: "tracked folder with ignored file here, file there",
+            setup: setup_tracked_folder_with_ignored_file,
+            args: &["develop"],
+            plain_switches: false,
+            kontor_switches: false,
+            why_difference: None,
+            must_name: &["d/private.txt"],
+            verify_after: None,
+        },
+        CollisionCase {
+            name: "ignored file",
+            setup: setup_ignored_file,
+            args: &["develop"],
+            plain_switches: false,
+            kontor_switches: false,
+            why_difference: None,
+            must_name: &["ignored.txt"],
+            verify_after: None,
+        },
+        CollisionCase {
+            name: "ignored folder",
+            setup: setup_ignored_folder,
+            args: &["develop"],
+            plain_switches: false,
+            kontor_switches: false,
+            why_difference: None,
+            must_name: &["ignored-folder/private.txt"],
+            verify_after: None,
+        },
+        CollisionCase {
+            name: "untracked file",
+            setup: setup_untracked_file,
+            args: &["develop", "--safe-carry"],
+            plain_switches: false,
+            kontor_switches: false,
+            why_difference: None,
+            must_name: &["untracked.txt"],
+            verify_after: None,
+        },
+        CollisionCase {
+            name: "ignored link to folder outside",
+            setup: setup_ignored_link_outside,
+            args: &["develop"],
+            plain_switches: false,
+            kontor_switches: false,
+            why_difference: None,
+            must_name: &["linkignored"],
+            verify_after: None,
+        },
+        CollisionCase {
+            name: "name with spaces and ø, --force-drop",
+            setup: setup_spaces_and_unicode_name,
+            args: &["develop", "--force-drop"],
+            plain_switches: false,
+            kontor_switches: false,
+            why_difference: None,
+            must_name: &["file with space ø.txt"],
+            verify_after: None,
+        },
+        CollisionCase {
+            name: "name starting with :, --force-drop",
+            setup: setup_colon_name,
+            args: &["develop", "--force-drop"],
+            plain_switches: false,
+            kontor_switches: false,
+            why_difference: None,
+            must_name: &[":colon.txt"],
+            verify_after: None,
+        },
+        CollisionCase {
+            name: "name starting with -, --force-drop",
+            setup: setup_dash_name,
+            args: &["develop", "--force-drop"],
+            plain_switches: false,
+            kontor_switches: false,
+            why_difference: None,
+            must_name: &["-dash.txt"],
+            verify_after: None,
+        },
+        CollisionCase {
+            name: "folder name starting with :",
+            setup: setup_colon_folder,
+            args: &["develop"],
+            plain_switches: false,
+            kontor_switches: false,
+            why_difference: None,
+            must_name: &[":folder/private.txt"],
+            verify_after: None,
+        },
+    ];
+
+    for case in cases {
+        let fixture = Fixture::new(&["shared/one"]);
+        let module = fixture.module("shared/one");
+        let outside = fixture.temp.path().join("outside");
+        (case.setup)(&module, &outside);
+        let before = tree_snapshot(&module);
+        let outside_before = tree_snapshot(&outside);
+        let plain_repo = fixture.temp.path().join("plain-copy");
+        copy_directory_tree(&module, &plain_repo);
+
+        let plain = git_try(&plain_repo, &["switch", "--no-overwrite-ignore", "develop"]);
+        let plain_switched = plain.status.success();
+        assert_eq!(
+            plain_switched,
+            case.plain_switches,
+            "row '{}': plain git switch --no-overwrite-ignore\nstdout={}\nstderr={}",
+            case.name,
+            String::from_utf8_lossy(&plain.stdout),
+            String::from_utf8_lossy(&plain.stderr)
+        );
+
+        let output = fixture.checkout(&module, case.args);
+        let kontor_switched = output.status.success();
+        assert_eq!(
+            kontor_switched,
+            case.kontor_switches,
+            "row '{}': kontor git checkout {:?}\n{}",
+            case.name,
+            case.args,
+            combined(&output)
+        );
+        if plain_switched != kontor_switched {
+            assert!(
+                case.why_difference.is_some(),
+                "row '{}': kontor switched={kontor_switched} but plain switched={plain_switched} with no explanation",
+                case.name
+            );
+        }
+        assert_eq!(
+            branch(&module),
+            if kontor_switched { "develop" } else { "master" },
+            "row '{}': controller branch after checkout\n{}",
+            case.name,
+            combined(&output)
+        );
+        assert_eq!(
+            branch(&plain_repo),
+            if plain_switched { "develop" } else { "master" },
+            "row '{}': plain branch after switch",
+            case.name
+        );
+        let plain_after = tree_snapshot(&plain_repo);
+        let kontor_after = tree_snapshot(&module);
+        if plain_switched == kontor_switched {
+            assert_eq!(
+                kontor_after, plain_after,
+                "row '{}': files after kontor checkout differ from files after plain git switch",
+                case.name
+            );
+        }
+        if !plain_switched {
+            assert_eq!(
+                plain_after, before,
+                "row '{}': plain git refusal changed files",
+                case.name
+            );
+        }
+        if !kontor_switched {
+            assert_eq!(
+                kontor_after, before,
+                "row '{}': kontor refusal changed files",
+                case.name
+            );
+            let text = combined(&output);
+            assert!(
+                text.contains("not in Git here and would be overwritten"),
+                "row '{}': expected our collision text, got:\n{text}",
+                case.name
+            );
+            for expected in case.must_name {
+                assert!(
+                    text.contains(expected),
+                    "row '{}': expected collision text to name {expected:?}, got:\n{text}",
+                    case.name
+                );
+            }
+            assert!(
+                stash_entries(&module).is_empty(),
+                "row '{}': refused collision must not create a stash",
+                case.name
+            );
+        } else {
+            assert!(
+                status(&module).is_empty(),
+                "row '{}': switched repository should be clean, status:\n{}",
+                case.name,
+                status(&module)
+            );
+        }
+        if let Some(verify) = case.verify_after {
+            verify(&module, &outside);
+        }
+        if case.name == "--force-drop untracked file tracked there" {
+            let text = combined(&output);
+            assert!(text.contains("Force-drop enabled"), "{text}");
+            assert!(text.contains("will drop uncommitted changes"), "{text}");
+        }
+        assert_eq!(
+            tree_snapshot(&outside),
+            outside_before,
+            "row '{}': files outside the repository changed",
+            case.name
+        );
+    }
+}
+
+#[test]
+fn force_drop_check_ignore_failure_blocks_instead_of_dropping_untracked_file() {
+    let fixture = Fixture::new(&["shared/one"]);
+    let module = fixture.module("shared/one");
+    git(&module, &["checkout", "-q", "-b", "develop"]);
+    write_file_at(&module, "blocker.txt", "target blocker\n");
+    commit_all_forced(&module, "target blocker");
+    git(&module, &["checkout", "-q", "master"]);
+    write_file_at(&module, "blocker.txt", "local untracked blocker\n");
+    let directory = install_wrapper(
+        &fixture,
+        r#"if cmd == "check-ignore":
+    sys.stderr.write("fatal: simulated check-ignore failure\n")
+    sys.exit(2)
+"#,
+    );
+    let mut command = fixture.command(&module);
+    command
+        .env("PATH", path_with_wrapper(&directory))
+        .arg("git")
+        .arg("checkout")
+        .arg("--config-dir")
+        .arg(&fixture.config)
+        .args(["develop", "--force-drop"]);
+    let output = command.output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{}", combined(&output));
+    let text = combined(&output);
+    assert!(
+        text.contains("failed to check existing local files against 'develop'"),
+        "{text}"
+    );
+    assert!(text.contains("git check-ignore failed (exit 2)"), "{text}");
+    assert!(text.contains("simulated check-ignore failure"), "{text}");
+    assert!(!text.contains("will drop"), "{text}");
+    assert_eq!(branch(&module), "master");
+    assert_eq!(status(&module), "?? blocker.txt");
+    assert_eq!(
+        fs::read_to_string(module.join("blocker.txt")).unwrap(),
+        "local untracked blocker\n"
+    );
+    assert!(stash_entries(&module).is_empty());
 }
