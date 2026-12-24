@@ -49,7 +49,8 @@ function frames(stack: unknown, located: boolean): string[] {
 /** V8 and Hermes put the message above the frames, and its own lines may look like frames; JavaScriptCore leaves it out. */
 function withoutMessage(stack: string, message: string): string {
   const start = message ? stack.indexOf(message) : -1, rest = stack.slice(start + message.length);
-  return start >= 0 && !stack.slice(0, start).includes("\n") && (!rest || rest.startsWith("\n")) ? rest : stack;
+  // Only a header, `message` or `Name: message`, may stand before it: a frame can end in the same text.
+  return start >= 0 && /^(?:[^\n:@/]+: )?$/.test(stack.slice(0, start)) && (!rest || rest.startsWith("\n")) ? rest : stack;
 }
 
 /** The innermost calls, then the components around them: enough to find the fault from a phone screenshot. */

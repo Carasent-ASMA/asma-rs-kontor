@@ -79,6 +79,9 @@ describe("Kontor sidebar failure", () => {
     const real = (function throwing() { return new Error(message); })();
     expect(failurePlace(real, null)).toMatch(/^throwing:\d+:\d+/);
     expect(failurePlace(Object.assign(new Error("run"), { stack: "runRow@http://host/b.js:1:82" }), null)).toBe("runRow:1:82");
+    expect(failurePlace(Object.assign(new Error("42"), { stack: "runRow@http://host/b.js:1:42\nHostSidebar@http://host/b.js:2:9" }), null)).toBe("runRow:1:42 < HostSidebar:2:9");
+    expect(failurePlace(Object.assign(new Error("42"), { stack: "http://host/b.js:1:42\nHostSidebar@http://host/b.js:2:9" }), null)).toBe("anonymous:1:42 < HostSidebar:2:9");
+    expect(failurePlace(Object.assign(new Error("a\n    at fake (x:1:1)"), { stack: "Error [CODE]: a\n    at fake (x:1:1)\n    at run (address at eval:1:5)" }), null)).toBe("run:1:5");
   });
 
   it("keeps Kontor's own components from both stack shapes and names nothing it cannot read", () => {
