@@ -46,7 +46,7 @@ export const usageViewSchema = z.object({
   step: z.enum(["hour", "day", "week"]), series: z.array(z.object({ at: text, label: text, tokens: count, cost: count, requests: count, parts: partsSchema, incomplete: z.boolean() })).max(4096),
   rows: z.array(z.object({ key: text, label: text, title: text, note: text, totals: totalsSchema, prior: count.nullable(), parts: partsSchema })).max(100_000), rowCount: count, rest: count,
   path: z.array(z.object({ by: text, value: text, label: text, title: text })),
-  coverage: z.object({ epic: count, workstream: count, unpricedModels: z.array(text), gaps: z.array(z.tuple([text, text])), since: text, partialBefore: z.boolean(), tools: z.array(z.object({ name: text, tokens: count, last: text })) }),
+  coverage: z.object({ epic: count, workstream: count, unpricedModels: z.array(text), gaps: z.array(z.tuple([text, text])), priorGaps: z.array(z.tuple([text, text])), since: text, partialBefore: z.boolean(), tools: z.array(z.object({ name: text, tokens: count, last: text })) }),
   options: z.object({ period: z.array(z.object({ value: text, label: text })) }),
 });
 export type UsageView = z.infer<typeof usageViewSchema>;
@@ -60,17 +60,23 @@ function add(a: Sum, f: Fact): void {
 }
 const done = ({ ids, ...a }: Sum): UsageTotals => ({ ...a, sessions: ids.size });
 const day = (iso: string) => new Date(`${iso}T12:00:00Z`).toLocaleDateString("en-GB", { day: "numeric", month: "short", timeZone: "UTC" });
-export const emptyUsage = (message: string): UsageView => ({ status: "unavailable", message, revision: null, generated: "", newest: "", jiraBase: "", period: { from: "", to: "", label: "", prior: null }, totals: done(blank()), prior: null, step: "day", series: [], rows: [], rowCount: 0, rest: 0, path: [], coverage: { epic: 0, workstream: 0, unpricedModels: [], gaps: [], since: "", partialBefore: false, tools: [] }, options: { period: [] } });
+const periods = (last: string, months: string[] = []) => [{ value: "1", label: last }, ...[7, 14, 30, 90].map((n) => ({ value: String(n), label: `${n} days` })),
+  ...months.map((m) => ({ value: `m:${m}`, label: new Date(`${m}-15T12:00:00Z`).toLocaleDateString("en-GB", { month: "long", year: "numeric", timeZone: "UTC" }) })), { value: "all", label: "All time" }];
+export const emptyUsage = (message: string): UsageView => ({ status: "unavailable", message, revision: null, generated: "", newest: "", jiraBase: "", period: { from: "", to: "", label: "", prior: null }, totals: done(blank()), prior: null, step: "day", series: [], rows: [], rowCount: 0, rest: 0, path: [], coverage: { epic: 0, workstream: 0, unpricedModels: [], gaps: [], priorGaps: [], since: "", partialBefore: false, tools: [] }, options: { period: periods("Today") } });
 
-export function usageView(d: UsageLedger, q: TokenomicsQuery, revision: string, limit = q.usage.rows): UsageView {
-  const { by, split, measure, path } = q.usage, today = dayOf(Date.parse(d.generated));
+/** Checks run once a day; after a day and a half one was missed, as in the collector's own list of gaps. */
+const CHECK_LATE_MS = 36 * 3600_000;
+export function usageView(d: UsageLedger, q: TokenomicsQuery, revision: string, limit = q.usage.rows, now = Date.now()): UsageView {
+  const { by, split, measure, path } = q.usage, generated = Date.parse(d.generated), today = dayOf(generated);
   const first = d.facts.length ? dayOf(d.facts[0]![0] * 3600000) : today;
-  const chosen = periodDays(q, today), from = chosen?.[0] ?? first, to = chosen && chosen[1] < today ? chosen[1] : today;
+  const chosen = periodDays({ period: q.usage.period }, today), from = chosen?.[0] ?? first, to = chosen && chosen[1] < today ? chosen[1] : today;
   if (from > to) return { ...emptyUsage("The period starts after it ends."), revision };
   const hourOf = (iso: string) => osloMidnight(iso) / 3600000, lo = hourOf(from), hi = hourOf(addDays(to, 1));
   const length = Math.round((hi - lo) / 24), before = addDays(from, -length), since = dayOf(Date.parse(d.since));
   // Before the first daily check only what the tools still held is known, so a comparison there would invent growth.
   const priorLo = chosen?.[0] && before >= since ? hourOf(before) : null;
+  /** The last day ends at the last check, so the earlier period stops at the same hour. */
+  const ahead = to === today ? hi - Math.floor(generated / 3600000) - 1 : 0;
 
   const workstreams = new Map(d.workstreams.map(([key, name]) => [key, name]));
   const valueOf = (group: UsageGroup, s: Session, f: Fact): string => group === "ws" ? s[5] ?? "" : group === "epic" ? s[6] ?? "" : group === "ticket" ? s[7] ?? ""
@@ -83,15 +89,16 @@ export function usageView(d: UsageLedger, q: TokenomicsQuery, revision: string, 
       : group === "ws" ? { label: workstreams.get(value) ?? value, title: "" }
         : group === "epic" || group === "ticket" ? { label: value, title: d.issues[value]?.[0] ?? "" }
           : group === "role" ? { label: ROLE_NAMES[value] ?? value, title: "" }
-            : group === "session" ? { label: s?.[1] || value, title: s && s[2] !== s[1] ? s[2] : "" } : { label: value.split("/").at(-1)!, title: "" };
+            : group === "session" ? { label: s?.[1] || value, title: s && s[2] !== s[1] ? s[2] : "" } : { label: value.split("/").at(-1)!, title: value.includes("/") ? value : "" };
 
   const step = length <= 1 ? "hour" : length <= 45 ? "day" : "week";
   const starts: { at: string; label: string; from: number; to: number }[] = [];
-  if (step === "hour") for (let h = lo; h < hi; h++) starts.push({ at: new Date(h * 3600000).toISOString(), label: `${String(h - lo).padStart(2, "0")}:00`, from: h, to: h + 1 });
+  if (step === "hour") for (let h = lo; h < hi; h++) starts.push({ at: new Date(h * 3600000).toISOString(), label: new Date(h * 3600000).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", timeZone: "Europe/Oslo" }), from: h, to: h + 1 });
   else for (let at = from; at <= to; at = addDays(at, step === "day" ? 1 : 7)) { const end = addDays(at, step === "day" ? 1 : 7); starts.push({ at, label: step === "day" ? day(at) : `Week of ${day(at)}`, from: hourOf(at), to: hourOf(end) }); }
   /** A day has 23 or 25 hours when the clock changes, so the estimate is checked against the real boundaries. */
   const bucketOf = (hour: number) => { let i = Math.min(starts.length - 1, Math.floor((hour - lo) / (step === "hour" ? 1 : step === "day" ? 24 : 168))); while (starts[i]!.from > hour) i--; while (i < starts.length - 1 && starts[i]!.to <= hour) i++; return i; };
-  const missed = d.gaps.map(([a, b]) => [Date.parse(a) / 3600000, Date.parse(b) / 3600000] as const).filter(([a, b]) => b > lo && a < hi);
+  const gaps = [...d.gaps.map(([a, b]) => [Date.parse(a), Date.parse(b)] as const), ...(now - generated > CHECK_LATE_MS ? [[generated, now] as const] : [])].map(([a, b]) => [a / 3600000, b / 3600000] as const);
+  const missed = gaps.filter(([a, b]) => b > lo && a < hi), days = (list: typeof gaps) => list.map(([a, b]): [string, string] => [day(dayOf(a * 3600000)), day(dayOf(b * 3600000))]);
   const series = starts.map((s) => ({ ...s, tokens: 0, cost: 0, requests: 0, parts: new Map<string, number>() }));
 
   const total = blank(), prior = blank(), rows = new Map<string, { sum: Sum; prior: number; parts: Map<string, number>; session: Session; last: number }>();
@@ -99,7 +106,7 @@ export function usageView(d: UsageLedger, q: TokenomicsQuery, revision: string, 
   let epic = 0, workstream = 0;
   for (const f of d.facts) {
     const s = d.sessions[f[1]]!;
-    if (f[0] >= hi || f[0] < (priorLo ?? lo) || !inPath(s, f)) continue;
+    if (f[0] >= hi || f[0] < (priorLo ?? lo) || (f[0] < lo && f[0] >= lo - ahead) || !inPath(s, f)) continue;
     const key = valueOf(by, s, f);
     let r = rows.get(key); if (!r) rows.set(key, r = { sum: blank(), prior: 0, parts: new Map(), session: s, last: 0 });
     if (f[0] < lo) { add(prior, f); r.prior += size(f); continue; }
@@ -118,16 +125,16 @@ export function usageView(d: UsageLedger, q: TokenomicsQuery, revision: string, 
   const months: string[] = []; for (let m = today.slice(0, 7); m >= first.slice(0, 7); m = addDays(`${m}-01`, -1).slice(0, 7)) months.push(m);
   return {
     status: "ready", message: "", revision, generated: d.generated, newest: d.newest, jiraBase: d.jiraBase.startsWith("https://") ? d.jiraBase : "",
-    period: { from, to, label: from === to ? day(from) : `${day(from)} – ${day(to)}`, prior: priorLo === null ? null : length === 1 ? "the day before" : `the ${length} days before` },
+    period: { from, to, label: from === to ? day(from) : `${day(from)} – ${day(to)}`, prior: priorLo === null ? null : length > 1 ? `the ${length} days before` : ahead > 0 ? "the day before, up to the same hour" : "the day before" },
     totals: done(total), prior: priorLo === null ? null : done(prior), step,
     series: series.map((b) => ({ at: b.at, label: b.label, tokens: b.tokens, cost: b.cost, requests: b.requests, parts: partsOf(b.parts), incomplete: missed.some(([a, z]) => z > b.from && a < b.to) })),
     rows: ranked.slice(0, limit).map(([key, r]) => ({ key, ...naming(by, key, r.session), note: noteOf(key, r),
       totals: done(r.sum), prior: priorLo === null ? null : r.prior, parts: partsOf(r.parts) })),
     rowCount: ranked.length, rest: ranked.slice(limit).reduce((a, [, r]) => a + sizeOf(done(r.sum)), 0),
     path: path.map((p) => ({ ...p, ...naming(p.by, p.value, p.by === "session" ? d.sessions.find((s) => s[0] === p.value) : undefined) })),
-    coverage: { epic, workstream, unpricedModels: [...unpriced].sort((a, b) => b[1] - a[1]).map(([m]) => m), gaps: missed.map(([a, b]) => [day(dayOf(a * 3600000)), day(dayOf(b * 3600000))]), since: day(since), partialBefore: from < since,
+    coverage: { epic, workstream, unpricedModels: [...unpriced].sort((a, b) => b[1] - a[1]).map(([m]) => m), gaps: days(missed), priorGaps: priorLo === null ? [] : days(gaps.filter(([a, b]) => b > priorLo && a < lo && !(b > lo && a < hi))), since: day(since), partialBefore: from < since,
       tools: [...tools].sort((a, b) => b[1].tokens - a[1].tokens).map(([name, t]) => ({ name, tokens: t.tokens, last: day(dayOf(t.last * 3600000)) })) },
-    options: { period: [{ value: "1", label: "Today" }, ...[7, 14, 30, 90].map((n) => ({ value: String(n), label: `${n} days` })), ...months.map((m) => ({ value: `m:${m}`, label: new Date(`${m}-15T12:00:00Z`).toLocaleDateString("en-GB", { month: "long", year: "numeric", timeZone: "UTC" }) })), { value: "all", label: "All time" }] },
+    options: { period: periods(today === dayOf(now) ? "Today" : `Last day (${day(today)})`, months) },
   };
 }
 

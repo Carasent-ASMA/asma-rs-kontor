@@ -6,7 +6,7 @@ import { buildTokenomics, paginateTokenomics, pivotRows, tokenomicsCsv, tokenomi
 
 export function tokenomicsRpc(method: string, input: unknown, manyRows: boolean) {
   const data = tokenomicsFixture(), live = tokenomicsLiveFixture(), query = tokenomicsQuerySchema.parse(input);
-  if (method === "tokenomics.usage") return usageView(usageLedgerFixture(), query, "synthetic-usage-1");
+  if (method === "tokenomics.usage") return usageView(usageLedgerFixture(), query, "synthetic-usage-1", undefined, Date.parse("2026-11-30T18:00:00Z")); // the fixture's own evening
   if (query.page === "ledger") return { filename: `usage-by-${query.usage.by}.csv`, content: usageCsv(usageLedgerFixture(), query, "synthetic-usage-1"), revision: "synthetic-usage-1" };
   if (manyRows) live.delivery!.prs = Array.from({ length: 73 }, (_, i) => ({ ...live.delivery!.prs[0]!, ref: `demo-repo#${i + 1}` }));
   if (query.compare === "previous") query.compare = data.revs.at(-2)?.id ?? null;

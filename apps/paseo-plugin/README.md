@@ -444,13 +444,16 @@ shown as a trend by hour, day or week, coloured by role, provider or tool, above
 one ranked list. Opening a row filters the whole page and shows the next level:
 workstream, epic, ticket, session, model. The path above the page leads back, and
 a ticket or epic links to its tracker. A period is compared with the one before it
-only when daily checks covered both. The page states missed checks, records from
-before the first check, tokens without a price and the share of tokens linked to an
-epic or workstream. Work without a link stays visible as **No epic**, **No ticket**
-or **No workstream**. The page has its own period, grouping and measure; the
-revision and filters of the other pages do not change it. A host without the file
-says so, and the other pages keep working. CSV export holds every row of the
-current grouping.
+only when daily checks had begun before both. An unfinished day is compared up to
+the same hour, and a check missed in either period makes the page call the change
+approximate. The page states missed checks, including checks that have stopped,
+records from before the first check, tokens without a price and the share of tokens
+linked to an epic or workstream. Work without a link stays visible as **No epic**,
+**No ticket** or **No workstream**. The page has its own period, grouping and
+measure; the period, revision and filters of the other pages do not change it. While
+an answer loads or fails, the last one stays with the selection it belongs to. A
+host without the file says so, and the other pages keep working. CSV export holds
+every row of the current grouping.
 
 Progress uses each captured check's aggregates; other Tokenomics pages re-cut the
 current extract at the selected cut. All usage ignores the main filters and

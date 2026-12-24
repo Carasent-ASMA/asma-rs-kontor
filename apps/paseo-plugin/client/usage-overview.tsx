@@ -20,17 +20,17 @@ export function usageChange(now: number, before: number | null | undefined): str
 }
 /** The reader needs the consequence, not the accounting: one sentence covers every reason a total can be too low. */
 export function usageWarning(v: UsageView): string {
-  const { gaps, partialBefore, since } = v.coverage, missing = gaps.length > 0 || partialBefore;
+  const { priorGaps, partialBefore, since } = v.coverage, gaps = [...priorGaps, ...v.coverage.gaps], missing = v.coverage.gaps.length > 0 || partialBefore;
   const reasons = [...(partialBefore ? [`records before ${since} are incomplete`] : []), ...(gaps.length ? [`checks were missed ${gaps.map(([a, b]) => `${a} – ${b}`).join(", ")}`] : []),
     ...(v.totals.unpriced ? [`${reportNumber(v.totals.unpriced)} tokens have no price`] : [])];
   if (!reasons.length) return "";
-  const text = `${reasons.length > 2 ? `${reasons.slice(0, -1).join(", ")} and ${reasons.at(-1)}` : reasons.join(" and ")}; ${missing ? "totals are" : "cost is"} a lower bound.`;
+  const text = `${reasons.length > 2 ? `${reasons.slice(0, -1).join(", ")} and ${reasons.at(-1)}` : reasons.join(" and ")}; ${[...(missing || v.totals.unpriced ? [`${missing ? "totals are" : "cost is"} a lower bound`] : []), ...(v.prior && gaps.length ? ["changes are approximate"] : [])].join(" and ")}.`;
   return text[0]!.toUpperCase() + text.slice(1);
 }
 
 /** Where the reader is. It stays pinned above the page, because every number below it is limited to the last step. */
-export function UsagePath({ view, query, colors, onUsage, onLink }: { view: UsageView; query: TokenomicsQuery; colors: Colors; onUsage: (usage: Partial<Usage>) => void; onLink: (url: string) => void }) {
-  const { path, by } = query.usage, last = path.at(-1);
+export function UsagePath({ view, usage, colors, onUsage, onLink }: { view: UsageView; usage: Usage; colors: Colors; onUsage: (usage: Partial<Usage>) => void; onLink: (url: string) => void }) {
+  const { path, by } = usage, last = path.at(-1);
   if (!last) return null;
   const jira = (last.by === "epic" || last.by === "ticket") && last.value && view.jiraBase ? view.jiraBase + encodeURIComponent(last.value) : null;
   const steps = [{ label: "All work", by: path[0]!.by, keep: 0 }, ...path.map((p, i) => ({ label: view.path[i]?.label ?? p.value, by: path[i + 1]?.by ?? by, keep: i + 1 }))];
@@ -42,8 +42,9 @@ export function UsagePath({ view, query, colors, onUsage, onLink }: { view: Usag
   </View>{jira ? <Pressable accessibilityRole="link" accessibilityLabel={`Open ${last.value} in Jira`} onPress={() => onLink(jira)} style={{ minHeight: CONTROL_HEIGHT, minWidth: CONTROL_HEIGHT, flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: 4 }}><Text style={{ color: colors.accent, fontSize: 14, lineHeight: 20 }}>Jira</Text><Icon name="ExternalLink" size={14} color={colors.accent} /></Pressable> : null}</View>;
 }
 
-export function UsageOverview({ view, query, colors, compact, busy, onUsage, header }: { view: UsageView; query: TokenomicsQuery; colors: Colors; compact: boolean; busy: boolean; onUsage: (usage: Partial<Usage>) => void; header?: ReactNode }) {
-  const { by, split, measure, path } = query.usage, { fontScale } = useWindowDimensions(), cp = chartColors(colors);
+/** `usage` is the selection `view` answers. */
+export function UsageOverview({ view, usage, colors, compact, busy, onUsage }: { view: UsageView; usage: Usage; colors: Colors; compact: boolean; busy: boolean; onUsage: (usage: Partial<Usage>) => void }) {
+  const { by, split, measure, path } = usage, { fontScale } = useWindowDimensions(), cp = chartColors(colors);
   const [picked, setPicked] = useState<string | null>(null), [covered, setCovered] = useState(false);
   const money = measure === "cost", size = (t: { tokens: number; cost: number }) => money ? t.cost : t.tokens, show = money ? reportMoney : reportNumber;
   const colorOf = (key: string) => { const i = (SPLIT_ORDER[split] as readonly string[]).indexOf(key); return i < 0 ? cp.other : cp.series[i]!; };
@@ -65,7 +66,7 @@ export function UsageOverview({ view, query, colors, compact, busy, onUsage, hea
     { label: "Requests", value: reportNumber(totals.requests), change: change("requests") },
     { label: "Cache hit", value: `${(100 * input(totals)).toFixed(1)}%`, change: points === null ? "" : Math.abs(points) < 0.05 ? "±0 pp" : `${points > 0 ? "▲" : "▼"} ${Math.abs(points).toFixed(1)} pp` },
   ];
-  const pulse = <View testID="usage-totals" style={{ flexDirection: "row", flexWrap: "wrap", rowGap: compact ? 6 : 12 }}>{stats.map((s) => <View key={s.label} testID={`usage-total-${s.label}`} style={{ width: compact ? "50%" : "25%", paddingRight: 8 }}>
+  const pulse = <View testID="usage-totals" style={{ flexDirection: "row", flexWrap: "wrap", rowGap: compact ? 6 : 12 }}>{stats.map((s) => <View key={s.label} testID={`usage-total-${s.label}`} style={{ width: compact ? "50%" : "25%", paddingRight: 8, justifyContent: "space-between" }}>
     {txt([s.label, s.change].filter(Boolean).join("  "), { muted: true, size: 12 })}{txt(s.value, { size: compact ? 22 : 28, bold: true })}</View>)}</View>;
 
   // Trend: one stacked column per hour, day or week. A tap names the column; the steppers reach every column with a thumb.
@@ -109,7 +110,7 @@ export function UsageOverview({ view, query, colors, compact, busy, onUsage, hea
         <View style={{ flexDirection: "row", gap: 8 }}>{txt(r.note, { muted: true, size: 12, grow: true, lines: 1 })}{txt([other, percent(size(r.totals), whole), change].filter(Boolean).join(" · "), { muted: true, size: 12, right: true })}</View>
       </Pressable>; })}</View>
     {!view.rows.length ? txt("No recorded usage in this period.", { muted: true }) : null}
-    {view.rowCount > view.rows.length ? <Pressable accessibilityRole="button" onPress={() => onUsage({ rows: query.usage.rows < 50 ? 50 : query.usage.rows * 4 })} style={{ minHeight: CONTROL_HEIGHT, justifyContent: "center", alignItems: "center", borderTopWidth: 1, borderColor: colors.border }}>{txt(<Text style={{ color: colors.accent }}>{`Show more · ${(view.rowCount - view.rows.length).toLocaleString("en-US")} left, ${show(view.rest)}`}</Text>)}</Pressable> : null}</>;
+    {view.rowCount > view.rows.length ? <Pressable accessibilityRole="button" onPress={() => onUsage({ rows: usage.rows < 50 ? 50 : Math.min(usage.rows * 4, 100_000) })} style={{ minHeight: CONTROL_HEIGHT, justifyContent: "center", alignItems: "center", borderTopWidth: 1, borderColor: colors.border }}>{txt(<Text style={{ color: colors.accent }}>{`Show more · ${(view.rowCount - view.rows.length).toLocaleString("en-US")} left, ${show(view.rest)}`}</Text>)}</Pressable> : null}</>;
 
   const c = view.coverage, meter = (label: string, value: number) => <View key={label} style={{ gap: 4 }}><View style={{ flexDirection: "row", gap: 8 }}>{txt(label, { grow: true })}{txt(percent(value, totals.tokens), { bold: true })}</View><View style={{ height: 6, borderRadius: 3, backgroundColor: colors.surface2, overflow: "hidden" }}><View style={{ width: `${(100 * value) / Math.max(1, totals.tokens)}%`, height: 6, backgroundColor: colors.accent }} /></View></View>;
   const fact = (label: string, value: string) => <View key={label} style={{ flexDirection: "row", gap: 12 }}>{txt(label, { muted: true, size: 13 })}{txt(value, { size: 13, right: true, grow: true })}</View>;
@@ -124,7 +125,6 @@ export function UsageOverview({ view, query, colors, compact, busy, onUsage, hea
 
   const warning = usageWarning(view);
   return <View testID="usage-overview" style={{ gap: compact ? 10 : 16, opacity: busy ? 0.6 : 1 }}>
-    {header}
     {where?.title ? txt(where.title, { size: 16, bold: true }) : null}
     <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
       <View style={{ flexDirection: "row" }}>{chip("Tokens", !money, () => onUsage({ measure: "tok" }), "left")}{chip("Cost", money, () => onUsage({ measure: "cost" }), "right")}</View>
