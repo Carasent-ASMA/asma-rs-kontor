@@ -1399,14 +1399,24 @@ try {
         earlier.item.messageId!==priorInput || earlier.provider!==agent.provider ||
         earlier.item.messageId===messageId) throw Error();
     if (step==="resume-proof") {
-      if (entries[prior+1]!==accepted || accepted.provider!==agent.provider ||
-          accepted.turnId===earlier.turnId || input.messageId!==messageId || input.text!==text ||
-          accepted.seqStart<=seq || accepted.seqEnd>=tail.seqStart ||
-          (tail.turnId!==accepted.turnId &&
-            (tail.turnId!=null || agent.status!=="error" || !last.text.startsWith("[System Error] "))) ||
-          entries.filter(e=>isInput(e) && e.item.messageId===messageId).length!==1)
+      const resumed=entries[prior+1], later=entries.slice(prior+2).filter(isInput);
+      const peer=e=>e.item.agentMessage!==undefined || e.item.name==="agent_message" ||
+        e.item.callId?.startsWith("paseo-agent-message:") ||
+        e.item.callId?.startsWith("paseo-change-request:") ||
+        e.item.callId?.startsWith("paseo-system:");
+      if (!valid(resumed) || !isInput(resumed) || resumed.provider!==agent.provider ||
+          resumed.item.messageId!==messageId || resumed.item.text!==text ||
+          typeof resumed.turnId!=="string" || !resumed.turnId.trim() ||
+          resumed.turnId===earlier.turnId || resumed.seqStart<=seq ||
+          resumed.seqEnd>=tail.seqStart ||
+          entries.filter(e=>isInput(e) && e.item.messageId===messageId).length!==1 ||
+          later.some(e=>e.item.type!=="parent_input" || peer(e)) ||
+          entries.slice(prior+1).some(e=>peer(e) ||
+            (e!==resumed && e.item.messageId===messageId)) ||
+          (!later.length && tail.turnId!==resumed.turnId &&
+            (tail.turnId!=null || agent.status!=="error" || !last.text.startsWith("[System Error] "))))
         throw Error();
-      evidence.admission={first:accepted.seqStart,turn:hash(accepted.turnId),session:evidence.session};
+      evidence.admission={first:resumed.seqStart,turn:hash(resumed.turnId),session:evidence.session};
     } else {
       if (earlier!==accepted || entries[prior]!==tail || evidence.error!==operation.error ||
           evidence.status!==(operation.error===null?"idle":"error") ||
@@ -1696,6 +1706,22 @@ def error_text(text: str) -> str:
     return _strip_code(text.removeprefix("[System Error] "))
 
 
+def transport_error(error: str, provider: str | None = None) -> bool:
+    """Known connection failures only. Never capacity, provider exit or handoff."""
+    if provider == "opencode" and re.fullmatch(r"The operation timed out\.", error):
+        return True
+    return bool(
+        re.fullmatch(
+            r"(?:Connection reset by peer|ECONNRESET|ETIMEDOUT|Request timed out|"
+            r"Service unavailable|Bad Gateway|Gateway Timeout|"
+            r"stream disconnected before completion: (?:connection reset by peer|request timed out))"
+            r"(?: \(request_id: [a-zA-Z0-9_-]+\))?",
+            error,
+            re.IGNORECASE,
+        )
+    )
+
+
 def session(
     place: dict, attempt: dict, status: str, last: dict, input_id: str, pool=None
 ) -> tuple[str, int]:
@@ -1947,6 +1973,28 @@ def _assertion_check(row: dict, cwd: str | None) -> str | None:
     return None
 
 
+def _tool_refused(row: dict) -> bool:
+    """A failed tool call stops recovery when a permission refused or it was cancelled."""
+
+    def strings(value):
+        if isinstance(value, str):
+            yield value
+        elif isinstance(value, dict):
+            for item in value.values():
+                yield from strings(item)
+        elif isinstance(value, list):
+            for item in value:
+                yield from strings(item)
+
+    return bool(
+        re.search(
+            r"permission|denied|refused|rejected|cancel|abort|interrupt",
+            " ".join([*strings(row.get("error")), *strings(row.get("detail"))]),
+            re.IGNORECASE,
+        )
+    )
+
+
 def trigger(
     fields: dict,
     status: str,
@@ -1965,6 +2013,12 @@ def trigger(
         limit = True
     if not rows or rows[-1].get("type") != "assistant_message":
         return None
+    text = rows[-1].get("text")
+    error = None
+    transport = False
+    if not pool and status == "error" and isinstance(text, str) and text.startswith("[System Error] "):
+        error = error_text(text)
+        transport = transport_error(error, provider)
     # Only a requested stop can use a later completed recheck as evidence.
     # Work backwards so a pass can resolve just one earlier failed assertion.
     repairs = not pool and status == "idle" and checkpoint(fields, rows[-1])
@@ -2000,20 +2054,20 @@ def trigger(
                 passes[check] = passes.get(check, 0) + 1
         elif check and passes.get(check):
             passes[check] -= 1
+        elif transport and row.get("status") == "failed" and not _tool_refused(row):
+            continue
         elif not _failed_read(row) and not (
             repairs and later_success and _missing_shell_read(row, cwd)
         ):
             return None
-    text = rows[-1].get("text")
     if pool:
         return "pool_exhausted"
     if status == "idle" and _requested(fields, rows[-1], "KONTOR_HANDOFF"):
         return "handoff"
     if status == "idle" and checkpoint(fields, rows[-1]):
         return "checkpoint"
-    if status != "error" or not isinstance(text, str) or not text.startswith("[System Error] "):
+    if error is None:
         return None
-    error = error_text(text)
     if re.fullmatch(
         r"(?:Insufficient Balance|Quota exceeded|Rate limit exceeded|Model retired|Provider unavailable)"
         r"(?: \(request_id: [a-zA-Z0-9_-]+\))?",
@@ -2021,22 +2075,13 @@ def trigger(
         re.IGNORECASE,
     ):
         return "capacity"
-    if provider == "opencode" and re.fullmatch(r"The operation timed out\.", error):
+    if transport:
         return "transport"
     if re.fullmatch(
         r"Codex app-server exited with code [1-9][0-9]* and signal null(?:\nprovider crashed)?",
         error,
     ):
         return "provider_exit"
-    if re.fullmatch(
-        r"(?:Connection reset by peer|ECONNRESET|ETIMEDOUT|Request timed out|"
-        r"Service unavailable|Bad Gateway|Gateway Timeout|"
-        r"stream disconnected before completion: (?:connection reset by peer|request timed out))"
-        r"(?: \(request_id: [a-zA-Z0-9_-]+\))?",
-        error,
-        re.IGNORECASE,
-    ):
-        return "transport"
     return None
 
 
@@ -2046,6 +2091,7 @@ def instruction(
     *,
     brief: str | None = None,
     leads: list[str] | None = None,
+    lead_follow: bool = False,
 ) -> str:
     message = (
         f"Continue unfinished work on the original task {receipt['message_id']} "
@@ -2055,6 +2101,11 @@ def instruction(
         "If already complete, return the evidence only. Respect any stop, permission, "
         "or ownership hold. Otherwise finish the remaining work and verify the outcome."
     )
+    if lead_follow:
+        message += (
+            "\nThe lead's latest message counts, also when it says stop, and first "
+            "check what is already done so nothing is done twice."
+        )
     if brief is not None:
         message += "\n\nFull assignment:\n" + brief
     if leads:
@@ -2065,7 +2116,12 @@ def instruction(
 def native_resume(attempt, place, title, record, *, reserve=None):
     """Send once through the SDK or prove the reserved input on the same turn history."""
     resume = record["resume"]
-    message = instruction({"message_id": attempt["accepted_id"]}, record["nonce"])
+    lead_follow = record.get("lead_follow", False)
+    if type(lead_follow) is not bool:
+        raise ValueError("Changed continuation intent.")
+    message = instruction(
+        {"message_id": attempt["accepted_id"]}, record["nonce"], lead_follow=lead_follow
+    )
     message_id = resume["id"]
     if (
         not isinstance(message_id, str)

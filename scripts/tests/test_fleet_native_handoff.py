@@ -15,7 +15,7 @@ sys.path.insert(
     0, str(Path(__file__).resolve().parents[2] / "workflow/skills/epic-orchestration/scripts")
 )
 import test_fleet_dispatch as fixture  # noqa: E402
-from kontor_fleet import dispatch as d  # noqa: E402
+from kontor_fleet import dispatch as d, watcher  # noqa: E402
 
 REAL_CHECK_OUTPUT = subprocess.check_output
 
@@ -752,6 +752,87 @@ class NativeResume(unittest.TestCase):
             self.call()
         self.assertFalse(self.requests.exists())
 
+    PARENT = "00000000-0000-4000-8000-000000000241"
+    PROBE = "00000000-0000-4000-8000-000000000242"
+    WORK = "00000000-0000-4000-8000-000000000243"
+    LATER = "00000000-0000-4000-8000-000000000245"
+    RESUME_ID = "62b5b1e1-ad2a-4479-98c8-999cb2eef45a"
+
+    def parent_page(self, *, later_sender=None, later_kind="peer"):
+        self.rows.clear()
+        self.attempt.update(
+            accepted_id=self.WORK,
+            ready_id=self.PROBE,
+            parent_input=dict(owner=self.PARENT, id=self.WORK),
+        )
+        self.agent["labels"] = {"paseo.parent-agent-id": self.PARENT}
+        self.page["agent"] = self.agent
+        error = "[System Error] Connection reset by peer"
+
+        def delivery(sender, text, identity):
+            return dict(
+                name="agent_message",
+                callId="paseo-agent-message:" + identity,
+                status="completed",
+                error=None,
+                agentMessage=dict(event="message", sender=dict(id=sender), text=text),
+            )
+
+        self.add("probe-turn", "tool_call", **delivery(self.PARENT, "probe", self.PROBE))
+        self.add("probe-turn", "assistant_message", text="READY")
+        self.add(
+            "work-turn", "tool_call", **delivery(self.PARENT, "Finish the draft", self.WORK)
+        )
+        self.add(None, "assistant_message", text=error)
+        self.text = d.continuation.instruction(
+            {"message_id": self.WORK}, "nonce", lead_follow=True
+        )
+        self.add(
+            "resumed-turn", "user_message", messageId=self.RESUME_ID, text=self.text
+        )
+        sender = later_sender or self.PARENT
+        if later_kind == "peer":
+            later = delivery(sender, "Also update the docs", self.LATER)
+            self.add("later-turn", "tool_call", **later)
+        else:
+            self.add(
+                "later-turn",
+                "user_message",
+                messageId=self.LATER,
+                text="Also update the docs",
+            )
+        self.add("later-turn", "assistant_message", text="Completed")
+        self.resume = dict(
+            id=self.RESUME_ID,
+            session=self.session,
+            prior_input=self.WORK,
+            last=d._sha(error),
+            error=d._sha("Connection reset by peer"),
+            expiry=4102444800000,
+        )
+        self.record = dict(
+            resume=self.resume,
+            nonce="nonce",
+            seq=4,
+            prompt_hash=d._sha(self.text),
+            reason="transport",
+            lead_follow=True,
+        )
+
+    def test_resume_proof_with_later_lead_message(self):
+        self.parent_page()
+        self.assertEqual(
+            self.call(),
+            dict(first=5, turn=d._sha("resumed-turn"), session=self.session),
+        )
+
+    def test_resume_proof_refuses_later_message_from_another_sender(self):
+        for kind, sender in (("peer", "00000000-0000-4000-8000-000000000299"), ("person", None)):
+            with self.subTest(kind=kind):
+                self.parent_page(later_sender=sender, later_kind="peer" if kind == "peer" else "person")
+                with self.assertRaises(ValueError):
+                    self.call()
+
 
 @unittest.skipUnless(shutil.which("node"), "needs Node for the qualified client bridge")
 class TransportReplay(unittest.TestCase):
@@ -974,9 +1055,15 @@ class CommitRecovery(unittest.TestCase):
 
     AGENT = "12345678-0000-0000-0000-000000000000"
     SESSION_ID = "source-session"
+    PARENT = "00000000-0000-4000-8000-000000000241"
+    PROBE = "00000000-0000-4000-8000-000000000242"
+    CORRECTION = "00000000-0000-4000-8000-000000000244"
+    LATER = "00000000-0000-4000-8000-000000000245"
 
-    def start_world(self, source="opencode"):
+    def start_world(self, source="opencode", *, lead=False):
         self.source = source
+        self.lead = lead
+        self.watch_grant = None
         owner = self.owner = fixture.Dispatch()
         owner.setUp()
         self.addCleanup(owner.doCleanups)
@@ -1025,8 +1112,16 @@ else:
         owner.reject = False
         config = owner.root / "orchestration/tooling.yml"
         config.write_text(
-            "direct_delivery:\n  recovery_scope: fleet\n  slot_roles: {make: DEV}\n"
-            "  modes: {claude: auto-review, codex: auto-review, opencode: build}\n"
+            (
+                "direct_delivery:\n  roles: {team/example/make: DEV}\n"
+                "  modes: {claude: auto-review, codex: auto-review, opencode: build}\n"
+                "  watch_bindings: [team/example/make]\n"
+            )
+            if lead
+            else (
+                "direct_delivery:\n  recovery_scope: fleet\n  slot_roles: {make: DEV}\n"
+                "  modes: {claude: auto-review, codex: auto-review, opencode: build}\n"
+            )
         )
         (owner.root / "orchestration/fleet.yml").write_text(
             "schema_version: 2\nbindings: {team/example/make: configured}\n"
@@ -1093,12 +1188,65 @@ else:
             mock = patch.object(module, attr, value)
             mock.start()
             self.addCleanup(mock.stop)
-        self.assertEqual(self.deliver()["status"], "accepted")
-        self.a = owner.agents[-1]
-        self.write_host()
+        if lead:
+            env_parent = patch.dict(os.environ, PASEO_AGENT_ID=self.PARENT)
+            env_parent.start()
+            self.addCleanup(env_parent.stop)
+            for module, attr, value in (
+                (d.supervision, "parent_identity", lambda parent: fixture.DIGEST),
+                (d.follow, "subscribe", lambda *args, **kwargs: True),
+                (d, "_SEND_READBACK_SECONDS", 0),
+            ):
+                mock = patch.object(module, attr, value)
+                mock.start()
+                self.addCleanup(mock.stop)
+            self.watch_grant = lambda *_: fixture.DIGEST
+            paseo = owner.paseo
+
+            def lead_paseo(*args):
+                result = paseo(*args)
+                if args[0] == "run":
+                    self.a = owner.agents[-1]
+                    self.a["seat"]["labels"]["paseo.parent-agent-id"] = self.PARENT
+                    self.a["rows"] = [
+                        self.delivery(self.PARENT, args[-1], self.PROBE),
+                        dict(type="assistant_message", text="READY"),
+                    ]
+                    self.write_host()
+                return result
+
+            mock = patch.object(d, "_paseo", lead_paseo)
+            mock.start()
+            self.addCleanup(mock.stop)
+        if lead:
+            self.assertEqual(self.deliver()["status"], "uncertain")
+            self.a = owner.agents[-1]
+            project = d.guidance._config(owner.root)[0]
+            state = d._read_state(project, fixture.GOAL)
+            work = state["attempts"][-1]["parent_input"]["id"]
+            self.a["rows"].append(self.delivery(self.PARENT, fixture.PROMPT, work))
+            self.write_host()
+            self.assertEqual(self.deliver()["status"], "accepted")
+        else:
+            self.assertEqual(self.deliver()["status"], "accepted")
+            self.a = owner.agents[-1]
+            self.write_host()
+
+    def delivery(self, sender, text, identity):
+        return dict(
+            type="tool_call",
+            name="agent_message",
+            callId="paseo-agent-message:" + identity,
+            status="completed",
+            error=None,
+            agentMessage=dict(event="message", sender=dict(id=sender), text=text),
+        )
 
     def deliver(self):
-        return self.owner.deliver(supervise=True)
+        options = {}
+        if getattr(self, "watch_grant", None) is not None:
+            options["watch_grant"] = self.watch_grant
+        return self.owner.deliver(supervise=True, **options)
 
     def git_at(self, cwd, *args):
         return subprocess.check_output(
@@ -1127,7 +1275,10 @@ else:
         turn = "probe-turn"
         number = 0
         for index, row in enumerate(self.a["rows"], 1):
-            if index > 2 and row.get("type") in ("user_message", "parent_input"):
+            if index > 2 and (
+                row.get("type") in ("user_message", "parent_input")
+                or (getattr(self, "lead", False) and d.reply.peer(row))
+            ):
                 number += 1
                 turn = f"turn-{number}"
             item = deepcopy(row)
@@ -1367,6 +1518,145 @@ else:
                 self.advance()
         self.assertEqual(committed, [True])
         self.assertFalse((self.cli / "requests").exists())
+
+    def request_lines(self):
+        requests = self.cli / "requests"
+        if not requests.exists():
+            return []
+        return [json.loads(line) for line in requests.read_text().splitlines()]
+
+    def record_result(self):
+        project = d.guidance._config(self.owner.root)[0]
+        state = d._read_state(project, fixture.GOAL)
+        attempt = state["attempts"][-1]
+        with d.guidance._history(project) as db:
+            db.execute(
+                "INSERT OR IGNORE INTO pins VALUES (?,?,?,?,?,?,?,?)",
+                (
+                    attempt["assignment_id"],
+                    d._sha("scope"),
+                    fixture.GOAL,
+                    d._sha(fixture.PROMPT),
+                    0,
+                    d._sha("profile"),
+                    "guided",
+                    attempt["prompt_hash"],
+                ),
+            )
+        expected = dict(
+            assignment_id=attempt["assignment_id"],
+            outcome="verified",
+            executor="worker",
+            verifier="checker",
+        )
+        evidence_path = self.owner.root / "evidence.json"
+        result_path = self.owner.root / "result.json"
+        evidence_path.write_text(json.dumps({**expected, "evidence": {"check": "ok"}}))
+        result_path.write_text(json.dumps({**expected, "evidence_path": str(evidence_path)}))
+        return d.guidance.record(self.owner.root, result_path)
+
+    def test_commit_with_lead_correction_timeout_resumes_once(self):
+        self.start_world("opencode", lead=True)
+        self.commit_file()
+        self.a["rows"].append(
+            self.delivery(self.PARENT, "Please correct the work", self.CORRECTION)
+        )
+        self.fail("The operation timed out.", code="unknown")
+        result = self.advance()
+        self.assertIn(result["status"], ("resume_unconfirmed", "accepted"))
+        lines = self.request_lines()
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(lines[0]["text"], fixture.PROMPT)
+        resume = lines[1]
+        self.assertIn("lead's latest message counts", resume["text"])
+        state = d._read_state(d.guidance._config(self.owner.root)[0], fixture.GOAL)
+        (record,) = state["recovery"]["attempts"]
+        self.assertEqual(record["reason"], "transport")
+        self.assertTrue(record["lead_follow"])
+        self.assertEqual(record["resume"]["prior_input"], self.CORRECTION)
+        self.assertEqual(record["resume"]["id"], resume["options"]["messageId"])
+
+    def test_correction_failed_edit_later_lead_message_resumes_and_records_result(self):
+        self.start_world("opencode", lead=True)
+        self.commit_file()
+        self.a["rows"].append(
+            self.delivery(self.PARENT, "Please correct the work", self.CORRECTION)
+        )
+        self.a["rows"].append(
+            dict(
+                type="tool_call",
+                name="Edit",
+                callId="edit-1",
+                status="failed",
+                error={"message": "String not found"},
+            )
+        )
+        self.fail("The operation timed out.", code="unknown")
+        self.advance()
+        lines = self.request_lines()
+        self.assertEqual(len(lines), 2)
+        resume = lines[1]
+        self.assertIn("lead's latest message counts", resume["text"])
+        self.assertTrue(resume["text"].endswith("nothing is done twice."))
+        resume_id = resume["options"]["messageId"]
+        self.a["rows"].append(
+            dict(type="user_message", text=resume["text"], messageId=resume_id)
+        )
+        self.a["rows"].append(
+            self.delivery(self.PARENT, "Also update the docs", self.LATER)
+        )
+        self.a["rows"].append(dict(type="assistant_message", text="Done."))
+        self.a["info"]["Status"] = self.a["seat"]["status"] = "idle"
+        self.seq = len(self.a["rows"])
+        result = self.advance()
+        self.assertEqual(result["status"], "reply_observed")
+        project = d.guidance._config(self.owner.root)[0]
+        state = d._read_state(project, fixture.GOAL)
+        self.assertEqual(state["phase"], "accepted")
+        self.assertEqual(state["recovery"]["attempts"][-1]["accepted_id"], resume_id)
+        self.assertNotIn("reply_proof", state)
+        self.assertEqual(len(self.request_lines()), 2)
+        self.assertTrue(watcher.pending(project))
+        recorded = self.record_result()
+        self.assertTrue(recorded["recorded"])
+        with patch.dict(os.environ, {"PASEO_AGENT_ID": ""}):
+            d.supervision.sweep(
+                self.owner.root,
+                lambda *_: None,
+                lambda: None,
+                watch_grant=lambda *_: fixture.DIGEST,
+            )
+        self.assertFalse(watcher.pending(project))
+
+    def test_lead_message_during_final_read_prevents_resume(self):
+        self.start_world("opencode", lead=True)
+        self.commit_file()
+        self.a["rows"].append(
+            self.delivery(self.PARENT, "Please correct the work", self.CORRECTION)
+        )
+        self.fail("The operation timed out.", code="unknown")
+        save = d._save
+        injected = []
+
+        def add_message(*args, **kwargs):
+            save(*args, **kwargs)
+            if args[3] == "resuming" and not injected:
+                injected.append(True)
+                self.a["rows"].append(
+                    self.delivery(self.PARENT, "One more note", self.LATER)
+                )
+                self.write_host()
+
+        with patch.object(d, "_save", add_message):
+            result = self.advance()
+        self.assertEqual(injected, [True])
+        self.assertEqual(
+            (result["status"], result.get("reason")), ("held", "changed_before_send")
+        )
+        self.assertEqual(len(self.request_lines()), 1)
+        state = d._read_state(d.guidance._config(self.owner.root)[0], fixture.GOAL)
+        self.assertEqual(state["recovery"]["attempts"], [])
+        self.assertEqual(state["phase"], "accepted")
 
 
 @unittest.skipUnless(
