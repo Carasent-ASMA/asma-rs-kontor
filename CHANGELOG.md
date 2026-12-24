@@ -82,7 +82,8 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `--project-root` and `--repo`. It uses `project.forge.base_branch` as the
   default fallback, auto-syncs the base branch unless `--no-latest`, selects
   one repository plus its `package.json` link dependencies or `all`/`*`, and
-  never creates a branch. Dirty or unpushed work blocks a single-repository
+  has no branch-creation options; a branch that exists only on the remote gets
+  its local tracking copy. Dirty or unpushed work blocks a single-repository
   switch and is skipped and named with `all`; an unfinished merge, rebase,
   cherry-pick or revert and a detached commit not contained in any branch,
   remote branch or tag are blockers too. `--safe-carry` restores changes from a

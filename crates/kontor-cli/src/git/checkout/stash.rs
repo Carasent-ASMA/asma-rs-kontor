@@ -11,11 +11,59 @@ use super::process::{
 const STASH_MESSAGE_PREFIX: &str = "kontor-safe-carry-checkout";
 
 #[derive(Debug, Clone)]
+pub(super) enum StashOrigin {
+    Branch(String),
+    Commit(String),
+    Unknown,
+}
+
+impl StashOrigin {
+    fn capture(path: &Path, verbose: bool) -> Self {
+        let branch = cleanup_read_git(
+            path,
+            &["symbolic-ref", "--quiet", "--short", "HEAD"],
+            verbose,
+        );
+        if branch.success() {
+            let name = branch.stdout.trim();
+            if !name.is_empty() {
+                return Self::Branch(name.to_owned());
+            }
+        }
+        let commit = cleanup_read_git(path, &["rev-parse", "--verify", "HEAD"], verbose);
+        if commit.success() {
+            let oid = commit.stdout.trim();
+            if !oid.is_empty() {
+                return Self::Commit(oid.to_owned());
+            }
+        }
+        Self::Unknown
+    }
+}
+
+#[derive(Debug, Clone)]
 pub(super) struct SavedStash {
     pub label: String,
     pub path: PathBuf,
     pub oid: Option<String>,
     pub message: String,
+    pub origin: StashOrigin,
+}
+
+fn saved_stash(
+    label: &str,
+    path: &Path,
+    oid: Option<String>,
+    message: String,
+    origin: &StashOrigin,
+) -> SavedStash {
+    SavedStash {
+        label: label.to_owned(),
+        path: path.to_path_buf(),
+        oid,
+        message,
+        origin: origin.clone(),
+    }
 }
 
 pub(super) struct StashOutcome {
@@ -29,6 +77,7 @@ pub(super) struct RestoreReport {
 }
 
 pub(super) fn stash_repo(path: &Path, label: &str, verbose: bool) -> StashOutcome {
+    let origin = StashOrigin::capture(path, verbose);
     let message = format!("{STASH_MESSAGE_PREFIX}-{}", unique_token());
     say(format!("{label}: safe-carry stash"));
     let result = write_git(
@@ -43,18 +92,21 @@ pub(super) fn stash_repo(path: &Path, label: &str, verbose: bool) -> StashOutcom
         } else {
             format!("{label}: failed to stash changes for safe-carry: {detail}")
         };
-        return stash_failed(path, label, message, base, nonzero(result.code), verbose);
+        return stash_failed(
+            path,
+            label,
+            message,
+            base,
+            nonzero(result.code),
+            verbose,
+            &origin,
+        );
     }
     match find_stash_oids(path, &message, verbose) {
         Ok(oids) if oids.len() == 1 => {
             let oid = oids.into_iter().next().unwrap_or_default();
             StashOutcome {
-                saved: Some(SavedStash {
-                    label: label.to_owned(),
-                    path: path.to_path_buf(),
-                    oid: Some(oid),
-                    message,
-                }),
+                saved: Some(saved_stash(label, path, Some(oid), message, &origin)),
                 failure: None,
                 code: 0,
             }
@@ -70,12 +122,7 @@ pub(super) fn stash_repo(path: &Path, label: &str, verbose: bool) -> StashOutcom
                 "{label}: safe-carry stash was created but its object id could not be determined ({reason}); look for this stash message in git stash list: {message}"
             );
             StashOutcome {
-                saved: Some(SavedStash {
-                    label: label.to_owned(),
-                    path: path.to_path_buf(),
-                    oid: None,
-                    message,
-                }),
+                saved: Some(saved_stash(label, path, None, message, &origin)),
                 failure: Some(failure),
                 code: 1,
             }
@@ -85,12 +132,7 @@ pub(super) fn stash_repo(path: &Path, label: &str, verbose: bool) -> StashOutcom
                 "{label}: safe-carry stash was created but its object id could not be read ({reason}); look for this stash message in git stash list: {message}"
             );
             StashOutcome {
-                saved: Some(SavedStash {
-                    label: label.to_owned(),
-                    path: path.to_path_buf(),
-                    oid: None,
-                    message,
-                }),
+                saved: Some(saved_stash(label, path, None, message, &origin)),
                 failure: Some(failure),
                 code: 1,
             }
@@ -105,25 +147,24 @@ fn stash_failed(
     base: String,
     code: i32,
     verbose: bool,
+    origin: &StashOrigin,
 ) -> StashOutcome {
     match find_stash_oids(path, &message, verbose) {
         Ok(oids) if oids.len() == 1 => {
             let oid = oids.into_iter().next().unwrap_or_default();
             StashOutcome {
-                saved: Some(SavedStash {
-                    label: label.to_owned(),
-                    path: path.to_path_buf(),
-                    oid: Some(oid),
-                    message,
-                }),
+                saved: Some(saved_stash(label, path, Some(oid), message, origin)),
                 failure: Some(base),
                 code,
             }
         }
-        Ok(oids) if oids.is_empty() && folder_has_local_changes(path, verbose) == Some(true) => {
-            let failure = format!(
-                "{base}; working tree still has local changes; no stash entry was created for message: {message}"
-            );
+        Ok(oids) if oids.is_empty() => {
+            let folder_state = match folder_has_local_changes(path, verbose) {
+                Some(true) => "your changes are still in the folder".to_owned(),
+                Some(false) => "the folder has no local changes now; another program may have stashed them, see git stash list".to_owned(),
+                None => "the folder state could not be read; check git status and git stash list".to_owned(),
+            };
+            let failure = format!("{base}; no stash entry was created; {folder_state}");
             StashOutcome {
                 saved: None,
                 failure: Some(failure),
@@ -131,21 +172,12 @@ fn stash_failed(
             }
         }
         Ok(oids) => {
-            let reason = if oids.is_empty() {
-                "no matching entry was listed".to_owned()
-            } else {
-                format!("git stash list showed {} matching entries", oids.len())
-            };
+            let reason = format!("git stash list showed {} matching entries", oids.len());
             let failure = format!(
                 "{base}; safe-carry stash entry could not be identified ({reason}); look for this stash message in git stash list: {message}"
             );
             StashOutcome {
-                saved: Some(SavedStash {
-                    label: label.to_owned(),
-                    path: path.to_path_buf(),
-                    oid: None,
-                    message,
-                }),
+                saved: Some(saved_stash(label, path, None, message, origin)),
                 failure: Some(failure),
                 code,
             }
@@ -155,12 +187,7 @@ fn stash_failed(
                 "{base}; git stash list failed while checking for the entry ({reason}); look for this stash message in git stash list: {message}"
             );
             StashOutcome {
-                saved: Some(SavedStash {
-                    label: label.to_owned(),
-                    path: path.to_path_buf(),
-                    oid: None,
-                    message,
-                }),
+                saved: Some(saved_stash(label, path, None, message, origin)),
                 failure: Some(failure),
                 code,
             }
@@ -228,7 +255,6 @@ pub(super) fn restore_stashes(stashes: &[SavedStash], verbose: bool) -> RestoreR
             continue;
         };
         let args = ["stash", "apply", "--index", oid.as_str()];
-        say(display_command(&item.path, &args));
         let result = cleanup_git(&item.path, &args, verbose);
         if result.success() {
             restored += 1;
@@ -250,10 +276,45 @@ pub(super) fn restore_stashes(stashes: &[SavedStash], verbose: bool) -> RestoreR
                 ));
             }
             say(format!("Recovery copy retained: {oid}"));
-            say(format!(
-                "Restore with: {}",
-                display_command(&item.path, &args)
-            ));
+            let conflicts = cleanup_read_git(
+                &item.path,
+                &["diff", "--name-only", "--diff-filter=U"],
+                verbose,
+            );
+            let has_conflicts = conflicts.success() && !conflicts.stdout.trim().is_empty();
+            if has_conflicts {
+                say(format!(
+                    "{}: conflicts are marked in the files and must be resolved there",
+                    item.label
+                ));
+                say(format!("The complete copy is stash {oid}"));
+            } else {
+                match &item.origin {
+                    StashOrigin::Branch(branch) => {
+                        let switch = ["switch", "--no-recurse-submodules", "--", branch.as_str()];
+                        say(format!(
+                            "Switch back with: {}",
+                            display_command(&item.path, &switch)
+                        ));
+                    }
+                    StashOrigin::Commit(commit) => {
+                        let switch = ["switch", "--detach", commit.as_str()];
+                        say(format!(
+                            "Switch back with: {}",
+                            display_command(&item.path, &switch)
+                        ));
+                    }
+                    StashOrigin::Unknown => {
+                        say(
+                            "Switch back to the branch or commit where the stash was made, then restore",
+                        );
+                    }
+                }
+                say(format!(
+                    "Restore with: {}",
+                    display_command(&item.path, &args)
+                ));
+            }
             failures.push((item.label.clone(), nonzero(result.code)));
         }
     }

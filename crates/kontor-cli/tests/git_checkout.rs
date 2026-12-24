@@ -626,7 +626,7 @@ fn safe_carry_restores_staged_unstaged_and_untracked_files_and_retains_the_stash
 }
 
 #[test]
-fn safe_carry_conflict_on_restore_keeps_stash_and_prints_exact_recovery_command() {
+fn safe_carry_conflict_on_restore_keeps_stash_and_says_resolve_conflicts() {
     let fixture = Fixture::new(&["shared/one"]);
     let module = fixture.module("shared/one");
     add_branch_with_file(&module, "develop", "tracked.txt", "develop content\n");
@@ -639,10 +639,12 @@ fn safe_carry_conflict_on_restore_keeps_stash_and_prints_exact_recovery_command(
     assert_eq!(stashes.len(), 1, "{stashes:?}");
     let oid = &stashes[0].0;
     let text = combined(&output);
+    assert!(text.contains("The complete copy is stash"), "{text}");
     assert!(text.contains(oid), "{text}");
-    let canonical = module.canonicalize().unwrap();
-    let expected = format!("git -C {} stash apply --index {oid}", canonical.display());
-    assert!(text.contains(&expected), "{text}");
+    assert!(text.contains("conflicts are marked in the files"), "{text}");
+    assert!(text.contains("must be resolved there"), "{text}");
+    assert!(!text.contains("Restore with:"), "{text}");
+    assert!(!text.contains("stash apply --index"), "{text}");
     assert!(text.contains("Recovery copy retained"), "{text}");
     assert!(git(&module, &["diff", "--name-only", "--diff-filter=U"]).contains("tracked.txt"));
     assert_eq!(stash_entries(&module).len(), 1);
@@ -848,7 +850,7 @@ fn force_drop_with_merge_in_progress_prints_both_commit_ids_and_only_touches_cho
     let text = combined(&output);
     assert!(text.contains(&format!("stays on commit {stays}")), "{text}");
     assert!(
-        text.contains(&format!("drops merge commit {feature}")),
+        text.contains(&format!("will drop merge commit {feature}")),
         "{text}"
     );
     assert!(stash_entries(&one).is_empty());
@@ -885,7 +887,10 @@ fn force_drop_resets_ahead_commit_to_upstream_and_prints_both_ids() {
         text.contains(&format!("stays on commit {upstream}")),
         "{text}"
     );
-    assert!(text.contains(&format!("drops commit {dropped}")), "{text}");
+    assert!(
+        text.contains(&format!("will drop commit {dropped}")),
+        "{text}"
+    );
 }
 
 #[test]
@@ -1547,7 +1552,7 @@ fn multi_repo_partial_failure_restores_all_stashes_and_reports_each_repo() {
 }
 
 #[test]
-fn multi_repo_restore_failures_all_print_oid_and_exact_command() {
+fn multi_repo_restore_conflicts_name_each_complete_stash_without_apply_command() {
     let fixture = Fixture::new(&["a/one", "b/two"]);
     let one = fixture.module("a/one");
     let two = fixture.module("b/two");
@@ -1560,16 +1565,19 @@ fn multi_repo_restore_failures_all_print_oid_and_exact_command() {
     let output = fixture.checkout(&fixture.root, &["develop", "--repo", "all", "--safe-carry"]);
     assert_eq!(output.status.code(), Some(1), "{}", combined(&output));
     let text = combined(&output);
+    assert!(!text.contains("Restore with:"), "{text}");
+    assert!(!text.contains("stash apply --index"), "{text}");
     for repo in [&one, &two] {
         assert_eq!(branch(repo), "develop");
         assert!(git(repo, &["diff", "--name-only", "--diff-filter=U"]).contains("tracked.txt"));
         let stashes = stash_entries(repo);
         assert_eq!(stashes.len(), 1, "{stashes:?}");
         let oid = &stashes[0].0;
-        let canonical = repo.canonicalize().unwrap();
-        let command = format!("git -C {} stash apply --index {oid}", canonical.display());
-        assert!(text.contains(&command), "{text}");
-        assert!(text.contains(oid), "{text}");
+        assert!(
+            text.contains(&format!("The complete copy is stash {oid}")),
+            "{text}"
+        );
+        assert!(text.contains("conflicts are marked in the files"), "{text}");
     }
     assert!(
         text.contains("Safe-carry: restored 0 of 2 repo(s)"),
@@ -1953,7 +1961,7 @@ fn detached_head_with_own_commit_is_unpushed_work() {
     let output = fixture.checkout(&one, &["develop", "--force-drop"]);
     assert_eq!(output.status.code(), Some(0), "{}", combined(&output));
     let text = combined(&output);
-    assert!(text.contains("drops detached commit"), "{text}");
+    assert!(text.contains("will drop detached commit"), "{text}");
     assert!(text.contains(&detached_oid), "{text}");
     assert_eq!(branch(&one), "develop");
 
@@ -2148,7 +2156,7 @@ fn force_drop_during_rebase_reports_drops_before_the_real_after_commit() {
         "{text}"
     );
     let drops_at = text
-        .find("drops rebase")
+        .find("will drop rebase")
         .unwrap_or_else(|| panic!("{text}"));
     let stays_at = text.find("stays on commit").unwrap();
     assert!(drops_at < stays_at, "{text}");
@@ -2286,10 +2294,11 @@ fn stash_list_failure_keeps_the_entry_and_a_truthful_message() {
     let text = combined(&output);
     assert!(text.contains("failed to stash changes"), "{text}");
     assert!(
-        text.contains("working tree still has local changes"),
+        text.contains("no stash entry was created; your changes are still in the folder"),
         "{text}"
     );
-    assert!(text.contains("no stash entry was created"), "{text}");
+    assert!(!text.contains("look for this stash message"), "{text}");
+    assert!(!text.contains("kontor-safe-carry-checkout-"), "{text}");
     assert_eq!(status(&module), before_status);
     assert!(stash_entries(&module).is_empty());
 }
@@ -2913,8 +2922,8 @@ fn pty_ctrl_c_twice_during_restore_keeps_every_change() {
         &["develop", "--safe-carry"],
         &envs,
         vec![
-            serde_json::json!({"kind": "wait_text", "text": "stash apply --index"}),
-            serde_json::json!({"kind": "sleep", "seconds": 0.25}),
+            serde_json::json!({"kind": "wait_text", "text": "shared/one: safe-carry restore"}),
+            serde_json::json!({"kind": "sleep", "seconds": 0.4}),
             serde_json::json!({"kind": "ctrl_c"}),
             serde_json::json!({"kind": "sleep", "seconds": 0.25}),
             serde_json::json!({"kind": "ctrl_c"}),
@@ -3170,7 +3179,7 @@ fn real_rebase_quit_leaves_rebase_head_without_blocking_checkout() {
     let output = fixture.checkout(&module, &["develop", "--force-drop"]);
     assert_eq!(output.status.code(), Some(0), "{}", combined(&output));
     let text = combined(&output);
-    assert!(!text.contains("drops rebase"), "{text}");
+    assert!(!text.contains("will drop rebase"), "{text}");
     assert!(!text.contains("rebase --abort"), "{text}");
     assert_eq!(branch(&module), "develop");
     assert_eq!(head(&module), master_tip);
@@ -3244,4 +3253,529 @@ fn pty_ctrl_c_during_failing_hook_still_reports_switched_and_exits_130() {
         "{}",
         outcome.output
     );
+}
+
+#[test]
+fn submodule_only_changes_with_safe_carry_stay_in_place_and_dry_run_does_not_count_them() {
+    let fixture = Fixture::new(&["apps/parent"]);
+    let parent = fixture.module("apps/parent");
+    let sub_source = fixture.temp.path().join("sub-source");
+    init_repo(&sub_source, None);
+    git(
+        &parent,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            sub_source.to_str().unwrap(),
+            "sub",
+        ],
+    );
+    git(&parent, &["commit", "-qm", "add submodule"]);
+    git(&parent, &["push", "-q", "origin", "master"]);
+    add_branch(&parent, "other");
+    let sub_work = parent.join("sub");
+    fs::write(sub_work.join("tracked.txt"), "inside submodule dirty\n").unwrap();
+    assert_eq!(
+        git(
+            &parent,
+            &["status", "--porcelain=v1", "--ignore-submodules=dirty"]
+        ),
+        ""
+    );
+    assert!(
+        !status(&parent).is_empty(),
+        "plain status sees submodule dirt"
+    );
+    let before_status = status(&parent);
+    let before_index = index_state(&parent);
+
+    let output = fixture.checkout(&parent, &["other", "--dry-run", "--safe-carry"]);
+    assert_eq!(output.status.code(), Some(0), "{}", combined(&output));
+    let text = combined(&output);
+    assert!(
+        text.contains("changes only inside submodules; they stay in place"),
+        "{text}"
+    );
+    assert!(!text.contains("apps/parent: safe-carry stash"), "{text}");
+    assert!(!text.contains("would stash 1"), "{text}");
+    assert!(!text.contains("would restore 1"), "{text}");
+    assert_eq!(branch(&parent), "master");
+    assert_eq!(status(&parent), before_status);
+    assert_eq!(index_state(&parent), before_index);
+    assert_eq!(
+        fs::read_to_string(sub_work.join("tracked.txt")).unwrap(),
+        "inside submodule dirty\n"
+    );
+    assert!(stash_entries(&parent).is_empty());
+
+    let output = fixture.checkout(&parent, &["other", "--safe-carry"]);
+    assert_eq!(output.status.code(), Some(0), "{}", combined(&output));
+    let text = combined(&output);
+    assert!(
+        text.contains("changes only inside submodules; they stay in place"),
+        "{text}"
+    );
+    assert_eq!(branch(&parent), "other");
+    assert_eq!(
+        fs::read_to_string(sub_work.join("tracked.txt")).unwrap(),
+        "inside submodule dirty\n"
+    );
+    assert_eq!(status(&parent), before_status);
+    assert!(stash_entries(&parent).is_empty());
+    assert!(!text.contains("safe-carry stash was created"), "{text}");
+    assert!(!text.contains("look for this stash message"), "{text}");
+}
+
+#[test]
+fn failed_push_with_clean_folder_names_other_program_stash() {
+    let fixture = Fixture::new(&["shared/one"]);
+    let module = fixture.module("shared/one");
+    add_branch(&module, "develop");
+    fs::write(module.join("tracked.txt"), "moved by another program\n").unwrap();
+    let directory = install_wrapper(
+        &fixture,
+        r#"if cmd == "stash" and "push" in args:
+    new_args = []
+    index = 0
+    while index < len(args):
+        if args[index] == "-m" and index + 1 < len(args):
+            new_args.extend(["-m", "another-program-stash"])
+            index += 2
+            continue
+        new_args.append(args[index])
+        index += 1
+    subprocess.run([REAL, *new_args], check=True)
+    sys.stderr.write("fatal: simulated push failure after another program stashed\n")
+    sys.exit(1)
+"#,
+    );
+    let mut command = fixture.command(&module);
+    command
+        .env("PATH", path_with_wrapper(&directory))
+        .arg("git")
+        .arg("checkout")
+        .arg("--config-dir")
+        .arg(&fixture.config)
+        .args(["develop", "--safe-carry"]);
+    let output = command.output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{}", combined(&output));
+    let text = combined(&output);
+    assert!(text.contains("no stash entry was created"), "{text}");
+    assert!(
+        text.contains(
+            "the folder has no local changes now; another program may have stashed them, see git stash list"
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("look for this stash message"), "{text}");
+    assert!(!text.contains("kontor-safe-carry-checkout-"), "{text}");
+    assert_eq!(branch(&module), "master");
+    assert_eq!(status(&module), "");
+    let stashes = stash_entries(&module);
+    assert_eq!(stashes.len(), 1, "{stashes:?}");
+    assert!(
+        stashes[0].1.contains("another-program-stash"),
+        "{stashes:?}"
+    );
+}
+
+fn add_branch_with_files(module: &Path, branch: &str, files: &[&str]) {
+    git(module, &["checkout", "-q", "-b", branch]);
+    for file in files {
+        let path = module.join(file);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&path, format!("target {file}\n")).unwrap();
+    }
+    git(module, &["add", "-A"]);
+    git(
+        module,
+        &["commit", "-qm", format!("{branch} files").as_str()],
+    );
+    git(module, &["checkout", "-q", "master"]);
+}
+
+#[test]
+fn untracked_file_collisions_refuse_safe_carry_before_first_change() {
+    // Exact match and both file-vs-folder directions.
+    let fixture = Fixture::new(&["shared/one"]);
+    let module = fixture.module("shared/one");
+    add_branch_with_files(
+        &module,
+        "develop",
+        &["exact.txt", "dir/inside.txt", "folderfile"],
+    );
+    fs::write(module.join("exact.txt"), "untracked exact\n").unwrap();
+    fs::write(module.join("dir"), "file against folder\n").unwrap();
+    fs::create_dir_all(module.join("folderfile")).unwrap();
+    fs::write(module.join("folderfile/inner.txt"), "folder against file\n").unwrap();
+    let before = (
+        branch(&module),
+        head(&module),
+        status(&module),
+        index_state(&module),
+        stash_entries(&module),
+    );
+    let output = fixture.checkout(&module, &["develop", "--safe-carry"]);
+    assert_eq!(output.status.code(), Some(1), "{}", combined(&output));
+    let text = combined(&output);
+    assert!(text.contains("shared/one"), "{text}");
+    assert!(text.contains("branch 'develop'"), "{text}");
+    for file in ["dir", "exact.txt", "folderfile/inner.txt"] {
+        assert!(text.contains(file), "{text}");
+    }
+    assert!(text.contains("move or commit them"), "{text}");
+    assert_eq!(
+        (
+            branch(&module),
+            head(&module),
+            status(&module),
+            index_state(&module),
+            stash_entries(&module)
+        ),
+        before
+    );
+
+    // At most five colliding files are named.
+    let fixture = Fixture::new(&["shared/one"]);
+    let module = fixture.module("shared/one");
+    let files = [
+        "a1.txt", "a2.txt", "a3.txt", "a4.txt", "a5.txt", "a6.txt", "a7.txt",
+    ];
+    add_branch_with_files(&module, "develop", &files);
+    for file in files {
+        fs::write(module.join(file), format!("untracked {file}\n")).unwrap();
+    }
+    let output = fixture.checkout(&module, &["develop", "--safe-carry"]);
+    assert_eq!(output.status.code(), Some(1), "{}", combined(&output));
+    let text = combined(&output);
+    for file in &files[..5] {
+        assert!(text.contains(file), "{text}");
+    }
+    assert!(!text.contains("a6.txt"), "{text}");
+    assert!(!text.contains("a7.txt"), "{text}");
+    assert!(text.contains("and 2 more"), "{text}");
+    assert!(text.contains("move or commit them"), "{text}");
+    assert!(stash_entries(&module).is_empty());
+
+    // The chosen ref for a remote-only branch is origin/<branch>.
+    let fixture = Fixture::new(&["shared/one"]);
+    let module = fixture.module("shared/one");
+    add_branch_with_files(&module, "develop", &["remote.txt"]);
+    git(&module, &["push", "-q", "origin", "develop"]);
+    git(&module, &["branch", "-D", "develop"]);
+    git(&module, &["fetch", "-q", "origin"]);
+    fs::write(module.join("remote.txt"), "untracked remote collision\n").unwrap();
+    let output = fixture.checkout(&module, &["develop", "--safe-carry"]);
+    assert_eq!(output.status.code(), Some(1), "{}", combined(&output));
+    let text = combined(&output);
+    assert!(text.contains("shared/one"), "{text}");
+    assert!(text.contains("branch 'develop'"), "{text}");
+    assert!(text.contains("remote.txt"), "{text}");
+    assert!(text.contains("move or commit them"), "{text}");
+    assert_eq!(branch(&module), "master");
+    assert!(stash_entries(&module).is_empty());
+}
+
+fn files_snapshot(root: &Path) -> BTreeMap<String, Vec<u8>> {
+    fn visit(root: &Path, directory: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
+        let mut entries: Vec<_> = fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .collect();
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let name = entry.file_name();
+            if name == ".git" {
+                continue;
+            }
+            let path = entry.path();
+            let file_type = entry.file_type().unwrap();
+            if file_type.is_dir() {
+                visit(root, &path, out);
+            } else if file_type.is_file() {
+                let relative = path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                out.insert(relative, fs::read(&path).unwrap());
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    visit(root, root, &mut out);
+    out
+}
+
+fn run_printed_command(cwd: &Path, command: &str) {
+    let mut shell = Command::new("/bin/sh");
+    clean_environment(&mut shell);
+    shell.arg("-c").arg(command).current_dir(cwd);
+    let output = shell.output().unwrap();
+    assert!(
+        output.status.success(),
+        "printed command failed: {command}\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn failing_apply_wrapper(fixture: &Fixture) -> PathBuf {
+    install_wrapper(
+        fixture,
+        r#"if cmd == "stash" and "apply" in args and not os.path.exists(os.environ["KONTOR_TEST_APPLY_FAILED"]):
+    open(os.environ["KONTOR_TEST_APPLY_FAILED"], "w").close()
+    sys.stderr.write("fatal: simulated apply failure\n")
+    sys.exit(1)
+"#,
+    )
+}
+
+#[test]
+fn restore_failure_prints_branch_or_commit_switch_back_then_apply_commands_that_restore_every_file()
+{
+    // Stash made on a branch.
+    let fixture = Fixture::new(&["shared/one"]);
+    let module = fixture.module("shared/one");
+    fs::write(module.join("tracked.txt"), "develop branch\n").unwrap();
+    fs::write(module.join("develop.txt"), "develop only\n").unwrap();
+    git(&module, &["checkout", "-q", "-b", "develop"]);
+    git(&module, &["add", "-A"]);
+    git(&module, &["commit", "-qm", "develop change"]);
+    git(&module, &["checkout", "-q", "master"]);
+    fs::write(module.join("tracked.txt"), "branch staged\n").unwrap();
+    git(&module, &["add", "tracked.txt"]);
+    fs::write(module.join("unstaged.txt"), "branch unstaged\n").unwrap();
+    fs::write(module.join("untracked.txt"), "branch untracked\n").unwrap();
+    let before_files = files_snapshot(&module);
+    let before_status = status(&module);
+    let before_index = index_state(&module);
+    let before_branch = branch(&module);
+    let before_head = head(&module);
+    let apply_failed = fixture.temp.path().join("branch-apply-failed");
+    let directory = failing_apply_wrapper(&fixture);
+    let mut command = fixture.command(&module);
+    command
+        .env("PATH", path_with_wrapper(&directory))
+        .env("KONTOR_TEST_APPLY_FAILED", &apply_failed)
+        .arg("git")
+        .arg("checkout")
+        .arg("--config-dir")
+        .arg(&fixture.config)
+        .args(["develop", "--safe-carry"]);
+    let output = command.output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{}", combined(&output));
+    assert_eq!(branch(&module), "develop");
+    let text = combined(&output);
+    assert!(!text.contains("conflicts are marked"), "{text}");
+    let switch_command = text
+        .lines()
+        .find_map(|line| line.strip_prefix("Switch back with: "))
+        .unwrap_or_else(|| panic!("missing switch-back command in {text}"))
+        .to_owned();
+    let restore_command = text
+        .lines()
+        .find_map(|line| line.strip_prefix("Restore with: "))
+        .unwrap_or_else(|| panic!("missing restore command in {text}"))
+        .to_owned();
+    assert!(switch_command.contains("switch"), "{switch_command}");
+    assert!(switch_command.contains("master"), "{switch_command}");
+    assert!(
+        restore_command.contains("stash apply --index"),
+        "{restore_command}"
+    );
+    run_printed_command(fixture.temp.path(), &switch_command);
+    run_printed_command(fixture.temp.path(), &restore_command);
+    assert_eq!(branch(&module), before_branch);
+    assert_eq!(head(&module), before_head);
+    assert_eq!(files_snapshot(&module), before_files);
+    assert_eq!(status(&module), before_status);
+    assert_eq!(index_state(&module), before_index);
+    assert_eq!(stash_entries(&module).len(), 1);
+
+    // Stash made on a detached commit.
+    let fixture = Fixture::new(&["shared/one"]);
+    let module = fixture.module("shared/one");
+    fs::write(module.join("tracked.txt"), "develop branch\n").unwrap();
+    git(&module, &["checkout", "-q", "-b", "develop"]);
+    git(&module, &["add", "tracked.txt"]);
+    git(&module, &["commit", "-qm", "develop change"]);
+    git(&module, &["checkout", "-q", "master"]);
+    git(&module, &["checkout", "-q", "--detach", "master"]);
+    let detached_head = head(&module);
+    fs::write(module.join("tracked.txt"), "detached staged\n").unwrap();
+    git(&module, &["add", "tracked.txt"]);
+    fs::write(module.join("unstaged.txt"), "detached unstaged\n").unwrap();
+    fs::write(module.join("untracked.txt"), "detached untracked\n").unwrap();
+    let before_files = files_snapshot(&module);
+    let before_status = status(&module);
+    let before_index = index_state(&module);
+    let apply_failed = fixture.temp.path().join("detached-apply-failed");
+    let directory = failing_apply_wrapper(&fixture);
+    let mut command = fixture.command(&module);
+    command
+        .env("PATH", path_with_wrapper(&directory))
+        .env("KONTOR_TEST_APPLY_FAILED", &apply_failed)
+        .arg("git")
+        .arg("checkout")
+        .arg("--config-dir")
+        .arg(&fixture.config)
+        .args(["develop", "--safe-carry"]);
+    let output = command.output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{}", combined(&output));
+    assert_eq!(branch(&module), "develop");
+    let text = combined(&output);
+    assert!(!text.contains("conflicts are marked"), "{text}");
+    let switch_command = text
+        .lines()
+        .find_map(|line| line.strip_prefix("Switch back with: "))
+        .unwrap_or_else(|| panic!("missing detached switch-back command in {text}"))
+        .to_owned();
+    let restore_command = text
+        .lines()
+        .find_map(|line| line.strip_prefix("Restore with: "))
+        .unwrap_or_else(|| panic!("missing detached restore command in {text}"))
+        .to_owned();
+    assert!(switch_command.contains("--detach"), "{switch_command}");
+    assert!(switch_command.contains(&detached_head), "{switch_command}");
+    run_printed_command(fixture.temp.path(), &switch_command);
+    run_printed_command(fixture.temp.path(), &restore_command);
+    assert_eq!(branch(&module), "HEAD");
+    assert_eq!(head(&module), detached_head);
+    assert_eq!(files_snapshot(&module), before_files);
+    assert_eq!(status(&module), before_status);
+    assert_eq!(index_state(&module), before_index);
+    assert_eq!(stash_entries(&module).len(), 1);
+}
+
+#[test]
+fn force_drop_failed_step_still_prints_actual_commit_with_will_drop() {
+    let fixture = Fixture::new(&["shared/one"]);
+    let module = fixture.module("shared/one");
+    let upstream = head(&module);
+    git(&module, &["branch", "develop", &upstream]);
+    fs::write(module.join("ahead.txt"), "ahead\n").unwrap();
+    git(&module, &["add", "ahead.txt"]);
+    git(&module, &["commit", "-qm", "ahead"]);
+    let dropped = head(&module);
+    let directory = install_wrapper(
+        &fixture,
+        r#"if cmd == "reset":
+    sys.stderr.write("fatal: simulated reset failure\n")
+    sys.exit(9)
+"#,
+    );
+    let mut command = fixture.command(&module);
+    command
+        .env("PATH", path_with_wrapper(&directory))
+        .arg("git")
+        .arg("checkout")
+        .arg("--config-dir")
+        .arg(&fixture.config)
+        .args(["develop", "--force-drop"]);
+    let output = command.output().unwrap();
+    assert_eq!(output.status.code(), Some(9), "{}", combined(&output));
+    assert_eq!(branch(&module), "master");
+    assert_eq!(head(&module), dropped);
+    let text = combined(&output);
+    assert!(
+        text.contains(&format!("will drop commit {dropped}")),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("stays on commit {dropped}")),
+        "{text}"
+    );
+    assert!(
+        !text.contains(&format!("stays on commit {upstream}")),
+        "{text}"
+    );
+    let will_drop_at = text.find("will drop commit").unwrap();
+    let stays_at = text.find("stays on commit").unwrap();
+    assert!(will_drop_at < stays_at, "{text}");
+}
+
+#[test]
+fn latest_suffix_is_omitted_when_any_repository_skips_latest_sync() {
+    let fixture = Fixture::new(&["a/one", "b/two"]);
+    let one = fixture.module("a/one");
+    let two = fixture.module("b/two");
+    add_branch(&one, "develop");
+    add_branch(&two, "develop");
+    git(&two, &["push", "-q", "origin", "develop"]);
+
+    let output = fixture.checkout(&fixture.root, &["develop", "--repo", "all", "--latest"]);
+    assert_eq!(output.status.code(), Some(0), "{}", combined(&output));
+    let text = combined(&output);
+    assert!(
+        text.contains("a/one: origin/develop not found; skipping latest sync"),
+        "{text}"
+    );
+    assert!(text.contains("Checkout complete for 2 repo(s)"), "{text}");
+    assert!(!text.contains("+ latest sync"), "{text}");
+    assert_eq!(branch(&one), "develop");
+    assert_eq!(branch(&two), "develop");
+
+    git(&one, &["push", "-q", "origin", "develop"]);
+    git(&one, &["checkout", "-q", "master"]);
+    git(&two, &["checkout", "-q", "master"]);
+    let output = fixture.checkout(&fixture.root, &["develop", "--repo", "all", "--latest"]);
+    assert_eq!(output.status.code(), Some(0), "{}", combined(&output));
+    let text = combined(&output);
+    assert!(
+        text.contains("Checkout complete for 2 repo(s) + latest sync"),
+        "{text}"
+    );
+    assert!(!text.contains("skipping latest sync"), "{text}");
+}
+
+#[test]
+fn fallback_branch_checked_out_in_another_worktree_blocks_before_stashing() {
+    let fixture = Fixture::new(&["shared/one"]);
+    let module = fixture.module("shared/one");
+    git(&module, &["checkout", "-q", "-b", "feature"]);
+    let other = fixture.temp.path().join("fallback-worktree");
+    git(
+        &module,
+        &["worktree", "add", "-q", other.to_str().unwrap(), "master"],
+    );
+    fs::write(module.join("tracked.txt"), "dirty before fallback block\n").unwrap();
+    fs::write(
+        module.join("untracked.txt"),
+        "untracked before fallback block\n",
+    )
+    .unwrap();
+    let before = (
+        branch(&module),
+        head(&module),
+        status(&module),
+        index_state(&module),
+        stash_entries(&module),
+    );
+
+    let output = fixture.checkout(&module, &["missing-target", "--safe-carry"]);
+    assert_eq!(output.status.code(), Some(1), "{}", combined(&output));
+    let text = combined(&output);
+    assert!(text.contains("shared/one"), "{text}");
+    assert!(text.contains("master"), "{text}");
+    assert!(
+        text.contains("already checked out in another worktree"),
+        "{text}"
+    );
+    assert_eq!(
+        (
+            branch(&module),
+            head(&module),
+            status(&module),
+            index_state(&module),
+            stash_entries(&module)
+        ),
+        before
+    );
+    assert_eq!(branch(&other), "master");
 }

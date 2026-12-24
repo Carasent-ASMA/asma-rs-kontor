@@ -323,6 +323,38 @@ pub(super) fn run(git_matches: &ArgMatches, matches: &ArgMatches) -> ExitClass {
             ));
             continue;
         }
+        if options.safe_carry {
+            let chosen_ref = if local_exists {
+                format!("refs/heads/{desired}")
+            } else {
+                format!("refs/remotes/{REMOTE}/{desired}")
+            };
+            match untracked_collisions(&inspection.path, &chosen_ref, options.verbose) {
+                Ok(collisions) if !collisions.is_empty() => {
+                    let shown: Vec<&str> = collisions.iter().take(5).map(String::as_str).collect();
+                    let mut message = format!(
+                        "{}: untracked files would be overwritten by branch '{desired}': {}",
+                        repo.label,
+                        shown.join(", ")
+                    );
+                    if collisions.len() > shown.len() {
+                        message
+                            .push_str(&format!(" (and {} more)", collisions.len() - shown.len()));
+                    }
+                    message.push_str("; move or commit them before checkout");
+                    branch_errors.push(message);
+                    continue;
+                }
+                Ok(_) => {}
+                Err(problem) => {
+                    branch_errors.push(format!(
+                        "{}: failed to check untracked files against '{desired}': {problem}",
+                        repo.label
+                    ));
+                    continue;
+                }
+            }
+        }
         plans[index] = Some(PlanItem {
             repo_index: index,
             label: repo.label.clone(),
@@ -378,6 +410,26 @@ pub(super) fn run(git_matches: &ArgMatches, matches: &ArgMatches) -> ExitClass {
                 .count()
                 .cmp(&left_path.components().count())
                 .then_with(|| left_path.cmp(right_path))
+        });
+        let submodule_only: Vec<usize> = dirty_indices
+            .iter()
+            .copied()
+            .filter(|index| {
+                inspections[*index]
+                    .as_ref()
+                    .is_some_and(|inspection| !inspection.carryable_dirty)
+            })
+            .collect();
+        for index in &submodule_only {
+            say(format!(
+                "{}: changes only inside submodules; they stay in place",
+                repos[*index].label
+            ));
+        }
+        dirty_indices.retain(|index| {
+            inspections[*index]
+                .as_ref()
+                .is_some_and(|inspection| inspection.carryable_dirty)
         });
         let mut stash_failure: Option<i32> = None;
         if dirty_indices.is_empty() {
@@ -539,7 +591,9 @@ pub(super) fn run(git_matches: &ArgMatches, matches: &ArgMatches) -> ExitClass {
         }
     }
     if failure_code.is_none() {
-        say(completion_line(ordered_plans.len(), latest_enabled));
+        let latest_completed =
+            latest_enabled && !results.iter().any(|result| result.skipped_latest);
+        say(completion_line(ordered_plans.len(), latest_completed));
     }
     if let Some(code) = failure_code {
         report_switched_status(repos, &switched_flags, &skipped);
@@ -560,12 +614,17 @@ fn preview(
         say("Safe-carry enabled: stashing scoped work, switching branch, then restoring changes");
         let mut dirty = 0usize;
         for plan in plans {
-            if inspections[plan.repo_index]
-                .as_ref()
-                .is_some_and(|inspection| inspection.dirty)
-            {
+            let Some(inspection) = inspections[plan.repo_index].as_ref() else {
+                continue;
+            };
+            if inspection.dirty && inspection.carryable_dirty {
                 dirty += 1;
                 say(format!("{}: safe-carry stash", plan.label));
+            } else if inspection.dirty {
+                say(format!(
+                    "{}: changes only inside submodules; they stay in place",
+                    plan.label
+                ));
             }
         }
         if dirty == 0 {
@@ -609,14 +668,21 @@ fn preview(
             say(display_command(&plan.path, &refs));
         }
     }
-    say(completion_line(plans.len(), latest_enabled));
+    let latest_skipped = latest_enabled
+        && plans
+            .iter()
+            .any(|plan| !branch_exists_on_origin(&plan.path, &plan.desired, options.verbose));
+    say(completion_line(
+        plans.len(),
+        latest_enabled && !latest_skipped,
+    ));
     if options.safe_carry {
         let dirty = plans
             .iter()
             .filter(|plan| {
                 inspections[plan.repo_index]
                     .as_ref()
-                    .is_some_and(|inspection| inspection.dirty)
+                    .is_some_and(|inspection| inspection.dirty && inspection.carryable_dirty)
             })
             .count();
         if dirty > 0 {
@@ -640,6 +706,7 @@ struct PlanItem {
 struct Inspection {
     path: PathBuf,
     dirty: bool,
+    carryable_dirty: bool,
     ahead: usize,
     upstream: bool,
     head_oid: Option<String>,
@@ -753,6 +820,20 @@ fn inspect_repo(repo: &ChosenRepo, verbose: bool) -> Result<Inspection, String> 
         ));
     }
     let dirty = !status.stdout.trim().is_empty();
+    let carryable = process::read_git(
+        path,
+        &["status", "--porcelain=v1", "--ignore-submodules=dirty"],
+        verbose,
+    );
+    if !carryable.success() {
+        let detail = carryable.detail();
+        return Err(format!(
+            "{}: git status failed{}",
+            repo.label,
+            detail_suffix(&detail)
+        ));
+    }
+    let carryable_dirty = !carryable.stdout.trim().is_empty();
     let head = process::read_git(path, &["rev-parse", "--verify", "HEAD"], verbose);
     let head_oid = head
         .success()
@@ -848,6 +929,7 @@ fn inspect_repo(repo: &ChosenRepo, verbose: bool) -> Result<Inspection, String> 
     Ok(Inspection {
         path: path.clone(),
         dirty,
+        carryable_dirty,
         ahead,
         upstream,
         head_oid,
@@ -956,6 +1038,69 @@ fn other_worktree_owner(path: &Path, branch: &str, verbose: bool) -> Option<Stri
         }
     }
     None
+}
+
+fn untracked_collisions(
+    path: &Path,
+    chosen_ref: &str,
+    verbose: bool,
+) -> Result<Vec<String>, String> {
+    let untracked = process::read_git(
+        path,
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+        verbose,
+    );
+    if !untracked.success() {
+        let detail = untracked.detail();
+        return Err(format!("git ls-files failed{}", detail_suffix(&detail)));
+    }
+    let tracked = process::read_git(
+        path,
+        &[
+            "ls-tree",
+            "-r",
+            "-z",
+            "--name-only",
+            "--full-tree",
+            chosen_ref,
+        ],
+        verbose,
+    );
+    if !tracked.success() {
+        let detail = tracked.detail();
+        return Err(format!("git ls-tree failed{}", detail_suffix(&detail)));
+    }
+    let tracked_paths: Vec<&str> = tracked
+        .stdout
+        .split('\0')
+        .filter(|value| !value.is_empty())
+        .collect();
+    let mut collisions = Vec::new();
+    for untracked_path in untracked
+        .stdout
+        .split('\0')
+        .filter(|value| !value.is_empty())
+    {
+        if tracked_paths
+            .iter()
+            .any(|tracked_path| paths_collide(untracked_path, tracked_path))
+        {
+            collisions.push(untracked_path.to_owned());
+        }
+    }
+    collisions.sort();
+    collisions.dedup();
+    Ok(collisions)
+}
+
+fn paths_collide(untracked: &str, tracked: &str) -> bool {
+    untracked == tracked || path_inside(untracked, tracked) || path_inside(tracked, untracked)
+}
+
+fn path_inside(path: &str, folder: &str) -> bool {
+    path.len() > folder.len()
+        && path.starts_with(folder)
+        && path.as_bytes().get(folder.len()) == Some(&b'/')
 }
 
 fn switch_args(local_exists: bool, branch: &str) -> Vec<String> {
@@ -1249,16 +1394,16 @@ fn force_drop_commit_lines(inspection: &Inspection, label: &str) -> Vec<String> 
         && inspection.upstream
         && let Some(drops) = &inspection.head_oid
     {
-        lines.push(format!("{label}: drops commit {drops}"));
+        lines.push(format!("{label}: will drop commit {drops}"));
     }
     if let Some(drops) = &inspection.detached_unpushed {
-        lines.push(format!("{label}: drops detached commit {drops}"));
+        lines.push(format!("{label}: will drop detached commit {drops}"));
     }
     if inspection.dirty
         && let Some(head) = &inspection.head_oid
     {
         lines.push(format!(
-            "{label}: drops uncommitted changes on commit {head}"
+            "{label}: will drop uncommitted changes on commit {head}"
         ));
     }
     for (name, oid) in [
@@ -1269,9 +1414,9 @@ fn force_drop_commit_lines(inspection: &Inspection, label: &str) -> Vec<String> 
     ] {
         if let Some(oid) = oid {
             if oid.is_empty() {
-                lines.push(format!("{label}: drops {name} operation in progress"));
+                lines.push(format!("{label}: will drop {name} operation in progress"));
             } else {
-                lines.push(format!("{label}: drops {name} commit {oid}"));
+                lines.push(format!("{label}: will drop {name} commit {oid}"));
             }
         }
     }
@@ -1279,14 +1424,6 @@ fn force_drop_commit_lines(inspection: &Inspection, label: &str) -> Vec<String> 
 }
 
 fn print_force_drop_after(label: &str, path: &Path, verbose: bool) {
-    let branch = process::cleanup_read_git(
-        path,
-        &["symbolic-ref", "--quiet", "--short", "HEAD"],
-        verbose,
-    );
-    if !branch.success() {
-        return;
-    }
     let head = process::cleanup_read_git(path, &["rev-parse", "--verify", "HEAD"], verbose);
     if !head.success() {
         return;
@@ -1312,8 +1449,8 @@ fn force_drop_repo(
         ));
     }
     let actions = force_drop_actions(inspection);
-    let mut ran_any = false;
     let mut stopped = false;
+    let mut failure: Option<(i32, String)> = None;
     for action in &actions {
         if process::interrupted() {
             stopped = true;
@@ -1327,15 +1464,18 @@ fn force_drop_repo(
         let result = process::write_git(path, &args, verbose);
         if !result.success() {
             let detail = result.detail();
-            return Err((
+            failure = Some((
                 nonzero(result.code),
                 format!("{label}: force-drop step failed{}", detail_suffix(&detail)),
             ));
+            break;
         }
-        ran_any = true;
     }
-    if ran_any {
+    if !actions.is_empty() {
         print_force_drop_after(label, path, verbose);
+    }
+    if let Some(problem) = failure {
+        return Err(problem);
     }
     if stopped || process::interrupted() {
         return Err((130, format!("{label}: interrupted")));
