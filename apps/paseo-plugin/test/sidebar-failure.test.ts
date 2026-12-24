@@ -72,9 +72,9 @@ describe("Kontor sidebar failure", () => {
     expect(failurePlace(withStack(stack), null)).toBe(expected);
   });
 
-  it("reads component stacks of both shapes and names nothing it cannot read", () => {
-    expect(failurePlace(null, "\n    at View (<anonymous>)\n    at HostSidebar (address at eval:1:7)")).toBe("View < HostSidebar");
-    expect(failurePlace(null, "\nView@unknown:0:0\nHostSidebar@http://host/b.js:2:1")).toBe("View < HostSidebar");
+  it("keeps Kontor's own components from both stack shapes and names nothing it cannot read", () => {
+    expect(failurePlace(null, "\n    at RCTView (<anonymous>)\n    at anonymous (address at eval:1:3)\n    at View (address at eval:1:5)\n    at DenseSessionRow (address at eval:1:6)\n    at HostSidebar (address at eval:1:7)")).toBe("DenseSessionRow < HostSidebar");
+    expect(failurePlace(null, "\ndiv@unknown:0:0\nDenseSessionRow@http://host/b.js:1:9\nHostSidebar@http://host/b.js:2:1")).toBe("DenseSessionRow < HostSidebar");
     expect([failurePlace("text", null), failurePlace(withStack("TypeError: a@b"), undefined)]).toEqual(["", ""]);
   });
 

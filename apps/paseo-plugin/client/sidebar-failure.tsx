@@ -37,16 +37,19 @@ function frame(line: string, located: boolean): string | null {
   return located && position ? `${name}:${position}` : name;
 }
 
-function frames(stack: unknown, limit: number, located: boolean): string[] {
+/** Host elements and React Native's own wrappers say nothing about where Kontor failed. */
+const namesKontor = (name: string) => /^[A-Z]/.test(name) && !/^(RCT\w*|View|Text|Animated.*)$/.test(name);
+
+function frames(stack: unknown, located: boolean): string[] {
   const lines = String(stack ?? "").split("\n"), native = lines.filter((line) => /^\s*at /.test(line));
   // V8 and Hermes repeat the message above the frames; only their `at` lines are calls.
-  return [...new Set((native.length ? native : lines).map((line) => frame(line, located)).filter((name) => name !== null))].slice(0, limit);
+  return [...new Set((native.length ? native : lines).map((line) => frame(line, located)).filter((name) => name !== null))];
 }
 
 /** The innermost calls, then the components around them: enough to find the fault from a phone screenshot. */
 export function failurePlace(error: unknown, componentStack: unknown): string {
-  const calls = attempt(() => frames((error as { stack?: unknown } | null | undefined)?.stack, 3, true).join(" < "), "");
-  const components = attempt(() => frames(componentStack, 4, false).join(" < "), "");
+  const calls = attempt(() => frames((error as { stack?: unknown } | null | undefined)?.stack, true).slice(0, 3).join(" < "), "");
+  const components = attempt(() => frames(componentStack, false).filter(namesKontor).slice(0, 4).join(" < "), "");
   return [calls, components].filter(Boolean).join(" · ");
 }
 
