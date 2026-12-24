@@ -21,10 +21,10 @@ async function tab(width, height, theme) {
   const click = (prefix) => evaluate(`(()=>{const e=[...document.querySelectorAll('[role=button],button')].find(e=>e.getAttribute('aria-label')?.startsWith(${JSON.stringify(prefix)}));if(!e)throw Error('Missing '+${JSON.stringify(prefix)});e.click()})()`);
   return { call, evaluate, wait, ready, click, errors,
     async navigate(scenario) { const n = await call("Page.navigate", { url: `${root}?embed=1&scenario=${scenario}&theme=${theme}` }); for (let i = 0; i < 120; i++) { const f = await call("Page.getFrameTree"); if ((!n.loaderId || f.frameTree.frame.loaderId === n.loaderId) && await evaluate("document.readyState==='complete'").catch(() => false)) return this.open(); await pause(); } throw Error("Navigation did not settle"); },
-    // A scenario may land on Kontor's own Overview; open the report as a user would.
+    // Every entry lands on Kontor's own Overview, after one frame of the scenario's tab; open the report from there, as a user would.
     async open() {
       const entry = (name) => `[...document.querySelectorAll('[role=button],[role=menuitem],[role=tab]')].filter(e=>e.getClientRects().length&&(e.getAttribute('aria-label')||e.textContent).trim().startsWith('${name}')).at(-1)`, shown = "document.querySelector('[data-testid=tokenomics-page]')";
-      await wait(`${shown}||${entry("More")}`); if (await evaluate(`Boolean(${shown})`)) return;
+      await wait(`!${shown}&&${entry("More")}`);
       await evaluate(`${entry("More")}.click()`); await wait(entry("Tokenomics")); await evaluate(`${entry("Tokenomics")}.click()`); await wait(shown);
     },
     async page(index) { if (await evaluate("Boolean(document.querySelector('[data-testid=report-mobile-bar]'))")) { await click("Pages:"); await wait("document.querySelectorAll('[role=dialog] [role=tab]').length===19"); await evaluate(`[...document.querySelectorAll('[role=dialog] [role=tab]')][${index}].click()`); } else await evaluate(`[...document.querySelectorAll('[data-testid=tokenomics-page] [role=tab]')][${index}].click()`); await ready(); },
