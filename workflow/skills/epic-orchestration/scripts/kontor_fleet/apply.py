@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import direct, guidance, replica, tracking, watcher
-from .project import Project, _regular, _yaml
+from .project import Project, _digest, _read_local, _regular, _yaml
 
 _FLEET = Path("orchestration/fleet.yml")
 _HOST = Path("host.yml")
@@ -97,8 +97,11 @@ class Service:
             raise ApplyError("The Kontor service does not answer.") from None
 
     def loaded(self, host: Path) -> bool:
-        """The service reads its accounts only when it starts."""
-        return host.stat().st_mtime <= (self.state / "endpoint.json").stat().st_mtime
+        """The service reads its accounts only when it starts.
+
+        A copy can keep an old modification time, but never an old change time.
+        """
+        return host.stat().st_ctime <= (self.state / "endpoint.json").stat().st_mtime
 
     def restart(self, realm: str) -> None:
         """Stop gracefully, start again and wait for the same realm."""
@@ -137,24 +140,33 @@ def _put(path: Path, data: bytes) -> None:
     with tempfile.TemporaryDirectory(dir=path.parent) as staging:
         draft = Path(staging) / path.name
         draft.write_bytes(data)
-        draft.chmod(path.stat().st_mode & 0o777)
+        draft.chmod(path.stat().st_mode & 0o777 if path.exists() else 0o600)
         os.replace(draft, path)
 
 
-def _chains(policy: dict) -> dict[str, tuple[list[str], object]]:
-    """Expand each role to its steps, so a changed account or model also counts."""
+def _chains(policy: dict) -> dict[str, tuple[list[str], dict[str, list]]]:
+    """Give each role its steps and their settings, so a changed account also counts."""
     models, domains = direct._mapping(policy["models"]), direct._mapping(policy["domains"])
     chains, result = direct._mapping(policy["chains"]), {}
     for binding, chain in direct._mapping(policy["bindings"]).items():
-        steps, facts = [], []
+        steps, settings = [], {}
         for group in chains[chain]:
             names = [group] if isinstance(group, str) else list(group)
             steps.append(" or ".join(names))
             for name in names:
                 model = direct._mapping(models[name.split("@")[0]])
-                facts.append([name, model, domains[model["domain"]]])
-        result[binding] = (steps, [steps, facts])
+                settings[name] = [model, domains[model["domain"]]]
+        result[binding] = (steps, settings)
     return result
+
+
+def _settings(old: dict[str, list], new: dict[str, list]) -> list[str]:
+    """Name the steps that keep their name but not their model or account."""
+    return [
+        f"{name}: {old[name][0].get('id')} becomes {new[name][0].get('id')}"
+        if old[name][0].get("id") != new[name][0].get("id") else f"{name}: other settings"
+        for name in sorted(old.keys() & new.keys()) if old[name] != new[name]
+    ]
 
 
 def _open_jobs(project: str) -> list[dict]:
@@ -175,6 +187,8 @@ class Plan:
     files: dict[Path, bytes]
     copies: dict[Path, bytes]
     active: bytes
+    bundle: str
+    snapshot: str
     roles: dict[str, dict]
     restart: bool
     activate: bool
@@ -183,9 +197,14 @@ class Plan:
     def approval(self) -> str:
         """One digest names every shown file, the fleet it replaces and the effects."""
         return guidance._hash([
-            _sha(self.active), self.activate, self.restart,
+            self.bundle, self.snapshot, self.activate, self.restart,
             *({str(k): _sha(v) for k, v in files.items()} for files in (self.files, self.copies)),
         ])
+
+    def current(self) -> bool:
+        """Is the edited folder, with every other setting, still the checked one?"""
+        return (_load(self.project.config) == self.files
+                and _digest(_read_local(self.project.config, None)) == self.snapshot)
 
     @property
     def nothing(self) -> bool:
@@ -198,6 +217,7 @@ class Plan:
         text = []
         for role, change in sorted(self.roles.items()):
             text += [role, f"  before: {change['before']}", f"  after:  {change['after']}"]
+            text += [f"  changed: {line}" for line in change["settings"]]
             if change["now"]:
                 text.append(f"  first usable now: {change['now']}")
         if not self.roles:
@@ -233,7 +253,7 @@ def prepare(config: Path) -> Plan:
         profile["source"] == "local" and "shared_fleet" not in profile,
         "This project follows another fleet source. Change the fleet there.",
     )
-    files = _load(project.config)
+    files, snapshot = _load(project.config), _digest(_read_local(project.config, None))
     _require(_FLEET in files and _HOST in files, "The folder needs fleet.yml and host.yml.")
     host = _yaml(files[_HOST])
     labels = direct._mapping(direct._mapping(host.get("launchd")).get("labels"))
@@ -272,7 +292,7 @@ def prepare(config: Path) -> Plan:
     before, after = _chains(_yaml(running)), _chains(_yaml(files[_FLEET]))
     roles, checked = {}, {}
     for role in sorted(before.keys() | after.keys()):
-        old, new = before.get(role, ([], None)), after.get(role, ([], None))
+        old, new = before.get(role, ([], {})), after.get(role, ([], {}))
         if old == new:
             continue
         now = None
@@ -281,9 +301,11 @@ def prepare(config: Path) -> Plan:
             key = tuple(new[0])
             now = checked[key] = checked.get(key) or _route(project.config, role)
         roles[role] = dict(before=" > ".join(old[0]) or "none", after=" > ".join(new[0]) or "none",
-                           now=now)
-    _require(_load(project.config) == files, "The files changed during the check. Run it again.")
-    return Plan(project, service, realm, files, copies, running, roles, restart, activate)
+                           settings=_settings(old[1], new[1]), now=now)
+    plan = Plan(project, service, realm, files, copies, running,
+                guidance._text(active["source_bundle_hash"]), snapshot, roles, restart, activate)
+    _require(plan.current(), "The files changed during the check. Run it again.")
+    return plan
 
 
 def _activate(plan: Plan, root: Path, policy: str) -> None:
@@ -302,7 +324,7 @@ def _copy(plan: Plan, files: dict[Path, bytes]) -> None:
             _put(plan.service.folder / name, data)
 
 
-def _undo(plan: Plan, *, restarted: bool) -> Path:
+def _undo(plan: Plan, *, restarted: bool) -> str:
     """Return the service, the folder and the selection to what they were before.
 
     New work follows the folder, so a failed edit must not stay there. Keep it
@@ -318,11 +340,24 @@ def _undo(plan: Plan, *, restarted: bool) -> Path:
         (aside / name).parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         (aside / name).write_bytes(data)
         (aside / name).chmod(0o600)
+    later = []
     for name, data in before.items():
-        if data != plan.files[name] and _regular(plan.project.config / name) == plan.files[name]:
-            _put(plan.project.config / name, data)
-    plan.project.current(force=True)
-    return aside
+        path = plan.project.config / name
+        now = _regular(path) if path.exists() else None
+        if now in (None, plan.files[name]):
+            if now != data:
+                _put(path, data)
+        elif now != data:
+            later.append(str(name))
+    folder = "The configuration folder is back too."
+    if later:
+        folder = (f"These files changed again during the update and stay as they are now: "
+                  f"{', '.join(later)}. New work follows them.")
+    try:
+        plan.project.current(force=True)
+    except (OSError, ValueError):
+        folder += " The folder has another mistake and cannot be selected. Correct it and run again."
+    return f"The previous fleet is back in Kontor. {folder} Your edits are in {aside}"
 
 
 def execute(plan: Plan, approval: str) -> dict:
@@ -332,15 +367,14 @@ def execute(plan: Plan, approval: str) -> dict:
     lock.mkdir(mode=0o700, exist_ok=True)
     with tracking.selection_lock(lock / "lock"):
         _require(
-            _load(plan.project.config) == plan.files
-            and _load(plan.service.folder) == plan.copies,
+            plan.current() and _load(plan.service.folder) == plan.copies,
             "The files changed after the check. Run it again.",
         )
         try:
             _, active = _target(plan.service, plan.realm).current()
         except replica._Hold as reason:
             raise ApplyError(f"Kontor did not accept this change: {reason}.") from None
-        _require(active["policy_hash"] == _sha(plan.active),
+        _require(active["source_bundle_hash"] == plan.bundle,
                  "Another fleet became active after the check. Run it again.")
         restarted = False
         try:
@@ -352,21 +386,18 @@ def execute(plan: Plan, approval: str) -> dict:
             for role, change in plan.roles.items():
                 if role.startswith("leadership/") and change["after"] != "none":
                     _route(plan.project.config, role)
-            _require(_load(plan.project.config) == plan.files,
-                     "The files changed during the update.")
+            _require(plan.current(), "The files changed during the update.")
             pin = plan.project.current(force=True)
+            _require(pin.name == plan.snapshot, "The files changed during the update.")
         except BaseException as reason:
             try:
-                aside = _undo(plan, restarted=restarted)
+                outcome = _undo(plan, restarted=restarted)
             except BaseException as failure:
                 raise ApplyError(
                     f"{_reason(reason)} The previous fleet could NOT be restored: "
                     f"{_reason(failure)} Run the same command again to see what is active."
                 ) from None
-            raise ApplyError(
-                f"{_reason(reason)} The previous fleet is back in Kontor and in the "
-                f"configuration folder. Your edits are in {aside}"
-            ) from None
+            raise ApplyError(f"{_reason(reason)} {outcome}") from None
     return dict(status="applied", snapshot=pin.name, policy_hash=_sha(plan.files[_FLEET]),
                 roles=len(plan.roles), restarted=plan.restart)
 

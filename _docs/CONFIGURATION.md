@@ -2870,16 +2870,17 @@ python3 -m kontor_fleet --config-dir "$CONFIG" apply
 The command reads the service from the launchd label in
 `launchd.labels.daemon`. It previews the fleet in Kontor, checks that each
 changed chain has a usable model now, and lists every role with its models
-before and after. Nothing changes until the answer is yes. Without a terminal it returns an
-`approval` digest; repeat the command with `--yes DIGEST` to approve exactly
-those files.
+before and after. Nothing changes until the answer is yes. Without a terminal it
+returns an `approval` digest; repeat the command with `--yes DIGEST` to approve
+exactly those files. The digest also covers every other setting in the folder,
+because the selected snapshot contains them.
 
 After the yes it activates the fleet, updates the service's own copy of these
 three files, checks the changed lead roles and selects the new snapshot. The
 service restarts only when it has not yet loaded the current accounts. If a
 step fails, the previous activation, accounts, folder and selection return. The
 command names the private folder that keeps the failed edits. A file that
-changed again during the update is left alone.
+changed again during the update is left alone, and the command names it.
 
 New Paseo-direct work follows the folder itself. An edit that is not applied,
 or that the command refuses before the question, already counts for new work,

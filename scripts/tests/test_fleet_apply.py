@@ -217,8 +217,24 @@ def test_changed_accounts_restart_the_service_once(kontor):
     result, text = change(kontor)
     assert result["restarted"] and "restarts once" in text and "No role" in text
     assert kontor.runs(kontor.original, accounts) and kontor.events == ["kill", "kickstart"]
-    os.utime(kontor.folder / "host.yml", (2**31, 2**31))
+    # A run that stopped before its restart left a copy that the service never read.
+    (kontor.folder / "host.yml").write_bytes(accounts)
+    os.utime(kontor.folder / "host.yml", (1, 1))
     assert change(kontor)[0]["restarted"]
+    assert change(kontor)[0]["status"] == "unchanged"
+
+
+def test_same_steps_with_another_model_or_account_name_the_difference(kontor):
+    policy = yaml.safe_load(kontor.fleet.read_bytes())
+    step = policy["chains"][policy["bindings"][LEAD]][0]
+    model = policy["models"][(step if isinstance(step, str) else step[0]).split("@")[0]]
+    old, model["id"] = model["id"], "another-model"
+    kontor.fleet.write_text(yaml.safe_dump(policy, sort_keys=False))
+    text = change(kontor, answer=False)[1]
+    assert f": {old} becomes another-model" in text.split(LEAD)[1]
+    model["id"], model["note"] = old, "another setting"
+    kontor.fleet.write_text(yaml.safe_dump(policy, sort_keys=False))
+    assert ": other settings" in change(kontor, answer=False)[1].split(LEAD)[1]
 
 
 @pytest.mark.parametrize("fault", ["route", "busy"])
@@ -279,30 +295,63 @@ def test_failure_after_the_yes_restores_everything_and_keeps_the_edits(
     assert change(kontor)[0]["status"] == "unchanged"
 
 
-def test_failure_never_replaces_a_later_edit(kontor, monkeypatch):
-    kontor.edit()
-    later = []
-
-    def restart(*args, **kwargs):
-        kontor.fleet.write_text(kontor.fleet.read_text() + "\n# typed during the update\n")
-        later.append(kontor.fleet.read_bytes())
-
+def during(kontor, monkeypatch, edit):
+    """Make one more change while the service restarts."""
     kontor.account()
-    monkeypatch.setattr(apply.Service, "restart", restart)
-    with pytest.raises(apply.ApplyError, match="changed during the update"):
+    monkeypatch.setattr(apply.Service, "restart", lambda *args: edit())
+    with pytest.raises(apply.ApplyError, match="changed during the update") as reason:
         change(kontor)
-    assert kontor.fleet.read_bytes() == later[-1] and later[0] in later[-1]
     assert (kontor.folder / "orchestration/fleet.yml").read_bytes() == kontor.original
+    assert kontor.project.local_watch_origin(kontor.project.selected(), retained=False)
+    return str(reason.value)
 
 
-def test_another_activation_after_the_check_is_never_replaced(kontor):
+def test_failure_never_replaces_a_later_edit(kontor, monkeypatch):
+    later = kontor.edit() + b"\n# typed during the update\n"
+    text = during(kontor, monkeypatch, lambda: kontor.fleet.write_bytes(later))
+    assert kontor.fleet.read_bytes() == later
+    assert "stay as they are now: orchestration/fleet.yml." in text
+    assert "folder is back" not in text
+
+
+def test_file_deleted_during_the_update_comes_back(kontor, monkeypatch):
+    kontor.edit()
+    text = during(kontor, monkeypatch, lambda: kontor.fleet.unlink(missing_ok=True))
+    assert kontor.fleet.read_bytes() == kontor.original and "previous fleet is back" in text
+
+
+def test_unreadable_later_edit_is_not_a_failed_restore(kontor, monkeypatch):
+    kontor.edit()
+    tooling = kontor.config / "orchestration/tooling.yml"
+    kontor.account()
+    monkeypatch.setattr(apply.Service, "restart", lambda *args: tooling.write_text("- broken"))
+    with pytest.raises(apply.ApplyError, match="previous fleet is back in Kontor") as reason:
+        change(kontor)
+    assert "cannot be selected" in str(reason.value) and "Your edits are in" in str(reason.value)
+    assert kontor.runs(kontor.original) and kontor.fleet.read_bytes() == kontor.original
+
+
+def test_unseen_settings_are_never_selected_as_applied(kontor, monkeypatch):
+    kontor.edit()
+    tooling = kontor.config / "orchestration/tooling.yml"
+    during(kontor, monkeypatch, lambda: tooling.write_text("note: unseen"))
+    assert kontor.fleet.read_bytes() == kontor.original
+    assert tooling.read_text() == "note: unseen"
+
+
+@pytest.mark.parametrize("other", ["fleet", "roster"])
+def test_another_activation_after_the_check_is_never_replaced(kontor, other):
     kontor.edit()
     plan = apply.prepare(kontor.config)
-    other = kontor.original + b"\n# released elsewhere\n"
-    kontor.stand(kontor.manifest(other))
+    fleet = kontor.original + (b"\n# released elsewhere\n" if other == "fleet" else b"")
+    if other == "roster":
+        (kontor.config / "orchestration/teams/core-team.yml").write_text("another roster")
+    released = kontor.manifest(fleet)
+    (kontor.config / "orchestration/teams/core-team.yml").write_text("roster")
+    kontor.stand(released)
     with pytest.raises(apply.ApplyError, match="Another fleet became active"):
         apply.execute(plan, plan.approval)
-    assert kontor.current["policy_hash"] == digest(other) and not kontor.events
+    assert kontor.current == released and not kontor.events
 
 
 def test_next_run_repairs_a_selection_that_a_crash_left_behind(kontor):
@@ -323,15 +372,18 @@ def test_failed_restore_is_never_reported_as_restored(kontor, monkeypatch):
         change(kontor)
 
 
-def test_approval_covers_only_the_shown_files(kontor):
+@pytest.mark.parametrize("name", ["fleet.yml", "tooling.yml"])
+def test_approval_covers_only_the_checked_files(kontor, name):
+    (kontor.config / "orchestration/tooling.yml").write_text("note: one\n")
     kontor.edit()
+    path = kontor.config / "orchestration" / name
     first = apply.command(kontor.config, show=lambda _: None)
     assert first["status"] == "approval_required"
-    kontor.fleet.write_text(kontor.fleet.read_text() + "\n# later edit\n")
+    path.write_text(path.read_text() + "\n# later edit\n")
     with pytest.raises(apply.ApplyError, match="another change"):
         change(kontor, approval=first["approval"])
     plan = apply.prepare(kontor.config)
-    kontor.fleet.write_text(kontor.fleet.read_text() + "\n# after the check\n")
+    path.write_text(path.read_text() + "\n# after the check\n")
     with pytest.raises(apply.ApplyError, match="changed after the check"):
         apply.execute(plan, plan.approval)
     assert kontor.runs(kontor.original) and not kontor.events

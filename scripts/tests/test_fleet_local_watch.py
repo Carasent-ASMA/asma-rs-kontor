@@ -278,6 +278,22 @@ def test_lead_needs_the_active_roster_and_the_approved_scope(lead):
     assert register(first, lead.binding, retained=True) == token
 
 
+@pytest.mark.parametrize("change", ["binding", "modes"])
+def test_retained_lead_work_never_exceeds_the_current_fleet(lead, change):
+    token = lead.authorize()
+    register, first = lead.job.registration, lead.pin
+    lead.activate(lead.edit())
+    assert register(first, lead.binding, retained=True) == token
+    if change == "modes":
+        lead.delivery(codex="auto-review")
+    else:
+        policy = yaml.safe_load(lead.fleet.read_text())
+        del policy["bindings"][lead.binding]
+        lead.fleet.write_text(yaml.safe_dump(policy))
+    lead.activate(lead.project.current())
+    assert register(first, lead.binding, retained=True) is None
+
+
 def test_running_lead_work_is_followed_under_the_next_fleet(lead, monkeypatch):
     lead.authorize()
     monkeypatch.setattr(delivery, "BINDING", lead.binding)
