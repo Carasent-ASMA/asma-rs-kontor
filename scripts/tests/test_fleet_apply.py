@@ -723,3 +723,63 @@ def test_watch_count_is_still_shown_without_changing_the_grant(kontor, monkeypat
     assert result["approved"] == 3
     assert "2 of 3 approved roles are watched." in text
     assert kontor.runs(kontor.original, entry=entry)
+
+
+def entry_with_setting(value):
+    return (
+        "schema_version: 1\n"
+        "fleet: orchestration/fleet.yml\n"
+        "project:\n"
+        "  key: ONE\n"
+        "  fleet: orchestration/fleet.yml\n"
+        "  resource_roots: {project: org/ONE}\n"
+        f"  a: {value}\n"
+    )
+
+
+@pytest.mark.parametrize("old_value, new_value", [
+    ("1", "true"),
+    ("1", "1.0"),
+    ("[1]", "[true]"),
+    ("2026-01-01", '"2026-01-01"'),
+])
+def test_changed_setting_type_is_shown_and_restarts_once(
+    kontor, old_value, new_value
+):
+    old = entry_with_setting(old_value).encode()
+    new = entry_with_setting(new_value).encode()
+    kontor.entry.write_bytes(old)
+    (kontor.folder / "orchestration/orchestration.yml").write_bytes(old)
+    kontor.stand(kontor.manifest(kontor.original, old))
+    kontor.project.current(force=True)
+    kontor.entry.write_bytes(new)
+    result, text = change(kontor)
+    assert "project.a: changed" in text
+    assert "Only comments or layout changed" not in text
+    assert result["status"] == "applied" and result["restarted"]
+    assert kontor.runs(kontor.original, entry=new)
+
+
+def test_reordered_mapping_keys_are_comments_or_layout_only(kontor):
+    document = yaml.safe_load(kontor.original_entry)
+    project = document["project"]
+    document["project"] = {key: project[key] for key in reversed(list(project))}
+    entry = yaml.safe_dump(document, sort_keys=False).encode()
+    assert entry != kontor.original_entry
+    kontor.entry.write_bytes(entry)
+    result, text = change(kontor)
+    assert "Only comments or layout changed in orchestration/orchestration.yml." in text
+    assert result["status"] == "applied" and not result["restarted"]
+    assert kontor.runs(kontor.original, entry=entry)
+
+
+def test_unreadable_old_entry_shows_file_and_restarts(kontor):
+    unreadable = b"project: [unreadable\n"
+    (kontor.folder / "orchestration/orchestration.yml").write_bytes(unreadable)
+    kontor.stand(kontor.manifest(kontor.original, unreadable))
+    entry = edit_project(kontor, lambda project: project.update(owner="platform"))
+    result, text = change(kontor)
+    assert ("The old orchestration/orchestration.yml cannot be read, so the "
+            "individual settings cannot be compared.") in text
+    assert result["status"] == "applied" and result["restarted"]
+    assert kontor.runs(kontor.original, entry=entry)

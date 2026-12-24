@@ -213,6 +213,21 @@ def _show(value: object) -> str:
     return json.dumps(value, sort_keys=True, ensure_ascii=False, default=str)
 
 
+def _same(left: object, right: object) -> bool:
+    """Compare parsed settings strictly, including value types at any depth."""
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(
+            _same(left[key], right[key]) for key in left
+        )
+    if isinstance(left, list):
+        return len(left) == len(right) and all(
+            _same(item, other) for item, other in zip(left, right)
+        )
+    return left == right
+
+
 def _changed_settings(old: bytes, new: bytes) -> tuple[list[str], list[str], bool]:
     """Show changed settings by key; report comments or layout only separately."""
     if old == new:
@@ -220,8 +235,11 @@ def _changed_settings(old: bytes, new: bytes) -> tuple[list[str], list[str], boo
     try:
         before, after = _flatten(_yaml(old)), _flatten(_yaml(new))
     except ValueError:
-        return [], [str(_ENTRY)], False
-    if before == after:
+        return [
+            "The old orchestration/orchestration.yml cannot be read, so the "
+            "individual settings cannot be compared."
+        ], [str(_ENTRY)], False
+    if _same(before, after):
         return ["Only comments or layout changed in orchestration/orchestration.yml."], [], True
     lines, keys = [], []
     for key in sorted(before.keys() | after.keys()):
@@ -231,7 +249,7 @@ def _changed_settings(old: bytes, new: bytes) -> tuple[list[str], list[str], boo
         elif key not in after:
             lines.append(f"{key}: removed, {_show(before[key])} becomes not set")
             keys.append(key)
-        elif before[key] != after[key] or type(before[key]) is not type(after[key]):
+        elif not _same(before[key], after[key]):
             lines.append(f"{key}: changed, {_show(before[key])} becomes {_show(after[key])}")
             keys.append(key)
     return lines, keys, False
