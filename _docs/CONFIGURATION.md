@@ -175,6 +175,10 @@ one project can span several repositories. ASMA, for example, declares
 `documentation_roots: [modules/_docs, kontor/_docs]`. A path whose root is not
 declared, whose root is not one of the project's forge repositories, or that is
 absolute or contains `..` is refused by name rather than guessed.
+`kontor git status` uses the repository alias from
+`project.resource_roots.modules` as the workspace root display and scope alias
+when that key is set; otherwise it uses the workspace folder name, so the
+neutral example works without a `modules` resource root.
 
 Selected-folder startup validates these resource paths without probing for them
 inside the config folder. Paths use exact relative segments: empty, `.` and

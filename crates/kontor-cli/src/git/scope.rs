@@ -1,7 +1,6 @@
 //! Scope resolution and current-folder repository inference.
 
-use std::collections::BTreeSet;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path};
 
 use super::catalog::RepoEntry;
 use super::gitcmd::worktree_stdout;
@@ -69,11 +68,15 @@ pub(crate) fn worktree_entry(
     }
     Some(RepoEntry {
         path: scope.to_owned(),
-        url: String::new(),
     })
 }
 
-/// Infer the scope the current folder is in, matching the present command.
+/// Infer the scope of the current folder inside the workspace.
+///
+/// A folder outside the workspace selects the whole workspace. Inside it, the
+/// deepest declared entry containing the current folder wins, and a repository
+/// marker on the path from the workspace root finds a linked worktree or
+/// nested repository.
 pub(crate) fn infer_from_cwd(
     workspace_root: &Path,
     entries: &[RepoEntry],
@@ -83,88 +86,42 @@ pub(crate) fn infer_from_cwd(
         .canonicalize()
         .unwrap_or_else(|_| workspace_root.to_path_buf());
     let cwd = std::env::current_dir().ok()?.canonicalize().ok()?;
-
-    if cwd.starts_with(&root) {
-        let mut all = entries.to_vec();
-        if let Some(discovered) = discover_on_cwd_path(&root, &cwd)
-            && !all.iter().any(|entry| entry.path == discovered)
-        {
-            all.push(RepoEntry {
-                path: discovered,
-                url: String::new(),
-            });
-        }
-        all.sort_by(|left, right| left.path.cmp(&right.path));
-        let mut best: Option<&RepoEntry> = None;
-        let mut best_depth: isize = -1;
-        for entry in &all {
-            let repo_path = if entry.path == "." {
-                root.clone()
-            } else {
-                root.join(&entry.path)
-            };
-            if !cwd.starts_with(&repo_path) {
-                continue;
-            }
-            let depth = if entry.path == "." {
-                0
-            } else {
-                entry.path.split('/').count() as isize
-            };
-            if depth > best_depth {
-                best = Some(entry);
-                best_depth = depth;
-            }
-        }
-        return Some(match best {
-            Some(entry) if entry.path != "." => entry.path.clone(),
-            _ => root_alias.to_owned(),
-        });
+    if !cwd.starts_with(&root) {
+        return None;
     }
 
-    let detected = detect_current_repo(&cwd)?;
-    if detected == root {
-        return Some(root_alias.to_owned());
+    let mut all = entries.to_vec();
+    if let Some(discovered) = discover_on_cwd_path(&root, &cwd)
+        && !all.iter().any(|entry| entry.path == discovered)
+    {
+        all.push(RepoEntry { path: discovered });
     }
-    let mut catalog: Vec<&RepoEntry> = entries.iter().collect();
-    catalog.sort_by(|left, right| left.path.cmp(&right.path));
-    for entry in &catalog {
+    all.sort_by(|left, right| left.path.cmp(&right.path));
+    let mut best: Option<&RepoEntry> = None;
+    let mut best_depth: isize = -1;
+    for entry in &all {
         let repo_path = if entry.path == "." {
             root.clone()
         } else {
-            let joined = root.join(&entry.path);
-            joined.canonicalize().unwrap_or(joined)
+            root.join(&entry.path)
         };
-        if detected == repo_path {
-            return Some(if entry.path == "." {
-                root_alias.to_owned()
-            } else {
-                entry.path.clone()
-            });
+        if !cwd.starts_with(&repo_path) {
+            continue;
+        }
+        let depth = if entry.path == "." {
+            0
+        } else {
+            entry.path.split('/').count() as isize
+        };
+        if depth > best_depth {
+            best = Some(entry);
+            best_depth = depth;
         }
     }
-    let current_urls = normalized_remote_urls(&detected);
-    if !current_urls.is_empty() {
-        for entry in &catalog {
-            if let Some(url) = normalize_url(&entry.url)
-                && current_urls.contains(&url)
-            {
-                return Some(if entry.path == "." {
-                    root_alias.to_owned()
-                } else {
-                    entry.path.clone()
-                });
-            }
-        }
-    }
-    // The conservative repository-name fallback considers every repository the
-    // nested walk discovers, so ambiguity stays visible. Defer that walk until
-    // the direct path and remote-URL matches above did not answer.
-    let discovered = discover_nested(&root, entries);
-    let mut all = entries.to_vec();
-    all.extend(discovered);
-    all.sort_by(|left, right| left.path.cmp(&right.path));
-    infer_from_repo_name(&detected, &all)
+    Some(match best {
+        Some(entry) if entry.path != "." => entry.path.clone(),
+        _ => root_alias.to_owned(),
+    })
 }
 
 /// The first repository marker on the path from the workspace root down to
@@ -192,147 +149,4 @@ fn discover_on_cwd_path(workspace_root: &Path, cwd: &Path) -> Option<String> {
         }
     }
     None
-}
-
-fn detect_current_repo(cwd: &Path) -> Option<PathBuf> {
-    let output = worktree_stdout(cwd, &["rev-parse", "--show-toplevel"])?;
-    let value = output.trim();
-    if value.is_empty() {
-        return None;
-    }
-    Path::new(value).canonicalize().ok()
-}
-
-fn normalized_remote_urls(repo: &Path) -> BTreeSet<String> {
-    let Some(output) = worktree_stdout(repo, &["remote", "-v"]) else {
-        return BTreeSet::new();
-    };
-    output
-        .lines()
-        .filter_map(|line| {
-            let mut parts = line.split_whitespace();
-            let _name = parts.next()?;
-            let url = parts.next()?;
-            normalize_url(url)
-        })
-        .collect()
-}
-
-fn normalize_url(url: &str) -> Option<String> {
-    let value = url.trim();
-    if value.is_empty() {
-        return None;
-    }
-    let (host, path) = parse_url(value)?;
-    if host.is_empty() || path.is_empty() {
-        return None;
-    }
-    let path = path
-        .strip_suffix(".git")
-        .unwrap_or(&path)
-        .trim_matches('/')
-        .to_lowercase();
-    Some(format!("{}/{path}", host.to_lowercase()))
-}
-
-fn parse_url(url: &str) -> Option<(String, String)> {
-    if let Some(rest) = url.strip_prefix("git@") {
-        let (host, path) = rest.split_once(':')?;
-        return Some((host.to_owned(), path.to_owned()));
-    }
-    if let Some(rest) = url.strip_prefix("https://") {
-        let (authority, path) = rest.split_once('/')?;
-        let path = path.split(['?', '#']).next().unwrap_or(path);
-        let host = authority.rsplit('@').next().unwrap_or(authority);
-        if !host.is_empty() && !path.is_empty() {
-            return Some((host.to_owned(), format!("/{path}")));
-        }
-    }
-    None
-}
-
-fn infer_from_repo_name(detected: &Path, entries: &[RepoEntry]) -> Option<String> {
-    let repo_name = detected
-        .file_name()?
-        .to_string_lossy()
-        .trim()
-        .to_lowercase();
-    if repo_name.is_empty() {
-        return None;
-    }
-    let mut matches = BTreeSet::new();
-    for entry in entries {
-        let repo_entry_name = entry.repo_name().to_lowercase();
-        let path_name = Path::new(&entry.path)
-            .file_name()
-            .map(|name| name.to_string_lossy().to_lowercase())
-            .unwrap_or_default();
-        if entry.path.to_lowercase() == repo_name
-            || repo_entry_name == repo_name
-            || path_name == repo_name
-        {
-            matches.insert(entry.path.clone());
-        }
-    }
-    if matches.len() == 1 {
-        matches.into_iter().next()
-    } else {
-        None
-    }
-}
-
-fn discover_nested(workspace_root: &Path, entries: &[RepoEntry]) -> Vec<RepoEntry> {
-    let mut seen: BTreeSet<String> = entries.iter().map(|entry| entry.path.clone()).collect();
-    let mut discovered = Vec::new();
-    walk(workspace_root, workspace_root, &mut seen, &mut discovered);
-    discovered
-}
-
-fn walk(
-    workspace_root: &Path,
-    current: &Path,
-    seen: &mut BTreeSet<String>,
-    discovered: &mut Vec<RepoEntry>,
-) {
-    let Ok(read) = std::fs::read_dir(current) else {
-        return;
-    };
-    let mut directories = Vec::new();
-    let mut has_git_marker = false;
-    for entry in read.flatten() {
-        let name = entry.file_name();
-        let name_text = name.to_string_lossy().into_owned();
-        if name_text == ".git" {
-            has_git_marker = true;
-            continue;
-        }
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        if file_type.is_dir() {
-            directories.push(entry.path());
-        }
-    }
-    let is_root = current == workspace_root;
-    if !is_root && has_git_marker {
-        if let Ok(relative) = current.strip_prefix(workspace_root) {
-            let relative = relative.to_string_lossy().replace('\\', "/");
-            if !relative.is_empty() && seen.insert(relative.clone()) {
-                discovered.push(RepoEntry {
-                    path: relative,
-                    url: String::new(),
-                });
-            }
-        }
-        return;
-    }
-    for directory in directories {
-        let Some(name) = directory.file_name().and_then(|name| name.to_str()) else {
-            continue;
-        };
-        if DISCOVERY_SKIP.contains(&name) {
-            continue;
-        }
-        walk(workspace_root, &directory, seen, discovered);
-    }
 }

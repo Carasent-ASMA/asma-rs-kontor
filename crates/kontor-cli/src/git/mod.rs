@@ -25,6 +25,8 @@ use clap::ArgMatches;
 use crate::output::{self, ExitClass};
 use status::{CollectContext, CollectFailure, RepoStatus};
 
+const CLEAR_SCREEN: &str = "\x1b[2J\x1b[H";
+
 pub(crate) fn run(git_matches: &ArgMatches) -> ExitClass {
     let Some((name, status_matches)) = git_matches.subcommand() else {
         output::note("git needs a command, such as status");
@@ -83,13 +85,26 @@ pub(crate) fn run(git_matches: &ArgMatches) -> ExitClass {
             return ExitClass::Local;
         }
     };
+    let root_alias = match settings.root_alias.as_deref() {
+        Some(alias) => alias.to_owned(),
+        None => match root
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+        {
+            Some(name) if !name.is_empty() => name,
+            _ => {
+                output::note("the workspace root folder has no usable name");
+                return ExitClass::Local;
+            }
+        },
+    };
     let scope = match repo {
         Some(repo) => Some(repo),
-        None => scope::infer_from_cwd(&root, &entries, &settings.root_alias),
+        None => scope::infer_from_cwd(&root, &entries, &root_alias),
     };
     let context = CollectContext::new(
         root.clone(),
-        settings.root_alias.clone(),
+        root_alias.clone(),
         settings.worktree_root.clone(),
     );
     let collect = || match status::collect_for_scope(&context, &entries, scope.as_deref(), deep) {
@@ -101,7 +116,7 @@ pub(crate) fn run(git_matches: &ArgMatches) -> ExitClass {
     };
 
     if watch {
-        return watch_loop(&collect, &root, &settings.root_alias, full, show_all);
+        return watch_loop(&collect, &root, &root_alias, full, show_all);
     }
     let statuses = match collect() {
         Ok(statuses) => statuses,
@@ -110,14 +125,7 @@ pub(crate) fn run(git_matches: &ArgMatches) -> ExitClass {
     if as_json {
         return output::emit_plain(&render::render_json(&statuses));
     }
-    let tree = render::render_tree(
-        &root,
-        &statuses,
-        &settings.root_alias,
-        full,
-        show_all,
-        terminal_width(),
-    );
+    let tree = render::render_tree(&root, &statuses, &root_alias, full, show_all);
     let actionable = statuses.iter().any(RepoStatus::actionable);
     let class = output::emit_plain(&tree);
     if class != ExitClass::Success {
@@ -148,7 +156,6 @@ fn watch_loop(
             signal_stop.store(true, Ordering::SeqCst);
         }
     });
-    let width = terminal_width();
     let terminal = std::io::stdout().is_terminal();
     let mut first = true;
     loop {
@@ -157,13 +164,15 @@ fn watch_loop(
             Err(class) => return class,
         };
         if terminal || first {
-            let tree = render::render_tree(root, &statuses, root_alias, full, show_all, width);
-            let rendered = if terminal {
-                tree.as_str()
+            let tree = render::render_tree(root, &statuses, root_alias, full, show_all);
+            let class = if terminal {
+                let mut frame = String::with_capacity(CLEAR_SCREEN.len() + tree.len());
+                frame.push_str(CLEAR_SCREEN);
+                frame.push_str(&tree);
+                output::emit_plain(&frame)
             } else {
-                tree.strip_suffix('\n').unwrap_or(&tree)
+                output::emit_plain(tree.strip_suffix('\n').unwrap_or(&tree))
             };
-            let class = output::emit_plain(rendered);
             if class != ExitClass::Success {
                 return class;
             }
@@ -217,12 +226,4 @@ fn resolve_workspace_root(
         "no folder with {repository_catalog} found from {}",
         cwd.display()
     ))
-}
-
-fn terminal_width() -> usize {
-    std::env::var("COLUMNS")
-        .ok()
-        .and_then(|value| value.parse::<usize>().ok())
-        .filter(|width| *width > 0)
-        .unwrap_or(80)
 }

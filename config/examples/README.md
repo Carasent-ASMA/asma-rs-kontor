@@ -168,6 +168,8 @@ Paths are classified, not resolved uniformly:
 - **Workspace-root paths** (`project.repository_catalog`) are relative to the
   workspace root, never to this folder. Empty, `.`, `..`, backslash and control
   characters are refused; a missing value is refused by its key name.
+  `kontor git status` uses the repository alias from
+  `project.resource_roots.modules` when set, otherwise the workspace folder name.
 - **Host paths** (`host.paths.*`, `host.binaries.*`, `host.project_cli.*`) are
   absolute or PATH-resolved host state.
 - **Conventions** such as `worktree_layout` are patterns, not paths.

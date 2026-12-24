@@ -116,6 +116,154 @@ fn write_config(folder: &Path, config: &Config) {
     fs::write(folder.join("orchestration/orchestration.yml"), text).unwrap();
 }
 
+fn copy_tree(source: &Path, destination: &Path) {
+    fs::create_dir_all(destination).unwrap();
+    for entry in fs::read_dir(source).unwrap() {
+        let entry = entry.unwrap();
+        let target = destination.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+fn python3_path() -> PathBuf {
+    let candidates = std::env::var_os("PATH")
+        .into_iter()
+        .flat_map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+        .chain([
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/usr/local/bin"),
+            PathBuf::from("/usr/bin"),
+            PathBuf::from("/bin"),
+        ]);
+    for directory in candidates {
+        let candidate = directory.join("python3");
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from("python3")
+}
+
+const PTY_WATCH_SCRIPT: &str = r#"import json
+import os
+import pty
+import select
+import signal
+import sys
+import time
+
+binary, cwd, config = sys.argv[1], sys.argv[2], sys.argv[3]
+clear = b"\x1b[2J\x1b[H"
+pid, fd = pty.fork()
+if pid == 0:
+    os.chdir(cwd)
+    os.execvpe(binary, [binary, "git", "status", "--watch", "--config-dir", config], os.environ)
+
+
+def read_available(timeout):
+    if not select.select([fd], [], [], timeout)[0]:
+        return None
+    try:
+        return os.read(fd, 65536)
+    except OSError:
+        return b""
+
+
+def wait_child(timeout):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            done, status = os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            return None
+        if done == pid:
+            return os.waitstatus_to_exitcode(status)
+        time.sleep(0.05)
+    return None
+
+
+out = b""
+found_two = False
+deadline = time.time() + 15
+while time.time() < deadline:
+    chunk = read_available(0.1)
+    if chunk is not None:
+        if not chunk:
+            break
+        out += chunk
+        parts = out.split(clear)
+        if len(parts) >= 3 and parts[2].startswith(b"example-work  master"):
+            found_two = True
+            break
+
+if found_two:
+    os.write(fd, b"\x03")
+    code = wait_child(10)
+else:
+    code = None
+
+if code is None:
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    try:
+        os.waitpid(pid, 0)
+    except ChildProcessError:
+        pass
+    code = -1
+
+end = time.time() + 1
+while time.time() < end:
+    chunk = read_available(0.05)
+    if chunk is None:
+        continue
+    if not chunk:
+        break
+    out += chunk
+try:
+    os.close(fd)
+except OSError:
+    pass
+
+parts = out.split(clear)
+print(json.dumps({
+    "found_two": found_two,
+    "exit": code,
+    "clear_count": len(parts) - 1,
+    "starts_with_clear": out.startswith(clear),
+    "second_frame_root": len(parts) >= 3 and parts[2].startswith(b"example-work  master"),
+    "tail": out[-300:].decode("utf8", "replace") if not found_two else "",
+}))
+"#;
+
+fn terminal_watch_result(fixture: &Fixture) -> Value {
+    let script = fixture.temp.path().join("pty_watch.py");
+    fs::write(&script, PTY_WATCH_SCRIPT).unwrap();
+    let mut command = Command::new(python3_path());
+    clean_environment(&mut command);
+    let output = command
+        .arg(&script)
+        .arg(binary())
+        .arg(&fixture.root)
+        .arg(&fixture.config)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "python pty helper failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8(output.stdout).unwrap();
+    let line = text.lines().last().expect("pty helper printed a result");
+    serde_json::from_str(line)
+        .unwrap_or_else(|error| panic!("invalid pty helper output {error}: {text}"))
+}
+
 struct Fixture {
     temp: TempDir,
     config: PathBuf,
@@ -215,14 +363,24 @@ fn clean_workspace_has_exact_tree_json_and_exit_zero() {
     let output = fixture.status_with_config(&fixture.root, &["--json", "--all"]);
     assert_eq!(output.status.code(), Some(0));
     let text = String::from_utf8(output.stdout.clone()).unwrap();
-    assert!(text.starts_with("{\"modules\": ["));
-    assert!(text.ends_with("], \"schemaVersion\": 1}\n"));
+    assert!(text.ends_with('\n'));
     let payload = json(&output);
+    assert_eq!(payload["schemaVersion"], 1);
+    assert_eq!(payload.as_object().unwrap().len(), 2);
     let modules = payload["modules"].as_array().unwrap();
     assert_eq!(modules.len(), 2);
     assert_eq!(modules[0]["path"], "shared/one");
     assert_eq!(modules[1]["path"], ".");
     for item in modules {
+        let object = item.as_object().unwrap();
+        assert_eq!(object.len(), 10);
+        for key in [
+            "ahead", "behind", "branch", "counts", "dangling", "dirty", "files", "missing", "path",
+            "unpushed",
+        ] {
+            assert!(object.contains_key(key), "missing JSON key {key}");
+        }
+        assert_eq!(object["counts"].as_object().unwrap().len(), 3);
         assert_eq!(item["branch"], "master");
         assert_eq!(item["dirty"], false);
         assert_eq!(item["missing"], false);
@@ -310,6 +468,32 @@ fn more_than_twenty_files_follow_full_while_json_keeps_every_file() {
             .unwrap()
             .len(),
         22
+    );
+}
+
+#[test]
+fn a_long_path_stays_on_one_line() {
+    let fixture = fixture(&["shared/one"]);
+    let module_path = fixture.module("shared/one");
+    let name = format!("{}.txt", "x".repeat(200));
+    fs::write(module_path.join(&name), "x\n").unwrap();
+
+    let mut command = fixture.command(&fixture.root);
+    command
+        .env("COLUMNS", "20")
+        .args(["git", "status", "--config-dir"])
+        .arg(&fixture.config);
+    let tree = command.output().unwrap();
+    assert_eq!(tree.status.code(), Some(1));
+    let text = String::from_utf8(tree.stdout).unwrap();
+    let expected = format!("?? {name}");
+    let file_lines: Vec<_> = text.lines().filter(|line| line.contains("?? ")).collect();
+    assert_eq!(file_lines.len(), 1, "{text}");
+    assert!(file_lines[0].ends_with(&expected), "{text}");
+    assert_eq!(
+        file_lines[0].chars().count(),
+        "        └── ".chars().count() + expected.chars().count(),
+        "{text}"
     );
 }
 
@@ -659,13 +843,6 @@ fn missing_and_invalid_project_values_are_refused_by_key_name() {
         ),
         (
             Config {
-                modules_root: None,
-                ..Config::valid()
-            },
-            "project.resource_roots.modules",
-        ),
-        (
-            Config {
                 worktree_layout: None,
                 ..Config::valid()
             },
@@ -677,6 +854,13 @@ fn missing_and_invalid_project_values_are_refused_by_key_name() {
                 ..Config::valid()
             },
             "project.repository_catalog",
+        ),
+        (
+            Config {
+                modules_root: Some("example-root".to_owned()),
+                ..Config::valid()
+            },
+            "project.resource_roots.modules",
         ),
     ];
     for (index, (config, key)) in cases.iter().enumerate() {
@@ -808,6 +992,21 @@ fn repo_path_name_domain_root_and_project_root_select_the_same_scope() {
     let output = with_root.output().unwrap();
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(json(&output)["modules"][0]["path"], "shared/one");
+
+    let mut whole_from_outside = fixture.command(outside);
+    whole_from_outside
+        .args(["git", "status", "--project-root"])
+        .arg(&fixture.root)
+        .args(["--json", "--config-dir"])
+        .arg(&fixture.config);
+    let output = whole_from_outside.output().unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    let payload = json(&output);
+    let modules = payload["modules"].as_array().unwrap();
+    assert_eq!(modules.len(), 3);
+    assert_eq!(modules[0]["path"], "shared/one");
+    assert_eq!(modules[1]["path"], "apps/two");
+    assert_eq!(modules[2]["path"], ".");
 }
 
 #[test]
@@ -851,35 +1050,76 @@ fn watch_with_json_and_unknown_usage_are_exit_two() {
 }
 
 #[test]
-fn legacy_registry_aliases_and_domains_are_omitted_from_scope_resolution() {
+fn watch_refreshes_in_place_in_a_terminal() {
     let fixture = fixture(&["shared/one"]);
     fixture.module("shared/one");
-    fs::write(
-        fixture.root.join(".asma.json"),
-        "{\"aliases\": {\"legacy\": \"shared/one\"}, \"domains\": {\"custom\": {\"sharedDeps\": [\"shared/one\"]}}}\n",
-    )
-    .unwrap();
-    git(&fixture.root, &["add", ".asma.json"]);
-    git(&fixture.root, &["commit", "-qm", "registry aliases"]);
-    git(&fixture.root, &["push", "-q", "origin", "master"]);
+    let result = terminal_watch_result(&fixture);
+    assert_eq!(result["found_two"], true, "{result}");
+    assert_eq!(result["exit"], 0, "{result}");
+    assert_eq!(result["starts_with_clear"], true, "{result}");
+    assert!(result["clear_count"].as_u64().unwrap() >= 2, "{result}");
+    assert_eq!(result["second_frame_root"], true, "{result}");
+}
 
-    for unknown in ["legacy", "custom"] {
-        let output = fixture.status_with_config(&fixture.root, &["--repo", unknown, "--json"]);
-        assert_eq!(output.status.code(), Some(1), "{unknown}");
-        assert!(output.stdout.is_empty(), "{unknown}");
-        assert!(
-            String::from_utf8_lossy(&output.stderr)
-                .contains(&format!("Scope not found: {unknown}")),
-            "{unknown}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-    let direct = fixture.status_with_config(&fixture.root, &["--repo", "shared", "--json"]);
-    assert_eq!(direct.status.code(), Some(0));
-    assert_eq!(json(&direct)["modules"].as_array().unwrap().len(), 1);
-    let path = fixture.status_with_config(&fixture.root, &["--repo", "shared/one", "--json"]);
-    assert_eq!(path.status.code(), Some(0));
-    assert_eq!(json(&path)["modules"][0]["path"], "shared/one");
+#[test]
+fn neutral_example_config_uses_the_workspace_folder_name() {
+    let fixture = fixture(&["shared/one"]);
+    fixture.module("shared/one");
+    let neutral_config = fixture.temp.path().join("neutral-config");
+    copy_tree(
+        &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../config/examples"),
+        &neutral_config,
+    );
+
+    let mut tree_command = fixture.command(&fixture.root);
+    tree_command
+        .args(["git", "status", "--all", "--config-dir"])
+        .arg(&neutral_config);
+    let output = tree_command.output().unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    let tree = String::from_utf8(output.stdout).unwrap();
+    assert!(tree.contains("example-work  master  clean"), "{tree}");
+
+    let mut json_command = fixture.command(&fixture.root);
+    json_command
+        .args(["git", "status", "--json", "--all", "--config-dir"])
+        .arg(&neutral_config);
+    let output = json_command.output().unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    let payload = json(&output);
+    let modules = payload["modules"].as_array().unwrap();
+    assert_eq!(modules.len(), 2);
+    assert_eq!(modules[0]["path"], "shared/one");
+    assert_eq!(modules[1]["path"], ".");
+
+    let mut root_scope = fixture.command(&fixture.root);
+    root_scope
+        .args([
+            "git",
+            "status",
+            "--json",
+            "--repo",
+            "example-work",
+            "--config-dir",
+        ])
+        .arg(&neutral_config);
+    let output = root_scope.output().unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(json(&output)["modules"].as_array().unwrap().len(), 2);
+
+    let mut stale_alias = fixture.command(&fixture.root);
+    stale_alias
+        .args([
+            "git",
+            "status",
+            "--json",
+            "--repo",
+            "example-root",
+            "--config-dir",
+        ])
+        .arg(&neutral_config);
+    let output = stale_alias.output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
 }
 
 #[test]

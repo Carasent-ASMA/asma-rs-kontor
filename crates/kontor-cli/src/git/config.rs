@@ -1,8 +1,9 @@
 //! The selected configuration values `kontor git status` needs.
 //!
-//! Only the three project values this command consumes are required. Every
-//! absence or invalid value is refused by its project key name; nothing is
-//! guessed from the folder, the workspace or a built-in default.
+//! The workspace repository catalog and worktree convention are required and
+//! refused by key name when absent or invalid. The root display/scope alias
+//! comes from `project.resource_roots.modules` when set; otherwise the caller
+//! uses the workspace folder name.
 
 use std::path::Path;
 
@@ -14,8 +15,8 @@ const ENTRY: &str = "orchestration/orchestration.yml";
 pub(crate) struct Settings {
     /// Workspace-root-relative repository list file.
     pub repository_catalog: String,
-    /// Display/scope alias derived from `project.resource_roots.modules`.
-    pub root_alias: String,
+    /// Display/scope alias derived from `project.resource_roots.modules` when set.
+    pub root_alias: Option<String>,
     /// Fixed managed root prefix of `project.worktree_layout`.
     pub worktree_root: String,
 }
@@ -58,24 +59,34 @@ pub(crate) fn load(config_dir: Option<&str>) -> Result<Settings, String> {
             .to_owned(),
     };
 
-    let roots = project
-        .get("resource_roots")
-        .and_then(Yaml::as_mapping)
-        .ok_or_else(|| "project.resource_roots.modules is missing".to_owned())?;
-    let modules = roots
-        .get("modules")
-        .and_then(Yaml::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty() && value.contains('/'))
-        .ok_or_else(|| "project.resource_roots.modules is missing".to_owned())?;
-    let without_git = modules.strip_suffix(".git").unwrap_or(modules);
-    let without_slash = without_git.trim_end_matches('/');
-    let alias = without_slash.rsplit('/').next().unwrap_or_default();
-    if !valid_alias(alias) {
-        return Err(
-            "project.resource_roots.modules must end in a usable repository alias".to_owned(),
-        );
-    }
+    let root_alias = match project.get("resource_roots") {
+        None | Some(Yaml::Null) => None,
+        Some(roots) => {
+            let roots = roots
+                .as_mapping()
+                .ok_or_else(|| "invalid project.resource_roots".to_owned())?;
+            match roots.get("modules") {
+                None | Some(Yaml::Null) => None,
+                Some(value) => {
+                    let modules = value
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty() && value.contains('/'))
+                        .ok_or_else(|| "invalid project.resource_roots.modules".to_owned())?;
+                    let without_git = modules.strip_suffix(".git").unwrap_or(modules);
+                    let without_slash = without_git.trim_end_matches('/');
+                    let alias = without_slash.rsplit('/').next().unwrap_or_default();
+                    if !valid_alias(alias) {
+                        return Err(
+                            "project.resource_roots.modules must end in a usable repository alias"
+                                .to_owned(),
+                        );
+                    }
+                    Some(alias.to_owned())
+                }
+            }
+        }
+    };
 
     let layout = match project.get("worktree_layout") {
         None | Some(Yaml::Null) => {
@@ -89,7 +100,7 @@ pub(crate) fn load(config_dir: Option<&str>) -> Result<Settings, String> {
 
     Ok(Settings {
         repository_catalog,
-        root_alias: alias.to_owned(),
+        root_alias,
         worktree_root: worktree_root.to_owned(),
     })
 }
