@@ -1,9 +1,12 @@
 """One edited fleet moves a synthetic Kontor service forward, or back."""
 
+import copy
 import json
 import os
+import random
 import re
 import subprocess
+from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -950,3 +953,143 @@ def test_duplicate_key_in_entry_is_refused_by_file_name_before_any_change(kontor
     assert not kontor.events and kontor.runs(kontor.original)
     assert (kontor.folder / "orchestration/orchestration.yml").read_bytes() == kontor.original_entry
     assert kontor.project.selected() == before
+
+
+@pytest.mark.parametrize("old_value, new_value", [
+    ("[{1: x, b: y}]", "[{1: x, b: z}]"),
+    ("[{2026-01-01: x, b: y}]", "[{2026-01-01: x, b: z}]"),
+])
+def test_unshowable_value_is_shown_by_key_and_restarts_once(
+    kontor, old_value, new_value
+):
+    _, new = swap_entry(
+        kontor,
+        entry_with_setting(old_value),
+        entry_with_setting(new_value),
+    )
+    result, text = change(kontor)
+    assert "project.a: changed" in text
+    assert "cannot be shown setting by setting" not in text
+    assert "Only comments or layout changed" not in text
+    assert "restarts once" in text
+    assert result["status"] == "applied" and result["restarted"]
+    assert kontor.events == ["activate", "kill", "kickstart"]
+    assert kontor.runs(kontor.original, entry=new)
+
+
+def test_self_containing_anchor_shows_general_line_and_restarts_once(kontor):
+    anchor = "loop: &x [*x]\n"
+    _, new = swap_entry(
+        kontor,
+        entry_with_setting("[1]") + anchor,
+        entry_with_setting("[2]") + anchor,
+    )
+    result, text = change(kontor)
+    assert ("orchestration/orchestration.yml changed in a way that cannot be "
+            "shown setting by setting.") in text
+    assert "Only comments or layout changed" not in text
+    assert "restarts once" in text
+    assert result["status"] == "applied" and result["restarted"]
+    assert kontor.events == ["activate", "kill", "kickstart"]
+    assert kontor.runs(kontor.original, entry=new)
+
+
+def _typed(value):
+    if isinstance(value, dict):
+        items = ((_typed(key), _typed(item)) for key, item in value.items())
+        return ("dict", tuple(sorted(items, key=repr)))
+    if isinstance(value, list):
+        return ("list", tuple(_typed(item) for item in value))
+    return (type(value).__name__, repr(value))
+
+
+def _leaves(value, path=()):
+    if isinstance(value, dict):
+        if not value and path:
+            return {path: {}}
+        result = {}
+        for key, item in value.items():
+            result.update(_leaves(item, (*path, key)))
+        return result
+    return {path: value} if path else {}
+
+
+def _changed_paths(old_document, new_document):
+    old, new = _leaves(old_document), _leaves(new_document)
+    return [
+        path for path in old.keys() | new.keys()
+        if path not in old or path not in new
+        or _typed(old[path]) != _typed(new[path])
+    ]
+
+
+def _random_mapping(rng):
+    keys = rng.sample(
+        [2, "b", date(2026, 1, 1), 2.5, True, "c"],
+        rng.randint(1, 6),
+    )
+    return {key: rng.choice(["x", "y", "z", 1, True]) for key in keys}
+
+
+def _random_document(rng):
+    document = {
+        "schema_version": 1,
+        "fleet": "orchestration/fleet.yml",
+        "project": {
+            "key": "ONE",
+            "fleet": "orchestration/fleet.yml",
+            "resource_roots": {"project": "org/ONE"},
+            "cli": {"alias": rng.choice(["one", "two"]), "verbs": ["git"]},
+            "repository_catalog": rng.choice(["modules.yml", "other.yml"]),
+            "a": [_random_mapping(rng) for _ in range(rng.randint(1, 2))],
+        },
+    }
+    if rng.random() < 0.5:
+        document["project"]["owner"] = rng.choice(["platform", "lead"])
+    if rng.random() < 0.3:
+        document["project.cli"] = rng.choice(["top-old", "top-new"])
+    if rng.random() < 0.3:
+        document["extra"] = rng.choice([["plain"], [{"a": "x"}]])
+    return document
+
+
+def test_random_documents_show_layout_and_restart_consistently():
+    rng = random.Random(9782)
+    for index in range(200):
+        old_document = _random_document(rng)
+        if index % 5 == 0:
+            new_document = copy.deepcopy(old_document)
+        elif index % 5 == 1:
+            new_document = copy.deepcopy(old_document)
+            new_document["project"]["cli"]["alias"] = f"cli-{index}"
+        elif index % 5 == 2:
+            new_document = copy.deepcopy(old_document)
+            new_document["project"]["repository_catalog"] = f"catalog-{index}.yml"
+        elif index % 5 == 3:
+            new_document = copy.deepcopy(old_document)
+            new_document["project"]["owner"] = f"owner-{index}"
+        else:
+            new_document = _random_document(rng)
+        old_text = yaml.safe_dump(old_document, sort_keys=False) + f"# old {index}\n"
+        new_text = yaml.safe_dump(new_document, sort_keys=False) + f"# new {index}\n"
+        expected_layout = _typed(old_document) == _typed(new_document)
+        changed = _changed_paths(old_document, new_document)
+        expected_restart = any(
+            not (len(path) >= 2 and path[:2] == ("project", "cli"))
+            and path != ("project", "repository_catalog")
+            for path in changed
+        )
+        lines, keys, layout = apply._changed_settings(
+            old_text.encode(), new_text.encode()
+        )
+        assert layout == expected_layout
+        assert lines
+        if expected_layout:
+            assert keys == []
+            assert lines == [
+                "Only comments or layout changed in orchestration/orchestration.yml."
+            ]
+        else:
+            assert keys
+            restart = any(not apply._cli_only(path) for path in keys)
+            assert restart == expected_restart

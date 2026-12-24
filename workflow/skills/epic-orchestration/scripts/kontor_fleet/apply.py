@@ -212,7 +212,13 @@ def _flatten(
 
 
 def _show(value: object) -> str:
-    return json.dumps(value, sort_keys=True, ensure_ascii=False, default=str)
+    try:
+        return json.dumps(value, sort_keys=True, ensure_ascii=False, default=str)
+    except (TypeError, ValueError, RecursionError, OverflowError):
+        try:
+            return repr(value)
+        except (TypeError, ValueError, RecursionError, OverflowError):
+            return "<value>"
 
 
 def _key_name(path: tuple[object, ...]) -> str:
@@ -271,27 +277,31 @@ def _changed_settings(old: bytes, new: bytes) -> tuple[list[str], list[str], boo
             "The old orchestration/orchestration.yml cannot be read, so the "
             "individual settings cannot be compared."
         ], [("orchestration/orchestration.yml",)], False
-    if _same(before_document, after_document):
-        return ["Only comments or layout changed in orchestration/orchestration.yml."], [], True
-    before, after = _flatten(before_document), _flatten(after_document)
-    lines, keys = [], []
-    for path in sorted(before.keys() | after.keys(), key=_key_order):
-        name = _key_name(path)
-        if path not in before:
-            lines.append(f"{name}: added, not set becomes {_show(after[path])}")
-            keys.append(path)
-        elif path not in after:
-            lines.append(f"{name}: removed, {_show(before[path])} becomes not set")
-            keys.append(path)
-        elif not _same(before[path], after[path]):
-            lines.append(f"{name}: changed, {_show(before[path])} becomes {_show(after[path])}")
-            keys.append(path)
-    if not lines:
-        return [
-            "orchestration/orchestration.yml changed in a way that cannot be "
-            "shown setting by setting."
-        ], [("orchestration/orchestration.yml",)], False
-    return lines, keys, False
+    general = (
+        "orchestration/orchestration.yml changed in a way that cannot be "
+        "shown setting by setting."
+    )
+    try:
+        if _same(before_document, after_document):
+            return ["Only comments or layout changed in orchestration/orchestration.yml."], [], True
+        before, after = _flatten(before_document), _flatten(after_document)
+        lines, keys = [], []
+        for path in sorted(before.keys() | after.keys(), key=_key_order):
+            name = _key_name(path)
+            if path not in before:
+                lines.append(f"{name}: added, not set becomes {_show(after[path])}")
+                keys.append(path)
+            elif path not in after:
+                lines.append(f"{name}: removed, {_show(before[path])} becomes not set")
+                keys.append(path)
+            elif not _same(before[path], after[path]):
+                lines.append(f"{name}: changed, {_show(before[path])} becomes {_show(after[path])}")
+                keys.append(path)
+        if not lines:
+            return [general], [("orchestration/orchestration.yml",)], False
+        return lines, keys, False
+    except (TypeError, ValueError, RecursionError, OverflowError, KeyError):
+        return [general], [("orchestration/orchestration.yml",)], False
 
 
 def _open_jobs(project: str) -> list[dict]:
