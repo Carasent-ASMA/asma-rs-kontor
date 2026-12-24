@@ -25,10 +25,13 @@ from . import direct, guidance, replica, tracking, watcher
 from .project import Project, _digest, _read_local, _regular, _yaml
 
 _FLEET = Path("orchestration/fleet.yml")
+_ENTRY = Path("orchestration/orchestration.yml")
 _HOST = Path("host.yml")
 # The service folder keeps its own copy of these files. Every other source is
 # pinned by the active bundle, so an edit there needs its own release.
-_FILES = (_FLEET, Path("orchestration/fleet-metadata.yml"), _HOST)
+_FILES = (_FLEET, Path("orchestration/fleet-metadata.yml"), _HOST, _ENTRY)
+# Kontor's own immutable copy of the orchestration source, addressed by hash.
+_SOURCE_HISTORY = Path("orchestration-history/sources")
 # A busy computer needs minutes for its own checks before the service answers.
 _WAIT = 300.0
 _GONE = 15.0
@@ -187,6 +190,120 @@ def _settings(old: dict[str, list], new: dict[str, list]) -> list[str]:
     ]
 
 
+def _cli_only(path: tuple[object, ...]) -> bool:
+    return (
+        (len(path) >= 2 and path[:2] == ("project", "cli"))
+        or path == ("project", "repository_catalog")
+    )
+
+
+def _flatten(
+    value: object, path: tuple[object, ...] = ()
+) -> dict[tuple[object, ...], object]:
+    if isinstance(value, dict):
+        if not value and path:
+            empty: dict[str, object] = {}
+            return {path: empty}
+        result: dict[tuple[object, ...], object] = {}
+        for key, item in value.items():
+            result.update(_flatten(item, (*path, key)))
+        return result
+    return {path: value} if path else {}
+
+
+def _show(value: object) -> str:
+    try:
+        return json.dumps(value, sort_keys=True, ensure_ascii=False, default=str)
+    except (TypeError, ValueError, RecursionError, OverflowError):
+        try:
+            return repr(value)
+        except (TypeError, ValueError, RecursionError, OverflowError):
+            return "<value>"
+
+
+def _key_name(path: tuple[object, ...]) -> str:
+    """Join a real key path for display; quote keys that need it."""
+    parts = []
+    for key in path:
+        if isinstance(key, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", key):
+            parts.append(key)
+        else:
+            parts.append(json.dumps(key, ensure_ascii=False, default=str))
+    return ".".join(parts)
+
+
+def _key_order(path: tuple[object, ...]) -> tuple[tuple[str, str], ...]:
+    return tuple((type(key).__name__, repr(key)) for key in path)
+
+
+def _same(left: object, right: object) -> bool:
+    """Compare parsed settings strictly, including value types at any depth."""
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        if len(left) != len(right):
+            return False
+        remaining = list(right.items())
+        for key, value in left.items():
+            for index, (other, other_value) in enumerate(remaining):
+                if (type(key) is type(other) and key == other
+                        and _same(value, other_value)):
+                    remaining.pop(index)
+                    break
+            else:
+                return False
+        return True
+    if isinstance(left, list):
+        return len(left) == len(right) and all(
+            _same(item, other) for item, other in zip(left, right)
+        )
+    return left == right
+
+
+def _changed_settings(old: bytes, new: bytes) -> tuple[list[str], list[str], bool]:
+    """Show changed settings by key; report comments or layout only separately."""
+    if old == new:
+        return [], [], False
+    try:
+        after_document = _yaml(new)
+    except ValueError:
+        raise ApplyError(
+            "orchestration/orchestration.yml is not valid YAML; nothing was changed."
+        ) from None
+    try:
+        before_document = _yaml(old)
+    except ValueError:
+        return [
+            "The old orchestration/orchestration.yml cannot be read, so the "
+            "individual settings cannot be compared."
+        ], [("orchestration/orchestration.yml",)], False
+    general = (
+        "orchestration/orchestration.yml changed in a way that cannot be "
+        "shown setting by setting."
+    )
+    try:
+        if _same(before_document, after_document):
+            return ["Only comments or layout changed in orchestration/orchestration.yml."], [], True
+        before, after = _flatten(before_document), _flatten(after_document)
+        lines, keys = [], []
+        for path in sorted(before.keys() | after.keys(), key=_key_order):
+            name = _key_name(path)
+            if path not in before:
+                lines.append(f"{name}: added, not set becomes {_show(after[path])}")
+                keys.append(path)
+            elif path not in after:
+                lines.append(f"{name}: removed, {_show(before[path])} becomes not set")
+                keys.append(path)
+            elif not _same(before[path], after[path]):
+                lines.append(f"{name}: changed, {_show(before[path])} becomes {_show(after[path])}")
+                keys.append(path)
+        if not lines:
+            return [general], [("orchestration/orchestration.yml",)], False
+        return lines, keys, False
+    except (TypeError, ValueError, RecursionError, OverflowError, KeyError):
+        return [general], [("orchestration/orchestration.yml",)], False
+
+
 def _open_jobs(project: str) -> list[dict]:
     if not watcher.pending(project):
         return []
@@ -205,10 +322,14 @@ class Plan:
     files: dict[Path, bytes]
     copies: dict[Path, bytes]
     active: bytes
+    entry: bytes
     bundle: str
     folder: dict[Path, bytes]
     roles: dict[str, dict]
+    changes: list[str]
     restart: bool
+    accounts_restart: bool
+    settings_restart: bool
     activate: bool
 
     @property
@@ -220,7 +341,7 @@ class Plan:
     def approval(self) -> str:
         """One digest names every shown file, the fleet it replaces and the effects."""
         return guidance._hash([
-            self.bundle, self.snapshot, self.activate, self.restart,
+            self.bundle, self.snapshot, self.activate, self.restart, _sha(self.entry),
             *({str(k): _sha(v) for k, v in files.items()} for files in (self.files, self.copies)),
         ])
 
@@ -245,9 +366,17 @@ class Plan:
                 text.append(f"  first usable now: {change['now']}")
         if not self.roles:
             text.append("No role gets another model.")
+        text += self.changes
         if self.restart:
-            text.append("The accounts changed, so the Kontor service restarts once. "
-                        "That can take a few minutes.")
+            if self.accounts_restart and self.settings_restart:
+                text.append("The accounts and project settings changed, so the Kontor "
+                            "service restarts once. That can take a few minutes.")
+            elif self.accounts_restart:
+                text.append("The accounts changed, so the Kontor service restarts once. "
+                            "That can take a few minutes.")
+            else:
+                text.append("The project settings changed, so the Kontor service "
+                            "restarts once. That can take a few minutes.")
         return text
 
 
@@ -271,6 +400,28 @@ def _route(config: Path, binding: str) -> str:
 
 def prepare(config: Path) -> Plan:
     """Check the edited folder against the running service, without any change."""
+    try:
+        entry_data = _regular(config / _ENTRY)
+    except (OSError, ValueError):
+        entry_data = None
+    if entry_data is not None:
+        try:
+            loaded = direct.yaml.load(entry_data, Loader=direct._UniqueKeyLoader)
+        except direct.yaml.YAMLError:
+            raise ApplyError(
+                "orchestration/orchestration.yml is not valid YAML; nothing was changed."
+            ) from None
+        except direct.DirectRouteError as reason:
+            if str(reason) == "Duplicate configuration key.":
+                raise ApplyError(
+                    "orchestration/orchestration.yml has a duplicate key; "
+                    "nothing was changed."
+                ) from None
+            raise
+        if not isinstance(loaded, dict):
+            raise ApplyError(
+                "orchestration/orchestration.yml must be a mapping; nothing was changed."
+            )
     project = Project(config, create_state=False)
     profile = project._profile()
     _require(
@@ -278,7 +429,8 @@ def prepare(config: Path) -> Plan:
         "This project follows another fleet source. Change the fleet there.",
     )
     files, folder = _load(project.config), _read_local(project.config, None)
-    _require(_FLEET in files and _HOST in files, "The folder needs fleet.yml and host.yml.")
+    _require(_FLEET in files and _HOST in files and _ENTRY in files,
+             "The folder needs fleet.yml, orchestration.yml and host.yml.")
     host = _yaml(files[_HOST])
     labels = direct._mapping(direct._mapping(host.get("launchd")).get("labels"))
     service = Service.read(guidance._text(labels.get("daemon")))
@@ -294,10 +446,33 @@ def prepare(config: Path) -> Plan:
         policy = replica._hash(active["policy_hash"])
         running = _regular(service.state / "fleet-history" / f"{policy}.yml")
         _require(_sha(running) == policy, "Kontor's record of the active fleet changed.")
-        replica._check_sources(active, sources, include_fleet=False)
-        activate = _sha(files[_FLEET]) != policy
+        try:
+            active_sources = direct._mapping(active.get("sources"))
+            entry_hash = replica._hash(active_sources.get(replica.ENTRY_SOURCE))
+            active_entry = _regular(service.state / _SOURCE_HISTORY / f"{entry_hash}.yml")
+        except (OSError, ValueError, replica._Hold):
+            raise ApplyError("Kontor's record of the active project settings changed.") from None
+        _require(_sha(active_entry) == entry_hash,
+                 "Kontor's record of the active project settings changed.")
+        replica._check_sources(
+            active, sources, include_fleet=False,
+            approved_orchestration=_sha(files[_ENTRY]),
+        )
+        activate = _sha(files[_FLEET]) != policy or _sha(files[_ENTRY]) != entry_hash
         moved = files[_HOST] != copies[_HOST]
-        restart = moved or not service.loaded(service.folder / _HOST)
+        changes, changed_keys, _ = _changed_settings(active_entry, files[_ENTRY])
+        restart_keys = set(changed_keys)
+        baselines = [active_entry, copies[_ENTRY]]
+        try:
+            baselines.append(_regular(project.selected() / _ENTRY))
+        except (OSError, ValueError):
+            pass
+        for baseline in baselines:
+            if baseline != files[_ENTRY]:
+                restart_keys.update(_changed_settings(baseline, files[_ENTRY])[1])
+        settings_restart = any(not _cli_only(key) for key in restart_keys)
+        accounts_restart = moved or not service.loaded(service.folder / _HOST)
+        restart = accounts_restart or settings_restart
         if activate or restart:
             target.require_idle()
         if activate:
@@ -326,15 +501,17 @@ def prepare(config: Path) -> Plan:
             now = checked[key] = checked.get(key) or _route(project.config, role)
         roles[role] = dict(before=" > ".join(old[0]) or "none", after=" > ".join(new[0]) or "none",
                            settings=_settings(old[1], new[1]), now=now)
-    plan = Plan(project, service, realm, files, copies, running,
-                guidance._text(active["source_bundle_hash"]), folder, roles, restart, activate)
+    plan = Plan(project, service, realm, files, copies, running, active_entry,
+                guidance._text(active["source_bundle_hash"]), folder, roles, changes,
+                restart, accounts_restart, settings_restart, activate)
     _require(plan.current(), "The files changed during the check. Run it again.")
     return plan
 
 
-def _activate(plan: Plan, root: Path, policy: str) -> None:
+def _activate(plan: Plan, root: Path, policy: str, entry: str) -> None:
     result = replica.replicate(
-        root, plan.service.state, plan.realm, policy, authorized=True,
+        root, plan.service.state, plan.realm, policy,
+        approved_orchestration_hash=entry, authorized=True,
         kontor=plan.service.kontor.resolve(strict=True),
         receipt_dir=plan.project.state / "receipts", base_url=plan.service.url,
     )
@@ -354,11 +531,11 @@ def _undo(plan: Plan, *, restarted: bool) -> str:
     New work follows the folder, so a failed edit must not stay there. Keep it
     aside for the person, and never replace a file that they changed again.
     """
-    before = {**plan.copies, _FLEET: plan.active}
+    before = {**plan.copies, _FLEET: plan.active, _ENTRY: plan.entry}
     _copy(plan, before)
     if restarted:
         plan.service.restart(plan.realm)
-    _activate(plan, plan.service.folder, _sha(plan.active))
+    _activate(plan, plan.service.folder, _sha(plan.active), _sha(plan.entry))
     aside = plan.project.state / "failed-edits" / plan.approval[:12]
     for name, data in plan.files.items():
         (aside / name).parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -411,7 +588,9 @@ def execute(plan: Plan, approval: str) -> dict:
                  "Another fleet became active after the check. Run it again.")
         restarted = False
         try:
-            _activate(plan, plan.project.config, _sha(plan.files[_FLEET]))
+            _activate(
+                plan, plan.project.config, _sha(plan.files[_FLEET]), _sha(plan.files[_ENTRY])
+            )
             _copy(plan, plan.files)
             if plan.restart:
                 restarted = True

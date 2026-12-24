@@ -677,9 +677,15 @@ policy. A model change requires the owning fleet selection procedure.
 
 For a private local fleet, edit the selected config folder and run
 `{{ project.cli.command }} fleet apply`. It checks the edit, shows the roles
-that change, asks the operator, activates the fleet and restores the previous
-one on failure. The operator's yes covers only the shown files. An activation
-keeps the watch permission of roles whose approved scope did not grow.
+that change and each changed project setting in `orchestration/orchestration.yml`
+by key with its old and new value, asks the operator, activates the bundle and
+restores the previous one on failure. A comment or layout only edit is shown as
+such and still applied. The service restarts only when a changed project
+setting is not read only by command-line programs, or when accounts changed. The
+operator's yes covers only the shown files; a change to the roster, team pack,
+operational domain or realm policy is refused with the file named. An
+activation keeps the watch permission of roles whose approved scope did not
+grow.
 
 The evidence is the fleet location/hash and selection reference, role binding,
 considered routes and rejection reasons, resolved route and actual runtime
