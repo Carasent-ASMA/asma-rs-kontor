@@ -1368,159 +1368,11 @@ else:
     os.environ.get("PASEO_HANDOFF_FORMATTER") and shutil.which("node"),
     "needs the qualified Paseo formatter and Node",
 )
-class ForkGate(unittest.TestCase):
-    def setup_switch(self, source, target, preferences):
-        cli = fake_cli(self)
-        native = Path(os.environ["PASEO_HANDOFF_FORMATTER"]).resolve(strict=True)
-        formatter = (
-            cli.parent / "server/dist/server/server/agent/provider-switch/handoff-context.js"
-        )
-        formatter.parent.mkdir(parents=True)
-        formatter.symlink_to(native)
-        (cli / "formatter.js").symlink_to(native)
-        source_model = "deepseek/deepseek-flash" if source == "opencode" else "claude-sonnet"
-        source_mode = "build" if source == "opencode" else "auto-review"
-        source_effort = "max" if source == "opencode" else "xhigh"
-        target_model = "claude-sonnet" if target == "claude" else "codex-model"
-        error = "Insufficient Balance" if source == "opencode" else "Quota exceeded"
-        rows = [
-            dict(
-                seqStart=1,
-                seqEnd=1,
-                turnId="initial",
-                provider=source,
-                item=dict(type="user_message", messageId="input", text="Continue"),
-            ),
-            dict(
-                seqStart=2,
-                seqEnd=2,
-                turnId=None,
-                provider=source,
-                item=dict(type="assistant_message", text="[System Error] " + error),
-            ),
-        ]
-        agent = dict(
-            id="agent",
-            title="Task",
-            provider=source,
-            model=source_model,
-            currentModeId=source_mode,
-            effectiveThinkingOptionId=source_effort,
-            status="error",
-            lastError=error,
-            cwd="/work",
-            workspaceId="workspace",
-            pendingPermissions=[],
-            waitingOn=0,
-            runtimeInfo={"sessionId": "source-session"},
-            persistence={"sessionId": "source-session"},
-        )
-        page = dict(
-            agentId="agent",
-            epoch="generation",
-            activeSegmentStartSeq=0,
-            entries=rows,
-            agent=agent,
-        )
-        host = dict(page=page, agent=agent, queue=[], plugin=None, **preferences)
-
-        def save():
-            (cli / "page.json").write_text(json.dumps(host))
-
-        save()
-        attempt = dict(
-            agent_id="agent",
-            accepted_id="input",
-            provider=source,
-            model=source_model,
-            mode=source_mode,
-            effort=source_effort,
-        )
-        place = dict(cwd="/work", workspace_id="workspace")
-        session = d.guidance._hash(["host", "agent", "source-session", "generation", 0])
-        text = d.continuation.instruction({"message_id": "input"}, "nonce")
-        switch = dict(
-            id="reserved",
-            source={k: attempt[k] for k in ("provider", "model", "mode", "effort")},
-            target=dict(
-                provider=target, model=target_model, mode="auto-review", effort="xhigh"
-            ),
-            session=session,
-            last=d._sha(rows[-1]["item"]["text"]),
-            error=d._sha(error),
-            prior_input="input",
-            expiry=4102444800000,
-        )
-        record = dict(
-            switch=switch,
-            nonce="nonce",
-            seq=2,
-            prompt_hash=d._sha(text),
-            reason="capacity",
-        )
-
-        def call(step, **kwargs):
-            return d.continuation.native_switch(attempt, place, "Task", record, step, **kwargs)
-
-        return cli, host, save, call, switch
-
-    def test_opencode_source_ignores_the_fork_setting(self):
-        for preferences in (
-            dict(forkOtherProvider=True),
-            dict(preferencesUnreadable=True),
-        ):
-            with self.subTest(preferences=preferences):
-                cli, host, save, call, switch = self.setup_switch(
-                    "opencode", "claude", preferences
-                )
-                switch["intent"] = call("plan")
-                reserved = cli / "reserved"
-
-                def reserve():
-                    reserved.touch(exist_ok=False)
-
-                call("switch", reserve=reserve)
-                self.assertTrue(reserved.exists())
-                self.assertEqual((cli / "switch-calls").read_text(), ".")
-                sent = json.loads((cli / "sent.json").read_text())
-                self.assertEqual(
-                    (sent["options"]["provider"], sent["options"]["model"]),
-                    ("claude", "claude-sonnet"),
-                )
-                self.assertFalse((cli / "preference-reads").exists())
-
-    def test_claude_source_still_requires_the_fork_off(self):
-        for preferences in (
-            dict(forkOtherProvider=True),
-            dict(preferencesUnreadable=True),
-        ):
-            with self.subTest(preferences=preferences):
-                cli, host, save, call, switch = self.setup_switch(
-                    "claude", "codex", preferences
-                )
-                with self.assertRaises(ValueError):
-                    call("plan")
-                self.assertEqual((cli / "preference-reads").read_text(), ".")
-                host.update(forkOtherProvider=False, preferencesUnreadable=False)
-                save()
-                switch["intent"] = call("plan")
-                host.update(preferences)
-                save()
-                (cli / "preference-reads").unlink()
-                reserved = []
-                with self.assertRaises(ValueError):
-                    call("switch", reserve=lambda: reserved.append(True))
-                self.assertEqual(reserved, [])
-                self.assertEqual((cli / "preference-reads").read_text(), ".")
-                self.assertFalse((cli / "switch-calls").exists())
-                self.assertFalse((cli / "sent.json").exists())
-
-@unittest.skipUnless(
-    os.environ.get("PASEO_HANDOFF_FORMATTER") and shutil.which("node"),
-    "needs the qualified Paseo formatter and Node",
-)
 class ChainedProviderSwitch(unittest.TestCase):
-    def run_chain(self, excluded=(), codex=None, real_git=False, worker_commit=False):
+    def run_chain(
+        self, excluded=(), codex=None, real_git=False, worker_commit=False,
+        detail=SAVED_MODEL_GONE, preferences=None,
+    ):
         owner = fixture.Dispatch()
         owner.setUp()
         self.addCleanup(owner.doCleanups)
@@ -1677,7 +1529,7 @@ class ChainedProviderSwitch(unittest.TestCase):
                 toProvider=None,
                 toFamily=None,
                 resetsAt=expiry,
-                detail=SAVED_MODEL_GONE,
+                detail=detail,
                 at="2024-12-24T05:15:00.000Z",
                 **{"from": "Primary", "to": "Primary"},
             ),
@@ -1808,6 +1660,7 @@ class ChainedProviderSwitch(unittest.TestCase):
                     queue=[],
                     plugin=plugin,
                     pool=pool,
+                    **(preferences or {}),
                 )
             )
         )
@@ -1870,6 +1723,22 @@ else:
             (sent["options"]["provider"], sent["options"]["model"]),
             ("opencode", "deepseek/deepseek-flash"),
         )
+
+    def test_zerosub_accepts_kontor_moves_detail(self):
+        result, cli, calls, state = self.run_chain(detail="Kontor moves this session.")
+        self.assertEqual(result["status"], "switch_unconfirmed", result)
+        self.assertEqual((cli / "switch-calls").read_text(), ".")
+        sent = json.loads((cli / "sent.json").read_text())
+        self.assertEqual(sent["options"]["provider"], "opencode")
+        self.assertFalse((cli / "preference-reads").exists())
+
+    def test_zerosub_fork_setting_not_read(self):
+        result, cli, calls, state = self.run_chain(
+            preferences=dict(forkOtherProvider=True, preferencesUnreadable=True)
+        )
+        self.assertEqual(result["status"], "switch_unconfirmed", result)
+        self.assertEqual((cli / "switch-calls").read_text(), ".")
+        self.assertFalse((cli / "preference-reads").exists())
 
     def test_checker_that_cannot_use_deepseek_stays_held(self):
         result, cli, calls, state = self.run_chain(excluded=("deepseek",))
@@ -2258,15 +2127,10 @@ class NativeHandoff(unittest.TestCase):
             persistence={"sessionId": "before"},
         )
 
-        preferences = {}
-
         def save(queue=None):
             (cli / "page.json").write_text(
                 json.dumps(
-                    dict(
-                        page=page, agent=agent, queue=queue or [], plugin=plugin, pool=pool,
-                        **preferences,
-                    )
+                    dict(page=page, agent=agent, queue=queue or [], plugin=plugin, pool=pool)
                 )
             )
 
@@ -2319,6 +2183,7 @@ class NativeHandoff(unittest.TestCase):
             for detail in (
                 "Or continue on Claude in a new agent from the account button.",
                 SAVED_MODEL_GONE,
+                "Kontor moves this session.",
             ):
                 with patch.dict(data, detail=detail):
                     save()
@@ -2374,6 +2239,9 @@ class NativeHandoff(unittest.TestCase):
                 (data, "allowLimited", True),
                 (data, "detail", "Couldn't continue on Claude: timeout"),
                 (data, "detail", "Or continue on ChatGPT in a new agent from the account button."),
+                (data, "detail", "Kontor moves this session"),
+                (data, "detail", "Kontor moves this session. Extra"),
+                (data, "outcome", "moved"),
                 (rows[0]["item"], "messageId", "foreign"),
                 (rows[1], "turnId", "foreign"),
                 (rows[0], "timestamp", "2024-01-01T00:00:04Z"),
@@ -2412,12 +2280,6 @@ class NativeHandoff(unittest.TestCase):
         def call(step):
             return d.continuation.native_switch(attempt, place, "Task", record, step)
 
-        for change in (dict(forkOtherProvider=True), dict(preferencesUnreadable=True)):
-            with patch.dict(preferences, change):
-                save()
-                with self.assertRaises(ValueError):
-                    call("plan")
-            save()
         switch["intent"] = call("plan")
         if not pooled:
             self.assertNotIn("pool", switch["intent"])
@@ -2486,13 +2348,6 @@ class NativeHandoff(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         call("switch")
                     self.assertFalse((cli / "sent.json").exists())
-        save()
-        for change in (dict(forkOtherProvider=True), dict(preferencesUnreadable=True)):
-            with patch.dict(preferences, change):
-                save()
-                with self.assertRaises(ValueError):
-                    call("switch")
-                self.assertFalse((cli / "sent.json").exists())
         save()
         self.assertNotEqual(switch["intent"]["composed"], record["prompt_hash"])
         save(["other work"])

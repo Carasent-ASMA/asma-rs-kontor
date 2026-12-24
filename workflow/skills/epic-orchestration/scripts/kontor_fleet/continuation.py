@@ -996,14 +996,6 @@ try {
         response.toString()!=="!") throw Error();
   }
   async function inspect() {
-  if (["plan","switch"].includes(operation?.step) &&
-      ["claude","codex"].includes(operation.source?.provider)) {
-    // ZeroSub moves only Claude and Codex sessions itself. Its fork preference
-    // must be off before Kontor moves one of those providers. Read only.
-    const raw=await client.invokePluginRpc("zerosub","settings.preferences.read",{});
-    const prefs=raw?.output??raw?.result??raw;
-    if (prefs?.status!=="ready" || prefs.values?.forkOtherProvider!==false) throw Error();
-  }
   // ZeroSub owns account changes. A terminal refusal and the live family must
   // agree. Read public metadata only, without triggering a usage refresh.
   const inspectPool = operation?.pool && operation.step!=="proof";
@@ -1323,6 +1315,7 @@ try {
     const other=family==="claude" ? "ChatGPT" : "Claude";
     const suggestion="Or continue on "+other+" in a new agent from the account button.";
     const savedModelGone="The saved OpenCode model is no longer in this host's catalog. Pick one in ZeroSub's settings.";
+    const kontorMoves="Kontor moves this session.";
     const at=Date.parse(row.at), stamp=Date.parse(tail.timestamp), time=Date.now();
     // The plugin writes its row after the turn ends. Some Paseo versions
     // omit the turn ID on that row. Correlate both chronology and ordering.
@@ -1340,7 +1333,8 @@ try {
         row.continued!==false || row.continuedIn!==null || row.toProvider!==null ||
         row.toFamily!==null || "delivery" in row || "allowLimited" in row ||
         "sameConversation" in row || typeof row.from!=="string" || !row.from || row.from!==row.to ||
-        (row.detail!==null && row.detail!==suggestion && row.detail!==savedModelGone)) throw Error();
+        (row.detail!==null && row.detail!==suggestion && row.detail!==savedModelGone &&
+         row.detail!==kontorMoves)) throw Error();
     const seats=pool.agents.filter(a=>a.agentId===id), seat=seats[0];
     const members=pool.accounts.filter(a=>a.family===family);
     const usable=members.filter(a=>a.disabled!==true && a.status!=="disabled" && a.status!=="signed_out");
