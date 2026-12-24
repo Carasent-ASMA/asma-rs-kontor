@@ -1301,6 +1301,7 @@ fn options_work_before_and_after_the_branch_word() {
     assert_eq!(branch(&module), "develop");
     let text = combined(&output);
     assert!(text.contains("switch --no-recurse-submodules"), "{text}");
+    assert!(text.contains("--no-overwrite-ignore"), "{text}");
 
     // Options before the branch word; a fallback branch that is not used.
     let mut command = fixture.command(fixture.temp.path());
@@ -3425,9 +3426,13 @@ fn untracked_file_collisions_refuse_safe_carry_before_first_change() {
     let text = combined(&output);
     assert!(text.contains("shared/one"), "{text}");
     assert!(text.contains("branch 'develop'"), "{text}");
-    for file in ["dir", "exact.txt", "folderfile/inner.txt"] {
+    for file in ["dir/inside.txt", "exact.txt", "folderfile"] {
         assert!(text.contains(file), "{text}");
     }
+    assert!(
+        text.contains("not in Git here and would be overwritten"),
+        "{text}"
+    );
     assert!(text.contains("move or commit them"), "{text}");
     assert_eq!(
         (
@@ -3584,6 +3589,10 @@ fn restore_failure_prints_branch_or_commit_switch_back_then_apply_commands_that_
         .unwrap_or_else(|| panic!("missing restore command in {text}"))
         .to_owned();
     assert!(switch_command.contains("switch"), "{switch_command}");
+    assert!(
+        switch_command.contains("--no-overwrite-ignore"),
+        "{switch_command}"
+    );
     assert!(switch_command.contains("master"), "{switch_command}");
     assert!(
         restore_command.contains("stash apply --index"),
@@ -3642,6 +3651,10 @@ fn restore_failure_prints_branch_or_commit_switch_back_then_apply_commands_that_
         .unwrap_or_else(|| panic!("missing detached restore command in {text}"))
         .to_owned();
     assert!(switch_command.contains("--detach"), "{switch_command}");
+    assert!(
+        switch_command.contains("--no-overwrite-ignore"),
+        "{switch_command}"
+    );
     assert!(switch_command.contains(&detached_head), "{switch_command}");
     run_printed_command(fixture.temp.path(), &switch_command);
     run_printed_command(fixture.temp.path(), &restore_command);
@@ -3778,4 +3791,412 @@ fn fallback_branch_checked_out_in_another_worktree_blocks_before_stashing() {
         before
     );
     assert_eq!(branch(&other), "master");
+}
+
+fn commit_gitignore_patterns(module: &Path, patterns: &[&str]) {
+    fs::write(
+        module.join(".gitignore"),
+        format!("{}\n", patterns.join("\n")),
+    )
+    .unwrap();
+    git(module, &["add", ".gitignore"]);
+    git(module, &["commit", "-qm", "ignore private paths"]);
+    git(module, &["push", "-q", "origin", "master"]);
+}
+
+fn add_branch_with_forced_files(module: &Path, branch: &str, files: &[(&str, &str)]) {
+    git(module, &["checkout", "-q", "-b", branch]);
+    for (file, content) in files {
+        let path = module.join(file);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&path, content).unwrap();
+        git(module, &["add", "-f", "--", file]);
+    }
+    git(
+        module,
+        &["commit", "-qm", format!("{branch} tracked files").as_str()],
+    );
+    git(module, &["checkout", "-q", "master"]);
+}
+
+#[test]
+fn ignored_file_and_ignored_folder_collisions_refuse_local_branch_with_safe_carry_and_force_drop() {
+    let fixture = Fixture::new(&["shared/one"]);
+    let module = fixture.module("shared/one");
+    commit_gitignore_patterns(&module, &["/secret.txt", "/config/", "/reverse/"]);
+    add_branch_with_forced_files(
+        &module,
+        "secret-branch",
+        &[("secret.txt", "tracked secret\n")],
+    );
+    add_branch_with_forced_files(
+        &module,
+        "folder-branch",
+        &[("config/private.txt", "tracked private\n")],
+    );
+    add_branch_with_forced_files(
+        &module,
+        "reverse-branch",
+        &[("reverse", "tracked reverse\n")],
+    );
+
+    fs::write(module.join("secret.txt"), "private secret now\n").unwrap();
+    fs::create_dir_all(module.join("config")).unwrap();
+    fs::write(module.join("config/private.txt"), "private config now\n").unwrap();
+    fs::create_dir_all(module.join("reverse")).unwrap();
+    fs::write(
+        module.join("reverse/private.txt"),
+        "private reverse folder now\n",
+    )
+    .unwrap();
+    assert_eq!(status(&module), "");
+
+    let output = fixture.checkout(&module, &["folder-branch"]);
+    assert_eq!(output.status.code(), Some(1), "{}", combined(&output));
+    let text = combined(&output);
+    assert!(text.contains("shared/one"), "{text}");
+    assert!(text.contains("branch 'folder-branch'"), "{text}");
+    assert!(text.contains("config/private.txt"), "{text}");
+    assert!(
+        text.contains("not in Git here and would be overwritten"),
+        "{text}"
+    );
+    assert!(text.contains("move or commit them"), "{text}");
+    assert_eq!(branch(&module), "master");
+    assert_eq!(
+        fs::read_to_string(module.join("config/private.txt")).unwrap(),
+        "private config now\n"
+    );
+    assert_eq!(status(&module), "");
+    assert!(stash_entries(&module).is_empty());
+
+    let output = fixture.checkout(&module, &["reverse-branch"]);
+    assert_eq!(output.status.code(), Some(1), "{}", combined(&output));
+    let text = combined(&output);
+    assert!(text.contains("reverse"), "{text}");
+    assert!(
+        text.contains("not in Git here and would be overwritten"),
+        "{text}"
+    );
+    assert_eq!(branch(&module), "master");
+    assert_eq!(
+        fs::read_to_string(module.join("reverse/private.txt")).unwrap(),
+        "private reverse folder now\n"
+    );
+
+    fs::write(
+        module.join("tracked.txt"),
+        "dirty tracked before safe carry\n",
+    )
+    .unwrap();
+    let dirty_status = status(&module);
+    let output = fixture.checkout(&module, &["folder-branch", "--safe-carry"]);
+    assert_eq!(output.status.code(), Some(1), "{}", combined(&output));
+    let text = combined(&output);
+    assert!(text.contains("config/private.txt"), "{text}");
+    assert!(
+        text.contains("not in Git here and would be overwritten"),
+        "{text}"
+    );
+    assert_eq!(branch(&module), "master");
+    assert_eq!(status(&module), dirty_status);
+    assert_eq!(
+        fs::read_to_string(module.join("config/private.txt")).unwrap(),
+        "private config now\n"
+    );
+    assert!(stash_entries(&module).is_empty());
+
+    git(&module, &["checkout", "--", "tracked.txt"]);
+    assert_eq!(status(&module), "");
+    let output = fixture.checkout(&module, &["secret-branch", "--force-drop"]);
+    assert_eq!(output.status.code(), Some(1), "{}", combined(&output));
+    let text = combined(&output);
+    assert!(text.contains("secret.txt"), "{text}");
+    assert!(
+        text.contains("not in Git here and would be overwritten"),
+        "{text}"
+    );
+    assert!(!text.contains("will drop"), "{text}");
+    assert!(!text.contains("Uncommitted changes detected"), "{text}");
+    assert_eq!(branch(&module), "master");
+    assert_eq!(status(&module), "");
+    assert_eq!(
+        fs::read_to_string(module.join("secret.txt")).unwrap(),
+        "private secret now\n"
+    );
+    assert!(
+        fs::read_to_string(module.join("config/private.txt"))
+            .unwrap()
+            .contains("private config now")
+    );
+}
+
+#[test]
+fn ignored_collision_blocks_remote_only_branch_before_switch() {
+    let fixture = Fixture::new(&["shared/one"]);
+    let module = fixture.module("shared/one");
+    commit_gitignore_patterns(&module, &["/config/"]);
+    add_branch_with_forced_files(
+        &module,
+        "remote-folder",
+        &[("config/private.txt", "tracked remote private\n")],
+    );
+    git(&module, &["push", "-q", "origin", "remote-folder"]);
+    git(&module, &["branch", "-D", "remote-folder"]);
+    git(&module, &["fetch", "-q", "origin"]);
+    fs::create_dir_all(module.join("config")).unwrap();
+    fs::write(module.join("config/private.txt"), "private remote local\n").unwrap();
+    assert_eq!(status(&module), "");
+
+    let output = fixture.checkout(&module, &["remote-folder"]);
+    assert_eq!(output.status.code(), Some(1), "{}", combined(&output));
+    let text = combined(&output);
+    assert!(text.contains("shared/one"), "{text}");
+    assert!(text.contains("branch 'remote-folder'"), "{text}");
+    assert!(text.contains("config/private.txt"), "{text}");
+    assert!(
+        text.contains("not in Git here and would be overwritten"),
+        "{text}"
+    );
+    assert_eq!(branch(&module), "master");
+    assert_eq!(
+        fs::read_to_string(module.join("config/private.txt")).unwrap(),
+        "private remote local\n"
+    );
+    assert!(stash_entries(&module).is_empty());
+}
+
+#[test]
+fn ignored_collision_in_one_repository_makes_all_switch_nothing() {
+    let fixture = Fixture::new(&["a/one", "b/two"]);
+    let one = fixture.module("a/one");
+    let two = fixture.module("b/two");
+    for module in [&one, &two] {
+        commit_gitignore_patterns(module, &["/config/"]);
+        add_branch(module, "develop");
+    }
+    add_branch_with_forced_files(
+        &one,
+        "ignored-files",
+        &[("config/private.txt", "tracked private\n")],
+    );
+    git(&one, &["branch", "-f", "develop", "ignored-files"]);
+    git(&one, &["branch", "-D", "ignored-files"]);
+    fs::create_dir_all(one.join("config")).unwrap();
+    fs::write(one.join("config/private.txt"), "private one stays\n").unwrap();
+    let one_head = head(&one);
+    let two_head = head(&two);
+    assert_eq!(status(&one), "");
+
+    let output = fixture.checkout(&fixture.root, &["develop", "--repo", "all"]);
+    assert_eq!(output.status.code(), Some(1), "{}", combined(&output));
+    let text = combined(&output);
+    assert!(text.contains("a/one"), "{text}");
+    assert!(text.contains("develop"), "{text}");
+    assert!(text.contains("config/private.txt"), "{text}");
+    assert!(
+        text.contains("not in Git here and would be overwritten"),
+        "{text}"
+    );
+    assert_eq!(branch(&one), "master");
+    assert_eq!(branch(&two), "master");
+    assert_eq!(head(&one), one_head);
+    assert_eq!(head(&two), two_head);
+    assert_eq!(
+        fs::read_to_string(one.join("config/private.txt")).unwrap(),
+        "private one stays\n"
+    );
+    assert!(stash_entries(&one).is_empty());
+    assert!(stash_entries(&two).is_empty());
+}
+
+#[test]
+fn latest_fast_forward_keeps_ignored_file_and_stops() {
+    let fixture = Fixture::new(&["shared/one"]);
+    let module = fixture.module("shared/one");
+    commit_gitignore_patterns(&module, &["/config/"]);
+    add_branch(&module, "develop");
+    git(&module, &["push", "-q", "origin", "develop"]);
+    let develop_base = head(&module);
+    fs::create_dir_all(module.join("config")).unwrap();
+    fs::write(
+        module.join("config/private.txt"),
+        "private kept through merge\n",
+    )
+    .unwrap();
+    assert_eq!(status(&module), "");
+
+    let origin = fixture.origin("shared/one");
+    let other = fixture.temp.path().join("merge-remote-clone");
+    git(
+        fixture.temp.path(),
+        &[
+            "clone",
+            "-q",
+            origin.to_str().unwrap(),
+            other.to_str().unwrap(),
+        ],
+    );
+    git(&other, &["config", "user.name", "Test"]);
+    git(&other, &["config", "user.email", "test@example.com"]);
+    git(&other, &["checkout", "-q", "develop"]);
+    fs::create_dir_all(other.join("config")).unwrap();
+    fs::write(other.join("config/private.txt"), "tracked remote content\n").unwrap();
+    git(&other, &["add", "-f", "config/private.txt"]);
+    git(&other, &["commit", "-qm", "track ignored private path"]);
+    git(&other, &["push", "-q", "origin", "develop"]);
+
+    let output = fixture.checkout(&module, &["develop", "--latest"]);
+    assert_ne!(output.status.code(), Some(0), "{}", combined(&output));
+    let text = combined(&output);
+    assert!(text.contains("failed to fast-forward"), "{text}");
+    assert_eq!(branch(&module), "develop");
+    assert_eq!(head(&module), develop_base);
+    assert_eq!(
+        fs::read_to_string(module.join("config/private.txt")).unwrap(),
+        "private kept through merge\n"
+    );
+    assert_eq!(status(&module), "");
+    assert!(stash_entries(&module).is_empty());
+}
+
+#[test]
+fn switch_option_preserves_ignored_file_created_after_preflight() {
+    let fixture = Fixture::new(&["shared/one"]);
+    let module = fixture.module("shared/one");
+    commit_gitignore_patterns(&module, &["/config/"]);
+    add_branch_with_forced_files(
+        &module,
+        "develop",
+        &[("config/private.txt", "tracked config content\n")],
+    );
+    let ignored_path = module.join("config/private.txt");
+    let directory = install_wrapper(
+        &fixture,
+        r#"if cmd == "switch":
+    target = os.environ["KONTOR_TEST_IGNORED_FILE"]
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    with open(target, "w") as handle:
+        handle.write("created after preflight\n")
+"#,
+    );
+    let mut command = fixture.command(&module);
+    command
+        .env("PATH", path_with_wrapper(&directory))
+        .env("KONTOR_TEST_IGNORED_FILE", &ignored_path)
+        .arg("git")
+        .arg("checkout")
+        .arg("--config-dir")
+        .arg(&fixture.config)
+        .args(["develop", "--no-latest"]);
+    let output = command.output().unwrap();
+    assert_ne!(output.status.code(), Some(0), "{}", combined(&output));
+    assert_eq!(branch(&module), "master");
+    assert_eq!(
+        fs::read_to_string(&ignored_path).unwrap(),
+        "created after preflight\n"
+    );
+}
+
+#[test]
+fn dry_run_prints_no_overwrite_ignore_for_local_and_remote_only_switches() {
+    let fixture = Fixture::new(&["shared/one"]);
+    let module = fixture.module("shared/one");
+    add_branch(&module, "develop");
+    git(&module, &["checkout", "-q", "-b", "remote-only"]);
+    git(&module, &["checkout", "-q", "master"]);
+    git(&module, &["push", "-q", "origin", "remote-only"]);
+    git(&module, &["branch", "-D", "remote-only"]);
+    git(&module, &["fetch", "-q", "origin"]);
+
+    let local = fixture.checkout(&module, &["develop", "--dry-run"]);
+    assert_eq!(local.status.code(), Some(0), "{}", combined(&local));
+    let local_text = combined(&local);
+    assert!(local_text.contains("--no-overwrite-ignore"), "{local_text}");
+    assert!(
+        local_text.contains("switch --no-recurse-submodules --no-overwrite-ignore"),
+        "{local_text}"
+    );
+
+    let remote = fixture.checkout(&module, &["remote-only", "--dry-run"]);
+    assert_eq!(remote.status.code(), Some(0), "{}", combined(&remote));
+    let remote_text = combined(&remote);
+    assert!(
+        remote_text.contains("--no-overwrite-ignore"),
+        "{remote_text}"
+    );
+    assert!(remote_text.contains("--track"), "{remote_text}");
+}
+
+#[test]
+fn inspect_runs_submodule_status_only_when_first_status_has_changes() {
+    let fixture = Fixture::new(&["shared/one"]);
+    let module = fixture.module("shared/one");
+    add_branch(&module, "develop");
+    let log = fixture.temp.path().join("status-log");
+    let directory = install_wrapper(
+        &fixture,
+        r#"if cmd == "status":
+    with open(os.environ["KONTOR_TEST_STATUS_LOG"], "a") as handle:
+        handle.write(" ".join(args) + "\n")
+"#,
+    );
+    let mut command = fixture.command(&module);
+    command
+        .env("PATH", path_with_wrapper(&directory))
+        .env("KONTOR_TEST_STATUS_LOG", &log)
+        .arg("git")
+        .arg("checkout")
+        .arg("--config-dir")
+        .arg(&fixture.config)
+        .args(["develop", "--no-latest"]);
+    let output = command.output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", combined(&output));
+    let clean_log = fs::read_to_string(&log).unwrap();
+    let clean_statuses: Vec<&str> = clean_log
+        .lines()
+        .filter(|line| line.contains("status --porcelain=v1"))
+        .collect();
+    assert_eq!(clean_statuses.len(), 1, "{clean_log}");
+    assert!(
+        !clean_statuses[0].contains("--ignore-submodules=dirty"),
+        "{clean_log}"
+    );
+
+    let fixture = Fixture::new(&["shared/one"]);
+    let module = fixture.module("shared/one");
+    add_branch(&module, "develop");
+    fs::write(module.join("tracked.txt"), "dirty status\n").unwrap();
+    let log = fixture.temp.path().join("dirty-status-log");
+    let directory = install_wrapper(
+        &fixture,
+        r#"if cmd == "status":
+    with open(os.environ["KONTOR_TEST_STATUS_LOG"], "a") as handle:
+        handle.write(" ".join(args) + "\n")
+"#,
+    );
+    let mut command = fixture.command(&module);
+    command
+        .env("PATH", path_with_wrapper(&directory))
+        .env("KONTOR_TEST_STATUS_LOG", &log)
+        .arg("git")
+        .arg("checkout")
+        .arg("--config-dir")
+        .arg(&fixture.config)
+        .args(["develop", "--no-latest", "--safe-carry"]);
+    let output = command.output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", combined(&output));
+    let dirty_log = fs::read_to_string(&log).unwrap();
+    let dirty_statuses: Vec<&str> = dirty_log
+        .lines()
+        .filter(|line| line.contains("status --porcelain=v1"))
+        .collect();
+    assert!(
+        dirty_statuses
+            .iter()
+            .any(|line| line.contains("--ignore-submodules=dirty")),
+        "{dirty_log}"
+    );
 }

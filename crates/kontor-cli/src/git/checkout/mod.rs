@@ -9,6 +9,7 @@ mod process;
 mod selection;
 mod stash;
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -323,36 +324,33 @@ pub(super) fn run(git_matches: &ArgMatches, matches: &ArgMatches) -> ExitClass {
             ));
             continue;
         }
-        if options.safe_carry {
-            let chosen_ref = if local_exists {
-                format!("refs/heads/{desired}")
-            } else {
-                format!("refs/remotes/{REMOTE}/{desired}")
-            };
-            match untracked_collisions(&inspection.path, &chosen_ref, options.verbose) {
-                Ok(collisions) if !collisions.is_empty() => {
-                    let shown: Vec<&str> = collisions.iter().take(5).map(String::as_str).collect();
-                    let mut message = format!(
-                        "{}: untracked files would be overwritten by branch '{desired}': {}",
-                        repo.label,
-                        shown.join(", ")
-                    );
-                    if collisions.len() > shown.len() {
-                        message
-                            .push_str(&format!(" (and {} more)", collisions.len() - shown.len()));
-                    }
-                    message.push_str("; move or commit them before checkout");
-                    branch_errors.push(message);
-                    continue;
+        let chosen_ref = if local_exists {
+            format!("refs/heads/{desired}")
+        } else {
+            format!("refs/remotes/{REMOTE}/{desired}")
+        };
+        match local_path_collisions(&inspection.path, &chosen_ref, options.verbose) {
+            Ok(collisions) if !collisions.is_empty() => {
+                let shown: Vec<&str> = collisions.iter().take(5).map(String::as_str).collect();
+                let mut message = format!(
+                    "{}: these files are not in Git here and would be overwritten by branch '{desired}': {}",
+                    repo.label,
+                    shown.join(", ")
+                );
+                if collisions.len() > shown.len() {
+                    message.push_str(&format!(" (and {} more)", collisions.len() - shown.len()));
                 }
-                Ok(_) => {}
-                Err(problem) => {
-                    branch_errors.push(format!(
-                        "{}: failed to check untracked files against '{desired}': {problem}",
-                        repo.label
-                    ));
-                    continue;
-                }
+                message.push_str("; move or commit them before checkout");
+                branch_errors.push(message);
+                continue;
+            }
+            Ok(_) => {}
+            Err(problem) => {
+                branch_errors.push(format!(
+                    "{}: failed to check existing local files against '{desired}': {problem}",
+                    repo.label
+                ));
+                continue;
             }
         }
         plans[index] = Some(PlanItem {
@@ -820,20 +818,24 @@ fn inspect_repo(repo: &ChosenRepo, verbose: bool) -> Result<Inspection, String> 
         ));
     }
     let dirty = !status.stdout.trim().is_empty();
-    let carryable = process::read_git(
-        path,
-        &["status", "--porcelain=v1", "--ignore-submodules=dirty"],
-        verbose,
-    );
-    if !carryable.success() {
-        let detail = carryable.detail();
-        return Err(format!(
-            "{}: git status failed{}",
-            repo.label,
-            detail_suffix(&detail)
-        ));
-    }
-    let carryable_dirty = !carryable.stdout.trim().is_empty();
+    let carryable_dirty = if dirty {
+        let carryable = process::read_git(
+            path,
+            &["status", "--porcelain=v1", "--ignore-submodules=dirty"],
+            verbose,
+        );
+        if !carryable.success() {
+            let detail = carryable.detail();
+            return Err(format!(
+                "{}: git status failed{}",
+                repo.label,
+                detail_suffix(&detail)
+            ));
+        }
+        !carryable.stdout.trim().is_empty()
+    } else {
+        false
+    };
     let head = process::read_git(path, &["rev-parse", "--verify", "HEAD"], verbose);
     let head_oid = head
         .success()
@@ -1040,20 +1042,11 @@ fn other_worktree_owner(path: &Path, branch: &str, verbose: bool) -> Option<Stri
     None
 }
 
-fn untracked_collisions(
+fn local_path_collisions(
     path: &Path,
     chosen_ref: &str,
     verbose: bool,
 ) -> Result<Vec<String>, String> {
-    let untracked = process::read_git(
-        path,
-        &["ls-files", "--others", "--exclude-standard", "-z"],
-        verbose,
-    );
-    if !untracked.success() {
-        let detail = untracked.detail();
-        return Err(format!("git ls-files failed{}", detail_suffix(&detail)));
-    }
     let tracked = process::read_git(
         path,
         &[
@@ -1070,22 +1063,23 @@ fn untracked_collisions(
         let detail = tracked.detail();
         return Err(format!("git ls-tree failed{}", detail_suffix(&detail)));
     }
-    let tracked_paths: Vec<&str> = tracked
+    let indexed = process::read_git(path, &["ls-files", "-z", "--cached"], verbose);
+    if !indexed.success() {
+        let detail = indexed.detail();
+        return Err(format!("git ls-files failed{}", detail_suffix(&detail)));
+    }
+    let indexed_paths: HashSet<&str> = indexed
         .stdout
         .split('\0')
         .filter(|value| !value.is_empty())
         .collect();
     let mut collisions = Vec::new();
-    for untracked_path in untracked
-        .stdout
-        .split('\0')
-        .filter(|value| !value.is_empty())
-    {
-        if tracked_paths
-            .iter()
-            .any(|tracked_path| paths_collide(untracked_path, tracked_path))
-        {
-            collisions.push(untracked_path.to_owned());
+    for tracked_path in tracked.stdout.split('\0').filter(|value| !value.is_empty()) {
+        if indexed_paths.contains(tracked_path) {
+            continue;
+        }
+        if local_path_exists_or_blocks_folder(path, tracked_path) {
+            collisions.push(tracked_path.to_owned());
         }
     }
     collisions.sort();
@@ -1093,14 +1087,25 @@ fn untracked_collisions(
     Ok(collisions)
 }
 
-fn paths_collide(untracked: &str, tracked: &str) -> bool {
-    untracked == tracked || path_inside(untracked, tracked) || path_inside(tracked, untracked)
-}
-
-fn path_inside(path: &str, folder: &str) -> bool {
-    path.len() > folder.len()
-        && path.starts_with(folder)
-        && path.as_bytes().get(folder.len()) == Some(&b'/')
+fn local_path_exists_or_blocks_folder(root: &Path, relative: &str) -> bool {
+    let target = root.join(relative);
+    if std::fs::symlink_metadata(&target).is_ok() {
+        return true;
+    }
+    let mut current = PathBuf::new();
+    let mut components = Path::new(relative).components().peekable();
+    while let Some(component) = components.next() {
+        if components.peek().is_none() {
+            break;
+        }
+        current.push(component);
+        match std::fs::symlink_metadata(root.join(&current)) {
+            Ok(metadata) if !metadata.file_type().is_dir() => return true,
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
 fn switch_args(local_exists: bool, branch: &str) -> Vec<String> {
@@ -1108,6 +1113,7 @@ fn switch_args(local_exists: bool, branch: &str) -> Vec<String> {
         vec![
             "switch".to_owned(),
             "--no-recurse-submodules".to_owned(),
+            "--no-overwrite-ignore".to_owned(),
             "--".to_owned(),
             branch.to_owned(),
         ]
@@ -1115,6 +1121,7 @@ fn switch_args(local_exists: bool, branch: &str) -> Vec<String> {
         vec![
             "switch".to_owned(),
             "--no-recurse-submodules".to_owned(),
+            "--no-overwrite-ignore".to_owned(),
             "--track".to_owned(),
             "-c".to_owned(),
             branch.to_owned(),
@@ -1127,6 +1134,7 @@ fn fast_forward_args(branch: &str) -> Vec<String> {
     vec![
         "merge".to_owned(),
         "--ff-only".to_owned(),
+        "--no-overwrite-ignore".to_owned(),
         format!("refs/remotes/{REMOTE}/{branch}"),
     ]
 }

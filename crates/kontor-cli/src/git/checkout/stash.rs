@@ -291,14 +291,25 @@ pub(super) fn restore_stashes(stashes: &[SavedStash], verbose: bool) -> RestoreR
             } else {
                 match &item.origin {
                     StashOrigin::Branch(branch) => {
-                        let switch = ["switch", "--no-recurse-submodules", "--", branch.as_str()];
+                        let switch = [
+                            "switch",
+                            "--no-recurse-submodules",
+                            "--no-overwrite-ignore",
+                            "--",
+                            branch.as_str(),
+                        ];
                         say(format!(
                             "Switch back with: {}",
                             display_command(&item.path, &switch)
                         ));
                     }
                     StashOrigin::Commit(commit) => {
-                        let switch = ["switch", "--detach", commit.as_str()];
+                        let switch = [
+                            "switch",
+                            "--no-overwrite-ignore",
+                            "--detach",
+                            commit.as_str(),
+                        ];
                         say(format!(
                             "Switch back with: {}",
                             display_command(&item.path, &switch)
