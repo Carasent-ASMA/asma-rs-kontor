@@ -40,7 +40,7 @@ project:
     - time_zone
     - holiday_countries
     - currency
-  optional: [project_id, publication, consultation_layout]
+  optional: [project_id, publication, consultation_layout, repository_catalog]
   nested:
     decision_authorities:
       required: [platform, architecture, decision_records_root]
@@ -55,7 +55,7 @@ project:
     cli:
       required: [command, verbs]
       optional: [operations, alias]
-      rule: External project commands may delegate only git-task-integrate to kontor with their git verb and checkout admission intact; alias must match ^[a-z][a-z0-9-]{0,31}$, must not be kontor, and exists only in interactive shells; an older daemon ignores it, and an older kontor has no shell-init
+      rule: External project commands may delegate only git-task-integrate and git-status to kontor with their git verb and checkout admission intact; alias must match ^[a-z][a-z0-9-]{0,31}$, must not be kontor, and exists only in interactive shells; an older daemon ignores it, and an older kontor has no shell-init
     pr_desk:
       required: [command, settings, history_root]
     merge_authority:
@@ -142,6 +142,11 @@ paths:
     rule: relative and contained; absolute paths and `..` segments are refused; the learning log is <history_root>/learning.log
     keys:
       - project.pr_desk.history_root
+  workspace_root_relative_paths:
+    base: workspace root
+    rule: relative path with normal segments only; empty, `.`, `..`, backslash and control characters are refused; never resolved from the selected config folder
+    keys:
+      - project.repository_catalog
   host_paths:
     base: host filesystem
     rule: absolute or PATH-resolved host state; not a config reference

@@ -36,6 +36,8 @@ use kontor_mcp::Envelope;
 pub(crate) enum ExitClass {
     /// The command did what it said, including an idempotent replay.
     Success,
+    /// The command answered and the workspace needs attention.
+    Attention,
     /// Something answered, but not this contract. A transport or protocol failure.
     Unexpected,
     /// The command line itself, or this machine's configuration.
@@ -56,7 +58,7 @@ impl ExitClass {
     pub(crate) const fn code(self) -> u8 {
         match self {
             Self::Success => 0,
-            Self::Unexpected => 1,
+            Self::Attention | Self::Unexpected => 1,
             Self::Local => 2,
             Self::Refused => 3,
             Self::Conflict => 4,

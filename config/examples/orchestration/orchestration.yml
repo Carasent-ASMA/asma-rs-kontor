@@ -30,6 +30,11 @@ project:
   resource_roots:
     project: example-org/example-project
 
+  # Optional workspace-root-relative path to the repository list file. Commands
+  # that read declared repositories refuse its absence by this key name; it is
+  # never resolved from, or checked for containment inside, this config folder.
+  repository_catalog: modules.yml
+
   decision_authorities:
     platform: Platform Owner
     architecture: Architecture Review

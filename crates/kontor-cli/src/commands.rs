@@ -1,22 +1,31 @@
-//! The command surface, built from the MCP tool registry rather than beside it.
+//! The command surface: registry-generated commands and explicit command groups.
 //!
-//! # Why there is no command table here
+//! # Why there is no second command table here
 //!
 //! The CLI and the MCP server expose the same operations at the same authorities
 //! with the same arguments. Writing that down twice would mean two lists that agree
 //! until someone edits one, and the one that drifts is always the one with fewer
-//! tests. So every subcommand below is generated from [`kontor_mcp::REGISTRY`]:
-//! adding a tool adds a command, and a command that named a route the registry does
-//! not have cannot be written at all.
+//! tests. So every registry-backed subcommand below is generated from
+//! [`kontor_mcp::REGISTRY`]: adding a tool adds a command, and a command that named
+//! a route the registry does not have cannot be written at all.
 //!
-//! The only thing this module decides is *spelling*. `kontor_epic_apply` is a fine
-//! tool name and a poor command name, so the prefix is dropped and the underscores
-//! become hyphens — mechanically, in [`command_name`], which is a pure function
-//! over the registry rather than a second naming decision per command.
+//! Human-facing command groups with no MCP tool, route, realm or credential are
+//! declared beside those generated commands in the same clap tree. They live in
+//! [`explicit_command`], completion is derived from this one tree, and a test
+//! refuses a group name that collides with a generated command.
+//!
+//! The only thing this module decides for registry commands is *spelling*.
+//! `kontor_epic_apply` is a fine tool name and a poor command name, so the prefix
+//! is dropped and the underscores become hyphens — mechanically, in
+//! [`command_name`], which is a pure function over the registry rather than a
+//! second naming decision per command.
 
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use clap_complete::engine::{ArgValueCandidates, CompletionCandidate};
 use kontor_mcp::{ArgType, CallerTier, REGISTRY, ToolSpec};
+
+/// Command groups declared directly in the CLI beside the registry commands.
+pub(crate) const EXPLICIT_GROUPS: &[&str] = &["git"];
 
 /// The only spellings `str::parse::<bool>` accepts.
 const BOOL_VALUES: &[&str] = &["true", "false"];
@@ -100,9 +109,87 @@ pub(crate) fn build() -> Command {
                 .help("Where the realm listens, when it is not on its default loopback port."),
         );
 
-    REGISTRY
+    let root = REGISTRY
         .iter()
-        .fold(root, |root, tool| root.subcommand(subcommand(tool)))
+        .fold(root, |root, tool| root.subcommand(subcommand(tool)));
+    EXPLICIT_GROUPS
+        .iter()
+        .fold(root, |root, name| root.subcommand(explicit_command(name)))
+}
+
+/// One hand-written command group with no tool, route, realm or credential.
+///
+/// A panic here is a build-time contract failure: [`EXPLICIT_GROUPS`] and this
+/// match are the one list the collision test checks against the registry.
+fn explicit_command(name: &str) -> Command {
+    match name {
+        "git" => git_group(),
+        other => panic!("explicit command group {other} is not declared"),
+    }
+}
+
+/// The `git` group: local Git inspection with no route or credential.
+fn git_group() -> Command {
+    Command::new("git")
+        .about("Inspect the selected workspace's Git state.")
+        .subcommand_required(true)
+        .arg_required_else_help(true)
+        .arg(
+            Arg::new("repo")
+                .long("repo")
+                .value_name("NAME")
+                .global(true)
+                .action(ArgAction::Set)
+                .help("Target repository, path or workspace root alias"),
+        )
+        .subcommand(
+            Command::new("status")
+                .about("Show the workspace status.")
+                .arg(
+                    Arg::new("full")
+                        .long("full")
+                        .action(ArgAction::SetTrue)
+                        .help("List every changed file"),
+                )
+                .arg(
+                    Arg::new("all")
+                        .long("all")
+                        .action(ArgAction::SetTrue)
+                        .help("Include clean modules"),
+                )
+                .arg(
+                    Arg::new("json")
+                        .long("json")
+                        .action(ArgAction::SetTrue)
+                        .help("Emit schema-v1 JSON"),
+                )
+                .arg(
+                    Arg::new("deep")
+                        .long("deep")
+                        .action(ArgAction::SetTrue)
+                        .help("Also scan for dangling commits"),
+                )
+                .arg(
+                    Arg::new("watch")
+                        .long("watch")
+                        .action(ArgAction::SetTrue)
+                        .help("Re-render status until interrupted (Ctrl+C)"),
+                )
+                .arg(
+                    Arg::new("config_dir")
+                        .long("config-dir")
+                        .value_name("PATH")
+                        .action(ArgAction::Set)
+                        .help("Selected project config folder; overrides KONTOR_CONFIG_DIR"),
+                )
+                .arg(
+                    Arg::new("project_root")
+                        .long("project-root")
+                        .value_name("PATH")
+                        .action(ArgAction::Set)
+                        .help("Workspace root; defaults to walking up to the repository catalog"),
+                ),
+        )
 }
 
 /// One tool's subcommand, with one flag per declared argument.
@@ -215,8 +302,8 @@ mod tests {
             .collect();
         assert_eq!(
             subcommands.len(),
-            REGISTRY.len(),
-            "the command surface and the tool registry are the same list"
+            REGISTRY.len() + EXPLICIT_GROUPS.len(),
+            "the command surface is the tool registry plus the declared explicit groups"
         );
         for tool in REGISTRY {
             assert!(
@@ -225,6 +312,43 @@ mod tests {
                 tool.name
             );
         }
+        for group in EXPLICIT_GROUPS {
+            assert!(
+                subcommands.contains(group),
+                "explicit command group {group} has no command"
+            );
+        }
+    }
+
+    #[test]
+    fn an_explicit_command_group_never_takes_a_generated_command_name() {
+        let generated: std::collections::BTreeSet<_> = REGISTRY
+            .iter()
+            .map(|tool| command_name(tool.name))
+            .collect();
+        let explicit: std::collections::BTreeSet<_> = EXPLICIT_GROUPS
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect();
+        assert_eq!(
+            explicit.len(),
+            EXPLICIT_GROUPS.len(),
+            "an explicit group is declared twice"
+        );
+        assert!(
+            explicit.is_disjoint(&generated),
+            "an explicit command group collides with a generated command: {:?}",
+            explicit.intersection(&generated).collect::<Vec<_>>()
+        );
+        let built: std::collections::BTreeSet<_> = build()
+            .get_subcommands()
+            .map(|command| command.get_name().to_owned())
+            .collect();
+        let expected: std::collections::BTreeSet<_> = generated.union(&explicit).cloned().collect();
+        assert_eq!(
+            built, expected,
+            "the clap tree is exactly the generated commands plus the declared explicit groups"
+        );
     }
 
     /// ASMA-8280 B-1: a local operation is generated like every other row —
@@ -239,7 +363,7 @@ mod tests {
             .collect();
         assert_eq!(
             names.len(),
-            REGISTRY.len(),
+            REGISTRY.len() + EXPLICIT_GROUPS.len(),
             "two operations share a command"
         );
         let local: Vec<_> = REGISTRY

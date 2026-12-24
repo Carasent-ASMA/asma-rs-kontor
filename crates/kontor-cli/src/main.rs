@@ -7,13 +7,20 @@
 //! not have. A row the registry declares *local* has no route: it is run here, by
 //! the one in-process handler it names, before any connection exists.
 //!
+//! Hand-written command groups live beside the generated commands in the same
+//! clap tree when a human-facing command has no tool, route, realm or credential.
+//! The first is `git`, declared and dispatched locally without a second command
+//! or completion list.
+//!
 //! The process holds exactly one credential tier, defaulting to `observer`: a
 //! command that mutates has to be asked for with `--tier operator` or
 //! `--tier admin`, so a careless invocation reads rather than writes.
 
 mod commands;
+mod git;
 mod local;
 mod output;
+mod selection;
 
 pub(crate) const KONTOR_COMPLETE: &str = "KONTOR_COMPLETE";
 
@@ -46,6 +53,13 @@ fn main() -> std::process::ExitCode {
 /// Parse, connect, dispatch one tool and print exactly one document.
 async fn run() -> ExitClass {
     let matches = commands::build().get_matches();
+    if let Some(("git", git_matches)) = matches.subcommand() {
+        if matches.get_one::<String>("base_url").is_some() {
+            output::note("a local command calls no daemon, so it takes no --base-url");
+            return ExitClass::Local;
+        }
+        return git::run(git_matches);
+    }
     let Some((tool, sub)) = commands::resolve(&matches) else {
         output::note("no command was named");
         return ExitClass::Local;

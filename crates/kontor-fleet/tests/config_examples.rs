@@ -590,7 +590,12 @@ fn publication_is_an_optional_explicit_project_policy_in_the_same_schema() {
     let schema = read("config/examples/orchestration/orchestration.schema.yml");
     assert_eq!(
         schema_keys(&schema["project"]["optional"], "project.optional"),
-        ["project_id", "publication", "consultation_layout"]
+        [
+            "project_id",
+            "publication",
+            "consultation_layout",
+            "repository_catalog",
+        ]
     );
     assert_eq!(
         schema_keys(
@@ -713,6 +718,13 @@ fn the_schema_file_and_both_examples_agree() {
             "project.glossary",
             "project.decision_authorities.decision_records_root",
         ]
+    );
+    assert_eq!(
+        schema_keys(
+            &paths["workspace_root_relative_paths"]["keys"],
+            "workspace-root paths"
+        ),
+        ["project.repository_catalog"]
     );
     assert_eq!(
         schema_keys(
@@ -2671,6 +2683,17 @@ fn path_classes_are_distinct() {
             .expect("worktree layout")
             .contains("<key-slug>"),
         "worktree_layout is a convention, not a resolved path"
+    );
+    assert_eq!(
+        project["repository_catalog"].as_str(),
+        Some("modules.yml"),
+        "the repository catalog is workspace-root-relative"
+    );
+    assert!(
+        !root
+            .join(project["repository_catalog"].as_str().unwrap())
+            .exists(),
+        "repository_catalog is not captured inside the config folder"
     );
 
     // Host paths are absolute and validated as host state, not as config refs.
