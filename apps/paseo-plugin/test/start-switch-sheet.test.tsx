@@ -52,7 +52,7 @@ vi.mock("react", async (original) => ({ ...await original<typeof import("react")
   useMemo: <T,>(factory: () => T) => factory(),
   useContext: () => undefined,
   useSyncExternalStore: <T,>(_subscribe: unknown, read: () => T) => read() }));
-vi.mock("react-native", () => ({ Easing: { linear: (t: number) => t }, Platform: { get OS() { return model.platform; } }, useWindowDimensions: () => ({ width: 390, height: 844, fontScale: 1 }), ScrollView: "ScrollView", FlatList: "FlatList", View: "View", Text: "Text",
+vi.mock("react-native", () => ({ Easing: { linear: (t: number) => t }, Platform: { get OS() { return model.platform; } }, useWindowDimensions: () => ({ width: 390, height: 844, fontScale: 1 }), ScrollView: "ScrollView", View: "View", Text: "Text",
   Pressable: "Pressable", Image: "Image", PanResponder: { create: () => ({ panHandlers: {} }) }, BackHandler: { addEventListener: () => ({ remove() {} }) } }));
 vi.mock("@getpaseo/plugin/client", () => ({ useRpc: (contract: { name: string }) => model.rpc[contract.name], useHosts: () => model.hosts,
   useWorkspaces: ({ hosts, where }: { hosts: string[]; where: (workspace: typeof model.workspaces[number]) => boolean }) =>
@@ -100,19 +100,10 @@ type Element = ReactElement<Record<string, unknown>>;
 /** Function components drawn in place, each on its own hook store, so their controls and labels are visible. */
 const DRAWN = ["SwitchStrip", "StateToolbar", "MorePanel", "DeviceNote", "DenseSessionRow", "SessionActionsMenu", "ActionRow", "OrganizationRowView", "SwitchDetails", "SessionDetailSection"];
 const drawn = new WeakMap<object, ReactNode>();
-/** The window a real FlatList mounts at first; a test list keeps its prop data intact for assertions. */
-function flatListParts(props: Record<string, unknown>): ReactNode[] {
-  const data = (props.data as unknown[] | undefined) ?? [];
-  const renderItem = props.renderItem as ((info: { item: unknown; index: number }) => ReactNode) | undefined;
-  return [props.ListHeaderComponent as ReactNode,
-    ...(data.length > 100 ? data.slice(0, 24) : data).map((item, index) => renderItem?.({ item, index })),
-    props.ListFooterComponent as ReactNode];
-}
 function elements(value: ReactNode): Element[] {
   if (Array.isArray(value)) return value.flatMap(elements);
   if (!isValidElement<Record<string, unknown>>(value)) return [];
   if (value.type === Fragment) return elements(value.props.children as ReactNode);
-  if (value.type === "FlatList") return [value, ...flatListParts(value.props as Record<string, unknown>).flatMap((part) => elements(part))];
   const type = value.type as string | ((props: object) => ReactNode);
   if (typeof type === "function" && DRAWN.includes(type.name)) {
     if (!drawn.has(value)) drawn.set(value, model.scoped(`${type.name}:${value.key ?? (value.props.entry as DirectoryEntry | undefined)?.id ?? ""}`, () => type(value.props)));
@@ -440,7 +431,6 @@ describe("Start or switch sheet", () => {
       const next = { ...scope, ...(node.props.value as { live: boolean; visible: boolean }) };
       return [{ node, scope: next }, ...scoped(node.props.children as ReactNode, next)];
     }
-    if (node.type === "FlatList") return [{ node, scope }, ...flatListParts(node.props as Record<string, unknown>).flatMap((part) => scoped(part, scope))];
     const type = node.type as string | ((props: object) => ReactNode);
     if (typeof type === "function" && DRAWN.includes(type.name)) {
       if (!drawn.has(node)) drawn.set(node, model.scoped(`${type.name}:${node.key ?? ""}`, () => type(node.props)));
@@ -1242,7 +1232,7 @@ describe("Start or switch sheet", () => {
     expect(rowIds(s.tree)).toEqual([]);
   });
 
-  it("counts every matching session in the grouped tree and shows every desk before Show more", () => {
+  it("counts every matching session in the grouped tree, shows every top-level desk and caps other rows until Show more", () => {
     model.settings.values = { ...DEFAULT_ORGANIZATION_SETTINGS, layout: "grouped" };
     const adam = Array.from({ length: 20 }, (_, index) => sessionEntry(`adam-${index}`, { status: "idle", projectKey: "prj_adam", projectName: "DESK • ADAM", workspaceId: "wks_adam", title: `Adam review ${index}` }));
     const review = Array.from({ length: 5 }, (_, index) => sessionEntry(`review-${index}`, { status: "idle", projectKey: "prj_review", projectName: "DESK • PR REVIEW", workspaceId: `wks_review_${index}`, title: `Review ${index}` }));
@@ -1251,25 +1241,34 @@ describe("Start or switch sheet", () => {
     choose(s, "kontor-switch-state-all");
     const groups = () => s.tree.filter((node) => node.type === OrganizationRowView && (node.props.row as { kind: string }).kind === "group")
       .map((node) => (node.props.row as { readonly group: OrganizationGroup }).group);
-    expect(groups().map((group) => group.label)).toContain("DESK • PR REVIEW");
-    expect(groups().find((group) => group.label === "DESK • PR REVIEW")!.aggregate.total).toBe(5);
-    expect(groups().filter((group) => group.depth === 0).reduce((total, group) => total + group.aggregate.total, 0)).toBe(25);
+    const top = () => groups().filter((group) => group.depth === 0);
+    expect(top().map((group) => group.label)).toEqual(expect.arrayContaining(["DESK • ADAM", "DESK • PR REVIEW"]));
+    expect(top().find((group) => group.label === "DESK • PR REVIEW")!.aggregate.total).toBe(5);
+    expect(top().reduce((total, group) => total + group.aggregate.total, 0)).toBe(25);
+    expect(rowIds(s.tree).length).toBeLessThan(25);
+    const showMore = s.tree.find((node) => node.type === Action && /^Show \d+ more$/.test(String(node.props.label)));
+    expect(showMore).toBeDefined();
+    press(showMore); s.render();
     expect(rowIds(s.tree)).toHaveLength(25);
-    expect(action(s.tree, "Show 5 more")).toBeUndefined();
+    expect(s.tree.find((node) => node.type === Action && /^Show \d+ more$/.test(String(node.props.label)))).toBeUndefined();
   });
 
-  it("uses a virtualized list for a long grouped view instead of rendering every row", () => {
+  it("caps a long grouped sidebar to its top-level desks and a short row window", () => {
     model.settings.values = { ...DEFAULT_ORGANIZATION_SETTINGS, layout: "grouped" };
-    const entries = Array.from({ length: 1200 }, (_, index) => sessionEntry(`bulk-${index}`, { status: "idle", projectKey: "prj_review", projectName: "DESK • PR REVIEW", workspaceId: "wks_review", title: `Bulk session ${index}` }));
+    const desks = [["prj_review", "DESK • PR REVIEW", "wks_review", "review"], ["prj_adam", "DESK • ADAM", "wks_adam", "adam"], ["prj_tickets", "DESK • TICKETS", "wks_tickets", "tickets"]] as const;
+    const entries = desks.flatMap(([projectKey, projectName, workspaceId, prefix]) =>
+      Array.from({ length: 400 }, (_, index) => sessionEntry(`${prefix}-${index}`, { status: "idle", projectKey, projectName, workspaceId, title: `${prefix} ${index}` })));
     const s = sheet({ sidebar: true, directory: complete(entries) });
     measure(s, 600);
     choose(s, "kontor-switch-state-all");
-    const list = byTestId(s.tree, "kontor-switch-list")!;
-    expect(list.type).toBe("FlatList");
-    expect((list.props.data as unknown[]).length).toBeGreaterThan(entries.length);
-    expect(list.props.initialNumToRender as number).toBeLessThanOrEqual(24);
-    expect(list.props.windowSize as number).toBeLessThanOrEqual(11);
-    expect(rowIds(s.tree).length).toBeLessThanOrEqual(24);
+    expect(byTestId(s.tree, "kontor-switch-list")?.type).toBe("ScrollView");
+    expect(rowIds(s.tree).length).toBeLessThan(50);
+    const top = s.tree.filter((node) => node.type === OrganizationRowView && (node.props.row as { kind: string }).kind === "group"
+      && (node.props.row as { readonly group: OrganizationGroup }).group.depth === 0)
+      .map((node) => (node.props.row as { readonly group: OrganizationGroup }).group);
+    expect(top.map((group) => group.label).sort()).toEqual(["DESK • ADAM", "DESK • PR REVIEW", "DESK • TICKETS"]);
+    for (const group of top) expect(group.aggregate.total).toBe(400);
+    expect(s.tree.find((node) => node.type === Action && /^Show \d+ more$/.test(String(node.props.label)))).toBeDefined();
   });
 
   it("offers Clear recent only on Last visited", () => {
@@ -1643,6 +1642,27 @@ describe("Start or switch sheet", () => {
     expect(bar.count).toBe(1);
     bar.archive.onPress(); await settle(); s.render();
     expect(archive.preview).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ agentIds: ["desk-running"] }));
+  });
+
+  it.each([true, false])("shows a desk's unowned rooms only in saved projects owning a session of that desk, and an unowned desk in both (sidebar %s)", async sidebar => {
+    const alpha = { id: "folder:" + "a".repeat(64), name: "Alpha", path: "/work/alpha", icon: "Building2", color: "#75bb8b" };
+    const beta = { id: "folder:" + "b".repeat(64), name: "Beta", path: "/work/beta", icon: "House", color: "#75bb8b" };
+    const library = { hostId: "host-a", selected: alpha.id as string | null, projects: [alpha, beta], roots: [], ignored: [] };
+    model.settings.values = { ...DEFAULT_ORGANIZATION_SETTINGS, projectLibrary: library };
+    const entries = [
+      sessionEntry("owned-a", { status: "idle", cwd: "/work/alpha/desk", workspaceId: "w-owned-a", projectKey: "prj_a", projectName: "DESK • PR REVIEW" }),
+      sessionEntry("room-pr", { status: "running", cwd: "/desk/pr/fix", workspaceId: "w-room-pr", projectKey: "prj_pr", projectName: "DESK • PR REVIEW" }),
+      sessionEntry("loose-ticket", { status: "idle", cwd: "/desk/tickets/one", workspaceId: "w-ticket", projectKey: "prj_tickets", projectName: "DESK • TICKETS" }),
+      sessionEntry("owned-b", { status: "idle", cwd: "/work/beta/thing", workspaceId: "w-owned-b", projectKey: "prj_b", projectName: "Project" }),
+    ];
+    const s = sheet({ sidebar, directory: complete(entries) });
+    await settle(); s.render(); measure(s, 600); choose(s, "kontor-switch-state-all");
+    expect(rowIds(s.tree).sort()).toEqual(["loose-ticket", "owned-a", "room-pr"]);
+    expect(byTestId(s.tree, "kontor-switch-state-all")?.props.count).toMatchObject({ text: "3" });
+    library.selected = beta.id;
+    s.render(); s.render();
+    expect(rowIds(s.tree).sort()).toEqual(["loose-ticket", "owned-b"]);
+    expect(byTestId(s.tree, "kontor-switch-state-all")?.props.count).toMatchObject({ text: "2" });
   });
 
   it("orders Last activity afresh when leaving a project with a linked workspace", async () => {
@@ -2204,6 +2224,23 @@ describe("Start or switch popover from the composer pill", () => {
     expect(p.tree.filter((node) => node.type === "ScrollView")).toEqual([]);
     expect(byTestId(p.tree, "kontor-switch-search")?.props.autoFocus).toBe(true);
     expect(byTestId(pop({ compact: true }).tree, "kontor-switch-search")?.props.autoFocus).toBe(false);
+  });
+
+  it("keeps every top-level desk but caps the grouped popover's rows until Show more with more than 1000 sessions", () => {
+    model.settings.values = { ...DEFAULT_ORGANIZATION_SETTINGS, layout: "grouped" };
+    const desks = [["prj_review", "DESK • PR REVIEW", "wks_review", "review"], ["prj_adam", "DESK • ADAM", "wks_adam", "adam"], ["prj_tickets", "DESK • TICKETS", "wks_tickets", "tickets"]] as const;
+    const entries = desks.flatMap(([projectKey, projectName, workspaceId, prefix]) =>
+      Array.from({ length: 400 }, (_, index) => sessionEntry(`${prefix}-${index}`, { status: "idle", projectKey, projectName, workspaceId, title: `${prefix} ${index}` })));
+    const p = pop({ entries });
+    measure(p, 600);
+    press(byTestId(p.tree, "kontor-switch-state-all")); p.render();
+    expect(rowIds(p.tree).length).toBeLessThan(50);
+    const top = p.tree.filter((node) => node.type === OrganizationRowView && (node.props.row as { kind: string }).kind === "group"
+      && (node.props.row as { readonly group: OrganizationGroup }).group.depth === 0)
+      .map((node) => (node.props.row as { readonly group: OrganizationGroup }).group);
+    expect(top.map((group) => group.label).sort()).toEqual(["DESK • ADAM", "DESK • PR REVIEW", "DESK • TICKETS"]);
+    for (const group of top) expect(group.aggregate.total).toBe(400);
+    expect(p.tree.find((node) => node.type === Action && /^Show \d+ more$/.test(String(node.props.label)))).toBeDefined();
   });
 
   it("follows the composer agent when Paseo passes agentId without the button context", () => {

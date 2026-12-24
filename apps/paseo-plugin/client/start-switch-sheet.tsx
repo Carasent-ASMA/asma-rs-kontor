@@ -6,7 +6,7 @@ import { Capacity } from "./ai-capacity";
 import type { TakeoverOutcome } from "../shared/session-lifecycle";
 import { SummaryAttachmentHelp } from "./summary-attachments";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type Ref, type RefObject } from "react";
-import { FlatList, Platform, Pressable, ScrollView, Text, View, useWindowDimensions } from "react-native";
+import { Platform, Pressable, ScrollView, Text, View, useWindowDimensions } from "react-native";
 import { Icon, TextInput, useToast } from "@getpaseo/plugin/client/react-native";
 import { getPaseoClient, useHosts, useRpc, type PluginHostProps, type PluginHostSummary, type PluginOpenScreenInput } from "@getpaseo/plugin/client";
 import { organizationPresentation, DEFAULT_ORGANIZATION_SETTINGS } from "../shared/organization";
@@ -150,12 +150,6 @@ export function sessionPlace(entry: DirectoryEntry): string {
 }
 
 export type SwitchRow = { readonly entry: DirectoryEntry; readonly detail: string };
-
-type SwitchListRow = { readonly kind: "entry"; readonly entry: DirectoryEntry } | Exclude<OrganizationRow, { readonly kind: "empty" }>;
-const switchListRowKey = (row: SwitchListRow): string =>
-  row.kind === "entry" ? `entry:${row.entry.id}`
-    : row.kind === "group" ? `group:${row.group.key}`
-      : `session:${row.parentKey}:${row.entry.id}`;
 
 /**
  * Last visited in its own order: the first 8 without a query, the first 20 of its matches with one, every one with
@@ -390,7 +384,7 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
   const chosenState = remote && (picked === "favorites" || picked === "provider_blocked") ? null : picked;
   const status = chosenState ?? (!sidebar ? "recent" : promptless || (remote && opensOnAll === hostId) ? "all" : "activity");
   const sameHost = !hostMismatch && (!library || library.hostId === hostId);
-  const folder = useSessionFolder(hostId, sameHost ? library : undefined, hostMismatch ? undefined : library?.selected ?? undefined);
+  const folder = useSessionFolder(hostId, sameHost ? library : undefined, hostMismatch ? undefined : library?.selected ?? undefined, directory.entries);
   const project = folder?.project;
   const [panel, setPanel] = useState<ProjectMode | null>(null);
   const [requested, setRequested] = useState<{ id: string; quick: boolean } | null>(null);
@@ -417,10 +411,11 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
   const nativeGated = Platform.OS !== "web";
   const nativeHostScrolls = popover && nativeGated;
   const pulseGate = useRowVisibility();
-  const pulseBody = useRef<MeasurableView | null>(null);
+  const pulseBody = useRef<ScrollView>(null);
   const pulseEvaluate = useCallback(() => {
     if (!nativeGated || nativeHostScrolls) return;
-    pulseGate.measure(pulseBody.current);
+    // react-native's ScrollView type omits measureInWindow, but every mounted instance carries it.
+    pulseGate.measure(pulseBody.current as MeasurableView | null);
   }, [nativeGated, nativeHostScrolls, pulseGate]);
   // Filter display only. Archive preflight still needs every child on the host.
   const directoryEntries = archive.directory.entries;
@@ -443,7 +438,7 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
   const rows = held.ids.map((id) => listedById.get(id)!);
   // Selection and the grouped tree cover every known match, shown or not; the flat list still caps its rows.
   const matchedEntries = useMemo(() => switchList(entries, status, query, clock.now, recent.record, preferences.favorites, true).rows.filter((entry) => entry.archivedAt === null),
-    [entries, status, query, recent.record, preferences.favorites]);
+    [entries, status, query, clock.now, recent.record, preferences.favorites]);
   const matches = matchedEntries.map((entry) => entry.id);
   const [detailsId, setDetailsId] = useState<string | null>(null);
   const selectionScope = JSON.stringify([hostId, project?.id]);
@@ -627,19 +622,22 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
       // Every match shows: groups open until collapsed here, and Kontor's saved disclosure is left alone.
       expanded, false, () => true)
     : null, [layout, matchedEntries, preferences.favorites, preferences.siblingOrder, preferences.displayMappings, presentation.grouping, expanded]);
-  const listRows: SwitchListRow[] = tree
-    ? tree.filter((item): item is Exclude<OrganizationRow, { readonly kind: "empty" }> => item.kind !== "empty")
-    : rows.map((entry) => ({ kind: "entry" as const, entry }));
+  // Top-level groups always show with their complete numbers; their descendants cap like the flat list until Show more.
+  const grouped = useMemo(() => {
+    if (!tree) return null;
+    const all: Exclude<OrganizationRow, { readonly kind: "empty" }>[] = tree.filter((item): item is Exclude<OrganizationRow, { readonly kind: "empty" }> => item.kind !== "empty");
+    if (revealed) return { rows: all, hidden: 0 };
+    const rows: typeof all = [];
+    let others = 0;
+    for (const item of all) {
+      if (item.kind === "group" && item.depth === 0) rows.push(item);
+      else if (others < MATCHES_SHOWN) { others += 1; rows.push(item); }
+    }
+    return { rows, hidden: all.length - rows.length };
+  }, [tree, revealed]);
   const shownCount = tree ? matchedEntries.length : rows.length;
-  const renderListRow = (item: SwitchListRow) => {
-    if (item.kind === "entry") return row(item.entry);
-    const key = item.kind === "group" ? item.group.key : `${item.parentKey}:${item.entry.id}`;
-    return <OrganizationRowView key={key} row={item} colors={colors} compact={compact} disabled={false} arranging={false} selected={false} favorite={false}
-      onToggle={() => { if (item.kind === "group") setExpanded((current) => ({ ...current, [item.group.key]: !item.expanded })); }} onMove={() => undefined} onSelect={() => undefined}>
-      {item.kind === "session" ? row(item.entry, `session-row-${item.entry.id}`) : null}
-    </OrganizationRowView>;
-  };
-  const listHead = <>
+  const hiddenCount = grouped ? grouped.hidden : total - rows.length;
+  const items = <>
     {freshness === "Live" ? null : <Text testID="kontor-switch-freshness" style={muted}>Last known · {freshness}</Text>}
     {canOpen ? null : <Text style={muted}>This Paseo app does not let plugins open sessions; rows are listed only.</Text>}
     {/* The row keeps its menu while one archive runs, so progress is said here until its result replaces it. */}
@@ -648,13 +646,18 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
     {archive.notice ? <Text testID="kontor-switch-archive-result" accessibilityRole={archive.notice.error ? "alert" : undefined} role={archive.notice.error ? undefined : "status"} accessibilityLiveRegion="polite" style={{ ...muted, color: archive.notice.error ? colors.statusWarning : colors.foreground }}>{archive.notice.message}</Text> : null}
     {archive.notice?.review ? <Action small label="Open Sessions to review archive" colors={colors} onPress={() => showView("sessions", "all", "")} /> : null}
     {status === "recent" ? <DeviceNote colors={colors} help={COVERAGE} /> : null}
-  </>;
-  const listFoot = <>
+    {grouped ? grouped.rows.map((item) => {
+      const key = item.kind === "group" ? item.group.key : `${item.parentKey}:${item.entry.id}`;
+      return <OrganizationRowView key={key} row={item} colors={colors} compact={compact} disabled={false} arranging={false} selected={false} favorite={false}
+        onToggle={() => { if (item.kind === "group") setExpanded((current) => ({ ...current, [item.group.key]: !item.expanded })); }} onMove={() => undefined} onSelect={() => undefined}>
+        {item.kind === "session" ? row(item.entry, `session-row-${item.entry.id}`) : null}
+      </OrganizationRowView>;
+    }) : rows.map((entry) => row(entry))}
     {empty ? <Text testID="kontor-switch-empty" style={{ ...muted, fontSize: 12, lineHeight: 16, paddingVertical: 10 }}>{empty}</Text> : null}
     <View style={{ borderTopWidth: 1, borderColor: colors.border, marginTop: 6, paddingTop: 4, gap: 2 }}>
       <View style={{ flexDirection: "row", alignItems: "center", gap: 6, minHeight: 32 }}>
         <Text testID="kontor-switch-count" style={{ ...muted, flex: 1 }}>{unread ? "Total unavailable" : backgroundGap ? `${shownCount} shown · total unavailable` : `${shownCount} of ${total}`}</Text>
-        {!tree && rows.length < total ? <Action small label={`Show ${total - rows.length} more`} accessibilityLabel={`Show the other ${total - rows.length} of ${total}`} colors={colors} onPress={() => setRevealed(true)} /> : null}
+        {hiddenCount > 0 ? <Action small label={`Show ${hiddenCount} more`} accessibilityLabel={`Show the other ${hiddenCount} of ${grouped ? grouped.rows.length + hiddenCount : total}`} colors={colors} onPress={() => setRevealed(true)} /> : null}
         {status === "recent" ? <Action small label="Clear recent" accessibilityLabel="Clear recent on this device" colors={colors} onPress={() => clearRecent(hostId)} /> : null}
       </View>
       {saved.ids.length ? <Text style={muted}>{`Saved entries from an earlier version (${saved.ids.length}), visit time and host unknown, are listed under Last visited in Sessions.`}</Text> : null}
@@ -666,17 +669,9 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
   </>;
   const list = { testID: "kontor-switch-list", role: "list", accessibilityLabel: `${quickFilterLabel(status)} sessions${query.trim() ? ` matching ${query.trim()}` : ""}` } as const;
   const offered = project && create.state.status === "ready" ? create.state.options.desks[0] : null;
-  // The host's popover already scrolls; a second vertical scroller inside it would fight it on touch. The
-  // screen and sidebar own their scroll, so a virtualized FlatList mounts only the rows in view.
-  const sessions = popover ? <View {...list}>{listHead}{listRows.map(renderListRow)}{listFoot}</View>
-    : <FlatList {...list} ref={(node) => {
-      // FlatList exposes the underlying ScrollView host ref, which carries measureInWindow.
-      const scroll = (node as unknown as { getNativeScrollRef?: () => unknown } | null)?.getNativeScrollRef?.() ?? node;
-      pulseBody.current = scroll as MeasurableView | null;
-    }} data={listRows} keyExtractor={switchListRowKey}
-      renderItem={({ item }) => renderListRow(item)} ListHeaderComponent={listHead} ListFooterComponent={listFoot}
-      initialNumToRender={24} windowSize={11} keyboardShouldPersistTaps="handled" scrollEventThrottle={120}
-      onScroll={pulseEvaluate} onLayout={pulseEvaluate} style={{ flexGrow: sidebar ? 1 : 0, flexShrink: 1 }} />;
+  // The host's popover already scrolls; a second vertical scroller inside it would fight it on touch.
+  const sessions = popover ? <View {...list}>{items}</View>
+    : <ScrollView {...list} ref={pulseBody} keyboardShouldPersistTaps="handled" scrollEventThrottle={120} onScroll={pulseEvaluate} onLayout={pulseEvaluate} style={{ flexGrow: sidebar ? 1 : 0, flexShrink: 1 }}>{items}</ScrollView>;
   const body = mode === "new"
     ? <NewLsaForm key={lead.key} quickChat={lead.quick} quickTarget={lead.quickTarget} initialSource={lead.source}
       hostId={hostId} colors={colors} compact={compact} hostScrolls={popover} options={create.state} onRefresh={create.refresh} canOpen={canOpen}

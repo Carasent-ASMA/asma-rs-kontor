@@ -93,9 +93,9 @@ describe("the session list page this server's own Kontor sends", () => {
     expect(list).toHaveBeenCalledTimes(1);
   });
 
-  it("reads through a connection that tells Paseo it can show sessions without a project and matches Paseo's own provider scope", async () => {
+  it("reads through a connection that tells Paseo it can show sessions without a project", async () => {
     await serve()(asked);
-    expect(openLocal).toHaveBeenCalledExactlyOnceWith({ clientId: "kontor-session-page", capabilities: { projectless_workspaces: true, all_providers: false } });
+    expect(openLocal).toHaveBeenCalledExactlyOnceWith({ clientId: "kontor-session-page", capabilities: { projectless_workspaces: true } });
   });
 
   it("really sends that to Paseo when it connects", async () => {
@@ -107,9 +107,9 @@ describe("the session list page this server's own Kontor sends", () => {
     await once(paseo, "listening");
     vi.stubEnv("KONTOR_PLUGIN_PASEO_HOST", `127.0.0.1:${paseo.address().port}`);
     const hello = new Promise<unknown>((resolve) => paseo.on("connection", (socket: EventEmitter) => socket.once("message", (data) => resolve(JSON.parse(String(data))))));
-    const client = open({ clientId: "kontor-session-page", capabilities: { projectless_workspaces: true, all_providers: false } })!;
+    const client = open({ clientId: "kontor-session-page", capabilities: { projectless_workspaces: true } })!;
     client.connect().catch(() => {});
-    try { expect(await hello).toMatchObject({ clientId: "kontor-session-page", capabilities: { projectless_workspaces: true, all_providers: false } }); }
+    try { expect(await hello).toMatchObject({ clientId: "kontor-session-page", capabilities: { projectless_workspaces: true } }); }
     finally { vi.unstubAllEnvs(); await client.close().catch(() => {}); paseo.clients.forEach((socket) => socket.terminate()); paseo.close(); }
   });
 

@@ -62,6 +62,7 @@ import { SelectionBar, SelectionHeader, type SelectionControl } from "../client/
 import type { SessionAction } from "../client/session-actions-menu";
 import { DEFAULT_RECOVERY_TARGET, type LifecycleRow } from "../shared/session-lifecycle";
 import { clearSessionViews, patchSessionView } from "../client/session-view-store";
+import { createSessionFolder } from "../client/use-session-folder";
 import { sessionEntry } from "./session-fixtures";
 
 type Element = { type?: unknown; props: Record<string, unknown> };
@@ -184,6 +185,23 @@ describe.each(["full", "slim", "compact"] as const)("bulk archive on the %s Sess
     expect(summary()).toBe("Archived 0 · 1 not confirmed");
     expect(dialog().some(button => button.props.label === "Refresh status")).toBe(true);
     expect(executing).toHaveLength(0);
+  });
+  it("filters the Sessions list with the shared project desk-room rule", async () => {
+    const alpha = { id: "folder:" + "a".repeat(64), name: "Alpha", path: "/work/alpha", icon: "House", color: "#75bb8b" } as const;
+    const beta = { ...alpha, id: "folder:" + "b".repeat(64), name: "Beta", path: "/work/beta" };
+    const entries = [
+      sessionEntry("owned-a", { cwd: "/work/alpha/desk", projectKey: "prj_a", projectName: "DESK • PR REVIEW", workspaceId: "w-a" }),
+      sessionEntry("room-pr", { cwd: "/desk/pr/fix", projectKey: "prj_pr", projectName: "DESK • PR REVIEW", workspaceId: "w-pr" }),
+      sessionEntry("loose-ticket", { cwd: "/desk/tickets/one", projectKey: "prj_tickets", projectName: "DESK • TICKETS", workspaceId: "w-ticket" }),
+      sessionEntry("owned-b", { cwd: "/work/beta/thing", projectKey: "prj_b", projectName: "Project", workspaceId: "w-b" }),
+    ];
+    fake.state = { ...fake.state as object, entries };
+    folder = createSessionFolder(alpha, [alpha, beta], entries, new Set());
+    mount(); await settle();
+    expect(listed().sort()).toEqual(["loose-ticket", "owned-a", "room-pr"]);
+    folder = createSessionFolder(beta, [alpha, beta], entries, new Set());
+    harness.flush(); await settle();
+    expect(listed().sort()).toEqual(["loose-ticket", "owned-b"]);
   });
   it("keeps switcher search within saved folders when every row also has a No epic linked placement", async () => {
     const project = { id: "folder:" + "a".repeat(64), name: "Garden", path: "/garden", icon: "House", color: "#75bb8b" } as const;
