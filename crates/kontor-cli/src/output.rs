@@ -147,6 +147,20 @@ pub(crate) fn emit_local(tool: &str, code: &str, rule: &str, action: &str) -> Ex
     }
 }
 
+/// Write plain shell code and report the exit class.
+///
+/// Used only where the command's contract is plain text rather than the JSON
+/// envelope. The caller builds the complete text before calling this.
+#[must_use]
+pub(crate) fn emit_plain(text: &str) -> ExitClass {
+    let mut out = std::io::stdout();
+    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        Ok(()) => ExitClass::Success,
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => ExitClass::Success,
+        Err(_) => ExitClass::Unexpected,
+    }
+}
+
 /// Write one document, turning a closed pipe into a clean exit.
 ///
 /// The writer is a parameter so the broken-pipe rule is *tested* rather than

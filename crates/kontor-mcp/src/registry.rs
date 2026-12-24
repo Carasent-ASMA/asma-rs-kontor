@@ -927,6 +927,8 @@ pub enum LocalOperation {
     Guidance,
     /// Initialize an editable project folder from the embedded defaults.
     ProjectInit,
+    /// Print shell completion registration and the optional configured alias.
+    ShellInit,
 }
 
 impl LocalOperation {
@@ -938,6 +940,7 @@ impl LocalOperation {
         Self::GitTaskIntegrate,
         Self::Guidance,
         Self::ProjectInit,
+        Self::ShellInit,
     ];
 }
 
@@ -7316,6 +7319,27 @@ pub static REGISTRY: &[ToolSpec] = &[
             ),
         ],
         about: "Set up a project from embedded defaults. Preserve existing edits. No realm, credentials or network needed.",
+    },
+    ToolSpec {
+        name: "kontor_shell_init",
+        tier: CallerTier::Observer,
+        execution: Execution::Local(LocalOperation::ShellInit),
+        kind: OpKind::Read,
+        args: &[
+            req(
+                "shell",
+                Place::Body,
+                ArgType::Enum(&["zsh", "fish"]),
+                "Shell whose dynamic completion registration is printed.",
+            ),
+            opt(
+                "config_dir",
+                Place::Body,
+                ArgType::Text,
+                "Selected project configuration directory for the optional project.cli.alias. Defaults to KONTOR_CONFIG_DIR when set.",
+            ),
+        ],
+        about: "Print shell completion setup and a guarded alias for the selected project. No daemon, credentials, state root or network needed.",
     },
     ToolSpec {
         name: "kontor_fleet_policy_resolve",

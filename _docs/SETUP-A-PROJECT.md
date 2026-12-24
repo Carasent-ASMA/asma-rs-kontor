@@ -717,6 +717,33 @@ workflow: kontor
 > **Summary:** The pack revision, the portable selection and the location of
 > the local absolute-path record.
 
+### Shell completion and alias
+
+`kontor shell-init` prints dynamic completion for zsh or fish. The shell asks
+the installed binary for candidates each time, so commands and options follow
+the binary without a second list. Add one line to the shell startup file:
+
+- zsh (`~/.zshrc`, after completion is initialized):
+
+  ```sh
+  source <(kontor shell-init --shell zsh)
+  ```
+
+- fish (`~/.config/fish/config.fish`):
+
+  ```fish
+  kontor shell-init --shell fish | source
+  ```
+
+The selected configuration comes from `--config-dir` or
+`KONTOR_CONFIG_DIR` (the flag wins when both are set). Without a selected
+folder, or when `project.cli.alias` is unset, the command still prints completion
+and emits no alias. `project.cli.alias` accepts only
+`^[a-z][a-z0-9-]{0,31}$` and refuses `kontor`; a refused value prints no shell
+code and exits nonzero. An alias is installed only when no function or alias
+with that name already exists; an existing definition is left unchanged with a
+warning on standard error. An older daemon may refuse `project.cli.alias`.
+
 ## Pack source
 
 | Fact | Value |

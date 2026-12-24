@@ -15,6 +15,7 @@
 //! over the registry rather than a second naming decision per command.
 
 use clap::{Arg, ArgAction, ArgMatches, Command};
+use clap_complete::engine::{ArgValueCandidates, CompletionCandidate};
 use kontor_mcp::{ArgType, REGISTRY, ToolSpec};
 
 /// Give one generated name the `'static` lifetime clap's builder requires.
@@ -90,14 +91,27 @@ pub(crate) fn build() -> Command {
 fn subcommand(tool: &'static ToolSpec) -> Command {
     let command = Command::new(leak(command_name(tool.name))).about(tool.about);
     tool.args.iter().fold(command, |command, argument| {
-        command.arg(
-            Arg::new(argument.name)
-                .long(leak(flag_name(argument.name)))
-                .value_name(value_name(argument.ty))
-                .required(argument.required)
-                .action(ArgAction::Set)
-                .help(argument.about),
-        )
+        let arg = Arg::new(argument.name)
+            .long(leak(flag_name(argument.name)))
+            .value_name(value_name(argument.ty))
+            .required(argument.required)
+            .action(ArgAction::Set)
+            .help(argument.about);
+        // Complete a closed set's values without changing the parser: the
+        // dispatcher still validates the declared type and reports one envelope.
+        let arg = match argument.ty {
+            ArgType::Enum(values) => {
+                let values = values.to_vec();
+                arg.add(ArgValueCandidates::new(move || {
+                    values
+                        .iter()
+                        .map(|value| CompletionCandidate::new(*value))
+                        .collect()
+                }))
+            }
+            _ => arg,
+        };
+        command.arg(arg)
     })
 }
 
@@ -230,6 +244,7 @@ mod tests {
                 "git-task-integrate",
                 "guidance",
                 "project-init",
+                "shell-init",
                 "fleet-policy-resolve"
             ]
         );

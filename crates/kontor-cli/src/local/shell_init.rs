@@ -1,0 +1,218 @@
+//! Print dynamic completion registration and the optional configured alias.
+//!
+//! The generated registration calls the installed `kontor` binary on every
+//! completion, so the command list is the registry and never a second list.
+//! The selected project configuration contributes at most one guarded alias.
+
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+
+use clap_complete::env::{EnvCompleter, Fish, Zsh};
+use kontor_mcp::ToolSpec;
+use serde_json::Value;
+use serde_yaml_ng::Value as Yaml;
+
+use crate::output::{self, ExitClass};
+
+const ENTRY: &str = "orchestration/orchestration.yml";
+const COMPLETE_VAR: &str = "COMPLETE";
+
+/// Render the requested shell setup, or write one diagnostic and no shell code.
+pub(super) fn run(_tool: &'static ToolSpec, arguments: &Value) -> ExitClass {
+    match render(arguments) {
+        Ok(code) => output::emit_plain(&code),
+        Err(problem) => {
+            output::note(problem);
+            ExitClass::Local
+        }
+    }
+}
+
+fn render(arguments: &Value) -> Result<String, &'static str> {
+    let shell = arguments["shell"]
+        .as_str()
+        .ok_or("shell setup needs --shell zsh or fish")?;
+    let alias = match selected_config(arguments)? {
+        Some(root) => read_alias(&root)?,
+        None => None,
+    };
+    let completer = std::env::current_exe()
+        .map_err(|_| "the installed kontor path could not be determined")?
+        .into_os_string()
+        .into_string()
+        .map_err(|_| "the installed kontor path could not be determined")?;
+    if completer.is_empty() {
+        return Err("the installed kontor path could not be determined");
+    }
+
+    let mut code = Vec::new();
+    match shell {
+        "zsh" => {
+            Zsh.write_registration(COMPLETE_VAR, "kontor", "kontor", &completer, &mut code)
+                .map_err(|_| "shell completion registration could not be rendered")?;
+            if let Some(alias) = alias {
+                append_zsh_alias(&mut code, &alias)?;
+            }
+        }
+        "fish" => {
+            Fish.write_registration(COMPLETE_VAR, "kontor", "kontor", &completer, &mut code)
+                .map_err(|_| "shell completion registration could not be rendered")?;
+            if let Some(alias) = alias {
+                append_fish_alias(&mut code, &alias, &completer)?;
+            }
+        }
+        _ => return Err("shell setup supports only zsh and fish"),
+    }
+    String::from_utf8(code).map_err(|_| "shell completion registration could not be rendered")
+}
+
+fn append_zsh_alias(code: &mut Vec<u8>, alias: &str) -> Result<(), &'static str> {
+    let rendered = std::str::from_utf8(code)
+        .map_err(|_| "shell completion registration could not be rendered")?;
+    let function = rendered
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("function ")
+                .and_then(|rest| rest.split_once('('))
+                .map(|(name, _)| name.to_owned())
+        })
+        .ok_or("shell completion registration could not be rendered")?;
+    write!(
+        code,
+        "\nif (( $+functions[{alias}] || $+aliases[{alias}] )); then\n    print -ru2 -- 'kontor: alias {alias} is already defined; left unchanged'\nelse\n    function {alias} {{\n        command kontor \"$@\"\n    }}\n    compdef {function} {alias}\nfi\n"
+    )
+    .map_err(|_| "shell completion registration could not be rendered")?;
+    Ok(())
+}
+
+fn append_fish_alias(code: &mut Vec<u8>, alias: &str, completer: &str) -> Result<(), &'static str> {
+    let mut registration = Vec::new();
+    Fish.write_registration(COMPLETE_VAR, "kontor", alias, completer, &mut registration)
+        .map_err(|_| "shell completion registration could not be rendered")?;
+    let registration = String::from_utf8(registration)
+        .map_err(|_| "shell completion registration could not be rendered")?;
+    let registration = registration.trim_end_matches('\n');
+    write!(
+        code,
+        "\nif functions -q {alias}\n    echo 'kontor: alias {alias} is already defined; left unchanged' >&2\nelse\n    function {alias}\n        command kontor $argv\n    end\n"
+    )
+    .map_err(|_| "shell completion registration could not be rendered")?;
+    for line in registration.lines() {
+        writeln!(code, "    {line}")
+            .map_err(|_| "shell completion registration could not be rendered")?;
+    }
+    writeln!(code, "end").map_err(|_| "shell completion registration could not be rendered")?;
+    Ok(())
+}
+
+/// Apply the same flag-over-environment selection as the shared config readers.
+fn selected_config(arguments: &Value) -> Result<Option<PathBuf>, &'static str> {
+    let flag = arguments
+        .get("config_dir")
+        .and_then(Value::as_str)
+        .map(PathBuf::from);
+    let environment = std::env::var_os("KONTOR_CONFIG_DIR").map(PathBuf::from);
+    let Some(selected) = flag
+        .or(environment)
+        .filter(|path| !path.as_os_str().is_empty())
+    else {
+        return Ok(None);
+    };
+    let root = selected
+        .canonicalize()
+        .map_err(|_| "selected config folder does not exist or cannot be read")?;
+    if !root.is_dir() {
+        return Err("selected config folder is not a directory");
+    }
+    Ok(Some(root))
+}
+
+fn read_alias(root: &Path) -> Result<Option<String>, &'static str> {
+    let entry = root
+        .join(ENTRY)
+        .canonicalize()
+        .map_err(|_| "selected config folder has no readable orchestration/orchestration.yml")?;
+    if !entry.starts_with(root) || !entry.is_file() {
+        return Err(
+            "orchestration/orchestration.yml must be a file inside the selected config folder",
+        );
+    }
+    let text = std::fs::read_to_string(&entry)
+        .map_err(|_| "orchestration/orchestration.yml cannot be read")?;
+    let value: Yaml =
+        serde_yaml_ng::from_str(&text).map_err(|_| "invalid orchestration configuration YAML")?;
+    if value["schema_version"].as_u64() != Some(1) {
+        return Err("unsupported orchestration schema_version");
+    }
+    let project = match value.get("project") {
+        None | Some(Yaml::Null) => return Ok(None),
+        Some(project) => project
+            .as_mapping()
+            .ok_or("invalid project configuration")?,
+    };
+    let Some(cli) = project.get("cli") else {
+        return Ok(None);
+    };
+    let cli = cli
+        .as_mapping()
+        .ok_or("invalid project.cli configuration")?;
+    for key in cli.keys() {
+        if !matches!(
+            key.as_str(),
+            Some("command" | "verbs" | "operations" | "alias")
+        ) {
+            return Err("unknown project.cli field");
+        }
+    }
+    let Some(alias) = cli.get("alias") else {
+        return Ok(None);
+    };
+    let alias = alias
+        .as_str()
+        .ok_or("project.cli.alias must match ^[a-z][a-z0-9-]{0,31}$ and must not be kontor")?;
+    if !valid_alias(alias) {
+        return Err("project.cli.alias must match ^[a-z][a-z0-9-]{0,31}$ and must not be kontor");
+    }
+    Ok(Some(alias.to_owned()))
+}
+
+/// One lowercase, shell-safe alias name; `kontor` is the binary itself.
+pub(in crate::local) fn valid_alias(alias: &str) -> bool {
+    let bytes = alias.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 32
+        && bytes[0].is_ascii_lowercase()
+        && bytes[1..]
+            .iter()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
+        && alias != "kontor"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::valid_alias;
+
+    #[test]
+    fn alias_names_follow_the_closed_lowercase_rule() {
+        for accepted in ["a", "example", "example-cli", "a0-z9", &"a".repeat(32)] {
+            assert!(valid_alias(accepted), "{accepted}");
+        }
+        for refused in [
+            "",
+            "kontor",
+            "Kontor",
+            "Example",
+            "1example",
+            "-example",
+            "example_cli",
+            "example.cli",
+            "example cli",
+            "example\n",
+            "example/command",
+            "a;rm",
+            &"a".repeat(33),
+        ] {
+            assert!(!valid_alias(refused), "{refused:?}");
+        }
+    }
+}

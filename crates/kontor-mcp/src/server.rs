@@ -481,6 +481,34 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn shell_init_is_neither_listed_nor_dispatched_by_mcp() {
+        let recorder = std::sync::Arc::new(RecordingTransport::new(CallerTier::Admin));
+        let server = KontorMcp::new(Dispatcher::new(Box::new(std::sync::Arc::clone(&recorder))));
+        assert!(server.get_tool("kontor_shell_init").is_none());
+        assert!(
+            !server
+                .served()
+                .iter()
+                .any(|tool| tool.name == "kontor_shell_init"),
+            "an admin MCP server does not list the local shell setup"
+        );
+        let dispatcher = Dispatcher::new(Box::new(std::sync::Arc::clone(&recorder)));
+        let failure = dispatcher
+            .call("kontor_shell_init", &serde_json::json!({ "shell": "zsh" }))
+            .await
+            .expect_err("MCP cannot run the local shell setup");
+        assert!(
+            matches!(
+                &failure,
+                Failure::Denied(Denied::LocalOperation { tool })
+                    if tool == "kontor_shell_init"
+            ),
+            "{failure}"
+        );
+        assert_eq!(recorder.count(), 0, "nothing reached the wire");
+    }
+
     #[test]
     fn a_server_lists_only_what_its_authority_can_perform() {
         let observer = server(CallerTier::Observer);

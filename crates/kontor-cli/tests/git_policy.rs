@@ -54,6 +54,25 @@ fn policy(root: &Path, arguments: &[&str], exit: i32) -> Value {
 }
 
 #[test]
+fn cli_alias_is_accepted_and_unknown_cli_keys_are_refused() {
+    let with_alias = project(&format!(
+        "{CONFIG}  cli:\n    command: example\n    verbs: [git]\n    alias: demo\n"
+    ));
+    let selected = policy(with_alias.path(), &[], 0);
+    assert_eq!(selected["body"]["project_key"], "ICE");
+    let unknown = project(&format!(
+        "{CONFIG}  cli:\n    command: example\n    verbs: [git]\n    extra: true\n"
+    ));
+    let refused = policy(unknown.path(), &[], 2);
+    assert_eq!(refused["rule"], "unknown project.cli field");
+    let unsafe_alias = project(&format!(
+        "{CONFIG}  cli:\n    command: example\n    verbs: [git]\n    alias: kontor\n"
+    ));
+    let refused = policy(unsafe_alias.path(), &[], 2);
+    assert_eq!(refused["rule"], "invalid project.cli.alias");
+}
+
+#[test]
 fn template_and_literal_projects_keep_distinct_defaults_and_allowed_types() {
     let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/examples");
     let args = [

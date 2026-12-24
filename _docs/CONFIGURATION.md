@@ -647,7 +647,7 @@ and ASMA's concrete values are the test case in
 | `branch` | mapping | `types`, `pattern`, `commit_pattern`; the grammar, not a copy of one branch. Optional `display_order` is a permutation of `types`, the order a project CLI lists them in. kontord checks it at startup and in the bundle reader, then ignores it: `types` keeps its authored order and stays the grammar. kontord refuses any other key, and a daemon older than ASMA-9561 refuses `display_order` too. |
 | `forge` | mapping | `kind`, `organization`, `repositories`, `base_branch`. |
 | `runtime` | mapping | `matrix` of `{name, harness, provider}` launch combinations. |
-| `cli` | mapping | `command` and `verbs` for text and checks that must not hard-code one tool; `host.project_cli.<command>` binds the executable. |
+| `cli` | mapping | `command` and `verbs` for text and checks that must not hard-code one tool; `host.project_cli.<command>` binds the executable. Optional `operations` delegates `git-task-integrate` to `kontor`. Optional `alias` names one shell alias for `kontor`: it must match `^[a-z][a-z0-9-]{0,31}$` and must not be `kontor`; without it `kontor shell-init` emits no alias. kontord accepts it at startup and in the bundle reader and refuses any other `cli` key; an older daemon may refuse `alias`. See [Shell completion and alias](SETUP-A-PROJECT.md#shell-completion-and-alias). |
 | `team_pack` | path | Folder-relative YAML manifest selecting profile/team, operational-domain and committee candidates; see the selected-pack contract below. |
 | `fleet` | path | Folder-relative fleet policy; must agree with the bundle selector. |
 | `supervision` | path | Folder-relative `autonomous_tpm_v1` cadence profile. The separate watchdog policy is `paseo-supervision.yml` in the selected folder. |
@@ -2206,7 +2206,9 @@ resolution; an unactivated authoring edit cannot replace those immutable bytes.
 
 `kontor --state-root <root> --tier operator fleet-policy-resolve --binding-key <key>`
 (optionally `--unavailable-accounts '[...]'` and `--excluded-vendors '[...]'`) is
-the registry's one local operation. It is operator work, which admin inherits;
+one of the registry's local operations, beside `git-policy`, `git-worktree-add`,
+`git-task-integrate`, `guidance`, `project-init` and `shell-init`. It is operator
+work, which admin inherits;
 an observer is refused. It runs in the CLI before any connection — no daemon,
 credential file, base URL or network — through the same verified reader the
 daemon uses, and prints `{tool, status: 200, body: FleetSelection}`. Nothing

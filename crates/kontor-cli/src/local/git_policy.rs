@@ -35,7 +35,30 @@ fn entry(root: &Path) -> Result<Yaml, &'static str> {
     if value["schema_version"].as_u64() != Some(1) {
         return Err("unsupported orchestration schema_version");
     }
+    validate_cli(&value["project"])?;
     Ok(value)
+}
+
+fn validate_cli(project: &Yaml) -> Result<(), &'static str> {
+    let Some(cli) = project.get("cli") else {
+        return Ok(());
+    };
+    let cli = cli.as_mapping().ok_or("invalid project.cli")?;
+    for key in cli.keys() {
+        if !matches!(
+            key.as_str(),
+            Some("command" | "verbs" | "operations" | "alias")
+        ) {
+            return Err("unknown project.cli field");
+        }
+    }
+    if let Some(alias) = cli.get("alias") {
+        let alias = alias.as_str().ok_or("invalid project.cli.alias")?;
+        if !super::shell_init::valid_alias(alias) {
+            return Err("invalid project.cli.alias");
+        }
+    }
+    Ok(())
 }
 
 /// Separate presentation order from the canonical grammar used by publication.

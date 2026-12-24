@@ -9,6 +9,10 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Upgrade notes
 
+- The `project.cli` block accepts an optional `alias` for `kontor shell-init`.
+  The alias must match `^[a-z][a-z0-9-]{0,31}$` and must not be `kontor`. An
+  older daemon may refuse the key; no setting or unset selection emits
+  completion without an alias.
 - **Install and upgrade the Paseo plugin with `apps/paseo-plugin/scripts/install.mjs
   --config-dir "$CONFIG" --paseo-project <id>`.** It plans and validates first,
   installs through `paseo plugin install`, then seeds, activates and binds the
@@ -61,6 +65,10 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `kontor shell-init --shell zsh|fish` prints plain shell setup for dynamic
+  completion driven by the installed binary, plus a guarded alias function and
+  completion when the selected configuration sets `project.cli.alias`. It needs
+  no daemon, credential or state root, and MCP neither lists nor runs it.
 - Configurable Kontor sessions: `packs/session-prompts.yml` defines the Paseo
   plugin's LSA and TPM role cards, handoff and bootstrap messages, per-launch
   switches, the desk-chat fleet seat and the New lead default.

@@ -137,6 +137,7 @@ impl ConfigFolder {
             .map_err(|_| refusal(&entry_path, "invalid YAML configuration"))?;
         crate::project_paths::validate(&raw["project"])
             .map_err(|problem| refusal(&entry_path, problem))?;
+        crate::project_cli::validate(&text).map_err(|problem| refusal(&entry_path, problem))?;
         crate::project_paths::consultation_policy(&text)
             .map_err(|problem| refusal(&entry_path, problem))?;
         let mut entry: Entry = serde_yaml_ng::from_str(&text).map_err(|_| {

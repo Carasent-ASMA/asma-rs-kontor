@@ -557,7 +557,7 @@ fn the_snapshot_canary_holds_at_this_base() {
     // stand in for a route or slip onto the MCP surface.
     assert_eq!(
         REGISTRY.len() - http().count(),
-        1,
+        7,
         "the local-operation count changed; a local operation is a registry decision"
     );
     // Not every mapped operation is an advertised one. `CLI_ONLY` is subtracted
@@ -834,6 +834,14 @@ fn the_tier_of_every_tool_is_the_one_the_daemon_requires() {
         ("kontor_fleet_bundle_publish", CallerTier::Admin),
         ("kontor_fleet_bundle_activate", CallerTier::Admin),
         ("kontor_fleet_bundle_propose", CallerTier::Admin),
+        // Local operations have no route. Their tiers are enforced by the CLI
+        // gate before any handler runs.
+        ("kontor_git_policy", CallerTier::Observer),
+        ("kontor_git_worktree_add", CallerTier::Operator),
+        ("kontor_git_task_integrate", CallerTier::Operator),
+        ("kontor_guidance", CallerTier::Observer),
+        ("kontor_project_init", CallerTier::Operator),
+        ("kontor_shell_init", CallerTier::Observer),
         // The local read has no route. Choosing where a seat runs is operator
         // work, which admin inherits; an observer is not admitted. The CLI
         // enforces it before it reads the state root.
