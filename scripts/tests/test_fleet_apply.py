@@ -531,7 +531,9 @@ def test_project_setting_added_is_shown_and_applied(kontor):
     result, text = change(kontor)
     assert result["status"] == "applied" and result["restarted"]
     assert 'project.owner: added, not set becomes "platform"' in text
-    assert "No role gets another model." in text and "restarts once" in text
+    assert "No role gets another model." in text
+    assert ("The project settings changed, so the Kontor service restarts once. "
+            "That can take a few minutes.") in text
     assert kontor.runs(kontor.original, entry=entry)
     assert kontor.events == ["activate", "kill", "kickstart"]
     assert kontor.project.selected().name == result["snapshot"] != before.name
@@ -578,6 +580,20 @@ def test_cli_only_project_settings_need_no_restart(kontor, mutation, key):
     assert kontor.events == ["activate"] and kontor.runs(kontor.original, entry=entry)
 
 
+def test_cli_and_other_setting_change_together_restart_once(kontor):
+    entry = edit_project(kontor, lambda project: project.update(
+        cli={"command": "kontor", "verbs": ["git"], "alias": "example"},
+        owner="platform",
+    ))
+    result, text = change(kontor)
+    assert result["status"] == "applied" and result["restarted"]
+    assert "project.cli.alias: added" in text
+    assert 'project.owner: added, not set becomes "platform"' in text
+    assert "restarts once" in text
+    assert kontor.events == ["activate", "kill", "kickstart"]
+    assert kontor.runs(kontor.original, entry=entry)
+
+
 def test_unknown_project_setting_restarts_once(kontor):
     entry = edit_project(kontor, lambda project: project.update(surprise="value"))
     result, text = change(kontor)
@@ -592,7 +608,9 @@ def test_fleet_account_and_project_edit_apply_as_one_change(kontor):
     entry = edit_project(kontor, lambda project: project.update(owner="lead"))
     result, text = change(kontor, answer=False)
     assert result["status"] == "cancelled" and ROLE in text and "project.owner" in text
-    assert "restarts once" in text and not kontor.events
+    assert ("The accounts and project settings changed, so the Kontor service "
+            "restarts once. That can take a few minutes.") in text
+    assert not kontor.events
     result, text = change(kontor)
     assert result["status"] == "applied" and result["roles"] == 1 and result["restarted"]
     assert kontor.runs(fleet, accounts, entry)
@@ -622,6 +640,27 @@ def test_preview_refusal_names_the_file(kontor):
     with pytest.raises(apply.ApplyError, match="orchestration/teams/core-team.yml"):
         change(kontor)
     assert kontor.runs(kontor.original) and not kontor.events
+
+
+def test_cli_only_edit_is_previewed_before_the_question(kontor):
+    before = kontor.project.selected()
+    entry = edit_project(kontor, lambda project: project.update(
+        cli={"command": "kontor", "verbs": ["git"], "alias": "example"}
+    ))
+    kontor.fault = "preview-roster"
+    shown, asked = [], []
+
+    def ask(question):
+        asked.append(question)
+        return True
+
+    with pytest.raises(apply.ApplyError, match="orchestration/teams/core-team.yml"):
+        apply.command(kontor.config, show=shown.append, ask=ask)
+    assert not shown and not asked
+    assert not kontor.events and kontor.runs(kontor.original)
+    assert kontor.entry.read_bytes() == entry
+    assert (kontor.folder / "orchestration/orchestration.yml").read_bytes() == kontor.original_entry
+    assert kontor.project.selected() == before
 
 
 def test_undo_restores_the_pinned_project_text_not_the_service_copy(kontor):
@@ -778,6 +817,8 @@ def entry_with_setting(value):
     ("1", "true"),
     ("1", "1.0"),
     ("[1]", "[true]"),
+    ("[a]", "[a, b]"),
+    ("[a, b]", "[a]"),
     ("2026-01-01", '"2026-01-01"'),
 ])
 def test_changed_setting_type_is_shown_and_restarts_once(
@@ -793,6 +834,7 @@ def test_changed_setting_type_is_shown_and_restarts_once(
     result, text = change(kontor)
     assert "project.a: changed" in text
     assert "Only comments or layout changed" not in text
+    assert "restarts once" in text
     assert result["status"] == "applied" and result["restarted"]
     assert kontor.runs(kontor.original, entry=new)
 
@@ -812,14 +854,48 @@ def test_reordered_mapping_keys_are_comments_or_layout_only(kontor):
 
 def test_unreadable_old_entry_shows_file_and_restarts(kontor):
     unreadable = b"project: [unreadable\n"
-    (kontor.folder / "orchestration/orchestration.yml").write_bytes(unreadable)
     kontor.stand(kontor.manifest(kontor.original, unreadable))
     entry = edit_project(kontor, lambda project: project.update(owner="platform"))
+    (kontor.folder / "orchestration/orchestration.yml").write_bytes(entry)
+    kontor.project.current(force=True)
     result, text = change(kontor)
     assert ("The old orchestration/orchestration.yml cannot be read, so the "
             "individual settings cannot be compared.") in text
+    assert ("The project settings changed, so the Kontor service restarts once. "
+            "That can take a few minutes.") in text
     assert result["status"] == "applied" and result["restarted"]
+    assert kontor.events == ["activate", "kill", "kickstart"]
     assert kontor.runs(kontor.original, entry=entry)
+
+
+@pytest.mark.parametrize("case", ["changed", "missing", "unreadable"])
+def test_damaged_active_project_history_is_refused(kontor, case):
+    history = (
+        kontor.state / "orchestration-history/sources"
+        / f"{digest(kontor.original_entry)}.yml"
+    )
+    if case == "changed":
+        history.write_bytes(kontor.original_entry + b"# changed history\n")
+    elif case == "missing":
+        history.unlink()
+    else:
+        history.unlink()
+        history.mkdir()
+    before = kontor.project.selected()
+    shown, asked = [], []
+
+    def ask(question):
+        asked.append(question)
+        return True
+
+    with pytest.raises(apply.ApplyError) as reason:
+        apply.command(kontor.config, show=shown.append, ask=ask)
+    assert str(reason.value) == "Kontor's record of the active project settings changed."
+    assert not shown and not asked
+    assert not kontor.events and kontor.runs(kontor.original)
+    assert kontor.entry.read_bytes() == kontor.original_entry
+    assert (kontor.folder / "orchestration/orchestration.yml").read_bytes() == kontor.original_entry
+    assert kontor.project.selected() == before
 
 
 def swap_entry(kontor, old_text, new_text):
@@ -909,6 +985,20 @@ def test_top_level_project_cli_key_restarts_once(kontor):
     assert kontor.runs(kontor.original, entry=new)
 
 
+def test_repository_catalog_name_elsewhere_restarts_once(kontor):
+    _, new = swap_entry(
+        kontor,
+        entry_with_setting("{repository_catalog: one}"),
+        entry_with_setting("{repository_catalog: two}"),
+    )
+    result, text = change(kontor)
+    assert "project.a.repository_catalog: changed" in text
+    assert "restarts once" in text
+    assert result["status"] == "applied" and result["restarted"]
+    assert kontor.events == ["activate", "kill", "kickstart"]
+    assert kontor.runs(kontor.original, entry=new)
+
+
 @pytest.mark.parametrize("name, write", [
     ("entry", lambda kontor: kontor.entry.write_text(
         "schema_version: 1\n? [1, 2]\n: value\n")),
@@ -940,6 +1030,24 @@ def test_unreadable_new_entry_is_refused_by_file_name_before_any_change(kontor):
 
     with pytest.raises(apply.ApplyError, match="orchestration/orchestration.yml"):
         apply.command(kontor.config, show=shown.append, ask=ask)
+    assert not shown and not asked
+    assert not kontor.events and kontor.runs(kontor.original)
+    assert (kontor.folder / "orchestration/orchestration.yml").read_bytes() == kontor.original_entry
+    assert kontor.project.selected() == before
+
+
+def test_list_only_entry_is_refused_by_file_name_before_any_change(kontor):
+    before = kontor.project.selected()
+    kontor.entry.write_text("- one\n- two\n")
+    shown, asked = [], []
+
+    def ask(question):
+        asked.append(question)
+        return True
+
+    with pytest.raises(apply.ApplyError, match="orchestration/orchestration.yml") as reason:
+        apply.command(kontor.config, show=shown.append, ask=ask)
+    assert "must be a mapping" in str(reason.value)
     assert not shown and not asked
     assert not kontor.events and kontor.runs(kontor.original)
     assert (kontor.folder / "orchestration/orchestration.yml").read_bytes() == kontor.original_entry
