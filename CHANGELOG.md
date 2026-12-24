@@ -69,6 +69,13 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `kontor git status` shows the selected workspace's repository status as a tree
+  or schema-v1 JSON, with `--full`, `--all`, `--json`, `--deep`, `--watch`,
+  `--config-dir` and `--project-root`. It is a local command group with no
+  daemon, credential or MCP tool. It reads the new optional
+  `project.repository_catalog` key, and `project.cli.operations` may name
+  `git-status` to delegate to it; an older `kontor` has none of the command, the
+  key or the operation.
 - `kontor shell-init --shell zsh|fish` prints plain shell setup for dynamic
   completion driven by the installed binary, plus a guarded alias function and
   completion when the selected configuration sets `project.cli.alias`. The alias

@@ -474,6 +474,41 @@ fn completion_walks_every_closed_value_option_including_bools_and_global_tier_in
             );
         }
         let commands = complete(shell, &["kontor", ""]);
+        assert!(
+            commands.iter().any(|candidate| candidate == "git"),
+            "{shell}: missing explicit git group"
+        );
+        let git_options = complete(shell, &["kontor", "git", "--"]);
+        for option in ["--repo", "--help"] {
+            assert!(
+                git_options.iter().any(|candidate| candidate == option),
+                "{shell}: kontor git missing option {option}"
+            );
+        }
+        let git_commands = complete(shell, &["kontor", "git", ""]);
+        assert!(
+            git_commands.iter().any(|candidate| candidate == "status"),
+            "{shell}: kontor git missing status command"
+        );
+        let status_options = complete(shell, &["kontor", "git", "status", "--"]);
+        for option in [
+            "--repo",
+            "--full",
+            "--all",
+            "--json",
+            "--deep",
+            "--watch",
+            "--config-dir",
+            "--project-root",
+            "--state-root",
+            "--tier",
+            "--base-url",
+        ] {
+            assert!(
+                status_options.iter().any(|candidate| candidate == option),
+                "{shell}: kontor git status missing option {option}"
+            );
+        }
         for tool in REGISTRY {
             let command = tool_command(tool.name);
             assert!(

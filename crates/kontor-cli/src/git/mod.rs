@@ -1,0 +1,229 @@
+//! `kontor git`: human-facing local Git commands with no tool, route or realm.
+//!
+//! The group is declared in the shared clap command tree and dispatched before
+//! any credential or connection exists. `status` reads the explicitly selected
+//! project configuration and the workspace repository catalog, then reports
+//! the same workspace truth as the present project CLI with bounded Git
+//! concurrency and optional index locks disabled.
+
+mod catalog;
+mod config;
+mod gitcmd;
+mod publication;
+mod render;
+mod scope;
+mod status;
+
+use std::io::IsTerminal as _;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use clap::ArgMatches;
+
+use crate::output::{self, ExitClass};
+use status::{CollectContext, CollectFailure, RepoStatus};
+
+const CLEAR_SCREEN: &str = "\x1b[2J\x1b[H";
+
+pub(crate) fn run(git_matches: &ArgMatches) -> ExitClass {
+    let Some((name, status_matches)) = git_matches.subcommand() else {
+        output::note("git needs a command, such as status");
+        return ExitClass::Local;
+    };
+    if name != "status" {
+        output::note(format!("unknown git command: {name}"));
+        return ExitClass::Local;
+    }
+    let full = status_matches.get_flag("full");
+    let show_all = status_matches.get_flag("all");
+    let as_json = status_matches.get_flag("json");
+    let deep = status_matches.get_flag("deep");
+    let watch = status_matches.get_flag("watch");
+    if watch && as_json {
+        output::note("--watch and --json cannot be combined");
+        return ExitClass::Local;
+    }
+    let config_dir = status_matches
+        .get_one::<String>("config_dir")
+        .map(String::as_str);
+    let project_root = status_matches
+        .get_one::<String>("project_root")
+        .map(String::as_str);
+    let repo = status_matches
+        .get_one::<String>("repo")
+        .or_else(|| git_matches.get_one::<String>("repo"))
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+
+    let settings = match config::load(config_dir) {
+        Ok(settings) => settings,
+        Err(problem) => {
+            output::note(problem);
+            return ExitClass::Local;
+        }
+    };
+    let cwd = match std::env::current_dir().and_then(|path| path.canonicalize()) {
+        Ok(path) => path,
+        Err(_) => {
+            output::note("the current folder cannot be read");
+            return ExitClass::Local;
+        }
+    };
+    let root = match resolve_workspace_root(&cwd, project_root, &settings.repository_catalog) {
+        Ok(root) => root,
+        Err(problem) => {
+            output::note(problem);
+            return ExitClass::Local;
+        }
+    };
+    let entries = match catalog::load(&root, &settings.repository_catalog) {
+        Ok(entries) => entries,
+        Err(problem) => {
+            output::note(problem);
+            return ExitClass::Local;
+        }
+    };
+    let root_alias = match settings.root_alias.as_deref() {
+        Some(alias) => alias.to_owned(),
+        None => match root
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+        {
+            Some(name) if !name.is_empty() => name,
+            _ => {
+                output::note("the workspace root folder has no usable name");
+                return ExitClass::Local;
+            }
+        },
+    };
+    let scope = match repo {
+        Some(repo) => Some(repo),
+        None => scope::infer_from_cwd(&root, &entries, &root_alias),
+    };
+    let context = CollectContext::new(
+        root.clone(),
+        root_alias.clone(),
+        settings.worktree_root.clone(),
+    );
+    let collect = || match status::collect_for_scope(&context, &entries, scope.as_deref(), deep) {
+        Ok(statuses) => Ok(statuses),
+        Err(CollectFailure::ScopeNotFound(scope)) => {
+            output::note(format!("Scope not found: {scope}"));
+            Err(ExitClass::Unexpected)
+        }
+    };
+
+    if watch {
+        return watch_loop(&collect, &root, &root_alias, full, show_all);
+    }
+    let statuses = match collect() {
+        Ok(statuses) => statuses,
+        Err(class) => return class,
+    };
+    if as_json {
+        return output::emit_plain(&render::render_json(&statuses));
+    }
+    let tree = render::render_tree(&root, &statuses, &root_alias, full, show_all);
+    let actionable = statuses.iter().any(RepoStatus::actionable);
+    let class = output::emit_plain(&tree);
+    if class != ExitClass::Success {
+        return class;
+    }
+    if actionable {
+        ExitClass::Attention
+    } else {
+        ExitClass::Success
+    }
+}
+
+fn watch_loop(
+    collect: &dyn Fn() -> Result<Vec<RepoStatus>, ExitClass>,
+    root: &Path,
+    root_alias: &str,
+    full: bool,
+    show_all: bool,
+) -> ExitClass {
+    let stop = Arc::new(AtomicBool::new(false));
+    let signal_stop = Arc::clone(&stop);
+    std::thread::spawn(move || {
+        if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            && runtime.block_on(tokio::signal::ctrl_c()).is_ok()
+        {
+            signal_stop.store(true, Ordering::SeqCst);
+        }
+    });
+    let terminal = std::io::stdout().is_terminal();
+    let mut first = true;
+    loop {
+        let statuses = match collect() {
+            Ok(statuses) => statuses,
+            Err(class) => return class,
+        };
+        if terminal || first {
+            let tree = render::render_tree(root, &statuses, root_alias, full, show_all);
+            let class = if terminal {
+                let mut frame = String::with_capacity(CLEAR_SCREEN.len() + tree.len());
+                frame.push_str(CLEAR_SCREEN);
+                frame.push_str(&tree);
+                output::emit_plain(&frame)
+            } else {
+                output::emit_plain(tree.strip_suffix('\n').unwrap_or(&tree))
+            };
+            if class != ExitClass::Success {
+                return class;
+            }
+            first = false;
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if stop.load(Ordering::SeqCst) {
+                return ExitClass::Success;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if stop.load(Ordering::SeqCst) {
+            return ExitClass::Success;
+        }
+    }
+}
+
+fn resolve_workspace_root(
+    cwd: &Path,
+    project_root: Option<&str>,
+    repository_catalog: &str,
+) -> Result<PathBuf, String> {
+    if let Some(project_root) = project_root {
+        let path = Path::new(project_root);
+        let candidate = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            cwd.join(path)
+        };
+        let resolved = candidate.canonicalize().map_err(|_| {
+            format!(
+                "--project-root does not exist or cannot be read: {}",
+                path.display()
+            )
+        })?;
+        if !resolved.is_dir() {
+            return Err(format!(
+                "--project-root is not a directory: {}",
+                path.display()
+            ));
+        }
+        return Ok(resolved);
+    }
+    for candidate in cwd.ancestors() {
+        if candidate.join(repository_catalog).is_file() {
+            return Ok(candidate.to_path_buf());
+        }
+    }
+    Err(format!(
+        "no folder with {repository_catalog} found from {}",
+        cwd.display()
+    ))
+}

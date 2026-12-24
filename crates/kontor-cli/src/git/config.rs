@@ -1,0 +1,132 @@
+//! The selected configuration values `kontor git status` needs.
+//!
+//! The workspace repository catalog and worktree convention are required and
+//! refused by key name when absent or invalid. The root display/scope alias
+//! comes from `project.resource_roots.modules` when set; otherwise the caller
+//! uses the workspace folder name.
+
+use std::path::Path;
+
+use serde_yaml_ng::Value as Yaml;
+
+const ENTRY: &str = "orchestration/orchestration.yml";
+
+#[derive(Debug, Clone)]
+pub(crate) struct Settings {
+    /// Workspace-root-relative repository list file.
+    pub repository_catalog: String,
+    /// Display/scope alias derived from `project.resource_roots.modules` when set.
+    pub root_alias: Option<String>,
+    /// Fixed managed root prefix of `project.worktree_layout`.
+    pub worktree_root: String,
+}
+
+pub(crate) fn load(config_dir: Option<&str>) -> Result<Settings, String> {
+    let root = crate::selection::selected_config_dir(config_dir.map(Path::new))
+        .map_err(str::to_owned)?
+        .ok_or_else(|| {
+            "config folder selection missing: pass --config-dir or set KONTOR_CONFIG_DIR".to_owned()
+        })?;
+    let entry = root.join(ENTRY).canonicalize().map_err(|_| {
+        "selected config folder has no readable orchestration/orchestration.yml".to_owned()
+    })?;
+    if !entry.starts_with(&root) || !entry.is_file() {
+        return Err(
+            "orchestration/orchestration.yml must be a file inside the selected config folder"
+                .to_owned(),
+        );
+    }
+    let text = std::fs::read_to_string(&entry)
+        .map_err(|_| "orchestration/orchestration.yml cannot be read".to_owned())?;
+    let value: Yaml = serde_yaml_ng::from_str(&text)
+        .map_err(|_| "invalid orchestration configuration YAML".to_owned())?;
+    if value["schema_version"].as_u64() != Some(1) {
+        return Err("unsupported orchestration schema_version".to_owned());
+    }
+    let project = value
+        .get("project")
+        .and_then(Yaml::as_mapping)
+        .ok_or_else(|| "orchestration.yml project must be a mapping".to_owned())?;
+
+    let repository_catalog = match project.get("repository_catalog") {
+        None | Some(Yaml::Null) => {
+            return Err("project.repository_catalog is missing".to_owned());
+        }
+        Some(value) => value
+            .as_str()
+            .filter(|catalog| valid_relative_path(catalog))
+            .ok_or_else(|| "invalid project.repository_catalog".to_owned())?
+            .to_owned(),
+    };
+
+    let root_alias = match project.get("resource_roots") {
+        None | Some(Yaml::Null) => None,
+        Some(roots) => {
+            let roots = roots
+                .as_mapping()
+                .ok_or_else(|| "invalid project.resource_roots".to_owned())?;
+            match roots.get("modules") {
+                None | Some(Yaml::Null) => None,
+                Some(value) => {
+                    let modules = value
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty() && value.contains('/'))
+                        .ok_or_else(|| "invalid project.resource_roots.modules".to_owned())?;
+                    let without_git = modules.strip_suffix(".git").unwrap_or(modules);
+                    let without_slash = without_git.trim_end_matches('/');
+                    let alias = without_slash.rsplit('/').next().unwrap_or_default();
+                    if !valid_alias(alias) {
+                        return Err(
+                            "project.resource_roots.modules must end in a usable repository alias"
+                                .to_owned(),
+                        );
+                    }
+                    Some(alias.to_owned())
+                }
+            }
+        }
+    };
+
+    let layout = match project.get("worktree_layout") {
+        None | Some(Yaml::Null) => {
+            return Err("project.worktree_layout is missing".to_owned());
+        }
+        Some(value) => value
+            .as_str()
+            .ok_or_else(|| "invalid project.worktree_layout".to_owned())?,
+    };
+    let worktree_root = kontor_core::placement::managed_root(layout).map_err(str::to_owned)?;
+
+    Ok(Settings {
+        repository_catalog,
+        root_alias,
+        worktree_root: worktree_root.to_owned(),
+    })
+}
+
+fn valid_relative_path(path: &str) -> bool {
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.contains('\\')
+        || path.ends_with('/')
+        || path.chars().any(char::is_control)
+    {
+        return false;
+    }
+    let mut components = Path::new(path).components();
+    components.all(|component| matches!(component, std::path::Component::Normal(_)))
+        && path
+            .split('/')
+            .all(|segment| !matches!(segment, "" | "." | ".."))
+}
+
+fn valid_alias(alias: &str) -> bool {
+    let bytes = alias.as_bytes();
+    !bytes.is_empty()
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes[1..]
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        && !matches!(alias, "root" | "all" | "*" | ".")
+}

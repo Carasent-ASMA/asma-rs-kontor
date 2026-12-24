@@ -629,11 +629,19 @@ control-plane boundary.
 ## One vocabulary: registry, MCP and CLI
 
 The CLI and the MCP server expose the same operations at the same authorities
-with the same arguments, because the CLI command tree is **generated from
-`kontor_mcp::REGISTRY`**. Adding a tool adds a command; a command naming a route
-the registry does not have cannot be written. The only thing the CLI decides is
-spelling — `kontor_epic_apply` becomes `kontor epic-apply`, mechanically — and a
-drift test asserts the two lists are the same list.
+with the same arguments, because the CLI command tree for operations is
+**generated from `kontor_mcp::REGISTRY`**. Adding a tool adds a command; a
+command naming a route the registry does not have cannot be written. The only
+thing the CLI decides is spelling — `kontor_epic_apply` becomes
+`kontor epic-apply`, mechanically — and a drift test asserts the generated
+commands and the registry are the same list.
+
+Hand-written command groups for people live beside those generated commands in
+the same clap tree when a command is local plain text with no MCP tool, route,
+realm or credential; `git` is the first. Such a group is declared once in the
+CLI, completion is derived from the same command tree, and a test refuses a
+group name that collides with a generated command. The registry comparison keeps
+covering every generated command.
 
 Each registry row is one tool: name, minimum caller tier, execution, operation
 kind and argument schema. Execution is one `/v1` route (method and path

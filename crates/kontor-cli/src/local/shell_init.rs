@@ -1,9 +1,10 @@
 //! Print dynamic completion registration and the optional configured alias.
 //!
 //! The generated registration calls the installed `kontor` binary on every
-//! completion, so the command list is the registry and never a second list.
-//! The selected project configuration contributes at most one guarded alias,
-//! and only in an interactive shell; scripts keep any program of that name.
+//! completion, so the command list comes from the one command tree and never a
+//! second list. The selected project configuration contributes at most one
+//! guarded alias, and only in an interactive shell; scripts keep any program of
+//! that name.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -149,20 +150,7 @@ fn selected_config(arguments: &Value) -> Result<Option<PathBuf>, &'static str> {
         .get("config_dir")
         .and_then(Value::as_str)
         .map(PathBuf::from);
-    let environment = std::env::var_os("KONTOR_CONFIG_DIR").map(PathBuf::from);
-    let Some(selected) = flag
-        .or(environment)
-        .filter(|path| !path.as_os_str().is_empty())
-    else {
-        return Ok(None);
-    };
-    let root = selected
-        .canonicalize()
-        .map_err(|_| "selected config folder does not exist or cannot be read")?;
-    if !root.is_dir() {
-        return Err("selected config folder is not a directory");
-    }
-    Ok(Some(root))
+    crate::selection::selected_config_dir(flag.as_deref())
 }
 
 fn read_alias(root: &Path) -> Result<Option<String>, &'static str> {
