@@ -331,11 +331,11 @@ pub struct Outcome {
 }
 
 impl Outcome {
-    /// Whether a possible leak or loss of data is still unanswered. It blocks
-    /// nothing, but it must not look settled.
+    /// Whether a possible leak or loss of data is still unanswered, or a
+    /// specialist was not asked. It blocks nothing, but it must not look settled.
     #[must_use]
     pub fn doubts(&self) -> bool {
-        self.open_questions.iter().any(|q| q.harm.is_grave())
+        !self.left_out.is_empty() || self.open_questions.iter().any(|q| q.harm.is_grave())
     }
 }
 

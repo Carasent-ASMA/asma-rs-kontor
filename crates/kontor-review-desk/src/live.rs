@@ -25,6 +25,7 @@ use tracing::{info, warn};
 
 use crate::check::check;
 use crate::forge::{self, AGAIN, Forge, Open};
+use crate::probe;
 use crate::report::{Mark, Outcome};
 use crate::room;
 use crate::session::{self, Desk};
@@ -66,7 +67,9 @@ struct Shift {
     paseo: Option<Arc<PaseoLiveTransport>>,
     /// Each review says whether a company refused more work.
     jobs: JoinSet<bool>,
-    active: HashMap<Id, String>,
+    active: HashMap<Id, Open>,
+    /// When the limits of a session were last tried, and on which Paseo.
+    proven: Option<(Timestamp, Option<String>)>,
     paused_until: Option<Timestamp>,
 }
 
@@ -95,8 +98,8 @@ impl Shift {
         let owner = fs::metadata(&live.folder)
             .map_err(|_| "its folder is not there")?
             .uid();
-        if let Some(job) = &live.replaces {
-            refuse_second_desk(owner, job).await?;
+        if !live.replaces.is_empty() {
+            refuse_second_desk(owner, &live.replaces).await?;
         }
         let paseo = match &self.paseo {
             Some(paseo) => Arc::clone(paseo),
@@ -111,6 +114,24 @@ impl Shift {
             return Err("its settings belong to another computer".to_owned());
         }
 
+        let now = Timestamp::now();
+        let resting = self.paused_until.is_some_and(|until| now < until);
+        let proven = self.proven.as_ref();
+        if proven.is_none_or(|(at, on)| *on != server.version || now > *at + 24.hours()) {
+            self.proven = None;
+            if resting {
+                return Err("nobody has proved yet that a session can only read".to_owned());
+            }
+            let models = settings.checkers.iter().chain(&settings.specialists);
+            let tried = models.map(|m| probe::held(&paseo, &live.project, m, &live.folder));
+            let tried: Result<Vec<_>, _> = join_all(tried).await.into_iter().collect();
+            if let Err(reason) = tried {
+                self.paused_until = Some(now + 1.hour());
+                return Err(reason);
+            }
+            self.proven = Some((now, server.version.clone()));
+        }
+
         let forge = Forge {
             gh: live.gh.clone(),
         };
@@ -118,8 +139,6 @@ impl Shift {
         let (lists, missing): (Vec<_>, Vec<_>) = lists.into_iter().partition(Result::is_ok);
         let all: Vec<Open> = lists.into_iter().flatten().flatten().collect();
 
-        let now = Timestamp::now();
-        let resting = self.paused_until.is_some_and(|until| now < until);
         let job = Arc::new(Job {
             settings,
             live,
@@ -131,15 +150,15 @@ impl Shift {
             if self.jobs.len() >= job.live.at_once {
                 break;
             }
-            if !self.active.values().any(|active| *active == reference) {
+            if !(self.active.values()).any(|active| active.reference() == reference) {
                 let task = self.jobs.spawn(Arc::clone(&job).run(open.clone()));
-                self.active.insert(task.id(), reference);
+                self.active.insert(task.id(), open.clone());
             }
         }
         if let Some(Err(reason)) = missing.into_iter().next() {
             return Err(reason);
         }
-        let active: Vec<&str> = self.active.values().map(String::as_str).collect();
+        let active: Vec<&Open> = self.active.values().collect();
         replace(
             &job.live.folder.join("state.json"),
             &overview(&all, &active, now),
@@ -174,7 +193,7 @@ fn replace(file: &Path, content: &Value) -> Result<(), String> {
 
 /// What Kontor shows. It comes from GitHub, so it is right after a restart too.
 /// The form is the one of the desk before this one.
-fn overview(all: &[Open], active: &[&str], now: Timestamp) -> Value {
+fn overview(all: &[Open], active: &[&Open], now: Timestamp) -> Value {
     let (mut shown, mut seen, mut failed) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
     let mut queue = Vec::new();
     for open in all.iter().filter(|open| open.ready) {
@@ -184,7 +203,7 @@ fn overview(all: &[Open], active: &[&str], now: Timestamp) -> Value {
             json!({"status": "open", "key": key, "repo": open.pr.repository}),
         );
         let stage = match &open.mark {
-            _ if active.contains(&reference.as_str()) => "reviewing",
+            _ if active.iter().any(|a| a.reference() == reference) => "reviewing",
             Some(mark) if mark.state == "SUCCESS" => "done",
             Some(mark) if mark.state == "FAILURE" => "waiting for author",
             Some(mark) if mark.state == "ERROR" => {
@@ -223,7 +242,15 @@ fn spent(log: &str, head: &str, now: Timestamp) -> (usize, usize) {
             continue;
         }
         let started = line["event"] == "start";
-        tries += usize::from(started && line["head"] == head);
+        if line["head"] == head {
+            // A complete review starts the count again.
+            let whole = !started && line["failures"].as_array().is_some_and(Vec::is_empty);
+            tries = if whole {
+                0
+            } else {
+                tries + usize::from(started)
+            };
+        }
         // The checker counts at the start, so a review that breaks off counts.
         sessions += if started {
             1
@@ -247,7 +274,11 @@ fn not_reviewed(reason: &str, again: bool) -> String {
 /// The mark for one result, in GitHub's words and in ours.
 fn verdict(outcome: &Outcome, again: bool) -> (&'static str, String) {
     match (&outcome.mark, outcome.open_questions.len()) {
-        (Mark::Passed, 0) => ("success", "Passed".to_owned()),
+        (Mark::Passed, 0) if !outcome.doubts() => ("success", "Passed".to_owned()),
+        (Mark::Passed, _) if !outcome.left_out.is_empty() => (
+            "success",
+            "Nothing proven, but not every specialist was asked".to_owned(),
+        ),
         (Mark::Passed, _) if outcome.doubts() => (
             "success",
             "Nothing proven, but an open question about a leak or lost data".to_owned(),
@@ -262,8 +293,11 @@ fn verdict(outcome: &Outcome, again: bool) -> (&'static str, String) {
 }
 
 /// The rooms nobody needs any more: every one that is not the newest of an open
-/// pull request. `rooms` are folder names, `open` and `active` their beginnings.
-fn old_rooms(mut rooms: Vec<String>, open: &[String], active: &[String]) -> Vec<String> {
+/// pull request. A review still works in its room after somebody merged.
+fn old_rooms(mut rooms: Vec<String>, open: &[Open], active: &[&Open]) -> Vec<String> {
+    let key = |open: &Open| room::key(&open.pr.repository, open.pr.number);
+    let open: Vec<_> = open.iter().map(key).collect();
+    let active: Vec<_> = active.iter().map(|open| key(open)).collect();
     // The end of the name grows with time.
     rooms.sort();
     let start = |room: &str| room.rsplit_once('-').map(|(start, _)| start.to_owned());
@@ -404,7 +438,7 @@ impl Job {
     }
 
     /// Close the rooms nobody needs any more and delete their copies.
-    async fn close_rooms(&self, all: &[Open], active: &[&str]) -> Result<(), String> {
+    async fn close_rooms(&self, all: &[Open], active: &[&Open]) -> Result<(), String> {
         let folder = self.live.folder.join("rooms");
         let Ok(entries) = fs::read_dir(&folder) else {
             return Ok(());
@@ -414,14 +448,7 @@ impl Job {
             .filter(|entry| entry.path().is_dir())
             .filter_map(|entry| entry.file_name().into_string().ok())
             .collect();
-        let keys = |wanted: &dyn Fn(&Open) -> bool| -> Vec<String> {
-            all.iter()
-                .filter(|open| wanted(open))
-                .map(|open| room::key(&open.pr.repository, open.pr.number))
-                .collect()
-        };
-        let working = keys(&|open| active.contains(&open.reference().as_str()));
-        for name in old_rooms(rooms, &keys(&|_| true), &working) {
+        for name in old_rooms(rooms, all, active) {
             let room = folder.join(name);
             // Without this note the room was never shown in Paseo.
             if let Ok(workspace) = fs::read_to_string(workspace_of(&room)) {
@@ -484,23 +511,15 @@ mod tests {
 
     #[test]
     fn only_the_newest_room_of_an_open_pull_request_stays() {
-        let rooms = [
-            "o__a-1-01",
-            "o__a-1-02",
-            "o__a-1-03",
-            "o__a-11-01",
-            "o__b-2-01",
-        ];
-        let old = |open: &[&str], active: &[&str]| {
-            let owned = |list: &[&str]| list.iter().map(|&s| s.to_owned()).collect::<Vec<_>>();
-            old_rooms(owned(&rooms), &owned(open), &owned(active))
-        };
+        let rooms = ["1-01", "1-02", "1-03", "11-01", "2-01"].map(|r| format!("owner__name-{r}"));
+        let old = |all: &[Open], active: &[&Open]| old_rooms(rooms.to_vec(), all, active);
+        let some = [1, 2, 11].map(|number| open(number, None));
         assert_eq!(
-            old(&["o__a-1", "o__a-11"], &[]),
-            ["o__a-1-01", "o__a-1-02", "o__b-2-01"]
+            old(&some[..1], &[&some[2]]),
+            [&rooms[0], &rooms[1], &rooms[4]].map(String::clone)
         );
         // Nothing of a review that is going on is touched, also after a merge.
-        assert_eq!(old(&["o__a-11"], &["o__a-1", "o__b-2"]), [""; 0]);
+        assert_eq!(old(&some[2..], &[&some[0], &some[1]]), [""; 0]);
     }
 
     #[test]
@@ -520,6 +539,10 @@ mod tests {
         .concat();
         assert_eq!(spent(&log, "h", now()), (4, 1));
         assert_eq!(spent("", "h", now()), (0, 0));
+        // Only what failed counts as a try.
+        let whole =
+            "{\"event\":\"end\",\"at\":\"2026-01-20T11:30:00Z\",\"head\":\"h\",\"failures\":[]}";
+        assert_eq!(spent(&(log + "\n" + whole), "h", now()).1, 0);
     }
 
     #[test]
@@ -551,6 +574,9 @@ mod tests {
         let mut open = outcome(Mark::Passed);
         open.open_questions.push(question);
         assert!(!verdict(&open, true).1.contains("Passed"));
+        let mut short = outcome(Mark::Passed);
+        short.left_out.push(Specialist::Contracts);
+        assert!(!verdict(&short, true).1.contains("Passed"));
         let (state, text) = mark(Mark::NotReviewed("why".to_owned()));
         assert_eq!((state, text.ends_with(AGAIN)), ("error", true));
     }
@@ -564,7 +590,7 @@ mod tests {
             open(4, Some("ERROR")),
             open(5, Some("PENDING")),
         ];
-        let shown = overview(&all, &["name#5"], now());
+        let shown = overview(&all, &[&all[4]], now());
         assert_eq!(shown["queue"][0]["pr"], "name#1");
         assert_eq!(shown["active"]["name#2"]["stage"], "done");
         assert_eq!(shown["active"]["name#3"]["stage"], "waiting for author");

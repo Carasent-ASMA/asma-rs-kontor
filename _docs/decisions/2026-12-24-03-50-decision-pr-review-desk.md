@@ -26,7 +26,8 @@ most results came after the pull request was already merged.
   in normal use. The only question a specialist can settle is one the checker
   asked, and only with proof.
 - The desk gives advice: one mark on the commit and one comment review. An
-  incomplete review is marked as not reviewed and never as passed.
+  incomplete review is marked as not reviewed and never as passed. When
+  more specialists are needed than the limit allows, the mark says so.
 - A team has one active desk. The new one does nothing while the one it replaces
   can still start.
 - Fixing and merging by the desk are not part of this decision. Until they are

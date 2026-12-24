@@ -53,9 +53,8 @@ pub struct Live {
     /// How many pull requests are reviewed at the same time.
     pub at_once: usize,
     /// The scheduled job of the desk that this one replaces. This desk does
-    /// nothing while that job is still loaded.
-    #[serde(default)]
-    pub replaces: Option<String>,
+    /// nothing while that job is still loaded. Empty when there is no other desk.
+    pub replaces: String,
 }
 
 impl Settings {

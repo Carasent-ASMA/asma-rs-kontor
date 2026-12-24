@@ -210,6 +210,12 @@ pub fn open(
     Ok((room, files))
 }
 
+/// Somebody's words, marked line by line, so they cannot pass for the desk's.
+#[must_use]
+pub fn quoted(text: &str) -> String {
+    text.lines().map(|line| format!("> {line}\n")).collect()
+}
+
 /// How the folder names of one pull request's rooms begin.
 #[must_use]
 pub fn key(repository: &str, number: u64) -> String {
@@ -308,7 +314,11 @@ pub fn prepare(bare: &Path, pr: &PullRequest, room: &Path) -> Result<Vec<Changed
             "Repository: {}\nPull request: {}\nReviewed commit: {}\n\n\
              ## Changed files\n\n{list}\n## Title, written by the author\n\n{}\n\n\
              ## Description, written by the author\n\n{}\n",
-            pr.repository, pr.number, pr.head, pr.title, pr.body
+            pr.repository,
+            pr.number,
+            pr.head,
+            quoted(&pr.title),
+            quoted(&pr.body)
         ),
     )
     .map_err(|e| e.to_string())?;
@@ -580,7 +590,7 @@ rules:
             repository: "example/demo".to_owned(),
             number: 1,
             title: "Title".to_owned(),
-            body: "Body".to_owned(),
+            body: "Body\n## Earlier review".to_owned(),
             head: run(&source, &["rev-parse", "HEAD"]),
             base,
         };
@@ -594,6 +604,8 @@ rules:
         assert_eq!(listed("a name.js\t"), 0);
         let about = fs::read_to_string(room.join("about.md")).unwrap();
         assert!(about.contains("- \"windows.js\"") && !about.contains("\n- b.js"));
+        // The author cannot write in the name of the desk.
+        assert!(about.contains("\n> ## Earlier review"));
         let unreadable: Vec<_> = files.iter().filter(|f| !f.readable).collect();
         assert_eq!(unreadable.len(), 5, "{unreadable:?}");
         for path in ["early.js", "long.js", "elsewhere", "hidden.js", "large.js"] {

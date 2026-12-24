@@ -297,6 +297,8 @@ fn review_containment(provider: &str) -> RuntimeResult<(&'static str, serde_json
             serde_json::json!({
                 "extraArgs": {
                     "tools": "Read,Glob,Grep",
+                    // No personal instructions, plugins or helpers of the user.
+                    "safe-mode": null,
                     "strict-mcp-config": null,
                     // Personal hooks and a silent change of model stay out.
                     "settings": "{\"disableAllHooks\":true,\"switchModelsOnFlag\":false}",
@@ -308,16 +310,27 @@ fn review_containment(provider: &str) -> RuntimeResult<(&'static str, serde_json
             }),
         )),
         // The last matching rule wins and keys are written in alphabetical
-        // order, so `*` is read first and the four reading tools after it.
+        // order, so `*` is read first. Every other tool is named too, because
+        // the user's own settings may allow it by name. `edit` covers every
+        // tool that writes a file.
         "opencode" => Ok((
             "build",
             serde_json::json!({ "permission": {
                 "*": "deny",
+                "bash": "deny",
+                "edit": "deny",
                 "external_directory": "deny",
                 "glob": "allow",
                 "grep": "allow",
                 "list": "allow",
+                "lsp": "deny",
+                "question": "deny",
                 "read": "allow",
+                "skill": "deny",
+                "task": "deny",
+                "todowrite": "deny",
+                "webfetch": "deny",
+                "websearch": "deny",
             }}),
         )),
         _ => Err(RuntimeError::PermissionModeUnsupported {
@@ -2591,7 +2604,9 @@ mod tests {
         }
         let claude = create("claude").unwrap().message["config"]["providerOptions"].clone();
         assert_eq!(claude["extraArgs"]["tools"], "Read,Glob,Grep");
-        assert!(claude["extraArgs"].get("strict-mcp-config").is_some());
+        for switch in ["strict-mcp-config", "safe-mode"] {
+            assert!(claude["extraArgs"].get(switch).is_some(), "{switch}");
+        }
         assert_eq!(
             claude["extraArgs"]["settings"],
             r#"{"disableAllHooks":true,"switchModelsOnFlag":false}"#
@@ -2606,7 +2621,9 @@ mod tests {
             .map(|(tool, _)| tool.as_str())
             .collect();
         assert_eq!(allowed, ["glob", "grep", "list", "read"]);
-        assert_eq!(open["*"], "deny");
+        for tool in ["*", "bash", "edit", "task", "webfetch"] {
+            assert_eq!(open[tool], "deny", "{tool}");
+        }
         for provider in ["codex", "cursor", "pi"] {
             assert!(create(provider).is_err(), "{provider}");
         }

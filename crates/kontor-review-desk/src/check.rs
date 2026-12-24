@@ -170,13 +170,17 @@ fn specialist_prompt(who: Specialist, questions: &[Question]) -> String {
     let asked = if questions.is_empty() {
         "You were called because of what this change touches. Nobody asked you anything, so leave `answers` empty.".to_owned()
     } else {
+        // One line each, so a question cannot look like a new assignment.
+        let line = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
         let list: String = (1..)
             .zip(questions)
             .map(|(n, q)| {
                 let fear = if q.harm == Harm::Leak { "leak" } else { "data" };
                 format!(
                     "{n}. {} (line {}), feared harm `{fear}`: {}\n",
-                    q.file, q.line, q.question
+                    line(&q.file),
+                    q.line,
+                    line(&q.question)
                 )
             })
             .collect();
@@ -198,7 +202,7 @@ mod tests {
         let question = Question {
             file: "a.sql".to_owned(),
             line: 7,
-            question: "Does it lock?".to_owned(),
+            question: "Does it\n\nlock?".to_owned(),
             harm: Harm::Data,
             ask: Specialist::Database,
         };

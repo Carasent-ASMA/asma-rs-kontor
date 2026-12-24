@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 
 use crate::report::{Mark, Outcome};
-use crate::room::PullRequest;
+use crate::room::{PullRequest, quoted};
 
 /// The name of the desk's mark, and how it knows its own posts.
 const NAME: &str = "kontor-pr-desk";
@@ -20,8 +20,8 @@ const NAME: &str = "kontor-pr-desk";
 const QUIET_DAYS: i64 = 14;
 /// Ends the text of a mark that is tried again by itself.
 pub const AGAIN: &str = "Tried again in an hour.";
-/// The most earlier discussion a reviewer is given.
-const MOST_TALK: usize = 40_000;
+/// The most a reviewer is given of the desk's last post, and of the answers.
+const MOST_TALK: usize = 30_000;
 
 const FIELDS: &str = r#"number title body state isDraft baseRefOid headRefOid author{__typename}
  commits(last:1){nodes{commit{committedDate status{context(name:"kontor-pr-desk"){state description createdAt}}}}}
@@ -184,18 +184,23 @@ impl Open {
     #[must_use]
     pub fn earlier(&self) -> Option<String> {
         let first = self.posts.iter().rposition(Post::by_desk)?;
-        let talk: Vec<String> = self.posts[first..]
-            .iter()
-            .map(|post| {
-                let who = if post.by_desk() {
-                    "this desk"
-                } else {
-                    &post.by
-                };
-                format!("### Written by {who} at {}\n\n{}", post.at, post.body)
-            })
-            .collect();
-        Some(talk.join("\n\n").chars().take(MOST_TALK).collect())
+        let mut talk = self.posts[first..].iter().map(|post| {
+            let who = if post.by_desk() {
+                "this desk"
+            } else {
+                &post.by
+            };
+            format!(
+                "### Written by {who} at {}\n\n{}\n",
+                post.at,
+                quoted(&post.body)
+            )
+        });
+        // When it is too long, the newest answers count.
+        let own: String = talk.next()?.chars().take(MOST_TALK).collect();
+        let answers: Vec<char> = talk.collect::<String>().chars().collect();
+        let newest = &answers[answers.len().saturating_sub(MOST_TALK)..];
+        Some(own + &newest.iter().collect::<String>())
     }
 }
 
@@ -314,43 +319,74 @@ fn plain(text: &str) -> String {
         .replace("![", "!\u{200b}[")
 }
 
+fn fold(indent: &str, title: &str, entries: &[String]) -> String {
+    let (many, all) = (entries.len(), entries.concat());
+    format!("{indent}<details><summary>{title} ({many})</summary>\n\n{all}\n{indent}</details>\n")
+}
+
+/// What several reviewers say about one line becomes one entry: the first text,
+/// and the others folded below it.
+fn entries<'a>(found: impl Iterator<Item = (&'a str, u32, String)>) -> Vec<String> {
+    let mut places: Vec<(&str, u32, Vec<String>)> = Vec::new();
+    for (file, line, text) in found {
+        match places.iter_mut().find(|p| p.0 == file && p.1 == line) {
+            Some(place) => place.2.push(format!("  - {text}\n")),
+            None => {
+                let first = format!("- `{}:{line}` {text}\n", plain(file).replace('`', "'"));
+                places.push((file, line, vec![first]));
+            }
+        }
+    }
+    let one = |(_, _, texts): (&str, u32, Vec<String>)| match texts.as_slice() {
+        [first, more @ ..] if !more.is_empty() => {
+            format!("{first}{}", fold("  ", "More about this line", more))
+        }
+        _ => texts.concat(),
+    };
+    places.into_iter().map(one).collect()
+}
+
 /// The post for one result. `None` when there is nothing to say.
 #[must_use]
 pub fn post(outcome: &Outcome, head: &str) -> Option<String> {
     let (word, title) = match &outcome.mark {
-        Mark::Passed if outcome.doubts() => ("passed", "Nothing proven, one doubt open".to_owned()),
+        Mark::Passed if outcome.doubts() => ("passed", "Nothing proven, doubts open".to_owned()),
         Mark::Passed => ("passed", "Passed".to_owned()),
         Mark::ChangesNeeded => ("changes", "Changes needed".to_owned()),
         Mark::NotReviewed(reason) => ("none", format!("Not reviewed ({})", plain(reason))),
     };
-    let place = |file: &str, line: u32| format!("`{}:{line}`", file.replace('`', "'"));
-    let list = |title: &str, entries: Vec<String>| {
-        if entries.is_empty() {
-            return String::new();
-        }
-        let lines: String = entries.iter().map(|e| format!("- {e}\n")).collect();
-        format!("\n**{title}**\n\n{lines}")
+    let blocking = entries(outcome.blocking.iter().map(|(_, f)| {
+        let text = format!("{}\n  {}", plain(&f.problem), plain(&f.failure));
+        (f.file.as_str(), f.line, text)
+    }));
+    let questions = |grave: bool| {
+        let some = outcome.open_questions.iter();
+        let some = some.filter(|q| q.harm.is_grave() == grave);
+        entries(some.map(|q| (q.file.as_str(), q.line, plain(&q.question))))
     };
-    let blocking = outcome.blocking.iter().map(|(_, f)| {
-        let (problem, failure) = (plain(&f.problem), plain(&f.failure));
-        format!("{} {problem}\n  {failure}", place(&f.file, f.line))
-    });
-    let questions = outcome
-        .open_questions
-        .iter()
-        .map(|q| format!("{} {}", place(&q.file, q.line), plain(&q.question)));
-    let suggestions = outcome
-        .suggestions
-        .iter()
-        .map(|(_, s)| format!("{} {}", place(&s.file, s.line), plain(&s.text)));
-    let left_out = outcome.left_out.iter().map(|who| who.seat().to_owned());
-    let found = [
-        list("Fix before merge", blocking.collect()),
-        list("Open questions", questions.collect()),
-        list("Suggestions", suggestions.collect()),
-        list("Specialists not asked, too many needed", left_out.collect()),
+    let suggestions = outcome.suggestions.iter();
+    let suggestions = suggestions.map(|(_, s)| (s.file.as_str(), s.line, plain(&s.text)));
+    let left_out: Vec<_> = outcome.left_out.iter().map(|who| who.seat()).collect();
+    let open = |title: &str, entries: &[String]| match entries {
+        [] => String::new(),
+        _ => format!("\n**{title}**\n\n{}", entries.concat()),
+    };
+    // Only what can matter for the merge is seen at once.
+    let folded = |title: &str, entries: &[String]| match entries {
+        [] => String::new(),
+        _ => format!("\n{}", fold("", title, entries)),
+    };
+    let mut found = [
+        open("Fix before merge", &blocking),
+        open("Open questions about leaks or lost data", &questions(true)),
+        folded("Other questions", &questions(false)),
+        folded("Suggestions", &entries(suggestions)),
     ]
     .concat();
+    if !left_out.is_empty() {
+        let seats = left_out.join(", ");
+        found += &format!("\nNot asked, because too many specialists were needed: {seats}\n");
+    }
     if found.is_empty() {
         return None;
     }
@@ -453,7 +489,7 @@ mod tests {
         result.blocking.push((
             "REV A".to_owned(),
             Finding {
-                file: "a.ts".to_owned(),
+                file: "a.ts\n\n![y](https://example.com)".to_owned(),
                 line: 3,
                 problem: "Tell @everyone <img src=x> ![x](https://example.com)".to_owned(),
                 failure: "/desk review".to_owned(),
@@ -469,15 +505,24 @@ mod tests {
             ask: Specialist::Security,
         });
         let text = post(&result, "h").unwrap();
-        assert!(!text.contains("@everyone") && !text.contains("<img") && !text.contains("![x]"));
-        assert!(text.contains("`a.ts:3`") && text.contains("Who may read it?"));
+        assert!(!text.contains("@everyone") && !text.contains("<img") && !text.contains("!["));
+        assert!(text.contains("- `a.ts !") && text.contains("Who may read it?"));
+
+        // The same line twice is one entry, and lesser matters are folded.
+        let mut long = result.clone();
+        long.blocking
+            .push(("REV SEC".to_owned(), long.blocking[0].1.clone()));
+        long.open_questions[0].harm = Harm::UserError;
+        let long = post(&long, "h").unwrap();
+        assert_eq!(long.matches("- `a.ts").count(), 1);
+        assert!(long.contains("More about this line (1)") && long.contains("Other questions (1)"));
 
         // An open question about a leak never stands under the word Passed.
         let mut doubt = result.clone();
         doubt.mark = Mark::Passed;
         doubt.blocking.clear();
         let doubt = post(&doubt, "h").unwrap();
-        assert!(doubt.contains("one doubt open") && !doubt.contains("Passed"));
+        assert!(doubt.contains("doubts open") && !doubt.contains("Passed"));
 
         // The desk stopped between the post and the mark, or GitHub refused the
         // mark. Neither leads to a second post.
@@ -485,7 +530,11 @@ mod tests {
         for state in ["PENDING", "ERROR"] {
             let found = node(mark(state, AGAIN, NOW), posts.clone());
             assert_eq!(found.posted(), Some(Mark::ChangesNeeded));
-            assert!(found.earlier().unwrap().contains("this desk"));
+            // Nobody can write in the name of the desk.
+            let earlier = found.earlier().unwrap();
+            assert!(
+                earlier.starts_with("### Written by this desk") && earlier.contains("\n> - `a.ts")
+            );
         }
         // Not when it was for another commit, or somebody asked again since.
         let other = post(&result, "other").unwrap();
