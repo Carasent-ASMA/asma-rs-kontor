@@ -10,10 +10,11 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Upgrade notes
 
 - The `project.cli` block accepts an optional `alias` for `kontor shell-init`.
-  The alias must match `^[a-z][a-z0-9-]{0,31}$` and must not be `kontor`. An
-  older daemon ignores the setting, and an older `kontor` has no `shell-init`;
-  without the setting or a selected folder, completion is still emitted without
-  an alias.
+  The alias must match `^[a-z][a-z0-9-]{0,31}$` and must not be `kontor`, and it
+  exists only in interactive shells; scripts and `-c` invocations leave any
+  program with that name alone. An older daemon ignores the setting, and an
+  older `kontor` has no `shell-init`; without the setting or a selected folder,
+  completion is still emitted without an alias.
 - **Install and upgrade the Paseo plugin with `apps/paseo-plugin/scripts/install.mjs
   --config-dir "$CONFIG" --paseo-project <id>`.** It plans and validates first,
   installs through `paseo plugin install`, then seeds, activates and binds the
@@ -68,7 +69,9 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - `kontor shell-init --shell zsh|fish` prints plain shell setup for dynamic
   completion driven by the installed binary, plus a guarded alias function and
-  completion when the selected configuration sets `project.cli.alias`. Loading
+  completion when the selected configuration sets `project.cli.alias`. The alias
+  exists only in interactive shells; scripts and `-c` invocations keep any
+  program of that name, and `kontor` completion remains in every shell. Loading
   the output again is silent and refreshes the generated alias; zsh runs
   `compinit` itself only when `compdef` is missing. It needs no daemon,
   credential or state root, and MCP neither lists nor runs it.

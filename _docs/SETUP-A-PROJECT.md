@@ -723,7 +723,9 @@ workflow: kontor
 the installed binary for candidates each time, so commands and options follow
 the binary without a second list. Add one line to the shell startup file:
 
-- zsh (`~/.zshrc`; the line starts completion itself when `compdef` is missing):
+- zsh (`~/.zshrc`; put the line at the end of the shell file, after any
+  `compinit`, because a later `compinit` removes the completion without a
+  message; the line starts completion itself when `compdef` is missing):
 
   ```sh
   source <(kontor shell-init --shell zsh)
@@ -744,8 +746,11 @@ prints no shell code and exits nonzero. The zsh output runs `autoload -Uz
 compinit && compinit -i` only when `compdef` is missing and does not
 reinitialize an existing completion setup. Loading the output again refreshes
 the generated alias silently. A function or alias defined by the user is left
-unchanged with a warning on standard error. An older daemon ignores the setting,
-and an older `kontor` has no `shell-init`.
+unchanged with a warning on standard error. The alias function and its warning
+exist only in interactive shells: scripts and `-c` invocations keep running any
+program with that name, and the zsh line is safe in `.zshenv`. Completion of
+`kontor` itself remains registered in every shell. An older daemon ignores the
+setting, and an older `kontor` has no `shell-init`.
 
 ## Pack source
 

@@ -15,6 +15,8 @@ mod commands;
 mod local;
 mod output;
 
+pub(crate) const KONTOR_COMPLETE: &str = "KONTOR_COMPLETE";
+
 use clap_complete::CompleteEnv;
 use kontor_mcp::{CallerTier, LocalOperation, connect};
 use output::ExitClass;
@@ -22,8 +24,11 @@ use output::ExitClass;
 fn main() -> std::process::ExitCode {
     // A completion request is the shell asking the installed command list.
     // Handle it before building a runtime, parsing arguments or touching any
-    // local or realm state.
-    CompleteEnv::with_factory(commands::build).complete();
+    // local or realm state. Only Kontor's own variable selects completion, so
+    // another program's COMPLETE variable cannot replace a normal command.
+    CompleteEnv::with_factory(commands::build)
+        .var(KONTOR_COMPLETE)
+        .complete();
 
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()

@@ -1,10 +1,12 @@
 //! Local shell setup, completion parity and real shell completion checks.
 
+use std::ffi::OsString;
 use std::fs;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use kontor_mcp::{ArgType, REGISTRY};
+use kontor_mcp::{ArgType, CallerTier, REGISTRY};
 use tempfile::TempDir;
 
 fn binary() -> &'static str {
@@ -13,8 +15,45 @@ fn binary() -> &'static str {
 
 fn command() -> Command {
     let mut cmd = Command::new(binary());
-    cmd.env_remove("KONTOR_CONFIG_DIR").env_remove("COMPLETE");
+    cmd.env_remove("KONTOR_CONFIG_DIR")
+        .env_remove("KONTOR_COMPLETE")
+        .env_remove("COMPLETE");
     cmd
+}
+
+fn tier_values() -> Vec<String> {
+    CallerTier::ALL
+        .iter()
+        .map(|tier| tier.as_str().to_owned())
+        .collect()
+}
+
+fn first_bool_option() -> (String, String) {
+    for tool in REGISTRY {
+        for argument in tool.args {
+            if matches!(argument.ty, ArgType::Bool) {
+                return (tool_command(tool.name), flag_name(argument.name));
+            }
+        }
+    }
+    panic!("the registry declares a boolean argument")
+}
+
+fn write_executable(path: &Path, content: &str) {
+    fs::write(path, content).unwrap();
+    let mut permissions = fs::metadata(path).unwrap().permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(path, permissions).unwrap();
+}
+
+fn path_with_first(directory: &Path) -> OsString {
+    let mut paths = vec![directory.to_path_buf()];
+    paths.extend(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    ));
+    paths.push(PathBuf::from("/usr/bin"));
+    paths.push(PathBuf::from("/bin"));
+    std::env::join_paths(paths).unwrap()
 }
 
 fn config_with_cli(cli: &str) -> TempDir {
@@ -71,7 +110,7 @@ fn shell_init(shell: &str, flag: Option<&Path>, env: Option<&Path>) -> Output {
 
 fn complete(shell: &str, words: &[&str]) -> Vec<String> {
     let mut cmd = command();
-    cmd.env("COMPLETE", shell);
+    cmd.env("KONTOR_COMPLETE", shell);
     if shell == "zsh" {
         cmd.env("_CLAP_COMPLETE_INDEX", (words.len() - 1).to_string());
         cmd.env("_CLAP_IFS", "\n");
@@ -120,9 +159,11 @@ fn shell_init_prints_plain_code_and_refuses_bad_setup_without_stdout() {
         if shell == "zsh" {
             assert!(code.starts_with("if ! (( $+functions[compdef] )); then\n"));
             assert!(code.contains("autoload -Uz compinit && compinit -i"));
+            assert!(code.contains("KONTOR_COMPLETE=\"zsh\""));
             assert!(code.contains("_clap_dynamic_completer_kontor"));
             assert!(code.contains("compdef _clap_dynamic_completer_kontor kontor"));
         } else {
+            assert!(code.contains("KONTOR_COMPLETE=fish"));
             assert!(code.contains("complete --keep-order --exclusive --command kontor"));
         }
         assert!(code.contains(binary()));
@@ -148,9 +189,11 @@ fn shell_init_prints_plain_code_and_refuses_bad_setup_without_stdout() {
         assert!(code.contains("already defined"));
         assert!(code.contains(": kontor-shell-init-alias"));
         if shell == "zsh" {
+            assert!(code.contains("if [[ -o interactive ]]; then"));
             assert!(code.contains("compdef _clap_dynamic_completer_kontor example-cli"));
             assert!(code.contains("command kontor \"$@\""));
         } else {
+            assert!(code.contains("if status is-interactive"));
             assert!(code.contains("complete --keep-order --exclusive --command example-cli"));
             assert!(code.contains("command kontor $argv"));
         }
@@ -290,7 +333,36 @@ fn unknown_project_cli_keys_do_not_change_shell_init_output() {
 }
 
 #[test]
-fn completion_walks_every_registry_command_option_and_enum_in_both_shells() {
+fn leftover_complete_variable_does_not_replace_a_normal_command() {
+    let baseline = command().arg("--version").output().unwrap();
+    assert!(baseline.status.success(), "{baseline:?}");
+    assert!(!baseline.stdout.is_empty());
+
+    for value in ["zsh", "bash", "1"] {
+        let output = command()
+            .env("COMPLETE", value)
+            .arg("--version")
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            baseline.status.code(),
+            "COMPLETE={value} changed the exit code"
+        );
+        assert_eq!(
+            output.stdout, baseline.stdout,
+            "COMPLETE={value} changed stdout"
+        );
+        assert_eq!(
+            output.stderr, baseline.stderr,
+            "COMPLETE={value} changed stderr"
+        );
+    }
+}
+
+#[test]
+fn completion_walks_every_closed_value_option_including_bools_and_global_tier_in_both_shells() {
+    let tiers = tier_values();
     for shell in ["zsh", "fish"] {
         let root_options = complete(shell, &["kontor", "--"]);
         for option in [
@@ -303,6 +375,13 @@ fn completion_walks_every_registry_command_option_and_enum_in_both_shells() {
             assert!(
                 root_options.iter().any(|candidate| candidate == option),
                 "{shell}: missing root option {option}"
+            );
+        }
+        let root_tiers = complete(shell, &["kontor", "--tier", ""]);
+        for value in &tiers {
+            assert!(
+                root_tiers.iter().any(|candidate| candidate == value),
+                "{shell}: --tier missing value {value}"
             );
         }
         let commands = complete(shell, &["kontor", ""]);
@@ -319,9 +398,14 @@ fn completion_walks_every_registry_command_option_and_enum_in_both_shells() {
                     options.iter().any(|candidate| candidate == &flag),
                     "{shell}: {command} missing option {flag}"
                 );
-                if let ArgType::Enum(values) = argument.ty {
+                let expected: Vec<&str> = match argument.ty {
+                    ArgType::Enum(values) => values.to_vec(),
+                    ArgType::Bool => vec!["true", "false"],
+                    _ => Vec::new(),
+                };
+                if !expected.is_empty() {
                     let values_found = complete(shell, &["kontor", &command, &flag, ""]);
-                    for value in values {
+                    for value in expected {
                         assert!(
                             values_found.iter().any(|candidate| candidate == value),
                             "{shell}: {command} {flag} missing value {value}"
@@ -333,6 +417,13 @@ fn completion_walks_every_registry_command_option_and_enum_in_both_shells() {
                 assert!(
                     options.iter().any(|candidate| candidate == global),
                     "{shell}: {command} missing global option {global}"
+                );
+            }
+            let command_tiers = complete(shell, &["kontor", &command, "--tier", ""]);
+            for value in &tiers {
+                assert!(
+                    command_tiers.iter().any(|candidate| candidate == value),
+                    "{shell}: {command} --tier missing value {value}"
                 );
             }
         }
@@ -366,18 +457,24 @@ fn write_init(shell: &str, folder: &Path, root: &Path) -> PathBuf {
     path
 }
 
+fn run_shell(shell: &Path, script: &str, interactive: bool) -> Output {
+    let mut command = Command::new(shell);
+    let is_zsh = shell.file_name().and_then(|name| name.to_str()) == Some("zsh");
+    match (is_zsh, interactive) {
+        (true, false) => command.args(["-f", "-c", script]),
+        (true, true) => command.args(["-f", "-i", "-c", script]),
+        (false, false) => command.args(["--no-config", "-c", script]),
+        (false, true) => command.args(["--no-config", "-i", "-c", script]),
+    };
+    command.output().unwrap()
+}
+
 fn run_script(shell: &Path, script: &str) -> Output {
-    if shell.file_name().and_then(|name| name.to_str()) == Some("zsh") {
-        Command::new(shell)
-            .args(["-f", "-c", script])
-            .output()
-            .unwrap()
-    } else {
-        Command::new(shell)
-            .args(["--no-config", "-c", script])
-            .output()
-            .unwrap()
-    }
+    run_shell(shell, script, false)
+}
+
+fn run_interactive(shell: &Path, script: &str) -> Output {
+    run_shell(shell, script, true)
 }
 
 fn run_zsh_with_home(zsh: &Path, script: &str, home: &Path) -> Output {
@@ -398,11 +495,12 @@ fn real_fish_process_completes_command_option_alias_and_values() {
     let folder = config_yaml(Some("demo"), None);
     let temp = tempfile::tempdir().unwrap();
     let init = write_init("fish", folder.path(), temp.path());
+    let (bool_command, bool_flag) = first_bool_option();
     let script = format!(
-        "source '{}'; echo ===COMMAND===; complete -C 'kontor shell-'; echo ===OPTION===; complete -C 'kontor shell-init --'; echo ===ALIAS===; complete -C 'demo shell-'; echo ===VALUE===; complete -C 'kontor shell-init --shell '",
+        "source '{}'; echo ===COMMAND===; complete -C 'kontor shell-'; echo ===OPTION===; complete -C 'kontor shell-init --'; echo ===ALIAS===; complete -C 'demo shell-'; echo ===VALUE===; complete -C 'kontor shell-init --shell '; echo ===TIER===; complete -C 'kontor --tier '; echo ===BOOL===; complete -C 'kontor {bool_command} --{bool_flag} '",
         init.display()
     );
-    let output = run_script(&fish, &script);
+    let output = run_interactive(&fish, &script);
     assert!(output.status.success(), "{output:?}");
     assert!(output.stderr.is_empty(), "{output:?}");
     let text = String::from_utf8(output.stdout).unwrap();
@@ -425,6 +523,13 @@ fn real_fish_process_completes_command_option_alias_and_values() {
     let values = section("===VALUE===");
     assert!(values.contains("zsh"), "{values}");
     assert!(values.contains("fish"), "{values}");
+    let tiers = section("===TIER===");
+    for tier in tier_values() {
+        assert!(tiers.contains(&tier), "{tiers} missing {tier}");
+    }
+    let bools = section("===BOOL===");
+    assert!(bools.contains("true"), "{bools}");
+    assert!(bools.contains("false"), "{bools}");
 }
 
 #[test]
@@ -437,6 +542,7 @@ fn real_zsh_process_completes_command_option_alias_and_values() {
     let temp = tempfile::tempdir().unwrap();
     let init = write_init("zsh", folder.path(), temp.path());
     let dump = temp.path().join("zcompdump");
+    let (bool_command, bool_flag) = first_bool_option();
     let script = format!(
         "autoload -Uz compinit\ncompinit -u -d '{}'\nsource '{}'\n\
          _describe() {{ local _name=\"$3\"; local -a _a; _a=(\"${{(@P)_name}}\"); print -rl -- \"${{_a[@]}}\"; }}\n\
@@ -445,11 +551,13 @@ fn real_zsh_process_completes_command_option_alias_and_values() {
          print -r -- '===OPTION==='; _complete kontor shell-init --\n\
          print -r -- '===ALIAS==='; _complete demo shell-\n\
          print -r -- '===VALUE==='; _complete kontor shell-init --shell ''\n\
+         print -r -- '===TIER==='; _complete kontor --tier ''\n\
+         print -r -- '===BOOL==='; _complete kontor '{bool_command}' --'{bool_flag}' ''\n\
          print -r -- '===MAP==='; print -r -- \"$_comps[demo]|$_comps[kontor]\"",
         dump.display(),
         init.display()
     );
-    let output = run_script(&zsh, &script);
+    let output = run_interactive(&zsh, &script);
     assert!(output.status.success(), "{output:?}");
     assert!(output.stderr.is_empty(), "{output:?}");
     let text = String::from_utf8(output.stdout).unwrap();
@@ -472,6 +580,13 @@ fn real_zsh_process_completes_command_option_alias_and_values() {
     let values = section("===VALUE===");
     assert!(values.contains("zsh"), "{values}");
     assert!(values.contains("fish"), "{values}");
+    let tiers = section("===TIER===");
+    for tier in tier_values() {
+        assert!(tiers.contains(&tier), "{tiers} missing {tier}");
+    }
+    let bools = section("===BOOL===");
+    assert!(bools.contains("true"), "{bools}");
+    assert!(bools.contains("false"), "{bools}");
     let map = section("===MAP===").trim().to_owned();
     let (demo, kontor) = map.split_once('|').unwrap();
     assert_eq!(demo, kontor, "{map}");
@@ -496,7 +611,7 @@ fn second_load_is_silent_and_refreshes_own_alias_in_real_shells() {
             init.display(),
             init.display()
         );
-        let output = run_script(&zsh, &script);
+        let output = run_interactive(&zsh, &script);
         assert!(output.status.success(), "{output:?}");
         assert!(
             output.stderr.is_empty(),
@@ -525,7 +640,7 @@ fn second_load_is_silent_and_refreshes_own_alias_in_real_shells() {
             init.display(),
             init.display()
         );
-        let output = run_script(&fish, &script);
+        let output = run_interactive(&fish, &script);
         assert!(output.status.success(), "{output:?}");
         assert!(
             output.stderr.is_empty(),
@@ -565,8 +680,7 @@ fn real_zsh_process_without_compinit_starts_completion_and_stays_quiet() {
          print -r -- \"===COMPDEF===${{+functions[compdef]}}\"\n\
          _describe() {{ local _name=\"$3\"; local -a _a; _a=(\"${{(@P)_name}}\"); print -rl -- \"${{_a[@]}}\"; }}\n\
          _complete() {{ local _cmd=\"$1\"; shift; local _fn=\"${{_comps[$_cmd]}}\"; [[ -n $_fn ]] || return 1; words=(\"$_cmd\" \"$@\"); CURRENT=${{#words}}; $_fn }}\n\
-         print -r -- '===COMMAND==='; _complete kontor shell-\n\
-         print -r -- '===ALIAS==='; _complete demo shell-\n",
+         print -r -- '===COMMAND==='; _complete kontor shell-\n",
         init.display()
     );
     let output = run_zsh_with_home(&zsh, &script, &home);
@@ -586,14 +700,6 @@ fn real_zsh_process_without_compinit_starts_completion_and_stays_quiet() {
         .next()
         .unwrap();
     assert!(command.contains("shell-init"), "{command}");
-    let alias = stdout
-        .split("===ALIAS===")
-        .nth(1)
-        .unwrap()
-        .split("===")
-        .next()
-        .unwrap();
-    assert!(alias.contains("shell-init"), "{alias}");
 
     let existing = format!(
         "function compdef {{ :; }}\nfunction compinit {{ print -r -- COMPINIT_CALLED }}\n\
@@ -632,7 +738,7 @@ fn existing_user_functions_and_aliases_are_left_unchanged() {
                 setup,
                 init.display()
             );
-            let output = run_script(&zsh, &script);
+            let output = run_interactive(&zsh, &script);
             assert!(output.status.success(), "{output:?}");
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(stderr.contains("already defined"), "{stderr}");
@@ -641,6 +747,22 @@ fn existing_user_functions_and_aliases_are_left_unchanged() {
             assert!(!stdout.contains("command kontor"), "{setup}: {stdout}");
             assert!(stdout.contains("===COMP===\nnone"), "{setup}: {stdout}");
         }
+        let script = format!(
+            "autoload -Uz compinit\ncompinit -u -d '{}'\nfunction demo {{ print USER_DEMO }}\nsource '{}'\n\
+             print -r -- '===RUN==='; demo",
+            dump.display(),
+            init.display()
+        );
+        let output = run_script(&zsh, &script);
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            output.stderr.is_empty(),
+            "non-interactive zsh warned about a user function: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(stdout.contains("===RUN===\nUSER_DEMO"), "{stdout}");
+        assert!(!stdout.contains("command kontor"), "{stdout}");
     } else {
         eprintln!("SKIPPED: zsh is not installed; real zsh alias guard was not run");
     }
@@ -652,7 +774,7 @@ fn existing_user_functions_and_aliases_are_left_unchanged() {
                 "{setup}; source '{}'; echo ===DEF===; functions demo; echo ===COMP===; complete -C 'demo shell-'",
                 init.display()
             );
-            let output = run_script(&fish, &script);
+            let output = run_interactive(&fish, &script);
             assert!(output.status.success(), "{output:?}");
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(stderr.contains("already defined"), "{stderr}");
@@ -662,7 +784,239 @@ fn existing_user_functions_and_aliases_are_left_unchanged() {
             let after = stdout.split("===COMP===").nth(1).unwrap();
             assert!(!after.contains("shell-init"), "{setup}: {after}");
         }
+        let script = format!(
+            "function demo; echo USER_DEMO; end; source '{}'; echo ===RUN===; demo",
+            init.display()
+        );
+        let output = run_script(&fish, &script);
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            output.stderr.is_empty(),
+            "non-interactive fish warned about a user function: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(stdout.contains("===RUN===\nUSER_DEMO"), "{stdout}");
+        assert!(!stdout.contains("command kontor"), "{stdout}");
     } else {
         eprintln!("SKIPPED: fish is not installed; real fish alias guard was not run");
+    }
+}
+
+#[test]
+fn real_shells_keep_real_program_named_like_alias_in_scripts_and_c() {
+    let folder = config_yaml(Some("demo"), None);
+    let temp = tempfile::tempdir().unwrap();
+    let bin = temp.path().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    write_executable(&bin.join("demo"), "#!/bin/sh\necho REAL_DEMO \"$@\"\n");
+    symlink(binary(), bin.join("kontor")).unwrap();
+    let expected_kontor = format!("kontor {}", env!("CARGO_PKG_VERSION"));
+    let home = temp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let path = path_with_first(&bin);
+
+    if let Some(zsh) = shell_path("zsh") {
+        let init = write_init("zsh", folder.path(), temp.path());
+        let zdot = temp.path().join("zdot");
+        fs::create_dir_all(&zdot).unwrap();
+        fs::write(
+            zdot.join(".zshenv"),
+            format!("source '{}'\n", init.display()),
+        )
+        .unwrap();
+        let script_path = temp.path().join("probe.zsh");
+        fs::write(&script_path, "demo --version\n").unwrap();
+        let zsh_command = |interactive: bool| {
+            let mut cmd = Command::new(&zsh);
+            cmd.arg("-d");
+            if interactive {
+                cmd.arg("-i");
+            }
+            cmd.env("HOME", &home)
+                .env("ZDOTDIR", &zdot)
+                .env("PATH", &path)
+                .env_remove("KONTOR_CONFIG_DIR");
+            cmd
+        };
+
+        let script_out = zsh_command(false).arg(&script_path).output().unwrap();
+        assert!(script_out.status.success(), "{script_out:?}");
+        assert!(
+            script_out.stderr.is_empty(),
+            "zsh script wrote stderr: {}",
+            String::from_utf8_lossy(&script_out.stderr)
+        );
+        let script_stdout = String::from_utf8(script_out.stdout).unwrap();
+        assert!(
+            script_stdout.contains("REAL_DEMO --version"),
+            "{script_stdout}"
+        );
+        assert!(!script_stdout.contains(&expected_kontor), "{script_stdout}");
+
+        let c_out = zsh_command(false)
+            .args(["-c", "demo --version"])
+            .output()
+            .unwrap();
+        assert!(c_out.status.success(), "{c_out:?}");
+        assert!(
+            c_out.stderr.is_empty(),
+            "zsh -c wrote stderr: {}",
+            String::from_utf8_lossy(&c_out.stderr)
+        );
+        let c_stdout = String::from_utf8(c_out.stdout).unwrap();
+        assert!(c_stdout.contains("REAL_DEMO --version"), "{c_stdout}");
+        assert!(!c_stdout.contains(&expected_kontor), "{c_stdout}");
+
+        let interactive_out = zsh_command(true)
+            .args(["-c", "demo --version"])
+            .output()
+            .unwrap();
+        assert!(interactive_out.status.success(), "{interactive_out:?}");
+        assert!(
+            interactive_out.stderr.is_empty(),
+            "interactive zsh wrote stderr: {}",
+            String::from_utf8_lossy(&interactive_out.stderr)
+        );
+        let interactive_stdout = String::from_utf8(interactive_out.stdout).unwrap();
+        assert!(
+            interactive_stdout.contains(&expected_kontor),
+            "{interactive_stdout}"
+        );
+        assert!(
+            !interactive_stdout.contains("REAL_DEMO"),
+            "{interactive_stdout}"
+        );
+    } else {
+        eprintln!("SKIPPED: zsh is not installed; real zsh script/alias test was not run");
+    }
+
+    if let Some(fish) = shell_path("fish") {
+        let init = write_init("fish", folder.path(), temp.path());
+        let xdg = temp.path().join("xdg");
+        fs::create_dir_all(xdg.join("fish")).unwrap();
+        fs::write(
+            xdg.join("fish/config.fish"),
+            format!("source '{}'\n", init.display()),
+        )
+        .unwrap();
+        let script_path = temp.path().join("probe.fish");
+        fs::write(&script_path, "demo --version\n").unwrap();
+        let fish_command = || {
+            let mut cmd = Command::new(&fish);
+            cmd.env("HOME", &home)
+                .env("XDG_CONFIG_HOME", &xdg)
+                .env("PATH", &path)
+                .env_remove("KONTOR_CONFIG_DIR");
+            cmd
+        };
+
+        let script_out = fish_command().arg(&script_path).output().unwrap();
+        assert!(script_out.status.success(), "{script_out:?}");
+        assert!(
+            script_out.stderr.is_empty(),
+            "fish script wrote stderr: {}",
+            String::from_utf8_lossy(&script_out.stderr)
+        );
+        let script_stdout = String::from_utf8(script_out.stdout).unwrap();
+        assert!(
+            script_stdout.contains("REAL_DEMO --version"),
+            "{script_stdout}"
+        );
+        assert!(!script_stdout.contains(&expected_kontor), "{script_stdout}");
+
+        let c_out = fish_command()
+            .args(["-c", "demo --version"])
+            .output()
+            .unwrap();
+        assert!(c_out.status.success(), "{c_out:?}");
+        assert!(
+            c_out.stderr.is_empty(),
+            "fish -c wrote stderr: {}",
+            String::from_utf8_lossy(&c_out.stderr)
+        );
+        let c_stdout = String::from_utf8(c_out.stdout).unwrap();
+        assert!(c_stdout.contains("REAL_DEMO --version"), "{c_stdout}");
+        assert!(!c_stdout.contains(&expected_kontor), "{c_stdout}");
+
+        let interactive_out = fish_command()
+            .args(["-i", "-c", "demo --version"])
+            .output()
+            .unwrap();
+        assert!(interactive_out.status.success(), "{interactive_out:?}");
+        assert!(
+            interactive_out.stderr.is_empty(),
+            "interactive fish wrote stderr: {}",
+            String::from_utf8_lossy(&interactive_out.stderr)
+        );
+        let interactive_stdout = String::from_utf8(interactive_out.stdout).unwrap();
+        assert!(
+            interactive_stdout.contains(&expected_kontor),
+            "{interactive_stdout}"
+        );
+        assert!(
+            !interactive_stdout.contains("REAL_DEMO"),
+            "{interactive_stdout}"
+        );
+    } else {
+        eprintln!("SKIPPED: fish is not installed; real fish script/alias test was not run");
+    }
+}
+
+#[test]
+fn alias_forwards_arguments_and_returns_program_exit_code_in_real_shells() {
+    let folder = config_yaml(Some("demo"), None);
+    let temp = tempfile::tempdir().unwrap();
+    let bin = temp.path().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    write_executable(
+        &bin.join("kontor"),
+        "#!/bin/sh\nfor arg in \"$@\"; do\n    printf 'ARG<%s>\\n' \"$arg\"\ndone\nexit 7\n",
+    );
+    let path = path_with_first(&bin);
+    let home = temp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+
+    for shell in ["zsh", "fish"] {
+        let Some(executable) = shell_path(shell) else {
+            eprintln!("SKIPPED: {shell} is not installed; alias forwarding was not run");
+            continue;
+        };
+        let init = write_init(shell, folder.path(), temp.path());
+        let script = if shell == "zsh" {
+            format!(
+                "source '{}'\ndemo 'two words' '' '*'\nrc=$?\nprint -r -- \"EXIT=$rc\"\n",
+                init.display()
+            )
+        } else {
+            format!(
+                "source '{}'\ndemo 'two words' '' '*'\nset rc $status\necho \"EXIT=$rc\"\n",
+                init.display()
+            )
+        };
+        let mut cmd = Command::new(&executable);
+        if shell == "zsh" {
+            cmd.args(["-f", "-i", "-c", &script]);
+        } else {
+            cmd.args(["--no-config", "-i", "-c", &script]);
+        }
+        let output = cmd
+            .env("HOME", &home)
+            .env("PATH", &path)
+            .env_remove("KONTOR_CONFIG_DIR")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{shell}: {output:?}");
+        assert!(
+            output.stderr.is_empty(),
+            "{shell} wrote stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(
+            stdout.lines().collect::<Vec<_>>(),
+            ["ARG<two words>", "ARG<>", "ARG<*>", "EXIT=7"],
+            "{shell}: {stdout}"
+        );
     }
 }

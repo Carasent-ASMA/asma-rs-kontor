@@ -2,7 +2,8 @@
 //!
 //! The generated registration calls the installed `kontor` binary on every
 //! completion, so the command list is the registry and never a second list.
-//! The selected project configuration contributes at most one guarded alias.
+//! The selected project configuration contributes at most one guarded alias,
+//! and only in an interactive shell; scripts keep any program of that name.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -12,10 +13,10 @@ use kontor_mcp::ToolSpec;
 use serde_json::Value;
 use serde_yaml_ng::Value as Yaml;
 
+use crate::KONTOR_COMPLETE;
 use crate::output::{self, ExitClass};
 
 const ENTRY: &str = "orchestration/orchestration.yml";
-const COMPLETE_VAR: &str = "COMPLETE";
 const ALIAS_MARKER: &str = "kontor-shell-init-alias";
 const ZSH_COMPINIT_GUARD: &str = "\
 if ! (( $+functions[compdef] )); then
@@ -56,7 +57,7 @@ fn render(arguments: &Value) -> Result<String, &'static str> {
         "zsh" => {
             let mut registration = Vec::new();
             Zsh.write_registration(
-                COMPLETE_VAR,
+                KONTOR_COMPLETE,
                 "kontor",
                 "kontor",
                 &completer,
@@ -70,7 +71,7 @@ fn render(arguments: &Value) -> Result<String, &'static str> {
             }
         }
         "fish" => {
-            Fish.write_registration(COMPLETE_VAR, "kontor", "kontor", &completer, &mut code)
+            Fish.write_registration(KONTOR_COMPLETE, "kontor", "kontor", &completer, &mut code)
                 .map_err(|_| "shell completion registration could not be rendered")?;
             if let Some(alias) = alias {
                 append_fish_alias(&mut code, &alias, &completer)?;
@@ -94,7 +95,7 @@ fn append_zsh_alias(code: &mut Vec<u8>, alias: &str) -> Result<(), &'static str>
         .ok_or("shell completion registration could not be rendered")?;
     write!(
         code,
-        "\nif (( $+aliases[{alias}] )); then\n    print -ru2 -- 'kontor: alias {alias} is already defined; left unchanged'\nelif (( $+functions[{alias}] )) && [[ $functions[{alias}] != *{ALIAS_MARKER}* ]]; then\n    print -ru2 -- 'kontor: alias {alias} is already defined; left unchanged'\nelse\n    function {alias} {{\n        : {ALIAS_MARKER}\n        command kontor \"$@\"\n    }}\n    compdef {function} {alias}\nfi\n"
+        "\nif [[ -o interactive ]]; then\n    if (( $+aliases[{alias}] )); then\n        print -ru2 -- 'kontor: alias {alias} is already defined; left unchanged'\n    elif (( $+functions[{alias}] )) && [[ $functions[{alias}] != *{ALIAS_MARKER}* ]]; then\n        print -ru2 -- 'kontor: alias {alias} is already defined; left unchanged'\n    else\n        function {alias} {{\n            : {ALIAS_MARKER}\n            command kontor \"$@\"\n        }}\n        compdef {function} {alias}\n    fi\nfi\n"
     )
     .map_err(|_| "shell completion registration could not be rendered")?;
     Ok(())
@@ -102,30 +103,37 @@ fn append_zsh_alias(code: &mut Vec<u8>, alias: &str) -> Result<(), &'static str>
 
 fn append_fish_alias(code: &mut Vec<u8>, alias: &str, completer: &str) -> Result<(), &'static str> {
     let mut registration = Vec::new();
-    Fish.write_registration(COMPLETE_VAR, "kontor", alias, completer, &mut registration)
-        .map_err(|_| "shell completion registration could not be rendered")?;
+    Fish.write_registration(
+        KONTOR_COMPLETE,
+        "kontor",
+        alias,
+        completer,
+        &mut registration,
+    )
+    .map_err(|_| "shell completion registration could not be rendered")?;
     let registration = String::from_utf8(registration)
         .map_err(|_| "shell completion registration could not be rendered")?;
     let registration = registration.trim_end_matches('\n');
     write!(
         code,
-        "\nif functions -q {alias}\n    if functions {alias} | string match -q -- '*{ALIAS_MARKER}*'\n        function {alias}\n            : {ALIAS_MARKER}\n            command kontor $argv\n        end\n"
+        "\nif status is-interactive\n    if functions -q {alias}\n        if functions {alias} | string match -q -- '*{ALIAS_MARKER}*'\n            function {alias}\n                : {ALIAS_MARKER}\n                command kontor $argv\n            end\n"
+    )
+    .map_err(|_| "shell completion registration could not be rendered")?;
+    for line in registration.lines() {
+        writeln!(code, "            {line}")
+            .map_err(|_| "shell completion registration could not be rendered")?;
+    }
+    writeln!(
+        code,
+        "        else\n            echo 'kontor: alias {alias} is already defined; left unchanged' >&2\n        end\n    else\n        function {alias}\n            : {ALIAS_MARKER}\n            command kontor $argv\n        end"
     )
     .map_err(|_| "shell completion registration could not be rendered")?;
     for line in registration.lines() {
         writeln!(code, "        {line}")
             .map_err(|_| "shell completion registration could not be rendered")?;
     }
-    writeln!(
-        code,
-        "    else\n        echo 'kontor: alias {alias} is already defined; left unchanged' >&2\n    end\nelse\n    function {alias}\n        : {ALIAS_MARKER}\n        command kontor $argv\n    end"
-    )
-    .map_err(|_| "shell completion registration could not be rendered")?;
-    for line in registration.lines() {
-        writeln!(code, "    {line}")
-            .map_err(|_| "shell completion registration could not be rendered")?;
-    }
-    writeln!(code, "end").map_err(|_| "shell completion registration could not be rendered")?;
+    writeln!(code, "    end\nend")
+        .map_err(|_| "shell completion registration could not be rendered")?;
     Ok(())
 }
 
