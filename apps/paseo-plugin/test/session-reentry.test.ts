@@ -442,6 +442,20 @@ describe("returning to Kontor reuses the host's live session directory", () => {
     expect(host.walks).toHaveLength(4);
   });
 
+  it("narrows a retained archive-inclusive directory back without a reconnect", async () => {
+    const host = fakeHost("host-a", [agent("live"), agent("archived", "2026-10-21T00:00:00.000Z")]);
+    kontor("host-a", "online", true); await settle();
+    expect(kontor("host-a", "online", true).state).toMatchObject({ includeArchived: true, status: "ready", live: true, inventoryComplete: true });
+    const subscribes = host.subscribes.length, walks = host.walks.length;
+    kontor("host-a", "online", false); await settle();
+    const state = kontor("host-a", "online", false).state;
+    expect(state).toMatchObject({ includeArchived: false, status: "ready", live: true, inventoryComplete: true });
+    expect(state.entries.map((entry) => entry.id)).toEqual(["live"]);
+    expect(host.subscribes).toHaveLength(subscribes);
+    expect(host.walks).toHaveLength(walks);
+    expect(host.released).toBe(0);
+  });
+
   it("lets the composer popover read the shared directory without changing the screen's Archived rows", async () => {
     const host = fakeHost("host-a", [agent("live"), agent("archived", "2026-10-21T00:00:00.000Z")]);
     kontor("host-a", "online", true); await settle();

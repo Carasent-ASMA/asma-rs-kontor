@@ -92,7 +92,9 @@ function HostScreen(props: PluginScreenProps) {
   const colors = appearanceColors(props.theme.colors, saved.appearance);
   const keyboard = useKeyboardSettings();
   const hostMonitor = useHostMonitorSettings();
-  const [route, setRoute] = useState(() => hostNavigation(host.id).route);
+  // A normal entry asks for Overview: draw it at once instead of a remembered Sessions
+  // route whose archive-inclusive scope would start a walk that Overview then narrows.
+  const [route, setRoute] = useState(() => props.params.tab === "Overview" ? { ...INITIAL_ROUTE } : hostNavigation(host.id).route);
   const [sessionsRevision, setSessionsRevision] = useState(0);
   const [menu, setMenu] = useState<"more" | "context" | "switch" | null>(null);
   // Attach summary's New lead opens the switcher's New lead with that source pinned; any other open starts clean.
