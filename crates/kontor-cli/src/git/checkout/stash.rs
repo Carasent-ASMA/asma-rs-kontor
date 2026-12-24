@@ -12,7 +12,7 @@ const STASH_MESSAGE_PREFIX: &str = "kontor-safe-carry-checkout";
 
 #[derive(Debug, Clone)]
 pub(super) enum StashOrigin {
-    Branch(String),
+    Branch { name: String, commit: String },
     Commit(String),
     Unknown,
 }
@@ -24,20 +24,24 @@ impl StashOrigin {
             &["symbolic-ref", "--quiet", "--short", "HEAD"],
             verbose,
         );
-        if branch.success() {
+        let branch_name = if branch.success() {
             let name = branch.stdout.trim();
-            if !name.is_empty() {
-                return Self::Branch(name.to_owned());
-            }
-        }
+            (!name.is_empty()).then(|| name.to_owned())
+        } else {
+            None
+        };
         let commit = cleanup_read_git(path, &["rev-parse", "--verify", "HEAD"], verbose);
-        if commit.success() {
+        let commit_oid = if commit.success() {
             let oid = commit.stdout.trim();
-            if !oid.is_empty() {
-                return Self::Commit(oid.to_owned());
-            }
+            (!oid.is_empty()).then(|| oid.to_owned())
+        } else {
+            None
+        };
+        match (branch_name, commit_oid) {
+            (Some(name), Some(commit)) => Self::Branch { name, commit },
+            (None, Some(commit)) => Self::Commit(commit),
+            _ => Self::Unknown,
         }
-        Self::Unknown
     }
 }
 
@@ -290,18 +294,39 @@ pub(super) fn restore_stashes(stashes: &[SavedStash], verbose: bool) -> RestoreR
                 say(format!("The complete copy is stash {oid}"));
             } else {
                 match &item.origin {
-                    StashOrigin::Branch(branch) => {
-                        let switch = [
-                            "switch",
-                            "--no-recurse-submodules",
-                            "--no-overwrite-ignore",
-                            "--",
-                            branch.as_str(),
-                        ];
-                        say(format!(
-                            "Switch back with: {}",
-                            display_command(&item.path, &switch)
-                        ));
+                    StashOrigin::Branch { name, commit } => {
+                        let branch_ref = format!("refs/heads/{name}");
+                        let current = cleanup_read_git(
+                            &item.path,
+                            &["rev-parse", "--verify", branch_ref.as_str()],
+                            verbose,
+                        );
+                        let unchanged =
+                            current.success() && current.stdout.trim() == commit.as_str();
+                        if unchanged {
+                            let switch = [
+                                "switch",
+                                "--no-recurse-submodules",
+                                "--no-overwrite-ignore",
+                                "--",
+                                name.as_str(),
+                            ];
+                            say(format!(
+                                "Switch back with: {}",
+                                display_command(&item.path, &switch)
+                            ));
+                        } else {
+                            let switch = [
+                                "switch",
+                                "--no-overwrite-ignore",
+                                "--detach",
+                                commit.as_str(),
+                            ];
+                            say(format!(
+                                "Switch back with: {}",
+                                display_command(&item.path, &switch)
+                            ));
+                        }
                     }
                     StashOrigin::Commit(commit) => {
                         let switch = [

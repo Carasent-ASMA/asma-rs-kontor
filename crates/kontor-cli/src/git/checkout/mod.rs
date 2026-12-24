@@ -534,6 +534,7 @@ pub(super) fn run(git_matches: &ArgMatches, matches: &ArgMatches) -> ExitClass {
     let results = execute_plans(
         &ordered_plans,
         latest_enabled,
+        &stashes,
         options.verbose,
         worker_count,
     );
@@ -1274,6 +1275,104 @@ fn switch_args(local_exists: bool, branch: &str) -> Vec<String> {
     }
 }
 
+fn saved_untracked_collisions(
+    path: &Path,
+    oid: &str,
+    branch: &str,
+    verbose: bool,
+) -> Result<Vec<String>, String> {
+    let third_parent = format!("{oid}^3");
+    let exists = process::read_git(
+        path,
+        &["rev-parse", "--verify", "--quiet", third_parent.as_str()],
+        verbose,
+    );
+    if !exists.success() {
+        if exists.code == 1 && !exists.interrupted {
+            return Ok(Vec::new());
+        }
+        let detail = exists.detail();
+        return Err(format!(
+            "git rev-parse failed (exit {}){}",
+            exists.code,
+            detail_suffix(&detail)
+        ));
+    }
+    let untracked = tree_tracked_paths(path, third_parent.as_str(), verbose)?;
+    let origin_ref = format!("refs/remotes/{REMOTE}/{branch}");
+    let origin_paths = tree_tracked_paths(path, origin_ref.as_str(), verbose)?;
+    let head_paths: HashSet<String> = tree_tracked_paths(path, "HEAD", verbose)?
+        .into_iter()
+        .collect();
+    let mut added: Vec<&str> = origin_paths
+        .iter()
+        .filter(|tracked| !head_paths.contains(*tracked))
+        .map(String::as_str)
+        .collect();
+    added.sort();
+    let mut collisions: Vec<String> = untracked
+        .into_iter()
+        .filter(|candidate| {
+            added
+                .iter()
+                .any(|added_path| paths_collide_ignoring_case(candidate, added_path))
+        })
+        .collect();
+    collisions.sort();
+    collisions.dedup();
+    Ok(collisions)
+}
+
+fn tree_tracked_paths(path: &Path, reference: &str, verbose: bool) -> Result<Vec<String>, String> {
+    let result = process::read_git(
+        path,
+        &[
+            "ls-tree",
+            "-r",
+            "-z",
+            "--name-only",
+            "--full-tree",
+            reference,
+        ],
+        verbose,
+    );
+    if !result.success() {
+        let detail = result.detail();
+        return Err(format!("git ls-tree failed{}", detail_suffix(&detail)));
+    }
+    Ok(result
+        .stdout
+        .split('\0')
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .collect())
+}
+
+fn paths_collide_ignoring_case(left: &str, right: &str) -> bool {
+    let left = left.to_lowercase();
+    let right = right.to_lowercase();
+    left == right || path_inside(&left, &right) || path_inside(&right, &left)
+}
+
+fn path_inside(path: &str, folder: &str) -> bool {
+    path.len() > folder.len()
+        && path.starts_with(folder)
+        && path.as_bytes().get(folder.len()) == Some(&b'/')
+}
+
+fn not_updated_collision_message(label: &str, branch: &str, collisions: &[String]) -> String {
+    let shown: Vec<&str> = collisions.iter().take(5).map(String::as_str).collect();
+    let mut message = format!(
+        "{label}: not updated: these files are not in Git here and would be overwritten by {REMOTE}/{branch}: {}",
+        shown.join(", ")
+    );
+    if collisions.len() > shown.len() {
+        message.push_str(&format!(" (and {} more)", collisions.len() - shown.len()));
+    }
+    message.push_str("; move or commit them and run the command again");
+    message
+}
+
 fn fast_forward_args(branch: &str) -> Vec<String> {
     vec![
         "merge".to_owned(),
@@ -1302,11 +1401,17 @@ struct Failure {
 fn execute_plans(
     plans: &[PlanItem],
     latest_enabled: bool,
+    stashes: &[SavedStash],
     verbose: bool,
     workers: usize,
 ) -> Vec<RepoResult> {
     if plans.len() == 1 {
-        return vec![run_checkout_one(&plans[0], latest_enabled, verbose)];
+        return vec![run_checkout_one(
+            &plans[0],
+            latest_enabled,
+            stashes,
+            verbose,
+        )];
     }
     let next = AtomicUsize::new(0);
     let (sender, receiver) = std::sync::mpsc::channel::<RepoResult>();
@@ -1323,7 +1428,7 @@ fn execute_plans(
                     let result = if process::interrupted() {
                         interrupted_result(&plans[index])
                     } else {
-                        run_checkout_one(&plans[index], latest_enabled, verbose)
+                        run_checkout_one(&plans[index], latest_enabled, stashes, verbose)
                     };
                     if sender.send(result).is_err() {
                         break;
@@ -1385,7 +1490,12 @@ fn interrupted_failure(label: &str) -> Failure {
     }
 }
 
-fn run_checkout_one(plan: &PlanItem, latest_enabled: bool, verbose: bool) -> RepoResult {
+fn run_checkout_one(
+    plan: &PlanItem,
+    latest_enabled: bool,
+    stashes: &[SavedStash],
+    verbose: bool,
+) -> RepoResult {
     let mut result = RepoResult {
         repo_index: plan.repo_index,
         label: plan.label.clone(),
@@ -1478,6 +1588,38 @@ fn run_checkout_one(plan: &PlanItem, latest_enabled: bool, verbose: bool) -> Rep
     if process::interrupted() {
         result.failure = Some(interrupted_failure(&plan.label));
         return result;
+    }
+    if let Some(stash) = stashes.iter().find(|stash| stash.path == plan.path)
+        && let Some(oid) = stash.oid.as_deref()
+    {
+        match saved_untracked_collisions(&plan.path, oid, &plan.desired, verbose) {
+            Ok(collisions) if !collisions.is_empty() => {
+                result.failure = Some(Failure {
+                    message: not_updated_collision_message(&plan.label, &plan.desired, &collisions),
+                    code: 1,
+                    interrupted: false,
+                });
+                return result;
+            }
+            Ok(_) => {}
+            Err(problem) => {
+                if process::interrupted() {
+                    result.failure = Some(interrupted_failure(&plan.label));
+                } else {
+                    result.failure = Some(Failure {
+                        message: format!(
+                            "{}: failed to check stashed untracked files against {REMOTE}/{}{}",
+                            plan.label,
+                            plan.desired,
+                            detail_suffix(&problem)
+                        ),
+                        code: 1,
+                        interrupted: false,
+                    });
+                }
+                return result;
+            }
+        }
     }
     let pull = fast_forward_args(&plan.desired);
     let pull_refs: Vec<&str> = pull.iter().map(String::as_str).collect();

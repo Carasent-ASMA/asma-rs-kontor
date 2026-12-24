@@ -4753,3 +4753,454 @@ fn force_drop_check_ignore_failure_blocks_instead_of_dropping_untracked_file() {
     );
     assert!(stash_entries(&module).is_empty());
 }
+
+fn push_remote_update(
+    fixture: &Fixture,
+    label: &str,
+    clone_name: &str,
+    edit: impl FnOnce(&Path),
+) -> String {
+    let origin = fixture.origin(label);
+    let other = fixture.temp.path().join(clone_name);
+    git(
+        fixture.temp.path(),
+        &[
+            "clone",
+            "-q",
+            origin.to_str().unwrap(),
+            other.to_str().unwrap(),
+        ],
+    );
+    git(&other, &["config", "user.name", "Test"]);
+    git(&other, &["config", "user.email", "test@example.com"]);
+    git(&other, &["checkout", "-q", "master"]);
+    edit(&other);
+    git(&other, &["add", "-A", "-f"]);
+    git(&other, &["commit", "-qm", "remote update"]);
+    let oid = head(&other);
+    git(&other, &["push", "-q", "origin", "master"]);
+    oid
+}
+
+struct StashUpdateCollisionCase {
+    name: &'static str,
+    local_setup: fn(&Path),
+    remote_edit: fn(&Path),
+    expected_names: &'static [&'static str],
+    absent_names: &'static [&'static str],
+}
+
+fn local_untracked_exact(root: &Path) {
+    write_file_at(root, "untracked.txt", "local untracked\n");
+}
+
+fn remote_tracked_plus_exact(root: &Path) {
+    write_file_at(root, "tracked.txt", "remote tracked\n");
+    write_file_at(root, "untracked.txt", "remote tracked at untracked path\n");
+}
+
+fn local_untracked_other_case(root: &Path) {
+    write_file_at(root, "case.txt", "local case\n");
+}
+
+fn remote_tracked_plus_other_case(root: &Path) {
+    write_file_at(root, "tracked.txt", "remote tracked\n");
+    write_file_at(root, "CASE.TXT", "remote tracked other case\n");
+}
+
+fn local_untracked_file_against_folder(root: &Path) {
+    write_file_at(root, "d", "local untracked file d\n");
+}
+
+fn remote_tracked_plus_folder(root: &Path) {
+    write_file_at(root, "tracked.txt", "remote tracked\n");
+    write_file_at(root, "d/x.txt", "remote d/x\n");
+}
+
+fn local_untracked_folder_against_file(root: &Path) {
+    write_file_at(root, "d/x.txt", "local untracked d/x\n");
+}
+
+fn remote_tracked_plus_file(root: &Path) {
+    write_file_at(root, "tracked.txt", "remote tracked\n");
+    write_file_at(root, "d", "remote file d\n");
+}
+
+fn local_untracked_seven(root: &Path) {
+    for index in 1..=7 {
+        write_file_at(root, &format!("collision-{index}.txt"), "local collision\n");
+    }
+}
+
+fn remote_tracked_plus_seven(root: &Path) {
+    write_file_at(root, "tracked.txt", "remote tracked\n");
+    for index in 1..=7 {
+        write_file_at(
+            root,
+            &format!("collision-{index}.txt"),
+            "remote collision\n",
+        );
+    }
+}
+
+#[test]
+fn safe_carry_update_skips_when_stashed_untracked_files_collide() {
+    let cases = [
+        StashUpdateCollisionCase {
+            name: "exact name",
+            local_setup: local_untracked_exact,
+            remote_edit: remote_tracked_plus_exact,
+            expected_names: &["untracked.txt"],
+            absent_names: &[],
+        },
+        StashUpdateCollisionCase {
+            name: "other case",
+            local_setup: local_untracked_other_case,
+            remote_edit: remote_tracked_plus_other_case,
+            expected_names: &["case.txt"],
+            absent_names: &["CASE.TXT"],
+        },
+        StashUpdateCollisionCase {
+            name: "untracked file against update folder",
+            local_setup: local_untracked_file_against_folder,
+            remote_edit: remote_tracked_plus_folder,
+            expected_names: &["d"],
+            absent_names: &["d/x.txt"],
+        },
+        StashUpdateCollisionCase {
+            name: "untracked folder file against update file",
+            local_setup: local_untracked_folder_against_file,
+            remote_edit: remote_tracked_plus_file,
+            expected_names: &["d/x.txt"],
+            absent_names: &[],
+        },
+        StashUpdateCollisionCase {
+            name: "more than five collisions",
+            local_setup: local_untracked_seven,
+            remote_edit: remote_tracked_plus_seven,
+            expected_names: &[
+                "collision-1.txt",
+                "collision-2.txt",
+                "collision-3.txt",
+                "collision-4.txt",
+                "collision-5.txt",
+            ],
+            absent_names: &["collision-6.txt", "collision-7.txt"],
+        },
+    ];
+
+    for case in cases {
+        let fixture = Fixture::new(&["shared/one"]);
+        let module = fixture.module("shared/one");
+        let remote_commit =
+            push_remote_update(&fixture, "shared/one", "remote-clone", case.remote_edit);
+        fs::write(module.join("tracked.txt"), "local tracked change\n").unwrap();
+        git(&module, &["add", "tracked.txt"]);
+        (case.local_setup)(&module);
+        let local_head = head(&module);
+        let before_files = files_snapshot(&module);
+        let before_index = index_state(&module);
+        let before_status = status(&module);
+
+        let output = fixture.checkout(&module, &["master", "--safe-carry"]);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "case '{}': {}",
+            case.name,
+            combined(&output)
+        );
+        let text = combined(&output);
+        assert!(
+            text.contains(
+                "shared/one: not updated: these files are not in Git here and would be overwritten by origin/master: "
+            ),
+            "case '{}':\n{text}",
+            case.name
+        );
+        assert!(
+            text.contains("move or commit them and run the command again"),
+            "case '{}':\n{text}",
+            case.name
+        );
+        for name in case.expected_names {
+            assert!(
+                text.contains(name),
+                "case '{}': expected {name:?} in:\n{text}",
+                case.name
+            );
+        }
+        for name in case.absent_names {
+            assert!(
+                !text.contains(name),
+                "case '{}': did not expect {name:?} in:\n{text}",
+                case.name
+            );
+        }
+        if case.name == "more than five collisions" {
+            assert!(
+                text.contains("(and 2 more)"),
+                "case '{}':\n{text}",
+                case.name
+            );
+        }
+        assert!(
+            text.contains("shared/one: switched"),
+            "case '{}':\n{text}",
+            case.name
+        );
+        assert!(
+            !text.contains("+ latest sync"),
+            "case '{}':\n{text}",
+            case.name
+        );
+        assert_eq!(branch(&module), "master", "case '{}'", case.name);
+        assert_eq!(head(&module), local_head, "case '{}'", case.name);
+        assert_eq!(
+            git(&module, &["rev-parse", "refs/remotes/origin/master"]),
+            remote_commit,
+            "case '{}'",
+            case.name
+        );
+        assert_eq!(
+            files_snapshot(&module),
+            before_files,
+            "case '{}': files after restore",
+            case.name
+        );
+        assert_eq!(
+            index_state(&module),
+            before_index,
+            "case '{}': index after restore",
+            case.name
+        );
+        assert_eq!(
+            status(&module),
+            before_status,
+            "case '{}': status after restore",
+            case.name
+        );
+        assert_eq!(
+            stash_entries(&module).len(),
+            1,
+            "case '{}': recovery copy retained",
+            case.name
+        );
+    }
+}
+
+#[test]
+fn safe_carry_update_adds_other_files_and_still_restores() {
+    let fixture = Fixture::new(&["shared/one"]);
+    let module = fixture.module("shared/one");
+    let remote_commit = push_remote_update(&fixture, "shared/one", "remote-clone", |root| {
+        write_file_at(root, "tracked.txt", "remote tracked update\n");
+        write_file_at(root, "other.txt", "remote other file\n");
+    });
+    fs::write(module.join("unstaged.txt"), "local staged change\n").unwrap();
+    git(&module, &["add", "unstaged.txt"]);
+    write_file_at(&module, "local-untracked.txt", "local untracked file\n");
+
+    let output = fixture.checkout(&module, &["master", "--safe-carry"]);
+    assert_eq!(output.status.code(), Some(0), "{}", combined(&output));
+    let text = combined(&output);
+    assert!(
+        text.contains("Checkout complete for 1 repo(s) + latest sync"),
+        "{text}"
+    );
+    assert_eq!(branch(&module), "master");
+    assert_eq!(head(&module), remote_commit);
+    assert_eq!(
+        fs::read_to_string(module.join("tracked.txt")).unwrap(),
+        "remote tracked update\n"
+    );
+    assert_eq!(
+        fs::read_to_string(module.join("other.txt")).unwrap(),
+        "remote other file\n"
+    );
+    assert_eq!(
+        fs::read_to_string(module.join("unstaged.txt")).unwrap(),
+        "local staged change\n"
+    );
+    assert_eq!(
+        git(&module, &["diff", "--cached", "--name-only"]),
+        "unstaged.txt"
+    );
+    assert_eq!(
+        fs::read_to_string(module.join("local-untracked.txt")).unwrap(),
+        "local untracked file\n"
+    );
+    assert_eq!(stash_entries(&module).len(), 1);
+}
+
+fn remote_master_update_for(root: &Path, added: &str, local_label: &str) {
+    write_file_at(root, "tracked.txt", &format!("remote {local_label}\n"));
+    write_file_at(root, added, &format!("remote {local_label} added\n"));
+}
+
+#[test]
+fn safe_carry_linked_dependencies_only_colliding_repository_skips_update() {
+    let fixture = Fixture::new(&["shared/lib", "apps/app", "other/extra"]);
+    let lib = fixture.module("shared/lib");
+    let app = fixture.module("apps/app");
+    let extra = fixture.module("other/extra");
+    fs::write(
+        app.join("package.json"),
+        r#"{"dependencies":{"lib":"link:../../shared/lib","extra":"link:../../other/extra"}}"#,
+    )
+    .unwrap();
+    commit_base(&app, "link dependencies");
+    let lib_remote = push_remote_update(&fixture, "shared/lib", "lib-remote", |root| {
+        remote_master_update_for(root, "collision.txt", "lib");
+    });
+    let app_remote = push_remote_update(&fixture, "apps/app", "app-remote", |root| {
+        remote_master_update_for(root, "app-remote.txt", "app");
+    });
+    let extra_remote = push_remote_update(&fixture, "other/extra", "extra-remote", |root| {
+        remote_master_update_for(root, "extra-remote.txt", "extra");
+    });
+
+    write_file_at(&lib, "collision.txt", "local lib collision\n");
+    write_file_at(&lib, "tracked.txt", "local lib tracked change\n");
+    git(&lib, &["add", "tracked.txt"]);
+    let lib_head = head(&lib);
+    let lib_before_files = files_snapshot(&lib);
+    let lib_before_index = index_state(&lib);
+    let lib_before_status = status(&lib);
+
+    write_file_at(&app, "app-local.txt", "local app\n");
+    write_file_at(&app, "unstaged.txt", "local app tracked change\n");
+    write_file_at(&extra, "extra-local.txt", "local extra\n");
+    write_file_at(&extra, "unstaged.txt", "local extra tracked change\n");
+
+    let output = fixture.checkout(
+        &fixture.root,
+        &["master", "--repo", "apps/app", "--safe-carry"],
+    );
+    assert_eq!(output.status.code(), Some(1), "{}", combined(&output));
+    let text = combined(&output);
+    assert!(
+        text.contains("shared/lib: not updated: these files are not in Git here and would be overwritten by origin/master: collision.txt"),
+        "{text}"
+    );
+    assert!(text.contains("shared/lib: switched"), "{text}");
+    assert!(text.contains("apps/app: switched"), "{text}");
+    assert!(text.contains("other/extra: switched"), "{text}");
+    assert!(!text.contains("+ latest sync"), "{text}");
+
+    assert_eq!(branch(&lib), "master");
+    assert_eq!(head(&lib), lib_head);
+    assert_ne!(head(&lib), lib_remote);
+    assert_eq!(files_snapshot(&lib), lib_before_files);
+    assert_eq!(index_state(&lib), lib_before_index);
+    assert_eq!(status(&lib), lib_before_status);
+    assert_eq!(
+        fs::read_to_string(lib.join("collision.txt")).unwrap(),
+        "local lib collision\n"
+    );
+    assert_eq!(stash_entries(&lib).len(), 1);
+
+    assert_eq!(branch(&app), "master");
+    assert_eq!(head(&app), app_remote);
+    assert_eq!(
+        fs::read_to_string(app.join("tracked.txt")).unwrap(),
+        "remote app\n"
+    );
+    assert_eq!(
+        fs::read_to_string(app.join("app-remote.txt")).unwrap(),
+        "remote app added\n"
+    );
+    assert_eq!(
+        fs::read_to_string(app.join("app-local.txt")).unwrap(),
+        "local app\n"
+    );
+    assert_eq!(
+        fs::read_to_string(app.join("unstaged.txt")).unwrap(),
+        "local app tracked change\n"
+    );
+    assert_eq!(stash_entries(&app).len(), 1);
+
+    assert_eq!(branch(&extra), "master");
+    assert_eq!(head(&extra), extra_remote);
+    assert_eq!(
+        fs::read_to_string(extra.join("tracked.txt")).unwrap(),
+        "remote extra\n"
+    );
+    assert_eq!(
+        fs::read_to_string(extra.join("extra-remote.txt")).unwrap(),
+        "remote extra added\n"
+    );
+    assert_eq!(
+        fs::read_to_string(extra.join("extra-local.txt")).unwrap(),
+        "local extra\n"
+    );
+    assert_eq!(
+        fs::read_to_string(extra.join("unstaged.txt")).unwrap(),
+        "local extra tracked change\n"
+    );
+    assert_eq!(stash_entries(&extra).len(), 1);
+}
+
+#[test]
+fn restore_failure_after_update_detaches_saved_commit_when_branch_moved() {
+    let fixture = Fixture::new(&["shared/one"]);
+    let module = fixture.module("shared/one");
+    let remote_commit = push_remote_update(&fixture, "shared/one", "remote-clone", |root| {
+        write_file_at(root, "tracked.txt", "remote update\n");
+    });
+    let saved_commit = head(&module);
+    fs::write(module.join("tracked.txt"), "local staged change\n").unwrap();
+    git(&module, &["add", "tracked.txt"]);
+    fs::write(module.join("staged-new.txt"), "staged new\n").unwrap();
+    git(&module, &["add", "staged-new.txt"]);
+    fs::write(module.join("unstaged.txt"), "local unstaged change\n").unwrap();
+    write_file_at(&module, "untracked.txt", "local untracked\n");
+    let before_files = files_snapshot(&module);
+    let before_index = index_state(&module);
+    let before_status = status(&module);
+
+    let output = fixture.checkout(&module, &["master", "--safe-carry"]);
+    assert_eq!(output.status.code(), Some(1), "{}", combined(&output));
+    let text = combined(&output);
+    assert_eq!(branch(&module), "master");
+    assert_eq!(head(&module), remote_commit);
+    assert_eq!(
+        git(&module, &["rev-parse", "refs/heads/master"]),
+        remote_commit
+    );
+    assert_eq!(stash_entries(&module).len(), 1);
+    assert!(!text.contains("not updated"), "{text}");
+    let switch_command = text
+        .lines()
+        .find_map(|line| line.strip_prefix("Switch back with: "))
+        .unwrap_or_else(|| panic!("missing switch-back command in {text}"))
+        .to_owned();
+    let restore_command = text
+        .lines()
+        .find_map(|line| line.strip_prefix("Restore with: "))
+        .unwrap_or_else(|| panic!("missing restore command in {text}"))
+        .to_owned();
+    assert!(
+        switch_command.contains("switch --no-overwrite-ignore --detach"),
+        "{switch_command}"
+    );
+    assert!(switch_command.contains(&saved_commit), "{switch_command}");
+    assert!(!switch_command.contains(" -- master"), "{switch_command}");
+    assert!(
+        restore_command.contains("stash apply --index"),
+        "{restore_command}"
+    );
+
+    run_printed_command(fixture.temp.path(), &switch_command);
+    run_printed_command(fixture.temp.path(), &restore_command);
+    assert_eq!(branch(&module), "HEAD");
+    assert_eq!(head(&module), saved_commit);
+    assert_eq!(
+        git(&module, &["rev-parse", "refs/heads/master"]),
+        remote_commit
+    );
+    assert_eq!(files_snapshot(&module), before_files);
+    assert_eq!(index_state(&module), before_index);
+    assert_eq!(status(&module), before_status);
+    assert_eq!(stash_entries(&module).len(), 1);
+}
