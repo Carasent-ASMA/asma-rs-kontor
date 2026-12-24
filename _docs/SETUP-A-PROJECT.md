@@ -749,8 +749,11 @@ the generated alias silently. A function or alias defined by the user is left
 unchanged with a warning on standard error. The alias function and its warning
 exist only in interactive shells: scripts and `-c` invocations keep running any
 program with that name, and the zsh line is safe in `.zshenv`. Completion of
-`kontor` itself remains registered in every shell. An older daemon ignores the
-setting, and an older `kontor` has no `shell-init`.
+`kontor` itself remains registered in every shell. In fish, remove any older
+completion file for a program with the alias's name (for example
+`~/.config/fish/completions/<alias>.fish`); otherwise it keeps adding its own
+suggestions. An older daemon ignores the setting, and an older `kontor` has no
+`shell-init`.
 
 ## Pack source
 

@@ -108,8 +108,7 @@ fn shell_init(shell: &str, flag: Option<&Path>, env: Option<&Path>) -> Output {
     cmd.output().unwrap()
 }
 
-fn complete(shell: &str, words: &[&str]) -> Vec<String> {
-    let mut cmd = command();
+fn run_completion(mut cmd: Command, shell: &str, words: &[&str]) -> Vec<String> {
     cmd.env("KONTOR_COMPLETE", shell);
     if shell == "zsh" {
         cmd.env("_CLAP_COMPLETE_INDEX", (words.len() - 1).to_string());
@@ -135,6 +134,16 @@ fn complete(shell: &str, words: &[&str]) -> Vec<String> {
             }
         })
         .collect()
+}
+
+fn complete(shell: &str, words: &[&str]) -> Vec<String> {
+    run_completion(command(), shell, words)
+}
+
+fn complete_in(directory: &Path, shell: &str, words: &[&str]) -> Vec<String> {
+    let mut cmd = command();
+    cmd.current_dir(directory);
+    run_completion(cmd, shell, words)
 }
 
 fn tool_command(name: &str) -> String {
@@ -428,6 +437,41 @@ fn completion_walks_every_closed_value_option_including_bools_and_global_tier_in
             }
         }
     }
+}
+
+#[test]
+fn folder_arguments_complete_a_temporary_directory_in_both_shells() {
+    let parent = tempfile::tempdir().unwrap();
+    fs::create_dir(parent.path().join("some-folder")).unwrap();
+    let expected = "some-folder/";
+    let mut matched = std::collections::BTreeSet::new();
+    for shell in ["zsh", "fish"] {
+        let found = complete_in(parent.path(), shell, &["kontor", "--state-root", "some"]);
+        assert!(
+            found.iter().any(|candidate| candidate == expected),
+            "{shell}: --state-root did not complete {expected}: {found:?}"
+        );
+        matched.insert("state_root");
+        for tool in REGISTRY {
+            let command = tool_command(tool.name);
+            for argument in tool.args {
+                if !(argument.name.ends_with("_dir") || argument.name.ends_with("_root")) {
+                    continue;
+                }
+                let flag = format!("--{}", flag_name(argument.name));
+                let found = complete_in(parent.path(), shell, &["kontor", &command, &flag, "some"]);
+                assert!(
+                    found.iter().any(|candidate| candidate == expected),
+                    "{shell}: {command} {flag} did not complete {expected}: {found:?}"
+                );
+                matched.insert(argument.name);
+            }
+        }
+    }
+    assert_eq!(
+        matched.into_iter().collect::<Vec<_>>(),
+        ["config_dir", "project_root", "state_root"]
+    );
 }
 
 fn shell_path(name: &str) -> Option<PathBuf> {
@@ -729,6 +773,7 @@ fn existing_user_functions_and_aliases_are_left_unchanged() {
         for (setup, expected) in [
             ("function demo { print mine }", "print mine"),
             ("alias demo='print mine'", "demo='print mine'"),
+            ("alias -g demo='print mine'", "demo='print mine'"),
         ] {
             let script = format!(
                 "autoload -Uz compinit\ncompinit -u -d '{}'\n{}\nsource '{}'\n\
@@ -960,6 +1005,108 @@ fn real_shells_keep_real_program_named_like_alias_in_scripts_and_c() {
         );
     } else {
         eprintln!("SKIPPED: fish is not installed; real fish script/alias test was not run");
+    }
+}
+
+#[test]
+fn real_shells_complete_temporary_folders_through_kontor_and_alias() {
+    let folder = config_yaml(Some("demo"), None);
+    let temp = tempfile::tempdir().unwrap();
+    let work = temp.path().join("work");
+    fs::create_dir_all(work.join("some-folder")).unwrap();
+    let home = temp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+
+    if let Some(zsh) = shell_path("zsh") {
+        let init = write_init("zsh", folder.path(), temp.path());
+        let dump = temp.path().join("zcompdump-folders");
+        let script = format!(
+            "autoload -Uz compinit\ncompinit -u -d '{}'\nsource '{}'\n\
+             _describe() {{ local _name=\"$3\"; local -a _a; _a=(\"${{(@P)_name}}\"); print -rl -- \"${{_a[@]}}\"; }}\n\
+             _complete() {{ local _cmd=\"$1\"; shift; local _fn=\"${{_comps[$_cmd]}}\"; [[ -n $_fn ]] || return 1; words=(\"$_cmd\" \"$@\"); CURRENT=${{#words}}; $_fn }}\n\
+             print -r -- '===KONTOR==='; _complete kontor shell-init --config-dir some\n\
+             print -r -- '===ALIAS==='; _complete demo shell-init --config-dir some\n\
+             print -r -- '===STATE==='; _complete kontor --state-root some\n\
+             print -r -- '===ALIAS_STATE==='; _complete demo --state-root some\n\
+             true\n",
+            dump.display(),
+            init.display()
+        );
+        let output = Command::new(&zsh)
+            .args(["-f", "-i", "-c", &script])
+            .current_dir(&work)
+            .env("HOME", &home)
+            .env_remove("ZDOTDIR")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            output.stderr.is_empty(),
+            "zsh folder completion wrote stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = String::from_utf8(output.stdout).unwrap();
+        for section in [
+            "===KONTOR===",
+            "===ALIAS===",
+            "===STATE===",
+            "===ALIAS_STATE===",
+        ] {
+            let value = text
+                .split(section)
+                .nth(1)
+                .unwrap_or_else(|| panic!("missing section {section} in {text}"))
+                .split("===")
+                .next()
+                .unwrap();
+            assert!(
+                value.contains("some-folder"),
+                "zsh {section} did not complete the folder: {value:?}"
+            );
+        }
+    } else {
+        eprintln!("SKIPPED: zsh is not installed; real zsh folder completion was not run");
+    }
+
+    if let Some(fish) = shell_path("fish") {
+        let init = write_init("fish", folder.path(), temp.path());
+        let script = format!(
+            "source '{}'; echo ===KONTOR===; complete -C 'kontor shell-init --config-dir some'; echo ===ALIAS===; complete -C 'demo shell-init --config-dir some'; echo ===STATE===; complete -C 'kontor --state-root some'; echo ===ALIAS_STATE===; complete -C 'demo --state-root some'",
+            init.display()
+        );
+        let output = Command::new(&fish)
+            .args(["--no-config", "-i", "-c", &script])
+            .current_dir(&work)
+            .env("HOME", &home)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            output.stderr.is_empty(),
+            "fish folder completion wrote stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = String::from_utf8(output.stdout).unwrap();
+        for section in [
+            "===KONTOR===",
+            "===ALIAS===",
+            "===STATE===",
+            "===ALIAS_STATE===",
+        ] {
+            let value = text
+                .split(section)
+                .nth(1)
+                .unwrap_or_else(|| panic!("missing section {section} in {text}"))
+                .split("===")
+                .next()
+                .unwrap();
+            assert!(
+                value.contains("some-folder"),
+                "fish {section} did not complete the folder: {value:?}"
+            );
+        }
+    } else {
+        eprintln!("SKIPPED: fish is not installed; real fish folder completion was not run");
     }
 }
 

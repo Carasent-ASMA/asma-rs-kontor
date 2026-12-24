@@ -95,7 +95,7 @@ fn append_zsh_alias(code: &mut Vec<u8>, alias: &str) -> Result<(), &'static str>
         .ok_or("shell completion registration could not be rendered")?;
     write!(
         code,
-        "\nif [[ -o interactive ]]; then\n    if (( $+aliases[{alias}] )); then\n        print -ru2 -- 'kontor: alias {alias} is already defined; left unchanged'\n    elif (( $+functions[{alias}] )) && [[ $functions[{alias}] != *{ALIAS_MARKER}* ]]; then\n        print -ru2 -- 'kontor: alias {alias} is already defined; left unchanged'\n    else\n        function {alias} {{\n            : {ALIAS_MARKER}\n            command kontor \"$@\"\n        }}\n        compdef {function} {alias}\n    fi\nfi\n"
+        "\nif [[ -o interactive ]]; then\n    if (( $+aliases[{alias}] || $+galiases[{alias}] )); then\n        print -ru2 -- 'kontor: alias {alias} is already defined; left unchanged'\n    elif (( $+functions[{alias}] )) && [[ $functions[{alias}] != *{ALIAS_MARKER}* ]]; then\n        print -ru2 -- 'kontor: alias {alias} is already defined; left unchanged'\n    else\n        function {alias} {{\n            : {ALIAS_MARKER}\n            command kontor \"$@\"\n        }}\n        compdef {function} {alias}\n    fi\nfi\n"
     )
     .map_err(|_| "shell completion registration could not be rendered")?;
     Ok(())
