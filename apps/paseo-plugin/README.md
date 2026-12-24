@@ -352,7 +352,9 @@ machine running the Paseo daemon: CPU, RAM, system disk and, when selected on
 macOS, one external drive. Press the line for a popover with uptime, load
 average, memory pressure/cache detail and around three minutes of history for
 CPU, memory and system/external disk throughput. The footer stays out of the
-sidebar until **On** is saved for this host.
+sidebar until **On** is saved for this host. With several servers in one Paseo
+app, the footer follows the server chosen in Kontor's server picker and uses
+that server's own monitor readings and settings.
 
 - **Host-scoped settings.** The `host-monitor` settings document is shared by
   every client of the host and is off by default. It stores only the enable

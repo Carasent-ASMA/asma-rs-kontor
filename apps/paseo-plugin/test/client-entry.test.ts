@@ -1,5 +1,5 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const reactEffects = vi.hoisted(() => ({ current: [] as Array<() => void> }));
 vi.mock("react", async (importOriginal) => ({
@@ -48,6 +48,8 @@ vi.mock("@getpaseo/plugin/client/react-native", () => ({
 }));
 
 import { HostMonitorFooterItem } from "../client/host-monitor/footer";
+import { installationOf } from "../client/installations";
+import { selectSessionServer } from "../client/session-server";
 import type { DirectoryClient } from "../client/session-directory";
 import { sessionPageClient } from "../client/session-pages";
 import { readSessionPage } from "../shared/session-page";
@@ -91,6 +93,10 @@ describe("Kontor client entry", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     reactEffects.current = [];
+  });
+
+  afterEach(() => {
+    selectSessionServer(undefined);
   });
 
   it("registers the Kontor screen, native sidebar entry, Open Kontor, Back to Kontor and Start or switch commands", () => {
@@ -296,5 +302,49 @@ describe("Kontor client entry", () => {
     choose("other/view");
     choose("default");
     expect(client.sidebarView.select).not.toHaveBeenCalled();
+  });
+
+  function footerScopeClient(serverId: string, counts: { offered: number; removed: number }) {
+    const none = () => () => undefined;
+    return {
+      rpc: vi.fn(async (contract: { name: string }) => contract.name === "sessions.page"
+        ? { entries: [], pageInfo: { hasMore: false, nextCursor: null } }
+        : serverId),
+      addScreen: none,
+      addSidebarHeaderItem: none,
+      addSlashCommand: none,
+      addSidebarView: none,
+      addCommandCenterItem: none,
+      addSidebarFooterItem: vi.fn(() => {
+        counts.offered += 1;
+        return () => { counts.removed += 1; };
+      }),
+      openScreen: vi.fn(),
+    } as unknown as PluginClientContext;
+  }
+
+  it("offers the host monitor footer only from the server Kontor shows", async () => {
+    selectSessionServer(undefined);
+    const first = { offered: 0, removed: 0 };
+    const second = { offered: 0, removed: 0 };
+    const cleanupFirst = contribute(footerScopeClient("host-scope-a", first));
+    const cleanupSecond = contribute(footerScopeClient("host-scope-b", second));
+    await vi.waitFor(() => {
+      expect(installationOf("host-scope-a")).toBeDefined();
+      expect(installationOf("host-scope-b")).toBeDefined();
+    });
+    expect([first.offered, first.removed, second.offered, second.removed]).toEqual([1, 0, 1, 0]);
+
+    selectSessionServer("host-scope-b");
+    expect([first.offered, first.removed, second.offered, second.removed]).toEqual([1, 1, 1, 0]);
+
+    selectSessionServer("host-scope-a");
+    expect([first.offered, first.removed, second.offered, second.removed]).toEqual([2, 1, 1, 1]);
+
+    selectSessionServer(undefined);
+    expect([first.offered, first.removed, second.offered, second.removed]).toEqual([2, 1, 2, 1]);
+
+    cleanupFirst();
+    cleanupSecond();
   });
 });
