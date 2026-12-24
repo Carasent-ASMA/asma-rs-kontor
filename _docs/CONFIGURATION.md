@@ -2868,7 +2868,8 @@ reconciliation and verify the outcome independently.
 ### Applying an edited private fleet
 
 A project with its own local configuration folder and a macOS launchd service
-changes its fleet in two steps. Edit `orchestration/fleet.yml`,
+changes its fleet or project settings in two steps. Edit
+`orchestration/fleet.yml`, `orchestration/orchestration.yml`,
 `orchestration/fleet-metadata.yml` or `host.yml` in that folder, then run:
 
 ```sh
@@ -2878,20 +2879,35 @@ python3 -m kontor_fleet --config-dir "$CONFIG" apply
 The command reads the service from the launchd label in
 `launchd.labels.daemon`. It previews the fleet in Kontor, checks that each
 changed chain has a usable model now, and lists every role with its models
-before and after. Nothing changes until the answer is yes. Without a terminal it
-returns an `approval` digest; repeat the command with `--yes DIGEST` to approve
-exactly those files. The digest also covers every other setting in the folder,
-because the selected snapshot contains them.
+before and after. Project settings in `orchestration/orchestration.yml` are
+shown by key as added, changed or removed, with the old and new value. A change
+of comments or layout only is named as such and still applied. Nothing changes
+until the answer is yes. Without a terminal it returns an `approval` digest;
+repeat the command with `--yes DIGEST` to approve exactly those files. Fleet,
+account and project edits are one change with one digest, which covers this file
+and every other setting in the folder because the selected snapshot contains
+them.
 
-After the yes it activates the fleet, updates the service's own copy of these
-three files, checks the changed lead roles and selects the new snapshot. The
-service restarts only when it has not yet loaded the current accounts. The
-command waits up to five minutes for it, and stops earlier when the service
-ends during its start.
+The service preview remains the judge. A change may differ only in the bundle
+sources and the derived policy and bundle hashes. A change to the roster, team
+pack, operational domain or realm policy is refused, and the refusal names the
+file.
+
+After the yes it activates the bundle, updates the service's own copies of these
+four files, checks the changed lead roles and selects the new snapshot. The
+service restarts only when needed: not when every changed setting is read only
+by command-line programs (`project.cli` and `project.repository_catalog`), and
+once for any other or unknown changed setting, or when it has not yet loaded
+the current accounts. The command waits up to five minutes for it, and stops
+earlier when the service ends during its start.
 
 If a step fails, the previous activation, accounts, folder and selection return.
-The command names the private folder that keeps the failed edits. A file that
-changed again during the update is left alone, and the command names it.
+Undo restores the orchestration text that the service pins in its source
+history, checked by content hash, not the copy in the service folder, which an
+interrupted update may have left stale. The command names the private folder
+that keeps the failed edits. A file that changed again during the update is
+left alone, and the command names it. Running the command again repairs a
+half-finished earlier run, whichever of the service and folders changed first.
 
 New Paseo-direct work follows the folder itself. An edit that is not applied,
 or that the command refuses before the question, already counts for new work,

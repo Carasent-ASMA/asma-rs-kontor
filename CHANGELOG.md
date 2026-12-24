@@ -105,6 +105,18 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   back when a later step fails. The failed edits are kept aside. It also updates
   the service's own copy and restarts the service only when accounts changed. A
   slow start is not a failure (ASMA-9773).
+- The same `fleet apply` also applies edits to project settings in
+  `orchestration/orchestration.yml`. It shows each changed setting by key with
+  its old and new value, shows a comment or layout only edit as such, and still
+  applies it. Fleet, account and project edits are one change with one approval
+  digest. The service preview stays the judge: only bundle sources and their
+  policy and bundle hashes may differ, and a change to the roster, team pack,
+  operational domain or realm policy is refused with the file named. The
+  service restarts only when a changed setting is not read only by
+  command-line programs (`project.cli` and `project.repository_catalog` need
+  no restart); any other or unknown setting restarts it once. Undo restores the
+  service's pinned orchestration source, checked by hash, rather than a service
+  folder copy that an interrupted update may have left stale (ASMA-9782).
 - Tokenomics opens on a new **Overview** of real usage. It counts every request
   once, from the collector's optional private `_stats/usage.json`, for today, 7,
   14, 30 or 90 days, a calendar month or all time. It ranks workstreams, epics,
