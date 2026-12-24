@@ -1025,7 +1025,7 @@ fn hyphen_and_space_paths_and_branches_are_data_not_options() {
     add_branch(&dash, "develop");
     add_branch(&spaced, "develop");
 
-    let output = fixture.checkout(&fixture.root, &["develop", "--repo", "-dash/repo"]);
+    let output = fixture.checkout(&fixture.root, &["develop", "--repo=-dash/repo"]);
     assert_eq!(output.status.code(), Some(0), "{}", combined(&output));
     assert_eq!(branch(&dash), "develop");
 
@@ -1033,10 +1033,10 @@ fn hyphen_and_space_paths_and_branches_are_data_not_options() {
     assert_eq!(output.status.code(), Some(0), "{}", combined(&output));
     assert_eq!(branch(&spaced), "develop");
 
-    // A local branch whose name starts with '-' is valid data, not an option.
+    // A local branch whose name starts with '-' is data only after `--`.
     let base = head(&spaced);
     git(&spaced, &["update-ref", "refs/heads/-weird-branch", &base]);
-    let output = fixture.checkout(&spaced, &["-weird-branch"]);
+    let output = fixture.checkout(&spaced, &["--", "-weird-branch"]);
     assert_eq!(output.status.code(), Some(0), "{}", combined(&output));
     assert_eq!(branch(&spaced), "-weird-branch");
     assert_eq!(head(&spaced), base);
@@ -1056,12 +1056,21 @@ fn hyphen_and_space_paths_and_branches_are_data_not_options() {
         ("branch with space", Some("missing-fallback")),
         ("none", Some("-also-missing")),
     ] {
-        let mut args = vec![branch_name];
+        let mut args: Vec<String> = Vec::new();
         if let Some(fallback) = fallback {
-            args.push("--fallback-branch");
-            args.push(fallback);
+            if fallback.starts_with('-') {
+                args.push(format!("--fallback-branch={fallback}"));
+            } else {
+                args.push("--fallback-branch".to_owned());
+                args.push(fallback.to_owned());
+            }
         }
-        let output = fixture.checkout(&spaced, &args);
+        if branch_name.starts_with('-') {
+            args.push("--".to_owned());
+        }
+        args.push(branch_name.to_owned());
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let output = fixture.checkout(&spaced, &arg_refs);
         assert_eq!(output.status.code(), Some(1), "{}", combined(&output));
         let text = combined(&output);
         assert!(text.contains(branch_name), "{text}");
@@ -1105,8 +1114,9 @@ fn hyphen_and_space_paths_and_branches_are_data_not_options() {
         &dash,
         &["for-each-ref", "--format=%(refname)", "refs/heads"],
     );
-    let output = fixture.checkout(&dash, &["-b"]);
-    let _ = output;
+    let output = fixture.checkout(&dash, &["-b", "example"]);
+    assert_eq!(output.status.code(), Some(2), "{}", combined(&output));
+    assert!(combined(&output).contains("unexpected argument"));
     assert_eq!(
         git(
             &dash,
@@ -1115,7 +1125,7 @@ fn hyphen_and_space_paths_and_branches_are_data_not_options() {
         branches_before
     );
     let output = fixture.checkout(&dash, &["--from", "EXM-1"]);
-    assert_ne!(output.status.code(), Some(0));
+    assert_eq!(output.status.code(), Some(2), "{}", combined(&output));
     assert_eq!(
         git(
             &dash,
@@ -1837,4 +1847,1251 @@ os.execv(REAL, [REAL, *args])
     let max = data["max"].as_u64().unwrap();
     assert!(max <= 8, "more than eight Git writers ran at once: {data}");
     assert!(max >= 2, "the batch did not run in parallel: {data}");
+}
+
+#[test]
+fn unknown_options_are_refused_with_exit_two_and_nothing_changes() {
+    let fixture = Fixture::new(&["shared/one"]);
+    let module = fixture.module("shared/one");
+    add_branch(&module, "develop");
+    let before = (
+        branch(&module),
+        head(&module),
+        status(&module),
+        index_state(&module),
+        stash_entries(&module),
+    );
+    for arguments in [
+        vec!["--latst"],
+        vec!["--safe-cary"],
+        vec!["-b", "created-by-mistake"],
+        vec!["develop", "--latst"],
+        vec!["--from", "EXM-1"],
+    ] {
+        let output = fixture.checkout(&module, &arguments);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{arguments:?}: {}",
+            combined(&output)
+        );
+        let text = combined(&output);
+        assert!(
+            text.contains("unexpected argument"),
+            "{arguments:?}: {text}"
+        );
+        assert_eq!(
+            (
+                branch(&module),
+                head(&module),
+                status(&module),
+                index_state(&module),
+                stash_entries(&module)
+            ),
+            before,
+            "{arguments:?} changed repository state"
+        );
+    }
+    assert_eq!(
+        git(
+            &module,
+            &["for-each-ref", "--format=%(refname)", "refs/heads"]
+        ),
+        "refs/heads/develop\nrefs/heads/master"
+    );
+}
+
+#[test]
+fn detached_head_with_own_commit_is_unpushed_work() {
+    let fixture = Fixture::new(&["shared/one", "clean/two"]);
+    let one = fixture.module("shared/one");
+    let two = fixture.module("clean/two");
+    add_branch(&one, "develop");
+    add_branch(&two, "develop");
+    git(&one, &["checkout", "-q", "--detach", "master"]);
+    fs::write(one.join("detached.txt"), "detached work\n").unwrap();
+    git(&one, &["add", "detached.txt"]);
+    git(&one, &["commit", "-qm", "detached own commit"]);
+    let detached_oid = head(&one);
+    let status_before = status(&one);
+    assert_eq!(branch(&one), "HEAD");
+    assert!(stash_entries(&one).is_empty());
+
+    let output = fixture.checkout(&one, &["develop"]);
+    assert_eq!(output.status.code(), Some(1), "{}", combined(&output));
+    let text = combined(&output);
+    assert!(text.contains("shared/one"), "{text}");
+    assert!(text.contains(&detached_oid), "{text}");
+    assert!(
+        text.contains(&format!("git branch <name> {detached_oid}")),
+        "{text}"
+    );
+    assert_eq!(branch(&one), "HEAD");
+    assert_eq!(head(&one), detached_oid);
+    assert_eq!(status(&one), status_before);
+    assert!(stash_entries(&one).is_empty());
+
+    let output = fixture.checkout(&fixture.root, &["develop", "--repo", "all"]);
+    assert_eq!(output.status.code(), Some(0), "{}", combined(&output));
+    let text = combined(&output);
+    assert!(text.contains("shared/one"), "{text}");
+    assert!(text.contains(&detached_oid), "{text}");
+    assert!(text.contains("skipping repos"), "{text}");
+    assert_eq!(branch(&one), "HEAD");
+    assert_eq!(head(&one), detached_oid);
+    assert_eq!(branch(&two), "develop");
+
+    let output = fixture.checkout(&one, &["develop", "--force-drop"]);
+    assert_eq!(output.status.code(), Some(0), "{}", combined(&output));
+    let text = combined(&output);
+    assert!(text.contains("drops detached commit"), "{text}");
+    assert!(text.contains(&detached_oid), "{text}");
+    assert_eq!(branch(&one), "develop");
+
+    // A detached commit contained in a tag is not unpushed work.
+    git(&two, &["checkout", "-q", "--detach", "develop"]);
+    fs::write(two.join("tagged.txt"), "tagged work\n").unwrap();
+    git(&two, &["add", "tagged.txt"]);
+    git(&two, &["commit", "-qm", "tagged detached commit"]);
+    let tagged_oid = head(&two);
+    git(&two, &["tag", "keep-me", &tagged_oid]);
+    let output = fixture.checkout(&two, &["master"]);
+    assert_eq!(output.status.code(), Some(0), "{}", combined(&output));
+    assert_eq!(branch(&two), "master");
+}
+
+fn setup_feature_master_conflict(module: &Path, feature: &str, master: &str) -> (String, String) {
+    git(module, &["checkout", "-q", "-b", "feature"]);
+    fs::write(module.join("tracked.txt"), feature).unwrap();
+    git(module, &["add", "tracked.txt"]);
+    git(module, &["commit", "-qm", "feature change"]);
+    let feature_oid = head(module);
+    git(module, &["checkout", "-q", "master"]);
+    fs::write(module.join("tracked.txt"), master).unwrap();
+    git(module, &["add", "tracked.txt"]);
+    git(module, &["commit", "-qm", "master change"]);
+    let master_oid = head(module);
+    git(module, &["push", "-q", "origin", "master"]);
+    git(module, &["checkout", "-q", "feature"]);
+    (feature_oid, master_oid)
+}
+
+#[test]
+fn unfinished_merge_rebase_cherry_pick_and_revert_block_before_stashing() {
+    let fixture = Fixture::new(&["op/merge", "op/rebase", "op/cherry", "op/revert"]);
+    let merge_repo = fixture.module("op/merge");
+    let rebase_repo = fixture.module("op/rebase");
+    let cherry_repo = fixture.module("op/cherry");
+    let revert_repo = fixture.module("op/revert");
+    for repo in [&merge_repo, &rebase_repo, &cherry_repo, &revert_repo] {
+        add_branch(repo, "develop");
+    }
+
+    // A merge conflict resolved and staged, but not committed yet.
+    setup_feature_master_conflict(&merge_repo, "feature\n", "master\n");
+    assert!(!git_try(&merge_repo, &["merge", "master"]).status.success());
+    fs::write(merge_repo.join("tracked.txt"), "resolved merge\n").unwrap();
+    git(&merge_repo, &["add", "tracked.txt"]);
+    assert_eq!(
+        git(&merge_repo, &["rev-parse", "--verify", "MERGE_HEAD"]),
+        git(&merge_repo, &["rev-parse", "master"])
+    );
+
+    // A paused rebase is found by its rebase-merge folder even without REBASE_HEAD.
+    setup_feature_master_conflict(&rebase_repo, "feature\n", "master\n");
+    assert!(
+        !git_try(&rebase_repo, &["rebase", "master"])
+            .status
+            .success()
+    );
+    assert!(rebase_repo.join(".git/rebase-merge").is_dir());
+    fs::remove_file(rebase_repo.join(".git/REBASE_HEAD")).unwrap();
+
+    // Cherry-pick conflict.
+    setup_feature_master_conflict(&cherry_repo, "feature\n", "master\n");
+    git(&cherry_repo, &["checkout", "-q", "master"]);
+    let cherry_feature = git(&cherry_repo, &["rev-parse", "feature"]);
+    assert!(
+        !git_try(&cherry_repo, &["cherry-pick", &cherry_feature])
+            .status
+            .success()
+    );
+    assert!(cherry_repo.join(".git/CHERRY_PICK_HEAD").exists());
+
+    // Revert conflict.
+    fs::write(revert_repo.join("tracked.txt"), "first\n").unwrap();
+    git(&revert_repo, &["add", "tracked.txt"]);
+    git(&revert_repo, &["commit", "-qm", "first change"]);
+    let first = head(&revert_repo);
+    fs::write(revert_repo.join("tracked.txt"), "second\n").unwrap();
+    git(&revert_repo, &["add", "tracked.txt"]);
+    git(&revert_repo, &["commit", "-qm", "second change"]);
+    git(&revert_repo, &["push", "-q", "origin", "master"]);
+    assert!(
+        !git_try(&revert_repo, &["revert", "--no-edit", &first])
+            .status
+            .success()
+    );
+    assert!(revert_repo.join(".git/REVERT_HEAD").exists());
+
+    let cases = [
+        (&merge_repo, "op/merge", "merge"),
+        (&rebase_repo, "op/rebase", "rebase"),
+        (&cherry_repo, "op/cherry", "cherry-pick"),
+        (&revert_repo, "op/revert", "revert"),
+    ];
+    let mut before = Vec::new();
+    for (repo, label, keyword) in &cases {
+        let state = (
+            branch(repo),
+            head(repo),
+            status(repo),
+            index_state(repo),
+            stash_entries(repo),
+        );
+        before.push(state.clone());
+        let output = fixture.checkout(repo, &["develop", "--safe-carry"]);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{label}: {}",
+            combined(&output)
+        );
+        let text = combined(&output);
+        assert!(text.contains("Checkout blocked"), "{label}: {text}");
+        assert!(text.contains(label), "{label}: {text}");
+        assert!(text.contains(keyword), "{label}: {text}");
+        assert_eq!(
+            (
+                branch(repo),
+                head(repo),
+                status(repo),
+                index_state(repo),
+                stash_entries(repo)
+            ),
+            state,
+            "{label} changed before refusing"
+        );
+    }
+
+    let output = fixture.checkout(&fixture.root, &["develop", "--repo", "all", "--safe-carry"]);
+    assert_eq!(output.status.code(), Some(0), "{}", combined(&output));
+    let text = combined(&output);
+    assert!(text.contains("skipping repos"), "{text}");
+    for ((repo, label, keyword), state) in cases.iter().zip(before.iter()) {
+        assert!(text.contains(label), "{text}");
+        assert!(text.contains(keyword), "{text}");
+        assert_eq!(
+            (
+                branch(repo),
+                head(repo),
+                status(repo),
+                index_state(repo),
+                stash_entries(repo)
+            ),
+            *state,
+            "{label} changed during all-scope skip"
+        );
+    }
+}
+
+#[test]
+fn force_drop_during_rebase_reports_drops_before_the_real_after_commit() {
+    let fixture = Fixture::new(&["shared/one"]);
+    let module = fixture.module("shared/one");
+    let base = head(&module);
+    git(&module, &["checkout", "-q", "-b", "feature"]);
+    fs::write(module.join("tracked.txt"), "feature\n").unwrap();
+    git(&module, &["add", "tracked.txt"]);
+    git(&module, &["commit", "-qm", "feature"]);
+    let feature_tip = head(&module);
+    git(&module, &["checkout", "-q", "master"]);
+    fs::write(module.join("tracked.txt"), "master\n").unwrap();
+    git(&module, &["add", "tracked.txt"]);
+    git(&module, &["commit", "-qm", "master"]);
+    let master_tip = head(&module);
+    git(&module, &["push", "-q", "origin", "master"]);
+    git(&module, &["branch", "develop", &master_tip]);
+    git(&module, &["checkout", "-q", "feature"]);
+    assert!(!git_try(&module, &["rebase", "master"]).status.success());
+    let mid_rebase_head = head(&module);
+    assert_ne!(mid_rebase_head, feature_tip);
+    assert_ne!(feature_tip, base);
+    assert!(module.join(".git/rebase-merge").is_dir());
+
+    let output = fixture.checkout(&module, &["develop", "--force-drop"]);
+    assert_eq!(output.status.code(), Some(0), "{}", combined(&output));
+    assert_eq!(branch(&module), "develop");
+    assert_eq!(head(&module), master_tip);
+    assert_eq!(status(&module), "");
+    assert!(!module.join(".git/rebase-merge").exists());
+    let text = combined(&output);
+    let stays_line = text
+        .lines()
+        .find(|line| line.starts_with("shared/one: stays on commit "))
+        .unwrap_or_else(|| panic!("missing stays line in {text}"));
+    assert_eq!(
+        stays_line.trim(),
+        format!("shared/one: stays on commit {feature_tip}")
+    );
+    assert!(
+        !text.contains(&format!("stays on commit {mid_rebase_head}")),
+        "{text}"
+    );
+    let drops_at = text
+        .find("drops rebase")
+        .unwrap_or_else(|| panic!("{text}"));
+    let stays_at = text.find("stays on commit").unwrap();
+    assert!(drops_at < stays_at, "{text}");
+}
+
+#[test]
+fn stash_list_failure_keeps_the_entry_and_a_truthful_message() {
+    // The list fails once after the successful push, then succeeds at restore.
+    let fixture = Fixture::new(&["shared/one"]);
+    let module = fixture.module("shared/one");
+    add_branch(&module, "develop");
+    fs::write(module.join("tracked.txt"), "staged list\n").unwrap();
+    git(&module, &["add", "tracked.txt"]);
+    fs::write(module.join("unstaged.txt"), "unstaged list\n").unwrap();
+    fs::write(module.join("untracked.txt"), "untracked list\n").unwrap();
+    let before_status = status(&module);
+    let before_index = index_state(&module);
+    let counter = fixture.temp.path().join("list-count");
+    let directory = install_wrapper(
+        &fixture,
+        r#"if cmd == "stash" and "list" in args:
+    count_file = os.environ["KONTOR_TEST_LIST_COUNT"]
+    count = 0
+    if os.path.exists(count_file):
+        try:
+            count = int(open(count_file).read().strip() or "0")
+        except Exception:
+            count = 0
+    with open(count_file, "w") as handle:
+        handle.write(str(count + 1))
+    if count == 0:
+        sys.stderr.write("fatal: simulated stash list failure\n")
+        sys.exit(1)
+"#,
+    );
+    let mut command = fixture.command(&module);
+    command
+        .env("PATH", path_with_wrapper(&directory))
+        .env("KONTOR_TEST_LIST_COUNT", &counter)
+        .arg("git")
+        .arg("checkout")
+        .arg("--config-dir")
+        .arg(&fixture.config)
+        .args(["develop", "--safe-carry"]);
+    let output = command.output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{}", combined(&output));
+    let text = combined(&output);
+    assert!(
+        text.contains("safe-carry stash was created but its object id could not be read"),
+        "{text}"
+    );
+    assert!(
+        text.contains("look for this stash message in git stash list: kontor-safe-carry-checkout-"),
+        "{text}"
+    );
+    assert!(!text.contains("no stash entry was created"), "{text}");
+    assert!(text.contains("restored; recovery copy retained"), "{text}");
+    assert_eq!(branch(&module), "master");
+    assert_eq!(status(&module), before_status);
+    assert_eq!(index_state(&module), before_index);
+    assert_eq!(stash_entries(&module).len(), 1);
+    assert_eq!(
+        fs::read_to_string(module.join("tracked.txt")).unwrap(),
+        "staged list\n"
+    );
+    assert_eq!(
+        fs::read_to_string(module.join("unstaged.txt")).unwrap(),
+        "unstaged list\n"
+    );
+    assert_eq!(
+        fs::read_to_string(module.join("untracked.txt")).unwrap(),
+        "untracked list\n"
+    );
+
+    // The list keeps failing: the entry stays with the message to look for.
+    let fixture = Fixture::new(&["shared/one"]);
+    let module = fixture.module("shared/one");
+    add_branch(&module, "develop");
+    fs::write(module.join("tracked.txt"), "kept in stash\n").unwrap();
+    let directory = install_wrapper(
+        &fixture,
+        r#"if cmd == "stash" and "list" in args:
+    sys.stderr.write("fatal: simulated permanent stash list failure\n")
+    sys.exit(1)
+"#,
+    );
+    let mut command = fixture.command(&module);
+    command
+        .env("PATH", path_with_wrapper(&directory))
+        .arg("git")
+        .arg("checkout")
+        .arg("--config-dir")
+        .arg(&fixture.config)
+        .args(["develop", "--safe-carry"]);
+    let output = command.output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{}", combined(&output));
+    let text = combined(&output);
+    assert!(
+        text.contains("look for this stash message in git stash list: kontor-safe-carry-checkout-"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "Look for this safe-carry stash message in git stash list: kontor-safe-carry-checkout-"
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("no stash entry was created"), "{text}");
+    assert_eq!(branch(&module), "master");
+    assert_eq!(stash_entries(&module).len(), 1);
+
+    // A failed push with a still-dirty folder is the only case claiming no entry.
+    let fixture = Fixture::new(&["shared/one"]);
+    let module = fixture.module("shared/one");
+    add_branch(&module, "develop");
+    fs::write(module.join("tracked.txt"), "still dirty\n").unwrap();
+    let before_status = status(&module);
+    let directory = install_wrapper(
+        &fixture,
+        r#"if cmd == "stash" and "push" in args:
+    sys.stderr.write("fatal: simulated stash push failure\n")
+    sys.exit(1)
+"#,
+    );
+    let mut command = fixture.command(&module);
+    command
+        .env("PATH", path_with_wrapper(&directory))
+        .arg("git")
+        .arg("checkout")
+        .arg("--config-dir")
+        .arg(&fixture.config)
+        .args(["develop", "--safe-carry"]);
+    let output = command.output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{}", combined(&output));
+    let text = combined(&output);
+    assert!(text.contains("failed to stash changes"), "{text}");
+    assert!(
+        text.contains("working tree still has local changes"),
+        "{text}"
+    );
+    assert!(text.contains("no stash entry was created"), "{text}");
+    assert_eq!(status(&module), before_status);
+    assert!(stash_entries(&module).is_empty());
+}
+
+#[test]
+fn hook_failure_after_switch_reports_switched_and_restores_safe_carry() {
+    let fixture = Fixture::new(&["shared/one"]);
+    let module = fixture.module("shared/one");
+    add_branch(&module, "develop");
+    fs::write(module.join("tracked.txt"), "dirty hook\n").unwrap();
+    fs::write(module.join("untracked.txt"), "untracked hook\n").unwrap();
+    let before_status = status(&module);
+    let before_index = index_state(&module);
+    let hook = module.join(".git/hooks/post-checkout");
+    fs::write(
+        &hook,
+        "#!/bin/sh\necho 'post-checkout failed loudly' >&2\nexit 7\n",
+    )
+    .unwrap();
+    let mut permissions = fs::metadata(&hook).unwrap().permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&hook, permissions).unwrap();
+
+    let output = fixture.checkout(&module, &["develop", "--safe-carry"]);
+    assert_ne!(output.status.code(), Some(0), "{}", combined(&output));
+    let text = combined(&output);
+    assert!(text.contains("shared/one: switched"), "{text}");
+    assert!(text.contains("hook failed"), "{text}");
+    assert!(!text.contains("shared/one: not switched"), "{text}");
+    assert!(text.contains("restored; recovery copy retained"), "{text}");
+    assert_eq!(branch(&module), "develop");
+    assert_eq!(status(&module), before_status);
+    assert_eq!(index_state(&module), before_index);
+    assert_eq!(stash_entries(&module).len(), 1);
+}
+
+#[test]
+fn dirty_and_unpushed_repository_is_named_for_both_blockers() {
+    let fixture = Fixture::new(&["shared/one"]);
+    let module = fixture.module("shared/one");
+    add_branch(&module, "develop");
+    fs::write(module.join("ahead.txt"), "ahead\n").unwrap();
+    git(&module, &["add", "ahead.txt"]);
+    git(&module, &["commit", "-qm", "unpushed"]);
+    fs::write(module.join("tracked.txt"), "dirty too\n").unwrap();
+    fs::write(module.join("untracked.txt"), "untracked too\n").unwrap();
+    let before = (
+        branch(&module),
+        head(&module),
+        status(&module),
+        stash_entries(&module),
+    );
+
+    let output = fixture.checkout(&module, &["develop"]);
+    assert_eq!(output.status.code(), Some(1), "{}", combined(&output));
+    let text = combined(&output);
+    assert!(
+        text.contains("Uncommitted changes detected in: shared/one"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Unpushed commits detected in: shared/one (+1 ahead)"),
+        "{text}"
+    );
+    assert_eq!(
+        (
+            branch(&module),
+            head(&module),
+            status(&module),
+            stash_entries(&module)
+        ),
+        before
+    );
+
+    let output = fixture.checkout(&fixture.root, &["develop", "--repo", "all"]);
+    assert_eq!(output.status.code(), Some(0), "{}", combined(&output));
+    let text = combined(&output);
+    assert!(
+        text.contains("Uncommitted changes detected in: shared/one"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Unpushed commits detected in: shared/one (+1 ahead)"),
+        "{text}"
+    );
+    assert_eq!(
+        (
+            branch(&module),
+            head(&module),
+            status(&module),
+            stash_entries(&module)
+        ),
+        before
+    );
+}
+
+#[test]
+fn rev_list_failure_is_refused_and_names_the_repository() {
+    let fixture = Fixture::new(&["shared/one"]);
+    let module = fixture.module("shared/one");
+    add_branch(&module, "develop");
+    let before = (
+        branch(&module),
+        head(&module),
+        status(&module),
+        stash_entries(&module),
+    );
+    let directory = install_wrapper(
+        &fixture,
+        r#"if cmd == "rev-list" and "--left-right" in args:
+    sys.stderr.write("fatal: simulated rev-list failure\n")
+    sys.exit(128)
+"#,
+    );
+    let mut command = fixture.command(&module);
+    command
+        .env("PATH", path_with_wrapper(&directory))
+        .arg("git")
+        .arg("checkout")
+        .arg("--config-dir")
+        .arg(&fixture.config)
+        .args(["develop", "--safe-carry"]);
+    let output = command.output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{}", combined(&output));
+    let text = combined(&output);
+    assert!(text.contains("shared/one"), "{text}");
+    assert!(text.contains("rev-list failed"), "{text}");
+    assert_eq!(
+        (
+            branch(&module),
+            head(&module),
+            status(&module),
+            stash_entries(&module)
+        ),
+        before
+    );
+}
+
+#[test]
+fn writing_and_network_commands_keep_git_settings_and_reading_disables_lazy_fetch() {
+    let fixture = Fixture::new(&["shared/one"]);
+    let module = fixture.module("shared/one");
+    add_branch(&module, "develop");
+    git(&module, &["push", "-q", "origin", "develop"]);
+    fs::write(module.join("tracked.txt"), "dirty settings\n").unwrap();
+    let log = fixture.temp.path().join("git-env-log");
+    let directory = install_wrapper(
+        &fixture,
+        r#"if cmd in ("status", "stash", "switch", "fetch", "merge"):
+    with open(os.environ["KONTOR_TEST_ENV_LOG"], "a") as handle:
+        handle.write("%s ssh=%s gitdir=%s nolazy=%s\n" % (" ".join(args), os.environ.get("GIT_SSH_COMMAND"), os.environ.get("GIT_DIR"), os.environ.get("GIT_NO_LAZY_FETCH")))
+"#,
+    );
+    let mut command = fixture.command(&module);
+    command
+        .env("PATH", path_with_wrapper(&directory))
+        .env("KONTOR_TEST_ENV_LOG", &log)
+        .env("GIT_SSH_COMMAND", "ssh -i /custom/key -o Custom=yes")
+        .env("GIT_DIR", "/definitely/foreign/repository.git")
+        .arg("git")
+        .arg("checkout")
+        .arg("--config-dir")
+        .arg(&fixture.config)
+        .args(["develop", "--safe-carry", "--latest"]);
+    let output = command.output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", combined(&output));
+    let text = fs::read_to_string(&log).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    let writer_line = |needle: &str| -> &str {
+        lines
+            .iter()
+            .copied()
+            .find(|line| line.contains(needle))
+            .unwrap_or_else(|| panic!("missing {needle} in {text}"))
+    };
+    for needle in [
+        "stash push",
+        "switch --no-recurse-submodules",
+        " fetch --prune origin",
+        " merge --ff-only",
+    ] {
+        let line = writer_line(needle);
+        assert!(
+            line.contains("ssh=ssh -i /custom/key -o Custom=yes"),
+            "{needle}: {line}"
+        );
+        assert!(line.contains("gitdir=None"), "{needle}: {line}");
+        assert!(line.contains("nolazy=None"), "{needle}: {line}");
+    }
+    let read_line = writer_line("status --porcelain=v1");
+    assert!(read_line.contains("gitdir=None"), "{read_line}");
+    assert!(read_line.contains("nolazy=1"), "{read_line}");
+}
+
+#[test]
+fn switch_works_in_a_partial_clone_without_no_lazy_fetch() {
+    let fixture = Fixture::new(&["shared/one"]);
+    let source = fixture.temp.path().join("partial-source");
+    fs::create_dir_all(&source).unwrap();
+    git(&source, &["init", "-q", "-b", "master"]);
+    git(&source, &["config", "user.name", "Test"]);
+    git(&source, &["config", "user.email", "test@example.com"]);
+    fs::write(source.join("tracked.txt"), "master content\n").unwrap();
+    git(&source, &["add", "tracked.txt"]);
+    git(&source, &["commit", "-qm", "master"]);
+    git(&source, &["checkout", "-q", "-b", "develop"]);
+    fs::write(source.join("tracked.txt"), "develop content\n").unwrap();
+    git(&source, &["add", "tracked.txt"]);
+    git(&source, &["commit", "-qm", "develop"]);
+    git(&source, &["checkout", "-q", "master"]);
+
+    let origin = fixture.origin("shared/one");
+    fs::create_dir_all(&origin).unwrap();
+    git(&origin, &["init", "-q", "--bare", "-b", "master"]);
+    git(&origin, &["config", "uploadpack.allowFilter", "true"]);
+    git(
+        &source,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    git(&source, &["push", "-q", "origin", "master", "develop"]);
+
+    let module = fixture.root.join("shared/one");
+    git(
+        fixture.temp.path(),
+        &[
+            "clone",
+            "-q",
+            "--filter=blob:none",
+            "--branch",
+            "master",
+            &format!("file://{}", origin.display()),
+            module.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(
+        git(&module, &["config", "--bool", "remote.origin.promisor"]),
+        "true"
+    );
+    assert_eq!(branch(&module), "master");
+
+    let output = fixture.checkout(&module, &["develop"]);
+    assert_eq!(output.status.code(), Some(0), "{}", combined(&output));
+    assert_eq!(branch(&module), "develop");
+    assert_eq!(
+        fs::read_to_string(module.join("tracked.txt")).unwrap(),
+        "develop content\n"
+    );
+    assert_eq!(status(&module), "");
+}
+
+const PTY_DRIVER: &str = r#"
+import json, os, pty, select, signal, sys, time
+spec = json.loads(os.environ["KONTOR_PTY_SPEC"])
+pid, fd = pty.fork()
+if pid == 0:
+    os.chdir(spec["cwd"])
+    os.execv(spec["program"], [spec["program"], *spec["args"]])
+start = time.time()
+buf = bytearray()
+def drain():
+    while True:
+        try:
+            ready, _, _ = select.select([fd], [], [], 0)
+        except Exception:
+            return
+        if not ready:
+            return
+        try:
+            chunk = os.read(fd, 4096)
+        except OSError:
+            return
+        if not chunk:
+            return
+        buf.extend(chunk)
+def wait_file(path, lines, timeout):
+    end = time.time() + timeout
+    while time.time() < end:
+        drain()
+        if lines is None:
+            if os.path.exists(path):
+                return True
+        else:
+            try:
+                with open(path, "r", errors="replace") as handle:
+                    if handle.read().count("\n") >= lines:
+                        return True
+            except OSError:
+                pass
+        time.sleep(0.01)
+    return False
+def wait_text(text, timeout):
+    wanted = text.encode()
+    end = time.time() + timeout
+    while time.time() < end:
+        drain()
+        if wanted in bytes(buf):
+            return True
+        try:
+            wpid, _ = os.waitpid(pid, os.WNOHANG)
+            if wpid == pid:
+                drain()
+                return wanted in bytes(buf)
+        except ChildProcessError:
+            return wanted in bytes(buf)
+        time.sleep(0.01)
+    return False
+error = None
+try:
+    for step in spec["steps"]:
+        kind = step["kind"]
+        if kind == "wait_file":
+            if not wait_file(step["path"], None, step.get("timeout", 10)):
+                error = "timed out waiting for file " + step["path"]
+                break
+        elif kind == "wait_lines":
+            if not wait_file(step["path"], step["count"], step.get("timeout", 10)):
+                error = "timed out waiting for lines in " + step["path"]
+                break
+        elif kind == "wait_text":
+            if not wait_text(step["text"], step.get("timeout", 10)):
+                error = "timed out waiting for text " + step["text"]
+                break
+        elif kind == "sleep":
+            end = time.time() + step["seconds"]
+            while time.time() < end:
+                drain()
+                time.sleep(0.01)
+        elif kind == "ctrl_c":
+            os.write(fd, b"\x03")
+            time.sleep(0.02)
+        else:
+            error = "unknown step " + kind
+            break
+except Exception as exc:
+    error = "driver exception: %r" % (exc,)
+timed_out = False
+status = None
+deadline = time.time() + spec.get("timeout", 30)
+if error is None:
+    while time.time() < deadline:
+        drain()
+        try:
+            wpid, wstatus = os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            wpid, wstatus = pid, None
+        if wpid == pid:
+            status = wstatus
+            break
+        time.sleep(0.01)
+    if status is None and not (wpid == pid):
+        timed_out = True
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+        try:
+            _, status = os.waitpid(pid, 0)
+        except OSError:
+            status = None
+else:
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
+    try:
+        _, status = os.waitpid(pid, 0)
+    except OSError:
+        status = None
+end = time.time() + 0.3
+while time.time() < end:
+    drain()
+    time.sleep(0.01)
+try:
+    os.close(fd)
+except OSError:
+    pass
+if status is not None and os.WIFEXITED(status):
+    code = os.WEXITSTATUS(status)
+elif status is not None and os.WIFSIGNALED(status):
+    code = -os.WTERMSIG(status)
+else:
+    code = None
+result = {
+    "code": code,
+    "output": buf.decode("utf-8", "replace"),
+    "error": error,
+    "timed_out": timed_out,
+    "elapsed": time.time() - start,
+}
+with open(spec["result"], "w") as handle:
+    json.dump(result, handle)
+"#;
+
+struct PtyOutcome {
+    code: Option<i32>,
+    output: String,
+    elapsed: Duration,
+}
+
+fn run_pty_checkout(
+    fixture: &Fixture,
+    cwd: &Path,
+    extra_args: &[&str],
+    envs: &[(&str, String)],
+    steps: Vec<serde_json::Value>,
+    timeout: Duration,
+) -> PtyOutcome {
+    static PTY_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let python = find_program("python3").expect("python3 is needed for the pty driver");
+    let id = PTY_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let script_path = fixture.temp.path().join(format!("pty-driver-{id}.py"));
+    fs::write(&script_path, PTY_DRIVER).unwrap();
+    let result_path = fixture.temp.path().join(format!("pty-result-{id}.json"));
+    let config_dir = fixture.config.to_string_lossy().into_owned();
+    let mut args = vec![
+        "git".to_owned(),
+        "checkout".to_owned(),
+        "--config-dir".to_owned(),
+        config_dir,
+    ];
+    args.extend(extra_args.iter().map(|value| (*value).to_owned()));
+    let spec = serde_json::json!({
+        "program": binary(),
+        "cwd": cwd.to_string_lossy(),
+        "args": args,
+        "steps": steps,
+        "result": result_path.to_string_lossy(),
+        "timeout": timeout.as_secs_f64(),
+    });
+    let mut command = Command::new(&python);
+    clean_environment(&mut command);
+    command
+        .current_dir(fixture.temp.path())
+        .env("KONTOR_PTY_SPEC", spec.to_string())
+        .arg(&script_path)
+        .stdin(Stdio::null());
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "pty driver failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let data: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&result_path).unwrap()).unwrap();
+    let pty_output = data["output"].as_str().unwrap_or_default().to_owned();
+    let error = data["error"].as_str().map(str::to_owned);
+    assert!(
+        error.is_none(),
+        "pty driver error: {error:?}\npty output:\n{pty_output}"
+    );
+    assert!(
+        !data["timed_out"].as_bool().unwrap_or(false),
+        "pty child timed out\npty output:\n{pty_output}"
+    );
+    PtyOutcome {
+        code: data["code"].as_i64().map(|value| value as i32),
+        output: pty_output,
+        elapsed: Duration::from_secs_f64(data["elapsed"].as_f64().unwrap_or(0.0)),
+    }
+}
+
+fn install_slow_clean_filter(fixture: &Fixture, module: &Path, sleep_seconds: &str) -> PathBuf {
+    fs::write(module.join(".gitattributes"), "tracked.txt filter=slow\n").unwrap();
+    git(module, &["add", ".gitattributes"]);
+    git(module, &["commit", "-qm", "slow filter attributes"]);
+    git(module, &["push", "-q", "origin", "master"]);
+    let script = fixture.temp.path().join("slow-filter.sh");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\necho call >> \"$KONTOR_TEST_FILTER_LOG\"\nsleep {sleep_seconds}\ncat\n"
+        ),
+    )
+    .unwrap();
+    let mut permissions = fs::metadata(&script).unwrap().permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&script, permissions).unwrap();
+    git(
+        module,
+        &["config", "filter.slow.clean", script.to_str().unwrap()],
+    );
+    fixture.temp.path().join("filter-log")
+}
+
+fn install_slow_post_checkout_hook(module: &Path, sleep_seconds: &str) {
+    let hook = module.join(".git/hooks/post-checkout");
+    fs::write(
+        &hook,
+        format!("#!/bin/sh\ntouch \"$KONTOR_TEST_HOOK_MARKER\"\nsleep {sleep_seconds}\n"),
+    )
+    .unwrap();
+    let mut permissions = fs::metadata(&hook).unwrap().permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&hook, permissions).unwrap();
+}
+
+#[test]
+fn pty_ctrl_c_during_stash_restores_changes_without_half_writes() {
+    let fixture = Fixture::new(&["shared/one"]);
+    let module = fixture.module("shared/one");
+    let log = install_slow_clean_filter(&fixture, &module, "1.0");
+    add_branch(&module, "develop");
+    fs::write(module.join("tracked.txt"), "dirty stash pty\n").unwrap();
+    fs::write(module.join("untracked.txt"), "untracked stash pty\n").unwrap();
+    let before_status = status(&module);
+    let before_index = index_state(&module);
+    let envs = [("KONTOR_TEST_FILTER_LOG", log.to_string_lossy().into_owned())];
+    let outcome = run_pty_checkout(
+        &fixture,
+        &module,
+        &["develop", "--safe-carry"],
+        &envs,
+        vec![
+            serde_json::json!({"kind": "wait_lines", "path": log.to_string_lossy(), "count": 1}),
+            serde_json::json!({"kind": "ctrl_c"}),
+        ],
+        Duration::from_secs(15),
+    );
+    assert_eq!(outcome.code, Some(130), "pty output:\n{}", outcome.output);
+    assert_eq!(branch(&module), "master");
+    assert_eq!(status(&module), before_status);
+    assert_eq!(index_state(&module), before_index);
+    assert_eq!(
+        fs::read_to_string(module.join("tracked.txt")).unwrap(),
+        "dirty stash pty\n"
+    );
+    assert_eq!(
+        fs::read_to_string(module.join("untracked.txt")).unwrap(),
+        "untracked stash pty\n"
+    );
+    assert_eq!(stash_entries(&module).len(), 1);
+    assert!(
+        outcome.output.contains("Checkout interrupted"),
+        "{}",
+        outcome.output
+    );
+    assert!(
+        !outcome.output.contains("Checkout complete"),
+        "{}",
+        outcome.output
+    );
+}
+
+#[test]
+fn pty_ctrl_c_during_switch_hook_reports_switched_and_restores() {
+    let fixture = Fixture::new(&["shared/one"]);
+    let module = fixture.module("shared/one");
+    add_branch(&module, "develop");
+    install_slow_post_checkout_hook(&module, "1.0");
+    let marker = fixture.temp.path().join("hook-started");
+    fs::write(module.join("tracked.txt"), "dirty switch pty\n").unwrap();
+    fs::write(module.join("untracked.txt"), "untracked switch pty\n").unwrap();
+    let before_status = status(&module);
+    let before_index = index_state(&module);
+    let envs = [(
+        "KONTOR_TEST_HOOK_MARKER",
+        marker.to_string_lossy().into_owned(),
+    )];
+    let outcome = run_pty_checkout(
+        &fixture,
+        &module,
+        &["develop", "--safe-carry"],
+        &envs,
+        vec![
+            serde_json::json!({"kind": "wait_file", "path": marker.to_string_lossy()}),
+            serde_json::json!({"kind": "ctrl_c"}),
+        ],
+        Duration::from_secs(15),
+    );
+    assert_eq!(outcome.code, Some(130), "pty output:\n{}", outcome.output);
+    assert_eq!(branch(&module), "develop");
+    assert_eq!(status(&module), before_status);
+    assert_eq!(index_state(&module), before_index);
+    assert_eq!(
+        fs::read_to_string(module.join("tracked.txt")).unwrap(),
+        "dirty switch pty\n"
+    );
+    assert_eq!(
+        fs::read_to_string(module.join("untracked.txt")).unwrap(),
+        "untracked switch pty\n"
+    );
+    assert_eq!(stash_entries(&module).len(), 1);
+    assert!(
+        outcome.output.contains("shared/one: switched"),
+        "{}",
+        outcome.output
+    );
+    assert!(outcome.output.contains("interrupted"), "{}", outcome.output);
+    assert!(
+        !outcome.output.contains("shared/one: not switched"),
+        "{}",
+        outcome.output
+    );
+    assert!(
+        outcome.output.contains("restored; recovery copy retained"),
+        "{}",
+        outcome.output
+    );
+}
+
+#[test]
+fn pty_ctrl_c_twice_during_restore_keeps_every_change() {
+    let fixture = Fixture::new(&["shared/one"]);
+    let module = fixture.module("shared/one");
+    let log = install_slow_clean_filter(&fixture, &module, "1.0");
+    add_branch(&module, "develop");
+    fs::write(module.join("tracked.txt"), "staged restore pty\n").unwrap();
+    git(&module, &["add", "tracked.txt"]);
+    fs::write(module.join("unstaged.txt"), "unstaged restore pty\n").unwrap();
+    fs::write(module.join("untracked.txt"), "untracked restore pty\n").unwrap();
+    let before_status = status(&module);
+    let before_index = index_state(&module);
+    let envs = [("KONTOR_TEST_FILTER_LOG", log.to_string_lossy().into_owned())];
+    let outcome = run_pty_checkout(
+        &fixture,
+        &module,
+        &["develop", "--safe-carry"],
+        &envs,
+        vec![
+            serde_json::json!({"kind": "wait_text", "text": "stash apply --index"}),
+            serde_json::json!({"kind": "sleep", "seconds": 0.25}),
+            serde_json::json!({"kind": "ctrl_c"}),
+            serde_json::json!({"kind": "sleep", "seconds": 0.25}),
+            serde_json::json!({"kind": "ctrl_c"}),
+        ],
+        Duration::from_secs(20),
+    );
+    assert_eq!(outcome.code, Some(130), "pty output:\n{}", outcome.output);
+    assert_eq!(branch(&module), "develop");
+    assert_eq!(status(&module), before_status);
+    assert_eq!(index_state(&module), before_index);
+    assert_eq!(
+        fs::read_to_string(module.join("tracked.txt")).unwrap(),
+        "staged restore pty\n"
+    );
+    assert_eq!(
+        fs::read_to_string(module.join("unstaged.txt")).unwrap(),
+        "unstaged restore pty\n"
+    );
+    assert_eq!(
+        fs::read_to_string(module.join("untracked.txt")).unwrap(),
+        "untracked restore pty\n"
+    );
+    assert_eq!(stash_entries(&module).len(), 1);
+    assert!(
+        outcome.output.contains("restored; recovery copy retained"),
+        "{}",
+        outcome.output
+    );
+    assert!(
+        outcome
+            .output
+            .contains("Interrupted during safe-carry restore; changes were restored"),
+        "{}",
+        outcome.output
+    );
+    assert!(
+        !outcome.output.contains("Checkout complete"),
+        "{}",
+        outcome.output
+    );
+}
+
+#[test]
+fn pty_ctrl_c_during_fetch_restores_changes_and_kills_after_grace() {
+    let fixture = Fixture::new(&["shared/one"]);
+    let module = fixture.module("shared/one");
+    add_branch(&module, "develop");
+    fs::write(module.join("tracked.txt"), "dirty fetch pty\n").unwrap();
+    fs::write(module.join("untracked.txt"), "untracked fetch pty\n").unwrap();
+    let before_status = status(&module);
+    let before_index = index_state(&module);
+    let marker = fixture.temp.path().join("fetch-started");
+    let signaled = fixture.temp.path().join("fetch-signaled");
+    let directory = install_wrapper(
+        &fixture,
+        r#"if cmd == "fetch":
+    with open(os.environ["KONTOR_TEST_FETCH_MARKER"], "w") as handle:
+        handle.write(str(os.getpid()))
+    import signal
+    def on_sigint(*_):
+        with open(os.environ["KONTOR_TEST_FETCH_SIGNALED"], "w") as handle:
+            handle.write(str(os.getpid()))
+    signal.signal(signal.SIGINT, on_sigint)
+    time.sleep(30)
+"#,
+    );
+    let envs = [
+        (
+            "PATH",
+            path_with_wrapper(&directory).to_string_lossy().into_owned(),
+        ),
+        (
+            "KONTOR_TEST_FETCH_MARKER",
+            marker.to_string_lossy().into_owned(),
+        ),
+        (
+            "KONTOR_TEST_FETCH_SIGNALED",
+            signaled.to_string_lossy().into_owned(),
+        ),
+    ];
+    let outcome = run_pty_checkout(
+        &fixture,
+        &module,
+        &["develop", "--latest", "--safe-carry"],
+        &envs,
+        vec![
+            serde_json::json!({"kind": "wait_file", "path": marker.to_string_lossy()}),
+            serde_json::json!({"kind": "ctrl_c"}),
+        ],
+        Duration::from_secs(10),
+    );
+    assert_eq!(outcome.code, Some(130), "pty output:\n{}", outcome.output);
+    assert!(
+        outcome.elapsed >= Duration::from_millis(1500),
+        "fetch was not given its grace period: {:?}\n{}",
+        outcome.elapsed,
+        outcome.output
+    );
+    assert!(
+        outcome.elapsed < Duration::from_secs(8),
+        "fetch was not killed after the grace period: {:?}\n{}",
+        outcome.elapsed,
+        outcome.output
+    );
+    assert!(
+        signaled.exists(),
+        "fetch never received SIGINT: {}",
+        outcome.output
+    );
+    let fetch_pid = fs::read_to_string(&marker).unwrap();
+    let alive = Command::new("/bin/kill")
+        .args(["-0", fetch_pid.trim()])
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(!alive.success(), "fetch process {fetch_pid} survived");
+    assert_eq!(branch(&module), "develop");
+    assert_eq!(status(&module), before_status);
+    assert_eq!(index_state(&module), before_index);
+    assert_eq!(
+        fs::read_to_string(module.join("tracked.txt")).unwrap(),
+        "dirty fetch pty\n"
+    );
+    assert_eq!(
+        fs::read_to_string(module.join("untracked.txt")).unwrap(),
+        "untracked fetch pty\n"
+    );
+    assert_eq!(stash_entries(&module).len(), 1);
+    assert!(
+        outcome.output.contains("shared/one: switched"),
+        "{}",
+        outcome.output
+    );
+    assert!(outcome.output.contains("interrupted"), "{}", outcome.output);
+    assert!(
+        outcome.output.contains("restored; recovery copy retained"),
+        "{}",
+        outcome.output
+    );
+}
+
+#[test]
+fn sigterm_and_sighup_finish_local_switch_and_restore() {
+    for signal_name in ["TERM", "HUP"] {
+        let fixture = Fixture::new(&["shared/one"]);
+        let module = fixture.module("shared/one");
+        add_branch(&module, "develop");
+        install_slow_post_checkout_hook(&module, "0.8");
+        let marker = fixture.temp.path().join(format!("hook-{signal_name}"));
+        fs::write(module.join("tracked.txt"), "dirty signal\n").unwrap();
+        fs::write(module.join("untracked.txt"), "untracked signal\n").unwrap();
+        let before_status = status(&module);
+        let before_index = index_state(&module);
+        let mut command = fixture.command(&module);
+        command
+            .env("KONTOR_TEST_HOOK_MARKER", &marker)
+            .arg("git")
+            .arg("checkout")
+            .arg("--config-dir")
+            .arg(&fixture.config)
+            .args(["develop", "--safe-carry"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let child = command.spawn().unwrap();
+        wait_for_marker(&marker, Duration::from_secs(10));
+        let pid = child.id().to_string();
+        let sent = Command::new("/bin/kill")
+            .args([&format!("-{signal_name}"), &pid])
+            .status()
+            .unwrap();
+        assert!(sent.success(), "could not send SIG{signal_name}");
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(130),
+            "SIG{signal_name}: {}",
+            combined(&output)
+        );
+        let text = combined(&output);
+        assert!(text.contains("shared/one: switched"), "{text}");
+        assert!(text.contains("interrupted"), "{text}");
+        assert!(text.contains("restored; recovery copy retained"), "{text}");
+        assert!(!text.contains("shared/one: not switched"), "{text}");
+        assert_eq!(branch(&module), "develop");
+        assert_eq!(status(&module), before_status);
+        assert_eq!(index_state(&module), before_index);
+        assert_eq!(stash_entries(&module).len(), 1);
+    }
 }

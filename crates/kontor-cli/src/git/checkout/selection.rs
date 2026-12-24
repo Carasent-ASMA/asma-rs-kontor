@@ -113,7 +113,7 @@ fn list_repo_branches(repo_path: &Path) -> Vec<String> {
         repo_path,
         &[
             "for-each-ref",
-            "--format=%(refname:short)",
+            "--format=%(refname)",
             "refs/heads",
             "refs/remotes/origin",
         ],
@@ -123,10 +123,16 @@ fn list_repo_branches(repo_path: &Path) -> Vec<String> {
     let mut names = BTreeSet::new();
     for raw in output.lines() {
         let value = raw.trim();
-        if value.is_empty() || value == "origin/HEAD" {
-            continue;
+        if let Some(name) = value.strip_prefix("refs/heads/")
+            && !name.is_empty()
+        {
+            names.insert(name.to_owned());
+        } else if let Some(name) = value.strip_prefix("refs/remotes/origin/")
+            && !name.is_empty()
+            && name != "HEAD"
+        {
+            names.insert(name.to_owned());
         }
-        names.insert(value.strip_prefix("origin/").unwrap_or(value).to_owned());
     }
     names.into_iter().collect()
 }

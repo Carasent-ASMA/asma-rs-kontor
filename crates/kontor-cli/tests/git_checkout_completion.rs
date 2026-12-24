@@ -201,6 +201,14 @@ fn completion_offers_local_and_remote_branches_for_the_chosen_repository_in_both
     add_branch(&one, "develop");
     add_branch(&one, "feature/local");
     add_remote_branch(&one, "remote/topic");
+    git(
+        &one,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/master",
+        ],
+    );
     add_branch(&two, "only-two");
 
     for shell in ["zsh", "fish"] {
@@ -224,6 +232,10 @@ fn completion_offers_local_and_remote_branches_for_the_chosen_repository_in_both
         ];
         let output = run_completion(command, shell, &words);
         let values = candidates(&output, shell);
+        assert!(
+            !values.iter().any(|value| value == "origin"),
+            "{shell}: symbolic origin/HEAD leaked as branch: {values:?}"
+        );
         for expected in ["develop", "feature/local", "remote/topic"] {
             assert!(
                 values.iter().any(|value| value == expected),
@@ -427,6 +439,14 @@ fn real_fish_completion_offers_branches_for_the_selected_repository() {
     add_branch(&one, "develop");
     add_branch(&one, "feature/local");
     add_remote_branch(&one, "remote/topic");
+    git(
+        &one,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/master",
+        ],
+    );
     add_branch(&two, "only-two");
     let init = write_shell_init(&fixture, "fish");
     let config = fixture.config.to_string_lossy().into_owned();
@@ -452,11 +472,15 @@ fn real_fish_completion_offers_branches_for_the_selected_repository() {
         );
     }
     assert!(!all.contains("origin/develop"), "fish: {stdout}");
+    assert!(
+        !all.lines()
+            .any(|line| line.trim_start().starts_with("origin\t") || line.trim() == "origin"),
+        "fish: symbolic origin/HEAD leaked: {stdout}"
+    );
     assert!(!all.contains("only-two"), "fish: {stdout}");
     let prefix = section(&stdout, "===PREFIX===");
     assert!(prefix.contains("feature/local"), "fish: {stdout}");
     assert!(!prefix.contains("develop"), "fish: {stdout}");
-    let _ = one;
 }
 
 #[test]
@@ -471,6 +495,14 @@ fn real_zsh_completion_offers_branches_for_the_current_folder_repository() {
     add_branch(&one, "develop");
     add_branch(&one, "feature/local");
     add_remote_branch(&one, "remote/topic");
+    git(
+        &one,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/master",
+        ],
+    );
     add_branch(&two, "only-two");
     let init = write_shell_init(&fixture, "zsh");
     let dump = fixture.temp.path().join("zcompdump");
@@ -503,10 +535,14 @@ fn real_zsh_completion_offers_branches_for_the_current_folder_repository() {
         );
     }
     assert!(!all.contains("origin/develop"), "zsh: {stdout}");
+    assert!(
+        !all.lines()
+            .any(|line| line.trim() == "origin" || line.trim_start().starts_with("origin:")),
+        "zsh: symbolic origin/HEAD leaked: {stdout}"
+    );
     assert!(!all.contains("only-two"), "zsh: {stdout}");
     let prefix = section(&stdout, "===PREFIX===");
     assert!(prefix.contains("feature/local"), "zsh: {stdout}");
     assert!(!prefix.contains("develop"), "zsh: {stdout}");
     assert_eq!(section(&stdout, "===MAP===").trim(), "_kontor_complete");
-    let _ = (one, two);
 }

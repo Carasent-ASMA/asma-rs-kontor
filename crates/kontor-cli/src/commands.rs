@@ -139,7 +139,6 @@ fn git_group() -> Command {
                 .long("repo")
                 .value_name("NAME")
                 .global(true)
-                .allow_hyphen_values(true)
                 .action(ArgAction::Set)
                 .help("Target repository, path or workspace root alias"),
         )
@@ -150,14 +149,12 @@ fn git_group() -> Command {
                     Arg::new("branch")
                         .value_name("BRANCH")
                         .required(true)
-                        .allow_hyphen_values(true)
                         .add(ArgValueCandidates::new(crate::git::checkout_completion_candidates)),
                 )
                 .arg(
                     Arg::new("fallback_branch")
                         .long("fallback-branch")
                         .value_name("BRANCH")
-                        .allow_hyphen_values(true)
                         .action(ArgAction::Set)
                         .help("Fallback branch when the target does not exist (default: configured base branch)"),
                 )
@@ -209,7 +206,6 @@ fn git_group() -> Command {
                     Arg::new("config_dir")
                         .long("config-dir")
                         .value_name("PATH")
-                        .allow_hyphen_values(true)
                         .action(ArgAction::Set)
                         .help("Selected project config folder; overrides KONTOR_CONFIG_DIR"),
                 )
@@ -217,7 +213,6 @@ fn git_group() -> Command {
                     Arg::new("project_root")
                         .long("project-root")
                         .value_name("PATH")
-                        .allow_hyphen_values(true)
                         .action(ArgAction::Set)
                         .help("Workspace root; defaults to walking up to the repository catalog"),
                 ),

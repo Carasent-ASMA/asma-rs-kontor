@@ -38,26 +38,12 @@ pub(super) fn stash_repo(path: &Path, label: &str, verbose: bool) -> StashOutcom
     );
     if !result.success() {
         let detail = result.detail();
-        let message_detail = if detail.is_empty() {
+        let base = if detail.is_empty() {
             format!("{label}: failed to stash changes for safe-carry")
         } else {
             format!("{label}: failed to stash changes for safe-carry: {detail}")
         };
-        // A failed push can still have created the entry; keep it visible.
-        let saved = find_stash_oids(path, &message, verbose)
-            .ok()
-            .and_then(|mut matches| (matches.len() == 1).then(|| matches.pop()).flatten())
-            .map(|oid| SavedStash {
-                label: label.to_owned(),
-                path: path.to_path_buf(),
-                oid: Some(oid),
-                message: message.clone(),
-            });
-        return StashOutcome {
-            saved,
-            failure: Some(message_detail),
-            code: nonzero(result.code),
-        };
+        return stash_failed(path, label, message, base, nonzero(result.code), verbose);
     }
     match find_stash_oids(path, &message, verbose) {
         Ok(oids) if oids.len() == 1 => {
@@ -73,15 +59,118 @@ pub(super) fn stash_repo(path: &Path, label: &str, verbose: bool) -> StashOutcom
                 code: 0,
             }
         }
-        Ok(_) | Err(_) => StashOutcome {
-            saved: None,
-            failure: Some(format!(
-                "Cannot identify safe-carry stash for {}; no stash entry was created for message: {message}",
-                path.display()
-            )),
-            code: 1,
-        },
+        Ok(oids) => {
+            let count = oids.len();
+            let reason = if count == 0 {
+                "git stash list showed no matching entry".to_owned()
+            } else {
+                format!("git stash list showed {count} matching entries")
+            };
+            let failure = format!(
+                "{label}: safe-carry stash was created but its object id could not be determined ({reason}); look for this stash message in git stash list: {message}"
+            );
+            StashOutcome {
+                saved: Some(SavedStash {
+                    label: label.to_owned(),
+                    path: path.to_path_buf(),
+                    oid: None,
+                    message,
+                }),
+                failure: Some(failure),
+                code: 1,
+            }
+        }
+        Err(reason) => {
+            let failure = format!(
+                "{label}: safe-carry stash was created but its object id could not be read ({reason}); look for this stash message in git stash list: {message}"
+            );
+            StashOutcome {
+                saved: Some(SavedStash {
+                    label: label.to_owned(),
+                    path: path.to_path_buf(),
+                    oid: None,
+                    message,
+                }),
+                failure: Some(failure),
+                code: 1,
+            }
+        }
     }
+}
+
+fn stash_failed(
+    path: &Path,
+    label: &str,
+    message: String,
+    base: String,
+    code: i32,
+    verbose: bool,
+) -> StashOutcome {
+    match find_stash_oids(path, &message, verbose) {
+        Ok(oids) if oids.len() == 1 => {
+            let oid = oids.into_iter().next().unwrap_or_default();
+            StashOutcome {
+                saved: Some(SavedStash {
+                    label: label.to_owned(),
+                    path: path.to_path_buf(),
+                    oid: Some(oid),
+                    message,
+                }),
+                failure: Some(base),
+                code,
+            }
+        }
+        Ok(oids) if oids.is_empty() && folder_has_local_changes(path, verbose) == Some(true) => {
+            let failure = format!(
+                "{base}; working tree still has local changes; no stash entry was created for message: {message}"
+            );
+            StashOutcome {
+                saved: None,
+                failure: Some(failure),
+                code,
+            }
+        }
+        Ok(oids) => {
+            let reason = if oids.is_empty() {
+                "no matching entry was listed".to_owned()
+            } else {
+                format!("git stash list showed {} matching entries", oids.len())
+            };
+            let failure = format!(
+                "{base}; safe-carry stash entry could not be identified ({reason}); look for this stash message in git stash list: {message}"
+            );
+            StashOutcome {
+                saved: Some(SavedStash {
+                    label: label.to_owned(),
+                    path: path.to_path_buf(),
+                    oid: None,
+                    message,
+                }),
+                failure: Some(failure),
+                code,
+            }
+        }
+        Err(reason) => {
+            let failure = format!(
+                "{base}; git stash list failed while checking for the entry ({reason}); look for this stash message in git stash list: {message}"
+            );
+            StashOutcome {
+                saved: Some(SavedStash {
+                    label: label.to_owned(),
+                    path: path.to_path_buf(),
+                    oid: None,
+                    message,
+                }),
+                failure: Some(failure),
+                code,
+            }
+        }
+    }
+}
+
+fn folder_has_local_changes(path: &Path, verbose: bool) -> Option<bool> {
+    let status = cleanup_read_git(path, &["status", "--porcelain=v1"], verbose);
+    status.success().then(|| !status.stdout.trim().is_empty())
 }
 
 fn find_stash_oids(path: &Path, message: &str, verbose: bool) -> Result<Vec<String>, String> {
@@ -127,13 +216,14 @@ pub(super) fn restore_stashes(stashes: &[SavedStash], verbose: bool) -> RestoreR
         };
         let Some(oid) = oid else {
             error(format!(
-                "{}: safe-carry stash identity is missing",
+                "{}: safe-carry stash could not be identified",
                 item.label
             ));
             say(format!(
-                "Recovery message retained in the stash list: {}",
+                "Look for this safe-carry stash message in git stash list: {}",
                 item.message
             ));
+            say(display_command(&item.path, &["stash", "list"]));
             failures.push((item.label.clone(), 1));
             continue;
         };

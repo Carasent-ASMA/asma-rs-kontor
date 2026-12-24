@@ -165,33 +165,66 @@ pub(super) fn run(git_matches: &ArgMatches, matches: &ArgMatches) -> ExitClass {
     let mut eligible = Vec::new();
     let mut dirty_skipped = Vec::new();
     let mut ahead_skipped = Vec::new();
+    let mut operation_skipped = Vec::new();
+    let mut detached_skipped = Vec::new();
     let mut dirty_blocked = Vec::new();
     let mut ahead_blocked = Vec::new();
+    let mut operation_blocked = Vec::new();
+    let mut detached_blocked = Vec::new();
     for (index, repo) in repos.iter().enumerate() {
         let Some(inspection) = inspections[index].as_ref() else {
             continue;
         };
+        let operations = inspection.operation_labels();
         let dirty_blocks = inspection.dirty && !options.force_drop && !options.safe_carry;
-        let ahead_blocks = inspection.ahead > 0 && !options.force_drop;
-        if !(dirty_blocks || ahead_blocks) {
+        let ahead_blocks =
+            (inspection.ahead > 0 || inspection.detached_unpushed.is_some()) && !options.force_drop;
+        let operation_blocks = !operations.is_empty() && !options.force_drop;
+        if !(dirty_blocks || ahead_blocks || operation_blocks) {
             eligible.push(index);
             continue;
         }
+        let ahead_reason = ahead_blocks
+            .then(|| unpushed_reason(&repo.label, inspection))
+            .flatten();
+        let operation_reason =
+            operation_blocks.then(|| format!("{} ({operations} in progress)", repo.label));
         if allow_skips {
             skipped[index] = true;
             if dirty_blocks {
                 dirty_skipped.push(repo.label.clone());
             }
-            if ahead_blocks {
-                ahead_skipped.push(format!("{} (+{} ahead)", repo.label, inspection.ahead));
+            if let Some(reason) = ahead_reason {
+                ahead_skipped.push(reason);
             }
-        } else if dirty_blocks {
-            dirty_blocked.push(repo.label.clone());
+            if let Some(oid) = &inspection.detached_unpushed
+                && ahead_blocks
+            {
+                detached_skipped.push((repo.label.clone(), oid.clone()));
+            }
+            if let Some(reason) = operation_reason {
+                operation_skipped.push(reason);
+            }
         } else {
-            ahead_blocked.push(format!("{} (+{} ahead)", repo.label, inspection.ahead));
+            if dirty_blocks {
+                dirty_blocked.push(repo.label.clone());
+            }
+            if let Some(reason) = ahead_reason {
+                ahead_blocked.push(reason);
+            }
+            if let Some(oid) = &inspection.detached_unpushed
+                && ahead_blocks
+            {
+                detached_blocked.push((repo.label.clone(), oid.clone()));
+            }
+            if let Some(reason) = operation_reason {
+                operation_blocked.push(reason);
+            }
         }
     }
-    if !allow_skips && (!dirty_blocked.is_empty() || !ahead_blocked.is_empty()) {
+    if !allow_skips
+        && (!dirty_blocked.is_empty() || !ahead_blocked.is_empty() || !operation_blocked.is_empty())
+    {
         error("Checkout blocked: finish current branch first");
         if !dirty_blocked.is_empty() {
             say(format!(
@@ -205,11 +238,23 @@ pub(super) fn run(git_matches: &ArgMatches, matches: &ArgMatches) -> ExitClass {
                 "Unpushed commits detected in: {}",
                 ahead_blocked.join(", ")
             ));
+            for (label, oid) in &detached_blocked {
+                say(detached_guidance(label, oid));
+            }
             say("Push current branch in all listed repos before checkout");
+        }
+        if !operation_blocked.is_empty() {
+            say(format!(
+                "Git operation in progress detected in: {}",
+                operation_blocked.join(", ")
+            ));
+            say("Finish or abort the operation before checkout, or use --force-drop");
         }
         return ExitClass::Unexpected;
     }
-    if allow_skips && (!dirty_skipped.is_empty() || !ahead_skipped.is_empty()) {
+    if allow_skips
+        && (!dirty_skipped.is_empty() || !ahead_skipped.is_empty() || !operation_skipped.is_empty())
+    {
         say("Checkout warning: skipping repos that require manual handling");
         if !dirty_skipped.is_empty() {
             say(format!(
@@ -221,6 +266,15 @@ pub(super) fn run(git_matches: &ArgMatches, matches: &ArgMatches) -> ExitClass {
             say(format!(
                 "Unpushed commits detected in: {}",
                 ahead_skipped.join(", ")
+            ));
+            for (label, oid) in &detached_skipped {
+                say(detached_guidance(label, oid));
+            }
+        }
+        if !operation_skipped.is_empty() {
+            say(format!(
+                "Git operation in progress detected in: {}",
+                operation_skipped.join(", ")
             ));
         }
         if eligible.is_empty() {
@@ -338,12 +392,22 @@ pub(super) fn run(git_matches: &ArgMatches, matches: &ArgMatches) -> ExitClass {
                     stash_failure = Some(nonzero(outcome.code));
                     break;
                 }
+                if process::interrupted() {
+                    stash_failure = Some(130);
+                    break;
+                }
+            }
+            if stash_failure.is_none() && process::interrupted() {
+                stash_failure = Some(130);
             }
             if stash_failure.is_none() {
                 say(format!("Safe-carry: stashed {} repo(s)", stashes.len()));
             }
         }
         if let Some(mut code) = stash_failure {
+            if code == 130 {
+                error("Checkout interrupted");
+            }
             if !stashes.is_empty() {
                 say("Checkout failed; restoring stashed changes from safe-carry");
                 let report = stash::restore_stashes(&stashes, options.verbose);
@@ -377,6 +441,10 @@ pub(super) fn run(git_matches: &ArgMatches, matches: &ArgMatches) -> ExitClass {
                 report_switched_status(repos, &switched_flags, &skipped);
                 return ExitClass::Code(clamp_code(code));
             }
+        }
+        if process::interrupted() {
+            report_switched_status(repos, &switched_flags, &skipped);
+            return ExitClass::Code(130);
         }
     }
 
@@ -444,17 +512,28 @@ pub(super) fn run(git_matches: &ArgMatches, matches: &ArgMatches) -> ExitClass {
     if process::interrupted() {
         failure_code = Some(130);
     }
-    if failure_code.is_none() {
-        say(completion_line(ordered_plans.len(), latest_enabled));
-    }
+    let had_failure = failure_code.is_some();
     if options.safe_carry && !stashes.is_empty() {
-        if failure_code.is_some() {
+        if had_failure {
             say("Checkout failed; restoring stashed changes from safe-carry");
         }
         let report = stash::restore_stashes(&stashes, options.verbose);
         if let Some((_, restore_code)) = report.failures.first() {
             failure_code = Some(nonzero(*restore_code));
         }
+        if process::interrupted() {
+            if !had_failure {
+                failure_code = Some(130);
+                if report.failures.is_empty() {
+                    error("Interrupted during safe-carry restore; changes were restored");
+                }
+            } else if failure_code.is_none() {
+                failure_code = Some(130);
+            }
+        }
+    }
+    if failure_code.is_none() {
+        say(completion_line(ordered_plans.len(), latest_enabled));
     }
     if let Some(code) = failure_code {
         report_switched_status(repos, &switched_flags, &skipped);
@@ -471,7 +550,6 @@ fn preview(
     fallback_branch: &str,
     latest_enabled: bool,
 ) -> ExitClass {
-    let repos = &selection.repos;
     if options.safe_carry {
         say("Safe-carry enabled: stashing scoped work, switching branch, then restoring changes");
         let mut dirty = 0usize;
@@ -541,7 +619,6 @@ fn preview(
             ));
         }
     }
-    let _ = repos;
     ExitClass::Success
 }
 
@@ -559,8 +636,8 @@ struct Inspection {
     dirty: bool,
     ahead: usize,
     upstream: bool,
-    upstream_oid: Option<String>,
     head_oid: Option<String>,
+    detached_unpushed: Option<String>,
     merge_oid: Option<String>,
     rebase_oid: Option<String>,
     cherry_oid: Option<String>,
@@ -571,11 +648,50 @@ impl Inspection {
     fn has_blockers(&self) -> bool {
         self.dirty
             || self.ahead > 0
+            || self.detached_unpushed.is_some()
             || self.merge_oid.is_some()
             || self.rebase_oid.is_some()
             || self.cherry_oid.is_some()
             || self.revert_oid.is_some()
     }
+
+    fn operation_labels(&self) -> String {
+        let mut labels = Vec::new();
+        if self.merge_oid.is_some() {
+            labels.push("merge");
+        }
+        if self.rebase_oid.is_some() {
+            labels.push("rebase");
+        }
+        if self.cherry_oid.is_some() {
+            labels.push("cherry-pick");
+        }
+        if self.revert_oid.is_some() {
+            labels.push("revert");
+        }
+        labels.join(", ")
+    }
+}
+
+fn unpushed_reason(label: &str, inspection: &Inspection) -> Option<String> {
+    let mut parts = Vec::new();
+    if inspection.ahead > 0 {
+        parts.push(format!("+{} ahead", inspection.ahead));
+    }
+    if let Some(oid) = &inspection.detached_unpushed {
+        parts.push(format!("detached commit {oid}"));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(format!("{label} ({})", parts.join(", ")))
+    }
+}
+
+fn detached_guidance(label: &str, oid: &str) -> String {
+    format!(
+        "Detached HEAD commit {oid} in {label} is not on any branch or tag; save it with: git branch <name> {oid}"
+    )
 }
 
 fn inspect_repo(repo: &ChosenRepo, verbose: bool) -> Result<Inspection, String> {
@@ -642,35 +758,85 @@ fn inspect_repo(repo: &ChosenRepo, verbose: bool) -> Result<Inspection, String> 
         verbose,
     );
     let upstream = upstream_ref.success();
-    let upstream_oid = if upstream {
-        let oid = process::read_git(path, &["rev-parse", "--verify", "@{u}"], verbose);
-        oid.success()
-            .then(|| oid.stdout.trim().to_owned())
-            .filter(|value| !value.is_empty())
-    } else {
-        None
-    };
     let ahead = if upstream {
         let counts = process::read_git(
             path,
             &["rev-list", "--left-right", "--count", "@{u}...HEAD"],
             verbose,
         );
-        if counts.success() {
-            counts
-                .stdout
-                .split_whitespace()
-                .nth(1)
-                .and_then(|value| value.parse::<usize>().ok())
-                .unwrap_or(0)
-        } else {
-            0
+        if !counts.success() {
+            let detail = counts.detail();
+            return Err(format!(
+                "{}: git rev-list failed{}",
+                repo.label,
+                detail_suffix(&detail)
+            ));
         }
+        let Some(value) = counts.stdout.split_whitespace().nth(1) else {
+            return Err(format!(
+                "{}: git rev-list returned unexpected output: {}",
+                repo.label,
+                counts.stdout.trim()
+            ));
+        };
+        value.parse::<usize>().map_err(|_| {
+            format!(
+                "{}: git rev-list returned an invalid count: {value}",
+                repo.label
+            )
+        })?
     } else {
         0
     };
+    let symbol = process::read_git(
+        path,
+        &["symbolic-ref", "--quiet", "--short", "HEAD"],
+        verbose,
+    );
+    let detached_unpushed = if !symbol.success() {
+        match &head_oid {
+            Some(oid) => {
+                let contains = process::read_git(
+                    path,
+                    &[
+                        "for-each-ref",
+                        "--contains",
+                        "HEAD",
+                        "--format=%(refname)",
+                        "refs/heads",
+                        "refs/remotes",
+                        "refs/tags",
+                    ],
+                    verbose,
+                );
+                if !contains.success() {
+                    let detail = contains.detail();
+                    return Err(format!(
+                        "{}: git for-each-ref failed{}",
+                        repo.label,
+                        detail_suffix(&detail)
+                    ));
+                }
+                if contains.stdout.trim().is_empty() {
+                    Some(oid.clone())
+                } else {
+                    None
+                }
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
     let merge_oid = optional_ref(path, "MERGE_HEAD", verbose);
-    let rebase_oid = optional_ref(path, "REBASE_HEAD", verbose);
+    let rebase_head = optional_ref(path, "REBASE_HEAD", verbose);
+    let rebase_folder = git_path_is_dir(path, "rebase-merge", verbose)
+        || git_path_is_dir(path, "rebase-apply", verbose);
+    let rebase_oid = if rebase_folder || rebase_head.is_some() {
+        Some(rebase_head.unwrap_or_default())
+    } else {
+        None
+    };
     let cherry_oid = optional_ref(path, "CHERRY_PICK_HEAD", verbose);
     let revert_oid = optional_ref(path, "REVERT_HEAD", verbose);
     Ok(Inspection {
@@ -678,13 +844,31 @@ fn inspect_repo(repo: &ChosenRepo, verbose: bool) -> Result<Inspection, String> 
         dirty,
         ahead,
         upstream,
-        upstream_oid,
         head_oid,
+        detached_unpushed,
         merge_oid,
         rebase_oid,
         cherry_oid,
         revert_oid,
     })
+}
+
+fn git_path_is_dir(path: &Path, name: &str, verbose: bool) -> bool {
+    let query = process::read_git(path, &["rev-parse", "--git-path", name], verbose);
+    if !query.success() {
+        return false;
+    }
+    let value = query.stdout.trim();
+    if value.is_empty() {
+        return false;
+    }
+    let candidate = Path::new(value);
+    let resolved = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        path.join(candidate)
+    };
+    resolved.is_dir()
 }
 
 fn optional_ref(path: &Path, name: &str, verbose: bool) -> Option<String> {
@@ -788,14 +972,11 @@ fn switch_args(local_exists: bool, branch: &str) -> Vec<String> {
     }
 }
 
-fn pull_args(branch: &str) -> Vec<String> {
+fn fast_forward_args(branch: &str) -> Vec<String> {
     vec![
-        "pull".to_owned(),
+        "merge".to_owned(),
         "--ff-only".to_owned(),
-        "--no-recurse-submodules".to_owned(),
-        "--".to_owned(),
-        REMOTE.to_owned(),
-        branch.to_owned(),
+        format!("refs/remotes/{REMOTE}/{branch}"),
     ]
 }
 
@@ -880,6 +1061,27 @@ fn interrupted_result(plan: &PlanItem) -> RepoResult {
     }
 }
 
+fn current_branch(path: &Path, verbose: bool) -> Option<String> {
+    let result = process::read_git(
+        path,
+        &["symbolic-ref", "--quiet", "--short", "HEAD"],
+        verbose,
+    );
+    if !result.success() {
+        return None;
+    }
+    let value = result.stdout.trim();
+    (!value.is_empty()).then(|| value.to_owned())
+}
+
+fn interrupted_failure(label: &str) -> Failure {
+    Failure {
+        message: format!("{label}: interrupted"),
+        code: 130,
+        interrupted: true,
+    }
+}
+
 fn run_checkout_one(plan: &PlanItem, latest_enabled: bool, verbose: bool) -> RepoResult {
     let mut result = RepoResult {
         repo_index: plan.repo_index,
@@ -891,23 +1093,32 @@ fn run_checkout_one(plan: &PlanItem, latest_enabled: bool, verbose: bool) -> Rep
         failure: None,
     };
     if process::interrupted() {
-        result.failure = Some(Failure {
-            message: format!("{}: interrupted", plan.label),
-            code: 130,
-            interrupted: true,
-        });
+        result.failure = Some(interrupted_failure(&plan.label));
         return result;
     }
     let switch = switch_args(plan.local_exists, &plan.desired);
     let switch_refs: Vec<&str> = switch.iter().map(String::as_str).collect();
     let switched = process::write_git(&plan.path, &switch_refs, verbose);
     if !switched.success() {
-        if switched.interrupted || process::interrupted() {
-            result.failure = Some(Failure {
-                message: format!("{}: interrupted", plan.label),
-                code: 130,
-                interrupted: true,
-            });
+        if current_branch(&plan.path, verbose).as_deref() == Some(plan.desired.as_str()) {
+            result.switched = true;
+            if process::interrupted() {
+                result.failure = Some(interrupted_failure(&plan.label));
+            } else {
+                let detail = switched.detail();
+                result.failure = Some(Failure {
+                    message: format!(
+                        "{}: switched to '{}' but a hook failed{}",
+                        plan.label,
+                        plan.desired,
+                        detail_suffix(&detail)
+                    ),
+                    code: nonzero(switched.code),
+                    interrupted: false,
+                });
+            }
+        } else if switched.interrupted || process::interrupted() {
+            result.failure = Some(interrupted_failure(&plan.label));
         } else {
             let detail = switched.detail();
             result.failure = Some(Failure {
@@ -923,18 +1134,18 @@ fn run_checkout_one(plan: &PlanItem, latest_enabled: bool, verbose: bool) -> Rep
         return result;
     }
     result.switched = true;
+    if process::interrupted() {
+        result.failure = Some(interrupted_failure(&plan.label));
+        return result;
+    }
     if !latest_enabled {
         return result;
     }
     let fetch = ["fetch", "--prune", REMOTE];
-    let fetched = process::write_git(&plan.path, &fetch, verbose);
+    let fetched = process::network_git(&plan.path, &fetch, verbose);
     if !fetched.success() {
         if fetched.interrupted || process::interrupted() {
-            result.failure = Some(Failure {
-                message: format!("{}: interrupted", plan.label),
-                code: 130,
-                interrupted: true,
-            });
+            result.failure = Some(interrupted_failure(&plan.label));
         } else {
             let detail = fetched.detail();
             result.failure = Some(Failure {
@@ -950,27 +1161,27 @@ fn run_checkout_one(plan: &PlanItem, latest_enabled: bool, verbose: bool) -> Rep
         return result;
     }
     if process::interrupted() {
-        result.failure = Some(Failure {
-            message: format!("{}: interrupted", plan.label),
-            code: 130,
-            interrupted: true,
-        });
+        result.failure = Some(interrupted_failure(&plan.label));
         return result;
     }
     if !branch_exists_on_origin(&plan.path, &plan.desired, verbose) {
-        result.skipped_latest = true;
+        if process::interrupted() {
+            result.failure = Some(interrupted_failure(&plan.label));
+        } else {
+            result.skipped_latest = true;
+        }
         return result;
     }
-    let pull = pull_args(&plan.desired);
+    if process::interrupted() {
+        result.failure = Some(interrupted_failure(&plan.label));
+        return result;
+    }
+    let pull = fast_forward_args(&plan.desired);
     let pull_refs: Vec<&str> = pull.iter().map(String::as_str).collect();
     let pulled = process::write_git(&plan.path, &pull_refs, verbose);
     if !pulled.success() {
         if pulled.interrupted || process::interrupted() {
-            result.failure = Some(Failure {
-                message: format!("{}: interrupted", plan.label),
-                code: 130,
-                interrupted: true,
-            });
+            result.failure = Some(interrupted_failure(&plan.label));
         } else {
             let detail = pulled.detail();
             result.failure = Some(Failure {
@@ -984,6 +1195,10 @@ fn run_checkout_one(plan: &PlanItem, latest_enabled: bool, verbose: bool) -> Rep
                 interrupted: false,
             });
         }
+        return result;
+    }
+    if process::interrupted() {
+        result.failure = Some(interrupted_failure(&plan.label));
         return result;
     }
     result.synced = true;
@@ -1024,33 +1239,21 @@ fn force_drop_actions(inspection: &Inspection) -> Vec<Vec<String>> {
 
 fn force_drop_commit_lines(inspection: &Inspection, label: &str) -> Vec<String> {
     let mut lines = Vec::new();
-    if inspection.ahead > 0 && inspection.upstream {
-        if let Some(stays) = inspection
-            .upstream_oid
-            .as_ref()
-            .or(inspection.head_oid.as_ref())
-        {
-            lines.push(format!("{label}: stays on commit {stays}"));
-        }
-        if let Some(drops) = &inspection.head_oid {
-            lines.push(format!("{label}: drops commit {drops}"));
-        }
-    } else if inspection.head_oid.is_some() {
-        if let Some(stays) = &inspection.head_oid {
-            lines.push(format!("{label}: stays on commit {stays}"));
-        }
-        let has_operations = inspection.merge_oid.is_some()
-            || inspection.rebase_oid.is_some()
-            || inspection.cherry_oid.is_some()
-            || inspection.revert_oid.is_some();
-        if !has_operations
-            && inspection.dirty
-            && let Some(head) = &inspection.head_oid
-        {
-            lines.push(format!(
-                "{label}: drops uncommitted changes on commit {head}"
-            ));
-        }
+    if inspection.ahead > 0
+        && inspection.upstream
+        && let Some(drops) = &inspection.head_oid
+    {
+        lines.push(format!("{label}: drops commit {drops}"));
+    }
+    if let Some(drops) = &inspection.detached_unpushed {
+        lines.push(format!("{label}: drops detached commit {drops}"));
+    }
+    if inspection.dirty
+        && let Some(head) = &inspection.head_oid
+    {
+        lines.push(format!(
+            "{label}: drops uncommitted changes on commit {head}"
+        ));
     }
     for (name, oid) in [
         ("merge", &inspection.merge_oid),
@@ -1069,6 +1272,25 @@ fn force_drop_commit_lines(inspection: &Inspection, label: &str) -> Vec<String> 
     lines
 }
 
+fn print_force_drop_after(label: &str, path: &Path, verbose: bool) {
+    let branch = process::cleanup_read_git(
+        path,
+        &["symbolic-ref", "--quiet", "--short", "HEAD"],
+        verbose,
+    );
+    if !branch.success() {
+        return;
+    }
+    let head = process::cleanup_read_git(path, &["rev-parse", "--verify", "HEAD"], verbose);
+    if !head.success() {
+        return;
+    }
+    let oid = head.stdout.trim();
+    if !oid.is_empty() {
+        say(format!("{label}: stays on commit {oid}"));
+    }
+}
+
 fn force_drop_repo(
     inspection: &Inspection,
     label: &str,
@@ -1083,7 +1305,14 @@ fn force_drop_repo(
             "{label}: ahead commits detected but no upstream configured; keeping local commits"
         ));
     }
-    for action in force_drop_actions(inspection) {
+    let actions = force_drop_actions(inspection);
+    let mut ran_any = false;
+    let mut stopped = false;
+    for action in &actions {
+        if process::interrupted() {
+            stopped = true;
+            break;
+        }
         say(format!("{label}: force-drop step"));
         let args: Vec<&str> = action.iter().map(String::as_str).collect();
         if !verbose {
@@ -1097,6 +1326,13 @@ fn force_drop_repo(
                 format!("{label}: force-drop step failed{}", detail_suffix(&detail)),
             ));
         }
+        ran_any = true;
+    }
+    if ran_any {
+        print_force_drop_after(label, path, verbose);
+    }
+    if stopped || process::interrupted() {
+        return Err((130, format!("{label}: interrupted")));
     }
     Ok(())
 }

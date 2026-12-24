@@ -1,20 +1,25 @@
 //! Bounded Git process execution for checkout, with interrupt observation.
 //!
 //! Read-only probes keep optional locks disabled so even a dry run cannot
-//! refresh the index. Cleanup commands deliberately ignore an interrupt so a
-//! safe-carry restore runs to completion before the process exits.
+//! refresh the index. Local file-changing commands run in their own process
+//! group and are always allowed to finish, even after Ctrl+C, SIGTERM or
+//! SIGHUP; the flag is observed between steps. Only the network fetch may be
+//! stopped: it receives SIGINT, has two seconds to end by itself, and is then
+//! killed with its process group.
 
 use std::io::{Read, Write as _};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Once;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::super::gitcmd;
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 static INSTALL: Once = Once::new();
+
+const NETWORK_GRACE: Duration = Duration::from_secs(2);
 
 const NOISE_PREFIXES: &[&str] = &[
     "** WARNING: connection is not using a post-quantum key exchange algorithm.",
@@ -40,16 +45,35 @@ pub(super) fn install_interrupt_handler() {
                 #[cfg(unix)]
                 {
                     use tokio::signal::unix::{SignalKind, signal};
-                    match signal(SignalKind::interrupt()) {
-                        Ok(mut stream) => {
-                            let _ = ready_sender.send(());
-                            while stream.recv().await.is_some() {
-                                INTERRUPTED.store(true, Ordering::SeqCst);
-                            }
+                    let mut streams = Vec::new();
+                    if let Ok(stream) = signal(SignalKind::interrupt()) {
+                        streams.push(stream);
+                    }
+                    if let Ok(stream) = signal(SignalKind::terminate()) {
+                        streams.push(stream);
+                    }
+                    if let Ok(stream) = signal(SignalKind::hangup()) {
+                        streams.push(stream);
+                    }
+                    let _ = ready_sender.send(());
+                    loop {
+                        let fired = match streams.as_mut_slice() {
+                            [one] => one.recv().await.is_some(),
+                            [one, two] => tokio::select! {
+                                result = one.recv() => result.is_some(),
+                                result = two.recv() => result.is_some(),
+                            },
+                            [one, two, three] => tokio::select! {
+                                result = one.recv() => result.is_some(),
+                                result = two.recv() => result.is_some(),
+                                result = three.recv() => result.is_some(),
+                            },
+                            _ => return,
+                        };
+                        if !fired {
+                            return;
                         }
-                        Err(_) => {
-                            let _ = ready_sender.send(());
-                        }
+                        INTERRUPTED.store(true, Ordering::SeqCst);
                     }
                 }
                 #[cfg(not(unix))]
@@ -164,12 +188,52 @@ pub(super) fn display_command(cwd: &Path, args: &[&str]) -> String {
     parts.join(" ")
 }
 
-fn execute(command: Command, display: String, verbose: bool, interruptible: bool) -> RunResult {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InterruptPolicy {
+    /// Read-only probe: stop promptly when an interrupt arrives.
+    Read,
+    /// File-changing local step: never killed, allowed to finish; the flag is
+    /// observed between steps.
+    Local,
+    /// Network step: stop on interrupt, allowing up to two seconds to exit,
+    /// then kill the process group.
+    Network,
+}
+
+#[cfg(unix)]
+fn interrupt_group(pid: u32) -> bool {
+    let Some(pid) = rustix::process::Pid::from_raw(pid as i32) else {
+        return false;
+    };
+    rustix::process::kill_process_group(pid, rustix::process::Signal::INT).is_ok()
+}
+
+#[cfg(not(unix))]
+fn interrupt_group(_pid: u32) -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn kill_group(pid: u32) {
+    if let Some(pid) = rustix::process::Pid::from_raw(pid as i32) {
+        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_group(_pid: u32) {}
+
+fn execute(command: Command, display: String, verbose: bool, policy: InterruptPolicy) -> RunResult {
     if verbose {
         say(&display);
     }
     let mut command = command;
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(unix)]
+    if matches!(policy, InterruptPolicy::Local | InterruptPolicy::Network) {
+        use std::os::unix::process::CommandExt as _;
+        command.process_group(0);
+    }
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
@@ -186,6 +250,7 @@ fn execute(command: Command, display: String, verbose: bool, interruptible: bool
     let stdout_thread = std::thread::spawn(move || read_all(stdout_pipe));
     let stderr_thread = std::thread::spawn(move || read_all(stderr_pipe));
     let mut interrupted_run = false;
+    let mut kill_deadline: Option<Instant> = None;
     let code = loop {
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -195,21 +260,48 @@ fn execute(command: Command, display: String, verbose: bool, interruptible: bool
                 break status.code().unwrap_or(1);
             }
             Ok(None) => {
-                if interruptible && interrupted() {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    interrupted_run = true;
-                    break 130;
+                match policy {
+                    InterruptPolicy::Local => {}
+                    InterruptPolicy::Read => {
+                        if interrupted() {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            interrupted_run = true;
+                            break 130;
+                        }
+                    }
+                    InterruptPolicy::Network => {
+                        if kill_deadline.is_none() && interrupted() {
+                            interrupted_run = true;
+                            if !interrupt_group(child.id()) {
+                                let _ = child.kill();
+                            }
+                            kill_deadline = Some(Instant::now() + NETWORK_GRACE);
+                        }
+                        if let Some(deadline) = kill_deadline
+                            && Instant::now() >= deadline
+                        {
+                            kill_group(child.id());
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            break 130;
+                        }
+                    }
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
             Err(_) => {
+                kill_group(child.id());
                 let _ = child.kill();
                 let _ = child.wait();
                 break 1;
             }
         }
     };
+    if interrupted_run && matches!(policy, InterruptPolicy::Network) {
+        // Make sure no network helper still holds the output pipes open.
+        kill_group(child.id());
+    }
     let stdout = stdout_thread.join().unwrap_or_default();
     let stderr = stderr_thread.join().unwrap_or_default();
     if verbose {
@@ -219,7 +311,11 @@ fn execute(command: Command, display: String, verbose: bool, interruptible: bool
             }
         }
     }
-    let interrupted = interrupted_run || (interruptible && interrupted());
+    let interrupted = match policy {
+        InterruptPolicy::Local => false,
+        InterruptPolicy::Read => interrupted_run || interrupted(),
+        InterruptPolicy::Network => interrupted_run,
+    };
     RunResult {
         code: if interrupted { 130 } else { code },
         stdout,
@@ -253,27 +349,60 @@ fn read_all(pipe: Option<impl Read>) -> String {
 pub(super) fn read_git(cwd: &Path, args: &[&str], verbose: bool) -> RunResult {
     let mut command = gitcmd::read_only(cwd);
     command.args(args);
-    execute(command, display_command(cwd, args), verbose, true)
+    execute(
+        command,
+        display_command(cwd, args),
+        verbose,
+        InterruptPolicy::Read,
+    )
 }
 
+/// A local file-changing command that is always allowed to finish.
 pub(super) fn write_git(cwd: &Path, args: &[&str], verbose: bool) -> RunResult {
     let mut command = gitcmd::write(cwd);
     command.args(args);
-    execute(command, display_command(cwd, args), verbose, true)
+    execute(
+        command,
+        display_command(cwd, args),
+        verbose,
+        InterruptPolicy::Local,
+    )
+}
+
+/// A network command: the only step that may be stopped on interrupt.
+pub(super) fn network_git(cwd: &Path, args: &[&str], verbose: bool) -> RunResult {
+    let mut command = gitcmd::write(cwd);
+    command.args(args);
+    execute(
+        command,
+        display_command(cwd, args),
+        verbose,
+        InterruptPolicy::Network,
+    )
 }
 
 /// A read used while recovering, which must finish even after Ctrl+C arrived.
 pub(super) fn cleanup_read_git(cwd: &Path, args: &[&str], verbose: bool) -> RunResult {
     let mut command = gitcmd::read_only(cwd);
     command.args(args);
-    execute(command, display_command(cwd, args), verbose, false)
+    execute(
+        command,
+        display_command(cwd, args),
+        verbose,
+        InterruptPolicy::Local,
+    )
 }
 
 /// A cleanup command that must finish even after Ctrl+C arrived.
 pub(super) fn cleanup_git(cwd: &Path, args: &[&str], verbose: bool) -> RunResult {
     let mut command = gitcmd::write(cwd);
     command.args(args);
-    execute(command, display_command(cwd, args), verbose, false)
+    execute(
+        command,
+        display_command(cwd, args),
+        verbose,
+        InterruptPolicy::Local,
+    )
 }
 
 /// A collision-resistant token for one safe-carry stash message.

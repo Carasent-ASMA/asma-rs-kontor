@@ -2,35 +2,82 @@
 //!
 //! Callers run these sequentially inside their own worker (at most eight
 //! worker threads), so no single refresh starts more than eight Git processes.
+//! Inherited variables that would point Git at another repository, index or
+//! object store are removed; every other Git setting (identity, SSH command,
+//! configuration) stays intact. Lazy fetching is disabled for reads only.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 
-fn base_command() -> Command {
-    let mut command = Command::new("git");
-    // A caller's inherited Git context must not redirect this selected
-    // workspace to another repository, index or object store.
-    for (key, _) in std::env::vars_os() {
-        if key.as_encoded_bytes().starts_with(b"GIT_") {
-            command.env_remove(key);
+const FALLBACK_LOCAL_ENV_VARS: &[&str] = &[
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_GRAFT_FILE",
+    "GIT_INDEX_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_PREFIX",
+    "GIT_SHALLOW_FILE",
+    "GIT_COMMON_DIR",
+];
+
+fn local_env_vars() -> &'static [String] {
+    static VARS: OnceLock<Vec<String>> = OnceLock::new();
+    VARS.get_or_init(|| {
+        let output = Command::new("git")
+            .args(["rev-parse", "--local-env-vars"])
+            .stdin(Stdio::null())
+            .output();
+        if let Ok(output) = output
+            && output.status.success()
+        {
+            let names: Vec<String> = String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|line| line.starts_with("GIT_"))
+                .map(str::to_owned)
+                .collect();
+            if !names.is_empty() {
+                return names;
+            }
         }
+        FALLBACK_LOCAL_ENV_VARS
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect()
+    })
+}
+
+fn base_command(read_only: bool) -> Command {
+    let mut command = Command::new("git");
+    for key in local_env_vars() {
+        command.env_remove(key);
     }
-    command
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_NO_LAZY_FETCH", "1")
-        .stdin(Stdio::null());
+    command.env("GIT_TERMINAL_PROMPT", "0").stdin(Stdio::null());
+    if read_only {
+        command.env("GIT_NO_LAZY_FETCH", "1");
+    } else {
+        command.env_remove("GIT_NO_LAZY_FETCH");
+    }
     command
 }
 
 fn command() -> Command {
-    let mut command = base_command();
+    let mut command = base_command(true);
     command.env("GIT_OPTIONAL_LOCKS", "0");
     command
 }
 
 /// A read-only Git command in one worktree that cannot refresh the index,
-/// recurse into submodules or follow the caller's Git environment.
+/// recurse into submodules or follow the caller's local Git environment.
 pub(crate) fn read_only(cwd: &Path) -> Command {
     let mut command = command();
     command
@@ -45,7 +92,7 @@ pub(crate) fn read_only(cwd: &Path) -> Command {
 /// Submodule recursion stays off so a chosen repository is the only one
 /// changed by its own command.
 pub(crate) fn write(cwd: &Path) -> Command {
-    let mut command = base_command();
+    let mut command = base_command(false);
     command
         .arg("-C")
         .arg(cwd)
