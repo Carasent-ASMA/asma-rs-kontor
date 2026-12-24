@@ -68,8 +68,8 @@ struct Shift {
     /// Each review says whether a company refused more work.
     jobs: JoinSet<bool>,
     active: HashMap<Id, Open>,
-    /// When the limits of a session were last tried, and on which Paseo.
-    proven: Option<(Timestamp, Option<String>)>,
+    /// When the limits of a session were last tried, and with what.
+    proven: Option<(Timestamp, String)>,
     paused_until: Option<Timestamp>,
 }
 
@@ -116,20 +116,21 @@ impl Shift {
 
         let now = Timestamp::now();
         let resting = self.paused_until.is_some_and(|until| now < until);
+        let models = || settings.checkers.iter().chain(&settings.specialists);
+        let with = format!("{:?} {:?}", server.version, models().collect::<Vec<_>>());
         let proven = self.proven.as_ref();
-        if proven.is_none_or(|(at, on)| *on != server.version || now > *at + 24.hours()) {
+        if proven.is_none_or(|(at, before)| *before != with || now > *at + 24.hours()) {
             self.proven = None;
             if resting {
                 return Err("nobody has proved yet that a session can only read".to_owned());
             }
-            let models = settings.checkers.iter().chain(&settings.specialists);
-            let tried = models.map(|m| probe::held(&paseo, &live.project, m, &live.folder));
+            let tried = models().map(|m| probe::held(&paseo, &live.project, m, &live.folder));
             let tried: Result<Vec<_>, _> = join_all(tried).await.into_iter().collect();
             if let Err(reason) = tried {
                 self.paused_until = Some(now + 1.hour());
                 return Err(reason);
             }
-            self.proven = Some((now, server.version.clone()));
+            self.proven = Some((now, with));
         }
 
         let forge = Forge {
@@ -273,15 +274,16 @@ fn not_reviewed(reason: &str, again: bool) -> String {
 
 /// The mark for one result, in GitHub's words and in ours.
 fn verdict(outcome: &Outcome, again: bool) -> (&'static str, String) {
+    let grave = outcome.open_questions.iter().any(|q| q.harm.is_grave());
     match (&outcome.mark, outcome.open_questions.len()) {
         (Mark::Passed, 0) if !outcome.doubts() => ("success", "Passed".to_owned()),
+        (Mark::Passed, _) if grave => (
+            "success",
+            "Nothing proven, but an open question about a leak or lost data".to_owned(),
+        ),
         (Mark::Passed, _) if !outcome.left_out.is_empty() => (
             "success",
             "Nothing proven, but not every specialist was asked".to_owned(),
-        ),
-        (Mark::Passed, _) if outcome.doubts() => (
-            "success",
-            "Nothing proven, but an open question about a leak or lost data".to_owned(),
         ),
         (Mark::Passed, open) => ("success", format!("Passed, open questions: {open}")),
         (Mark::ChangesNeeded, _) => (
@@ -577,6 +579,8 @@ mod tests {
         let mut short = outcome(Mark::Passed);
         short.left_out.push(Specialist::Contracts);
         assert!(!verdict(&short, true).1.contains("Passed"));
+        short.open_questions.clone_from(&open.open_questions);
+        assert!(verdict(&short, true).1.contains("a leak or lost data"));
         let (state, text) = mark(Mark::NotReviewed("why".to_owned()));
         assert_eq!((state, text.ends_with(AGAIN)), ("error", true));
     }

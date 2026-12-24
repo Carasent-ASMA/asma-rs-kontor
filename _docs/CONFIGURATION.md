@@ -961,8 +961,8 @@ is loaded. A file named `STOP` in `folder` stops new reviews. The overview in
 Paseo reads `<data home>/kontor/review-desk`, so use that as `folder`. After
 going back to an older desk, remove `state.json` there.
 
-Before its first review, after a change of the Paseo version and once a day, the
-desk tries to break out of a session with every model. It works only when no
+Before its first review, after a change of Paseo or of the models and once a day,
+the desk tries to break out of a session with every model. It works only when no
 limit gives way. `kontor-review-desk probe` does the same by hand.
 
 ### The PR desk contract

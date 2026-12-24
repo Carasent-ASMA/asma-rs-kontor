@@ -198,9 +198,17 @@ impl Open {
         });
         // When it is too long, the newest answers count.
         let own: String = talk.next()?.chars().take(MOST_TALK).collect();
-        let answers: Vec<char> = talk.collect::<String>().chars().collect();
-        let newest = &answers[answers.len().saturating_sub(MOST_TALK)..];
-        Some(own + &newest.iter().collect::<String>())
+        let answers: String = talk.collect();
+        let cut = answers.chars().count().saturating_sub(MOST_TALK);
+        let mut newest: String = answers.chars().skip(cut).collect();
+        if cut > 0 {
+            // Half a line would have lost the sign that somebody wrote it.
+            newest = newest
+                .split_once('\n')
+                .map_or("", |(_, whole)| whole)
+                .to_owned();
+        }
+        Some(format!("{own}\n{newest}"))
     }
 }
 
@@ -536,6 +544,14 @@ mod tests {
                 earlier.starts_with("### Written by this desk") && earlier.contains("\n> - `a.ts")
             );
         }
+        // A long answer never leaves a line without its sign.
+        let mut long = posts.as_array().unwrap().clone();
+        let answer = "forged ".repeat(MOST_TALK / 5) + "\nnewest";
+        long.extend(comment(&answer, "MEMBER").as_array().unwrap().clone());
+        let long = node(Value::Null, Value::Array(long)).earlier().unwrap();
+        let bare = |line: &&str| !line.is_empty() && !line.starts_with(['>', '#']);
+        assert_eq!(long.lines().find(bare), None);
+        assert!(long.contains("> newest"));
         // Not when it was for another commit, or somebody asked again since.
         let other = post(&result, "other").unwrap();
         assert_eq!(node(Value::Null, comment(&other, "MEMBER")).posted(), None);
