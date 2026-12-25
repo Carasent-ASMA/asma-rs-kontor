@@ -51,6 +51,7 @@ kontor-jira = { path = "../kontor-jira", version = "=0.3.0" }
 assert_cmd = { workspace = true }
 predicates = { workspace = true }
 serde_json = { workspace = true }
+futures = { workspace = true }
 axum = { workspace = true }
 kontor-api = { path = "../kontor-api", version = "=0.3.0" }
 kontor-daemon = { path = "../kontor-daemon", version = "=0.3.0" }
