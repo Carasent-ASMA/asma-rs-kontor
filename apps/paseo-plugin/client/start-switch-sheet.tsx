@@ -30,6 +30,7 @@ import type { DirectoryEntry, DirectoryState } from "./session-directory";
 import { buildOrganizationTree, flattenOrganizationTree, sessionState, type OrganizationRow } from "./session-organization";
 import { byLastActivity, totalsDetail, type SessionTotals } from "./session-row-format";
 import { heldOrder, type HeldOrder } from "./list-order";
+import { sessionSeparated } from "./organization-order";
 import { backgroundUnavailable, type SessionStateCount } from "./session-state-counts";
 import { SessionPulseContext, SessionStateMarker } from "./session-state-marker";
 import { startSwitchCounts, type SwitchView } from "./session-state-shortcuts";
@@ -441,6 +442,10 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
   const matchedEntries = useMemo(() => switchList(entries, status, query, clock.now, recent.record, preferences.favorites, true).rows.filter((entry) => entry.archivedAt === null),
     [entries, status, query, clock.now, recent.record, preferences.favorites]);
   const matches = matchedEntries.map((entry) => entry.id);
+  const groupedOrder = useRef<HeldOrder | null>(null);
+  const heldGroups = heldOrder(status === "activity" ? groupedOrder.current : null, matches, JSON.stringify([hostId, project?.id, status, query]), clock.now);
+  useEffect(() => { groupedOrder.current = heldGroups; });
+  const heldKey = heldGroups.ids.join("\n");
   const [detailsId, setDetailsId] = useState<string | null>(null);
   const selectionScope = JSON.stringify([hostId, project?.id]);
   const selection = useArchiveSelection(selectionScope, matches, folder ? entries : undefined);
@@ -469,8 +474,9 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
   const archiveSelected = () => {
     if (!archive.disabled && !runFamily) bulkReview.begin();
   };
+  // Grouped, these two keep their own order inside each group, held in Last activity like the flat rows.
   const chronological = status === "recent" || status === "activity";
-  const layout = chronological ? "flat" : presentation.layout;
+  const layout = presentation.layout;
   const unavailable = remote ? hostStatus === "online" ? "You can open sessions on this server. To start or change them, install or update Kontor there." : "Sessions open again when this server reconnects."
     : !sameHost ? "These project settings belong to a different host. Reconnect before creating a session."
     : organization.state.status !== "ready" ? "Waiting for this host’s project settings." : createAvailability(create.state);
@@ -513,11 +519,11 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
         perform: () => archive.onArchive(entry) },
     ];
   };
-  const row = (entry: DirectoryEntry, testID?: string) => {
+  const row = (entry: DirectoryEntry, separated: boolean, testID?: string) => {
     // A selection started before this server's connection dropped waits, so a remote row always opens.
     const selecting = selection.selecting && !remote;
     const openable = !remote || (hostStatus === "online" && canOpen && isListed?.(entry.id) === true);
-    const dense = <DenseSessionRow key={entry.id} testID={testID} entry={entry} colors={colors} clock={clock} opened={opened.get(entry.id) ?? null} originTime={status === "activity" ? "asked" : undefined}
+    const dense = <DenseSessionRow key={entry.id} testID={testID} separated={separated} entry={entry} colors={colors} clock={clock} opened={opened.get(entry.id) ?? null} originTime={status === "activity" ? "asked" : undefined}
       current={entry.id === currentId} totals={totals.get(entry.id) ?? null} onSelectStart={entry.archivedAt === null && !remote ? () => select(entry) : undefined} note={openable ? null : "Unavailable"}
       mode={selecting ? { kind: "select", selected: selection.selected.includes(entry.id), unavailable: entry.archivedAt !== null ? "Archived sessions are not selected." : null }
         : { kind: "open", actions: <SessionActionsMenu entry={entry} colors={colors} actions={actionsFor(entry)} /> }}
@@ -581,9 +587,8 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
       </View>
       {query ? <IconButton label="Clear search" icon="X" colors={colors} onPress={() => find("")} /> : null}
       <SessionLayoutControl value={layout} colors={colors} onChange={(next) => void organization.save({ layout: next })}
-        disabled={chronological ? `Tree view is not available in ${quickFilterLabel(status)}, which is always one list.`
-          : remote ? "Tree view can only be changed on the original server."
-          : organization.state.status === "ready" ? undefined : "Tree view is not ready: the saved view is not readable yet."} />
+        disabled={remote ? "Grouped view can only be changed on the original server."
+          : organization.state.status === "ready" ? undefined : "Grouped view is not ready: the saved view is not readable yet."} />
     </View>
   </>;
   // The host's popover shows no more than its own body height, so Filter's list scrolls inside what is left under the tiles.
@@ -621,10 +626,11 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
   const persistence = persistenceNote(recent.persistence);
   const closeTopLevel = matchedEntries.length > MATCHES_SHOWN;
   const tree = useMemo(() => layout === "grouped"
-    ? flattenOrganizationTree(buildOrganizationTree({ entries: matchedEntries, favorites: preferences.favorites, siblingOrder: preferences.siblingOrder, displayMappings: preferences.displayMappings, grouping: presentation.grouping }),
+    ? flattenOrganizationTree(buildOrganizationTree({ entries: matchedEntries, favorites: preferences.favorites, siblingOrder: preferences.siblingOrder, displayMappings: preferences.displayMappings, grouping: presentation.grouping,
+      leafOrder: chronological ? new Map(heldKey.split("\n").map((id, index) => [id, index])) : undefined }),
       // Long lists start with top-level groups closed so every desk fits; choices made here win.
       expanded, false, (group) => !(closeTopLevel && group.depth === 0))
-    : null, [layout, matchedEntries, preferences.favorites, preferences.siblingOrder, preferences.displayMappings, presentation.grouping, expanded, closeTopLevel]);
+    : null, [layout, matchedEntries, preferences.favorites, preferences.siblingOrder, preferences.displayMappings, presentation.grouping, expanded, closeTopLevel, chronological, heldKey]);
   // Top-level groups always show with their complete numbers; each open group caps its own descendants until Show more.
   const grouped = useMemo(() => {
     if (!tree) return null;
@@ -656,13 +662,13 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
     {archive.notice ? <Text testID="kontor-switch-archive-result" accessibilityRole={archive.notice.error ? "alert" : undefined} role={archive.notice.error ? undefined : "status"} accessibilityLiveRegion="polite" style={{ ...muted, color: archive.notice.error ? colors.statusWarning : colors.foreground }}>{archive.notice.message}</Text> : null}
     {archive.notice?.review ? <Action small label="Open Sessions to review archive" colors={colors} onPress={() => showView("sessions", "all", "")} /> : null}
     {status === "recent" ? <DeviceNote colors={colors} help={COVERAGE} /> : null}
-    {grouped ? grouped.rows.map((item) => {
+    {grouped ? grouped.rows.map((item, index) => {
       const key = item.kind === "group" ? item.group.key : `${item.parentKey}:${item.entry.id}`;
       return <OrganizationRowView key={key} row={item} colors={colors} compact={compact} disabled={false} arranging={false} selected={false} favorite={false}
         onToggle={() => { if (item.kind === "group") setExpanded((current) => ({ ...current, [item.group.key]: !item.expanded })); }} onMove={() => undefined} onSelect={() => undefined}>
-        {item.kind === "session" ? row(item.entry, `session-row-${item.entry.id}`) : null}
+        {item.kind === "session" ? row(item.entry, sessionSeparated(grouped.rows[index + 1]), `session-row-${item.entry.id}`) : null}
       </OrganizationRowView>;
-    }) : rows.map((entry) => row(entry))}
+    }) : rows.map((entry, index) => row(entry, index < rows.length - 1))}
     {empty ? <Text testID="kontor-switch-empty" style={{ ...muted, fontSize: 12, lineHeight: 16, paddingVertical: 10 }}>{empty}</Text> : null}
     <View style={{ borderTopWidth: 1, borderColor: colors.border, marginTop: 6, paddingTop: 4, gap: 2 }}>
       <View style={{ flexDirection: "row", alignItems: "center", gap: 6, minHeight: 32 }}>

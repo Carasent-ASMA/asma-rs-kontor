@@ -17,7 +17,7 @@ fs.mkdirSync(output, { recursive: true });
 const report = { cases: [], nativeDeviceAndAT: 'unverified', host: 'existing isolated fictional prototype only' };
 let server, browser;
 
-// Tree view is one toggle: off is the plain list, on is the tree.
+// Grouped view is one toggle: off is the plain list, on is the tree.
 async function treeView(page, on) {
   const toggle = page.getByTestId('sessions-tree-view');
   if ((await toggle.getAttribute('aria-pressed')) !== String(on)) await toggle.click();

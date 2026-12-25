@@ -11,6 +11,7 @@ import tempfile
 import time
 import unittest
 from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout
+from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -529,7 +530,7 @@ class Dispatch(unittest.TestCase):
                 receipt = self.deliver(supervise=True, watch_grant=lambda *_: DIGEST)
         self.assertEqual(receipt["status"], "accepted")
         self.assertEqual(receipt["phase"], "accepted")
-        self.assertNotIn("note", receipt)
+        self.assertEqual(receipt["note"], d._LEAD_RESTART_NOTE)
         self.assertEqual(self.sends, [PROMPT])
         self.assertEqual(waits, [1.0])
         project = d.guidance._config(self.root)[0]
@@ -579,7 +580,7 @@ class Dispatch(unittest.TestCase):
                 receipt = self.deliver(supervise=True, watch_grant=lambda *_: DIGEST)
         self.assertEqual(receipt["status"], "uncertain")
         self.assertEqual(receipt["phase"], "sending")
-        self.assertNotIn("note", receipt)
+        self.assertEqual(receipt["note"], d._LEAD_RESTART_NOTE)
         self.assertEqual(self.sends, [PROMPT])
         sleep.assert_not_called()
 
@@ -666,7 +667,7 @@ class Dispatch(unittest.TestCase):
                 )
         self.assertEqual(receipt["status"], "uncertain")
         self.assertEqual(receipt["phase"], "sending")
-        self.assertNotIn("note", receipt)
+        self.assertEqual(receipt["note"], d._LEAD_RESTART_NOTE)
         self.assertEqual(sends, [PROMPT])
         self.assertEqual(self.sends, [])
         self.assertEqual(len(self.agents), 1)
@@ -2133,7 +2134,12 @@ class ContinuationEvidence(unittest.TestCase):
         place = dict(workspace_id="w", cwd="/tmp/repo")
         attempt = dict(provider="codex", model="m", mode="auto", effort="xhigh")
         crash = "Codex app-server exited with code 17 and signal null\nprovider crashed"
-        row = dict(type="assistant_message", text="[System Error] " + crash)
+        crashed_at = datetime.now(timezone.utc)
+        row = dict(
+            type="assistant_message",
+            text="[System Error] " + crash,
+            timestamp=crashed_at.isoformat().replace("+00:00", "Z"),
+        )
         self.assertEqual(d.continuation.trigger({}, "error", [row]), "provider_exit")
         evidence = dict(
             **place,
@@ -2145,6 +2151,9 @@ class ContinuationEvidence(unittest.TestCase):
             seq=12,
             error=d._sha(crash),
             last=d._sha(row["text"]),
+            quiet=int(
+                (datetime.now(timezone.utc) - crashed_at).total_seconds() * 1000
+            ),
         )
         with patch.dict(os.environ, PASEO_HOST=""), patch.object(subprocess, "run") as run:
 

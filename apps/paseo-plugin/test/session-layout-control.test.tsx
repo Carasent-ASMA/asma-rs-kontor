@@ -28,11 +28,11 @@ function mount(value: "grouped" | "flat", disabled?: string) {
     icon: walk(tree).find((node) => node.type === "Icon")! };
 }
 
-describe("tree view toggle", () => {
+describe("Grouped view toggle", () => {
   it("is one unpressed button over the plain list, whose help says what the tree does", () => {
     const { button, icon, look, press, onChange } = mount("flat");
-    expect(button.props).toMatchObject({ testID: "sessions-tree-view", accessibilityRole: "button", accessibilityLabel: "Tree view", "aria-pressed": false, accessibilityState: { selected: false } });
-    expect(fixture.helpTexts).toEqual(["Tree view. Show sessions in groups, such as desks and workstreams, instead of one plain list."]);
+    expect(button.props).toMatchObject({ testID: "sessions-tree-view", accessibilityRole: "button", accessibilityLabel: "Grouped view", "aria-pressed": false, accessibilityState: { selected: false } });
+    expect(fixture.helpTexts).toEqual(["Grouped view. Show sessions in groups, such as desks and workstreams, instead of one plain list."]);
     expect(button.props.accessibilityHint).toBe(fixture.helpTexts[0]);
     expect(look()).toMatchObject({ borderWidth: 1, borderColor: colors.border, minWidth: 40, minHeight: 40 });
     expect(icon.props).toMatchObject({ name: "ListTree", color: colors.foregroundMuted });
@@ -42,8 +42,8 @@ describe("tree view toggle", () => {
 
   it("shows the tree as pressed with a primary border and icon, and returns to the plain list", () => {
     const { button, icon, look, press, onChange } = mount("grouped");
-    expect(button.props).toMatchObject({ accessibilityLabel: "Tree view", "aria-pressed": true, accessibilityState: { selected: true } });
-    expect(fixture.helpTexts).toEqual(["Tree view is on. Press to show sessions in one plain list again."]);
+    expect(button.props).toMatchObject({ accessibilityLabel: "Grouped view", "aria-pressed": true, accessibilityState: { selected: true } });
+    expect(fixture.helpTexts).toEqual(["Grouped view is on. Press to show sessions in one plain list again."]);
     expect(look()).toMatchObject({ borderWidth: 1, borderColor: primaryInk(colors), minWidth: 40, minHeight: 40 });
     // A click also focuses on the web: it adds nothing, and the browser rings keyboard focus itself. Native focus is keyboard-only.
     vi.stubGlobal("document", {});
@@ -55,9 +55,9 @@ describe("tree view toggle", () => {
     expect(onChange).toHaveBeenCalledExactlyOnceWith("flat");
   });
 
-  it.each([false, true])("says why a view has no tree and changes nothing (native: %s)", (native) => {
+  it.each([false, true])("says why it cannot be changed and changes nothing (native: %s)", (native) => {
     fixture.native = native;
-    const why = "Tree view is not available in Recent, which is always one list.";
+    const why = "Grouped view can only be changed on the original server.";
     const { tree, button, look, press, onChange } = mount("flat", why);
     expect((tree as Element).props["aria-disabled"]).toBe(true);
     expect(button.props).toMatchObject({ accessibilityHint: why, accessibilityState: { selected: false, disabled: true } });
@@ -71,7 +71,7 @@ describe("tree view toggle", () => {
 
   it("shows the reason in its own note on a native tap, on the side with room, until a second tap or a short time", () => {
     vi.useFakeTimers(); fixture.native = true;
-    const why = "Tree view is not available in Last activity, which is always one list.";
+    const why = "Grouped view is not ready: the saved view is not readable yet.";
     const note = (tree: ReactNode) => walk(tree).find((node) => node.props.testID === "sessions-tree-view-note");
     const first = mount("flat", why);
     expect(note(first.tree)).toBeUndefined();

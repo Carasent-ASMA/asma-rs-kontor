@@ -35,6 +35,10 @@ _SEND_READBACK_NOTE = (
     "The work was handed to Paseo, is not confirmed yet, Kontor keeps checking, "
     "do not send it again."
 )
+_LEAD_RESTART_NOTE = (
+    "Kontor restarts this worker in the same chat after a short connection error, "
+    "normally within 2 minutes; wait that long."
+)
 _ZERO_SUB_CONTINUE = (
     "You were interrupted by a usage limit; that has been sorted out. "
     "Continue exactly where you left off."
@@ -748,6 +752,34 @@ def _newest_closed(project, place: dict, seats: list[dict]) -> dict:
     return seats[0]
 
 
+def _stopped_agents(project: str | None) -> set[str]:
+    if not project:
+        return set()
+    try:
+        path = guidance._state_file(project, create=False)
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+            rows = db.execute("SELECT body FROM dispatch").fetchall()
+    except (OSError, sqlite3.Error, ValueError):
+        return set()
+    stopped = set()
+    for (body,) in rows:
+        if not isinstance(body, str):
+            continue
+        try:
+            state = json.loads(body)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(state, dict):
+            continue
+        for attempt in state.get("attempts") or []:
+            if (isinstance(attempt, dict)
+                    and isinstance(attempt.get("stopped_id"), str)
+                    and attempt["stopped_id"]
+                    and isinstance(attempt.get("agent_id"), str)):
+                stopped.add(attempt["agent_id"])
+    return stopped
+
+
 def _vacant(
     place: dict,
     role: str,
@@ -767,6 +799,7 @@ def _vacant(
     candidate = None
     correction = []
     seats = _rows("ls", "-g", "--background")
+    stopped = _stopped_agents(project)
     if known:
         matches = [seat for seat in seats if seat.get("id") == known]
         require(
@@ -779,6 +812,8 @@ def _vacant(
             continue
         labels = direct._mapping(seat.get("labels"))
         status = seat.get("status")
+        if status == "error" and seat.get("id") in stopped:
+            continue
         if allow_correction and labels.get("role") == role:
             correction.append(seat)
             continue
@@ -908,7 +943,7 @@ def _inspect(
     )
     info["full_log_page"] = len(timeline["items"]) == 1000
     rows = [direct._mapping(row) for row in timeline["items"]]
-    rows = [row for row in rows if row.get("type") != "reasoning"]
+    rows = continuation.settle([row for row in rows if row.get("type") != "reasoning"])
     require(all(r.get("type") != "parent_input" for r in rows), "Unexpected input type.")
     if correction:
         start = next(
@@ -979,6 +1014,10 @@ def _probe(info: dict, rows: list[dict], check: str, provider: str | None = None
         provider or info.get("Provider"), status, rows[1]
     ):
         return "capacity"
+    if status == "error" and answer.startswith("[System Error] ") and continuation.transport_error(
+        continuation.error_text(answer), provider or info.get("Provider")
+    ):
+        return "stopped"
     raise DispatchError("No verified capacity refusal. Reconcile this seat.")
 
 
@@ -1037,6 +1076,9 @@ def _lead_follow_limit(state, info, rows):
     recovery = state.get("recovery") or {}
     resumed = recovery.get("attempts") or []
     if resumed and isinstance(resumed[-1], dict) and resumed[-1].get("reason") == "transport":
+        return True
+    last = continuation.closing(info.get("Status"), rows, _effective(state).get("provider"))
+    if last is continuation.CUT_OFF:
         return True
     if info.get("Status") != "error" or rows[-1].get("type") != "assistant_message":
         return False
@@ -1168,7 +1210,7 @@ def _correlate(
                     if kind == "provider_switch":
                         receipt.update(status="later_input")
                         return None
-                    if kind in reply.INPUT_TYPES and not (
+                    if kind in reply.INPUT_TYPES and not continuation.own_input(row) and not (
                         kind == "parent_input"
                         and parent is not None
                         and (limit or lead_follow)
@@ -1240,7 +1282,7 @@ def _correlate(
     parent = _registered_parent(state)
     for row in rows[cursor:]:
         kind = row.get("type")
-        if kind not in reply.INPUT_TYPES:
+        if kind not in reply.INPUT_TYPES or continuation.own_input(row):
             continue
         if not (limit or lead_follow):
             receipt.update(status="later_input")
@@ -1296,12 +1338,17 @@ def _guard_work(place, attempt, info, rows, recovery, pool=None, *, allow_descen
         isinstance(last_input, str) and bool(last_input.strip()),
         "Missing continuation input.",
     )
+    own = [row.get("messageId") for row in rows if continuation.own_input(row)]
+    extra = {"own": own} if own else {}
     if pool:
         session, seq = continuation.session(
-            place, attempt, info["Status"], rows[-2], last_input, pool
+            place, attempt, info["Status"], rows[-2], last_input, pool, **extra
         )
     else:
-        session, seq = continuation.session(place, attempt, info["Status"], rows[-1], last_input)
+        last = continuation.closing(info["Status"], rows, attempt["provider"])
+        session, seq = continuation.session(
+            place, attempt, info["Status"], last, last_input, **extra
+        )
     require(
         session == recovery["session"] and seq > (recovery["attempts"] or [recovery])[-1]["seq"],
         "Session or queue changed.",
@@ -1723,10 +1770,12 @@ def _supervise(
         ):
             return receipt
         offset = next(i for i in reversed(range(len(rows))) if rows[i]["type"] in reply.INPUT_TYPES)
+        last = rows[-2] if pool else continuation.closing(info["Status"], rows, attempt["provider"])
+        silent = last is continuation.CUT_OFF
         reason = continuation.trigger(
             fields,
-            info["Status"],
-            rows[offset + 1 :],
+            "error" if silent else info["Status"],
+            rows[offset + 1 :] + ([last] if silent else []),
             cwd=place["cwd"],
             pool=attempt["provider"] if pool else None,
             provider=attempt["provider"],
@@ -1792,7 +1841,7 @@ def _supervise(
                 authorize()
             # A confirmed capacity failure can change provider only under the
             # original binding. Re-read ownership and history after resolution.
-            failure_text = rows[-2 if pool else -1]["text"]
+            failure_text = last["text"]
             failed = {a["agent_id"] for a in state["attempts"][:-1]}
 
             def recheck():
@@ -1858,7 +1907,7 @@ def _supervise(
                 deadline = datetime.strptime(until, "%Y-%m-%dT%H:%M:%SZ").replace(
                     tzinfo=timezone.utc
                 )
-                error = rows[-2 if pool else -1]["text"]
+                error = last["text"]
                 transport = dict(
                     id=str(uuid.uuid4()),
                     prior_input=rows[offset]["messageId"],
@@ -1870,6 +1919,8 @@ def _supervise(
                     expiry=int(deadline.timestamp() * 1000),
                 )
                 if not switching:
+                    if silent:
+                        transport["silent"] = True
                     if lead_follow:
                         record["lead_follow"] = True
                     record["resume"] = transport
@@ -1921,6 +1972,8 @@ def _supervise(
                     return {**receipt, "status": "held", "reason": "native_switch_preflight"}
                 break
         except (ValueError, OSError):
+            if silent:  # Not proven: nothing changes for this job.
+                return {**receipt, "status": "accepted"}
             return {**receipt, "status": "held", "reason": "continuation_preflight"}
         if restart:
             continue
@@ -2073,7 +2126,9 @@ def _observe(state, info, rows, check, place, title, accept) -> dict:
             and not guidance._text(rows[-1].get("text")).startswith("[System Error] ")
         ):
             receipt.update(status="reply_candidate")
-        elif info.get("Status") == "error":
+        elif info.get("Status") == "error" or continuation.closing(
+            info.get("Status"), rows, _effective(state).get("provider")
+        ) is continuation.CUT_OFF:
             receipt.update(status="interrupted")
     elif "accepted_id" in attempt:
         receipt.update(status="history_unconfirmed", message_id=attempt["accepted_id"])
@@ -2866,6 +2921,30 @@ def _dispatch(
     correction_worker = None
     correction_retry = False
     skip_correction = False
+    restarted = False
+
+    def start_again(attempt, info, rows):
+        nonlocal restarted
+        require(
+            "reuse" not in attempt and "correction" not in attempt,
+            "The connection failed before any work was sent. Run the same command again.",
+        )
+        attempt.update(agent_id=info["Id"])
+        _save(project, goal, state, "placing")
+        time.sleep(continuation.QUIET / 1000)
+        latest, events = _inspect(place, attempt, labels, title, owner)
+        require(
+            latest.get("Status") == "error" and events == rows,
+            "Placement is not settled.",
+        )
+        attempt["stopped_id"] = rows[0]["messageId"]
+        _save(project, goal, state, "capacity")
+        if restarted:
+            raise DispatchError(
+                "The connection failed before any work was sent. Run the same command again."
+            )
+        restarted = True
+
     while True:
         failed = tuple(a["account"] for a in attempts if a.get("refusal_id"))
         placing = state.get("phase") in (None, "capacity")
@@ -2997,6 +3076,9 @@ def _dispatch(
                 check_refusal(attempt)
                 attempt.update(agent_id=info["Id"], refusal_id=rows[0]["messageId"])
                 _save(project, goal, state, "capacity")
+                continue
+            if status == "stopped":
+                start_again(attempt, info, rows)
                 continue
         _deadline(place)
         route = direct.resolve_direct(
@@ -3140,6 +3222,9 @@ def _dispatch(
         outcome = (_reuse_ready(info, rows, attempt) if "reuse" in attempt
                    else _probe(info, rows, check, attempt.get("provider")))
         attempt["agent_id"] = info["Id"]
+        if outcome == "stopped":
+            start_again(attempt, info, rows)
+            continue
         if outcome == "capacity":
             if "correction" in attempt:
                 raise DispatchError(_WORKER_LIMIT)
@@ -3394,5 +3479,7 @@ def _dispatch(
             if receipt.get("status") == "uncertain":
                 receipt["note"] = _SEND_READBACK_NOTE
         if owner:
+            if "note" not in receipt:
+                receipt["note"] = _LEAD_RESTART_NOTE
             return {**receipt, "lead_subscribed": lead_subscribed is True}
         return receipt

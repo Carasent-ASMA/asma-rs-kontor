@@ -70,11 +70,11 @@ export function sessionPresentation(view: Pick<SessionViewState, "layout" | "gro
 }
 
 /**
- * Layout chooses the flat list, except that Recent is always one list in the order sessions were opened; the saved
- * layout stays as it is. No other filter changes presentation.
+ * Layout alone chooses the flat list; no filter changes presentation. Grouped, Recent keeps the order sessions were
+ * opened inside each group.
  */
 export function isResultMode(view: Pick<SessionViewState, "query" | "status" | "task" | "layout" | "grouping">, preferences: Pick<OrganizationSettings, "layout" | "grouping"> = DEFAULT_ORGANIZATION_SETTINGS): boolean {
-  return view.status === "recent" || sessionPresentation(view, preferences).layout === "flat";
+  return sessionPresentation(view, preferences).layout === "flat";
 }
 
 /** Count narrowing choices only. Presentation and explicit route context are separate. */

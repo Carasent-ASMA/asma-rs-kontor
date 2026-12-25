@@ -115,10 +115,10 @@ describe("filtered results and the tree position", () => {
     expect(twice).toEqual(cleared);
   });
 
-  it("keeps layout independent from query, state, task and scope, except that Recent is always one list", () => {
+  it("keeps layout independent from query, state, task and scope, Recent included", () => {
     expect(readSessionView("host-a").status).toBe("recent");
     expect(isResultMode(readSessionView("host-a"))).toBe(true);
-    expect(isResultMode({ ...readSessionView("host-a"), layout: "grouped" })).toBe(true);
+    expect(isResultMode({ ...readSessionView("host-a"), layout: "grouped" })).toBe(false);
     patchSessionView("host-a", { status: "current" });
     expect(isResultMode(readSessionView("host-a"))).toBe(true);
     patchSessionView("host-a", { layout: "grouped" });
@@ -135,7 +135,7 @@ describe("filtered results and the tree position", () => {
 
   it("remembers the tree position on entering results and restores it on leaving", () => {
     patchSessionView("host-a", { status: "current", layout: "grouped", scrollOffset: 640 });
-    expect(sessionViewTransition(readSessionView("host-a"), { status: "recent" }, 600)).toEqual({ status: "recent", treeOffset: 600, peek: null, scrollOffset: 0 });
+    expect(sessionViewTransition(readSessionView("host-a"), { status: "recent" }, 600)).toEqual({ status: "recent", peek: null });
     const enter = sessionViewTransition(readSessionView("host-a"), { layout: "flat", query: "qa" }, 600);
     expect(enter).toEqual({ layout: "flat", query: "qa", treeOffset: 600, peek: null, scrollOffset: 0 });
     patchSessionView("host-a", { ...enter, scrollOffset: 90 });
