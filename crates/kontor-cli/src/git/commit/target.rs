@@ -36,6 +36,7 @@ pub(super) struct Options {
     pub(super) repo: Option<String>,
     pub(super) config_dir: Option<String>,
     pub(super) project_root: Option<String>,
+    pub(super) state_root: Option<String>,
 }
 
 pub(super) fn parse_options(git_matches: &ArgMatches, matches: &ArgMatches) -> Options {
@@ -55,6 +56,10 @@ pub(super) fn parse_options(git_matches: &ArgMatches, matches: &ArgMatches) -> O
         repo: repo_option(git_matches, matches),
         config_dir: option(matches, "config_dir"),
         project_root: option(matches, "project_root"),
+        state_root: option(matches, "state_root")
+            .or_else(|| option(git_matches, "state_root"))
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty()),
     }
 }
 

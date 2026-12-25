@@ -163,12 +163,21 @@ pub fn write_realm_state(dir: &Path, base_url: &str) -> PathBuf {
     dir.to_path_buf()
 }
 
-/// Make the repository's `origin` point at a GitHub URL for attestation while
-/// keeping the actual push on the fixture's local bare remote through
-/// `pushurl`.
-pub fn use_github_url_with_local_push(module: &Path, bare: &Path, slug: &str) {
+/// Make the repository fetch from the fixture's local bare remote while its
+/// real push address is GitHub, so attestation applies.
+pub fn use_github_push_with_local_fetch(module: &Path, bare: &Path, slug: &str) {
     let url = format!("https://github.com/{slug}.git");
-    let _ = super::git_try(module, &["remote", "set-url", "origin", &url]);
+    super::git(
+        module,
+        &["remote", "set-url", "origin", bare.to_str().unwrap()],
+    );
+    super::git(module, &["config", "remote.origin.pushurl", &url]);
+}
+
+/// Make the repository fetch from GitHub while its real push address is local.
+pub fn use_github_fetch_with_local_push(module: &Path, bare: &Path, slug: &str) {
+    let url = format!("https://github.com/{slug}.git");
+    super::git(module, &["remote", "set-url", "origin", &url]);
     super::git(
         module,
         &["config", "remote.origin.pushurl", bare.to_str().unwrap()],

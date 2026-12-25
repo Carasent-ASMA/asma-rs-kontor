@@ -156,6 +156,7 @@ pub(super) fn execute_push(
                 sha,
                 base_branch,
                 project_key,
+                options.state_root.as_deref(),
                 Some(workspace_root),
                 options.without_attestation,
                 "Push blocked by policy",

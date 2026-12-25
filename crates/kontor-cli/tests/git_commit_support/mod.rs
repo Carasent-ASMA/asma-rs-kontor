@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
-pub fn commit_command(fixture: &Fixture, cwd: &Path, args: &[&str]) -> Command {
+fn commit_base_command(fixture: &Fixture, cwd: &Path) -> Command {
     let mut command = fixture.command(cwd);
     for name in [
         "KONTOR_AUTH",
@@ -30,8 +30,12 @@ pub fn commit_command(fixture: &Fixture, cwd: &Path, args: &[&str]) -> Command {
     ] {
         command.env_remove(name);
     }
+    command.arg("git");
     command
-        .arg("git")
+}
+
+fn finish_commit_command(mut command: Command, fixture: &Fixture, args: &[&str]) -> Command {
+    command
         .arg("commit")
         .arg("--config-dir")
         .arg(&fixture.config)
@@ -39,6 +43,52 @@ pub fn commit_command(fixture: &Fixture, cwd: &Path, args: &[&str]) -> Command {
         .arg(&fixture.root);
     command.args(args);
     command
+}
+
+pub fn commit_command(fixture: &Fixture, cwd: &Path, args: &[&str]) -> Command {
+    let command = commit_base_command(fixture, cwd);
+    finish_commit_command(command, fixture, args)
+}
+
+pub fn commit_command_with_state_root(
+    fixture: &Fixture,
+    cwd: &Path,
+    state_root: &Path,
+    args: &[&str],
+) -> Command {
+    let mut command = commit_base_command(fixture, cwd);
+    command.arg("--state-root").arg(state_root);
+    finish_commit_command(command, fixture, args)
+}
+
+/// A wrapper that turns a GitHub push address with a local fetch address into
+/// a real push to the local fetch address, so tests can exercise the GitHub
+/// attestation path without a network.
+pub fn local_push_wrapper(fixture: &Fixture) -> PathBuf {
+    install_wrapper(
+        fixture,
+        r#"
+if cmd == "push":
+    try:
+        push_index = args.index("push")
+        i = push_index + 1
+        while i < len(args) and args[i].startswith("-"):
+            i += 1
+        remote = args[i]
+        repo = args[args.index("-C") + 1]
+        fetch = subprocess.run([REAL, "-C", repo, "remote", "get-url", remote], capture_output=True, text=True)
+        push = subprocess.run([REAL, "-C", repo, "remote", "get-url", "--push", remote], capture_output=True, text=True)
+        local = fetch.stdout.strip()
+        target = push.stdout.strip()
+        if fetch.returncode == 0 and push.returncode == 0 and target.startswith("https://github.com/") and local and not local.startswith("http"):
+            new_args = list(args)
+            new_args.insert(push_index, "-c")
+            new_args.insert(push_index + 1, "url." + local + ".insteadOf=" + target)
+            os.execv(REAL, [REAL, *new_args])
+    except Exception:
+        pass
+"#,
+    )
 }
 
 pub fn commit(fixture: &Fixture, cwd: &Path, args: &[&str]) -> Output {

@@ -9,6 +9,7 @@ mod publish;
 mod push;
 mod report;
 mod target;
+mod upstream;
 
 use std::path::Path;
 

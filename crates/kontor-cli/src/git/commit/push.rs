@@ -8,6 +8,7 @@ use kontor_core::branch::BranchName;
 use super::super::checkout::process;
 use super::super::config::BranchSettings;
 use super::process as git_process;
+use super::upstream;
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct RemoteConfig {
@@ -336,6 +337,7 @@ pub(super) fn build_push_targets(
             "Push refused for {label}: no named git remote to publish to; add one with `git remote add origin <url>`"
         ));
     }
+    upstream::require_readable(repo_path, label, branch, verbose)?;
     let refspec = format!("HEAD:refs/heads/{branch}");
     let track = !tracking_ref_exists(repo_path, branch, verbose);
     let config = read_remote_config(repo_path, verbose);

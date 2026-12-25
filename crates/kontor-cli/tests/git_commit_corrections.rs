@@ -363,3 +363,53 @@ fn another_session_stages_during_a_succeeding_hook_is_named() {
         "{text}"
     );
 }
+
+#[test]
+fn nested_repository_is_not_reported_as_an_extra_file() {
+    let fixture = Fixture::new(&["shared/one"]);
+    let module = fixture.module("shared/one");
+    feature(&module, "feat/EXM-57-nested");
+    let inner = module.join("inner");
+    fs::create_dir_all(&inner).unwrap();
+    git(&inner, &["init", "-q", "-b", "master"]);
+    git(&inner, &["config", "user.name", "Inner"]);
+    git(&inner, &["config", "user.email", "inner@example.com"]);
+    write_file(&inner, "child.txt", "inside\n");
+    git(&inner, &["add", "child.txt"]);
+    git(&inner, &["commit", "-qm", "inner base"]);
+    let output = commit(
+        &fixture,
+        &module,
+        &["-m", "feat: Nested repository", "--include-untracked"],
+    );
+    let text = combined(&output);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert_eq!(commit_name_strings(&module), ["inner"]);
+    assert!(text.contains("Selected files (1):"), "{text}");
+    assert!(text.contains("  inner/"), "{text}");
+    assert!(!text.contains("Also committed (not selected)"), "{text}");
+}
+
+#[test]
+fn dry_run_refuses_a_held_index_lock_before_git_runs() {
+    let fixture = Fixture::new(&["shared/one"]);
+    let module = fixture.module("shared/one");
+    feature(&module, "feat/EXM-58-lock-dry");
+    staged(&module, "locked dry run\n");
+    let lock = git_path(&module, "index.lock");
+    fs::write(&lock, "held\n").unwrap();
+    let head_before = head(&module);
+    let index_before = index_state(&module);
+    let output = commit(
+        &fixture,
+        &module,
+        &["-m", "feat: Locked dry run", "--dry-run"],
+    );
+    let text = combined(&output);
+    assert_ne!(output.status.code(), Some(0), "{text}");
+    assert!(text.contains("index.lock exists"), "{text}");
+    assert!(!text.contains("Dry run complete"), "{text}");
+    assert_eq!(head(&module), head_before);
+    assert_eq!(index_state(&module), index_before);
+    fs::remove_file(lock).unwrap();
+}
