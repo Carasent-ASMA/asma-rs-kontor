@@ -2718,6 +2718,7 @@ dependencies = [
  "axum",
  "clap",
  "clap_complete",
+ "futures",
  "kontor-api",
  "kontor-core",
  "kontor-daemon",

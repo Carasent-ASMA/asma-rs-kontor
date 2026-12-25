@@ -79,10 +79,13 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   [--expect-hash H] [--dry-run]` prints the same JSON keys and canonical
   SHA-256 hashes as the present command, refuses an empty file, missing hash or
   changed baseline, treats an unchanged body as a verified no-op, and reads the
-  description back before claiming success. `create` accepts every present
-  option, refuses local errors before its single POST, never repeats a lost
-  answer, and says that the issue may exist with a search hint when no key is
-  known; once Jira returns a key it immediately prints `Created KEY` and the
+  description back before claiming success. A JSON number such as `1.5e-07` or
+  one above `u64` can hash differently between Rust and Python; both programs
+  then refuse with `baseline changed`, which is safe.
+  `create` accepts every present option, refuses local errors before its single
+  POST, never repeats a lost answer, and says that the issue may exist with a
+  search hint when no key is known; once Jira returns a key it immediately
+  prints `Created KEY` and the
   issue address, and read-back differences or failures are exit-0 warnings on
   stderr naming the fields instead of failures, while defaults and automation
   for unsent or extra fields are not differences. Refused create, describe and

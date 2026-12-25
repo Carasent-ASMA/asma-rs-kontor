@@ -595,6 +595,51 @@ pub struct RecordedRequest {
 type RawResponse = (u16, Vec<u8>);
 
 #[derive(Clone)]
+pub enum RawFault {
+    Complete { status: u16, body: Vec<u8> },
+    Truncated { status: u16, body: Vec<u8> },
+}
+
+impl RawFault {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Complete { status, body } => (
+                StatusCode::from_u16(status).unwrap(),
+                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                body,
+            )
+                .into_response(),
+            Self::Truncated { status, body } => {
+                let stream = futures::stream::unfold(0u8, move |step| {
+                    let body = body.clone();
+                    async move {
+                        match step {
+                            0 => Some((Ok::<Vec<u8>, std::io::Error>(body), 1)),
+                            1 => {
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                                Some((
+                                    Err(std::io::Error::new(
+                                        std::io::ErrorKind::ConnectionReset,
+                                        "synthetic body cut off",
+                                    )),
+                                    2,
+                                ))
+                            }
+                            _ => None,
+                        }
+                    }
+                });
+                Response::builder()
+                    .status(StatusCode::from_u16(status).unwrap())
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .body(axum::body::Body::from_stream(stream))
+                    .unwrap()
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
 pub struct JiraState {
     pub issues: Arc<Mutex<Vec<Value>>>,
     pub requests: Arc<Mutex<Vec<RecordedRequest>>>,
@@ -614,6 +659,9 @@ pub struct JiraState {
     pub readback_extra: Arc<Mutex<Option<Value>>>,
     pub issue_delay: Arc<Mutex<Option<Duration>>>,
     pub apply_error_body: Arc<Mutex<Option<Value>>>,
+    pub saved_create_answer: Arc<Mutex<Option<RawFault>>>,
+    pub readback_raw_after_write: Arc<Mutex<Option<RawFault>>>,
+    pub write_completed: Arc<Mutex<bool>>,
     pub tamper_create: Arc<Mutex<bool>>,
     pub myself_account: Arc<Mutex<String>>,
 }
@@ -648,6 +696,9 @@ impl JiraServer {
             readback_extra: Arc::new(Mutex::new(None)),
             issue_delay: Arc::new(Mutex::new(None)),
             apply_error_body: Arc::new(Mutex::new(None)),
+            saved_create_answer: Arc::new(Mutex::new(None)),
+            readback_raw_after_write: Arc::new(Mutex::new(None)),
+            write_completed: Arc::new(Mutex::new(false)),
             tamper_create: Arc::new(Mutex::new(false)),
             myself_account: Arc::new(Mutex::new("test-account".to_owned())),
         };
@@ -751,6 +802,27 @@ impl JiraServer {
 
     pub fn set_error_body(&self, body: Value) {
         *self.state.apply_error_body.lock().unwrap() = Some(body);
+    }
+
+    pub fn set_saved_create_answer(&self, status: u16, body: impl Into<Vec<u8>>) {
+        *self.state.saved_create_answer.lock().unwrap() = Some(RawFault::Complete {
+            status,
+            body: body.into(),
+        });
+    }
+
+    pub fn set_saved_create_truncated_answer(&self, status: u16, body: impl Into<Vec<u8>>) {
+        *self.state.saved_create_answer.lock().unwrap() = Some(RawFault::Truncated {
+            status,
+            body: body.into(),
+        });
+    }
+
+    pub fn set_readback_truncated_after_write(&self, status: u16, body: impl Into<Vec<u8>>) {
+        *self.state.readback_raw_after_write.lock().unwrap() = Some(RawFault::Truncated {
+            status,
+            body: body.into(),
+        });
     }
 
     pub fn set_tamper_create(&self, tamper: bool) {
@@ -958,6 +1030,14 @@ async fn handle_issue(
     {
         return response;
     }
+    let readback_fault = if *state.write_completed.lock().unwrap() {
+        state.readback_raw_after_write.lock().unwrap().clone()
+    } else {
+        None
+    };
+    if let Some(fault) = readback_fault {
+        return fault.into_response();
+    }
     let issue_delay = *state.issue_delay.lock().unwrap();
     if let Some(delay) = issue_delay {
         tokio::time::sleep(delay).await;
@@ -1104,6 +1184,11 @@ async fn handle_create_issue(
         }
         (next_id, key)
     };
+    *state.write_completed.lock().unwrap() = true;
+    let saved_answer = state.saved_create_answer.lock().unwrap().clone();
+    if let Some(answer) = saved_answer {
+        return answer.into_response();
+    }
     let after_change = *state.apply_status_after_change.lock().unwrap();
     if let Some(status) = after_change
         && let Ok(code) = StatusCode::from_u16(status)
@@ -1187,6 +1272,7 @@ async fn handle_update_issue(
             }
         }
     }
+    *state.write_completed.lock().unwrap() = true;
     let after_change = *state.apply_status_after_change.lock().unwrap();
     if let Some(status) = after_change
         && let Ok(code) = StatusCode::from_u16(status)

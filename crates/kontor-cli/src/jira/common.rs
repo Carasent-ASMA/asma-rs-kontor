@@ -217,116 +217,153 @@ pub(crate) fn client_problem(problem: String) -> Failure {
     }
 }
 
-fn base_failure(error: &JiraReadError) -> Failure {
-    match error.failure {
-        JiraReadFailure::Permission => Failure::new(
-            format!("http {}", error.status.unwrap_or(403)),
-            "Jira rejected request",
+const ACCEPTED_UNREADABLE: &str = "Jira accepted the request but the answer could not be read";
+
+fn accepted_unreadable() -> Failure {
+    Failure::new("invalid response", ACCEPTED_UNREADABLE)
+}
+
+fn read_failure(error: &JiraReadError, request: &str) -> Failure {
+    let rejected = format!("Jira rejected {request}");
+    match error.status {
+        Some(status) if (200..300).contains(&status) => accepted_unreadable(),
+        Some(status) if (300..400).contains(&status) => Failure::new(
+            format!("http {status}"),
+            "Jira redirected the request and redirects are not followed",
         ),
-        JiraReadFailure::NotFound => Failure::new("http 404", "Jira rejected request"),
-        JiraReadFailure::Rejected => Failure::new(
-            format!("http {}", error.status.unwrap_or(400)),
-            "Jira rejected request",
-        ),
-        JiraReadFailure::RateLimited => Failure::new(
-            format!("http {}", error.status.unwrap_or(503)),
-            "Jira rejected request",
-        ),
-        JiraReadFailure::Timeout => Failure::new("timeout", "Jira request timed out"),
-        JiraReadFailure::Transport => match error.status {
-            Some(status) => Failure::new(format!("http {status}"), "Jira rejected request"),
-            None => Failure::new("network error", error.detail()),
-        },
-        JiraReadFailure::Malformed => {
-            Failure::new("invalid response", "Jira returned non-JSON payload")
+        Some(status) if (400..500).contains(&status) => {
+            Failure::new(format!("http {status}"), rejected)
         }
-        JiraReadFailure::Oversized => Failure::new("invalid response", error.detail()),
-        JiraReadFailure::Bounded => Failure::new("search too broad", error.detail()),
-        JiraReadFailure::Credential => Failure::new(
-            "missing authentication",
-            "Set JIRA_EMAIL and JIRA_API_TOKEN",
+        Some(status) if status >= 500 => Failure::new(
+            format!("http {status}"),
+            "Jira failed while processing the request",
         ),
-        JiraReadFailure::Configuration => Failure::new("invalid request", error.detail()),
+        _ => match error.failure {
+            JiraReadFailure::Permission => {
+                Failure::new(format!("http {}", error.status.unwrap_or(403)), rejected)
+            }
+            JiraReadFailure::NotFound => Failure::new("http 404", rejected),
+            JiraReadFailure::Rejected => {
+                Failure::new(format!("http {}", error.status.unwrap_or(400)), rejected)
+            }
+            JiraReadFailure::RateLimited => Failure::new(
+                format!("http {}", error.status.unwrap_or(503)),
+                "Jira failed while processing the request",
+            ),
+            JiraReadFailure::Timeout => Failure::new("timeout", "Jira request timed out"),
+            JiraReadFailure::Transport => Failure::new("network error", error.detail()),
+            JiraReadFailure::Malformed => {
+                Failure::new("invalid response", "Jira returned non-JSON payload")
+            }
+            JiraReadFailure::Oversized => Failure::new("invalid response", error.detail()),
+            JiraReadFailure::Bounded => Failure::new("search too broad", error.detail()),
+            JiraReadFailure::Credential => Failure::new(
+                "missing authentication",
+                "Set JIRA_EMAIL and JIRA_API_TOKEN",
+            ),
+            JiraReadFailure::Configuration => Failure::new("invalid request", error.detail()),
+        },
     }
 }
 
 pub(crate) fn lookup_failure(error: &JiraReadError) -> Failure {
-    base_failure(error)
+    read_failure(error, "request")
 }
 
 pub(crate) fn myself_failure(error: &JiraReadError) -> Failure {
-    match error.failure {
-        JiraReadFailure::Permission
-        | JiraReadFailure::NotFound
-        | JiraReadFailure::Rejected
-        | JiraReadFailure::RateLimited => Failure::new(
-            format!("http {}", error.status.unwrap_or(403)),
-            "Jira rejected the /myself request",
-        ),
-        JiraReadFailure::Transport => match error.status {
-            Some(status) => Failure::new(
-                format!("http {status}"),
-                "Jira rejected the /myself request",
-            ),
-            None => Failure::new("network error", error.detail()),
-        },
-        _ => base_failure(error),
-    }
+    read_failure(error, "the /myself request")
 }
 
 pub(crate) fn create_failure(error: &JiraReadError) -> Failure {
-    match error.failure {
-        JiraReadFailure::Timeout => Failure::new("timeout", "request timed out"),
-        JiraReadFailure::Transport if error.status.is_none() => {
-            Failure::new("network error", error.detail())
+    match error.status {
+        Some(status) if (200..300).contains(&status) => {
+            let detail = if error.missing_issue_key() {
+                "Jira accepted the request but did not return an issue key"
+            } else {
+                ACCEPTED_UNREADABLE
+            };
+            Failure::new("invalid response", detail)
         }
-        JiraReadFailure::Permission | JiraReadFailure::NotFound | JiraReadFailure::Rejected => {
-            Failure::new(
-                format!("http {}", error.status.unwrap_or(400)),
-                server_detail(error, "Jira rejected the create"),
-            )
-        }
-        JiraReadFailure::RateLimited | JiraReadFailure::Transport => Failure::new(
-            format!("http {}", error.status.unwrap_or(503)),
+        Some(status) if (300..400).contains(&status) => Failure::new(
+            format!("http {status}"),
+            "Jira redirected the create request",
+        ),
+        Some(status) if (400..500).contains(&status) => Failure::new(
+            format!("http {status}"),
             server_detail(error, "Jira rejected the create"),
         ),
-        JiraReadFailure::Malformed => {
-            Failure::new("invalid response", "Jira returned non-JSON payload")
-        }
-        JiraReadFailure::Oversized => Failure::new("invalid response", error.detail()),
-        JiraReadFailure::Credential => Failure::new(
-            "missing authentication",
-            "Set JIRA_EMAIL and JIRA_API_TOKEN",
+        Some(status) if status >= 500 => Failure::new(
+            format!("http {status}"),
+            "Jira failed while processing the create request",
         ),
-        JiraReadFailure::Configuration => Failure::new("invalid request", error.detail()),
-        JiraReadFailure::Bounded => Failure::new("search too broad", error.detail()),
+        _ => match error.failure {
+            JiraReadFailure::Timeout => Failure::new("timeout", "request timed out"),
+            JiraReadFailure::Transport => Failure::new("network error", error.detail()),
+            JiraReadFailure::Permission | JiraReadFailure::NotFound | JiraReadFailure::Rejected => {
+                Failure::new(
+                    format!("http {}", error.status.unwrap_or(400)),
+                    server_detail(error, "Jira rejected the create"),
+                )
+            }
+            JiraReadFailure::RateLimited => Failure::new(
+                format!("http {}", error.status.unwrap_or(503)),
+                "Jira failed while processing the create request",
+            ),
+            JiraReadFailure::Malformed => {
+                Failure::new("invalid response", "Jira returned non-JSON payload")
+            }
+            JiraReadFailure::Oversized => Failure::new("invalid response", error.detail()),
+            JiraReadFailure::Credential => Failure::new(
+                "missing authentication",
+                "Set JIRA_EMAIL and JIRA_API_TOKEN",
+            ),
+            JiraReadFailure::Configuration => Failure::new("invalid request", error.detail()),
+            JiraReadFailure::Bounded => Failure::new("search too broad", error.detail()),
+        },
     }
 }
 
 pub(crate) fn update_failure(error: &JiraReadError) -> Failure {
-    match error.failure {
-        JiraReadFailure::Timeout => Failure::new("timeout", "Jira field update request timed out"),
-        JiraReadFailure::Transport if error.status.is_none() => {
-            Failure::new("network error", error.detail())
-        }
-        JiraReadFailure::Permission
-        | JiraReadFailure::NotFound
-        | JiraReadFailure::Rejected
-        | JiraReadFailure::RateLimited
-        | JiraReadFailure::Transport => Failure::new(
-            format!("http {}", error.status.unwrap_or(500)),
+    match error.status {
+        Some(status) if (200..300).contains(&status) => accepted_unreadable(),
+        Some(status) if (300..400).contains(&status) => Failure::new(
+            format!("http {status}"),
+            "Jira redirected the field update request",
+        ),
+        Some(status) if (400..500).contains(&status) => Failure::new(
+            format!("http {status}"),
             server_detail(error, "Jira rejected field update request"),
         ),
-        JiraReadFailure::Malformed => {
-            Failure::new("invalid response", "Jira returned non-JSON payload")
-        }
-        JiraReadFailure::Oversized => Failure::new("invalid response", error.detail()),
-        JiraReadFailure::Credential => Failure::new(
-            "missing authentication",
-            "Set JIRA_EMAIL and JIRA_API_TOKEN",
+        Some(status) if status >= 500 => Failure::new(
+            format!("http {status}"),
+            "Jira failed while processing the field update request",
         ),
-        JiraReadFailure::Configuration => Failure::new("invalid request", error.detail()),
-        JiraReadFailure::Bounded => Failure::new("search too broad", error.detail()),
+        _ => match error.failure {
+            JiraReadFailure::Timeout => {
+                Failure::new("timeout", "Jira field update request timed out")
+            }
+            JiraReadFailure::Transport => Failure::new("network error", error.detail()),
+            JiraReadFailure::Permission | JiraReadFailure::NotFound | JiraReadFailure::Rejected => {
+                Failure::new(
+                    format!("http {}", error.status.unwrap_or(400)),
+                    server_detail(error, "Jira rejected field update request"),
+                )
+            }
+            JiraReadFailure::RateLimited => Failure::new(
+                format!("http {}", error.status.unwrap_or(503)),
+                "Jira failed while processing the field update request",
+            ),
+            JiraReadFailure::Malformed => {
+                Failure::new("invalid response", "Jira returned non-JSON payload")
+            }
+            JiraReadFailure::Oversized => Failure::new("invalid response", error.detail()),
+            JiraReadFailure::Credential => Failure::new(
+                "missing authentication",
+                "Set JIRA_EMAIL and JIRA_API_TOKEN",
+            ),
+            JiraReadFailure::Configuration => Failure::new("invalid request", error.detail()),
+            JiraReadFailure::Bounded => Failure::new("search too broad", error.detail()),
+        },
     }
 }
 

@@ -279,6 +279,7 @@ pub struct JiraReadError {
     pub stats: Box<JiraReadStats>,
     detail: &'static str,
     server_reason: Option<String>,
+    missing_issue_key: bool,
 }
 
 impl JiraReadError {
@@ -291,12 +292,25 @@ impl JiraReadError {
             stats: Box::new(stats),
             detail,
             server_reason: None,
+            missing_issue_key: false,
         }
     }
 
     fn with_server_reason(mut self, reason: String) -> Self {
         self.server_reason = Some(reason);
         self
+    }
+
+    fn with_missing_issue_key(mut self) -> Self {
+        self.missing_issue_key = true;
+        self
+    }
+
+    /// Whether Jira accepted the create request with valid JSON but omitted a
+    /// usable issue key.
+    #[must_use]
+    pub fn missing_issue_key(&self) -> bool {
+        self.missing_issue_key
     }
 
     /// Jira's bounded reason extracted from a write refusal body, when the
@@ -974,7 +988,7 @@ impl JiraReadOnly {
     /// # Errors
     /// A refused address, a non-success answer, a lost answer or a missing key.
     pub async fn create_issue(&self, fields: &Value) -> Result<String, JiraReadError> {
-        let value = self
+        let (value, status) = self
             .send_write_once(
                 Method::POST,
                 "rest/api/3/issue",
@@ -991,14 +1005,15 @@ impl JiraReadOnly {
         }
         Err(JiraReadError::with_status(
             JiraReadFailure::Malformed,
-            200,
+            status,
             JiraReadStats {
                 requests: 1,
-                last_status: Some(200),
+                last_status: Some(status),
                 ..JiraReadStats::default()
             },
             "Jira did not return an issue key",
-        ))
+        )
+        .with_missing_issue_key())
     }
 
     /// Update fields on one issue with a single PUT, never retried.
@@ -1027,7 +1042,7 @@ impl JiraReadOnly {
         path: &str,
         body: Value,
         read_answer: bool,
-    ) -> Result<Value, JiraReadError> {
+    ) -> Result<(Value, u16), JiraReadError> {
         let credentials = self.credentials().await?;
         let url = self.url(path)?;
         let mut stats = JiraReadStats {
@@ -1065,10 +1080,12 @@ impl JiraReadOnly {
         let status = response.status();
         stats.last_status = Some(status.as_u16());
         if status.is_success() {
+            let status_code = status.as_u16();
             if !read_answer {
-                return Ok(Value::Null);
+                return Ok((Value::Null, status_code));
             }
-            return self.read_body(response, &mut stats).await;
+            let value = self.read_body(response, &mut stats, false).await?;
+            return Ok((value, status_code));
         }
         if status.is_redirection() {
             return Err(JiraReadError::with_status(
@@ -1079,7 +1096,7 @@ impl JiraReadOnly {
             ));
         }
         let server_reason = if status.is_client_error() {
-            match self.read_body(response, &mut stats).await {
+            match self.read_body(response, &mut stats, true).await {
                 Ok(value) => jira_error_reason(&value),
                 Err(_) => None,
             }
@@ -1316,7 +1333,7 @@ impl JiraReadOnly {
                             "Jira returned a non-success status",
                         ));
                     }
-                    let value = self.read_body(response, &mut stats).await?;
+                    let value = self.read_body(response, &mut stats, true).await?;
                     return Ok((value, stats));
                 }
                 Err(error) => {
@@ -1402,6 +1419,7 @@ impl JiraReadOnly {
         &self,
         response: reqwest::Response,
         stats: &mut JiraReadStats,
+        allow_empty: bool,
     ) -> Result<Value, JiraReadError> {
         let status = response.status().as_u16();
         if response
@@ -1437,7 +1455,15 @@ impl JiraReadOnly {
             bytes.extend_from_slice(&chunk);
         }
         if bytes.is_empty() {
-            return Ok(Value::Null);
+            if allow_empty {
+                return Ok(Value::Null);
+            }
+            return Err(JiraReadError::with_status(
+                JiraReadFailure::Malformed,
+                status,
+                stats.clone(),
+                "Jira returned a malformed JSON response",
+            ));
         }
         serde_json::from_slice(&bytes).map_err(|_| {
             JiraReadError::with_status(
