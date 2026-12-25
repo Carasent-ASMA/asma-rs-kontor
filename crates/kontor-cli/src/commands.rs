@@ -25,7 +25,7 @@ use clap_complete::engine::{ArgValueCandidates, ArgValueCompleter, CompletionCan
 use kontor_mcp::{ArgType, CallerTier, REGISTRY, ToolSpec};
 
 /// Command groups declared directly in the CLI beside the registry commands.
-pub(crate) const EXPLICIT_GROUPS: &[&str] = &["fleet", "git", "session"];
+pub(crate) const EXPLICIT_GROUPS: &[&str] = &["fleet", "git", "jira", "session"];
 
 /// The only spellings `str::parse::<bool>` accepts.
 const BOOL_VALUES: &[&str] = &["true", "false"];
@@ -125,6 +125,7 @@ fn explicit_command(name: &str) -> Command {
     match name {
         "fleet" => fleet_group(),
         "git" => git_group(),
+        "jira" => jira_group(),
         "session" => session_group(),
         other => panic!("explicit command group {other} is not declared"),
     }
@@ -189,6 +190,102 @@ fn fleet_group() -> Command {
                         ),
                 ),
         )
+}
+
+/// The `jira` group: search and change an issue status with no daemon.
+fn jira_group() -> Command {
+    Command::new("jira")
+        .about("Search Jira issues and change an issue status.")
+        .subcommand_required(true)
+        .arg_required_else_help(true)
+        .subcommand(
+            Command::new("search")
+                .about("Search selected-project issues and print one JSON object.")
+                .arg(
+                    Arg::new("query")
+                        .short('q')
+                        .long("query")
+                        .value_name("QUERY")
+                        .action(ArgAction::Set)
+                        .default_value("")
+                        .allow_hyphen_values(true)
+                        .help("Text or a selected-project tracker key; empty lists the newest eligible issues"),
+                )
+                .arg(
+                    Arg::new("class")
+                        .long("class")
+                        .value_name("CLASS")
+                        .action(ArgAction::Set)
+                        .value_parser(["epic", "non-epic", "eligible"])
+                        .help("Restrict the issue-type class"),
+                )
+                .arg(
+                    Arg::new("all")
+                        .long("all")
+                        .action(ArgAction::SetTrue)
+                        .help("Include issues whose status category is Done"),
+                )
+                .arg(
+                    Arg::new("limit")
+                        .long("limit")
+                        .value_name("N")
+                        .action(ArgAction::Set)
+                        .default_value("50")
+                        .value_parser(clap::value_parser!(u32).range(1..=50))
+                        .help("Maximum issues to return (1 to 50)"),
+                )
+                .arg(jira_config_dir_arg())
+                .arg(jira_project_root_arg()),
+        )
+        .subcommand(
+            Command::new("transition")
+                .about("Change one Jira issue status.")
+                .arg(
+                    Arg::new("key")
+                        .value_name("KEY")
+                        .required(true)
+                        .action(ArgAction::Set)
+                        .add(ArgValueCompleter::new(|current: &std::ffi::OsStr| {
+                            crate::jira::issue_candidates(current)
+                        }))
+                        .help("Jira issue key or bare numeric id"),
+                )
+                .arg(
+                    Arg::new("to")
+                        .long("to")
+                        .value_name("STATUS")
+                        .required(true)
+                        .action(ArgAction::Set)
+                        .add(ArgValueCompleter::new(|current: &std::ffi::OsStr| {
+                            crate::jira::transition_candidates(current)
+                        }))
+                        .help("Target transition or status, by name or id"),
+                )
+                .arg(
+                    Arg::new("dry_run")
+                        .long("dry-run")
+                        .action(ArgAction::SetTrue)
+                        .help("Resolve the transition and print it without applying"),
+                )
+                .arg(jira_config_dir_arg())
+                .arg(jira_project_root_arg()),
+        )
+}
+
+fn jira_config_dir_arg() -> Arg {
+    Arg::new("config_dir")
+        .long("config-dir")
+        .value_name("PATH")
+        .action(ArgAction::Set)
+        .help("Selected project config folder; overrides KONTOR_CONFIG_DIR")
+}
+
+fn jira_project_root_arg() -> Arg {
+    Arg::new("project_root")
+        .long("project-root")
+        .value_name("PATH")
+        .action(ArgAction::Set)
+        .help("Workspace root used to find the branch name for completion")
 }
 
 /// The `git` group: local Git inspection with no route or credential.

@@ -1,266 +1,26 @@
-//! Direct read-only Jira lookup for branch creation and completion.
-//!
-//! The tracker site and project key come only from the selected project's
-//! `project.tracker` block; the person's credentials come only from
-//! `JIRA_EMAIL` and `JIRA_API_TOKEN`. Values are never printed, passed to Git
-//! or written to any file.
+//! Direct Jira lookup for branch creation and completion, using the shared
+//! client setup in `crate::jira::client`.
 
-use std::time::Duration;
+use kontor_jira::{JiraReadError, JiraReadFailure};
 
-use kontor_core::branch::TrackerKey;
-use kontor_jira::{
-    JiraReadError, JiraReadFailure, JiraReadIssue, JiraReadLimits, JiraReadOnly, JiraRetryPolicy,
+use crate::async_run::{Interrupted, run_future, run_future_interruptible};
+use crate::jira::client::{
+    ClientSettings, build_client, build_search_jql, build_search_query, convert_issue,
+    filter_issues, looks_like_issue_key, normalize_issue_key, tracker_project_key,
 };
+pub(crate) use crate::jira::client::{JiraIssue, sanitize};
+use crate::jira::config::TrackerSettings;
 
 use crate::output::ExitClass;
 
 use super::super::checkout::process::{error, say};
-use super::super::config::{BranchSettings, TrackerSettings};
-use super::{Interrupted, run_future, run_future_interruptible};
+use super::super::config::BranchSettings;
 
-const COMMAND_REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
-const COMMAND_ATTEMPTS: u32 = 2;
-const COMPLETION_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
-const COMPLETION_CONNECT_TIMEOUT: Duration = Duration::from_millis(1500);
-const SEARCH_PAGE_SIZE: u32 = 30;
-
-#[derive(Debug, Clone)]
-pub(crate) struct JiraIssue {
-    pub key: String,
-    pub summary: String,
-    pub issue_type: String,
-    /// The complete read answer, kept so a branch hook never reads the issue again.
-    pub read: Option<JiraReadIssue>,
-}
-
-/// Strip terminal/control characters from text that came from Jira (or a
-/// person's argument before it is printed). A control character becomes a
-/// space so words on either side stay separate, matching the slug the present
-/// command derives from the same raw summary.
-pub(crate) fn sanitize(text: &str) -> String {
-    text.chars()
-        .map(|character| {
-            if character.is_control() {
-                ' '
-            } else {
-                character
-            }
-        })
-        .collect()
-}
-
-fn normalize_issue_key(raw: &str) -> String {
-    raw.trim().to_uppercase()
-}
-
-fn looks_like_issue_key(value: &str) -> bool {
-    let Some((project, number)) = value.split_once('-') else {
-        return false;
-    };
-    let bytes = project.as_bytes();
-    if bytes.len() < 2
-        || !bytes[0].is_ascii_uppercase()
-        || !bytes[1..]
-            .iter()
-            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
-    {
-        return false;
+fn tracker(settings: &BranchSettings) -> TrackerSettings {
+    TrackerSettings {
+        site: settings.tracker_site.clone(),
+        project_key: settings.tracker_project_key.clone(),
     }
-    !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
-}
-
-fn valid_project_key(project_key: &str) -> bool {
-    let candidate = format!("{project_key}-1");
-    TrackerKey::parse(&candidate)
-        .map(|key| {
-            key.as_str()
-                .split_once('-')
-                .is_some_and(|(project, _)| project == project_key)
-        })
-        .unwrap_or(false)
-}
-
-fn env_nonempty(name: &str) -> Option<String> {
-    std::env::var(name)
-        .ok()
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty())
-}
-
-fn tracker_project_key(settings: &TrackerSettings) -> Result<String, String> {
-    let Some(project_key) = settings
-        .tracker_project_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    else {
-        return Err("project.tracker.project_key is missing".to_owned());
-    };
-    if !valid_project_key(project_key) {
-        return Err("invalid project.tracker.project_key".to_owned());
-    }
-    Ok(project_key.to_owned())
-}
-
-struct ClientSettings {
-    attempts: u32,
-    connect_timeout: Duration,
-    request_timeout: Duration,
-}
-
-fn build_client(
-    settings: &TrackerSettings,
-    limits: ClientSettings,
-) -> Result<JiraReadOnly, String> {
-    let project_key = tracker_project_key(settings)?;
-    let site = settings
-        .tracker_site
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| "project.tracker.site is missing".to_owned())?;
-    let email = env_nonempty("JIRA_EMAIL").ok_or_else(|| "JIRA_EMAIL is not set".to_owned())?;
-    let token =
-        env_nonempty("JIRA_API_TOKEN").ok_or_else(|| "JIRA_API_TOKEN is not set".to_owned())?;
-    let read_limits = JiraReadLimits {
-        connect_timeout: limits.connect_timeout,
-        request_timeout: limits.request_timeout,
-        page_size: SEARCH_PAGE_SIZE,
-        ..JiraReadLimits::default()
-    };
-    let retry = JiraRetryPolicy {
-        max_attempts: limits.attempts,
-        base_delay: Duration::from_millis(200),
-        max_delay: Duration::from_secs(1),
-        max_retry_after: Duration::from_secs(2),
-    };
-    JiraReadOnly::with_credentials(
-        site,
-        project_key.clone(),
-        format!("project = {project_key}"),
-        email,
-        token,
-        read_limits,
-        retry,
-    )
-    .map_err(|failure| {
-        if failure.failure == JiraReadFailure::Configuration {
-            format!("project.tracker.site is invalid: {}", failure.detail())
-        } else if failure.failure == JiraReadFailure::Credential {
-            "JIRA_EMAIL or JIRA_API_TOKEN is not supported".to_owned()
-        } else {
-            format!("Jira read configuration failed: {}", failure.detail())
-        }
-    })
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SearchMode {
-    Recent,
-    Key,
-    Summary,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct SearchQuery {
-    mode: SearchMode,
-    term: String,
-    tokens: Vec<String>,
-}
-
-/// The same newest / key-prefix / word searches the present command sends:
-/// trailing `+` characters are stripped for the search term, a project key
-/// prefix alone means newest, `KEY-<digits>` searches the key, and anything
-/// else is split into alphanumeric summary terms ANDed together.
-pub(crate) fn build_search_query(incomplete: &str, project_key: &str) -> SearchQuery {
-    let base = incomplete.trim().trim_end_matches('+');
-    if base.is_empty() {
-        return SearchQuery {
-            mode: SearchMode::Recent,
-            term: String::new(),
-            tokens: Vec::new(),
-        };
-    }
-    let normalized = normalize_issue_key(base);
-    let key_prefix = format!("{project_key}-");
-    if normalized == key_prefix {
-        return SearchQuery {
-            mode: SearchMode::Recent,
-            term: String::new(),
-            tokens: Vec::new(),
-        };
-    }
-    let digits_only = normalized
-        .strip_prefix(&key_prefix)
-        .is_some_and(|rest| rest.bytes().all(|byte| byte.is_ascii_digit()));
-    if digits_only {
-        return SearchQuery {
-            mode: SearchMode::Key,
-            term: normalized,
-            tokens: Vec::new(),
-        };
-    }
-    let term = base.trim().to_owned();
-    let escaped = term.replace('"', "");
-    let tokens = escaped
-        .split(|character: char| !character.is_ascii_alphanumeric())
-        .filter(|token| !token.is_empty())
-        .map(ToOwned::to_owned)
-        .collect();
-    SearchQuery {
-        mode: SearchMode::Summary,
-        term,
-        tokens,
-    }
-}
-
-pub(crate) fn build_search_jql(project_key: &str, query: &SearchQuery) -> String {
-    let escaped = query.term.replace('"', "");
-    match query.mode {
-        SearchMode::Recent => format!("project = {project_key} ORDER BY created DESC"),
-        SearchMode::Key => {
-            format!("project = {project_key} AND key ~ \"{escaped}*\" ORDER BY created DESC")
-        }
-        SearchMode::Summary => {
-            if query.tokens.is_empty() {
-                format!("project = {project_key} ORDER BY created DESC")
-            } else {
-                let filters = query
-                    .tokens
-                    .iter()
-                    .map(|token| format!("summary ~ \"{token}*\""))
-                    .collect::<Vec<_>>()
-                    .join(" AND ");
-                format!("project = {project_key} AND {filters} ORDER BY created DESC")
-            }
-        }
-    }
-}
-
-fn convert_issue(issue: JiraReadIssue) -> JiraIssue {
-    let key = issue.key.clone();
-    let summary = sanitize(&issue.summary);
-    let issue_type = sanitize(&issue.issue_type);
-    JiraIssue {
-        key,
-        summary,
-        issue_type,
-        read: Some(issue),
-    }
-}
-
-fn filter_issues(
-    issues: Vec<JiraReadIssue>,
-    project_key: &str,
-    query: &SearchQuery,
-) -> Vec<JiraIssue> {
-    let prefix = format!("{project_key}-");
-    issues
-        .into_iter()
-        .filter(|issue| issue.key.starts_with(&prefix))
-        .filter(|issue| query.mode != SearchMode::Key || issue.key.starts_with(query.term.as_str()))
-        .map(convert_issue)
-        .collect()
 }
 
 fn describe_failure(err: &JiraReadError, search: bool) -> (String, String) {
@@ -337,8 +97,9 @@ pub(crate) fn resolve_issue(
     manual: bool,
 ) -> Result<JiraIssue, ExitClass> {
     let normalized = normalize_issue_key(source);
+    let tracker = tracker(settings);
     if manual {
-        if let Err(problem) = tracker_project_key(&settings.tracker()) {
+        if let Err(problem) = tracker_project_key(&tracker) {
             error(problem);
             return Err(ExitClass::Unexpected);
         }
@@ -360,14 +121,7 @@ pub(crate) fn resolve_issue(
         });
     }
 
-    let client = match build_client(
-        &settings.tracker(),
-        ClientSettings {
-            attempts: COMMAND_ATTEMPTS,
-            connect_timeout: COMMAND_REQUEST_TIMEOUT,
-            request_timeout: COMMAND_REQUEST_TIMEOUT,
-        },
-    ) {
+    let client = match build_client(&tracker, ClientSettings::command()) {
         Ok(client) => client,
         Err(problem) => {
             error(problem);
@@ -437,83 +191,10 @@ pub(crate) fn resolve_issue(
     Err(ExitClass::Unexpected)
 }
 
-/// Completion lookup: any missing input, failure or timeout stays silent and
-/// yields no candidates. One request attempt, no retries, no cache.
+/// Completion lookup for branch creation: shared silent single-attempt lookup.
 pub(crate) fn completion_issues(
     settings: &BranchSettings,
     current: &str,
 ) -> Option<Vec<JiraIssue>> {
-    let client = build_client(
-        &settings.tracker(),
-        ClientSettings {
-            attempts: 1,
-            connect_timeout: COMPLETION_CONNECT_TIMEOUT,
-            request_timeout: COMPLETION_REQUEST_TIMEOUT,
-        },
-    )
-    .ok()?;
-    let project_key = client.project_key();
-    let query = build_search_query(current, project_key);
-    let jql = build_search_jql(project_key, &query);
-    let page = run_future(client.search_page(&jql, None)).ok()?;
-    Some(filter_issues(page.issues, project_key, &query))
-}
-
-/// The read-only Jira lookup used by `kontor session key`.
-pub(crate) struct SessionJira {
-    client: JiraReadOnly,
-    project_key: String,
-}
-
-impl SessionJira {
-    /// Validate a caller-supplied key and require it to belong to the selected project.
-    pub(crate) fn normalize_key(&self, raw: &str) -> Result<String, String> {
-        let normalized = normalize_issue_key(raw);
-        if TrackerKey::parse(&normalized).is_err() {
-            return Err(format!("Invalid Jira issue key: {}", sanitize(raw)));
-        }
-        let prefix = format!("{}-", self.project_key);
-        if !normalized.starts_with(&prefix) {
-            return Err(format!(
-                "{} is not in the selected project {}",
-                sanitize(&normalized),
-                self.project_key
-            ));
-        }
-        Ok(normalized)
-    }
-
-    /// Read one issue through the existing read-only Jira client.
-    pub(crate) fn issue(&self, raw: &str) -> Result<JiraReadIssue, String> {
-        let normalized = self.normalize_key(raw)?;
-        let outcome = run_future(self.client.issue(&normalized));
-        match outcome {
-            Ok(answer) => answer
-                .issue
-                .ok_or_else(|| format!("Jira issue {normalized} was not found.")),
-            Err(failure) => {
-                let (reason, details) = describe_failure(&failure, false);
-                Err(format!(
-                    "Jira could not read {normalized}: {reason}: {details}"
-                ))
-            }
-        }
-    }
-}
-
-/// Build the session-key Jira client from the selected project's tracker block.
-pub(crate) fn session_jira(settings: &TrackerSettings) -> Result<SessionJira, String> {
-    let client = build_client(
-        settings,
-        ClientSettings {
-            attempts: COMMAND_ATTEMPTS,
-            connect_timeout: COMMAND_REQUEST_TIMEOUT,
-            request_timeout: COMMAND_REQUEST_TIMEOUT,
-        },
-    )?;
-    let project_key = client.project_key().to_owned();
-    Ok(SessionJira {
-        client,
-        project_key,
-    })
+    crate::jira::client::completion_issues(&tracker(settings), current)
 }

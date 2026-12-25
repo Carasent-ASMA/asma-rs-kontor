@@ -11,7 +11,7 @@ use std::path::Path;
 use kontor_core::branch::{BranchType, ProjectBranchRules};
 use serde_yaml_ng::Value as Yaml;
 
-const ENTRY: &str = "orchestration/orchestration.yml";
+use crate::jira::config::{read_project, tracker_settings};
 
 #[derive(Debug, Clone)]
 pub(crate) struct Settings {
@@ -23,15 +23,6 @@ pub(crate) struct Settings {
     pub worktree_root: String,
     /// Configured base branch from `project.forge.base_branch` when present.
     pub base_branch: Option<String>,
-}
-
-/// Tracker-only values from `project.tracker`.
-#[derive(Debug, Clone)]
-pub(crate) struct TrackerSettings {
-    /// Configured Jira site from `project.tracker.site` when present.
-    pub tracker_site: Option<String>,
-    /// Configured tracker project key from `project.tracker.project_key`.
-    pub tracker_project_key: Option<String>,
 }
 
 /// Branch-creation-only values from `project.tracker` and `project.branch`.
@@ -49,24 +40,9 @@ pub(crate) struct BranchSettings {
     pub branch_rules: Option<ProjectBranchRules>,
 }
 
-impl BranchSettings {
-    pub(crate) fn tracker(&self) -> TrackerSettings {
-        TrackerSettings {
-            tracker_site: self.tracker_site.clone(),
-            tracker_project_key: self.tracker_project_key.clone(),
-        }
-    }
-}
-
 pub(crate) fn load(config_dir: Option<&str>) -> Result<Settings, String> {
     let project = read_project(config_dir)?;
     base_settings(&project)
-}
-
-/// Read only the tracker values `session key` needs from the selected project.
-pub(crate) fn load_tracker(config_dir: Option<&str>) -> Result<TrackerSettings, String> {
-    let project = read_project(config_dir)?;
-    tracker_settings(&project)
 }
 
 /// Read the base configuration plus the tracker and branch policy only branch
@@ -76,35 +52,6 @@ pub(crate) fn load_branch(config_dir: Option<&str>) -> Result<(Settings, BranchS
     let settings = base_settings(&project)?;
     let branch = branch_settings(&project)?;
     Ok((settings, branch))
-}
-
-fn read_project(config_dir: Option<&str>) -> Result<serde_yaml_ng::Mapping, String> {
-    let root = crate::selection::selected_config_dir(config_dir.map(Path::new))
-        .map_err(str::to_owned)?
-        .ok_or_else(|| {
-            "config folder selection missing: pass --config-dir or set KONTOR_CONFIG_DIR".to_owned()
-        })?;
-    let entry = root.join(ENTRY).canonicalize().map_err(|_| {
-        "selected config folder has no readable orchestration/orchestration.yml".to_owned()
-    })?;
-    if !entry.starts_with(&root) || !entry.is_file() {
-        return Err(
-            "orchestration/orchestration.yml must be a file inside the selected config folder"
-                .to_owned(),
-        );
-    }
-    let text = std::fs::read_to_string(&entry)
-        .map_err(|_| "orchestration/orchestration.yml cannot be read".to_owned())?;
-    let value: Yaml = serde_yaml_ng::from_str(&text)
-        .map_err(|_| "invalid orchestration configuration YAML".to_owned())?;
-    if value["schema_version"].as_u64() != Some(1) {
-        return Err("unsupported orchestration schema_version".to_owned());
-    }
-    value
-        .get("project")
-        .and_then(Yaml::as_mapping)
-        .cloned()
-        .ok_or_else(|| "orchestration.yml project must be a mapping".to_owned())
 }
 
 fn base_settings(project: &serde_yaml_ng::Mapping) -> Result<Settings, String> {
@@ -185,38 +132,10 @@ fn base_settings(project: &serde_yaml_ng::Mapping) -> Result<Settings, String> {
     })
 }
 
-fn tracker_settings(project: &serde_yaml_ng::Mapping) -> Result<TrackerSettings, String> {
-    let (tracker_site, tracker_project_key) = match project.get("tracker") {
-        None | Some(Yaml::Null) => (None, None),
-        Some(tracker) => {
-            let tracker = tracker
-                .as_mapping()
-                .ok_or_else(|| "invalid project.tracker".to_owned())?;
-            let site = tracker
-                .get("site")
-                .and_then(Yaml::as_str)
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_owned);
-            let project_key = tracker
-                .get("project_key")
-                .and_then(Yaml::as_str)
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_owned);
-            (site, project_key)
-        }
-    };
-    Ok(TrackerSettings {
-        tracker_site,
-        tracker_project_key,
-    })
-}
-
 fn branch_settings(project: &serde_yaml_ng::Mapping) -> Result<BranchSettings, String> {
     let tracker = tracker_settings(project)?;
-    let tracker_site = tracker.tracker_site;
-    let tracker_project_key = tracker.tracker_project_key;
+    let tracker_site = tracker.site;
+    let tracker_project_key = tracker.project_key;
     let project_key = project
         .get("key")
         .and_then(Yaml::as_str)

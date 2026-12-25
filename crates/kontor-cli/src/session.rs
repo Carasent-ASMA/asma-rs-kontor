@@ -13,9 +13,12 @@ use std::time::{Duration, Instant};
 
 use clap::ArgMatches;
 use kontor_core::branch::TrackerKey;
-use kontor_jira::JiraReadIssue;
+use kontor_jira::{JiraReadIssue, JiraReadOnly};
 
-use crate::git::{BranchSettings, load_tracker, session_jira};
+use crate::async_run::run_future;
+use crate::git::BranchSettings;
+use crate::jira::client::{ClientSettings, build_client, normalize_issue_key, sanitize};
+use crate::jira::config::{TrackerSettings, load_tracker};
 use crate::output::{self, ExitClass};
 
 const CHAT_ID_ENV: &str = "PASEO_AGENT_ID";
@@ -101,19 +104,59 @@ fn apply_for_current_chat(
     let config_dir = config_dir.map(str::to_owned);
     apply_key(&chat_id, correct, move || {
         let settings = load_tracker(config_dir.as_deref()).map_err(KeyError::Failed)?;
-        let jira = session_jira(&settings).map_err(KeyError::Failed)?;
-        let requested = jira.normalize_key(&raw_key).map_err(KeyError::Failed)?;
-        let issue = jira.issue(&requested).map_err(KeyError::Failed)?;
+        let (client, project_key) = session_client(&settings)?;
+        let issue = read_issue(&client, &project_key, &raw_key)?;
         resolve_issue_key(issue, |parent_key| {
-            jira.issue(parent_key).map_err(KeyError::Failed)
+            read_issue(&client, &project_key, parent_key)
         })
     })
 }
 
+fn session_client(settings: &TrackerSettings) -> Result<(JiraReadOnly, String), KeyError> {
+    let client = build_client(settings, ClientSettings::command()).map_err(KeyError::Failed)?;
+    let project_key = client.project_key().to_owned();
+    Ok((client, project_key))
+}
+
+fn read_issue(
+    client: &JiraReadOnly,
+    project_key: &str,
+    raw: &str,
+) -> Result<JiraReadIssue, KeyError> {
+    let normalized = normalize_issue_key(raw);
+    if TrackerKey::parse(&normalized).is_err() {
+        return Err(KeyError::Failed(format!(
+            "Invalid Jira issue key: {}",
+            sanitize(raw)
+        )));
+    }
+    let prefix = format!("{project_key}-");
+    if !normalized.starts_with(&prefix) {
+        return Err(KeyError::Failed(format!(
+            "{} is not in the selected project {project_key}",
+            sanitize(&normalized)
+        )));
+    }
+    match run_future(client.issue(&normalized)) {
+        Ok(answer) => answer
+            .issue
+            .ok_or_else(|| KeyError::Failed(format!("Jira issue {normalized} was not found."))),
+        Err(failure) => Err(KeyError::Failed(format!(
+            "Jira could not read {normalized}: {}: {}",
+            failure.failure.as_str(),
+            sanitize(failure.detail())
+        ))),
+    }
+}
+
 fn branch_shown_key(settings: &BranchSettings, issue: &JiraReadIssue) -> Result<String, KeyError> {
+    let tracker = TrackerSettings {
+        site: settings.tracker_site.clone(),
+        project_key: settings.tracker_project_key.clone(),
+    };
+    let (client, project_key) = session_client(&tracker)?;
     resolve_issue_key(issue.clone(), |parent_key| {
-        let jira = session_jira(&settings.tracker()).map_err(KeyError::Failed)?;
-        jira.issue(parent_key).map_err(KeyError::Failed)
+        read_issue(&client, &project_key, parent_key)
     })
 }
 

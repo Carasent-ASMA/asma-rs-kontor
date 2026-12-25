@@ -664,6 +664,8 @@ fn the_schema_file_and_both_examples_agree() {
     assert!(cli_rule.contains("^[a-z][a-z0-9-]{0,31}$"));
     assert!(cli_rule.contains("git-checkout"));
     assert!(cli_rule.contains("git-branch"));
+    assert!(cli_rule.contains("jira-search"));
+    assert!(cli_rule.contains("jira-transition"));
     assert!(cli_rule.contains("kontor"));
     assert!(cli_rule.contains("interactive shells"));
     assert!(cli_rule.contains("older daemon ignores"));
