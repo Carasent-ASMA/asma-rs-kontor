@@ -8,7 +8,7 @@
 
 mod branch;
 mod catalog;
-mod checkout;
+pub(crate) mod checkout;
 mod config;
 mod gitcmd;
 mod publication;

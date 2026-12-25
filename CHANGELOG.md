@@ -69,6 +69,16 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `kontor jira search` and `kontor jira transition` are local Jira commands with
+  no daemon, credential file or MCP tool. `search` takes `--query/-q`,
+  `--class epic|non-epic|eligible`, `--all`, `--limit` (1 to 50, default 50) and
+  `--config-dir`, and prints one JSON object with the same keys, order, values
+  and null as the present command. `transition KEY --to STATUS [--dry-run]`
+  selects one available target, reads the status after a change, never retries a
+  lost change answer and checks the read-back before claiming success; zsh and
+  fish complete keys and transition targets. `project.cli.operations` may name
+  `jira-search` and `jira-transition` to delegate to them; an older `kontor` has
+  none of these commands or operations.
 - `kontor git status` shows the selected workspace's repository status as a tree
   or schema-v1 JSON, with `--full`, `--all`, `--json`, `--deep`, `--watch`,
   `--config-dir` and `--project-root`. It is a local command group with no
