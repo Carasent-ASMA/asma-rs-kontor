@@ -20,6 +20,7 @@ static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 static INSTALL: Once = Once::new();
 
 const NETWORK_GRACE: Duration = Duration::from_secs(2);
+pub(crate) const NETWORK_TIMEOUT: Duration = Duration::from_secs(600);
 
 const NOISE_PREFIXES: &[&str] = &[
     "** WARNING: connection is not using a post-quantum key exchange algorithm.",
@@ -309,6 +310,7 @@ fn execute_full(
         std::thread::spawn(move || read_all(pipe))
     });
     let started = Instant::now();
+    let deadline = timeout.map(|limit| started + limit);
     let mut interrupted_run = false;
     let mut timed_out = false;
     let mut kill_deadline: Option<Instant> = None;
@@ -321,19 +323,19 @@ fn execute_full(
                 break status.code().unwrap_or(1);
             }
             Ok(None) => {
-                if timeout.is_some_and(|limit| started.elapsed() >= limit) {
-                    timed_out = true;
-                    if terminal {
-                        let _ = interrupt_process(child.id());
-                    } else {
-                        kill_group(child.id());
-                    }
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break 124;
-                }
+                let expired = deadline.is_some_and(|deadline| Instant::now() >= deadline);
                 match policy {
-                    InterruptPolicy::Local => {}
+                    InterruptPolicy::Local => {
+                        if expired {
+                            timed_out = true;
+                            if !terminal {
+                                kill_group(child.id());
+                            }
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            break 124;
+                        }
+                    }
                     InterruptPolicy::Read => {
                         if interrupted() {
                             let _ = child.kill();
@@ -341,10 +343,28 @@ fn execute_full(
                             interrupted_run = true;
                             break 130;
                         }
+                        if expired {
+                            timed_out = true;
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            break 124;
+                        }
                     }
                     InterruptPolicy::Network => {
                         if kill_deadline.is_none() && interrupted() {
                             interrupted_run = true;
+                            let sent = if terminal {
+                                interrupt_process(child.id())
+                            } else {
+                                interrupt_group(child.id())
+                            };
+                            if !sent {
+                                let _ = child.kill();
+                            }
+                            kill_deadline = Some(Instant::now() + NETWORK_GRACE);
+                        }
+                        if kill_deadline.is_none() && expired {
+                            timed_out = true;
                             let sent = if terminal {
                                 interrupt_process(child.id())
                             } else {
@@ -363,7 +383,7 @@ fn execute_full(
                             }
                             let _ = child.kill();
                             let _ = child.wait();
-                            break 130;
+                            break if interrupted_run { 130 } else { 124 };
                         }
                     }
                 }
@@ -414,12 +434,46 @@ fn execute_full(
         InterruptPolicy::Read => interrupted_run || interrupted(),
         InterruptPolicy::Network => interrupted_run || (terminal && interrupted() && code != 0),
     };
+    let stderr = if timed_out {
+        let mut text = stderr;
+        if !text.trim().is_empty() {
+            text.push('\n');
+        }
+        text.push_str(&format!(
+            "network command timed out after {}",
+            describe_duration(timeout.unwrap_or(NETWORK_TIMEOUT))
+        ));
+        text
+    } else {
+        stderr
+    };
     RunResult {
-        code: if interrupted { 130 } else { code },
+        code: if interrupted {
+            130
+        } else if timed_out {
+            124
+        } else {
+            code
+        },
         stdout,
         stderr,
         interrupted,
         timed_out,
+    }
+}
+
+fn describe_duration(duration: Duration) -> String {
+    let millis = duration.as_millis();
+    if millis >= 60_000 && millis.is_multiple_of(60_000) {
+        let minutes = millis / 60_000;
+        format!("{minutes} minute{}", if minutes == 1 { "" } else { "s" })
+    } else if millis >= 1_000 && millis.is_multiple_of(1_000) {
+        let seconds = millis / 1_000;
+        format!("{seconds} second{}", if seconds == 1 { "" } else { "s" })
+    } else if millis >= 1_000 {
+        format!("{:.1} seconds", duration.as_secs_f64())
+    } else {
+        format!("{millis} ms")
     }
 }
 
@@ -488,13 +542,30 @@ pub(crate) fn write_git(cwd: &Path, args: &[&str], verbose: bool) -> RunResult {
 
 /// A network command: the only step that may be stopped on interrupt.
 pub(crate) fn network_git(cwd: &Path, args: &[&str], verbose: bool) -> RunResult {
+    network_git_with_timeout(cwd, args, &[], verbose, NETWORK_TIMEOUT)
+}
+
+/// A network command with an explicit time limit; tests pass a short limit.
+pub(crate) fn network_git_with_timeout(
+    cwd: &Path,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    verbose: bool,
+    timeout: Duration,
+) -> RunResult {
     let mut command = gitcmd::write(cwd);
     command.args(args);
-    execute(
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    execute_full(
         command,
         display_command(cwd, args),
         verbose,
         InterruptPolicy::Network,
+        None,
+        false,
+        Some(timeout),
     )
 }
 
@@ -544,6 +615,42 @@ pub(crate) fn interactive_git(
         None,
         terminal,
         None,
+    )
+}
+
+/// Run one program without a terminal, capturing its output with a timeout.
+/// An interrupt stops it like a network Git step: SIGINT to its process group,
+/// two seconds to end by itself, then kill. A recovery read ignores an earlier
+/// interrupt and still ends at the timeout.
+pub(crate) fn run_program(command: Command, timeout: Duration, recover: bool) -> RunResult {
+    execute_full(
+        command,
+        String::new(),
+        false,
+        if recover {
+            InterruptPolicy::Local
+        } else {
+            InterruptPolicy::Network
+        },
+        None,
+        false,
+        Some(timeout),
+    )
+}
+
+/// A recovery read that ignores an earlier interrupt and still ends at the
+/// timeout, used after a network answer was lost.
+pub(crate) fn recover_read_git(cwd: &Path, args: &[&str], timeout: Duration) -> RunResult {
+    let mut command = gitcmd::read_only(cwd);
+    command.args(args);
+    execute_full(
+        command,
+        String::new(),
+        false,
+        InterruptPolicy::Local,
+        None,
+        false,
+        Some(timeout),
     )
 }
 
@@ -609,4 +716,38 @@ pub(super) fn unique_token() -> String {
     }
     token.push_str(&format!("-{}", std::process::id()));
     token
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn network_timeout_uses_parameter_and_reports_duration() {
+        assert_eq!(NETWORK_TIMEOUT, Duration::from_secs(600));
+        let mut command = Command::new("sleep");
+        command.arg("5");
+        let started = Instant::now();
+        let result = execute_full(
+            command,
+            String::new(),
+            false,
+            InterruptPolicy::Network,
+            None,
+            false,
+            Some(Duration::from_millis(100)),
+        );
+        assert_eq!(result.code, 124);
+        assert!(result.timed_out);
+        assert!(
+            result
+                .stderr
+                .contains("network command timed out after 100 ms"),
+            "{}",
+            result.stderr
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(describe_duration(Duration::from_secs(600)), "10 minutes");
+        assert_eq!(describe_duration(Duration::from_secs(15)), "15 seconds");
+    }
 }

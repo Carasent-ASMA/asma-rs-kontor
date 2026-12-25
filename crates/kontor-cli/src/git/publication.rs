@@ -60,27 +60,25 @@ fn resolve_path(path: &Path) -> PathBuf {
 }
 
 pub(crate) fn collect_worktree_publication(worktree_path: &Path, deep: bool) -> PublicationState {
-    let Some(combined) = worktree_stdout(worktree_path, &["rev-parse", "--git-common-dir", "HEAD"])
-    else {
-        return PublicationState::default();
-    };
-    let mut lines = combined.lines();
-    let Some(common) = lines
-        .next()
-        .map(str::trim)
+    let Some(common) = worktree_stdout(worktree_path, &["rev-parse", "--git-common-dir"])
+        .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
     else {
-        return PublicationState::default();
+        return PublicationState {
+            probe_error: Some("cannot resolve Git common directory"),
+            ..PublicationState::default()
+        };
     };
-    let Some(head) = lines
-        .next()
-        .map(str::trim)
+    let Some(head) = worktree_stdout(worktree_path, &["rev-parse", "HEAD"])
+        .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
     else {
-        return PublicationState::default();
+        return PublicationState {
+            probe_error: Some("cannot resolve target HEAD"),
+            ..PublicationState::default()
+        };
     };
-    let store = resolve_git_path(worktree_path, common);
-    let head = head.to_owned();
+    let store = resolve_git_path(worktree_path, &common);
     let state = collect_store_publication(&store, Some(std::slice::from_ref(&head)), deep, true);
     if state.probe_error.is_some() {
         return state;
