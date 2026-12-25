@@ -78,8 +78,6 @@ pub(crate) fn looks_like_credential_or_address(raw: &str) -> bool {
     raw.contains('@') || is_configured_credential(raw)
 }
 
-/// An explicit assignee must be a Jira account id, never a display name, an
-/// e-mail address or one of the configured credentials.
 pub(crate) enum SelfOutcome {
     Account(String),
     Interrupted,
@@ -132,6 +130,8 @@ fn server_detail(error: &JiraReadError, fallback: &'static str) -> String {
     }
 }
 
+/// An explicit assignee must be a Jira account id, never a display name, an
+/// e-mail address or one of the configured credentials.
 pub(crate) fn validate_assignee_target(raw: &str) -> Result<(), String> {
     if raw == "self" {
         return Ok(());
