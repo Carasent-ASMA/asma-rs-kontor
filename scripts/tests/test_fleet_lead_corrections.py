@@ -1777,6 +1777,56 @@ class LeadCorrections(unittest.TestCase):
         )
         self.assertEqual(len(self.world.requests()), 3)
 
+    def test_session_key_runs_once_for_new_and_correction_never_for_observe_repeat_or_recovery(
+        self,
+    ):
+        keys: list[str] = []
+        self.enterContext(patch.object(d, "_session_key", keys.append))
+        self.define_goal("build-key", "DEV", BINDING_BUILD, BUILD_BRIEF)
+        with patch.object(
+            d, "_supervise", side_effect=RuntimeError("process died after send")
+        ):
+            with self.assertRaisesRegex(RuntimeError, "process died after send"):
+                self.deliver("build-key")
+        assignment, placement, binding, _, _ = self.goals["build-key"]
+        self.world.write()
+        observed = d.dispatch(
+            self.root,
+            self.host,
+            binding,
+            assignment,
+            placement,
+            (),
+            (),
+            lambda *_: None,
+            observe=True,
+        )
+        self.assertEqual(observed["status"], "accepted")
+        self.assertEqual(keys, [])
+
+        self.assertEqual(self.deliver("build-key")["status"], "accepted")
+        self.assertEqual(keys, ["SYN-1"])
+        self.assertEqual(self.deliver("build-key")["status"], "accepted")
+        self.assertEqual(keys, ["SYN-1"])
+
+        worker = next(iter(self.world.agents))
+        self.world.commit_file("build-key.txt", "built\n")
+        self.world.finish_turn(worker, "Built one change.")
+        self.assertTrue(self.record("build-key")["recorded"])
+        self.define_goal("fix-key", "DEV", BINDING_BUILD, FIX_BRIEF)
+        self.assertEqual(self.deliver("fix-key")["status"], "accepted")
+        self.assertEqual(keys, ["SYN-1", "SYN-1"])
+        self.assertEqual(self.state("fix-key")["attempts"][-1]["agent_id"], worker)
+
+        self.world.commit_file("fix-key.txt", "fixed\n")
+        self.world.fail_turn(
+            worker, "[System Error] Connection reset by peer\n\ncode: unknown"
+        )
+        resumed = self.deliver("fix-key")
+        self.assertIn(resumed["status"], ("accepted", "history_unconfirmed"))
+        self.assertIn("accepted_id", self.state("fix-key")["recovery"]["attempts"][-1])
+        self.assertEqual(keys, ["SYN-1", "SYN-1"])
+
     def chain_correction(
         self,
         chain: str,

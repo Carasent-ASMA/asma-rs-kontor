@@ -25,6 +25,8 @@ mod scope;
 mod status;
 mod worktree;
 
+pub(crate) use config::BranchSettings;
+
 use std::io::IsTerminal as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
