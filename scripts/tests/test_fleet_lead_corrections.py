@@ -1250,6 +1250,8 @@ class LeadCorrections(unittest.TestCase):
         sdk.write_text(CLIENT)
         self.enterContext(patch.object(d, "_SEND_READBACK_SECONDS", 0))
         self.enterContext(patch.object(d, "_SWITCH_READBACK_SECONDS", 0))
+        # One sweep with real programs takes over a minute on a busy computer.
+        self.enterContext(patch.object(d.direct, "MAX_AGE", 600))
         self.enterContext(patch.dict(os.environ, {"PASEO_AGENT_ID": LEAD}))
         config = self.root / "orchestration"
         config.mkdir()
@@ -2294,7 +2296,7 @@ class LeadCorrections(unittest.TestCase):
         real = d._send_ready
 
         def send_then_die(*args, **kwargs):
-            result = real(*args, **kwargs)
+            real(*args, **kwargs)
             self.world.process_requests()
             raise RuntimeError("process died before answer")
 
@@ -2538,7 +2540,7 @@ class LeadCorrections(unittest.TestCase):
         real = d._send_ready
 
         def send_and_die(*args, **kwargs):
-            result = real(*args, **kwargs)
+            real(*args, **kwargs)
             self.world.process_requests()
             raise RuntimeError("process died after READY")
 
@@ -2985,7 +2987,7 @@ class LeadCorrections(unittest.TestCase):
         self.assertEqual(self.world.agents[worker]["parentAgentId"], LEAD)
 
     def test_refuses_correction_with_a_dirty_checkout(self):
-        worker = self.prepare_build()
+        self.prepare_build()
         (self.cwd / "uncommitted.txt").write_text("dirty\n")
         self.define_goal("fix-dirty", "DEV", BINDING_BUILD, FIX_BRIEF)
         error = self.refused("fix-dirty")
