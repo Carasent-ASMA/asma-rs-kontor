@@ -40,6 +40,9 @@ pub fn clean_environment(command: &mut Command) {
         "JIRA_API_TOKEN",
         "JIRA_TOKEN",
         "JIRA_BASE_URL",
+        "ASMA_ORCHESTRATION_SURFACE",
+        "EXM_ORCHESTRATION_SURFACE",
+        "KONTOR_AUTH",
     ] {
         command.env_remove(name);
     }
@@ -581,11 +584,15 @@ pub fn wait_for_marker(path: &Path) {
 
 #[derive(Clone, Debug)]
 pub struct RecordedRequest {
+    pub method: String,
     pub path: String,
     pub jql: Option<String>,
     pub auth: Option<String>,
     pub query: String,
+    pub body: Option<String>,
 }
+
+type RawResponse = (u16, Vec<u8>);
 
 #[derive(Clone)]
 pub struct JiraState {
@@ -595,6 +602,15 @@ pub struct JiraState {
     pub delay: Arc<Mutex<Option<Duration>>>,
     pub redirect: Arc<Mutex<Option<String>>>,
     pub expected_auth: Arc<Mutex<Option<String>>>,
+    pub search_pages: Arc<Mutex<Option<Vec<Value>>>>,
+    pub search_page_cursor: Arc<Mutex<usize>>,
+    pub raw_response: Arc<Mutex<Option<RawResponse>>>,
+    pub transitions: Arc<Mutex<HashMap<String, Vec<Value>>>>,
+    pub apply_delay: Arc<Mutex<Option<Duration>>>,
+    pub apply_changes: Arc<Mutex<bool>>,
+    pub apply_status: Arc<Mutex<Option<u16>>>,
+    pub apply_status_after_change: Arc<Mutex<Option<u16>>>,
+    pub readback_status: Arc<Mutex<Option<Value>>>,
 }
 
 pub struct JiraServer {
@@ -615,12 +631,25 @@ impl JiraServer {
             delay: Arc::new(Mutex::new(None)),
             redirect: Arc::new(Mutex::new(None)),
             expected_auth: Arc::new(Mutex::new(Some(expected))),
+            search_pages: Arc::new(Mutex::new(None)),
+            search_page_cursor: Arc::new(Mutex::new(0)),
+            raw_response: Arc::new(Mutex::new(None)),
+            transitions: Arc::new(Mutex::new(HashMap::new())),
+            apply_delay: Arc::new(Mutex::new(None)),
+            apply_changes: Arc::new(Mutex::new(true)),
+            apply_status: Arc::new(Mutex::new(None)),
+            apply_status_after_change: Arc::new(Mutex::new(None)),
+            readback_status: Arc::new(Mutex::new(None)),
         };
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let addr = listener.local_addr().unwrap();
         let app = Router::new()
             .route("/rest/api/3/search/jql", get(handle_search))
+            .route(
+                "/rest/api/3/issue/{key}/transitions",
+                get(handle_transitions).post(handle_apply_transition),
+            )
             .route("/rest/api/3/issue/{key}", get(handle_issue))
             .route("/rest/api/3/myself", get(handle_myself))
             .fallback(handle_fallback)
@@ -660,6 +689,50 @@ impl JiraServer {
     pub fn set_issues(&self, issues: Vec<Value>) {
         *self.state.issues.lock().unwrap() = issues;
     }
+
+    pub fn set_search_pages(&self, pages: Vec<Value>) {
+        *self.state.search_pages.lock().unwrap() = Some(pages);
+        *self.state.search_page_cursor.lock().unwrap() = 0;
+    }
+
+    pub fn set_raw_response(&self, status: u16, body: impl Into<Vec<u8>>) {
+        *self.state.raw_response.lock().unwrap() = Some((status, body.into()));
+    }
+
+    pub fn set_transitions(&self, key: &str, transitions: Vec<Value>) {
+        self.state
+            .transitions
+            .lock()
+            .unwrap()
+            .insert(key.to_uppercase(), transitions);
+    }
+
+    pub fn set_apply_delay(&self, delay: Duration) {
+        *self.state.apply_delay.lock().unwrap() = Some(delay);
+    }
+
+    pub fn set_apply_changes(&self, apply: bool) {
+        *self.state.apply_changes.lock().unwrap() = apply;
+    }
+
+    pub fn set_post_status(&self, status: u16) {
+        *self.state.apply_status.lock().unwrap() = Some(status);
+    }
+
+    pub fn set_post_status_after_change(&self, status: u16) {
+        *self.state.apply_status_after_change.lock().unwrap() = Some(status);
+    }
+
+    pub fn set_readback_status(&self, status: Value) {
+        *self.state.readback_status.lock().unwrap() = Some(status);
+    }
+
+    pub fn changes(&self) -> Vec<RecordedRequest> {
+        self.requests()
+            .into_iter()
+            .filter(|request| request.method != "GET")
+            .collect()
+    }
 }
 
 async fn handle_fallback(State(_): State<JiraState>) -> Response {
@@ -694,12 +767,15 @@ fn authorized(state: &JiraState, headers: &HeaderMap) -> bool {
 
 async fn common(
     state: &JiraState,
+    method: &str,
     path: &str,
     headers: &HeaderMap,
     query_string: &str,
     jql: Option<String>,
+    body: Option<String>,
 ) -> Option<Response> {
     state.requests.lock().unwrap().push(RecordedRequest {
+        method: method.to_owned(),
         path: path.to_owned(),
         jql,
         auth: headers
@@ -707,6 +783,7 @@ async fn common(
             .and_then(|value| value.to_str().ok())
             .map(ToOwned::to_owned),
         query: query_string.to_owned(),
+        body,
     });
     let delay = *state.delay.lock().unwrap();
     if let Some(delay) = delay {
@@ -722,10 +799,28 @@ async fn common(
                 .into_response(),
         );
     }
+    if let Some((status, body)) = state.raw_response.lock().unwrap().clone()
+        && let Ok(code) = StatusCode::from_u16(status)
+    {
+        return Some(
+            (
+                code,
+                [(axum::http::header::CONTENT_TYPE, "text/plain")],
+                body,
+            )
+                .into_response(),
+        );
+    }
     if let Some(status) = *state.forced_status.lock().unwrap()
         && let Ok(code) = StatusCode::from_u16(status)
     {
-        return Some((code, Json(json!({"errorMessages": ["forced"]}))).into_response());
+        return Some((
+            code,
+            Json(json!({"errorMessages": [
+                format!("forced {}", headers.get("authorization").and_then(|value| value.to_str().ok()).unwrap_or(""))
+            ]})),
+        )
+            .into_response());
     }
     if !authorized(state, headers) {
         return Some(
@@ -748,14 +843,33 @@ async fn handle_search(
     let jql = query.get("jql").cloned().unwrap_or_default();
     if let Some(response) = common(
         &state,
+        "GET",
         uri.path(),
         &headers,
         uri.query().unwrap_or_default(),
         Some(jql.clone()),
+        None,
     )
     .await
     {
         return response;
+    }
+    let explicit_pages = state.search_pages.lock().unwrap().clone();
+    if let Some(pages) = explicit_pages {
+        let index = {
+            let mut cursor = state.search_page_cursor.lock().unwrap();
+            let index = *cursor;
+            *cursor += 1;
+            index
+        };
+        if let Some(page) = pages.get(index) {
+            return Json(page.clone()).into_response();
+        }
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"errorMessages": ["page sequence exhausted"]})),
+        )
+            .into_response();
     }
     let mut matching: Vec<Value> = state
         .issues
@@ -788,9 +902,11 @@ async fn handle_issue(
     let _ = query;
     if let Some(response) = common(
         &state,
+        "GET",
         uri.path(),
         &headers,
         uri.query().unwrap_or_default(),
+        None,
         None,
     )
     .await
@@ -798,6 +914,7 @@ async fn handle_issue(
         return response;
     }
     let wanted = key.to_uppercase();
+    let numeric = !wanted.is_empty() && wanted.bytes().all(|byte| byte.is_ascii_digit());
     let found = state
         .issues
         .lock()
@@ -807,10 +924,16 @@ async fn handle_issue(
             issue["key"]
                 .as_str()
                 .is_some_and(|value| value.to_uppercase() == wanted)
+                || (numeric && issue["id"].as_str() == Some(wanted.as_str()))
         })
         .cloned();
     match found {
-        Some(issue) => Json(issue).into_response(),
+        Some(mut issue) => {
+            if let Some(status) = state.readback_status.lock().unwrap().clone() {
+                issue["fields"]["status"] = status;
+            }
+            Json(issue).into_response()
+        }
         None => (
             StatusCode::NOT_FOUND,
             Json(json!({"errorMessages": ["not found"]})),
@@ -819,11 +942,175 @@ async fn handle_issue(
     }
 }
 
+async fn handle_transitions(
+    State(state): State<JiraState>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+    axum::extract::Path(key): axum::extract::Path<String>,
+) -> Response {
+    if let Some(response) = common(
+        &state,
+        "GET",
+        uri.path(),
+        &headers,
+        uri.query().unwrap_or_default(),
+        None,
+        None,
+    )
+    .await
+    {
+        return response;
+    }
+    let wanted = resolve_address(&state, &key);
+    let rows = state
+        .transitions
+        .lock()
+        .unwrap()
+        .get(&wanted)
+        .cloned()
+        .unwrap_or_default();
+    Json(json!({"transitions": rows})).into_response()
+}
+
+fn resolve_address(state: &JiraState, address: &str) -> String {
+    let wanted = address.to_uppercase();
+    let numeric = !wanted.is_empty() && wanted.bytes().all(|byte| byte.is_ascii_digit());
+    if numeric
+        && let Some(key) = state
+            .issues
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|issue| issue["id"].as_str() == Some(wanted.as_str()))
+            .and_then(|issue| issue["key"].as_str())
+            .map(str::to_uppercase)
+    {
+        return key;
+    }
+    wanted
+}
+
+async fn handle_apply_transition(
+    State(state): State<JiraState>,
+    request: axum::extract::Request,
+) -> Response {
+    let (parts, body) = request.into_parts();
+    let headers = parts.headers;
+    let uri = parts.uri;
+    let key = uri
+        .path()
+        .strip_prefix("/rest/api/3/issue/")
+        .and_then(|rest| rest.split('/').next())
+        .unwrap_or("")
+        .to_owned();
+    let body = axum::body::to_bytes(body, 1_048_576)
+        .await
+        .unwrap_or_default();
+    let body = String::from_utf8_lossy(&body).into_owned();
+    if let Some(response) = common(
+        &state,
+        "POST",
+        uri.path(),
+        &headers,
+        uri.query().unwrap_or_default(),
+        None,
+        Some(body.clone()),
+    )
+    .await
+    {
+        return response;
+    }
+    if let Some(status) = *state.apply_status.lock().unwrap()
+        && let Ok(code) = StatusCode::from_u16(status)
+    {
+        return (
+            code,
+            Json(json!({"errorMessages": [
+                format!("forced post {}", headers.get("authorization").and_then(|value| value.to_str().ok()).unwrap_or(""))
+            ]})),
+        )
+            .into_response();
+    }
+    let requested = serde_json::from_str::<Value>(&body)
+        .ok()
+        .and_then(|value| value["transition"]["id"].as_str().map(ToOwned::to_owned));
+    let Some(requested) = requested else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"errorMessages": ["missing transition id"]})),
+        )
+            .into_response();
+    };
+    let wanted = resolve_address(&state, &key);
+    let transition = state
+        .transitions
+        .lock()
+        .unwrap()
+        .get(&wanted)
+        .and_then(|rows| {
+            rows.iter()
+                .find(|row| row["id"].as_str() == Some(requested.as_str()))
+                .cloned()
+        });
+    let Some(transition) = transition else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"errorMessages": ["unknown transition"]})),
+        )
+            .into_response();
+    };
+    if *state.apply_changes.lock().unwrap() {
+        let mut issues = state.issues.lock().unwrap();
+        if let Some(issue) = issues.iter_mut().find(|issue| {
+            issue["key"]
+                .as_str()
+                .is_some_and(|value| value.to_uppercase() == wanted)
+        }) {
+            issue["fields"]["status"] = transition["to"].clone();
+        }
+    }
+    if let Some(status) = *state.apply_status_after_change.lock().unwrap()
+        && let Ok(code) = StatusCode::from_u16(status)
+    {
+        return (
+            code,
+            Json(json!({"errorMessages": [
+                format!("forced post after change {}", headers.get("authorization").and_then(|value| value.to_str().ok()).unwrap_or(""))
+            ]})),
+        )
+            .into_response();
+    }
+    let apply_delay = *state.apply_delay.lock().unwrap();
+    if let Some(delay) = apply_delay {
+        tokio::time::sleep(delay).await;
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
 fn issue_matches_jql(issue: &Value, jql: &str) -> bool {
     let key = issue["key"].as_str().unwrap_or("");
     let summary = issue["fields"]["summary"]
         .as_str()
         .unwrap_or("")
+        .to_lowercase();
+    let issue_type = issue["fields"]["issuetype"]["name"]
+        .as_str()
+        .unwrap_or("")
+        .to_lowercase();
+    let category = issue["fields"]["status"]["statusCategory"]
+        .as_str()
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            issue["fields"]["status"]["statusCategory"]["name"]
+                .as_str()
+                .map(ToOwned::to_owned)
+        })
+        .or_else(|| {
+            issue["fields"]["status"]["statusCategory"]["key"]
+                .as_str()
+                .map(ToOwned::to_owned)
+        })
+        .unwrap_or_default()
         .to_lowercase();
     let filters = jql.split(" ORDER BY ").next().unwrap_or(jql);
     for part in filters.split(" AND ") {
@@ -831,6 +1118,21 @@ fn issue_matches_jql(issue: &Value, jql: &str) -> bool {
         if let Some(project) = part.strip_prefix("project = ") {
             let project = project.trim();
             if !key.starts_with(&format!("{project}-")) {
+                return false;
+            }
+        }
+        if part == "statusCategory != Done" && category == "done" {
+            return false;
+        }
+        if part.eq_ignore_ascii_case("issuetype = Epic") && issue_type != "epic" {
+            return false;
+        }
+        if part.eq_ignore_ascii_case("issuetype != Epic") && issue_type == "epic" {
+            return false;
+        }
+        if let Some(rest) = part.strip_prefix("key = ") {
+            let wanted = rest.trim().trim_matches('"');
+            if key != wanted {
                 return false;
             }
         }

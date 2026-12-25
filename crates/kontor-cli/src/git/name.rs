@@ -2,7 +2,8 @@
 
 use kontor_core::branch::{BranchName, BranchRefusal, BranchType, TrackerKey};
 
-use super::super::config::BranchSettings;
+use super::config::BranchSettings;
+use super::jira::JiraIssue;
 
 const TYPE_UNKNOWN: &str =
     "branch_type_unknown: the branch type must be one selected by project.branch.types";
@@ -103,4 +104,43 @@ pub(crate) fn policy_hint_lines(settings: &BranchSettings) -> Vec<String> {
         ),
         "Hotpatch lines are the only keyless form: releases/v<major>.<minor>.<patch>".to_owned(),
     ]
+}
+
+/// Derive the effective branch type for `auto` from the Jira issue type,
+/// using the same bug/task/release rules as the present command.
+pub(crate) fn resolve_branch_type(
+    branch_type: &str,
+    issue: &JiraIssue,
+    allowed: &[BranchType],
+) -> String {
+    if branch_type != "auto" {
+        return branch_type.to_owned();
+    }
+    let fallback = allowed
+        .first()
+        .map(|kind| kind.as_str().to_owned())
+        .unwrap_or_else(|| "feat".to_owned());
+    let lowered = issue.issue_type.to_lowercase();
+    if lowered.contains("bug") {
+        return if allowed.contains(&BranchType::Fix) {
+            "fix".to_owned()
+        } else {
+            fallback
+        };
+    }
+    if lowered.contains("release") {
+        return "releases".to_owned();
+    }
+    if lowered.contains("task") || lowered.contains("chore") {
+        return if allowed.contains(&BranchType::Chore) {
+            "chore".to_owned()
+        } else {
+            fallback
+        };
+    }
+    if allowed.contains(&BranchType::Feat) {
+        "feat".to_owned()
+    } else {
+        fallback
+    }
 }
