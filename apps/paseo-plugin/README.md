@@ -1484,7 +1484,8 @@ use synthetic data; session-specific readback evidence stays outside the tree.
   no usable proposal or missing tool support the original title stays.
   Kontor applies a proposal during the tool call so the topic is visible while
   the reply is still in progress. It validates the topic, rechecks the same
-  non-keyed interactive LSA session and its workspace and checkout, serializes
+  interactive LSA session with no `epic`, `ticket` or `task` label and its
+  workspace and checkout, serializes
   the write with manual renames, then sends the name and label together and
   confirms by exact title and label readback. Each confirmed rename atomically
   replaces the confirmation receipt bound to the exact creation, so creation
@@ -2710,8 +2711,9 @@ off with `floor.json` (see [Installation mode](#installation-mode-floorjson)).
 The placement guard and detection are registered whatever the floor, and each
 creation reads `placement.json` (see [Placement switch](#placement-switch-placementjson)).
 While creation is enabled, `agent.open.before` attaches `propose_chat_topic`
-and `set_chat_key` to interactive non-keyed LSA chats and `offer_new_lsa` to
-fresh Adam chats. The topic tool can rename the chat through the configured
+and `set_chat_key` to interactive LSA chats with no `epic`, `ticket` or `task`
+label (including a chat whose visible name already carries a key), and
+`offer_new_lsa` to fresh Adam chats. The topic tool can rename the chat through the configured
 Paseo CLI at any time during the chat. `set_chat_key` runs the installed `asma`
 executable's `session key` command with the tool context's agent id, optionally
 with `correct` when the person says an existing key is wrong, inside the title

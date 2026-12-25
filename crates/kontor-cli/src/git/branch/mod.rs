@@ -380,6 +380,11 @@ fn run_create_with(
         );
         if class == ExitClass::Success {
             say(format!("Branch ready in 1 repo(s): {branch_name}"));
+            if !options.dry_run
+                && let Some(read) = issue.read.as_ref()
+            {
+                crate::session::hook_after_branch(&branch_config, read);
+            }
         }
         return class;
     }

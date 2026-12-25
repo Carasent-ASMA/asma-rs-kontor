@@ -187,8 +187,10 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   set the key too. The Paseo plugin exposes `set_chat_key` with `key` and
   optional `correct` beside `propose_chat_topic`, running the installed `asma`
   executable with the chat's `PASEO_AGENT_ID`. Existing keys follow the visible
-  name, and an `LSA • ADHOC • <topic>` name stays settable regardless of the
-  label.
+  name: a missing or different `jira.issue` label is repaired from a keyed name
+  without `--correct`, and an `LSA • ADHOC • <topic>` name stays settable
+  regardless of the label. A resolved epic key is reported with the ticket key
+  it came from.
 - `kontor shell-init --shell zsh|fish` prints plain shell setup for dynamic
   completion driven by the installed binary, plus a guarded alias function and
   completion when the selected configuration sets `project.cli.alias`. The alias

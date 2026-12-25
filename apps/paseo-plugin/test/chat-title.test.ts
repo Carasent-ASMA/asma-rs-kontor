@@ -120,6 +120,8 @@ describe("chat topic naming", () => {
     expect(open.appendSystemPrompt.join("\n")).not.toContain("kontor session key");
     expect(open.appendSystemPrompt.join("\n")).toContain("Pass correct only when the person says the existing key is wrong and should be replaced.");
     expect(open.appendSystemPrompt.join("\n")).toContain("A ticket that is only mentioned, related, or for side work does not set this chat's key.");
+    expect(open.appendSystemPrompt.join("\n")).toContain("the key that is set can be the ticket's epic");
+    expect(open.appendSystemPrompt.join("\n")).toContain("If set_chat_key refuses, tell the person the refusal and do not repeat the attempt.");
     expect(open.appendSystemPrompt.join("\n")).not.toContain("first three meaningful exchanges");
     expect(open.appendSystemPrompt.join("\n")).not.toContain("Later rename requires");
     await s.propose();
@@ -150,12 +152,16 @@ describe("chat topic naming", () => {
     expect(s.agent.title).toBe(next);
   });
 
-  it("keeps a jira.issue key in the visible title on topic changes while title.auto stays ADHOC", async () => {
+  it("keeps a key carried by the visible title on topic changes and ignores the label", async () => {
     const s = await setup();
     await s.propose();
     const key = "ASMA-123", keyed = "LSA • ASMA-123 • TEST ONE-CLICK CHAT";
     s.agent.title = keyed;
-    s.agent.labels["jira.issue"] = key;
+    expect(await confirmedTitleRequest(s.root, s.record as never, s.agent as never))
+      .toMatchObject({ title: keyed, labels: { "title.auto": next, "jira.issue": key } });
+    expect(await reconciledTitleRequest(s.root, s.record as never, s.agent as never))
+      .toMatchObject({ title: keyed, labels: { "title.auto": next, "jira.issue": key } });
+    s.agent.labels["jira.issue"] = "ASMA-999";
     expect(await confirmedTitleRequest(s.root, s.record as never, s.agent as never))
       .toMatchObject({ title: keyed, labels: { "title.auto": next, "jira.issue": key } });
     expect(await reconciledTitleRequest(s.root, s.record as never, s.agent as never))
@@ -165,16 +171,32 @@ describe("chat topic naming", () => {
     expect(s.update).toHaveBeenLastCalledWith("paseo", ["agent", "update", id, "--name", visible, "--label", "title.auto=" + auto, "--json", "--home", "/fixture"]);
     expect(s.agent.title).toBe(visible);
     expect(s.agent.labels["title.auto"]).toBe(auto);
-    expect(s.agent.labels["jira.issue"]).toBe(key);
     expect(await confirmedTitleRequest(s.root, s.record as never, s.agent as never))
       .toMatchObject({ title: visible, labels: { "title.auto": auto, "jira.issue": key } });
     expect(await reconciledTitleRequest(s.root, s.record as never, s.agent as never))
       .toMatchObject({ title: visible, labels: { "title.auto": auto, "jira.issue": key } });
-    s.agent.labels["jira.issue"] = "ASMA-999";
-    expect(await confirmedTitleRequest(s.root, s.record as never, s.agent as never)).toBeNull();
+    delete s.agent.labels["jira.issue"];
+    await s.propose({ topic: "third proposed topic" });
+    expect(s.update).toHaveBeenLastCalledWith("paseo", ["agent", "update", id, "--name", "LSA • ASMA-123 • THIRD PROPOSED TOPIC",
+      "--label", "title.auto=LSA • ADHOC • THIRD PROPOSED TOPIC", "--json", "--home", "/fixture"]);
+    const third = "LSA • ADHOC • THIRD PROPOSED TOPIC";
+    s.agent.title = third;
     s.agent.labels["jira.issue"] = key;
-    s.agent.title = auto;
-    expect(await confirmedTitleRequest(s.root, s.record as never, s.agent as never)).toBeNull();
+    const plain = await confirmedTitleRequest(s.root, s.record as never, s.agent as never);
+    expect(plain).toMatchObject({ title: third, labels: { "title.auto": third } });
+    expect(plain?.labels).not.toHaveProperty("jira.issue");
+  });
+
+  it("keeps a key a person wrote into the visible title on a later topic change", async () => {
+    const s = await setup();
+    await s.propose();
+    s.agent.title = "LSA • ASMA-777 • MANUAL KEYED NAME";
+    delete s.agent.labels["jira.issue"];
+    await s.propose({ topic: "operator chosen topic" });
+    const auto = "LSA • ADHOC • OPERATOR CHOSEN TOPIC", visible = "LSA • ASMA-777 • OPERATOR CHOSEN TOPIC";
+    expect(s.update).toHaveBeenLastCalledWith("paseo", ["agent", "update", id, "--name", visible, "--label", "title.auto=" + auto, "--json", "--home", "/fixture"]);
+    expect(s.agent.title).toBe(visible);
+    expect(s.agent.labels["title.auto"]).toBe(auto);
   });
 
   it("renames over a later manual title and over an earlier rename", async () => {
@@ -545,14 +567,27 @@ describe("set_chat_key tool", () => {
     expect(result).toEqual({ text: "Chat key set to EXM-12." });
   });
 
-  it("returns the command's own refusal line as text", async () => {
+  it("returns the command's own last stderr line as an error even when stdout has a line", async () => {
     const line = "kontor: Jira issue EXM-12 is closed; the chat key was not changed.";
     const execute = vi.fn(async () => {
-      throw Object.assign(new Error("Command failed"), { code: 1, killed: false, stdout: "", stderr: "asma: notice\n" + line + "\n" });
+      throw Object.assign(new Error("Command failed"), {
+        code: 1, killed: false, stdout: "asma: stdout notice\n", stderr: "asma: notice\n" + line + "\n",
+      });
     });
     const s = await setup(undefined, "codex", { execute, command: async () => "/opt/asma" });
     const result = await s.setKey({ key: "EXM-12" });
-    expect(result).toEqual({ text: line });
+    expect(result).toEqual({ text: line, isError: true });
+  });
+
+  it("returns the last stdout line as an error when a failed command has no stderr", async () => {
+    const execute = vi.fn(async () => {
+      throw Object.assign(new Error("Command failed"), {
+        code: 1, killed: false, stdout: "asma: notice\nChat key not changed.\n", stderr: "",
+      });
+    });
+    const s = await setup(undefined, "codex", { execute, command: async () => "/opt/asma" });
+    const result = await s.setKey({ key: "EXM-12" });
+    expect(result).toEqual({ text: "Chat key not changed.", isError: true });
   });
 
   it("reports a missing asma executable without spawning", async () => {

@@ -49,13 +49,14 @@ pub(crate) fn sanitize(text: &str) -> String {
 pub(crate) fn redact_secrets(text: &str) -> String {
     let email = env_nonempty("JIRA_EMAIL").unwrap_or_default();
     let token = env_nonempty("JIRA_API_TOKEN").unwrap_or_default();
+    let bearer = env_nonempty("JIRA_TOKEN").unwrap_or_default();
     let encoded = if !email.is_empty() && !token.is_empty() {
         base64(format!("{email}:{token}").as_bytes())
     } else {
         String::new()
     };
     let mut result = text.to_owned();
-    for secret in [&encoded, &token, &email] {
+    for secret in [&encoded, &token, &bearer, &email] {
         if !secret.is_empty() {
             result = result.replace(secret.as_str(), "[redacted]");
         }

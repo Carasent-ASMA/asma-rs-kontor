@@ -5,9 +5,8 @@ import { join } from "node:path";
 import type { PaseoApi } from "@getpaseo/client";
 import { defineAgentTool, type AgentToolContext, type AgentToolResult, type PluginHookAgent, type PluginServerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
-import { CREATE_REQUEST_LABEL, TITLE_AUTO_LABEL, leadTitle, normalizeTopic, topicProblem, topicChoice, topicKind, topicOffer } from "../shared/session-create";
+import { CREATE_REQUEST_LABEL, TITLE_AUTO_LABEL, leadKeyFromTitle, leadTitle, normalizeTopic, topicProblem, topicChoice, topicKind, topicOffer } from "../shared/session-create";
 import { titleProblem } from "../shared/session-rename";
-import { ISSUE_KEY } from "../shared/tracker-key";
 import { asmaEnvironment, resolveAsmaCommand } from "./asma-cli";
 import { readConfig } from "./config";
 import { createPaseoPublicCli } from "./paseo-cli";
@@ -23,7 +22,7 @@ const naming = [
   "For this conversation only, propose_chat_topic renames this chat through Kontor. Never rename the session directly.",
   "Call propose_chat_topic as soon as the topic is clear, before lengthy work, and again whenever the chat's purpose changes. Use 3–6 specific words, no prefix or sensitive details. Improve an operator's initial topic only if shorter, clearer and more informative. Respect a request to keep a name. A verified proposal names the chat immediately.",
   "Search Jira as soon as the topic is clear and before creating a ticket.",
-  "Use set_chat_key (not a shell command) when the person names a ticket or the discussion shows a ticket already exists, and after creating a ticket for this chat's own work. Tell the person which key is set. If several tickets fit, ask before setting one. If the ticket is closed, report that instead of using it. A ticket that is only mentioned, related, or for side work does not set this chat's key. One chat keeps one key. Pass correct only when the person says the existing key is wrong and should be replaced.",
+  "Use set_chat_key (not a shell command) when the person names a ticket or the discussion shows a ticket already exists, and after creating a ticket for this chat's own work. Tell the person which key is set. Jira may resolve the ticket to its epic, so the key that is set can be the ticket's epic. If several tickets fit, ask before setting one. If the ticket is closed, report that instead of using it. If set_chat_key refuses, tell the person the refusal and do not repeat the attempt. A ticket that is only mentioned, related, or for side work does not set this chat's key. One chat keeps one key. Pass correct only when the person says the existing key is wrong and should be replaced.",
 ].join("\n");
 const splitting = [
   "For a genuinely separate, independently finishable objective with no existing owner or issue, offer_new_lsa once with a proposed topic and a short handoff covering decisions, constraints, open questions and next step. No secrets. Wait for the operator's choice. Continuing here keeps all context. Never start, reassign or archive a session yourself.",
@@ -67,8 +66,8 @@ function commandFailure(error: unknown): { text: string; isError: boolean } {
       || /timed?\s*out/i.test(String(detail.message ?? ""))) {
       return { text: "The chat key command timed out.", isError: true };
     }
-    const own = lastLine(detail.stdout, detail.stderr);
-    if (own) return { text: own, isError: false };
+    const own = lastLine(detail.stderr, detail.stdout);
+    if (own) return { text: own, isError: true };
     if (detail.code === "ENOENT") return { text: "The ASMA CLI could not be started.", isError: true };
     if (typeof detail.message === "string" && detail.message) return { text: detail.message, isError: true };
   }
@@ -141,28 +140,27 @@ function eligible(agent: Agent | null | undefined, record: CreateRecord, agentId
 
 /** The chat still belongs to the ADHOC LSA session this tool was attached to. */
 function renameEligible(agent: Agent | null | undefined, request: OpenRequest): agent is Agent {
-  const issueKey = agent?.labels?.[JIRA_ISSUE_LABEL];
   return !!agent && agent.id === request.agentId && !agent.archivedAt && !agent.background
     && agent.workspaceId === request.workspaceId && agent.cwd === request.cwd
-    && agent.labels?.role === "LSA" && !agent.labels.epic && !agent.labels.ticket && !agent.labels.task
-    && (issueKey === undefined || issueKey === "" || ISSUE_KEY.test(issueKey));
+    && agent.labels?.role === "LSA" && !agent.labels.epic && !agent.labels.ticket && !agent.labels.task;
 }
 
-function issueKeyOf(labels: Readonly<Record<string, string>> | null | undefined): string | null {
-  const value = labels?.[JIRA_ISSUE_LABEL];
-  return typeof value === "string" && ISSUE_KEY.test(value) ? value : null;
-}
-
-/** Whether a visible lead title is the ADHOC title itself or the same topic with its jira.issue key. */
-function displayMatches(labels: Readonly<Record<string, string>> | null | undefined, visible: string | null | undefined,
-  auto: string): boolean {
+/** Whether a visible lead title is the ADHOC title itself or a keyed title with the same topic. */
+function displayMatches(visible: string | null | undefined, auto: string): boolean {
   if (!visible || !auto.startsWith(ADHOC_PREFIX) || titleProblem(auto) || titleProblem(visible)) return false;
   const topic = auto.slice(ADHOC_PREFIX.length);
   if (!topic) return false;
-  const rawKey = labels?.[JIRA_ISSUE_LABEL];
-  if (rawKey !== undefined && rawKey !== "" && (typeof rawKey !== "string" || !ISSUE_KEY.test(rawKey))) return false;
-  const key = typeof rawKey === "string" ? rawKey : null;
-  return key ? visible === leadTitle("LSA", key, topic) : visible === auto;
+  if (visible === auto) return true;
+  const key = leadKeyFromTitle(visible);
+  return key !== null && visible === leadTitle("LSA", key, topic);
+}
+
+function labelsWithVisibleKey(labels: Readonly<Record<string, string>>, title: string): Record<string, string> {
+  const next = { ...labels };
+  const issueKey = leadKeyFromTitle(title);
+  if (issueKey) next[JIRA_ISSUE_LABEL] = issueKey;
+  else delete next[JIRA_ISSUE_LABEL];
+  return next;
 }
 
 function digest(value: unknown) {
@@ -225,11 +223,10 @@ export async function confirmedTitleRequest(root: string, record: CreateRecord, 
   catch (error) { return (error as NodeJS.ErrnoException).code === "ENOENT" ? request : null; }
   const auto = agent.labels?.[TITLE_AUTO_LABEL];
   if (!eligible(agent, record, agent.id) || !agent.title || typeof auto !== "string"
-    || !displayMatches(agent.labels, agent.title, auto)
+    || !displayMatches(agent.title, auto)
     || request.labels[TITLE_AUTO_LABEL] !== request.title
     || (receipt !== confirmation(record, agent.id, auto) && receipt !== confirmation(record, agent.id, agent.title))) return null;
-  const issueKey = issueKeyOf(agent.labels);
-  return { ...request, title: agent.title, labels: { ...request.labels, [TITLE_AUTO_LABEL]: auto, ...(issueKey ? { [JIRA_ISSUE_LABEL]: issueKey } : {}) } };
+  return { ...request, title: agent.title, labels: labelsWithVisibleKey({ ...request.labels, [TITLE_AUTO_LABEL]: auto }, agent.title) };
 }
 
 const creationReceipt = z.object({ requestId: z.string(), agentId: z.string(), title: z.string(), creation: z.string() }).strict();
@@ -254,16 +251,14 @@ export async function reconciledTitleRequest(root: string, record: CreateRecord,
   catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") return null;
     if (agent.labels?.[TITLE_AUTO_LABEL] !== request.title) return null;
-    const issueKey = issueKeyOf(agent.labels);
-    return { ...request, title: current, labels: { ...request.labels, ...(issueKey ? { [JIRA_ISSUE_LABEL]: issueKey } : {}) } };
+    return { ...request, title: current, labels: labelsWithVisibleKey(request.labels, current) };
   }
   let parsed: z.infer<typeof creationReceipt>;
   try { parsed = creationReceipt.parse(JSON.parse(receipt)); } catch { return null; }
   const auto = agent.labels?.[TITLE_AUTO_LABEL];
   if (typeof auto !== "string" || receipt !== confirmation(record, agent.id, parsed.title) || titleProblem(parsed.title)
-    || (parsed.title !== auto && !displayMatches(agent.labels, parsed.title, auto))) return null;
-  const issueKey = issueKeyOf(agent.labels);
-  return { ...request, title: current, labels: { ...request.labels, [TITLE_AUTO_LABEL]: auto, ...(issueKey ? { [JIRA_ISSUE_LABEL]: issueKey } : {}) } };
+    || (parsed.title !== auto && !displayMatches(parsed.title, auto))) return null;
+  return { ...request, title: current, labels: labelsWithVisibleKey({ ...request.labels, [TITLE_AUTO_LABEL]: auto }, current) };
 }
 
 export function contributeChatTitles(server: PluginServerContext, root: string, service: (paseo: PaseoApi) => Service | null,
@@ -359,7 +354,7 @@ export function contributeChatTitles(server: PluginServerContext, root: string, 
       const handle = paseo.agents.ref(agentId);
       let after = (await handle.refresh())?.agent;
       if (!renameEligible(after, request)) return false;
-      const issueKey = issueKeyOf(after.labels);
+      const issueKey = leadKeyFromTitle(after.title);
       const visible = issueKey ? leadTitle("LSA", issueKey, topic) : auto;
       if (after.title !== visible || after.labels?.[TITLE_AUTO_LABEL] !== auto) {
         try { await cli.nameChat(agentId, visible, auto); }

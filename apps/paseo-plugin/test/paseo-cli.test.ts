@@ -49,6 +49,8 @@ describe("bounded public Paseo CLI stop", () => {
     await expect(cli.nameChat(SOURCE, "LSA • ASMA-123 • ROUTE REVIEW", "LSA • ADHOC • ANOTHER TOPIC")).rejects.toThrow("Invalid chat title");
     await expect(cli.nameChat(SOURCE, "LSA • ASMA-123 • route review")).rejects.toThrow("Invalid chat title");
     await expect(cli.nameChat(SOURCE, "LSA • ASMA-0 • ROUTE REVIEW")).rejects.toThrow("Invalid chat title");
+    await expect(cli.nameChat(SOURCE, "LSA • ASMA-123 • ROUTE, REVIEW")).rejects.toThrow("Invalid chat title");
+    await expect(cli.nameChat(SOURCE, "LSA • ADHOC • ROUTE, REVIEW")).rejects.toThrow("Invalid chat title");
     expect(calls).toHaveLength(2);
   });
 

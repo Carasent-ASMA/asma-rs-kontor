@@ -655,7 +655,10 @@ export async function reconciledCreationReadback(root: string, record: CreateRec
     return { refused: `${CREATION_MISMATCH} Its parent or supervisor changed.` };
   const { featureValues: _featureValues, ...base } = titled;
   const reconciled: CreateRecord["request"] = { ...base, labels: expectedLabels, provider, model, modeId: mode, effort };
-  if (readbackDifferences(agent, reconciled).length) return { refused: CREATION_MISMATCH };
+  // The visible name decides the chat key; a missing or different jira.issue label is repaired by Kontor, not here.
+  const readbackLabels = { ...expectedLabels };
+  delete readbackLabels["jira.issue"];
+  if (readbackDifferences(agent, { ...reconciled, labels: readbackLabels }).length) return { refused: CREATION_MISMATCH };
   return { request: reconciled, ...(provenance ? { historical: provenance } : {}), ...(legacySelfPromotion ? { legacySelfPromotion } : {}) };
 }
 

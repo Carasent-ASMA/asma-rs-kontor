@@ -8,6 +8,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout
 from functools import partial
@@ -4317,3 +4318,14 @@ class SessionKeyTransport(unittest.TestCase):
         hanging = self.script("exec sleep 5\n")
         with patch.object(d, "_SESSION_KEY_TIMEOUT", 0.05):
             self.run_with_path(hanging)
+
+    def test_a_hanging_kontor_is_stopped_by_the_timeout(self):
+        hanging = self.script("exec sleep 8\n")
+        out, err = io.StringIO(), io.StringIO()
+        started = time.monotonic()
+        with patch.object(d, "_SESSION_KEY_TIMEOUT", 0.05), redirect_stdout(out), redirect_stderr(err):
+            self.run_with_path(hanging)
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 3, "the child time limit was not applied")
+        self.assertEqual(out.getvalue(), "")
+        self.assertEqual(err.getvalue(), "")

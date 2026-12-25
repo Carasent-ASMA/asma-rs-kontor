@@ -62,10 +62,7 @@ fn main() -> std::process::ExitCode {
 /// Parse, connect, dispatch one tool and print exactly one document.
 async fn run() -> ExitClass {
     let matches = commands::build().get_matches();
-    if let Some((
-        group @ ("fleet" | "git" | "jira" | "session" | "worktree"),
-        group_matches,
-    )) =
+    if let Some((group @ ("fleet" | "git" | "jira" | "session" | "worktree"), group_matches)) =
         matches.subcommand()
     {
         if matches.get_one::<String>("base_url").is_some() {

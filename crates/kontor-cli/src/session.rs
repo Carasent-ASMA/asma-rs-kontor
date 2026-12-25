@@ -1,10 +1,11 @@
 //! `kontor session key`: give the calling lead chat the Jira key of its work.
 //!
 //! The chat id comes only from `PASEO_AGENT_ID`. The command reads Paseo with
-//! one bounded `paseo ls -g --label role=LSA --json` call, refuses to touch a
-//! chat that is not an active ad hoc lead chat, and writes only the visible
-//! name and the `jira.issue` label through one fixed argv. It never writes
-//! `title.auto`, `epic`, `ticket`, `task` or any other label.
+//! bounded `paseo ls -g --label role=LSA --json` calls, re-reads after a slow
+//! key resolution, refuses to touch a chat that is not an active ad hoc lead
+//! chat, and writes only the visible name and the `jira.issue` label through
+//! one fixed argv. It never writes `title.auto`, `epic`, `ticket`, `task` or
+//! any other label.
 
 use std::collections::{BTreeMap, HashSet};
 use std::io::Read;
@@ -17,7 +18,7 @@ use kontor_jira::{JiraReadIssue, JiraReadOnly};
 
 use crate::async_run::run_future;
 use crate::git::BranchSettings;
-use crate::jira::client::{ClientSettings, build_client, normalize_issue_key, sanitize};
+use crate::jira::client::{ClientSettings, build_client, normalize_issue_key, safe_text, sanitize};
 use crate::jira::config::{TrackerSettings, load_tracker};
 use crate::output::{self, ExitClass};
 
@@ -37,6 +38,21 @@ enum KeyError {
 struct Applied {
     changed: bool,
     message: String,
+}
+
+struct ResolvedKey {
+    key: String,
+    asked: String,
+}
+
+impl ResolvedKey {
+    fn set_message(&self) -> String {
+        if self.key == self.asked {
+            format!("Chat key set to {}.", self.key)
+        } else {
+            format!("Chat key set to {}, the epic of {}.", self.key, self.asked)
+        }
+    }
 }
 
 impl Applied {
@@ -91,7 +107,11 @@ pub(crate) fn hook_after_branch(settings: &BranchSettings, issue: &JiraReadIssue
     let Some(chat_id) = chat_id_from_env() else {
         return;
     };
-    let result = apply_key(&chat_id, false, || branch_shown_key(settings, issue));
+    let result = apply_key(&chat_id, false, || {
+        let asked = normalize_issue_key(&issue.key);
+        let key = branch_shown_key(settings, issue)?;
+        Ok(ResolvedKey { key, asked })
+    });
     match result {
         Ok(applied) if applied.changed => {
             let _ = output::emit_plain(&format!("{}\n", one_line(&applied.message)));
@@ -136,7 +156,10 @@ fn apply_for_current_chat(
             )));
         }
         if as_given {
-            return Ok(normalized);
+            return Ok(ResolvedKey {
+                key: normalized.clone(),
+                asked: normalized,
+            });
         }
         let settings = load_tracker(config_dir.as_deref()).map_err(KeyError::Failed)?;
         let (client, project_key) = session_client(&settings)?;
@@ -154,8 +177,12 @@ fn apply_for_current_chat(
                 issue.key
             )));
         }
-        resolve_issue_key(issue, |parent_key| {
+        let key = resolve_issue_key(issue, |parent_key| {
             read_issue(&client, &project_key, parent_key)
+        })?;
+        Ok(ResolvedKey {
+            key,
+            asked: normalized,
         })
     })
 }
@@ -243,42 +270,46 @@ where
     )))
 }
 
-fn apply_key<F>(chat_id: &str, correct: bool, resolve_new: F) -> Result<Applied, KeyError>
-where
-    F: FnOnce() -> Result<String, KeyError>,
-{
-    let Some(row) = find_chat(chat_id).map_err(KeyError::Failed)? else {
-        return Ok(Applied::unchanged(format!(
+struct ChatState {
+    row: ChatRow,
+    topic: String,
+    existing_key: Option<String>,
+    label_key: Option<String>,
+}
+
+fn inspect_chat(row: Option<ChatRow>, chat_id: &str) -> Result<ChatState, String> {
+    let Some(row) = row else {
+        return Err(format!(
             "No active LSA lead chat with id {chat_id}; no chat key changed."
-        )));
+        ));
     };
     if !row.is_active() {
-        return Ok(Applied::unchanged(format!(
+        return Err(format!(
             "No active LSA lead chat with id {chat_id}; no chat key changed."
-        )));
+        ));
     }
     let labels = row.labels.clone().unwrap_or_default();
     if labels.get("role").map(String::as_str) != Some("LSA") {
-        return Ok(Applied::unchanged(format!(
+        return Err(format!(
             "Chat {chat_id} is not an LSA lead chat; no chat key changed."
-        )));
+        ));
     }
     if ["epic", "ticket", "task"].iter().any(|key| {
         labels
             .get(*key)
             .is_some_and(|value| !value.trim().is_empty())
     }) {
-        return Ok(Applied::unchanged(format!(
+        return Err(format!(
             "Chat {chat_id} is not an ad hoc lead chat; no chat key changed."
-        )));
+        ));
     }
     if labels
         .get("title.auto")
         .is_some_and(|value| !value.starts_with(LEAD_PREFIX))
     {
-        return Ok(Applied::unchanged(format!(
+        return Err(format!(
             "Chat {chat_id} is not an ad hoc lead chat; no chat key changed."
-        )));
+        ));
     }
     let name = row.name.clone().unwrap_or_default();
     let adhoc_topic = name
@@ -286,59 +317,142 @@ where
         .filter(|topic| !topic.is_empty())
         .map(str::to_owned);
     let keyed = parse_keyed_lead_name(&name);
+    let existing_key = keyed.as_ref().map(|(key, _)| key.clone());
+    let Some(topic) = adhoc_topic.or_else(|| keyed.map(|(_, topic)| topic)) else {
+        return Err(format!(
+            "Chat {chat_id} is not an ad hoc lead chat; no chat key changed."
+        ));
+    };
     let label_key = labels
         .get(JIRA_ISSUE_LABEL)
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty());
-    let existing_key = keyed.as_ref().map(|(key, _)| key.clone());
-    if let Some(existing) = existing_key.as_deref()
+    Ok(ChatState {
+        row,
+        topic,
+        existing_key,
+        label_key,
+    })
+}
+
+fn read_chat_state(chat_id: &str) -> Result<Result<ChatState, String>, KeyError> {
+    let row = find_chat(chat_id).map_err(KeyError::Failed)?;
+    Ok(inspect_chat(row, chat_id))
+}
+
+fn apply_key<F>(chat_id: &str, correct: bool, resolve_new: F) -> Result<Applied, KeyError>
+where
+    F: FnOnce() -> Result<ResolvedKey, KeyError>,
+{
+    // Stop early when the row can never concern this command. Everything that
+    // can change while Jira is read is decided from the second read below.
+    let first = match read_chat_state(chat_id)? {
+        Ok(state) => state,
+        Err(message) => return Ok(Applied::unchanged(message)),
+    };
+    let mut resolve_new = Some(resolve_new);
+    let (state, resolved) = if first.existing_key.is_some() && !correct {
+        // An existing visible key needs no Jira read unless the second read
+        // shows it disappeared. Repair or refusal is decided from that read.
+        let mut state = match read_chat_state(chat_id)? {
+            Ok(state) => state,
+            Err(message) => return Ok(Applied::unchanged(message)),
+        };
+        if state.existing_key.is_none() {
+            let resolved = (resolve_new
+                .take()
+                .expect("resolve closure is still available"))()?;
+            state = match read_chat_state(chat_id)? {
+                Ok(state) => state,
+                Err(message) => return Ok(Applied::unchanged(message)),
+            };
+            (state, Some(resolved))
+        } else {
+            (state, None)
+        }
+    } else {
+        // Jira is the slow part; resolve before re-reading the chat.
+        let resolved = (resolve_new
+            .take()
+            .expect("resolve closure is still available"))()?;
+        let state = match read_chat_state(chat_id)? {
+            Ok(state) => state,
+            Err(message) => return Ok(Applied::unchanged(message)),
+        };
+        (state, Some(resolved))
+    };
+
+    if let Some(existing_key) = state.existing_key.clone()
         && !correct
     {
-        return Ok(Applied::unchanged(format!(
-            "Chat already has Jira key {existing}; no chat key changed."
+        if state.label_key.as_deref() == Some(existing_key.as_str()) {
+            return Ok(Applied::unchanged(format!(
+                "Chat already has Jira key {existing_key}; no chat key changed."
+            )));
+        }
+        let new_name = format!("LSA • {existing_key} • {}", state.topic);
+        update_chat_key(chat_id, &state, &new_name, &existing_key)?;
+        return Ok(Applied::changed(format!(
+            "Chat already has Jira key {existing_key}; its jira.issue label was repaired."
         )));
     }
-    let Some(topic) = adhoc_topic.or_else(|| keyed.map(|(_, topic)| topic)) else {
-        return Ok(Applied::unchanged(format!(
-            "Chat {chat_id} is not an ad hoc lead chat; no chat key changed."
-        )));
-    };
-    let shown_key = resolve_new()?;
-    if TrackerKey::parse(&shown_key).is_err() {
+    let resolved = resolved.expect("a key to set is resolved before the second read");
+    if TrackerKey::parse(&resolved.key).is_err() {
         return Err(KeyError::Failed(
             "Jira returned a key that is not canonical.".to_owned(),
         ));
     }
-    let new_name = format!("LSA • {shown_key} • {topic}");
-    if existing_key.as_deref() == Some(shown_key.as_str())
-        && row.name.as_deref() == Some(new_name.as_str())
-        && label_key.as_deref() == Some(shown_key.as_str())
+    let new_name = format!("LSA • {} • {}", resolved.key, state.topic);
+    if state.existing_key.as_deref() == Some(resolved.key.as_str())
+        && state.row.name.as_deref() == Some(new_name.as_str())
+        && state.label_key.as_deref() == Some(resolved.key.as_str())
     {
         return Ok(Applied::unchanged(format!(
-            "Chat already has Jira key {shown_key}; no chat key changed."
+            "Chat already has Jira key {}; no chat key changed.",
+            resolved.key
         )));
     }
-    let label_arg = format!("{JIRA_ISSUE_LABEL}={shown_key}");
+    update_chat_key(chat_id, &state, &new_name, &resolved.key)?;
+    Ok(Applied::changed(resolved.set_message()))
+}
+
+fn update_chat_key(
+    chat_id: &str,
+    before: &ChatState,
+    new_name: &str,
+    key: &str,
+) -> Result<(), KeyError> {
+    let label_arg = format!("{JIRA_ISSUE_LABEL}={key}");
+    // Paseo has no conditional update, so a few milliseconds remain between the
+    // second read and this write where another writer can still change the chat.
     run_paseo(&[
-        "agent", "update", chat_id, "--name", &new_name, "--label", &label_arg, "--json",
+        "agent", "update", chat_id, "--name", new_name, "--label", &label_arg, "--json",
     ])
     .map_err(KeyError::Failed)?;
     let after = find_chat(chat_id)
         .map_err(KeyError::Failed)?
         .ok_or_else(|| KeyError::Failed("The chat could not be read back.".to_owned()))?;
+    let before_labels = before.row.labels.clone().unwrap_or_default();
     let after_labels = after.labels.clone().unwrap_or_default();
-    let others_preserved = labels
+    let others_preserved = before_labels
         .iter()
-        .all(|(key, value)| key == JIRA_ISSUE_LABEL || after_labels.get(key) == Some(value));
-    if after.name.as_deref() != Some(new_name.as_str())
-        || after_labels.get(JIRA_ISSUE_LABEL).map(String::as_str) != Some(shown_key.as_str())
+        .all(|(label, value)| label == JIRA_ISSUE_LABEL || after_labels.get(label) == Some(value));
+    let still_ad_hoc = after.is_active()
+        && !["epic", "ticket", "task"].iter().any(|label| {
+            after_labels
+                .get(*label)
+                .is_some_and(|value| !value.trim().is_empty())
+        });
+    if !still_ad_hoc
+        || after.name.as_deref() != Some(new_name)
+        || after_labels.get(JIRA_ISSUE_LABEL).map(String::as_str) != Some(key)
         || !others_preserved
     {
         return Err(KeyError::Failed(format!(
-            "Paseo did not confirm the new chat key {shown_key}."
+            "Paseo did not confirm the new chat key {key}."
         )));
     }
-    Ok(Applied::changed(format!("Chat key set to {shown_key}.")))
+    Ok(())
 }
 
 fn parse_keyed_lead_name(name: &str) -> Option<(String, String)> {
@@ -379,6 +493,9 @@ fn find_chat(chat_id: &str) -> Result<Option<ChatRow>, String> {
 fn run_paseo(args: &[&str]) -> Result<Vec<u8>, String> {
     let mut command = Command::new("paseo");
     command.args(args);
+    for name in ["JIRA_EMAIL", "JIRA_API_TOKEN", "JIRA_TOKEN"] {
+        command.env_remove(name);
+    }
     command.stdin(Stdio::null());
     command.stdout(Stdio::piped());
     command.stderr(Stdio::piped());
@@ -428,14 +545,16 @@ fn run_paseo(args: &[&str]) -> Result<Vec<u8>, String> {
         Ok(status) => {
             let stderr = stderr_reader.join().unwrap_or_default();
             let _ = stdout_reader.join();
-            let detail = String::from_utf8_lossy(&stderr)
-                .lines()
-                .map(str::trim)
-                .find(|line| !line.is_empty())
-                .unwrap_or("")
-                .chars()
-                .take(200)
-                .collect::<String>();
+            let detail = safe_text(
+                String::from_utf8_lossy(&stderr)
+                    .lines()
+                    .map(str::trim)
+                    .find(|line| !line.is_empty())
+                    .unwrap_or(""),
+            )
+            .chars()
+            .take(200)
+            .collect::<String>();
             if detail.is_empty() {
                 Err(format!(
                     "Paseo command failed ({}).",
