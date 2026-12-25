@@ -187,7 +187,8 @@ key/value metadata and not the seat's display name:
 
 - An `idle` seat, including `attentionReason: finished`, is reusable and not
   terminal. Send the next role task to that same seat; do not archive it or
-  create a successor.
+  create a successor. See [dispatch a correction](fleet-selection.md#dispatch-a-new-routine-assignment)
+  for sending a correction to the same worker with `fleet dispatch`.
 - At team-run start, reconcile the snapshotted template and create every
   declared role slot exactly once in the ticket TSW. Leave roles idle until
   eligible; never invent undeclared seats.
