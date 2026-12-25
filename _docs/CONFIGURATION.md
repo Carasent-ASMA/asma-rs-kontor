@@ -138,6 +138,7 @@ until clean empty-state startup, project isolation and admission are qualified.
   orchestration/*.yml               workstreams and other project policy
   orchestration/tpm-supervision.yml  autonomous TPM cadence profile
   orchestration/pr-desk.yml         PR desk policy: start budget, active-PR policy, silence windows, round limits
+  orchestration/review-desk.yml     optional review desk inside kontord; without it that desk does nothing
   tracker/*.yml                     tracker connection, field/workflow specs and credential references
   packs/*.yml                       team and profile overlay, committee presets and role prompts
   packs/session-prompts.yml         Paseo session prompts, launch switches and lead default; plugin-activated
@@ -942,6 +943,33 @@ the contract its consumer enforces.
 | Takeover binding context and prepared procedural brief | They are generated per takeover from verified records. |
 | Built-in daemon prompts | The binary versions its built-ins. Check the selected domain for projected role prompts as described above. |
 | `config/prompts/same-seat-recovery.md` and `config/prompts/seat-watchdog.md` | They are already files that their own consumers read. |
+
+### The review desk inside kontord
+
+`orchestration/review-desk.yml` selects the
+[review desk](decisions/2026-12-24-03-50-decision-pr-review-desk.md) that
+`kontord` runs itself. The file is optional and read again every minute. The
+desk names its settings and what is wrong with them in the daemon log.
+
+| Key | Meaning |
+| --- | --- |
+| `checkers`, `specialists` | Model routes in the order they are tried: `company`, `provider`, `model` and an optional `effort`. Only `claude` and `opencode` routes can be limited to reading. |
+| `max_specialists`, `timeout_minutes` | The most specialists for one commit, and the time one session gets. |
+| `rules` | What needs a `specialist` (`security`, `database` or `contracts`): a `path` or a changed line of `code`, as patterns, with the `reason`. |
+| `rules_skip`, `no_text` | Paths the rules skip, and files that need no reader. |
+| `live` | Where the desk works by itself. Without it the desk starts nothing. |
+
+`live` holds the Paseo `server` id, the `paseo` and `gh` commands, the Paseo
+`project` that shows the rooms, the desk's `folder`, the `repositories`,
+`sessions_per_day`, `at_once`, and `replaces`: the scheduled job of an older
+desk, or an empty text when there is none. The desk does nothing while that job
+is loaded. A file named `STOP` in `folder` stops new reviews. The overview in
+Paseo reads `<data home>/kontor/review-desk`, so use that as `folder`. After
+going back to an older desk, remove `state.json` there.
+
+Before its first review, after a change of Paseo or of the models and once a day,
+the desk tries to break out of a session with every model. It works only when no
+limit gives way. `kontor-review-desk probe` does the same by hand.
 
 ### The PR desk contract
 

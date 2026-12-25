@@ -807,6 +807,10 @@ The workspace is split by authority rather than by technical layer alone:
 - `kontor-jira`, `kontor-intake`, `kontor-memory-cognee`: external boundaries —
   the native Jira connector, the durable event-intake seam, and the bounded,
   candidate-only Cognee transport for derived experience projections;
+- `kontor-review-desk`: the pull request review desk — the prepared room, the
+  fixed risk rules, the read-only sessions, the decision, and the loop that finds
+  new commits and posts the result. The daemon starts that loop and shares
+  nothing else with it. Its results are advice;
 - `kontor-api`, `kontor-daemon`, `kontor-cli`, `kontor-mcp`: one public control
   contract, one tool registry and its transports; the daemon is the composition
   root and hosts the GitHub App publication gateway;

@@ -1,5 +1,8 @@
-import { describe, expect, it } from "vitest";
-import { projectDesk, deskTrend } from "../server/pr-desk";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { deskDirectory, projectDesk, deskTrend } from "../server/pr-desk";
 import { deskFilters, deskSnapshot } from "../shared/pr-desk";
 
 const head = "a".repeat(40), other = "b".repeat(40);
@@ -7,6 +10,7 @@ const now = Date.parse("2026-12-11T13:00:00Z");
 const at = new Date(now).toISOString();
 const entry = { head_sha: head, github_head: head, base_sha: other, draft: false, stage: "done", last_event_at: at };
 const state = { schema_version: 1 as const, updated_at: at, seen: {}, queue: [], active: {}, attention: {}, failed: {}, events: [], fixes: {} };
+afterEach(() => { vi.unstubAllEnvs(); });
 describe("desk supervision", () => {
   it("separates a current ready mark from orders, stale bases, drafts and review completion", () => {
     const ready = { head, base: other };
@@ -38,6 +42,19 @@ describe("desk supervision", () => {
     expect(result.rows[0]).toMatchObject({ alerts: 1, blockers: 1, correctionExhausted: true });
     expect(result.rows.filter(deskFilters.quiet)).toHaveLength(1);
     expect(JSON.stringify(result)).not.toContain("sensitive");
+  });
+  it("shows why the desk did not review", () => {
+    const s = projectDesk({ ...state, failed: { "app#1": { failed_at: at, error: "Not reviewed: usage limit reached. Tried again in an hour." } } }, now);
+    expect(s.rows[0]).toMatchObject({ stage: "failed", setup: "usage limit reached. Tried again in an hour." });
+  });
+  it("reads the desk of the Kontor server as soon as it has worked", () => {
+    const data = mkdtempSync(join(tmpdir(), "desk-"));
+    vi.stubEnv("XDG_DATA_HOME", data);
+    vi.stubEnv("PR_DESK_DIR", "");
+    expect(deskDirectory()).toBe(join(data, "paseo", "desk-projects", "PR-REVIEW"));
+    mkdirSync(join(data, "kontor", "review-desk"), { recursive: true });
+    writeFileSync(join(data, "kontor", "review-desk", "state.json"), "{}");
+    expect(deskDirectory()).toBe(join(data, "kontor", "review-desk"));
   });
   it("refuses malformed input and marks an old snapshot stale", () => {
     expect(() => projectDesk({}, now)).toThrow();

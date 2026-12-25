@@ -94,3 +94,4 @@ may be listed as proposed, but they do not govern until accepted.
 | [2026-12-19-14-03-decision-organizational-integrity#DEC-01](2026-12-19-14-03-decision-organizational-integrity.md#DEC-01) | Preserve the Kontor AI team as roles and hierarchy evolve | Accepted | Configured platform owner | none |
 | [Project configuration](2026-12-19-19-42-decision-project-configuration.md) | Keep reusable delivery services in Kontor | Accepted | Configured platform owner | none |
 | [Windows support](2026-12-22-17-08-decision-windows-support.md) | Support Kontor on Windows through WSL2 with a native Paseo plugin | Accepted | Configured platform owner | none |
+| [One checker and specialists on demand](2026-12-24-03-50-decision-pr-review-desk.md) | Check pull requests with one checker, specialists on demand and no JUDGE. The earlier decision governs until this one is accepted. | Proposed | Configured platform owner | none while proposed |
