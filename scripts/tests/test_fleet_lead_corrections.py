@@ -220,6 +220,7 @@ class World:
         self.cwd = cwd
         self.lead = LEAD
         self.grant = GRANT
+        self.hide_workers_in_ls = False
         self.empty_logs_once: str | None = None
         self.dirty_after_inspect = False
         self.dirty_before_checkout = False
@@ -520,6 +521,8 @@ class World:
                 return done([])
         if args[0] == "ls":
             self.process_requests()
+            if self.hide_workers_in_ls:
+                return done([])
             labels = []
             for index, token in enumerate(args):
                 if token == "--label" and index + 1 < len(args):
@@ -2083,7 +2086,7 @@ class LeadCorrections(unittest.TestCase):
         self.assertEqual(len(self.world.requests()), before + 1)
         self.finish_correction("fix-archived", fresh)
 
-    def test_deleted_worker_after_stopped_correction_starts_fresh_worker(self):
+    def test_deleted_worker_refuses_then_new_goal_starts_fresh_worker(self):
         worker = self.prepare_build("build-deleted")
         self.define_goal("fix-deleted", "DEV", BINDING_BUILD, FIX_BRIEF)
         before = len(self.world.requests())
@@ -2091,7 +2094,20 @@ class LeadCorrections(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "stopped"):
                 self.deliver("fix-deleted")
         self.world.delete_worker(worker)
-        self.assertEqual(self.deliver("fix-deleted")["status"], "accepted")
+        with self.assertRaises(ValueError) as caught:
+            self.deliver("fix-deleted")
+        self.assertEqual(
+            str(caught.exception),
+            "Paseo does not show this worker as archived, so no second worker "
+            "starts. Run the command again. If the worker was deleted, record "
+            "this job as failed and dispatch a new goal.",
+        )
+        self.assertEqual(self.state("fix-deleted")["phase"], "placing")
+        self.assertEqual(len(self.world.requests()), before)
+        self.assertEqual(len(self.world.agents), 0)
+        self.assertTrue(self.record("fix-deleted", outcome="failed")["recorded"])
+        self.define_goal("fix-after-delete", "DEV", BINDING_BUILD, FIX_BRIEF)
+        self.assertEqual(self.deliver("fix-after-delete")["status"], "accepted")
         self.assertEqual(len(self.world.agents), 1)
         fresh = next(iter(self.world.agents))
         self.assertNotEqual(fresh, worker)
@@ -2099,9 +2115,65 @@ class LeadCorrections(unittest.TestCase):
             [m["kind"] for m in self.world.agents[fresh]["messages"]],
             ["ready", "order"],
         )
-        self.assertEqual(self.state("fix-deleted")["attempts"][-1]["agent_id"], fresh)
+        self.assertEqual(
+            self.state("fix-after-delete")["attempts"][-1]["agent_id"], fresh
+        )
+        orders = [
+            m
+            for m in self.world.agents[fresh]["messages"]
+            if m["kind"] == "order" and m["text"].startswith(FIX_BRIEF)
+        ]
+        self.assertEqual(len(orders), 1)
         self.assertEqual(len(self.world.requests()), before + 1)
-        self.finish_correction("fix-deleted", fresh)
+        self.finish_correction("fix-after-delete", fresh)
+
+    def test_both_lists_empty_never_starts_a_second_worker(self):
+        worker = self.prepare_build("build-empty-list")
+        self.define_goal("fix-empty-list", "DEV", BINDING_BUILD, FIX_BRIEF)
+        before = len(self.world.requests())
+        with patch.object(d, "_send_ready", side_effect=RuntimeError("stopped")):
+            with self.assertRaisesRegex(RuntimeError, "stopped"):
+                self.deliver("fix-empty-list")
+        self.assertEqual(self.state("fix-empty-list")["phase"], "placing")
+        self.world.hide_workers_in_ls = True
+        self.world.write()
+        with self.assertRaisesRegex(
+            ValueError,
+            "^Paseo does not show this worker as archived, so no second worker "
+            "starts\\. Run the command again\\. If the worker was deleted, record "
+            "this job as failed and dispatch a new goal\\.$",
+        ):
+            self.deliver("fix-empty-list")
+        self.assertEqual(len(self.world.requests()), before)
+        self.assertEqual(len(self.world.agents), 1)
+        self.assertEqual(
+            [m["kind"] for m in self.world.agents[worker]["messages"]],
+            ["ready", "order"],
+        )
+        self.world.hide_workers_in_ls = False
+        self.world.write()
+        self.assertEqual(self.deliver("fix-empty-list")["status"], "accepted")
+        self.assertEqual(len(self.world.agents), 1)
+        self.assertEqual(
+            self.state("fix-empty-list")["attempts"][-1]["agent_id"], worker
+        )
+        messages = self.world.agents[worker]["messages"]
+        self.assertEqual(
+            [m["kind"] for m in messages],
+            ["ready", "order", "ready", "order"],
+        )
+        self.assertEqual(
+            len(
+                [
+                    m
+                    for m in messages
+                    if m["kind"] == "order" and m["text"].startswith(FIX_BRIEF)
+                ]
+            ),
+            1,
+        )
+        self.assertEqual(len(self.world.requests()), before + 2)
+        self.finish_correction("fix-empty-list", worker)
 
     def test_living_worker_missing_from_list_never_starts_a_second_worker(self):
         worker = self.prepare_build("build-hidden")
@@ -2114,8 +2186,9 @@ class LeadCorrections(unittest.TestCase):
         self.world.write()
         with self.assertRaisesRegex(
             ValueError,
-            "^Paseo does not list this worker now, but it is not archived\\. "
-            "Run the command again\\.$",
+            "^Paseo does not show this worker as archived, so no second worker "
+            "starts\\. Run the command again\\. If the worker was deleted, record "
+            "this job as failed and dispatch a new goal\\.$",
         ):
             self.deliver("fix-hidden")
         self.assertEqual(len(self.world.requests()), before)
@@ -2328,7 +2401,11 @@ class LeadCorrections(unittest.TestCase):
         other = self.world.add_extra_worker("DEV")
         self.define_goal("fix-two", "DEV", BINDING_BUILD, FIX_BRIEF)
         error = self.refused("fix-two")
-        self.assertIn("Archive this worker", str(error))
+        self.assertEqual(
+            str(error),
+            "This workspace has more than one worker with this role. "
+            "Archive those you no longer need and run the command again.",
+        )
         self.assertNotEqual(worker, other)
 
     def test_refuses_checker_route_with_the_builders_vendor(self):

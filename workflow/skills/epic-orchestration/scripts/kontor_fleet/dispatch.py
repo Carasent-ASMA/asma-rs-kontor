@@ -725,7 +725,11 @@ def _vacant(
         labels = direct._mapping(seat.get("labels"))
         status = seat.get("status")
         if allow_correction and labels.get("role") == role:
-            require(candidate is None, _WORKER_FRESH)
+            require(
+                candidate is None,
+                "This workspace has more than one worker with this role. "
+                "Archive those you no longer need and run the command again.",
+            )
             candidate = seat
             require(not _working(seat), _WORKER_BUSY)
             if ready and seat.get("id") == ready and status == expected:
@@ -2823,10 +2827,10 @@ def _dispatch(
                 listed = _rows("ls", "-a", "-g", "--background")
                 matches = [row for row in listed if row.get("id") == correction_worker]
                 require(
-                    not matches
-                    or (len(matches) == 1 and matches[0].get("archivedAt")),
-                    "Paseo does not list this worker now, but it is not archived. "
-                    "Run the command again.",
+                    len(matches) == 1 and bool(matches[0].get("archivedAt")),
+                    "Paseo does not show this worker as archived, so no second worker "
+                    "starts. Run the command again. If the worker was deleted, record "
+                    "this job as failed and dispatch a new goal.",
                 )
             correction_worker = None
         else:

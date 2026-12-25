@@ -147,9 +147,10 @@ correction starts over with a new readiness message, so the worker may
 answer READY twice. A worker that is still working or has background work
 is never archived: wait until it finishes and run the command again. When
 a message says to archive this worker, archive it and run the same command
-again to start a fresh worker. If the worker's newest job was never sent,
-run that job's command again or record it as failed; that recorded failure
-does not block a later correction.
+again to start a fresh worker. If the worker was deleted, record the job as
+failed and dispatch a new goal instead. If the worker's newest job was never
+sent, run that job's command again or record it as failed; that recorded
+failure does not block a later correction.
 
 ```sh
 {{ project.cli.command }} fleet dispatch --binding-key KEY --host-file HOST \
