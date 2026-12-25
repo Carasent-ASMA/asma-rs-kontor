@@ -123,12 +123,7 @@ pub(crate) fn run(options: TransitionOptions) -> ExitClass {
             ExitClass::Code(130)
         }
         Ok(Ok(())) => readback_after_accepted(&client, &key, &selected),
-        Ok(Err(failure))
-            if matches!(
-                failure.failure,
-                JiraReadFailure::Timeout | JiraReadFailure::Transport
-            ) || failure.status.is_some_and(|status| status >= 500) =>
-        {
+        Ok(Err(failure)) if answer_is_unclear(&failure) => {
             readback_after_lost_answer(&client, &key, &selected)
         }
         Ok(Err(failure)) => {
@@ -139,6 +134,16 @@ pub(crate) fn run(options: TransitionOptions) -> ExitClass {
             }
             ExitClass::Unexpected
         }
+    }
+}
+
+fn answer_is_unclear(error: &kontor_jira::JiraReadError) -> bool {
+    match error.status {
+        Some(status) => status >= 500,
+        None => matches!(
+            error.failure,
+            JiraReadFailure::Timeout | JiraReadFailure::Transport
+        ),
     }
 }
 
