@@ -249,6 +249,12 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   remaining models under `All models (N)`; the fold opens by default when the
   chosen model is folded (ASMA-9735).
 
+### Security
+
+- Raised the desktop shell to Tauri 2.12.7 (`tao` 0.37.2), which clears
+  RUSTSEC-2026-0717 without a new `cargo deny` exception. The desktop
+  configuration and capability need no change (ASMA-9798).
+
 ## [0.3.0] - 2026-12-13
 
 ### Upgrade notes
