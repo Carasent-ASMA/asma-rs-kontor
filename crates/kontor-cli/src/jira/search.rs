@@ -180,7 +180,12 @@ fn read_failure(error: &JiraReadError) -> Failure {
         JiraReadFailure::Rejected => Failure::new(http(400), "Jira rejected the search request"),
         JiraReadFailure::RateLimited => Failure::new(http(503), "Jira rejected the search request"),
         JiraReadFailure::Timeout => Failure::new("timeout", "Jira search timed out"),
-        JiraReadFailure::Transport => Failure::new("network error", error.detail()),
+        JiraReadFailure::Transport => match error.status {
+            Some(status) => {
+                Failure::new(format!("http {status}"), "Jira rejected the search request")
+            }
+            None => Failure::new("network error", error.detail()),
+        },
         JiraReadFailure::Malformed => {
             Failure::new("invalid response", "Jira returned non-JSON payload")
         }
@@ -190,7 +195,7 @@ fn read_failure(error: &JiraReadError) -> Failure {
             "missing authentication",
             "Set JIRA_EMAIL and JIRA_API_TOKEN",
         ),
-        JiraReadFailure::Configuration => Failure::new("missing configuration", error.detail()),
+        JiraReadFailure::Configuration => Failure::new("invalid request", error.detail()),
     }
 }
 

@@ -18,6 +18,7 @@ mod report;
 mod target;
 mod title;
 mod transition;
+mod upstream;
 
 use std::path::Path;
 
@@ -96,6 +97,7 @@ pub(super) fn attest_merge(
     sha: &str,
     base_branch: &str,
     project_key: Option<&str>,
+    state_root_override: Option<&str>,
     workspace_root: &Path,
     without_attestation: bool,
     verbose: bool,
@@ -110,6 +112,7 @@ pub(super) fn attest_merge(
         sha,
         Some(base_branch),
         project_key,
+        state_root_override,
         Some(workspace_root),
         without_attestation,
         "Merge blocked by policy",

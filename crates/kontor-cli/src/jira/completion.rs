@@ -195,15 +195,15 @@ mod tests {
     #[test]
     fn branch_issue_key_matches_the_selected_project_only() {
         assert_eq!(
-            issue_key_from_branch_name("chore/ASMA-9788-kontor-move-asma-cli", "ASMA").as_deref(),
-            Some("ASMA-9788")
+            issue_key_from_branch_name("chore/EXM-9788-demo-branch", "EXM").as_deref(),
+            Some("EXM-9788")
         );
-        assert_eq!(issue_key_from_branch_name("feat/OTHER-12-x", "ASMA"), None);
-        assert_eq!(issue_key_from_branch_name("feat/XASMA-12-x", "ASMA"), None);
+        assert_eq!(issue_key_from_branch_name("feat/OTHER-12-x", "EXM"), None);
+        assert_eq!(issue_key_from_branch_name("feat/XEXM-12-x", "EXM"), None);
         assert_eq!(
-            issue_key_from_branch_name("feat/ASMA-12x-y", "ASMA").as_deref(),
-            Some("ASMA-12")
+            issue_key_from_branch_name("feat/EXM-12x-y", "EXM").as_deref(),
+            Some("EXM-12")
         );
-        assert_eq!(issue_key_from_branch_name("feat/ASMA-12X-y", "ASMA"), None);
+        assert_eq!(issue_key_from_branch_name("feat/EXM-12X-y", "EXM"), None);
     }
 }

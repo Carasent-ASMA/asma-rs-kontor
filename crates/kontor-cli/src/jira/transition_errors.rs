@@ -3,6 +3,7 @@
 use kontor_jira::{JiraReadError, JiraReadFailure};
 use serde_json::Value;
 
+#[derive(Debug)]
 pub(crate) struct Failure {
     pub(crate) reason: String,
     pub(crate) details: String,
@@ -36,7 +37,12 @@ fn http_failure(error: &JiraReadError, request: &str) -> Failure {
         JiraReadFailure::Rejected => Failure::new(http(400), format!("Jira rejected {request}")),
         JiraReadFailure::RateLimited => Failure::new(http(503), format!("Jira rejected {request}")),
         JiraReadFailure::Timeout => Failure::new("timeout", "Jira request timed out"),
-        JiraReadFailure::Transport => Failure::new("network error", error.detail()),
+        JiraReadFailure::Transport => match error.status {
+            Some(status) => {
+                Failure::new(format!("http {status}"), format!("Jira rejected {request}"))
+            }
+            None => Failure::new("network error", error.detail()),
+        },
         JiraReadFailure::Malformed => {
             Failure::new("invalid response", "Jira returned non-JSON payload")
         }
@@ -46,7 +52,7 @@ fn http_failure(error: &JiraReadError, request: &str) -> Failure {
             "missing authentication",
             "Set JIRA_EMAIL and JIRA_API_TOKEN",
         ),
-        JiraReadFailure::Configuration => Failure::new("missing configuration", error.detail()),
+        JiraReadFailure::Configuration => Failure::new("invalid request", error.detail()),
     }
 }
 
@@ -78,7 +84,7 @@ pub(super) fn apply_failure(error: &JiraReadError) -> Failure {
             "missing authentication",
             "Set JIRA_EMAIL and JIRA_API_TOKEN",
         ),
-        JiraReadFailure::Configuration => Failure::new("missing configuration", error.detail()),
+        JiraReadFailure::Configuration => Failure::new("invalid request", error.detail()),
         _ => Failure::new("invalid response", error.detail()),
     }
 }
@@ -97,27 +103,95 @@ pub(crate) fn parse_status_payload(payload: &Value) -> Result<(String, String), 
             "Jira issue payload has no status object",
         ));
     };
+    let Some(name) = status
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
+    else {
+        return Err(Failure::new(
+            "schema mismatch",
+            "Jira status payload has no status.name",
+        ));
+    };
     let Some(category) = status.get("statusCategory").and_then(Value::as_object) else {
         return Err(Failure::new(
             "schema mismatch",
             "Jira status payload has no statusCategory object",
         ));
     };
-    if category
+    let Some(category_key) = category
         .get("key")
         .and_then(Value::as_str)
         .filter(|key| !key.is_empty())
-        .is_none()
-    {
+    else {
         return Err(Failure::new(
             "schema mismatch",
             "Jira status payload has no statusCategory.key",
         ));
-    }
-    let name = status.get("name").and_then(Value::as_str).unwrap_or("");
-    let category_key = category
-        .get("key")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
+    };
     Ok((name.to_owned(), category_key.to_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn status_payload_requires_a_nonempty_name_and_category() {
+        let valid = json!({
+            "fields": {
+                "status": {
+                    "name": "In Progress",
+                    "statusCategory": {"key": "indeterminate", "name": "In Progress"}
+                }
+            }
+        });
+        assert_eq!(
+            parse_status_payload(&valid).unwrap(),
+            ("In Progress".to_owned(), "indeterminate".to_owned())
+        );
+        let missing_name = json!({
+            "fields": {
+                "status": {
+                    "statusCategory": {"key": "indeterminate", "name": "In Progress"}
+                }
+            }
+        });
+        assert_eq!(
+            parse_status_payload(&missing_name).unwrap_err().details,
+            "Jira status payload has no status.name"
+        );
+        let empty_name = json!({
+            "fields": {
+                "status": {
+                    "name": "",
+                    "statusCategory": {"key": "indeterminate", "name": "In Progress"}
+                }
+            }
+        });
+        assert_eq!(
+            parse_status_payload(&empty_name).unwrap_err().details,
+            "Jira status payload has no status.name"
+        );
+        let missing_category = json!({
+            "fields": {"status": {"name": "In Progress"}}
+        });
+        assert_eq!(
+            parse_status_payload(&missing_category).unwrap_err().details,
+            "Jira status payload has no statusCategory object"
+        );
+        let missing_key = json!({
+            "fields": {
+                "status": {
+                    "name": "In Progress",
+                    "statusCategory": {"name": "In Progress"}
+                }
+            }
+        });
+        assert_eq!(
+            parse_status_payload(&missing_key).unwrap_err().details,
+            "Jira status payload has no statusCategory.key"
+        );
+    }
 }

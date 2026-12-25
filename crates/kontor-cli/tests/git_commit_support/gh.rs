@@ -5,11 +5,12 @@ use std::process::{Command, Output};
 
 use serde_json::{Value, json};
 
-use super::fixture::{Fixture, combined, git, git_try, path_with_wrapper};
+use super::fixture::{Fixture, combined, find_program, git, git_try, path_with_wrapper};
 
 /// A scripted `gh` executable that records every argv and login environment.
 pub struct FakeGh {
     pub bin: PathBuf,
+    pub git_bin: PathBuf,
     pub state: PathBuf,
     pub log: PathBuf,
 }
@@ -30,8 +31,27 @@ impl FakeGh {
         let mut permissions = fs::metadata(&script).unwrap().permissions();
         permissions.set_mode(0o755);
         fs::set_permissions(&script, permissions).unwrap();
+        let git_bin = fixture.temp.path().join("fake-git-bin");
+        fs::create_dir_all(&git_bin).unwrap();
+        let real_git = find_program("git").expect("git on PATH");
+        let local_origin = fixture.origin("shared/one");
+        let wrapper = git_bin.join("git");
+        fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\ncase \" $* \" in\n  *' remote get-url '*) exec '{}' \"$@\" ;;\nesac\nexec '{}' -c url.{}.insteadOf=https://github.com/example/one.git \"$@\"\n",
+                real_git.display(),
+                real_git.display(),
+                local_origin.display()
+            ),
+        )
+        .unwrap();
+        let mut permissions = fs::metadata(&wrapper).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&wrapper, permissions).unwrap();
         let gh = Self {
             bin,
+            git_bin,
             state: fixture.temp.path().join("fake-gh-state.json"),
             log: fixture.temp.path().join("fake-gh.log"),
         };
@@ -77,8 +97,12 @@ impl FakeGh {
 
     pub fn command(&self, fixture: &Fixture, cwd: &Path) -> Command {
         let mut command = fixture.command(cwd);
+        let mut entries = vec![self.bin.clone(), self.git_bin.clone()];
+        entries.extend(std::env::split_paths(
+            &std::env::var_os("PATH").unwrap_or_default(),
+        ));
         command
-            .env("PATH", path_with_wrapper(&self.bin))
+            .env("PATH", std::env::join_paths(entries).unwrap())
             .env("FAKE_GH_STATE", &self.state)
             .env("FAKE_GH_LOG", &self.log);
         for name in ["GH_TOKEN", "GITHUB_TOKEN", "COPILOT_GITHUB_TOKEN"] {
@@ -220,17 +244,10 @@ pub fn staged(module: &Path, content: &str) {
     git(module, &["add", "tracked.txt"]);
 }
 
-pub fn use_github_origin(module: &Path, fixture: &Fixture, slug: &str) {
+pub fn use_github_origin(module: &Path, _fixture: &Fixture, slug: &str) {
     let url = format!("https://github.com/{slug}.git");
-    let _ = git_try(module, &["remote", "set-url", "origin", &url]);
-    git(
-        module,
-        &[
-            "config",
-            "remote.origin.pushurl",
-            fixture.origin("shared/one").to_str().unwrap(),
-        ],
-    );
+    let _ = git_try(module, &["config", "--unset-all", "remote.origin.pushurl"]);
+    git(module, &["remote", "set-url", "origin", &url]);
 }
 
 pub fn combined_text(output: &Output) -> String {

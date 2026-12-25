@@ -24,6 +24,7 @@ struct Options {
     repo: Option<String>,
     config_dir: Option<String>,
     project_root: Option<String>,
+    state_root: Option<String>,
 }
 
 fn option(matches: &ArgMatches, name: &str) -> Option<String> {
@@ -47,6 +48,10 @@ fn parse_options(git_matches: &ArgMatches, matches: &ArgMatches) -> Options {
         repo: repo_option(git_matches, matches),
         config_dir: option(matches, "config_dir"),
         project_root: option(matches, "project_root"),
+        state_root: option(matches, "state_root")
+            .or_else(|| option(git_matches, "state_root"))
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty()),
     }
 }
 
@@ -318,6 +323,7 @@ pub(super) fn run(git_matches: &ArgMatches, matches: &ArgMatches) -> ExitClass {
             &facts.head_sha,
             base_branch,
             project_key.as_deref(),
+            options.state_root.as_deref(),
             &root,
             options.without_attestation,
             false,

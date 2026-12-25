@@ -15,6 +15,69 @@ use support::*;
 const PROJECT_ID: &str = "0195f7a0-0000-7000-8000-000000000001";
 const OTHER_PROJECT_ID: &str = "0195f7a0-0000-7000-8000-000000000002";
 
+fn commit(fixture: &Fixture, cwd: &Path, args: &[&str]) -> std::process::Output {
+    let wrapper = local_push_wrapper(fixture);
+    commit_command_with_path(fixture, cwd, &wrapper, args)
+        .output()
+        .unwrap()
+}
+
+fn commit_with_env(
+    fixture: &Fixture,
+    cwd: &Path,
+    envs: &[(&str, &str)],
+    args: &[&str],
+) -> std::process::Output {
+    let wrapper = local_push_wrapper(fixture);
+    let mut command = commit_command_with_path(fixture, cwd, &wrapper, args);
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    command.output().unwrap()
+}
+
+fn commit_with_state_root(
+    fixture: &Fixture,
+    cwd: &Path,
+    state_root: &Path,
+    envs: &[(&str, &str)],
+    args: &[&str],
+) -> std::process::Output {
+    let wrapper = local_push_wrapper(fixture);
+    let mut command = commit_command_with_state_root(fixture, cwd, state_root, args);
+    command.env("PATH", path_with_wrapper(&wrapper));
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    command.output().unwrap()
+}
+
+/// Run a commit with a Git wrapper that records push attempts and stops them
+/// before any network access, so tests can prove whether a push was attempted.
+fn commit_without_network_push(
+    fixture: &Fixture,
+    cwd: &Path,
+    envs: &[(&str, &str)],
+    args: &[&str],
+) -> (std::process::Output, PathBuf) {
+    let marker = fixture.temp.path().join("git-push-attempted");
+    let wrapper = install_wrapper(
+        fixture,
+        r#"
+if cmd == "push":
+    with open(os.environ["KONTOR_TEST_PUSH_MARKER"], "a") as handle:
+        handle.write("push\n")
+    sys.exit(0)
+"#,
+    );
+    let mut command = commit_command_with_path(fixture, cwd, &wrapper, args);
+    command.env("KONTOR_TEST_PUSH_MARKER", &marker);
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    (command.output().unwrap(), marker)
+}
+
 fn feature(module: &Path) {
     git(module, &["switch", "-q", "-c", "feat/EXM-30-attest"]);
 }
@@ -29,7 +92,7 @@ fn default_state_root(fixture: &Fixture) -> PathBuf {
 }
 
 fn github_origin(fixture: &Fixture, module: &Path, slug: &str) {
-    use_github_url_with_local_push(module, &fixture.origin("shared/one"), slug);
+    use_github_push_with_local_fetch(module, &fixture.origin("shared/one"), slug);
 }
 
 fn write_default_realm(fixture: &Fixture, server: &RealmServer) {
@@ -461,16 +524,15 @@ fn attests_before_each_push_target_and_second_refusal_stops_second_push() {
     git(&backup, &["init", "-q", "--bare", "-b", "master"]);
     git(
         &module,
-        &[
-            "remote",
-            "add",
-            "backup",
-            "https://github.com/example/backup.git",
-        ],
+        &["remote", "add", "backup", backup.to_str().unwrap()],
     );
     git(
         &module,
-        &["config", "remote.backup.pushurl", backup.to_str().unwrap()],
+        &[
+            "config",
+            "remote.backup.pushurl",
+            "https://github.com/example/backup.git",
+        ],
     );
     staged(&module, "two attested targets\n");
     let output = commit_with_env(
@@ -630,4 +692,309 @@ fn ctrl_c_between_attestation_and_push_keeps_the_commit_unpublished() {
             != Some(0),
         "interrupted push must not reach the remote"
     );
+}
+
+#[test]
+fn attestation_uses_push_addresses_not_fetch_addresses() {
+    // Fetch local, push GitHub: Kontor is asked and a governed refusal stops
+    // the push before the commit reaches the remote.
+    let fixture = Fixture::new(&["shared/one"]);
+    let server = RealmServer::start(projects_for(&fixture));
+    write_default_realm(&fixture, &server);
+    server.set_attest_response(200, refusal_body());
+    let module = fixture.module("shared/one");
+    feature(&module);
+    github_origin(&fixture, &module, "example/one");
+    staged(&module, "push address github\n");
+    let fetch_url = git(&module, &["remote", "get-url", "origin"]);
+    let push_url = git(&module, &["remote", "get-url", "--push", "origin"]);
+    assert_ne!(fetch_url, push_url);
+    assert!(!fetch_url.contains("github.com"), "{fetch_url}");
+    assert!(push_url.contains("github.com"), "{push_url}");
+    let output = commit_with_env(
+        &fixture,
+        &module,
+        &[("EXM_ORCHESTRATION_SURFACE", "kontor")],
+        &["-m", "feat: Push address asked", "--push"],
+    );
+    let text = combined(&output);
+    assert_ne!(output.status.code(), Some(0), "{text}");
+    assert!(
+        text.contains("Push blocked by policy: Kontor refused"),
+        "{text}"
+    );
+    assert_eq!(server.attest_requests().len(), 1);
+    assert_eq!(
+        server.attest_requests()[0].body.as_ref().unwrap()["repository"],
+        "example/one"
+    );
+    assert!(
+        git_try(
+            &fixture.origin("shared/one"),
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "refs/heads/feat/EXM-30-attest"
+            ]
+        )
+        .status
+        .code()
+            != Some(0),
+        "governed refusal must stop the push"
+    );
+
+    // Mirror case: fetch GitHub, push local -> Kontor is not asked.
+    let fixture = Fixture::new(&["shared/one"]);
+    let server = RealmServer::start(projects_for(&fixture));
+    write_default_realm(&fixture, &server);
+    let module = fixture.module("shared/one");
+    feature(&module);
+    use_github_fetch_with_local_push(&module, &fixture.origin("shared/one"), "example/one");
+    staged(&module, "mirror address\n");
+    let output = commit(&fixture, &module, &["-m", "feat: Mirror address", "--push"]);
+    let text = combined(&output);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(
+        text.contains("Remote of shared/one is not GitHub; no Kontor attestation"),
+        "{text}"
+    );
+    assert_eq!(server.attest_requests().len(), 0);
+    assert_eq!(
+        git(
+            &fixture.origin("shared/one"),
+            &["rev-parse", "refs/heads/feat/EXM-30-attest"]
+        ),
+        head(&module)
+    );
+
+    // Several push addresses with one GitHub repository: asked once.
+    let fixture = Fixture::new(&["shared/one"]);
+    let server = RealmServer::start(projects_for(&fixture));
+    write_default_realm(&fixture, &server);
+    server.set_attest_response(200, refusal_body());
+    let module = fixture.module("shared/one");
+    feature(&module);
+    let origin = fixture.origin("shared/one");
+    git(
+        &module,
+        &["config", "remote.origin.pushurl", origin.to_str().unwrap()],
+    );
+    git(
+        &module,
+        &[
+            "config",
+            "--add",
+            "remote.origin.pushurl",
+            "https://github.com/example/one.git",
+        ],
+    );
+    staged(&module, "several push addresses\n");
+    let addresses = git(&module, &["remote", "get-url", "--push", "--all", "origin"]);
+    assert!(addresses.lines().count() >= 2, "{addresses}");
+    let output = commit_with_env(
+        &fixture,
+        &module,
+        &[("EXM_ORCHESTRATION_SURFACE", "kontor")],
+        &["-m", "feat: Several addresses", "--push"],
+    );
+    let text = combined(&output);
+    assert_ne!(output.status.code(), Some(0), "{text}");
+    assert_eq!(server.attest_requests().len(), 1, "{text}");
+    assert_eq!(
+        server.attest_requests()[0].body.as_ref().unwrap()["repository"],
+        "example/one"
+    );
+    assert!(
+        git_try(
+            &fixture.origin("shared/one"),
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "refs/heads/feat/EXM-30-attest"
+            ]
+        )
+        .status
+        .code()
+            != Some(0),
+        "refusal must stop the push"
+    );
+}
+
+#[test]
+fn state_root_option_is_used_and_wins_over_the_environment() {
+    let fixture = Fixture::new(&["shared/one"]);
+    let option_server = RealmServer::start(projects_for(&fixture));
+    let env_server = RealmServer::start(projects_for(&fixture));
+    let option_root = fixture.temp.path().join("option-realm");
+    let env_root = fixture.temp.path().join("env-realm");
+    write_realm_state(&option_root, &option_server.url);
+    write_realm_state(&env_root, &env_server.url);
+    let module = fixture.module("shared/one");
+    feature(&module);
+    github_origin(&fixture, &module, "example/one");
+    staged(&module, "state root option\n");
+    let output = commit_with_state_root(
+        &fixture,
+        &module,
+        &option_root,
+        &[("KONTOR_STATE_ROOT", env_root.to_str().unwrap())],
+        &["-m", "feat: State root option", "--push"],
+    );
+    let text = combined(&output);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert_eq!(option_server.attest_requests().len(), 1, "{text}");
+    assert_eq!(env_server.attest_requests().len(), 0, "{text}");
+    assert_eq!(
+        option_server.attest_requests()[0].body.as_ref().unwrap()["repository"],
+        "example/one"
+    );
+}
+
+#[test]
+fn distinct_github_push_addresses_are_each_attested_and_second_refusal_stops_push() {
+    let fixture = Fixture::new(&["shared/one"]);
+    let server = RealmServer::start(projects_for(&fixture));
+    write_default_realm(&fixture, &server);
+    server.set_attest_response(
+        200,
+        json!({"accepted": true, "attestation_id": "att-first", "reasons": []}),
+    );
+    server.set_attest_response(200, refusal_body());
+    let module = fixture.module("shared/one");
+    feature(&module);
+    github_origin(&fixture, &module, "example/one");
+    git(
+        &module,
+        &[
+            "config",
+            "--add",
+            "remote.origin.pushurl",
+            "git@github.com:example/two.git",
+        ],
+    );
+    staged(&module, "distinct push addresses\n");
+    let addresses = git(&module, &["remote", "get-url", "--push", "--all", "origin"]);
+    assert_eq!(addresses.lines().count(), 2, "{addresses}");
+    assert!(
+        addresses
+            .lines()
+            .any(|line| line == "https://github.com/example/one.git"),
+        "{addresses}"
+    );
+    assert!(
+        addresses
+            .lines()
+            .any(|line| line == "git@github.com:example/two.git"),
+        "{addresses}"
+    );
+    let (output, marker) = commit_without_network_push(
+        &fixture,
+        &module,
+        &[("EXM_ORCHESTRATION_SURFACE", "kontor")],
+        &["-m", "feat: Distinct push addresses", "--push"],
+    );
+    let text = combined(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains("Kontor attested 'feat/EXM-30-attest' (recorded att-first)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Push blocked by policy: Kontor refused"),
+        "{text}"
+    );
+    assert!(text.contains("binding_mismatch"), "{text}");
+    assert!(
+        text.contains("Push stopped before writing to origin"),
+        "{text}"
+    );
+    assert!(text.contains("is kept locally"), "{text}");
+    assert!(!text.contains("Pushed:"), "{text}");
+    let requests = server.attest_requests();
+    assert_eq!(requests.len(), 2, "{text}");
+    let repositories: Vec<&str> = requests
+        .iter()
+        .map(|request| {
+            request.body.as_ref().unwrap()["repository"]
+                .as_str()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(repositories, ["example/one", "example/two"]);
+    assert!(!marker.exists(), "a governed refusal must stop every push");
+    assert_eq!(commit_message(&module), "feat: Distinct push addresses");
+    assert!(
+        git_try(
+            &fixture.origin("shared/one"),
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "refs/heads/feat/EXM-30-attest"
+            ]
+        )
+        .status
+        .code()
+            != Some(0),
+        "nothing may be pushed to the local fetch remote either"
+    );
+}
+
+#[test]
+fn duplicate_github_push_addresses_for_one_repository_ask_once() {
+    let fixture = Fixture::new(&["shared/one"]);
+    let server = RealmServer::start(projects_for(&fixture));
+    write_default_realm(&fixture, &server);
+    let module = fixture.module("shared/one");
+    feature(&module);
+    github_origin(&fixture, &module, "example/one");
+    git(
+        &module,
+        &[
+            "config",
+            "--add",
+            "remote.origin.pushurl",
+            "git@github.com:example/one.git",
+        ],
+    );
+    staged(&module, "duplicate push addresses\n");
+    let addresses = git(&module, &["remote", "get-url", "--push", "--all", "origin"]);
+    assert_eq!(addresses.lines().count(), 2, "{addresses}");
+    assert!(
+        addresses
+            .lines()
+            .any(|line| line == "https://github.com/example/one.git"),
+        "{addresses}"
+    );
+    assert!(
+        addresses
+            .lines()
+            .any(|line| line == "git@github.com:example/one.git"),
+        "{addresses}"
+    );
+    let (output, marker) = commit_without_network_push(
+        &fixture,
+        &module,
+        &[],
+        &["-m", "feat: Duplicate push addresses", "--push"],
+    );
+    let text = combined(&output);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(
+        text.contains("Kontor attested 'feat/EXM-30-attest' (recorded att-1)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Pushed: origin -> refs/heads/feat/EXM-30-attest"),
+        "{text}"
+    );
+    let requests = server.attest_requests();
+    assert_eq!(requests.len(), 1, "{text}");
+    assert_eq!(
+        requests[0].body.as_ref().unwrap()["repository"],
+        "example/one"
+    );
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "push\n");
 }

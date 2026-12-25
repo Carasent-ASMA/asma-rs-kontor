@@ -333,37 +333,58 @@ fn invalid_branch_names_refuse_push_before_commit_and_release_branch_is_allowed(
 }
 
 #[test]
-fn corrupt_tracking_ref_does_not_block_commit_or_push() {
-    let fixture = Fixture::new(&["shared/one"]);
-    let module = fixture.module("shared/one");
-    feature(&module);
-    staged(&module, "tracking ref\n");
-    git(
-        &module,
-        &["config", "branch.feat/EXM-20-push.remote", "origin"],
-    );
-    git(
-        &module,
-        &[
-            "config",
-            "branch.feat/EXM-20-push.merge",
-            "refs/heads/feat/EXM-20-push",
-        ],
-    );
-    let ref_path = git_path(&module, "refs/remotes/origin/feat/EXM-20-push");
-    fs::create_dir_all(ref_path.parent().unwrap()).unwrap();
-    fs::write(&ref_path, "not-a-sha\n").unwrap();
-    let output = commit(&fixture, &module, &["-m", "feat: Corrupt ref", "--push"]);
-    let text = combined(&output);
-    assert_eq!(output.status.code(), Some(0), "{text}");
-    assert_eq!(
+fn unreadable_tracking_ref_refuses_before_commit_and_dry_run() {
+    for dry_run in [false, true] {
+        let fixture = Fixture::new(&["shared/one"]);
+        let module = fixture.module("shared/one");
+        feature(&module);
+        staged(&module, "tracking ref\n");
         git(
-            &fixture.origin("shared/one"),
-            &["rev-parse", "refs/heads/feat/EXM-20-push"]
-        ),
-        head(&module)
-    );
-    assert_eq!(commit_message(&module), "feat: Corrupt ref");
+            &module,
+            &["config", "branch.feat/EXM-20-push.remote", "origin"],
+        );
+        git(
+            &module,
+            &[
+                "config",
+                "branch.feat/EXM-20-push.merge",
+                "refs/heads/feat/EXM-20-push",
+            ],
+        );
+        let ref_path = git_path(&module, "refs/remotes/origin/feat/EXM-20-push");
+        fs::create_dir_all(ref_path.parent().unwrap()).unwrap();
+        fs::write(&ref_path, "not-a-sha\n").unwrap();
+        let head_before = head(&module);
+        let index_before = index_state(&module);
+        let mut args = vec!["-m", "feat: Unreadable upstream", "--push"];
+        if dry_run {
+            args.push("--dry-run");
+        }
+        let output = commit(&fixture, &module, &args);
+        let text = combined(&output);
+        assert_ne!(output.status.code(), Some(0), "{text}");
+        assert!(
+            text.contains(
+                "Cannot establish the push state of shared/one branch 'feat/EXM-20-push'"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("Reason:"), "{text}");
+        assert!(text.contains("broken ref"), "{text}");
+        assert!(text.contains("Refusing to continue"), "{text}");
+        assert!(
+            text.contains(
+                "git branch --set-upstream-to=<remote>/feat/EXM-20-push feat/EXM-20-push"
+            ),
+            "{text}"
+        );
+        assert_eq!(head(&module), head_before);
+        assert_eq!(index_state(&module), index_before);
+        assert!(!text.contains("Commit: "), "{text}");
+        if dry_run {
+            assert!(!text.contains("Dry run complete"), "{text}");
+        }
+    }
 }
 
 #[test]

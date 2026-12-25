@@ -48,6 +48,7 @@ fn pr_attestation(
         sha,
         Some(ctx.base_branch),
         ctx.project_key,
+        ctx.options.state_root.as_deref(),
         Some(ctx.workspace_root),
         ctx.options.without_attestation,
         blocked,

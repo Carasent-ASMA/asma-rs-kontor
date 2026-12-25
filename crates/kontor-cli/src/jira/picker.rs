@@ -2,7 +2,7 @@
 
 use serde_json::Value;
 
-use super::client::{looks_like_issue_key, normalize_issue_key};
+use super::client::{casefold, looks_like_issue_key, normalize_issue_key};
 use super::time::parse_jira_datetime;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,11 +28,11 @@ pub(crate) struct PickerIssue {
 
 impl PickerIssue {
     pub(super) fn epic(&self) -> bool {
-        self.issue_type.to_lowercase() == "epic"
+        casefold(&self.issue_type) == "epic"
     }
 
     pub(super) fn open(&self) -> bool {
-        self.status_category.to_lowercase() != "done"
+        casefold(&self.status_category) != "done"
     }
 
     fn eligible(&self) -> bool {
@@ -148,11 +148,11 @@ pub(crate) fn picker_issue_matches(
         };
     }
     if query.mode == PickerMode::Summary {
-        let summary = issue.summary.to_lowercase();
+        let summary = casefold(&issue.summary);
         if !query
             .tokens
             .iter()
-            .all(|token| summary.contains(&token.to_lowercase()))
+            .all(|token| summary.contains(&casefold(token)))
         {
             return false;
         }
@@ -337,7 +337,38 @@ fn picker_parent(raw: Option<&Value>, where_: &str) -> Result<Option<ParentIssue
     Ok(Some(ParentIssue {
         key: normalize_issue_key(key),
         summary: summary.to_owned(),
-        open: category.to_lowercase() != "done",
+        open: casefold(&category) != "done",
         status_category: category,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn issue(summary: &str) -> PickerIssue {
+        PickerIssue {
+            id: "1".to_owned(),
+            key: "EXM-1".to_owned(),
+            summary: summary.to_owned(),
+            created: "2026-01-01T00:00:00.000Z".to_owned(),
+            created_utc: 0,
+            issue_type: "Bug".to_owned(),
+            status: "Open".to_owned(),
+            status_category: "To Do".to_owned(),
+            parent: None,
+        }
+    }
+
+    #[test]
+    fn summary_filter_matches_sharp_s_as_double_s() {
+        let item = issue("Große Straße");
+        for text in ["strasse", "grosse", "GROSSE STRASSE"] {
+            let query = build_picker_query(text);
+            assert!(
+                picker_issue_matches(&item, &query, None, true, "EXM"),
+                "{text}"
+            );
+        }
+    }
 }

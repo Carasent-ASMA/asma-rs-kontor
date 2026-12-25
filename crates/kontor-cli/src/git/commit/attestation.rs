@@ -68,7 +68,13 @@ fn first_env(candidates: Vec<String>) -> Option<(String, String)> {
     None
 }
 
-fn state_root(project_key: Option<&str>) -> PathBuf {
+fn state_root(project_key: Option<&str>, override_path: Option<&str>) -> PathBuf {
+    if let Some(value) = override_path
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return PathBuf::from(value);
+    }
     if let Some(value) = env_nonempty(STATE_ROOT_ENV) {
         return PathBuf::from(value);
     }
@@ -132,33 +138,28 @@ fn parse_remote_url(url: &str) -> Option<(String, String)> {
     None
 }
 
-fn github_repo(repo_path: &Path, remote: Option<&str>, verbose: bool) -> Option<String> {
-    let mut candidates: Vec<&str> = remote.into_iter().collect();
-    for fallback in ["origin", "github"] {
-        if !candidates.contains(&fallback) {
-            candidates.push(fallback);
+fn github_push_repos(repo_path: &Path, remote: &str, verbose: bool) -> Vec<String> {
+    if remote.is_empty() {
+        return Vec::new();
+    }
+    let args = ["remote", "get-url", "--push", "--all", remote];
+    if verbose {
+        say(display_command(repo_path, &args));
+    }
+    // Read the addresses without verbose output: they may carry a password,
+    // and even a safe address is not needed in the transcript.
+    let result = read_git(repo_path, &args, false);
+    let mut repositories = Vec::new();
+    if result.success() {
+        for address in result.stdout.lines() {
+            if let Some(slug) = parse_github_slug(address.trim())
+                && !repositories.contains(&slug)
+            {
+                repositories.push(slug);
+            }
         }
     }
-    for remote in candidates {
-        if remote.is_empty() {
-            continue;
-        }
-        let args = ["remote", "get-url", remote];
-        if verbose {
-            say(display_command(repo_path, &args));
-        }
-        // Read the URL without verbose output: a remote URL may carry a
-        // password, and even a safe URL is not needed in the transcript.
-        let result = read_git(repo_path, &args, false);
-        if !result.success() {
-            continue;
-        }
-        let url = result.stdout.trim();
-        if !url.is_empty() {
-            return parse_github_slug(url);
-        }
-    }
-    None
+    repositories
 }
 
 fn parse_github_slug(url: &str) -> Option<String> {
@@ -387,6 +388,7 @@ pub(super) fn require_publication_attestation(
     sha: &str,
     base_branch: Option<&str>,
     project_key: Option<&str>,
+    state_root_override: Option<&str>,
     workspace_root: Option<&Path>,
     without_attestation: bool,
     blocked: &str,
@@ -394,26 +396,26 @@ pub(super) fn require_publication_attestation(
     pull_request: Option<u64>,
     title: Option<&str>,
 ) -> Result<(), String> {
-    let Some(repository) = github_repo(repo_path, Some(remote), verbose) else {
+    let repositories = github_push_repos(repo_path, remote, verbose);
+    if repositories.is_empty() {
         say(format!(
             "Remote of {label} is not GitHub; no Kontor attestation"
         ));
         return Ok(());
-    };
+    }
     if without_attestation {
         warn(format!(
             "Publishing '{branch}' without a Kontor attestation (--without-attestation); record why in the pull request"
         ));
         return Ok(());
     }
-    let state_root = state_root(project_key);
+    let state_root = state_root(project_key, state_root_override);
     if !realm_configured(&state_root) {
         say(
             "No Kontor realm is configured on this machine; publication is checked against the local branch grammar only",
         );
         return Ok(());
     }
-    // Without a project key the variable is KONTOR_ORCHESTRATION_SURFACE.
     let surface_key = project_key.unwrap_or("KONTOR");
     let surface_env = surface_variable(surface_key);
     let fail_closed = kontor_governs(surface_key)
@@ -421,62 +423,64 @@ pub(super) fn require_publication_attestation(
     let Some(base_branch) = base_branch else {
         return Err(format!("{blocked}: project.forge.base_branch is missing"));
     };
-    match run_realm_attestation(
-        state_root,
-        workspace_root.map(Path::to_path_buf),
-        project_key.map(str::to_owned),
-        repository,
-        base_branch.to_owned(),
-        branch.to_owned(),
-        sha.to_owned(),
-        pull_request,
-        title.map(str::to_owned),
-    ) {
-        Ok(Decision::Accepted {
-            attestation_id,
-            replayed,
-        }) => {
-            let label = if replayed { "replayed" } else { "recorded" };
-            say(format!(
-                "Kontor attested '{branch}' ({label} {})",
-                attestation_id.as_deref().unwrap_or("?")
-            ));
-            Ok(())
-        }
-        Ok(Decision::Refused {
-            reasons,
-            attestation_id,
-        }) => {
-            let reasons = if reasons.is_empty() {
-                "no reason".to_owned()
-            } else {
-                reasons.join(", ")
-            };
-            if !fail_closed {
-                warn(format!(
-                    "Kontor would refuse '{branch}' ({reasons}); publishing anyway (paseo surface; {surface_env}=kontor fails closed)"
+    for repository in repositories {
+        match run_realm_attestation(
+            state_root.clone(),
+            workspace_root.map(Path::to_path_buf),
+            project_key.map(str::to_owned),
+            repository,
+            base_branch.to_owned(),
+            branch.to_owned(),
+            sha.to_owned(),
+            pull_request,
+            title.map(str::to_owned),
+        ) {
+            Ok(Decision::Accepted {
+                attestation_id,
+                replayed,
+            }) => {
+                let label = if replayed { "replayed" } else { "recorded" };
+                say(format!(
+                    "Kontor attested '{branch}' ({label} {})",
+                    attestation_id.as_deref().unwrap_or("?")
                 ));
-                if let Some(id) = attestation_id {
-                    say(format!("Refusal recorded as attestation {id}"));
+            }
+            Ok(Decision::Refused {
+                reasons,
+                attestation_id,
+            }) => {
+                let reasons = if reasons.is_empty() {
+                    "no reason".to_owned()
+                } else {
+                    reasons.join(", ")
+                };
+                if !fail_closed {
+                    warn(format!(
+                        "Kontor would refuse '{branch}' ({reasons}); publishing anyway (paseo surface; {surface_env}=kontor fails closed)"
+                    ));
+                    if let Some(id) = attestation_id {
+                        say(format!("Refusal recorded as attestation {id}"));
+                    }
+                    continue;
                 }
-                return Ok(());
+                let mut message = format!("{blocked}: Kontor refused '{branch}' ({reasons})");
+                if let Some(id) = attestation_id {
+                    message.push_str(&format!("\nRefusal recorded as attestation {id}"));
+                }
+                return Err(message);
             }
-            let mut message = format!("{blocked}: Kontor refused '{branch}' ({reasons})");
-            if let Some(id) = attestation_id {
-                message.push_str(&format!("\nRefusal recorded as attestation {id}"));
-            }
-            Err(message)
-        }
-        Err(AttestError::Unavailable(detail)) => {
-            if !fail_closed {
-                warn(format!(
-                    "Kontor could not attest '{branch}' ({detail}); publishing on the local branch grammar ({surface_env}=kontor fails closed)"
+            Err(AttestError::Unavailable(detail)) => {
+                if !fail_closed {
+                    warn(format!(
+                        "Kontor could not attest '{branch}' ({detail}); publishing on the local branch grammar ({surface_env}=kontor fails closed)"
+                    ));
+                    continue;
+                }
+                return Err(format!(
+                    "{blocked}: Kontor could not attest the publication ({detail})"
                 ));
-                return Ok(());
             }
-            Err(format!(
-                "{blocked}: Kontor could not attest the publication ({detail})"
-            ))
         }
     }
+    Ok(())
 }
