@@ -82,7 +82,7 @@ fn search_summary_filter_matches_sharp_s_as_double_s() {
             1,
             "EXM-1",
             "Bug",
-            "Große Straße",
+            "Große Straẞe",
             "2026-01-01T00:00:00.000Z",
             &[]
         )],
@@ -95,6 +95,6 @@ fn search_summary_filter_matches_sharp_s_as_double_s() {
         assert_eq!(output.status.code(), Some(0), "{query}: {output:?}");
         let stdout = String::from_utf8(output.stdout).unwrap();
         assert!(stdout.contains("EXM-1"), "{query}: {stdout:?}");
-        assert!(stdout.contains("Große Straße"), "{query}: {stdout:?}");
+        assert!(stdout.contains("Große Straẞe"), "{query}: {stdout:?}");
     }
 }
