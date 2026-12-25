@@ -653,7 +653,7 @@ and ASMA's concrete values are the test case in
 | `branch` | mapping | `types`, `pattern`, `commit_pattern`; the grammar, not a copy of one branch. Optional `display_order` is a permutation of `types`, the order a project CLI lists them in. kontord checks it at startup and in the bundle reader, then ignores it: `types` keeps its authored order and stays the grammar. kontord refuses any other key, and a daemon older than ASMA-9561 refuses `display_order` too. |
 | `forge` | mapping | `kind`, `organization`, `repositories`, `base_branch`. |
 | `runtime` | mapping | `matrix` of `{name, harness, provider}` launch combinations. |
-| `cli` | mapping | `command` and `verbs` for text and checks that must not hard-code one tool; `host.project_cli.<command>` binds the executable. Optional `operations` delegates `git-task-integrate` to `kontor`; it may also name `git-status` to hand `git status` to `kontor git status`, `git-checkout` to hand `git checkout` to `kontor git checkout`, `git-branch` to hand branch creation to `kontor git branch create` (or `kontor git checkout -b`), `git-commit` to hand a single-repository commit and optional push to `kontor git commit`, `git-merge-pr` to hand an attested squash merge to `kontor git merge-pr`, `jira-search` to hand issue search to `kontor jira search`, `jira-transition` to hand an issue status change to `kontor jira transition`, `jira-create` to hand issue creation to `kontor jira create`, `jira-describe` to hand description replacement to `kontor jira describe`, `jira-assign` to hand assignee changes to `kontor jira assign`, or `worktree` to hand child worktree creation, listing and removal to `kontor worktree`. Optional `alias` names one shell alias for `kontor`: it must match `^[a-z][a-z0-9-]{0,31}$` and must not be `kontor`; without it `kontor shell-init` emits no alias. The alias exists only in interactive shells; scripts and non-interactive shells leave any program of that name alone, and the alias runs `kontor` from `PATH`. A name already defined as a function, alias, shell builtin, global alias or reserved word is left unchanged with a warning. `shell-init` reads only `alias` and ignores other `cli` keys; an older daemon ignores the setting, and an older `kontor` has no `shell-init`. See [Shell completion and alias](SETUP-A-PROJECT.md#shell-completion-and-alias). |
+| `cli` | mapping | `command` and `verbs` for text and checks that must not hard-code one tool; `host.project_cli.<command>` binds the executable. Optional `operations` delegates `git-task-integrate` to `kontor`; it may also name `git-status` to hand `git status` to `kontor git status`, `git-checkout` to hand `git checkout` to `kontor git checkout`, `git-branch` to hand branch creation to `kontor git branch create` (or `kontor git checkout -b`), `git-commit` to hand a single-repository commit and optional push to `kontor git commit`, `git-merge-pr` to hand an attested squash merge to `kontor git merge-pr`, `jira-search` to hand issue search to `kontor jira search`, `jira-transition` to hand an issue status change to `kontor jira transition`, `jira-create` to hand issue creation to `kontor jira create`, `jira-describe` to hand description replacement to `kontor jira describe`, `jira-assign` to hand assignee changes to `kontor jira assign`, `worktree` to hand child worktree creation, listing and removal to `kontor worktree`, or `fleet` to hand `show`, `resolve`, `dispatch`, `result`, `recover` and `authorize-recovery` to `kontor fleet`. Optional `alias` names one shell alias for `kontor`: it must match `^[a-z][a-z0-9-]{0,31}$` and must not be `kontor`; without it `kontor shell-init` emits no alias. The alias exists only in interactive shells; scripts and non-interactive shells leave any program of that name alone, and the alias runs `kontor` from `PATH`. A name already defined as a function, alias, shell builtin, global alias or reserved word is left unchanged with a warning. `shell-init` reads only `alias` and ignores other `cli` keys; an older daemon ignores the setting, and an older `kontor` has no `shell-init`. See [Shell completion and alias](SETUP-A-PROJECT.md#shell-completion-and-alias). |
 | `team_pack` | path | Folder-relative YAML manifest selecting profile/team, operational-domain and committee candidates; see the selected-pack contract below. |
 | `fleet` | path | Folder-relative fleet policy; must agree with the bundle selector. |
 | `supervision` | path | Folder-relative `autonomous_tpm_v1` cadence profile. The separate watchdog policy is `paseo-supervision.yml` in the selected folder. |
@@ -2893,6 +2893,35 @@ evidence for a missed finish. On hosts without that capability,
 an unwitnessed idle reply stays unconfirmed. Keep the assignment for
 reconciliation and verify the outcome independently.
 
+### Starting, checking and recording agent work
+
+`kontor fleet` hands the six direct-supervision commands to the same
+`kontor-fleet` program that owns their rules, passing each explicit option on
+and returning its exit code:
+
+```sh
+kontor fleet show [--sync]
+kontor fleet resolve --binding-key KEY --host-file HOST [--assignment FILE]
+kontor fleet dispatch --binding-key KEY --host-file HOST --assignment FILE --placement FILE [--observe] [--pin DIGEST] [--supervise | --no-supervise] [--label LABEL]
+kontor fleet result --result FILE
+kontor fleet recover --digest DIGEST
+kontor fleet authorize-recovery --standing-sha256 SHA256 --binding-key KEY
+```
+
+Each takes `--config-dir PATH` or `KONTOR_CONFIG_DIR`. A registered project
+folder uses that project's machine selection; any other chosen folder is read
+directly for that call and never changes the machine's saved selection. Naming
+the registered project folder explicitly with `--config-dir` still counts as
+the machine's own folder. `show` and `resolve` may take over a pending edit of
+the machine's own folder, as `asma fleet` does today. Only `dispatch --observe`
+and `result` never move the saved selection; a folder chosen for one call never
+does. The watcher job name and optional grant format come from the existing
+`direct_delivery.watcher` setting (`label` and optional `schema`) in the
+registered project folder's `orchestration/tooling.yml`; an explicit `--label`
+wins. Without a watcher label dispatch behaves as `--no-supervise`, and
+`--supervise`/`--no-supervise` choose explicitly. A dispatch refuses a followed
+release whose replicas are held.
+
 ### Applying an edited private fleet
 
 A project with its own local configuration folder and a macOS launchd service
@@ -2922,6 +2951,7 @@ the watcher in `orchestration/tooling.yml`. `label` is its launchd label and
 direct_delivery:
   watcher:
     label: com.example.kontor-watcher
+    schema: example/direct-supervision@1
 ```
 
 This only counts, after the change is active. It grants nothing, and a watcher

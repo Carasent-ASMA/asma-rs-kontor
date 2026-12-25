@@ -26,6 +26,10 @@ pub(crate) fn capture_completion_context() {
     selection::capture_completion_context();
 }
 
+pub(crate) fn completion_config_dir() -> Option<String> {
+    selection::completion_context().config_dir
+}
+
 pub(crate) fn completion_candidates() -> Vec<clap_complete::engine::CompletionCandidate> {
     selection::completion_candidates()
 }
