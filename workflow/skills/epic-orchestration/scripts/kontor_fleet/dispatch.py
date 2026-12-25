@@ -2470,7 +2470,7 @@ def _dispatch(
         )
     _, entry, policy, host_data = direct._sources(path, host)
     try:
-        definition = direct._mapping(direct.yaml.load(policy, Loader=direct._UniqueKeyLoader))
+        definition = direct._mapping(direct.load_settings(policy))
     except direct.yaml.YAMLError:
         raise DispatchError("Invalid fleet policy.") from None
     rules = direct._mapping(definition.get("rules", {}))
@@ -2782,7 +2782,7 @@ def _dispatch(
                 "This placement cannot move between providers.",
             )
             rejected.add(active["account"])
-            host_doc = direct._mapping(direct.yaml.load(host_data, Loader=direct._UniqueKeyLoader))
+            host_doc = direct._mapping(direct.load_settings(host_data))
             accounts = direct._mapping(host_doc.get("provider_accounts", {}))
             # trigger() has already verified the exact source error. A provider
             # outage affects the whole alias, a retired model need not.

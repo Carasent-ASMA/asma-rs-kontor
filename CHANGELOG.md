@@ -298,6 +298,8 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- The fleet program reads each settings text once per command instead of up to
+  50 times (ASMA-9802).
 - Kontor's worker continuation accepts ZeroSub 1.46.0 and every later 1.x
   release. Before, it accepted only 1.46.0 (ASMA-9780).
 - Kontor's smallest text is 12 px, always on a 16 px line. Every button, select
