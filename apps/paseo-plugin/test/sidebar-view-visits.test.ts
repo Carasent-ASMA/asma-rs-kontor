@@ -11,6 +11,10 @@ const model = vi.hoisted(() => ({
   entries: [] as DirectoryEntry[],
   switch: null as null | { currentId?: string | null; onOverview(): void; onOpen(entry: DirectoryEntry): void },
   openAgent: vi.fn(),
+  openChat: vi.fn(),
+  dismiss: vi.fn(),
+  withoutTabs: false,
+  shownChat: null as { hostId: string; agentId: string } | null,
   openKontor: vi.fn<(_key: string, _host: string) => null>(() => null),
 }));
 
@@ -24,6 +28,7 @@ vi.mock("react", () => ({
 vi.mock("react-native", () => ({ Text: "Text", View: "View", Pressable: "Pressable", ScrollView: "ScrollView" }));
 vi.mock("@getpaseo/plugin/client", () => ({ useHosts: () => model.hosts, useAgents: () => model.agents, useWorkspaces: () => [] }));
 vi.mock("@getpaseo/plugin/client/react-native", () => ({ Icon: "Icon", useToast: () => ({ error: () => {}, show: () => {} }) }));
+vi.mock("../client/chat-page", () => ({ useChatsWithoutTabs: () => model.withoutTabs, useShownChat: () => model.shownChat }));
 vi.mock("../client/anchored-menu", () => ({ AnchoredMenu: "AnchoredMenu", MenuItem: "MenuItem" }));
 vi.mock("../client/sidebar-failure", () => ({ SidebarFailureBoundary: "SidebarFailureBoundary" }));
 vi.mock("../client/control-help", () => ({ ControlHelpProvider: "ControlHelpProvider" }));
@@ -55,7 +60,7 @@ function show(agent: ReturnType<typeof ref> | null, { at = T0, hostId }: { at?: 
   vi.setSystemTime(at);
   const props = { theme: { colors: {} }, layout: { compact: false }, active: { agent, workspace: null },
     navigation: { openAgent: model.openAgent, openWorkspace: () => {}, openTerminal: () => {}, openProject: () => {} },
-    dismiss: () => {}, onOpenKontor: model.openKontor } as unknown as Parameters<typeof KontorSidebarView>[0];
+    dismiss: model.dismiss, onOpenKontor: model.openKontor, onOpenChat: model.openChat } as unknown as Parameters<typeof KontorSidebarView>[0];
   harness.current.render(() => {
     const { children: element } = KontorSidebarView(props)!.props as { children: { type: (props: object) => unknown; props: object } };
     return element.type(hostId ? { ...element.props, hostId } : element.props);
@@ -72,6 +77,8 @@ describe("Kontor sidebar view records the shown session as Last visited", () => 
     model.agents = ["agt_1", "agt_2", "agt_3"].map((id) => ref(HOST_A, id));
     model.entries = ["agt_1", "agt_2", "agt_3"].map((id) => sessionEntry(id));
     model.switch = null;
+    model.withoutTabs = false;
+    model.shownChat = null;
   });
   afterEach(() => vi.useRealTimers());
 
@@ -132,6 +139,39 @@ describe("Kontor sidebar view records the shown session as Last visited", () => 
     show(ref(HOST_A, "agt_2"), { at: T0 + 1_500 });
     expect(visits().map((visit) => visit.id)).toEqual(["agt_2", "agt_1"]);
     expect(recentRows(model.entries, readRecent(HOST_A).record).map((row) => row.entry.id)).toEqual(["agt_2", "agt_1"]);
+  });
+
+  it("opens a chat in the workspace while Chats without tabs is off", () => {
+    show(null);
+    model.switch!.onOpen(sessionEntry("agt_2"));
+    expect(model.openAgent).toHaveBeenCalledExactlyOnceWith(model.agents[1]);
+    expect(model.openChat).not.toHaveBeenCalled();
+  });
+
+  it("opens a chat on Kontor's page while Chats without tabs is on, and refuses one Paseo no longer lists", () => {
+    model.withoutTabs = true;
+    show(null);
+    model.switch!.onOpen(sessionEntry("agt_2"));
+    expect(model.openChat).toHaveBeenCalledExactlyOnceWith({ hostId: HOST_A, agentId: "agt_2" }, sessionEntry("agt_2").title);
+    expect(model.dismiss).toHaveBeenCalledOnce();
+    expect(model.openAgent).not.toHaveBeenCalled();
+    model.entries.push(sessionEntry("agt_gone"));
+    show(null);
+    model.switch!.onOpen(sessionEntry("agt_gone"));
+    expect(model.openChat).toHaveBeenCalledOnce();
+  });
+
+  it("marks and records the chat on Kontor's page, until Paseo shows a chat itself", () => {
+    model.shownChat = { hostId: HOST_A, agentId: "agt_2" };
+    show(null, { at: T0 });
+    expect(model.switch?.currentId).toBe("agt_2");
+    expect(visits()).toEqual([{ id: "agt_2", at: T0 }]);
+    show(ref(HOST_A, "agt_1"), { at: T0 + 1_000 });
+    expect(model.switch?.currentId).toBe("agt_1");
+    // The sidebar follows that chat's own server.
+    model.shownChat = { hostId: HOST_B, agentId: "agt_9" };
+    show(null, { at: T0 + 2_000 });
+    expect(visits(HOST_B)).toEqual([{ id: "agt_9", at: T0 + 2_000 }]);
   });
 
   it("leaves Clear empty until the shown session changes, then records it again", () => {

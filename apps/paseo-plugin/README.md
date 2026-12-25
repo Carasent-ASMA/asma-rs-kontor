@@ -925,6 +925,16 @@ server's chats, whichever server draws the sidebar. A row opens its native
 session while the view stays in place at desktop width. On a phone the drawer
 closes for the session, and reopening it shows Kontor again.
 
+**Chats without tabs.** **More → Settings → Chats without tabs** is saved per
+device and off by default. When on, a row opens the native chat on Kontor's own
+page, which has no workspace tab row. It needs Paseo 0.20 or newer; an older app
+keeps opening the workspace. The page shows no task or subagent lists and no
+composer pills, so also no **← Kontor** pill. **Open in workspace** in its corner
+opens the same chat with its tabs, files and terminals. Other ways to open a
+session, such as the Kontor screen and the composer popover, still use the
+workspace. After the app reloads, the page's header says **Chat** until the chat
+is chosen again; the sidebar still marks it.
+
 **If the sidebar fails.** Kontor shows **Kontor’s sidebar stopped working** with
 the error, where it happened and **Try again**, instead of Paseo’s “Sidebar view
 failed to load”, which names no reason. Opening another session also draws the

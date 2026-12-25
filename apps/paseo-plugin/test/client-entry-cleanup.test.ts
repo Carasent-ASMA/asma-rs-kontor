@@ -182,7 +182,7 @@ describe("Kontor client entry cleanup", () => {
 
     expect(host.unsubscribed).toBe(1);
     expect(host.releases).toBe(1);
-    expect(cleanups.sort()).toEqual(["command", "command", "command", "footer", "screen", "sidebar", "sidebar view", "sidebar view", "sidebar view"]);
+    expect(cleanups.sort()).toEqual(["command", "command", "command", "footer", "screen", "screen", "sidebar", "sidebar view", "sidebar view", "sidebar view"]);
     expect(errorSpy).toHaveBeenCalledWith(
       "Kontor return control cleanup failed",
       expect.any(Error),

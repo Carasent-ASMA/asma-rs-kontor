@@ -21,6 +21,7 @@ vi.mock("react", () => ({
   useMemo: (fn: () => unknown) => fn(),
   useEffect: (fn: () => void, deps: unknown[]) => harness.current.react.useEffect(fn, deps),
 }));
+vi.mock("../client/chat-page", () => ({ useChatsWithoutTabs: () => false, useShownChat: () => null }));
 vi.mock("../client/anchored-menu", () => ({ AnchoredMenu: "AnchoredMenu", MenuItem: "MenuItem" }));
 vi.mock("react-native", () => ({ Text: "Text", View: "View" }));
 vi.mock("@getpaseo/plugin/client", () => ({

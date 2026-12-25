@@ -14,6 +14,7 @@ import { Icon, useToast } from "@getpaseo/plugin/client/react-native";
 import { ServerChoices, selectSessionServer, serverName, useSessionServer } from "./session-server";
 import { AnchoredMenu } from "./anchored-menu";
 import { ControlHelpProvider } from "./control-help";
+import { useChatsWithoutTabs, useShownChat, type ShownChat } from "./chat-page";
 import { drawSidebarFor, useInstallations, type Installation } from "./installations";
 import { recordVisit } from "./recent-sessions";
 import { SidebarFailureBoundary } from "./sidebar-failure";
@@ -66,12 +67,14 @@ export function openKontor(openScreen: (input: PluginOpenScreenInput) => void, s
 
 /** The shown host rides along so a screen opened on another host can browse it instead of ignoring the tile. */
 type OpenKontor = (key: string, handoffHost: string) => string | null;
+/** Opens one chat on Kontor's own page, which has no tab row. */
+type OpenChat = (chat: ShownChat, title?: string) => void;
 
 /**
  * Follow the focused session or workspace until the user picks a server. Keep a missing selection
  * offline so a disconnect never silently redirects the user to a different server.
  */
-export function sidebarHost(active: PluginSidebarViewProps["active"], hosts: readonly PluginHostSummary[], selected?: string): {
+export function sidebarHost(active: { readonly agent: { readonly hostId: string } | null; readonly workspace: { readonly hostId: string } | null }, hosts: readonly PluginHostSummary[], selected?: string): {
   hostId: string; label: string; status: PluginHostSummary["status"];
 } | null {
   const hostId = selected ?? active.agent?.hostId ?? active.workspace?.hostId ?? (hosts.find((host) => host.status === "online") ?? hosts[0])?.serverId ?? null;
@@ -80,9 +83,15 @@ export function sidebarHost(active: PluginSidebarViewProps["active"], hosts: rea
   return { hostId, label: host?.label ?? hostId, status: host?.status ?? "offline" };
 }
 
-export function KontorSidebarView(props: PluginSidebarViewProps & { onOpenKontor: OpenKontor; installation: Installation }) {
+/** The session in front of the user: Paseo reports its own workspace page's, and nothing at all on Kontor's chat page. */
+function useShownSession({ agent, workspace }: PluginSidebarViewProps["active"]): { readonly hostId: string; readonly id: string } | null {
+  const chat = useShownChat();
+  return agent ?? (workspace || !chat ? null : { hostId: chat.hostId, id: chat.agentId });
+}
+
+export function KontorSidebarView(props: PluginSidebarViewProps & { onOpenKontor: OpenKontor; onOpenChat: OpenChat; installation: Installation }) {
   const hosts = useHosts();
-  const host = sidebarHost(props.active, hosts, useSessionServer());
+  const host = sidebarHost({ agent: useShownSession(props.active), workspace: props.active.workspace }, hosts, useSessionServer());
   const hostId = host?.hostId, installations = useInstallations();
   useEffect(() => { if (hostId) drawSidebarFor(hostId); }, [hostId, installations]);
   if (!host) return <Text style={{ color: props.theme.colors.foregroundMuted, fontSize: 12, lineHeight: 16, padding: 12 }}>No Paseo host connected.</Text>;
@@ -105,8 +114,8 @@ export function KontorSidebarView(props: PluginSidebarViewProps & { onOpenKontor
  * that session changes, whatever opened it. While another sidebar view is selected or the sidebar is collapsed this
  * view is not mounted, so nothing is recorded.
  */
-function HostSidebar({ theme, layout, active, navigation, dismiss, onOpenKontor, hosts, hostId, hostLabel, hostStatus }: PluginSidebarViewProps & {
-  onOpenKontor: OpenKontor; hosts: readonly PluginHostSummary[]; hostId: string; hostLabel: string; hostStatus: PluginHostSummary["status"];
+function HostSidebar({ theme, layout, active, navigation, dismiss, onOpenKontor, onOpenChat, hosts, hostId, hostLabel, hostStatus }: PluginSidebarViewProps & {
+  onOpenKontor: OpenKontor; onOpenChat: OpenChat; hosts: readonly PluginHostSummary[]; hostId: string; hostLabel: string; hostStatus: PluginHostSummary["status"];
 }) {
   const directory = useSessionDirectory({ hostId, hostStatus, claimOwner: false });
   const toast = useToast();
@@ -122,8 +131,13 @@ function HostSidebar({ theme, layout, active, navigation, dismiss, onOpenKontor,
     agents: new Map(agentRefs.map((ref) => [ref.id, ref])),
     workspaces: new Map(workspaceRefs.map((ref) => [ref.id, ref])),
   }), [agentRefs, workspaceRefs]);
-  const open = useMemo(() => screenNavigation(hostId, navigation, refs), [hostId, navigation, refs]);
-  const shownId = active.agent?.hostId === hostId ? active.agent.id : null;
+  const withoutTabs = useChatsWithoutTabs(), { entries } = directory.state;
+  const open = useMemo(() => screenNavigation(hostId, withoutTabs ? { ...navigation, openAgent: (ref) => {
+    onOpenChat({ hostId: ref.hostId, agentId: ref.id }, entries.find((entry) => entry.id === ref.id)?.title);
+    dismiss();
+  } } : navigation, refs), [hostId, navigation, refs, withoutTabs, onOpenChat, dismiss, entries]);
+  const shown = useShownSession(active);
+  const shownId = shown?.hostId === hostId ? shown.id : null;
   // Keyed on the id: the host hands a new `active.agent` object on every render, which would re-stamp the visit each time.
   useEffect(() => { if (shownId !== null) recordVisit(hostId, shownId); }, [hostId, shownId]);
   const openPage = (target: Extract<HandOffTarget, { kind: "overview" | "view" }>) => {
