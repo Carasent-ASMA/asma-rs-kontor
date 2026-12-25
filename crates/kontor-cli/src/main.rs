@@ -22,6 +22,7 @@ mod git;
 mod local;
 mod output;
 mod selection;
+mod surface;
 
 pub(crate) const KONTOR_COMPLETE: &str = "KONTOR_COMPLETE";
 
