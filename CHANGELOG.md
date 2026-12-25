@@ -69,6 +69,29 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `kontor jira create`, `kontor jira describe` and `kontor jira assign` are
+  local Jira write commands with no daemon, credential file or MCP tool. Their
+  closed Markdown-to-ADF converter lives in `kontor-jira` and accepts headings,
+  paragraphs, bullet and numbered lists with start number, unaligned tables,
+  quotes, rules, code blocks with language, bold, italic, code and links; every
+  other construct is refused with its line, and inline code combined with bold
+  or italic is refused by field name. `describe KEY --description-file F
+  [--expect-hash H] [--dry-run]` prints the same JSON keys and canonical
+  SHA-256 hashes as the present command, refuses an empty file, missing hash or
+  changed baseline, treats an unchanged body as a verified no-op, and reads the
+  description back before claiming success. `create` accepts every present
+  option, refuses local errors before its single POST, never repeats a lost
+  answer, says that the issue may exist with a search hint, and reads the new
+  issue back before reporting success. `assign KEY [--to ID|self] [--unassign]
+  [--dry-run]` sends only the account id or `self` account from `/myself` and
+  reads the live assignee back. All three refuse where Kontor governs the work,
+  allow `--dry-run` without sending a write, take site fields, choices and issue
+  types only from the selected config folder (refusing references outside it),
+  and report an unverified outcome with exit 1 instead of success. zsh and fish
+  complete issue keys for describe and assign, issue types, the `--type` list
+  and configured option choices for create. `project.cli.operations` may name
+  `jira-create`, `jira-describe` and `jira-assign` to delegate to them; an
+  older `kontor` has none of these commands or operations.
 - `kontor jira search` and `kontor jira transition` are local Jira commands with
   no daemon, credential file or MCP tool. `search` takes `--query/-q`,
   `--class epic|non-epic|eligible`, `--all`, `--limit` (1 to 50, default 50) and
