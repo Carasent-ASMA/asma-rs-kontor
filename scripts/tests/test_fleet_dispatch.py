@@ -505,7 +505,7 @@ class Dispatch(unittest.TestCase):
                 receipt = self.deliver(supervise=True, watch_grant=lambda *_: DIGEST)
         self.assertEqual(receipt["status"], "accepted")
         self.assertEqual(receipt["phase"], "accepted")
-        self.assertNotIn("note", receipt)
+        self.assertEqual(receipt["note"], d._LEAD_RESTART_NOTE)
         self.assertEqual(self.sends, [PROMPT])
         self.assertEqual(waits, [1.0])
         project = d.guidance._config(self.root)[0]
@@ -555,7 +555,7 @@ class Dispatch(unittest.TestCase):
                 receipt = self.deliver(supervise=True, watch_grant=lambda *_: DIGEST)
         self.assertEqual(receipt["status"], "uncertain")
         self.assertEqual(receipt["phase"], "sending")
-        self.assertNotIn("note", receipt)
+        self.assertEqual(receipt["note"], d._LEAD_RESTART_NOTE)
         self.assertEqual(self.sends, [PROMPT])
         sleep.assert_not_called()
 
@@ -642,7 +642,7 @@ class Dispatch(unittest.TestCase):
                 )
         self.assertEqual(receipt["status"], "uncertain")
         self.assertEqual(receipt["phase"], "sending")
-        self.assertNotIn("note", receipt)
+        self.assertEqual(receipt["note"], d._LEAD_RESTART_NOTE)
         self.assertEqual(sends, [PROMPT])
         self.assertEqual(self.sends, [])
         self.assertEqual(len(self.agents), 1)
@@ -2112,6 +2112,7 @@ class ContinuationEvidence(unittest.TestCase):
             seq=12,
             error=d._sha(crash),
             last=d._sha(row["text"]),
+            quiet=d.continuation.QUIET,
         )
         with patch.dict(os.environ, PASEO_HOST=""), patch.object(subprocess, "run") as run:
 

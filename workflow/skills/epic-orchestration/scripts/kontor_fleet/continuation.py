@@ -19,6 +19,7 @@ from . import direct, guidance
 # Only the issuing watcher can observe a fresh provider for this long.
 SWITCH_WAIT = 30
 FOREGROUND_RECHECK = 10
+QUIET = 60_000
 
 
 class DestinationUnavailable(ValueError):
@@ -525,6 +526,15 @@ try {
         "following","closed","pool"].some(k=>Object.hasOwn(operation,k))))) throw Error();
 
   const isInput=e=>e.item.type==="user_message" || e.item.type==="parent_input";
+  // Paseo can save rows that finished before a failure after its error row.
+  const cause=rows=>{
+    const at=rows.findLastIndex(e=>e.item.type==="assistant_message" &&
+      typeof e.item.text==="string" && e.item.text.startsWith("[System Error] "));
+    return at>rows.findLastIndex(isInput) && rows.slice(at+1).every(({item:i,turnId})=>turnId==null &&
+      (i.type==="reasoning" || (i.type==="compaction" && i.status==="completed") ||
+       (i.type==="tool_call" && ["completed","failed"].includes(i.status) && !i.callId?.startsWith("paseo-"))))
+      ? rows[at] : rows.at(-1);
+  };
   const parent=operation?.parentInput;
   function checkParent(a) {
     if (parent && (!parent.owner || a?.labels?.["paseo.parent-agent-id"]!==parent.owner ||
@@ -696,10 +706,10 @@ try {
         agent.cwd!==operation.cwd || agent.title!==operation.title) throw Error();
     const boundary = proof ? page.entries.findIndex(e=>e.seqStart===page.activeSegmentStartSeq) : page.entries.length;
     const history=page.entries.slice(0,boundary);
-    const cause=history.at(operation.pool ? -2 : -1)?.item;
+    const source_=(operation.pool ? history.at(-2) : cause(history))?.item;
     if (boundary<=0 || history.at(-1).seqEnd!==operation.seq ||
         history.findLast(isInput)?.item.messageId!==operation.priorInput ||
-        cause?.type!=="assistant_message" || hash(cause.text)!==operation.last ||
+        source_?.type!=="assistant_message" || hash(source_.text)!==operation.last ||
         (operation.pool && pluginHash(history.at(-1).item)!==operation.pool)) throw Error();
     const handoff=history.map(e=>({...e,item:e.originalItem??e.item}));
     const context=buildProviderSwitchHandoff({rows:handoff,hasOlder:false,
@@ -1239,7 +1249,7 @@ try {
       boundary.item.messageId!==following[0] || hash(boundary.item.text)!==following[1])) throw Error();
   const interval = boundary ? history.slice(0,history.indexOf(boundary)) : history;
   const tail = interval.at(-1);
-  const reply = inspectPool ? history.at(-2) : tail;
+  const reply = inspectPool ? history.at(-2) : cause(interval);
   const last = reply?.item;
   const accepted = interval.findLast(isInput);
   const input = accepted?.item;
@@ -1266,7 +1276,8 @@ try {
     last:hash(last.text),input:input.messageId,seq:tail.seqEnd,
     started:typeof accepted.turnId==="string" && !!accepted.turnId.trim() &&
             (!tail.turnId || tail.turnId===accepted.turnId),
-    error:agent.lastError?hash(agent.lastError):null
+    error:agent.lastError?hash(agent.lastError):null,
+    quiet:Date.now()-Math.max(...interval.map(e=>Date.parse(e.timestamp)))
   };
   if (operation?.step==="reply") {
     // The logs CLI omits native provider, turn and sequence provenance.
@@ -1481,16 +1492,16 @@ try {
         evidence.model!==source.model || evidence.mode!==source.mode ||
         evidence.effort!==source.effort || !Number.isSafeInteger(seq)) throw Error();
     const entries=page.entries, prior=entries.findIndex(e=>e.seqEnd===seq);
-    const earlier=entries.slice(0,prior+1).findLast(isInput);
+    const earlier=entries.slice(0,prior+1).findLast(isInput), ended=cause(entries.slice(0,prior+1));
     // A projected tool can span a concurrent tool's start. Only the
     // causal input and reply boundaries must be strictly ordered.
     const valid=e=>e && !e.rejected && Number.isSafeInteger(e.seqStart) &&
       Number.isSafeInteger(e.seqEnd) && e.seqStart<=e.seqEnd;
-    if (![earlier,entries[prior],accepted,tail].every(valid) ||
-        earlier.seqEnd>=entries[prior].seqStart || entries[prior].item.type!=="assistant_message" ||
-        hash(entries[prior].item.text)!==operation.last || typeof earlier?.turnId!=="string" ||
-        !earlier.turnId.trim() || entries[prior].provider!==agent.provider ||
-        (entries[prior].turnId!==earlier.turnId && (entries[prior].turnId!=null || operation.error===null)) ||
+    if (![earlier,entries[prior],ended,accepted,tail].every(valid) ||
+        earlier.seqEnd>=ended.seqStart || ended.item.type!=="assistant_message" ||
+        hash(ended.item.text)!==operation.last || typeof earlier?.turnId!=="string" ||
+        !earlier.turnId.trim() || ended.provider!==agent.provider ||
+        (ended.turnId!==earlier.turnId && (ended.turnId!=null || operation.error===null)) ||
         tail.provider!==agent.provider ||
         earlier.item.messageId!==priorInput || earlier.provider!==agent.provider ||
         earlier.item.messageId===messageId) throw Error();
@@ -1799,6 +1810,48 @@ def _strip_code(text: str) -> str:
     return re.sub(r"\n\ncode: [^\n]+$", "", text)
 
 
+def _is_error(row: dict) -> bool:
+    text = row.get("text")
+    return (row.get("type") == "assistant_message" and isinstance(text, str)
+            and text.startswith("[System Error] "))
+
+
+def _finished(row: dict) -> bool:
+    if row.get("type") == "reasoning":
+        return True
+    if row.get("type") == "compaction":
+        return row.get("status") == "completed"
+    if row.get("type") == "tool_call":
+        return (row.get("status") in ("completed", "failed")
+                and not str(row.get("callId", "")).startswith("paseo-"))
+    return False
+
+
+def _input(row: dict) -> bool:
+    return (row.get("type") in ("user_message", "parent_input")
+            or str(row.get("callId", "")).startswith("paseo-agent-message:"))
+
+
+def settle(rows: list[dict]) -> list[dict]:
+    """Paseo can save rows that finished before a failure after its error row."""
+    result = []
+    index = 0
+    while index < len(rows):
+        row = rows[index]
+        if _is_error(row):
+            end = index + 1
+            while end < len(rows) and not _input(rows[end]) and _finished(rows[end]):
+                end += 1
+            if end > index + 1 and (end == len(rows) or _input(rows[end])):
+                result.extend(rows[index + 1:end])
+                result.append(row)
+                index = end
+                continue
+        result.append(row)
+        index += 1
+    return result
+
+
 def error_text(text: str) -> str:
     """Paseo's stored error without the system prefix or transport code line."""
     return _strip_code(text.removeprefix("[System Error] "))
@@ -1844,6 +1897,10 @@ def session(
         or any(evidence.get(k) != attempt[k] for k in ("provider", "model", "mode", "effort"))
     ):
         raise ValueError("Native turn evidence changed.")
+    if status == "error":
+        quiet = evidence.get("quiet")
+        if type(quiet) not in (int, float) or quiet < QUIET:
+            raise ValueError("Late rows can still arrive.")
     return guidance._sha(evidence.get("session")), evidence["seq"]
 
 
@@ -2142,9 +2199,11 @@ def trigger(
     repairs = not pool and status == "idle" and checkpoint(fields, rows[-1])
     passes: dict[str, int] = {}
     calls = set()
-    later_success = False
+    later_success = went_on = False
     for row in reversed(rows):
-        if row.get("type") == "assistant_message":
+        if row.get("type") == "assistant_message" or (
+            row.get("type") == "compaction" and row.get("status") == "completed"
+        ):
             continue
         call = row.get("callId")
         if (
@@ -2161,6 +2220,7 @@ def trigger(
             continue
         check = _assertion_check(row, cwd) if repairs else None
         if row.get("status") == "completed" and not row.get("error"):
+            went_on = True
             detail = row.get("detail")
             if repairs and row.get("name") == "shell" and isinstance(detail, dict):
                 if "exitCode" in detail:
@@ -2172,7 +2232,11 @@ def trigger(
                 passes[check] = passes.get(check, 0) + 1
         elif check and passes.get(check):
             passes[check] -= 1
-        elif transport and row.get("status") == "failed" and not _tool_refused(row, provider):
+        elif transport and row.get("status") == "failed" and (
+            not _tool_refused(row, provider)
+            or (provider == "opencode" and went_on and isinstance(row.get("error"), dict)
+                and row["error"].get("type") == "permission.rejected")
+        ):
             continue
         elif not _failed_read(row) and not (
             repairs and later_success and _missing_shell_read(row, cwd)

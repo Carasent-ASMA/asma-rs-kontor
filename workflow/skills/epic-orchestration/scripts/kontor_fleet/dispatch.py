@@ -34,6 +34,10 @@ _SEND_READBACK_NOTE = (
     "The work was handed to Paseo, is not confirmed yet, Kontor keeps checking, "
     "do not send it again."
 )
+_LEAD_RESTART_NOTE = (
+    "Kontor restarts this worker in the same chat after a short connection error, "
+    "normally within 2 minutes; wait that long."
+)
 _ZERO_SUB_CONTINUE = (
     "You were interrupted by a usage limit; that has been sorted out. "
     "Continue exactly where you left off."
@@ -885,7 +889,7 @@ def _inspect(
     )
     info["full_log_page"] = len(timeline["items"]) == 1000
     rows = [direct._mapping(row) for row in timeline["items"]]
-    rows = [row for row in rows if row.get("type") != "reasoning"]
+    rows = continuation.settle([row for row in rows if row.get("type") != "reasoning"])
     require(all(r.get("type") != "parent_input" for r in rows), "Unexpected input type.")
     if correction:
         start = next(
@@ -3359,5 +3363,7 @@ def _dispatch(
             if receipt.get("status") == "uncertain":
                 receipt["note"] = _SEND_READBACK_NOTE
         if owner:
+            if "note" not in receipt:
+                receipt["note"] = _LEAD_RESTART_NOTE
             return {**receipt, "lead_subscribed": lead_subscribed is True}
         return receipt

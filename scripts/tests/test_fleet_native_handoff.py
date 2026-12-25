@@ -2332,7 +2332,13 @@ class NativeHandoff(unittest.TestCase):
         def add(turn, row_type, **options):
             seq = len(rows) + 1
             rows.append(
-                dict(seqStart=seq, seqEnd=seq, turnId=turn, item=dict(type=row_type, **options))
+                dict(
+                    seqStart=seq,
+                    seqEnd=seq,
+                    turnId=turn,
+                    timestamp=f"2024-01-01T00:00:{seq:02d}.000Z",
+                    item=dict(type=row_type, **options),
+                )
             )
 
         add("initial", "user_message", messageId="input", text="Continue the saved draft")
