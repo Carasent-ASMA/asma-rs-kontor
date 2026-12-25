@@ -9,10 +9,12 @@
 mod branch;
 mod catalog;
 pub(crate) mod checkout;
+mod commit;
 mod config;
 mod gitcmd;
 mod publication;
 mod render;
+mod repo;
 mod scope;
 mod status;
 
@@ -81,6 +83,9 @@ pub(crate) fn run(git_matches: &ArgMatches) -> ExitClass {
                 ExitClass::Local
             }
         };
+    }
+    if name == "commit" {
+        return commit::run(git_matches, status_matches);
     }
     if name != "status" {
         output::note(format!("unknown git command: {name}"));

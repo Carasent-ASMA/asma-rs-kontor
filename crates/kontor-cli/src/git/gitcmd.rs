@@ -109,6 +109,36 @@ pub(crate) fn write(cwd: &Path) -> Command {
     command
 }
 
+/// A Git command that may ask the person in the terminal: commit and push.
+///
+/// It keeps the environment plain Git gives a hook, minus every Jira
+/// credential variable, and does not close stdin or create a background
+/// process group when the person has a terminal. Without a terminal a network
+/// command disables terminal prompts so nothing waits forever.
+pub(crate) fn interactive(cwd: &Path, terminal: bool) -> Command {
+    let mut command = base_command(false);
+    command.env_remove("GIT_TERMINAL_PROMPT");
+    let jira_names: Vec<OsString> = std::env::vars_os()
+        .filter_map(|(name, _)| {
+            name.to_str()
+                .is_some_and(|text| text.starts_with("JIRA_"))
+                .then_some(name)
+        })
+        .collect();
+    for name in jira_names {
+        command.env_remove(name);
+    }
+    if !terminal {
+        command.env("GIT_TERMINAL_PROMPT", "0");
+    }
+    command
+        .arg("-C")
+        .arg(cwd)
+        .args(["-c", "submodule.recurse=false"])
+        .args(["-c", "fetch.recurseSubmodules=false"]);
+    command
+}
+
 /// Run a read-only command in a worktree, returning stdout only on success.
 pub(crate) fn worktree_stdout(cwd: &Path, args: &[&str]) -> Option<String> {
     let output = command().arg("-C").arg(cwd).args(args).output().ok()?;

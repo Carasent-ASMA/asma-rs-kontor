@@ -55,7 +55,7 @@ project:
     cli:
       required: [command, verbs]
       optional: [operations, alias]
-      rule: External project commands may delegate only git-task-integrate, git-status, git-checkout, git-branch, jira-search and jira-transition to kontor with their git verb and checkout admission intact; alias must match ^[a-z][a-z0-9-]{0,31}$, must not be kontor, and exists only in interactive shells; an older daemon ignores it, and an older kontor has no shell-init
+      rule: External project commands may delegate only git-task-integrate, git-status, git-checkout, git-branch, git-commit, jira-search and jira-transition to kontor with their git verb and checkout admission intact; git-commit hands a single-repository commit and optional push to kontor git commit; alias must match ^[a-z][a-z0-9-]{0,31}$, must not be kontor, and exists only in interactive shells; an older daemon ignores it, and an older kontor has no shell-init
     pr_desk:
       required: [command, settings, history_root]
     merge_authority:

@@ -30,7 +30,7 @@ use kontor_mcp::{CallerTier, Envelope, Gate, LocalOperation, ToolSpec};
 use crate::output::{self, ExitClass};
 
 mod fallback;
-mod git_policy;
+pub(crate) mod git_policy;
 mod git_setup;
 mod guidance;
 mod named_chain;

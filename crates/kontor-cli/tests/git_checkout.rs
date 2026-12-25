@@ -3163,7 +3163,7 @@ fn pty_ctrl_c_during_fetch_restores_changes_and_kills_after_grace() {
         with open(os.environ["KONTOR_TEST_FETCH_SIGNALED"], "w") as handle:
             handle.write(str(os.getpid()))
     signal.signal(signal.SIGINT, on_sigint)
-    time.sleep(600)
+    time.sleep(90)
 "#,
     );
     let envs = [
