@@ -81,13 +81,19 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   changed baseline, treats an unchanged body as a verified no-op, and reads the
   description back before claiming success. `create` accepts every present
   option, refuses local errors before its single POST, never repeats a lost
-  answer, says that the issue may exist with a search hint, and reads the new
-  issue back before reporting success. `assign KEY [--to ID|self] [--unassign]
-  [--dry-run]` sends only the account id or `self` account from `/myself` and
-  reads the live assignee back. All three refuse where Kontor governs the work,
-  allow `--dry-run` without sending a write, take site fields, choices and issue
-  types only from the selected config folder (refusing references outside it),
-  and report an unverified outcome with exit 1 instead of success. zsh and fish
+  answer, and says that the issue may exist with a search hint when no key is
+  known; once Jira returns a key it immediately prints `Created KEY` and the
+  issue address, and read-back differences or failures are exit-0 warnings on
+  stderr naming the fields instead of failures, while defaults and automation
+  for unsent or extra fields are not differences. Refused create, describe and
+  assign writes show Jira's own reason from `errorMessages` and `errors`, made
+  safe and bounded, or only the status when that shape is absent.
+  `assign KEY [--to ID|self] [--unassign] [--dry-run]` sends only the account id
+  or `self` account from `/myself` and reads the live assignee back. All three
+  refuse where Kontor governs the work, allow `--dry-run` without sending a
+  write, take site fields, choices and issue types only from the selected
+  config folder (refusing references outside it); describe and assign report an
+  unverified outcome with exit 1 instead of success. zsh and fish
   complete issue keys for describe and assign, issue types, the `--type` list
   and configured option choices for create. `project.cli.operations` may name
   `jira-create`, `jira-describe` and `jira-assign` to delegate to them; an

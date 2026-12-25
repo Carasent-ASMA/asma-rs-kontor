@@ -611,6 +611,9 @@ pub struct JiraState {
     pub apply_status: Arc<Mutex<Option<u16>>>,
     pub apply_status_after_change: Arc<Mutex<Option<u16>>>,
     pub readback_status: Arc<Mutex<Option<Value>>>,
+    pub readback_extra: Arc<Mutex<Option<Value>>>,
+    pub issue_delay: Arc<Mutex<Option<Duration>>>,
+    pub apply_error_body: Arc<Mutex<Option<Value>>>,
     pub tamper_create: Arc<Mutex<bool>>,
     pub myself_account: Arc<Mutex<String>>,
 }
@@ -642,6 +645,9 @@ impl JiraServer {
             apply_status: Arc::new(Mutex::new(None)),
             apply_status_after_change: Arc::new(Mutex::new(None)),
             readback_status: Arc::new(Mutex::new(None)),
+            readback_extra: Arc::new(Mutex::new(None)),
+            issue_delay: Arc::new(Mutex::new(None)),
+            apply_error_body: Arc::new(Mutex::new(None)),
             tamper_create: Arc::new(Mutex::new(false)),
             myself_account: Arc::new(Mutex::new("test-account".to_owned())),
         };
@@ -733,6 +739,18 @@ impl JiraServer {
 
     pub fn set_readback_status(&self, status: Value) {
         *self.state.readback_status.lock().unwrap() = Some(status);
+    }
+
+    pub fn set_readback_extra(&self, fields: Value) {
+        *self.state.readback_extra.lock().unwrap() = Some(fields);
+    }
+
+    pub fn set_issue_delay(&self, delay: Duration) {
+        *self.state.issue_delay.lock().unwrap() = Some(delay);
+    }
+
+    pub fn set_error_body(&self, body: Value) {
+        *self.state.apply_error_body.lock().unwrap() = Some(body);
     }
 
     pub fn set_tamper_create(&self, tamper: bool) {
@@ -940,6 +958,10 @@ async fn handle_issue(
     {
         return response;
     }
+    let issue_delay = *state.issue_delay.lock().unwrap();
+    if let Some(delay) = issue_delay {
+        tokio::time::sleep(delay).await;
+    }
     let wanted = key.to_uppercase();
     let numeric = !wanted.is_empty() && wanted.bytes().all(|byte| byte.is_ascii_digit());
     let found = state
@@ -958,6 +980,14 @@ async fn handle_issue(
         Some(mut issue) => {
             if let Some(status) = state.readback_status.lock().unwrap().clone() {
                 issue["fields"]["status"] = status;
+            }
+            if let Some(extra) = state.readback_extra.lock().unwrap().clone()
+                && let (Some(target), Some(extra)) =
+                    (issue["fields"].as_object_mut(), extra.as_object())
+            {
+                for (key, value) in extra {
+                    target.insert(key.clone(), value.clone());
+                }
             }
             Json(issue).into_response()
         }
@@ -1026,13 +1056,12 @@ async fn handle_create_issue(
     if let Some(status) = *state.apply_status.lock().unwrap()
         && let Ok(code) = StatusCode::from_u16(status)
     {
-        return (
-            code,
-            Json(json!({"errorMessages": [
+        let body = state.apply_error_body.lock().unwrap().clone().unwrap_or_else(|| {
+            json!({"errorMessages": [
                 format!("forced post {}", headers.get("authorization").and_then(|value| value.to_str().ok()).unwrap_or(""))
-            ]})),
-        )
-            .into_response();
+            ]})
+        });
+        return (code, Json(body)).into_response();
     }
     let fields = serde_json::from_str::<Value>(&body)
         .ok()
@@ -1126,13 +1155,12 @@ async fn handle_update_issue(
     if let Some(status) = *state.apply_status.lock().unwrap()
         && let Ok(code) = StatusCode::from_u16(status)
     {
-        return (
-            code,
-            Json(json!({"errorMessages": [
+        let body = state.apply_error_body.lock().unwrap().clone().unwrap_or_else(|| {
+            json!({"errorMessages": [
                 format!("forced put {}", headers.get("authorization").and_then(|value| value.to_str().ok()).unwrap_or(""))
-            ]})),
-        )
-            .into_response();
+            ]})
+        });
+        return (code, Json(body)).into_response();
     }
     let fields = serde_json::from_str::<Value>(&body)
         .ok()

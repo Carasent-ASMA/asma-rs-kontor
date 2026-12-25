@@ -7,12 +7,14 @@ use kontor_jira::{JiraReadError, JiraReadFailure};
 
 use serde_json::Value;
 
+use crate::async_run::{Interrupted, run_future, run_future_interruptible};
 use crate::output::ExitClass;
 
 use super::client::safe_text;
 use super::config::TrackerSettings;
 
 pub(crate) const LEGACY_JIRA_WRITE_REASON: &str = "legacy_connector_unavailable";
+const MAX_JIRA_REASON_CHARS: usize = 500;
 
 pub(crate) fn info(message: &str) {
     let _ = writeln!(std::io::stdout(), "ℹ {}", safe_text(message));
@@ -24,6 +26,10 @@ pub(crate) fn success(message: &str) {
 
 pub(crate) fn warn(message: &str) {
     let _ = writeln!(std::io::stdout(), "⚠ {}", safe_text(message));
+}
+
+pub(crate) fn warning(message: &str) {
+    let _ = writeln!(std::io::stderr(), "⚠ {}", safe_text(message));
 }
 
 pub(crate) fn error(message: &str) {
@@ -74,6 +80,58 @@ pub(crate) fn looks_like_credential_or_address(raw: &str) -> bool {
 
 /// An explicit assignee must be a Jira account id, never a display name, an
 /// e-mail address or one of the configured credentials.
+pub(crate) enum SelfOutcome {
+    Account(String),
+    Interrupted,
+    Failed(Failure),
+}
+
+pub(crate) fn read_self(client: &kontor_jira::JiraReadOnly) -> SelfOutcome {
+    match run_future(run_future_interruptible(client.myself_value())) {
+        Err(Interrupted) => SelfOutcome::Interrupted,
+        Ok(Err(problem)) => SelfOutcome::Failed(myself_failure(&problem)),
+        Ok(Ok(value)) => match value.as_object() {
+            None => SelfOutcome::Failed(Failure::new(
+                "schema mismatch",
+                "Jira /myself payload was not a JSON object",
+            )),
+            Some(payload) => match payload
+                .get("accountId")
+                .and_then(Value::as_str)
+                .filter(|account| !account.is_empty())
+            {
+                Some(account) if !looks_like_credential_or_address(account) => {
+                    SelfOutcome::Account(account.to_owned())
+                }
+                Some(_) => SelfOutcome::Failed(Failure::new(
+                    "schema mismatch",
+                    "Jira /myself payload carried a credential-like accountId",
+                )),
+                None => SelfOutcome::Failed(Failure::new(
+                    "schema mismatch",
+                    "Jira /myself payload carried no accountId",
+                )),
+            },
+        },
+    }
+}
+
+fn server_detail(error: &JiraReadError, fallback: &'static str) -> String {
+    let Some(reason) = error.server_reason() else {
+        return fallback.to_owned();
+    };
+    let cleaned = safe_text(reason);
+    let mut bounded: String = cleaned.chars().take(MAX_JIRA_REASON_CHARS).collect();
+    if cleaned.chars().count() > MAX_JIRA_REASON_CHARS {
+        bounded.push('…');
+    }
+    if bounded.trim().is_empty() {
+        fallback.to_owned()
+    } else {
+        bounded
+    }
+}
+
 pub(crate) fn validate_assignee_target(raw: &str) -> Result<(), String> {
     if raw == "self" {
         return Ok(());
@@ -225,12 +283,12 @@ pub(crate) fn create_failure(error: &JiraReadError) -> Failure {
         JiraReadFailure::Permission | JiraReadFailure::NotFound | JiraReadFailure::Rejected => {
             Failure::new(
                 format!("http {}", error.status.unwrap_or(400)),
-                "Jira rejected the create",
+                server_detail(error, "Jira rejected the create"),
             )
         }
         JiraReadFailure::RateLimited | JiraReadFailure::Transport => Failure::new(
             format!("http {}", error.status.unwrap_or(503)),
-            "Jira rejected the create",
+            server_detail(error, "Jira rejected the create"),
         ),
         JiraReadFailure::Malformed => {
             Failure::new("invalid response", "Jira returned non-JSON payload")
@@ -257,7 +315,7 @@ pub(crate) fn update_failure(error: &JiraReadError) -> Failure {
         | JiraReadFailure::RateLimited
         | JiraReadFailure::Transport => Failure::new(
             format!("http {}", error.status.unwrap_or(500)),
-            "Jira rejected field update request",
+            server_detail(error, "Jira rejected field update request"),
         ),
         JiraReadFailure::Malformed => {
             Failure::new("invalid response", "Jira returned non-JSON payload")

@@ -5,7 +5,6 @@ use std::ffi::OsStr;
 use std::path::Path;
 
 use clap_complete::engine::CompletionCandidate;
-use serde_json::Value;
 
 use crate::async_run::{Interrupted, run_future, run_future_interruptible};
 use crate::git::checkout::process;
@@ -13,9 +12,9 @@ use crate::output::ExitClass;
 
 use super::client::{ClientSettings, build_client, casefold, normalize_issue_key, safe_text};
 use super::common::{
-    Failure, client_problem, create_answer_is_unclear, create_failure, error, info,
-    looks_like_credential_or_address, lookup_failure, refuse_if_governed, success, usage_error,
-    validate_assignee_target, warn,
+    Failure, SelfOutcome, client_problem, create_answer_is_unclear, create_failure, error, info,
+    lookup_failure, read_self, refuse_if_governed, success, usage_error, validate_assignee_target,
+    warn, warning,
 };
 use super::config::{TrackerSettings, load_tracker};
 use super::create_fields::{build_fields, check_readback, verify_fields};
@@ -240,37 +239,35 @@ pub(crate) fn run(options: CreateOptions) -> ExitClass {
             return ExitClass::Unexpected;
         }
     };
+    success(&format!("Created {key}"));
+    report_created_address(&key, &tracker);
     let read_key = normalize_issue_key(&key);
-    let wanted = verify_fields(&site, &fields);
+    let wanted = verify_fields(&fields);
     let readback = run_future(run_future_interruptible(
         client.issue_fields_value(&read_key, &wanted.join(",")),
     ));
     let observed = match readback {
         Err(Interrupted) => {
-            error("Jira create interrupted while reading back after the request was sent");
-            report_created_address(&key, &tracker, true);
+            error("Jira create interrupted while reading back after the issue was created");
             return ExitClass::Code(130);
         }
         Ok(Err(problem)) => {
             let failure = lookup_failure(&problem);
-            error(&format!(
-                "Jira create failed: Jira issue create failed: unverified: Jira created {key} but the issue could not be read back ({}: {})",
-                failure.reason, failure.details
+            warning(&format!(
+                "Jira created {key} but could not verify fields {} ({}: {})",
+                wanted.join(", "),
+                failure.reason,
+                failure.details
             ));
-            report_created_address(&key, &tracker, true);
-            return ExitClass::Unexpected;
+            return ExitClass::Success;
         }
         Ok(Ok(value)) => value,
     };
     if let Err(problem) = check_readback(&site, &fields, &observed) {
-        error(&format!(
-            "Jira create failed: Jira issue create failed: unverified: {problem}"
+        warning(&format!(
+            "Jira created {key} but read-back verification warned: {problem}"
         ));
-        report_created_address(&key, &tracker, true);
-        return ExitClass::Unexpected;
     }
-    success(&format!("Created {key}"));
-    report_created_address(&key, &tracker, false);
     ExitClass::Success
 }
 
@@ -310,7 +307,7 @@ fn report_may_exist(summary: &str, tracker: &TrackerSettings) {
     }
 }
 
-fn report_created_address(key: &str, tracker: &TrackerSettings, may_exist: bool) {
+fn report_created_address(key: &str, tracker: &TrackerSettings) {
     let Some(site) = tracker
         .site
         .as_deref()
@@ -319,12 +316,7 @@ fn report_created_address(key: &str, tracker: &TrackerSettings, may_exist: bool)
     else {
         return;
     };
-    let address = format!("{}/browse/{key}", site.trim_end_matches('/'));
-    if may_exist {
-        info(&format!("The issue may exist: {address}"));
-    } else {
-        info(&address);
-    }
+    info(&format!("{}/browse/{key}", site.trim_end_matches('/')));
 }
 
 fn resolve_issue_type(
@@ -385,41 +377,5 @@ fn read_optional(path: Option<&str>) -> Result<Option<String>, String> {
         Some(path) => std::fs::read_to_string(path)
             .map(Some)
             .map_err(|_| format!("cannot read file: {path}")),
-    }
-}
-
-enum SelfOutcome {
-    Account(String),
-    Interrupted,
-    Failed(Failure),
-}
-
-fn read_self(client: &kontor_jira::JiraReadOnly) -> SelfOutcome {
-    match run_future(run_future_interruptible(client.myself_value())) {
-        Err(Interrupted) => SelfOutcome::Interrupted,
-        Ok(Err(problem)) => SelfOutcome::Failed(super::common::myself_failure(&problem)),
-        Ok(Ok(value)) => match value.as_object() {
-            None => SelfOutcome::Failed(Failure::new(
-                "schema mismatch",
-                "Jira /myself payload was not a JSON object",
-            )),
-            Some(payload) => match payload
-                .get("accountId")
-                .and_then(Value::as_str)
-                .filter(|account| !account.is_empty())
-            {
-                Some(account) if !looks_like_credential_or_address(account) => {
-                    SelfOutcome::Account(account.to_owned())
-                }
-                Some(_) => SelfOutcome::Failed(Failure::new(
-                    "schema mismatch",
-                    "Jira /myself payload carried a credential-like accountId",
-                )),
-                None => SelfOutcome::Failed(Failure::new(
-                    "schema mismatch",
-                    "Jira /myself payload carried no accountId",
-                )),
-            },
-        },
     }
 }

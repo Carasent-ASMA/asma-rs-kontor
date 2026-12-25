@@ -9,9 +9,9 @@ use crate::output::ExitClass;
 
 use super::client::{ClientSettings, build_client, normalize_issue_key};
 use super::common::{
-    Failure, client_problem, error, info, looks_like_credential_or_address, lookup_failure,
-    myself_failure, refuse_if_governed, report_failure, success, update_answer_is_unclear,
-    update_failure, usage_error, validate_assignee_target,
+    Failure, SelfOutcome, client_problem, error, info, lookup_failure, read_self,
+    refuse_if_governed, report_failure, success, update_answer_is_unclear, update_failure,
+    usage_error, validate_assignee_target,
 };
 use super::config::load_tracker;
 
@@ -106,42 +106,6 @@ pub(crate) fn run(options: AssignOptions) -> ExitClass {
             report_failure("assign", &update_failure(&problem));
             ExitClass::Unexpected
         }
-    }
-}
-
-enum SelfOutcome {
-    Account(String),
-    Interrupted,
-    Failed(Failure),
-}
-
-fn read_self(client: &kontor_jira::JiraReadOnly) -> SelfOutcome {
-    match run_future(run_future_interruptible(client.myself_value())) {
-        Err(Interrupted) => SelfOutcome::Interrupted,
-        Ok(Err(problem)) => SelfOutcome::Failed(myself_failure(&problem)),
-        Ok(Ok(value)) => match value.as_object() {
-            None => SelfOutcome::Failed(Failure::new(
-                "schema mismatch",
-                "Jira /myself payload was not a JSON object",
-            )),
-            Some(payload) => match payload
-                .get("accountId")
-                .and_then(Value::as_str)
-                .filter(|account| !account.is_empty())
-            {
-                Some(account) if !looks_like_credential_or_address(account) => {
-                    SelfOutcome::Account(account.to_owned())
-                }
-                Some(_) => SelfOutcome::Failed(Failure::new(
-                    "schema mismatch",
-                    "Jira /myself payload carried a credential-like accountId",
-                )),
-                None => SelfOutcome::Failed(Failure::new(
-                    "schema mismatch",
-                    "Jira /myself payload carried no accountId",
-                )),
-            },
-        },
     }
 }
 

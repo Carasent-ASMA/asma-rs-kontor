@@ -278,6 +278,7 @@ pub struct JiraReadError {
     /// The counters observed before the error.
     pub stats: Box<JiraReadStats>,
     detail: &'static str,
+    server_reason: Option<String>,
 }
 
 impl JiraReadError {
@@ -289,7 +290,21 @@ impl JiraReadError {
             backoff_until: stats.backoff_until.clone(),
             stats: Box::new(stats),
             detail,
+            server_reason: None,
         }
+    }
+
+    fn with_server_reason(mut self, reason: String) -> Self {
+        self.server_reason = Some(reason);
+        self
+    }
+
+    /// Jira's bounded reason extracted from a write refusal body, when the
+    /// answer had the `errorMessages`/`errors` shape. The caller still applies
+    /// terminal sanitizing and credential redaction before printing it.
+    #[must_use]
+    pub fn server_reason(&self) -> Option<&str> {
+        self.server_reason.as_deref()
     }
 
     fn with_status(
@@ -1063,6 +1078,14 @@ impl JiraReadOnly {
                 "Jira redirects are not followed",
             ));
         }
+        let server_reason = if status.is_client_error() {
+            match self.read_body(response, &mut stats).await {
+                Ok(value) => jira_error_reason(&value),
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
         let (failure, detail) = match status {
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => (
                 JiraReadFailure::Permission,
@@ -1088,12 +1111,11 @@ impl JiraReadOnly {
                 "Jira returned a non-success write status",
             ),
         };
-        Err(JiraReadError::with_status(
-            failure,
-            status.as_u16(),
-            stats,
-            detail,
-        ))
+        let error = JiraReadError::with_status(failure, status.as_u16(), stats, detail);
+        Err(match server_reason {
+            Some(reason) => error.with_server_reason(reason),
+            None => error,
+        })
     }
 
     /// Read one issue by its current or historical key.
@@ -1438,6 +1460,44 @@ impl JiraReadOnly {
 }
 
 const READ_FIELDS: &str = "summary,status,issuetype,parent,labels,updated";
+
+fn jira_error_reason(value: &Value) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(messages) = value.get("errorMessages").and_then(Value::as_array) {
+        for message in messages {
+            if let Some(text) = message.as_str() {
+                let text = text.trim();
+                if !text.is_empty() {
+                    parts.push(text.to_owned());
+                }
+            }
+        }
+    }
+    if let Some(errors) = value.get("errors").and_then(Value::as_object) {
+        let mut fields: Vec<(&String, &Value)> = errors.iter().collect();
+        fields.sort_by(|left, right| left.0.cmp(right.0));
+        for (field, value) in fields {
+            let Some(text) = value.as_str() else {
+                continue;
+            };
+            let field = field.trim();
+            let text = text.trim();
+            if text.is_empty() {
+                continue;
+            }
+            if field.is_empty() {
+                parts.push(text.to_owned());
+            } else {
+                parts.push(format!("{field}: {text}"));
+            }
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("; "))
+    }
+}
 
 fn validate_search_jql(jql: &str) -> Result<(), JiraReadError> {
     if jql.trim().is_empty()

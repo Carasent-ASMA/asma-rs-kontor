@@ -124,7 +124,7 @@ fn create_unclear_answer_reports_may_exist_and_never_posts_twice() {
 }
 
 #[test]
-fn create_readback_mismatch_and_failed_readback_are_unverified() {
+fn create_readback_mismatch_and_failed_readback_warn_but_succeed() {
     let server = JiraServer::start(vec![]);
     server.set_tamper_create(true);
     let (fixture, module) = fixture_for(&server);
@@ -142,19 +142,16 @@ fn create_readback_mismatch_and_failed_readback_are_unverified() {
             "--no-assignee",
         ],
     );
-    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("unverified"), "{stderr}");
+    assert!(stderr.contains("⚠"), "{stderr}");
     assert!(stderr.contains("summary"), "{stderr}");
     let stdout = String::from_utf8(output.stdout).unwrap();
-    assert!(
-        stdout.contains(&format!(
-            "The issue may exist: {}/browse/EXM-101",
-            server.url
-        )),
-        "{stdout}"
+    assert_eq!(
+        stdout,
+        format!("✅ Created EXM-101\nℹ {}/browse/EXM-101\n", server.url)
     );
-    assert!(!stdout.contains("Created EXM-101"), "{stdout}");
+    assert!(!stdout.contains("may exist"), "{stdout}");
     assert_eq!(server.changes().len(), 1);
     assert_eq!(server.requests().len(), 2);
 
@@ -175,11 +172,19 @@ fn create_readback_mismatch_and_failed_readback_are_unverified() {
             "--no-assignee",
         ],
     );
-    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("unverified"), "{stderr}");
-    assert!(stderr.contains("could not be read back"), "{stderr}");
-    assert!(!String::from_utf8_lossy(&output.stdout).contains("Created"));
+    assert!(stderr.contains("⚠"), "{stderr}");
+    assert!(stderr.contains("could not verify fields"), "{stderr}");
+    for field in ["summary", "issuetype", "description", "customfield_10251"] {
+        assert!(stderr.contains(field), "{field}: {stderr}");
+    }
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(
+        stdout,
+        format!("✅ Created EXM-101\nℹ {}/browse/EXM-101\n", server.url)
+    );
+    assert!(!stdout.contains("may exist"), "{stdout}");
     assert_eq!(server.changes().len(), 1);
     assert_eq!(server.requests().len(), 2);
 }

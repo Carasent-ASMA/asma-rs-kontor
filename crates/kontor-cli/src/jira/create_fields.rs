@@ -3,7 +3,7 @@
 use kontor_jira::markdown::{canonical_adf_hash, markdown_to_adf};
 use serde_json::{Map, Value, json};
 
-use super::client::{normalize_issue_key, tracker_project_key};
+use super::client::{casefold, normalize_issue_key, tracker_project_key};
 use super::config::TrackerSettings;
 use super::create::CreateOptions;
 use super::site::SiteConfig;
@@ -98,31 +98,11 @@ fn unknown_select(label: &str, field: &str, raw: &str, site: &SiteConfig) -> Str
     format!("unknown {label} '{}' — accepted: {accepted}", raw.trim())
 }
 
-pub(super) fn verify_fields(site: &SiteConfig, sent: &Value) -> Vec<String> {
-    let mut names = vec![
-        "summary".to_owned(),
-        "issuetype".to_owned(),
-        "description".to_owned(),
-        "labels".to_owned(),
-        "parent".to_owned(),
-        "assignee".to_owned(),
-    ];
-    for key in [
-        "product",
-        "service_name",
-        "severity",
-        "acceptance_criteria",
-        "repro_steps",
-    ] {
-        if let Ok(field) = site.field_id(key) {
-            names.push(field.to_owned());
-        }
-    }
-    names.extend(
-        sent.as_object()
-            .into_iter()
-            .flat_map(|map| map.keys().cloned()),
-    );
+pub(super) fn verify_fields(sent: &Value) -> Vec<String> {
+    let mut names: Vec<String> = sent
+        .as_object()
+        .map(|map| map.keys().cloned().collect())
+        .unwrap_or_default();
     names.sort();
     names.dedup();
     names
@@ -143,42 +123,55 @@ pub(super) fn check_readback(
         .as_object()
         .ok_or_else(|| "invalid sent fields".to_owned())?;
     let mut different = Vec::new();
-    if nested(fields, "project", "key").and_then(Value::as_str)
-        != nested(sent, "project", "key").and_then(Value::as_str)
+    if sent.contains_key("project")
+        && nested(fields, "project", "key").and_then(Value::as_str)
+            != nested(sent, "project", "key").and_then(Value::as_str)
     {
         different.push("project");
     }
-    if fields.get("summary").and_then(Value::as_str) != sent.get("summary").and_then(Value::as_str)
-    {
-        different.push("summary");
+    if sent.contains_key("summary") {
+        let wanted = sent.get("summary").and_then(Value::as_str).map(str::trim);
+        let got = fields.get("summary").and_then(Value::as_str).map(str::trim);
+        if wanted.is_none() || got != wanted {
+            different.push("summary");
+        }
     }
-    if nested(fields, "issuetype", "name").and_then(Value::as_str)
-        != nested(sent, "issuetype", "name").and_then(Value::as_str)
-    {
-        different.push("issuetype");
+    if sent.contains_key("issuetype") {
+        let wanted = nested(sent, "issuetype", "name")
+            .and_then(Value::as_str)
+            .map(casefold);
+        let got = nested(fields, "issuetype", "name")
+            .and_then(Value::as_str)
+            .map(casefold);
+        if wanted.is_none() || got != wanted {
+            different.push("issuetype");
+        }
     }
-    let mut wanted: Vec<&str> = sent
-        .get("labels")
-        .and_then(Value::as_array)
-        .map(|labels| labels.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
-    wanted.sort_unstable();
-    let mut got: Vec<&str> = fields
-        .get("labels")
-        .and_then(Value::as_array)
-        .map(|items| items.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
-    got.sort_unstable();
-    if got != wanted {
-        different.push("labels");
+    if sent.contains_key("labels") {
+        let expected = sent.get("labels").and_then(Value::as_array);
+        let got: Vec<&str> = fields
+            .get("labels")
+            .and_then(Value::as_array)
+            .map(|items| items.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        let matches = expected.is_some_and(|items| {
+            items
+                .iter()
+                .all(|label| label.as_str().is_some_and(|label| got.contains(&label)))
+        });
+        if !matches {
+            different.push("labels");
+        }
     }
-    if nested(fields, "parent", "key").and_then(Value::as_str)
-        != nested(sent, "parent", "key").and_then(Value::as_str)
+    if sent.contains_key("parent")
+        && nested(fields, "parent", "key").and_then(Value::as_str)
+            != nested(sent, "parent", "key").and_then(Value::as_str)
     {
         different.push("parent");
     }
-    if nested(fields, "assignee", "accountId").and_then(Value::as_str)
-        != nested(sent, "assignee", "accountId").and_then(Value::as_str)
+    if sent.contains_key("assignee")
+        && nested(fields, "assignee", "accountId").and_then(Value::as_str)
+            != nested(sent, "assignee", "accountId").and_then(Value::as_str)
     {
         different.push("assignee");
     }
@@ -371,10 +364,10 @@ mod tests {
     }
 
     #[test]
-    fn readback_checks_absent_optionals_and_rejects_bad_payloads() {
+    fn readback_ignores_unsent_defaults_and_rejects_bad_payloads() {
         let sent = json!({
             "project": {"key": "EXM"},
-            "summary": "Summary",
+            "summary": "  Summary  ",
             "issuetype": {"name": "Task"},
             "description": Value::Null,
             "customfield_10251": {"id": "10459"},
@@ -382,24 +375,28 @@ mod tests {
         let fields = json!({
             "project": {"key": "EXM"},
             "summary": "Summary",
-            "issuetype": {"name": "Task"},
+            "issuetype": {"name": "tAsK"},
             "description": null,
             "customfield_10251": {"id": "10459"},
-            "labels": [],
-            "parent": null,
-            "assignee": null,
+            "labels": ["automation"],
+            "parent": {"key": "EXM-9"},
+            "assignee": {"accountId": "default"},
         });
         assert_eq!(check_readback(&site(), &sent, &observed(fields)), Ok(()));
-        for (field, value) in [
-            ("labels", json!(["unexpected"])),
-            ("parent", json!({"key": "EXM-9"})),
-            ("assignee", json!({"accountId": "someone"})),
-        ] {
-            let mut changed = sent.clone();
-            changed[field] = value;
-            let error = check_readback(&site(), &sent, &observed(changed)).unwrap_err();
-            assert!(error.contains(field), "{field}: {error}");
-        }
+        let mut with_labels = sent.clone();
+        with_labels["labels"] = json!(["a"]);
+        let mut with_extra = sent.clone();
+        with_extra["labels"] = json!(["a", "automation"]);
+        let mut extra_fields = with_extra;
+        extra_fields["summary"] = json!("Summary");
+        extra_fields["issuetype"] = json!({"name": "task"});
+        assert_eq!(
+            check_readback(&site(), &with_labels, &observed(extra_fields.clone())),
+            Ok(())
+        );
+        extra_fields["labels"] = json!(["automation"]);
+        let error = check_readback(&site(), &with_labels, &observed(extra_fields)).unwrap_err();
+        assert!(error.contains("labels"), "{error}");
         assert!(
             check_readback(&site(), &sent, &json!([]))
                 .unwrap_err()
@@ -413,8 +410,22 @@ mod tests {
     }
 
     #[test]
-    fn verify_fields_requests_configured_and_sent_fields_once_in_order() {
-        let names = verify_fields(&site(), &sent());
+    fn readback_still_checks_sent_parent_and_assignee() {
+        let sent = sent();
+        for (field, value) in [
+            ("parent", json!({"key": "EXM-9"})),
+            ("assignee", json!({"accountId": "someone"})),
+        ] {
+            let mut changed = sent.clone();
+            changed[field] = value;
+            let error = check_readback(&site(), &sent, &observed(changed)).unwrap_err();
+            assert!(error.contains(field), "{field}: {error}");
+        }
+    }
+
+    #[test]
+    fn verify_fields_requests_only_sent_fields_once_in_order() {
+        let names = verify_fields(&sent());
         let mut unique = names.clone();
         unique.sort();
         unique.dedup();
@@ -434,5 +445,7 @@ mod tests {
         ] {
             assert!(names.iter().any(|name| name == expected), "{expected}");
         }
+        let minimal = json!({"project": {"key": "EXM"}, "summary": "S"});
+        assert_eq!(verify_fields(&minimal), vec!["project", "summary"]);
     }
 }
