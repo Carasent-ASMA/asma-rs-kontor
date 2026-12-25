@@ -340,63 +340,50 @@ fn read_chat_state(chat_id: &str) -> Result<Result<ChatState, String>, KeyError>
     Ok(inspect_chat(row, chat_id))
 }
 
+fn keep_existing_key(
+    chat_id: &str,
+    state: &ChatState,
+    existing_key: &str,
+) -> Result<Applied, KeyError> {
+    if state.label_key.as_deref() == Some(existing_key) {
+        return Ok(Applied::unchanged(format!(
+            "Chat already has Jira key {existing_key}; no chat key changed."
+        )));
+    }
+    let new_name = format!("LSA • {existing_key} • {}", state.topic);
+    update_chat_key(chat_id, state, &new_name, existing_key)?;
+    Ok(Applied::changed(format!(
+        "Chat already has Jira key {existing_key}; its jira.issue label was repaired."
+    )))
+}
+
 fn apply_key<F>(chat_id: &str, correct: bool, resolve_new: F) -> Result<Applied, KeyError>
 where
     F: FnOnce() -> Result<ResolvedKey, KeyError>,
 {
-    // Stop early when the row can never concern this command. Everything that
-    // can change while Jira is read is decided from the second read below.
+    // Stop early when the row can never concern this command. A chat that
+    // already has a visible key and no --correct has nothing slow to re-read.
     let first = match read_chat_state(chat_id)? {
         Ok(state) => state,
         Err(message) => return Ok(Applied::unchanged(message)),
     };
-    let mut resolve_new = Some(resolve_new);
-    let (state, resolved) = if first.existing_key.is_some() && !correct {
-        // An existing visible key needs no Jira read unless the second read
-        // shows it disappeared. Repair or refusal is decided from that read.
-        let mut state = match read_chat_state(chat_id)? {
-            Ok(state) => state,
-            Err(message) => return Ok(Applied::unchanged(message)),
-        };
-        if state.existing_key.is_none() {
-            let resolved = (resolve_new
-                .take()
-                .expect("resolve closure is still available"))()?;
-            state = match read_chat_state(chat_id)? {
-                Ok(state) => state,
-                Err(message) => return Ok(Applied::unchanged(message)),
-            };
-            (state, Some(resolved))
-        } else {
-            (state, None)
-        }
-    } else {
-        // Jira is the slow part; resolve before re-reading the chat.
-        let resolved = (resolve_new
-            .take()
-            .expect("resolve closure is still available"))()?;
-        let state = match read_chat_state(chat_id)? {
-            Ok(state) => state,
-            Err(message) => return Ok(Applied::unchanged(message)),
-        };
-        (state, Some(resolved))
-    };
-
-    if let Some(existing_key) = state.existing_key.clone()
+    if let Some(existing_key) = first.existing_key.as_deref()
         && !correct
     {
-        if state.label_key.as_deref() == Some(existing_key.as_str()) {
-            return Ok(Applied::unchanged(format!(
-                "Chat already has Jira key {existing_key}; no chat key changed."
-            )));
-        }
-        let new_name = format!("LSA • {existing_key} • {}", state.topic);
-        update_chat_key(chat_id, &state, &new_name, &existing_key)?;
-        return Ok(Applied::changed(format!(
-            "Chat already has Jira key {existing_key}; its jira.issue label was repaired."
-        )));
+        return keep_existing_key(chat_id, &first, existing_key);
     }
-    let resolved = resolved.expect("a key to set is resolved before the second read");
+    // Jira is the slow part; resolve before re-reading the chat. Everything
+    // that could change while it was read is decided from the second read.
+    let resolved = resolve_new()?;
+    let state = match read_chat_state(chat_id)? {
+        Ok(state) => state,
+        Err(message) => return Ok(Applied::unchanged(message)),
+    };
+    if let Some(existing_key) = state.existing_key.as_deref()
+        && !correct
+    {
+        return keep_existing_key(chat_id, &state, existing_key);
+    }
     if TrackerKey::parse(&resolved.key).is_err() {
         return Err(KeyError::Failed(
             "Jira returned a key that is not canonical.".to_owned(),
@@ -424,7 +411,7 @@ fn update_chat_key(
 ) -> Result<(), KeyError> {
     let label_arg = format!("{JIRA_ISSUE_LABEL}={key}");
     // Paseo has no conditional update, so a few milliseconds remain between the
-    // second read and this write where another writer can still change the chat.
+    // last read and this write where another writer can still change the chat.
     run_paseo(&[
         "agent", "update", chat_id, "--name", new_name, "--label", &label_arg, "--json",
     ])

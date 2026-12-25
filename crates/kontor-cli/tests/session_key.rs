@@ -461,6 +461,12 @@ fn keeps_an_existing_key_without_correct_and_reports_it() {
     assert_eq!(fixture.row(CHAT_ID)["name"], keyed);
     assert_eq!(fixture.row(CHAT_ID)["labels"]["jira.issue"], "EXM-10");
     assert!(fixture.update_calls().is_empty());
+    let calls = fixture.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0]["args"],
+        json!(["ls", "-g", "--label", "role=LSA", "--json"])
+    );
     assert!(server.requests().is_empty(), "{:?}", server.requests());
 }
 
@@ -1041,6 +1047,17 @@ fn the_visible_name_decides_the_existing_key_not_the_label() {
         ])
     );
     assert_eq!(server.requests().len(), requests_before);
+    let calls = fixture.calls();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(
+        calls[0]["args"],
+        json!(["ls", "-g", "--label", "role=LSA", "--json"])
+    );
+    assert_eq!(calls[1]["args"][0], "agent");
+    assert_eq!(
+        calls[2]["args"],
+        json!(["ls", "-g", "--label", "role=LSA", "--json"])
+    );
     assert_eq!(fixture.row(CHAT_ID)["name"], keyed);
     assert_eq!(fixture.row(CHAT_ID)["labels"]["jira.issue"], "EXM-10");
 
@@ -1058,6 +1075,12 @@ fn the_visible_name_decides_the_existing_key_not_the_label() {
     assert_eq!(output.status.code(), Some(0), "{text}");
     assert!(text.contains("already"), "{text}");
     assert!(fixture.update_calls().is_empty());
+    let calls = fixture.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0]["args"],
+        json!(["ls", "-g", "--label", "role=LSA", "--json"])
+    );
     assert_eq!(server.requests().len(), requests_before);
     assert_eq!(fixture.row(CHAT_ID)["name"], keyed);
 
