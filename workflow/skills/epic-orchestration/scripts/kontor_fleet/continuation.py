@@ -911,11 +911,6 @@ try {
             page.window.nextSeq!==page.window.maxSeq+1) return null;
       } else if (!page.window || page.window.minSeq!==0 || page.window.maxSeq!==0 ||
                  page.window.nextSeq!==1) return null;
-      if (page.entries.some(e=>{
-          const i=e.item;
-          return i?.messageId===messageId || i?.clientMessageId===messageId ||
-            i?.callId==="paseo-agent-message:"+messageId;
-        })) return null;
       const inbox=await client.listAgentQueue(id,{timeout:5000});
       if (!inbox || inbox.held!==false || !Array.isArray(inbox.items) || inbox.items.length)
         return null;

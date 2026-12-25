@@ -124,7 +124,7 @@ export function createHostClient(){
       const countFile="mutate-reads";
       const count=fs.existsSync(countFile)?Number(fs.readFileSync(countFile,"utf8")):0;
       fs.writeFileSync(countFile,String(count+1));
-      if (count+1===2) {
+      if (count+1===(hook.at??2)) {
         const page=doc.pages?.[id] ?? doc.page;
         const change=hook.change;
         if (page.agent) Object.assign(page.agent,change);
@@ -219,6 +219,10 @@ class World:
         self.cli = cli
         self.cwd = cwd
         self.lead = LEAD
+        self.grant = GRANT
+        self.empty_logs_once: str | None = None
+        self.dirty_after_inspect = False
+        self.dirty_before_checkout = False
         self.agents: dict[str, dict] = {}
         self.parents: dict[str, dict] = {
             LEAD: self.parent(LEAD, "lead-session"),
@@ -477,6 +481,9 @@ class World:
             return done({}, 1)
         if args[0] == "status":
             return subprocess.CompletedProcess(args, 1, "", "")
+        if args[0] in ("project", "workspace") and self.dirty_before_checkout:
+            self.dirty_before_checkout = False
+            (self.cwd / "checkout-race.txt").write_text("changed\n")
         if args[0] == "project":
             if args[1] == "ls":
                 return done([dict(name=PROJECT_NAME, projectId="p")])
@@ -532,12 +539,18 @@ class World:
             agent = self.agents.get(args[1])
             if agent is None:
                 return done({"status": 404}, 1)
+            if self.dirty_after_inspect:
+                self.dirty_after_inspect = False
+                self.dirty_before_checkout = True
             return done(self.info(agent))
         if args[0] == "logs":
             self.process_requests()
             agent = self.agents.get(args[1])
             if agent is None:
                 return done({"status": 404}, 1)
+            if self.empty_logs_once == args[1]:
+                self.empty_logs_once = None
+                return done({})
             tail = 1000
             if "--tail" in args:
                 tail = int(args[args.index("--tail") + 1])
@@ -1047,6 +1060,14 @@ class World:
         agent["archivedAt"] = "2026-01-01T00:00:00.000Z"
         self.write()
 
+    def delete_worker(self, identity: str) -> None:
+        self.agents.pop(identity, None)
+        self.write()
+
+    def arm_checkout_change(self) -> None:
+        self.dirty_after_inspect = True
+        self.write()
+
     def finish_turn(self, identity: str, text: str) -> None:
         agent = self.agents[identity]
         self.add_entry(
@@ -1284,7 +1305,7 @@ class LeadCorrections(unittest.TestCase):
             excluded,
             lambda *_: None,
             supervise=True,
-            watch_grant=lambda *_: GRANT,
+            watch_grant=lambda *_: self.world.grant,
         )
 
     def record(self, goal: str, outcome: str = "verified") -> dict:
@@ -1546,11 +1567,15 @@ class LeadCorrections(unittest.TestCase):
     def test_correction_opencode_usage_limit_moves_worker_once_in_same_chat(self):
         self.chain_correction("chain-opencode", "opencode", "claude")
 
-    def arm_ready_mutation(self, worker: str, change: dict, *, apply: bool = True):
+    def arm_ready_mutation(
+        self, worker: str, change: dict, *, apply: bool = True, at: int = 2
+    ):
         count = self.cli / "mutate-reads"
         if count.exists():
             count.unlink()
-        self.world.mutate_ready_read = dict(id=worker, change=change, apply=apply)
+        self.world.mutate_ready_read = dict(
+            id=worker, change=change, apply=apply, at=at
+        )
         self.world.write()
 
     def finish_correction(self, goal: str, worker: str) -> None:
@@ -1578,7 +1603,13 @@ class LeadCorrections(unittest.TestCase):
             [message["kind"] for message in messages],
             ["ready", "order", "ready", "order"],
         )
-        self.assertEqual(messages[2]["message_id"], saved)
+        self.assertNotEqual(messages[2]["message_id"], saved)
+        fix_orders = [
+            message
+            for message in messages
+            if message["kind"] == "order" and message["text"].startswith(FIX_BRIEF)
+        ]
+        self.assertEqual(len(fix_orders), 1)
         self.assertEqual(len(self.world.agents), 1)
         self.finish_correction("fix-crash", worker)
 
@@ -1590,7 +1621,11 @@ class LeadCorrections(unittest.TestCase):
         )
         self.define_goal("fix-change", "DEV", BINDING_BUILD, FIX_BRIEF)
         before = len(self.world.requests())
-        with self.assertRaisesRegex(ValueError, "^" + WORKER_BUSY.replace(".", r"\.") + "$"):
+        with self.assertRaisesRegex(
+            ValueError,
+            "^The worker changed just before the message; nothing was sent\\. "
+            "Run the command again\\.$",
+        ):
             self.deliver("fix-change")
         self.assertEqual(len(self.world.requests()), before)
         self.assertEqual(self.state("fix-change")["phase"], "placing")
@@ -1624,7 +1659,11 @@ class LeadCorrections(unittest.TestCase):
         )
         self.define_goal("fix-background", "DEV", BINDING_BUILD, FIX_BRIEF)
         before = len(self.world.requests())
-        with self.assertRaisesRegex(ValueError, "^" + WORKER_BUSY.replace(".", r"\.") + "$"):
+        with self.assertRaisesRegex(
+            ValueError,
+            "^The worker changed just before the message; nothing was sent\\. "
+            "Run the command again\\.$",
+        ):
             self.deliver("fix-background")
         self.assertEqual(len(self.world.requests()), before)
         self.assertEqual(self.state("fix-background")["phase"], "placing")
@@ -1666,6 +1705,7 @@ class LeadCorrections(unittest.TestCase):
                 self.deliver("fix-answer")
         state = self.state("fix-answer")
         self.assertEqual(state["phase"], "placing")
+        old_ready = state["attempts"][-1]["correction"]["message_id"]
         self.assertEqual(
             [message["kind"] for message in self.world.agents[worker]["messages"]],
             ["ready", "order", "ready"],
@@ -1673,17 +1713,34 @@ class LeadCorrections(unittest.TestCase):
         self.assertIsNotNone(self.world.agents[worker]["pending_ready_turn"])
         self.assertEqual(len(self.world.requests()), before + 1)
         self.world.answer_ready = True
-        self.world.answer_on_wait = True
         self.world.write()
         self.assertEqual(self.deliver("fix-answer")["status"], "accepted")
         messages = self.world.agents[worker]["messages"]
         self.assertEqual(
             [message["kind"] for message in messages],
-            ["ready", "order", "ready", "order"],
+            ["ready", "order", "ready", "ready", "order"],
         )
-        self.assertEqual(len([m for m in messages if m["kind"] == "ready"]), 2)
-        self.assertEqual(len([m for m in messages if m["kind"] == "order"]), 2)
-        self.assertEqual(len(self.world.requests()), before + 2)
+        fix_ready = [
+            message
+            for message in messages
+            if message["kind"] == "ready"
+            and message["text"].startswith(FIX_BRIEF.splitlines()[0])
+        ]
+        self.assertEqual(len(fix_ready), 2)
+        self.assertEqual(len({message["message_id"] for message in fix_ready}), 2)
+        self.assertNotEqual(fix_ready[1]["message_id"], old_ready)
+        self.assertEqual(
+            len(
+                [
+                    message
+                    for message in messages
+                    if message["kind"] == "order"
+                    and message["text"].startswith(FIX_BRIEF)
+                ]
+            ),
+            1,
+        )
+        self.assertEqual(len(self.world.requests()), before + 3)
         self.assertEqual(len(self.world.agents), 1)
         self.finish_correction("fix-answer", worker)
 
@@ -1843,7 +1900,11 @@ class LeadCorrections(unittest.TestCase):
         self.arm_ready_mutation(worker, dict(status="running"), apply=False)
         self.define_goal("fix-bridge", "DEV", BINDING_BUILD, FIX_BRIEF)
         before = len(self.world.requests())
-        with self.assertRaisesRegex(ValueError, "changed before the readiness message"):
+        with self.assertRaisesRegex(
+            ValueError,
+            "^The worker changed just before the message; nothing was sent\\. "
+            "Run the command again\\.$",
+        ):
             self.deliver("fix-bridge")
         self.assertEqual(len(self.world.requests()), before)
         self.assertEqual(
@@ -1853,6 +1914,335 @@ class LeadCorrections(unittest.TestCase):
         self.assertEqual(self.state("fix-bridge")["phase"], "placing")
         self.world.mutate_ready_read = None
         self.world.write()
+        self.assertEqual(self.deliver("fix-bridge")["status"], "accepted")
+        messages = self.world.agents[worker]["messages"]
+        self.assertEqual(
+            [m["kind"] for m in messages],
+            ["ready", "order", "ready", "order"],
+        )
+        self.assertEqual(
+            len(
+                [
+                    m
+                    for m in messages
+                    if m["kind"] == "order" and m["text"].startswith(FIX_BRIEF)
+                ]
+            ),
+            1,
+        )
+        self.assertEqual(len(self.world.agents), 1)
+        self.finish_correction("fix-bridge", worker)
+
+    def test_correction_crash_after_ready_waits_while_busy_then_resends_readiness(self):
+        worker = self.prepare_build("build-after-ready")
+        self.define_goal("fix-after-ready", "DEV", BINDING_BUILD, FIX_BRIEF)
+        before = len(self.world.requests())
+        real = d._send_ready
+
+        def send_and_die(*args, **kwargs):
+            result = real(*args, **kwargs)
+            self.world.process_requests()
+            raise RuntimeError("process died after READY")
+
+        with patch.object(d, "_send_ready", side_effect=send_and_die):
+            with self.assertRaisesRegex(RuntimeError, "process died after READY"):
+                self.deliver("fix-after-ready")
+        state = self.state("fix-after-ready")
+        self.assertEqual(state["phase"], "placing")
+        first_ready = state["attempts"][-1]["correction"]["message_id"]
+        self.assertEqual(
+            [m["kind"] for m in self.world.agents[worker]["messages"]],
+            ["ready", "order", "ready"],
+        )
+        self.assertEqual(len(self.world.requests()), before + 1)
+        self.world.agents[worker]["status"] = "running"
+        self.world.agents[worker]["activeTurn"] = dict(turnId="still-working")
+        self.world.write()
+        with self.assertRaisesRegex(ValueError, "^" + WORKER_BUSY.replace(".", r"\.") + "$"):
+            self.deliver("fix-after-ready")
+        self.assertEqual(len(self.world.requests()), before + 1)
+        self.world.agents[worker]["status"] = "idle"
+        self.world.agents[worker]["activeTurn"] = None
+        self.world.write()
+        self.assertEqual(self.deliver("fix-after-ready")["status"], "accepted")
+        messages = self.world.agents[worker]["messages"]
+        self.assertEqual(
+            [m["kind"] for m in messages],
+            ["ready", "order", "ready", "ready", "order"],
+        )
+        fix_ready = [
+            m
+            for m in messages
+            if m["kind"] == "ready"
+            and m["text"].startswith(FIX_BRIEF.splitlines()[0])
+        ]
+        self.assertEqual(len(fix_ready), 2)
+        self.assertNotEqual(fix_ready[1]["message_id"], first_ready)
+        self.assertEqual(
+            len(
+                [
+                    m
+                    for m in messages
+                    if m["kind"] == "order" and m["text"].startswith(FIX_BRIEF)
+                ]
+            ),
+            1,
+        )
+        self.assertEqual(len(self.world.requests()), before + 3)
+        self.assertEqual(len(self.world.agents), 1)
+        self.finish_correction("fix-after-ready", worker)
+
+    def test_correction_states_give_their_own_text_not_archive(self):
+        worker = self.prepare_build("build-states")
+        permission = (
+            "This worker waits for an answer to a permission request. "
+            "Answer it and run the command again."
+        )
+        for case, expected in (
+            ("permission", permission),
+            ("initializing", WORKER_BUSY),
+            ("waiting", WORKER_BUSY),
+        ):
+            with self.subTest(case=case):
+                goal = f"fix-{case}"
+                self.define_goal(goal, "DEV", BINDING_BUILD, FIX_BRIEF)
+                if case == "permission":
+                    self.world.agents[worker]["pendingPermissions"] = [
+                        dict(id="permission-1", toolName="bash")
+                    ]
+                elif case == "initializing":
+                    self.world.agents[worker]["status"] = "initializing"
+                else:
+                    self.world.agents[worker]["status"] = "idle"
+                    self.world.agents[worker]["waitingOn"] = 1
+                self.world.write()
+                before_requests = len(self.world.requests())
+                before_messages = len(self.world.agents[worker]["messages"])
+                with self.assertRaises(ValueError) as caught:
+                    self.deliver(goal)
+                self.assertEqual(str(caught.exception), expected)
+                self.assertNotIn("Archive this worker", str(caught.exception))
+                self.assertEqual(len(self.world.requests()), before_requests)
+                self.assertEqual(
+                    len(self.world.agents[worker]["messages"]), before_messages
+                )
+                self.assertEqual(len(self.world.agents), 1)
+                self.world.agents[worker]["pendingPermissions"] = []
+                self.world.agents[worker]["status"] = "idle"
+                self.world.agents[worker]["waitingOn"] = 0
+                self.world.write()
+                self.assertEqual(self.deliver(goal)["status"], "accepted")
+                messages = self.world.agents[worker]["messages"][before_messages:]
+                self.assertEqual([m["kind"] for m in messages], ["ready", "order"])
+                self.assertEqual(len(self.world.agents), 1)
+                self.assertEqual(self.state(goal)["attempts"][-1]["agent_id"], worker)
+                self.finish_correction(goal, worker)
+        with self.subTest(case="empty logs"):
+            goal = "fix-empty-logs"
+            self.define_goal(goal, "DEV", BINDING_BUILD, FIX_BRIEF)
+            before_messages = len(self.world.agents[worker]["messages"])
+            with patch.object(d, "_send_ready", side_effect=RuntimeError("stopped")):
+                with self.assertRaisesRegex(RuntimeError, "stopped"):
+                    self.deliver(goal)
+            self.assertEqual(self.state(goal)["phase"], "placing")
+            self.world.empty_logs_once = worker
+            self.world.write()
+            with self.assertRaises(ValueError) as caught:
+                self.deliver(goal)
+            self.assertIn("Missing correlated timeline.", str(caught.exception))
+            self.assertNotIn("Archive this worker", str(caught.exception))
+            self.assertEqual(len(self.world.agents), 1)
+            self.assertEqual(self.deliver(goal)["status"], "accepted")
+            messages = self.world.agents[worker]["messages"][before_messages:]
+            self.assertEqual([m["kind"] for m in messages], ["ready", "ready", "order"])
+            self.assertEqual(len(self.world.agents), 1)
+            self.assertEqual(self.state(goal)["attempts"][-1]["agent_id"], worker)
+            self.finish_correction(goal, worker)
+
+    def test_archived_worker_after_stopped_correction_starts_fresh_worker(self):
+        worker = self.prepare_build("build-archived")
+        self.define_goal("fix-archived", "DEV", BINDING_BUILD, FIX_BRIEF)
+        before = len(self.world.requests())
+        with patch.object(d, "_send_ready", side_effect=RuntimeError("stopped")):
+            with self.assertRaisesRegex(RuntimeError, "stopped"):
+                self.deliver("fix-archived")
+        self.world.archive_worker(worker)
+        self.assertEqual(self.deliver("fix-archived")["status"], "accepted")
+        self.assertEqual(len(self.world.agents), 2)
+        fresh = next(identity for identity in self.world.agents if identity != worker)
+        self.assertTrue(self.world.agents[worker]["archivedAt"])
+        self.assertEqual(
+            [m["kind"] for m in self.world.agents[worker]["messages"]],
+            ["ready", "order"],
+        )
+        self.assertEqual(
+            [m["kind"] for m in self.world.agents[fresh]["messages"]],
+            ["ready", "order"],
+        )
+        self.assertEqual(self.state("fix-archived")["attempts"][-1]["agent_id"], fresh)
+        self.assertEqual(len(self.world.requests()), before + 1)
+        self.finish_correction("fix-archived", fresh)
+
+    def test_deleted_worker_after_stopped_correction_starts_fresh_worker(self):
+        worker = self.prepare_build("build-deleted")
+        self.define_goal("fix-deleted", "DEV", BINDING_BUILD, FIX_BRIEF)
+        before = len(self.world.requests())
+        with patch.object(d, "_send_ready", side_effect=RuntimeError("stopped")):
+            with self.assertRaisesRegex(RuntimeError, "stopped"):
+                self.deliver("fix-deleted")
+        self.world.delete_worker(worker)
+        self.assertEqual(self.deliver("fix-deleted")["status"], "accepted")
+        self.assertEqual(len(self.world.agents), 1)
+        fresh = next(iter(self.world.agents))
+        self.assertNotEqual(fresh, worker)
+        self.assertEqual(
+            [m["kind"] for m in self.world.agents[fresh]["messages"]],
+            ["ready", "order"],
+        )
+        self.assertEqual(self.state("fix-deleted")["attempts"][-1]["agent_id"], fresh)
+        self.assertEqual(len(self.world.requests()), before + 1)
+        self.finish_correction("fix-deleted", fresh)
+
+    def test_living_worker_missing_from_list_never_starts_a_second_worker(self):
+        worker = self.prepare_build("build-hidden")
+        self.define_goal("fix-hidden", "DEV", BINDING_BUILD, FIX_BRIEF)
+        before = len(self.world.requests())
+        with patch.object(d, "_send_ready", side_effect=RuntimeError("stopped")):
+            with self.assertRaisesRegex(RuntimeError, "stopped"):
+                self.deliver("fix-hidden")
+        self.world.agents[worker]["workspaceId"] = "other"
+        self.world.write()
+        with self.assertRaisesRegex(
+            ValueError,
+            "^Paseo does not list this worker now, but it is not archived\\. "
+            "Run the command again\\.$",
+        ):
+            self.deliver("fix-hidden")
+        self.assertEqual(len(self.world.requests()), before)
+        self.assertEqual(len(self.world.agents), 1)
+        self.assertEqual(
+            [m["kind"] for m in self.world.agents[worker]["messages"]],
+            ["ready", "order"],
+        )
+        self.world.agents[worker]["workspaceId"] = "w"
+        self.world.write()
+        self.assertEqual(self.deliver("fix-hidden")["status"], "accepted")
+        self.assertEqual(len(self.world.agents), 1)
+        self.assertEqual(self.state("fix-hidden")["attempts"][-1]["agent_id"], worker)
+        self.assertEqual(
+            [m["kind"] for m in self.world.agents[worker]["messages"]],
+            ["ready", "order", "ready", "order"],
+        )
+        self.finish_correction("fix-hidden", worker)
+
+    def test_checkout_changed_inside_last_check_keeps_its_error_and_recovers(self):
+        worker = self.prepare_build("build-checkout")
+        self.world.arm_checkout_change()
+        self.define_goal("fix-checkout", "DEV", BINDING_BUILD, FIX_BRIEF)
+        before = len(self.world.requests())
+        with self.assertRaisesRegex(ValueError, "^Checkout changed\\. Preserve work\\.$"):
+            self.deliver("fix-checkout")
+        self.assertEqual(len(self.world.requests()), before)
+        self.assertEqual(self.state("fix-checkout")["phase"], "placing")
+        self.assertEqual(
+            [m["kind"] for m in self.world.agents[worker]["messages"]],
+            ["ready", "order"],
+        )
+        self.assertNotIn("Archive this worker", str(self.state("fix-checkout")))
+        (self.cwd / "checkout-race.txt").unlink()
+        self.assertEqual(self.deliver("fix-checkout")["status"], "accepted")
+        self.assertEqual(len(self.world.agents), 1)
+        self.assertEqual(self.state("fix-checkout")["attempts"][-1]["agent_id"], worker)
+        messages = self.world.agents[worker]["messages"]
+        self.assertEqual(
+            [m["kind"] for m in messages],
+            ["ready", "order", "ready", "order"],
+        )
+        self.assertEqual(
+            len(
+                [
+                    m
+                    for m in messages
+                    if m["kind"] == "order" and m["text"].startswith(FIX_BRIEF)
+                ]
+            ),
+            1,
+        )
+        self.finish_correction("fix-checkout", worker)
+
+    def test_order_held_back_after_sending_leaves_one_order_after_retry(self):
+        worker = self.prepare_build("build-held")
+        self.define_goal("fix-held", "DEV", BINDING_BUILD, FIX_BRIEF)
+        self.arm_ready_mutation(worker, dict(status="running"), at=5)
+        before = len(self.world.requests())
+        with self.assertRaisesRegex(ValueError, "Seat no longer ready"):
+            self.deliver("fix-held")
+        state = self.state("fix-held")
+        self.assertEqual(state["phase"], "placing")
+        self.assertIn("unissued", state["attempts"][-1])
+        self.assertEqual(len(self.world.requests()), before + 1)
+        self.assertEqual(
+            [m["kind"] for m in self.world.agents[worker]["messages"]],
+            ["ready", "order", "ready"],
+        )
+        self.world.mutate_ready_read = None
+        self.world.process_requests()
+        self.world.agents[worker]["status"] = "idle"
+        self.world.agents[worker]["activeTurn"] = None
+        self.world.write()
+        self.assertEqual(self.deliver("fix-held")["status"], "accepted")
+        self.assertEqual(len(self.world.agents), 1)
+        self.assertEqual(self.state("fix-held")["attempts"][-1]["agent_id"], worker)
+        messages = self.world.agents[worker]["messages"]
+        self.assertEqual(
+            [m["kind"] for m in messages],
+            ["ready", "order", "ready", "ready", "order"],
+        )
+        self.assertEqual(
+            len(
+                [
+                    m
+                    for m in messages
+                    if m["kind"] == "order" and m["text"].startswith(FIX_BRIEF)
+                ]
+            ),
+            1,
+        )
+        self.assertEqual(len(self.world.requests()), before + 3)
+        self.finish_correction("fix-held", worker)
+
+    def test_new_watcher_grant_between_tries_gives_clear_text(self):
+        worker = self.prepare_build("build-grant")
+        self.define_goal("fix-grant", "DEV", BINDING_BUILD, FIX_BRIEF)
+        before = len(self.world.requests())
+        with patch.object(d, "_send_ready", side_effect=RuntimeError("stopped")):
+            with self.assertRaisesRegex(RuntimeError, "stopped"):
+                self.deliver("fix-grant")
+        self.assertEqual(self.state("fix-grant")["phase"], "placing")
+        self.world.grant = "synthetic-watch-grant-2"
+        self.world.write()
+        with self.assertRaisesRegex(
+            ValueError,
+            "^The watcher authorization changed\\. Record this job as failed "
+            "and dispatch a new goal\\.$",
+        ):
+            self.deliver("fix-grant")
+        self.assertEqual(len(self.world.requests()), before)
+        self.assertEqual(len(self.world.agents), 1)
+        self.assertTrue(self.record("fix-grant", outcome="failed")["recorded"])
+        self.define_goal("fix-after-grant", "DEV", BINDING_BUILD, FIX_BRIEF)
+        self.assertEqual(self.deliver("fix-after-grant")["status"], "accepted")
+        self.assertEqual(len(self.world.agents), 1)
+        self.assertEqual(
+            self.state("fix-after-grant")["attempts"][-1]["agent_id"], worker
+        )
+        fix_orders = [
+            m
+            for m in self.world.agents[worker]["messages"]
+            if m["kind"] == "order" and m["text"].startswith(FIX_BRIEF)
+        ]
+        self.assertEqual(len(fix_orders), 1)
+        self.finish_correction("fix-after-grant", worker)
 
     def test_refuses_correction_when_the_worker_is_busy(self):
         worker = self.prepare_build()
@@ -1978,38 +2368,37 @@ class LeadCorrections(unittest.TestCase):
         self.assertEqual(len(self.world.requests()), before)
         self.assertEqual(len(self.world.agents), 1)
 
-    def test_lost_readiness_answer_never_sends_a_second_readiness_message(self):
+    def test_lost_readiness_answer_starts_over_with_one_order(self):
         worker = self.prepare_build()
         self.world.answer_ready = False
         self.world.write()
         self.define_goal("fix-lost-ready", "DEV", BINDING_BUILD, FIX_BRIEF)
+        before = len(self.world.requests())
         with self.assertRaisesRegex(ValueError, "Placement is not settled"):
             self.deliver("fix-lost-ready")
-        ready_messages = [
-            message
-            for message in self.world.agents[worker]["messages"]
-            if message["kind"] == "ready"
-        ]
-        self.assertEqual(len(ready_messages), 2)
-        self.assertEqual(len(self.world.requests()), 2)
+        self.assertEqual(len(self.world.requests()), before + 1)
         with self.assertRaisesRegex(ValueError, "Placement is not settled"):
             self.deliver("fix-lost-ready")
-        self.assertEqual(len(self.world.requests()), 2)
-        self.world.say_ready(worker)
+        self.assertEqual(len(self.world.requests()), before + 2)
+        self.world.answer_ready = True
+        self.world.write()
         self.assertEqual(self.deliver("fix-lost-ready")["status"], "accepted")
-        ready_messages = [
+        messages = self.world.agents[worker]["messages"]
+        fix_ready = [
             message
-            for message in self.world.agents[worker]["messages"]
+            for message in messages
             if message["kind"] == "ready"
+            and message["text"].startswith(FIX_BRIEF.splitlines()[0])
         ]
-        order_messages = [
+        self.assertEqual(len(fix_ready), 3)
+        self.assertEqual(len({m["message_id"] for m in fix_ready}), 3)
+        fix_orders = [
             message
-            for message in self.world.agents[worker]["messages"]
-            if message["kind"] == "order"
+            for message in messages
+            if message["kind"] == "order" and message["text"].startswith(FIX_BRIEF)
         ]
-        self.assertEqual(len(ready_messages), 2)
-        self.assertEqual(len(order_messages), 2)
-        self.assertEqual(len(self.world.requests()), 3)
+        self.assertEqual(len(fix_orders), 1)
+        self.assertEqual(len(self.world.requests()), before + 4)
 
     def test_lost_order_acknowledgement_never_sends_a_second_order(self):
         worker = self.prepare_build()
