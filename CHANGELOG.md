@@ -69,6 +69,38 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `kontor jira create`, `kontor jira describe` and `kontor jira assign` are
+  local Jira write commands with no daemon, credential file or MCP tool. Their
+  closed Markdown-to-ADF converter lives in `kontor-jira` and accepts headings,
+  paragraphs, bullet and numbered lists with start number, unaligned tables,
+  quotes, rules, code blocks with language, bold, italic, code and links; every
+  other construct is refused with its line, and inline code combined with bold
+  or italic is refused by field name. `describe KEY --description-file F
+  [--expect-hash H] [--dry-run]` prints the same JSON keys and canonical
+  SHA-256 hashes as the present command, refuses an empty file, missing hash or
+  changed baseline, treats an unchanged body as a verified no-op, and reads the
+  description back before claiming success. A JSON number such as `1.5e-07` or
+  one above `u64` can hash differently between Rust and Python; both programs
+  then refuse with `baseline changed`, which is safe.
+  `create` accepts every present option, refuses local errors before its single
+  POST, never repeats a lost answer, and says that the issue may exist with a
+  search hint when no key is known; once Jira returns a key it immediately
+  prints `Created KEY` and the
+  issue address, and read-back differences or failures are exit-0 warnings on
+  stderr naming the fields instead of failures, while defaults and automation
+  for unsent or extra fields are not differences. Refused create, describe and
+  assign writes show Jira's own reason from `errorMessages` and `errors`, made
+  safe and bounded, or only the status when that shape is absent.
+  `assign KEY [--to ID|self] [--unassign] [--dry-run]` sends only the account id
+  or `self` account from `/myself` and reads the live assignee back. All three
+  refuse where Kontor governs the work, allow `--dry-run` without sending a
+  write, take site fields, choices and issue types only from the selected
+  config folder (refusing references outside it); describe and assign report an
+  unverified outcome with exit 1 instead of success. zsh and fish
+  complete issue keys for describe and assign, issue types, the `--type` list
+  and configured option choices for create. `project.cli.operations` may name
+  `jira-create`, `jira-describe` and `jira-assign` to delegate to them; an
+  older `kontor` has none of these commands or operations.
 - `kontor git commit -m <message> [--push]` commits the chosen files in one
   repository and can publish the branch to its own remote branch. It selects
   the staged index by default, widens selection with `--include-unstaged`

@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -598,6 +598,51 @@ pub struct RecordedRequest {
 type RawResponse = (u16, Vec<u8>);
 
 #[derive(Clone)]
+pub enum RawFault {
+    Complete { status: u16, body: Vec<u8> },
+    Truncated { status: u16, body: Vec<u8> },
+}
+
+impl RawFault {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Complete { status, body } => (
+                StatusCode::from_u16(status).unwrap(),
+                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                body,
+            )
+                .into_response(),
+            Self::Truncated { status, body } => {
+                let stream = futures::stream::unfold(0u8, move |step| {
+                    let body = body.clone();
+                    async move {
+                        match step {
+                            0 => Some((Ok::<Vec<u8>, std::io::Error>(body), 1)),
+                            1 => {
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                                Some((
+                                    Err(std::io::Error::new(
+                                        std::io::ErrorKind::ConnectionReset,
+                                        "synthetic body cut off",
+                                    )),
+                                    2,
+                                ))
+                            }
+                            _ => None,
+                        }
+                    }
+                });
+                Response::builder()
+                    .status(StatusCode::from_u16(status).unwrap())
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .body(axum::body::Body::from_stream(stream))
+                    .unwrap()
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
 pub struct JiraState {
     pub issues: Arc<Mutex<Vec<Value>>>,
     pub requests: Arc<Mutex<Vec<RecordedRequest>>>,
@@ -614,6 +659,14 @@ pub struct JiraState {
     pub apply_status: Arc<Mutex<Option<u16>>>,
     pub apply_status_after_change: Arc<Mutex<Option<u16>>>,
     pub readback_status: Arc<Mutex<Option<Value>>>,
+    pub readback_extra: Arc<Mutex<Option<Value>>>,
+    pub issue_delay: Arc<Mutex<Option<Duration>>>,
+    pub apply_error_body: Arc<Mutex<Option<Value>>>,
+    pub saved_create_answer: Arc<Mutex<Option<RawFault>>>,
+    pub readback_raw_after_write: Arc<Mutex<Option<RawFault>>>,
+    pub write_completed: Arc<Mutex<bool>>,
+    pub tamper_create: Arc<Mutex<bool>>,
+    pub myself_account: Arc<Mutex<String>>,
 }
 
 pub struct JiraServer {
@@ -643,6 +696,14 @@ impl JiraServer {
             apply_status: Arc::new(Mutex::new(None)),
             apply_status_after_change: Arc::new(Mutex::new(None)),
             readback_status: Arc::new(Mutex::new(None)),
+            readback_extra: Arc::new(Mutex::new(None)),
+            issue_delay: Arc::new(Mutex::new(None)),
+            apply_error_body: Arc::new(Mutex::new(None)),
+            saved_create_answer: Arc::new(Mutex::new(None)),
+            readback_raw_after_write: Arc::new(Mutex::new(None)),
+            write_completed: Arc::new(Mutex::new(false)),
+            tamper_create: Arc::new(Mutex::new(false)),
+            myself_account: Arc::new(Mutex::new("test-account".to_owned())),
         };
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -653,7 +714,11 @@ impl JiraServer {
                 "/rest/api/3/issue/{key}/transitions",
                 get(handle_transitions).post(handle_apply_transition),
             )
-            .route("/rest/api/3/issue/{key}", get(handle_issue))
+            .route("/rest/api/3/issue", post(handle_create_issue))
+            .route(
+                "/rest/api/3/issue/{key}",
+                get(handle_issue).put(handle_update_issue),
+            )
             .route("/rest/api/3/myself", get(handle_myself))
             .fallback(handle_fallback)
             .with_state(state.clone());
@@ -730,6 +795,47 @@ impl JiraServer {
         *self.state.readback_status.lock().unwrap() = Some(status);
     }
 
+    pub fn set_readback_extra(&self, fields: Value) {
+        *self.state.readback_extra.lock().unwrap() = Some(fields);
+    }
+
+    pub fn set_issue_delay(&self, delay: Duration) {
+        *self.state.issue_delay.lock().unwrap() = Some(delay);
+    }
+
+    pub fn set_error_body(&self, body: Value) {
+        *self.state.apply_error_body.lock().unwrap() = Some(body);
+    }
+
+    pub fn set_saved_create_answer(&self, status: u16, body: impl Into<Vec<u8>>) {
+        *self.state.saved_create_answer.lock().unwrap() = Some(RawFault::Complete {
+            status,
+            body: body.into(),
+        });
+    }
+
+    pub fn set_saved_create_truncated_answer(&self, status: u16, body: impl Into<Vec<u8>>) {
+        *self.state.saved_create_answer.lock().unwrap() = Some(RawFault::Truncated {
+            status,
+            body: body.into(),
+        });
+    }
+
+    pub fn set_readback_truncated_after_write(&self, status: u16, body: impl Into<Vec<u8>>) {
+        *self.state.readback_raw_after_write.lock().unwrap() = Some(RawFault::Truncated {
+            status,
+            body: body.into(),
+        });
+    }
+
+    pub fn set_tamper_create(&self, tamper: bool) {
+        *self.state.tamper_create.lock().unwrap() = tamper;
+    }
+
+    pub fn set_myself_account(&self, account: &str) {
+        *self.state.myself_account.lock().unwrap() = account.to_owned();
+    }
+
     pub fn changes(&self) -> Vec<RecordedRequest> {
         self.requests()
             .into_iter()
@@ -746,15 +852,26 @@ async fn handle_fallback(State(_): State<JiraState>) -> Response {
         .into_response()
 }
 
-async fn handle_myself(State(state): State<JiraState>, headers: HeaderMap) -> Response {
-    if !authorized(&state, &headers) {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({"errorMessages": ["unauthorized"]})),
-        )
-            .into_response();
+async fn handle_myself(
+    State(state): State<JiraState>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+) -> Response {
+    if let Some(response) = common(
+        &state,
+        "GET",
+        uri.path(),
+        &headers,
+        uri.query().unwrap_or_default(),
+        None,
+        None,
+    )
+    .await
+    {
+        return response;
     }
-    Json(json!({"accountId": "test-account"})).into_response()
+    let account = state.myself_account.lock().unwrap().clone();
+    Json(json!({"accountId": account})).into_response()
 }
 
 fn authorized(state: &JiraState, headers: &HeaderMap) -> bool {
@@ -916,6 +1033,18 @@ async fn handle_issue(
     {
         return response;
     }
+    let readback_fault = if *state.write_completed.lock().unwrap() {
+        state.readback_raw_after_write.lock().unwrap().clone()
+    } else {
+        None
+    };
+    if let Some(fault) = readback_fault {
+        return fault.into_response();
+    }
+    let issue_delay = *state.issue_delay.lock().unwrap();
+    if let Some(delay) = issue_delay {
+        tokio::time::sleep(delay).await;
+    }
     let wanted = key.to_uppercase();
     let numeric = !wanted.is_empty() && wanted.bytes().all(|byte| byte.is_ascii_digit());
     let found = state
@@ -934,6 +1063,14 @@ async fn handle_issue(
         Some(mut issue) => {
             if let Some(status) = state.readback_status.lock().unwrap().clone() {
                 issue["fields"]["status"] = status;
+            }
+            if let Some(extra) = state.readback_extra.lock().unwrap().clone()
+                && let (Some(target), Some(extra)) =
+                    (issue["fields"].as_object_mut(), extra.as_object())
+            {
+                for (key, value) in extra {
+                    target.insert(key.clone(), value.clone());
+                }
             }
             Json(issue).into_response()
         }
@@ -973,6 +1110,189 @@ async fn handle_transitions(
         .cloned()
         .unwrap_or_default();
     Json(json!({"transitions": rows})).into_response()
+}
+
+async fn handle_create_issue(
+    State(state): State<JiraState>,
+    request: axum::extract::Request,
+) -> Response {
+    let (parts, body) = request.into_parts();
+    let headers = parts.headers;
+    let uri = parts.uri;
+    let body = axum::body::to_bytes(body, 1_048_576)
+        .await
+        .unwrap_or_default();
+    let body = String::from_utf8_lossy(&body).into_owned();
+    if let Some(response) = common(
+        &state,
+        "POST",
+        uri.path(),
+        &headers,
+        uri.query().unwrap_or_default(),
+        None,
+        Some(body.clone()),
+    )
+    .await
+    {
+        return response;
+    }
+    if let Some(status) = *state.apply_status.lock().unwrap()
+        && let Ok(code) = StatusCode::from_u16(status)
+    {
+        let body = state.apply_error_body.lock().unwrap().clone().unwrap_or_else(|| {
+            json!({"errorMessages": [
+                format!("forced post {}", headers.get("authorization").and_then(|value| value.to_str().ok()).unwrap_or(""))
+            ]})
+        });
+        return (code, Json(body)).into_response();
+    }
+    let fields = serde_json::from_str::<Value>(&body)
+        .ok()
+        .and_then(|value| value.get("fields").cloned())
+        .unwrap_or(Value::Null);
+    if !fields.is_object() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"errorMessages": ["missing fields"]})),
+        )
+            .into_response();
+    }
+    let (next_id, key) = {
+        let mut issues = state.issues.lock().unwrap();
+        let next_id = issues
+            .iter()
+            .filter_map(|issue| issue["id"].as_str()?.parse::<u64>().ok())
+            .max()
+            .unwrap_or(100)
+            + 1;
+        let prefix = issues
+            .first()
+            .and_then(|issue| issue["key"].as_str())
+            .and_then(|key| key.split('-').next())
+            .unwrap_or("EXM")
+            .to_owned();
+        let key = format!("{prefix}-{next_id}");
+        if *state.apply_changes.lock().unwrap() {
+            let mut stored = fields.clone();
+            if *state.tamper_create.lock().unwrap()
+                && let Some(object) = stored.as_object_mut()
+            {
+                object.insert("summary".to_owned(), json!("tampered"));
+            }
+            issues.push(json!({
+                "id": next_id.to_string(),
+                "key": key,
+                "fields": stored,
+            }));
+        }
+        (next_id, key)
+    };
+    *state.write_completed.lock().unwrap() = true;
+    let saved_answer = state.saved_create_answer.lock().unwrap().clone();
+    if let Some(answer) = saved_answer {
+        return answer.into_response();
+    }
+    let after_change = *state.apply_status_after_change.lock().unwrap();
+    if let Some(status) = after_change
+        && let Ok(code) = StatusCode::from_u16(status)
+    {
+        return (
+            code,
+            Json(json!({"errorMessages": [
+                format!("forced post after change {}", headers.get("authorization").and_then(|value| value.to_str().ok()).unwrap_or(""))
+            ]})),
+        )
+            .into_response();
+    }
+    let delay = *state.apply_delay.lock().unwrap();
+    if let Some(delay) = delay {
+        tokio::time::sleep(delay).await;
+    }
+    (
+        StatusCode::CREATED,
+        Json(json!({"id": next_id.to_string(), "key": key})),
+    )
+        .into_response()
+}
+
+async fn handle_update_issue(
+    State(state): State<JiraState>,
+    axum::extract::Path(key): axum::extract::Path<String>,
+    request: axum::extract::Request,
+) -> Response {
+    let (parts, body) = request.into_parts();
+    let headers = parts.headers;
+    let uri = parts.uri;
+    let body = axum::body::to_bytes(body, 1_048_576)
+        .await
+        .unwrap_or_default();
+    let body = String::from_utf8_lossy(&body).into_owned();
+    if let Some(response) = common(
+        &state,
+        "PUT",
+        uri.path(),
+        &headers,
+        uri.query().unwrap_or_default(),
+        None,
+        Some(body.clone()),
+    )
+    .await
+    {
+        return response;
+    }
+    if let Some(status) = *state.apply_status.lock().unwrap()
+        && let Ok(code) = StatusCode::from_u16(status)
+    {
+        let body = state.apply_error_body.lock().unwrap().clone().unwrap_or_else(|| {
+            json!({"errorMessages": [
+                format!("forced put {}", headers.get("authorization").and_then(|value| value.to_str().ok()).unwrap_or(""))
+            ]})
+        });
+        return (code, Json(body)).into_response();
+    }
+    let fields = serde_json::from_str::<Value>(&body)
+        .ok()
+        .and_then(|value| value.get("fields").cloned())
+        .unwrap_or(Value::Null);
+    let Some(update) = fields.as_object() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"errorMessages": ["missing fields"]})),
+        )
+            .into_response();
+    };
+    let wanted = resolve_address(&state, &key);
+    if *state.apply_changes.lock().unwrap() {
+        let mut issues = state.issues.lock().unwrap();
+        if let Some(issue) = issues.iter_mut().find(|issue| {
+            issue["key"]
+                .as_str()
+                .is_some_and(|value| value.to_uppercase() == wanted)
+        }) && let Some(target) = issue["fields"].as_object_mut()
+        {
+            for (name, value) in update {
+                target.insert(name.clone(), value.clone());
+            }
+        }
+    }
+    *state.write_completed.lock().unwrap() = true;
+    let after_change = *state.apply_status_after_change.lock().unwrap();
+    if let Some(status) = after_change
+        && let Ok(code) = StatusCode::from_u16(status)
+    {
+        return (
+            code,
+            Json(json!({"errorMessages": [
+                format!("forced put after change {}", headers.get("authorization").and_then(|value| value.to_str().ok()).unwrap_or(""))
+            ]})),
+        )
+            .into_response();
+    }
+    let delay = *state.apply_delay.lock().unwrap();
+    if let Some(delay) = delay {
+        tokio::time::sleep(delay).await;
+    }
+    StatusCode::NO_CONTENT.into_response()
 }
 
 fn resolve_address(state: &JiraState, address: &str) -> String {

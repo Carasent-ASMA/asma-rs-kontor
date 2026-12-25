@@ -1,10 +1,16 @@
 //! `kontor jira`: human-facing Jira commands with no daemon, tool or route.
 
+mod assign;
 pub(crate) mod client;
+mod common;
 mod completion;
 pub(crate) mod config;
+mod create;
+mod create_fields;
+mod describe;
 mod picker;
 mod search;
+mod site;
 mod status;
 mod time;
 mod transition;
@@ -28,6 +34,25 @@ pub(crate) fn issue_candidates(current: &OsStr) -> Vec<CompletionCandidate> {
 
 pub(crate) fn transition_candidates(current: &OsStr) -> Vec<CompletionCandidate> {
     completion::transition_candidates(current)
+}
+
+pub(crate) fn create_type_candidates(current: &OsStr) -> Vec<CompletionCandidate> {
+    create::type_candidates(current)
+}
+
+pub(crate) fn create_issue_type_candidates(current: &OsStr) -> Vec<CompletionCandidate> {
+    create::issue_type_candidates(current)
+}
+
+pub(crate) fn create_option_candidates(
+    field: &'static str,
+    current: &OsStr,
+) -> Vec<CompletionCandidate> {
+    create::option_candidates(field, current)
+}
+
+pub(crate) fn create_ticket_types() -> &'static [&'static str] {
+    create::TICKET_TYPES
 }
 
 pub(crate) fn transition_candidates_for(
@@ -87,6 +112,63 @@ pub(crate) fn run(matches: &ArgMatches) -> ExitClass {
             transition::run(transition::TransitionOptions {
                 key,
                 to,
+                dry_run: sub.get_flag("dry_run"),
+                config_dir: option(sub, "config_dir"),
+            })
+        }
+        "describe" => {
+            let Some(key) = option(sub, "key") else {
+                output::note("jira describe needs a KEY");
+                return ExitClass::Local;
+            };
+            let Some(description_file) = option(sub, "description_file") else {
+                output::note("jira describe needs --description-file");
+                return ExitClass::Local;
+            };
+            describe::run(describe::DescribeOptions {
+                key,
+                description_file,
+                expect_hash: option(sub, "expect_hash"),
+                dry_run: sub.get_flag("dry_run"),
+                config_dir: option(sub, "config_dir"),
+            })
+        }
+        "assign" => {
+            let Some(key) = option(sub, "key") else {
+                output::note("jira assign needs a KEY");
+                return ExitClass::Local;
+            };
+            assign::run(assign::AssignOptions {
+                key,
+                to: option(sub, "to").unwrap_or_else(|| "self".to_owned()),
+                unassign: sub.get_flag("unassign"),
+                dry_run: sub.get_flag("dry_run"),
+                config_dir: option(sub, "config_dir"),
+            })
+        }
+        "create" => {
+            let Some(summary) = option(sub, "summary") else {
+                output::note("jira create needs --summary");
+                return ExitClass::Local;
+            };
+            create::run(create::CreateOptions {
+                summary,
+                ticket_type: option(sub, "type"),
+                issue_type: option(sub, "issue_type"),
+                description: option(sub, "description"),
+                description_file: option(sub, "description_file"),
+                parent: option(sub, "parent"),
+                labels: sub
+                    .get_many::<String>("labels")
+                    .map(|values| values.cloned().collect())
+                    .unwrap_or_default(),
+                acceptance_criteria_file: option(sub, "acceptance_criteria_file"),
+                repro_steps_file: option(sub, "repro_steps_file"),
+                product: option(sub, "product"),
+                service: option(sub, "service"),
+                severity: option(sub, "severity"),
+                assignee: option(sub, "assignee").unwrap_or_else(|| "self".to_owned()),
+                no_assignee: sub.get_flag("no_assignee"),
                 dry_run: sub.get_flag("dry_run"),
                 config_dir: option(sub, "config_dir"),
             })
