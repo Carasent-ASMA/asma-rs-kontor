@@ -172,6 +172,58 @@ fn add_failure_and_interrupt_roll_back_folder_and_branch() {
     );
     assert!(!slow_fixture.root.join(".worktrees").exists());
     assert_eq!(branch(&slow_module), "master");
+
+    // Ctrl+C while the early Git worktree list read is waiting.
+    let list_fixture = layout_fixture(ModuleLayout::InFolder, &["shared/25"], &server.url);
+    let list_module = list_fixture.module("shared/25");
+    let list_marker = list_fixture.temp.path().join("list-started");
+    let list_wrapper = install_wrapper(
+        &list_fixture,
+        r#"
+if cmd == "worktree" and "list" in args:
+    open(os.environ["KONTOR_TEST_MARK"], "w").write("list")
+    time.sleep(10)
+"#,
+    );
+    let list_stdout = list_fixture.temp.path().join("list-int.out");
+    let list_stderr = list_fixture.temp.path().join("list-int.err");
+    let mut list_command = list_fixture.command(&list_module);
+    list_fixture.with_jira(&mut list_command, &server.url);
+    list_command
+        .env("PATH", path_with_wrapper(&list_wrapper))
+        .env("KONTOR_TEST_MARK", &list_marker)
+        .arg("worktree")
+        .args(["add", "EXM-101", "--mod", "shared/25"])
+        .arg("--config-dir")
+        .arg(&list_fixture.config)
+        .arg("--project-root")
+        .arg(&list_fixture.root);
+    let mut list_child = spawn_with_files(list_command, &list_stdout, &list_stderr);
+    let deadline = std::time::Instant::now() + START_LIMIT;
+    while !list_marker.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(list_marker.exists(), "worktree list read never started");
+    send_int(list_child.id());
+    let started = std::time::Instant::now();
+    let status_code = loop {
+        if let Some(status) = list_child.try_wait().unwrap() {
+            break status.code();
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "process did not stop"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let list_err = fs::read_to_string(&list_stderr).unwrap();
+    assert_eq!(status_code, Some(130), "{list_err}");
+    assert!(
+        list_err.contains("Worktree creation interrupted"),
+        "{list_err}"
+    );
+    assert!(!list_fixture.root.join(".worktrees").exists());
+    assert_eq!(branch(&list_module), "master");
 }
 
 #[test]

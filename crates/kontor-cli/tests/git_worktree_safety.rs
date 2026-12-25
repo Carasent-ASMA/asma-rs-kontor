@@ -454,3 +454,74 @@ fn untrusted_issue_module_and_catalog_values_never_escape() {
         "keep\n"
     );
 }
+
+#[test]
+fn remove_refuses_detached_worktree_with_empty_or_expired_reflog() {
+    let fixture = Fixture::new(&["shared/25"]);
+    let module = fixture.module("shared/25");
+    let target = fixture
+        .root
+        .canonicalize()
+        .unwrap()
+        .join(".worktrees/exm-430/25");
+    fs::create_dir_all(target.parent().unwrap()).unwrap();
+    git(
+        &module,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            target.to_str().unwrap(),
+            "-b",
+            "case/exm-430",
+            "HEAD",
+        ],
+    );
+    fs::write(target.join("kept.txt"), "kept\n").unwrap();
+    git(&target, &["add", "kept.txt"]);
+    git(&target, &["commit", "-qm", "keep"]);
+    let kept = head(&target);
+    fs::write(target.join("dangling.txt"), "dangling\n").unwrap();
+    git(&target, &["add", "dangling.txt"]);
+    git(&target, &["commit", "-qm", "dangling"]);
+    git(&target, &["reset", "--hard", "-q", &kept]);
+    git(&target, &["switch", "--detach", "-q", "HEAD"]);
+    git(
+        &target,
+        &[
+            "reflog",
+            "expire",
+            "--expire=now",
+            "--expire-unreachable=now",
+            "--all",
+        ],
+    );
+    let reflog = git_try(&target, &["reflog", "show", "--format=%H", "HEAD"]);
+    assert!(
+        String::from_utf8_lossy(&reflog.stdout).trim().is_empty(),
+        "test setup did not expire the worktree HEAD reflog"
+    );
+    for extra in [None, Some("--force"), Some("--dry-run")] {
+        let mut args = vec!["remove", "EXM-430", "--mod", "shared/25"];
+        if let Some(extra) = extra {
+            args.push(extra);
+        }
+        let output = wt(&fixture, &module, &args);
+        let text = combined(&output);
+        assert_eq!(output.status.code(), Some(1), "{extra:?}: {text}");
+        assert!(
+            text.contains("the detached HEAD reflog is empty or expired"),
+            "{extra:?}: {text}"
+        );
+        assert!(
+            text.contains("nothing is removed; commit to a branch or check by hand."),
+            "{extra:?}: {text}"
+        );
+        assert!(target.is_dir(), "{extra:?}: {text}");
+        assert_eq!(
+            fs::read_to_string(target.join("kept.txt")).unwrap(),
+            "kept\n",
+            "{extra:?}: {text}"
+        );
+    }
+}

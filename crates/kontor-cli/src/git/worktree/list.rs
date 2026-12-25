@@ -130,6 +130,10 @@ pub(super) fn run_list(matches: &ArgMatches) -> ExitClass {
             continue;
         }
         let Some(records) = list_records(&canonical, verbose) else {
+            if process::interrupted() {
+                error("Worktree listing interrupted");
+                return ExitClass::Code(130);
+            }
             continue;
         };
         for record in records {

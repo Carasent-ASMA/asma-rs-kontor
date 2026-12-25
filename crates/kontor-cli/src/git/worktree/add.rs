@@ -159,17 +159,18 @@ pub(super) fn run(matches: &ArgMatches) -> ExitClass {
         error("project.forge.base_branch is missing");
         return ExitClass::Local;
     };
-    let source = match base::fetch_base_commit(&canonical, &base_branch, dry_run, verbose) {
-        Ok(commit) => commit,
-        Err(FetchFailure::Interrupted) => {
-            error("Worktree creation interrupted");
-            return ExitClass::Code(130);
-        }
-        Err(FetchFailure::Message(problem)) => {
-            error(problem);
-            return ExitClass::Unexpected;
-        }
-    };
+    let source =
+        match base::fetch_base_commit(&canonical, &base_branch, dry_run, verbose, "worktree") {
+            Ok(commit) => commit,
+            Err(FetchFailure::Interrupted) => {
+                error("Worktree creation interrupted");
+                return ExitClass::Code(130);
+            }
+            Err(FetchFailure::Message(problem)) => {
+                error(problem);
+                return ExitClass::Unexpected;
+            }
+        };
     if process::interrupted() {
         error("Worktree creation interrupted");
         return ExitClass::Code(130);

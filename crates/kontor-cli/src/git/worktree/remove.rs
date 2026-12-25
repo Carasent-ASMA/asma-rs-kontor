@@ -110,6 +110,10 @@ pub(super) fn run_remove(matches: &ArgMatches) -> ExitClass {
         return ExitClass::Unexpected;
     }
     let Some(records) = list_records(&canonical, verbose) else {
+        if process::interrupted() {
+            error("Worktree removal interrupted");
+            return ExitClass::Code(130);
+        }
         error(format!(
             "Refusing to remove {}: cannot read Git worktree list.",
             target.display()
@@ -162,11 +166,18 @@ pub(super) fn run_remove(matches: &ArgMatches) -> ExitClass {
     }
     let publication = collect_worktree_publication(&target, true);
     if let Some(problem) = publication.probe_error {
-        error(format!(
-            "Refusing to remove {}: cannot confirm publication safety ({}).",
-            target.display(),
-            problem
-        ));
+        if problem == "cannot read target HEAD reflog" && record.branch.is_none() {
+            error(format!(
+                "Refusing to remove {}: the detached HEAD reflog is empty or expired, so commits that exist only there cannot be checked; nothing is removed; commit to a branch or check by hand.",
+                target.display()
+            ));
+        } else {
+            error(format!(
+                "Refusing to remove {}: cannot confirm publication safety ({}).",
+                target.display(),
+                problem
+            ));
+        }
         return ExitClass::Unexpected;
     }
     let unpublished = !publication.unpushed.is_empty() || !publication.dangling.is_empty();
