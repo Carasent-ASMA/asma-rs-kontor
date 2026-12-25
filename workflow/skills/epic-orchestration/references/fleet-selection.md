@@ -140,7 +140,9 @@ reviews retain their original procedures.
 Send a correction with `fleet dispatch` to the same worker: new goal ID,
 current commit, the findings in the brief. First record the result of the
 job that holds the workspace. Use a chat message only for a hint while the
-job is open. A new goal does not reset a rejection counter.
+job is open. A new goal does not reset a rejection counter. A closed worker
+that cannot take the correction (another lead, another route or no usable
+job record) does not block a new goal: a fresh worker starts.
 
 After a stop before the order is sent, run the same command again. The
 correction starts over with a new readiness message, so the worker may

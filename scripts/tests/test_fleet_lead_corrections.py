@@ -104,6 +104,21 @@ SELECTOR = """schema_version: 1
 fleet: orchestration/fleet.yml
 project: {key: SYN, fleet: orchestration/fleet.yml, resource_roots: {a: example/a}}
 """
+REAL_LS_FIELDS = frozenset(
+    (
+        "id", "shortId", "name", "provider", "thinking", "status", "cwd",
+        "created", "createdAt", "updatedAt", "lastUserMessageAt", "archivedAt",
+        "backgroundWork", "waitingOn", "background", "labels", "workspaceId",
+    )
+)
+REAL_INSPECT_FIELDS = frozenset(
+    (
+        "Id", "Name", "Provider", "Model", "Thinking", "Status", "Archived",
+        "ArchivedAt", "Mode", "Cwd", "CreatedAt", "UpdatedAt", "LastUsage",
+        "Capabilities", "AvailableModes", "PendingPermissions", "Worktree",
+        "ParentAgentId",
+    )
+)
 
 # The bridge's host client is the only SDK surface used here. State lives in
 # page.json; requests are appended so Python can project the worker's answer.
@@ -307,6 +322,7 @@ class World:
             backgroundWork=dict(runningCount=0),
             runtimeInfo=dict(sessionId=session, provider=provider, model=model),
             persistence=dict(sessionId=session, provider=provider),
+            createdAt="2026-01-01T00:00:00.000Z",
             updatedAt="2026-01-01T00:00:00.000Z",
             entries=[],
             messages=[],
@@ -384,8 +400,9 @@ class World:
 
     def page(self, agent: dict, limit: int = 1000) -> dict:
         entries = deepcopy(agent["entries"][-limit:])
+        history = agent["entries"]
         window = dict(
-            minSeq=entries[0]["seqStart"] if entries else 0,
+            minSeq=history[0]["seqStart"] if history else 0,
             maxSeq=entries[-1]["seqEnd"] if entries else 0,
             nextSeq=(entries[-1]["seqEnd"] if entries else 0) + 1,
         )
@@ -402,7 +419,7 @@ class World:
             reset=False,
             gap=False,
             staleCursor=False,
-            hasOlder=len(agent["entries"]) > limit,
+            hasOlder=len(history) > limit,
             hasNewer=False,
             window=window,
         )
@@ -434,34 +451,61 @@ class World:
         return dict(
             Id=agent["id"],
             Name=agent["title"],
-            Cwd=agent["cwd"],
-            Archived=bool(agent["archivedAt"]),
-            ParentAgentId=agent["parentAgentId"],
-            PendingPermissions=deepcopy(agent["pendingPermissions"]),
-            Status=agent["status"],
-            Mode=agent["mode"],
-            Thinking=agent["effort"],
-            Model=agent["model"],
             Provider=agent["provider"],
+            Model=agent["model"],
+            Thinking=agent.get("effort") or "auto",
+            Status=agent["status"],
+            Archived=bool(agent["archivedAt"]),
+            ArchivedAt=agent.get("archivedAt"),
+            Mode=agent["mode"],
+            Cwd=agent["cwd"],
+            CreatedAt=agent.get("createdAt", "2026-01-01T00:00:00.000Z"),
+            UpdatedAt=agent["updatedAt"],
+            LastUsage=None,
+            Capabilities=None,
+            AvailableModes=None,
+            PendingPermissions=[
+                dict(
+                    id=permission.get("id", ""),
+                    tool=permission.get("tool")
+                    or permission.get("toolName")
+                    or "unknown",
+                )
+                for permission in agent["pendingPermissions"]
+            ],
+            Worktree=agent.get("worktree"),
+            ParentAgentId=agent["parentAgentId"],
         )
 
     def seat(self, agent: dict) -> dict:
         row = dict(
             id=agent["id"],
-            workspaceId=agent["workspaceId"],
-            labels=deepcopy(agent["labels"]),
+            shortId=agent["id"][:7],
+            name=agent["title"],
+            provider=agent["provider"] + "/" + agent["model"],
+            thinking=agent.get("effort") or "auto",
             status=agent["status"],
+            cwd=agent["cwd"],
+            created="just now",
+            createdAt=agent.get("createdAt", "2026-01-01T00:00:00.000Z"),
+            updatedAt=agent["updatedAt"],
+            lastUserMessageAt=agent.get("lastUserMessageAt"),
+            archivedAt=agent.get("archivedAt"),
             waitingOn=agent["waitingOn"],
-            backgroundWork=deepcopy(agent["backgroundWork"]),
+            background=agent.get("background", False),
+            labels=deepcopy(agent["labels"]),
+            workspaceId=agent.get("workspaceId"),
         )
-        for key in (
-            "attentionReason",
-            "lastError",
-            "providerUnavailable",
-            "archivedAt",
-        ):
-            if agent.get(key) not in (None, False):
-                row[key] = agent[key]
+        work = agent.get("backgroundWork")
+        active = (
+            isinstance(work, dict)
+            and any(
+                type(work.get(key)) is int and work[key] > 0
+                for key in ("runningCount", "count")
+            )
+        ) or (isinstance(work, list) and bool(work))
+        if active:
+            row["backgroundWork"] = deepcopy(work)
         return row
 
     def run_cli(self, command, **kwargs):
@@ -1337,6 +1381,105 @@ class LeadCorrections(unittest.TestCase):
             self.assertTrue(self.record(goal)["recorded"])
         return worker
 
+    def test_fake_paseo_ls_and_inspect_fields_match_real_rows(self):
+        worker = self.world.add_extra_worker("DEV")
+        agent = self.world.agents[worker]
+        self.assertEqual(
+            set(self.world.seat(agent)), REAL_LS_FIELDS - {"backgroundWork"}
+        )
+        self.assertEqual(set(self.world.info(agent)), REAL_INSPECT_FIELDS)
+        agent["backgroundWork"] = dict(count=1, runningCount=1)
+        self.assertEqual(set(self.world.seat(agent)), REAL_LS_FIELDS)
+
+    def test_correction_to_closed_worker_with_cleared_attention(self):
+        worker = self.prepare_build("build-cleared")
+        self.world.close_worker(worker)
+        self.world.agents[worker]["attentionReason"] = None
+        self.world.write()
+        self.define_goal("fix-cleared", "DEV", BINDING_BUILD, FIX_BRIEF)
+        self.assertEqual(self.deliver("fix-cleared")["status"], "accepted")
+        self.assertEqual(len(self.world.agents), 1)
+        self.assertEqual(self.state("fix-cleared")["attempts"][-1]["agent_id"], worker)
+        self.assertEqual(
+            [m["kind"] for m in self.world.agents[worker]["messages"]],
+            ["ready", "order", "ready", "order"],
+        )
+        self.finish_correction("fix-cleared", worker)
+
+    def build_as(self, goal: str, owner: str) -> str:
+        self.define_goal(goal, "DEV", BINDING_BUILD, BUILD_BRIEF)
+        with patch.dict(os.environ, {"PASEO_AGENT_ID": owner}):
+            self.assertEqual(self.deliver(goal)["status"], "accepted")
+        worker = next(iter(self.world.agents))
+        self.world.commit_file(f"{goal}.txt", "built\n")
+        self.world.finish_turn(worker, "Built one change.")
+        self.assertTrue(self.record(goal)["recorded"])
+        return worker
+
+    def assert_fresh_build(self, goal: str, old: tuple[str, ...]) -> str:
+        before = {
+            identity: len(self.world.agents[identity]["messages"]) for identity in old
+        }
+        self.define_goal(goal, "DEV", BINDING_BUILD, BUILD_BRIEF)
+        self.assertEqual(self.deliver(goal)["status"], "accepted")
+        fresh = next(
+            identity for identity in self.world.agents if identity not in old
+        )
+        self.assertEqual(len(self.world.agents), len(old) + 1)
+        self.assertEqual(self.state(goal)["attempts"][-1]["agent_id"], fresh)
+        self.assertEqual(
+            [m["kind"] for m in self.world.agents[fresh]["messages"]],
+            ["ready", "order"],
+        )
+        for identity in old:
+            self.assertEqual(len(self.world.agents[identity]["messages"]), before[identity])
+        return fresh
+
+    def test_first_order_with_closed_worker_from_another_lead_starts_fresh(self):
+        worker = self.build_as("build-foreign", LEAD_OTHER)
+        self.world.close_worker(worker)
+        self.assert_fresh_build("build-first", (worker,))
+
+    def test_first_order_with_closed_worker_on_another_route_starts_fresh(self):
+        worker = self.prepare_build("build-route")
+        self.world.close_worker(worker)
+        self.world.account_override = "acct-red2"
+        self.world.write()
+        self.assert_fresh_build("build-route-next", (worker,))
+        self.assertEqual(
+            self.state("build-route-next")["attempts"][-1]["account"], "acct-red2"
+        )
+
+    def test_first_order_with_closed_worker_without_a_job_record_starts_fresh(self):
+        worker = self.world.add_extra_worker("DEV")
+        self.world.close_worker(worker)
+        self.world.write()
+        self.assert_fresh_build("build-no-record", (worker,))
+
+    def test_first_order_with_closed_worker_after_inconclusive_result_starts_fresh(self):
+        worker = self.prepare_build("build-inconclusive", record=False)
+        self.assertTrue(
+            self.record("build-inconclusive", outcome="inconclusive")["recorded"]
+        )
+        self.world.close_worker(worker)
+        self.assert_fresh_build("build-after-inconclusive", (worker,))
+
+    def test_first_order_with_two_closed_workers_uses_newest_job(self):
+        older = self.prepare_build("build-older")
+        self.world.close_worker(older)
+        self.world.account_override = "acct-red2"
+        self.world.write()
+        self.define_goal("build-newer", "DEV", BINDING_BUILD, BUILD_BRIEF)
+        self.assertEqual(self.deliver("build-newer")["status"], "accepted")
+        newer = next(identity for identity in self.world.agents if identity != older)
+        self.world.commit_file("build-newer.txt", "built\n")
+        self.world.finish_turn(newer, "Built one change.")
+        self.assertTrue(self.record("build-newer")["recorded"])
+        self.world.close_worker(newer)
+        self.world.account_override = None
+        self.world.write()
+        self.assert_fresh_build("build-first", (older, newer))
+
     def test_replay_build_checker_rejection_and_closed_worker_correction(self):
         build = "build-1"
         check = "check-1"
@@ -1526,7 +1669,10 @@ class LeadCorrections(unittest.TestCase):
         worker = self.prepare_build("build-long")
         self.world.fill_entries(worker, 1500 - len(self.world.agents[worker]["entries"]))
         self.assertEqual(len(self.world.agents[worker]["entries"]), 1500)
-        self.assertTrue(self.world.page(self.world.agents[worker])["hasOlder"])
+        page = self.world.page(self.world.agents[worker])
+        self.assertTrue(page["hasOlder"])
+        self.assertEqual(page["window"]["minSeq"], 1)
+        self.assertLess(page["window"]["minSeq"], page["entries"][0]["seqStart"])
         self.define_goal("fix-long", "DEV", BINDING_BUILD, FIX_BRIEF)
         self.assertEqual(self.deliver("fix-long")["status"], "accepted")
         self.assertEqual(len(self.world.agents), 1)

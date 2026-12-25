@@ -577,14 +577,20 @@ def _never_sent(state: dict) -> bool:
 def _settled(project, state, seat, pin, owner, goal):
     """The worker's newest job is settled and matches this lead and route."""
     with guidance._history(project, wait=False) as db:
-        rows = db.execute(
-            """SELECT goal, body FROM dispatch
-               WHERE goal != ?
-                 AND json_extract(body,'$.slot')=?
-                 AND json_extract(body,'$.attempts[#-1].agent_id')=?
-               ORDER BY rowid DESC""",
-            (goal, state["slot"], seat["id"]),
-        ).fetchall()
+        rows = (
+            db.execute(
+                """SELECT goal, body FROM dispatch
+                   WHERE goal != ?
+                     AND json_extract(body,'$.slot')=?
+                     AND json_extract(body,'$.attempts[#-1].agent_id')=?
+                   ORDER BY rowid DESC""",
+                (goal, state["slot"], seat["id"]),
+            ).fetchall()
+            if db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='dispatch'"
+            ).fetchone()
+            else []
+        )
         for previous_goal, body in rows:
             previous = direct._mapping(json.loads(body, object_pairs_hook=direct._unique))
             result = db.execute(
@@ -699,6 +705,42 @@ def _send_ready(place, attempt, check, owner, release):
     return continuation._native(attempt, operation, reserve=lambda: release)
 
 
+def _newest_closed(project, place: dict, seats: list[dict]) -> dict:
+    """Return the closed seat holding the newest job in this workspace."""
+    if len(seats) == 1 or not project:
+        return seats[0]
+    slot = guidance._hash([place["project_id"], place["workspace_id"]])
+    try:
+        path = guidance._state_file(project, create=False)
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
+            rows = (
+                db.execute(
+                    "SELECT body FROM dispatch WHERE json_extract(body,'$.slot')=? "
+                    "ORDER BY rowid DESC",
+                    (slot,),
+                ).fetchall()
+                if db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='dispatch'"
+                ).fetchone()
+                else []
+            )
+    except (OSError, sqlite3.Error, ValueError):
+        return seats[0]
+    by_id = {seat.get("id"): seat for seat in seats}
+    for (body,) in rows:
+        try:
+            state = direct._mapping(json.loads(body, object_pairs_hook=direct._unique))
+        except (TypeError, ValueError):
+            continue
+        attempts = state.get("attempts")
+        if not isinstance(attempts, list) or not attempts or not isinstance(attempts[-1], dict):
+            continue
+        agent = attempts[-1].get("agent_id")
+        if agent in by_id:
+            return by_id[agent]
+    return seats[0]
+
+
 def _vacant(
     place: dict,
     role: str,
@@ -709,8 +751,14 @@ def _vacant(
     allow_reuse=False,
     allow_correction=False,
     known=None,
+    project: str | None = None,
 ) -> dict | None:
+    duplicate = (
+        "This workspace has more than one worker with this role. "
+        "Archive those you no longer need and run the command again."
+    )
     candidate = None
+    correction = []
     seats = _rows("ls", "-g", "--background")
     if known:
         matches = [seat for seat in seats if seat.get("id") == known]
@@ -725,25 +773,7 @@ def _vacant(
         labels = direct._mapping(seat.get("labels"))
         status = seat.get("status")
         if allow_correction and labels.get("role") == role:
-            require(
-                candidate is None,
-                "This workspace has more than one worker with this role. "
-                "Archive those you no longer need and run the command again.",
-            )
-            candidate = seat
-            require(not _working(seat), _WORKER_BUSY)
-            if ready and seat.get("id") == ready and status == expected:
-                continue
-            finished = status == "closed" and (
-                seat.get("attentionReason") == "finished"
-                and seat.get("waitingOn") == 0
-            )
-            require(
-                (status == "idle" or finished)
-                and not seat.get("lastError")
-                and not seat.get("providerUnavailable"),
-                _WORKER_FRESH,
-            )
+            correction.append(seat)
             continue
         if ready and seat.get("id") == ready and status == expected:
             continue
@@ -759,6 +789,30 @@ def _vacant(
             labels.get("role") != role and status == "idle",
             "An existing seat needs reuse or reconciliation.",
         )
+    if correction:
+        active = [seat for seat in correction if seat.get("status") != "closed"]
+        if active:
+            require(len(correction) == 1, duplicate)
+            selected = active[0]
+            require(not _working(selected), _WORKER_BUSY)
+            if not (
+                ready and selected.get("id") == ready
+                and selected.get("status") == expected
+            ):
+                require(selected.get("status") == "idle", _WORKER_FRESH)
+        else:
+            matched = [
+                seat for seat in correction
+                if ready and seat.get("id") == ready and seat.get("status") == expected
+            ]
+            require(len(matched) <= 1, duplicate)
+            selected = matched[0] if matched else _newest_closed(project, place, correction)
+            require(not _working(selected), _WORKER_BUSY)
+            require(
+                type(selected.get("waitingOn")) is int and selected["waitingOn"] == 0,
+                _WORKER_FRESH,
+            )
+        candidate = selected
     return candidate
 
 
@@ -1741,6 +1795,7 @@ def _supervise(
                     ready=attempt["agent_id"],
                     expected=info["Status"],
                     allow_correction="correction" in attempt,
+                    project=project,
                 )
                 latest, events = _inspect(place, attempt, labels, title, owner)
                 require(
@@ -2754,6 +2809,7 @@ def _dispatch(
                     role,
                     {a["agent_id"] for a in attempts if a is not attempt_value},
                     allow_correction=True,
+                    project=project,
                 )
                 require(
                     candidate is not None
@@ -2784,6 +2840,7 @@ def _dispatch(
             pass
 
     correction_worker = None
+    correction_retry = False
     while True:
         failed = tuple(a["account"] for a in attempts if a.get("refusal_id"))
         placing = state.get("phase") in (None, "capacity")
@@ -2799,6 +2856,7 @@ def _dispatch(
                     "and dispatch a new goal."
                 )
             correction_worker = attempts[-1].get("agent_id")
+            correction_retry = True
             attempts.clear()
             state["phase"] = None
             placing = True
@@ -2822,8 +2880,11 @@ def _dispatch(
                     and state.get("watch_intent") == guidance._hash(watch) and eligible()
                 ),
                 allow_correction=allow_correction,
+                project=project,
             )
-            if correction_worker and seat is None:
+            if correction_worker and (
+                seat is None or seat.get("id") != correction_worker
+            ):
                 listed = _rows("ls", "-a", "-g", "--background")
                 matches = [row for row in listed if row.get("id") == correction_worker]
                 require(
@@ -2832,6 +2893,7 @@ def _dispatch(
                     "starts. Run the command again. If the worker was deleted, record "
                     "this job as failed and dispatch a new goal.",
                 )
+                seat = None
             correction_worker = None
         else:
             attempt = _effective(state)
@@ -2946,39 +3008,50 @@ def _dispatch(
                 attempt["parent_probe"] = True
             if seat:
                 if allow_correction:
-                    _settled(project, state, seat, pin, owner, goal)
-                    current = direct._mapping(_paseo("inspect", seat["id"]))
-                    require(
-                        current.get("Status") == seat.get("status"),
-                        "The worker changed. Run the command again.",
-                    )
-                    require(
-                        current.get("PendingPermissions") == [],
-                        "This worker waits for an answer to a permission request. "
-                        "Answer it and run the command again.",
-                    )
-                    require(
-                        current.get("Id") == seat["id"]
-                        and current.get("Archived") is False
-                        and current.get("ParentAgentId") == owner
-                        and current.get("Cwd") == place["cwd"]
-                        and all(
-                            current.get(key.title()) == attempt[key]
-                            for key in ("provider", "model", "mode")
+                    try:
+                        _settled(project, state, seat, pin, owner, goal)
+                    except DispatchError as error:
+                        if (
+                            seat.get("status") == "closed"
+                            and not correction_retry
+                            and str(error) == _WORKER_FRESH
+                        ):
+                            seat = None
+                        else:
+                            raise
+                    if seat is not None:
+                        current = direct._mapping(_paseo("inspect", seat["id"]))
+                        require(
+                            current.get("Status") == seat.get("status"),
+                            "The worker changed. Run the command again.",
                         )
-                        and current.get("Thinking") == attempt["effort"]
-                        and isinstance(current.get("Name"), str)
-                        and bool(current["Name"].strip()),
-                        _WORKER_FRESH,
-                    )
-                    attempt.update(
-                        correction=dict(
-                            labels=direct._mapping(seat.get("labels")),
-                            title=_sha(current["Name"]),
-                            message_id=str(uuid.uuid4()),
-                        ),
-                        agent_id=seat["id"],
-                    )
+                        require(
+                            current.get("PendingPermissions") == [],
+                            "This worker waits for an answer to a permission request. "
+                            "Answer it and run the command again.",
+                        )
+                        require(
+                            current.get("Id") == seat["id"]
+                            and current.get("Archived") is False
+                            and current.get("ParentAgentId") == owner
+                            and current.get("Cwd") == place["cwd"]
+                            and all(
+                                current.get(key.title()) == attempt[key]
+                                for key in ("provider", "model", "mode")
+                            )
+                            and current.get("Thinking") == attempt["effort"]
+                            and isinstance(current.get("Name"), str)
+                            and bool(current["Name"].strip()),
+                            _WORKER_FRESH,
+                        )
+                        attempt.update(
+                            correction=dict(
+                                labels=direct._mapping(seat.get("labels")),
+                                title=_sha(current["Name"]),
+                                message_id=str(uuid.uuid4()),
+                            ),
+                            agent_id=seat["id"],
+                        )
                 else:
                     reuse = _reuse(project, state, seat, pin)
                     attempt.update(reuse=reuse, agent_id=reuse["agent_id"])
@@ -3045,6 +3118,7 @@ def _dispatch(
             {a["agent_id"] for a in attempts[:-1]},
             ready=info["Id"],
             allow_correction="correction" in attempt,
+            project=project,
         )
         # Readiness may span a route validity window. Renew the same route,
         # never silently transfer a reservation to a different account.
@@ -3142,6 +3216,7 @@ def _dispatch(
                 expected - {info["Id"]},
                 ready=info["Id"],
                 allow_correction="correction" in attempt,
+                project=project,
             )
             latest, events = _inspect(place, attempt, labels, title, owner)
             require(

@@ -865,8 +865,7 @@ try {
     }
     const {owner, titleHash, labels, text, messageId, source, workspace, cwd} = operation;
     const named=s=>typeof s==="string" && !!s.trim();
-    const settled=a=>a?.status==="idle" || (a?.status==="closed" &&
-      a.attentionReason==="finished" && !a.providerUnavailable);
+    const settled=a=>a?.status==="idle" || a?.status==="closed";
     const matches=a=>named(id) && a?.id===id && !a.archivedAt && !a.internal &&
       settled(a) && !a.lastError && !a.providerUnavailable &&
       !a.activeTurn && !a.nextTurnPending && a.waitingOn===0 &&
@@ -905,12 +904,15 @@ try {
           seat?.labels?.["paseo.parent-agent-id"]!==owner ||
           (Object.hasOwn(seat?.labels??{},"paseo.parent-server-id") &&
            seat.labels["paseo.parent-server-id"]!==instance.serverId)) return null;
+      if (typeof page.hasOlder!=="boolean") return null;
       if (page.entries.length) {
-        if (!page.window || page.window.minSeq!==page.entries[0].seqStart ||
+        if (!page.window || !Number.isSafeInteger(page.window.minSeq) ||
+            page.window.minSeq>page.entries[0].seqStart ||
+            (!page.hasOlder && page.window.minSeq!==page.entries[0].seqStart) ||
             page.window.maxSeq!==page.entries.at(-1).seqEnd ||
             page.window.nextSeq!==page.window.maxSeq+1) return null;
-      } else if (!page.window || page.window.minSeq!==0 || page.window.maxSeq!==0 ||
-                 page.window.nextSeq!==1) return null;
+      } else if (page.hasOlder || !page.window || page.window.minSeq!==0 ||
+                 page.window.maxSeq!==0 || page.window.nextSeq!==1) return null;
       const inbox=await client.listAgentQueue(id,{timeout:5000});
       if (!inbox || inbox.held!==false || !Array.isArray(inbox.items) || inbox.items.length)
         return null;
