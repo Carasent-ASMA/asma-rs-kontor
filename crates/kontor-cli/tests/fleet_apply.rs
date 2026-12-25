@@ -91,3 +91,230 @@ fn a_missing_or_blocked_program_is_named() {
     std::fs::write(home.path().join("kontor-fleet"), FAKE).expect("a file");
     refused("kontor-fleet cannot be started");
 }
+
+#[test]
+fn every_agent_work_command_forwards_explicit_options_one_by_one() {
+    let home = installed();
+    let folder = home.path().canonicalize().expect("a folder");
+    let named = format!("[--config-dir]\n[{}]\n", folder.display());
+    let cases: Vec<(Vec<&str>, String)> = vec![
+        (
+            vec!["fleet", "show", "--sync", "--config-dir"],
+            "[show]\n[--sync]\n".to_owned(),
+        ),
+        (
+            vec![
+                "fleet",
+                "resolve",
+                "--config-dir",
+                "--binding-key",
+                "team/example/make",
+                "--host-file",
+                "host.yml",
+                "--unavailable-account",
+                "one",
+                "--unavailable-account",
+                "two",
+                "--excluded-vendor",
+                "red",
+                "--assignment",
+                "assignment.json",
+            ],
+            "[resolve]\n[--binding-key]\n[team/example/make]\n[--host-file]\n[host.yml]\n\
+             [--unavailable-account]\n[one]\n[--unavailable-account]\n[two]\n\
+             [--excluded-vendor]\n[red]\n[--assignment]\n[assignment.json]\n"
+                .to_owned(),
+        ),
+        (
+            vec![
+                "fleet",
+                "dispatch",
+                "--config-dir",
+                "--binding-key",
+                "team/example/make",
+                "--host-file",
+                "host.yml",
+                "--assignment",
+                "assignment.json",
+                "--placement",
+                "placement.json",
+                "--observe",
+                "--no-supervise",
+                "--excluded-vendor",
+                "red",
+                "--excluded-vendor",
+                "blue",
+            ],
+            "[dispatch]\n[--binding-key]\n[team/example/make]\n[--host-file]\n[host.yml]\n\
+             [--assignment]\n[assignment.json]\n[--placement]\n[placement.json]\n\
+             [--excluded-vendor]\n[red]\n[--excluded-vendor]\n[blue]\n[--observe]\n\
+             [--no-supervise]\n"
+                .to_owned(),
+        ),
+        (
+            vec![
+                "fleet",
+                "dispatch",
+                "--config-dir",
+                "--binding-key",
+                "team/example/make",
+                "--assignment",
+                "assignment.json",
+                "--placement",
+                "placement.json",
+                "--supervise",
+                "--label",
+                "example.watcher",
+            ],
+            "[dispatch]\n[--binding-key]\n[team/example/make]\n[--assignment]\n\
+             [assignment.json]\n[--placement]\n[placement.json]\n[--supervise]\n\
+             [--label]\n[example.watcher]\n"
+                .to_owned(),
+        ),
+        (
+            vec![
+                "fleet",
+                "result",
+                "--config-dir",
+                "--result",
+                "result.json",
+                "--pin",
+                "0123456789abcdef0123456789abcdef01234567",
+            ],
+            "[result]\n[--result]\n[result.json]\n\
+             [--pin]\n[0123456789abcdef0123456789abcdef01234567]\n"
+                .to_owned(),
+        ),
+        (
+            vec![
+                "fleet",
+                "recover",
+                "--config-dir",
+                "--digest",
+                "0123456789abcdef0123456789abcdef01234567",
+                "--label",
+                "example.watcher",
+            ],
+            "[recover]\n[--digest]\n[0123456789abcdef0123456789abcdef01234567]\n\
+             [--label]\n[example.watcher]\n"
+                .to_owned(),
+        ),
+        (
+            vec![
+                "fleet",
+                "authorize-recovery",
+                "--config-dir",
+                "--standing-sha256",
+                "abcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcd",
+                "--binding-key",
+                "team/example/make",
+                "--binding-key",
+                "team/example/verify",
+            ],
+            "[authorize-recovery]\n[--standing-sha256]\n\
+             [abcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcd]\n\
+             [--binding-key]\n[team/example/make]\n[--binding-key]\n\
+             [team/example/verify]\n"
+                .to_owned(),
+        ),
+    ];
+    for (arguments, tail) in cases {
+        let mut args = arguments;
+        let folder_text = folder.to_str().expect("a path");
+        if let Some(position) = args.iter().position(|arg| *arg == "--config-dir") {
+            args.insert(position + 1, folder_text);
+        } else {
+            args.push("--config-dir");
+            args.push(folder_text);
+        }
+        kontor(home.path())
+            .args(&args)
+            .assert()
+            .code(7)
+            .stdout(format!("{named}{tail}"));
+    }
+    kontor(home.path())
+        .env("KONTOR_CONFIG_DIR", home.path())
+        .args(["fleet", "show"])
+        .assert()
+        .code(7)
+        .stdout(format!("{named}[show]\n"));
+}
+
+#[test]
+fn every_agent_work_command_has_help_and_refuses_missing_options() {
+    let home = installed();
+    for (command, options) in [
+        ("apply", vec!["--yes", "--label", "--config-dir"]),
+        (
+            "show",
+            vec!["--sync", "--pin", "--worktree", "--config-dir"],
+        ),
+        (
+            "resolve",
+            vec![
+                "--binding-key",
+                "--host-file",
+                "--unavailable-account",
+                "--excluded-vendor",
+                "--assignment",
+                "--config-dir",
+            ],
+        ),
+        (
+            "dispatch",
+            vec![
+                "--binding-key",
+                "--host-file",
+                "--assignment",
+                "--placement",
+                "--unavailable-account",
+                "--excluded-vendor",
+                "--observe",
+                "--supervise",
+                "--no-supervise",
+                "--label",
+                "--config-dir",
+            ],
+        ),
+        ("result", vec!["--result", "--pin", "--config-dir"]),
+        ("recover", vec!["--digest", "--label", "--config-dir"]),
+        (
+            "authorize-recovery",
+            vec![
+                "--standing-sha256",
+                "--binding-key",
+                "--label",
+                "--config-dir",
+            ],
+        ),
+    ] {
+        let output = kontor(home.path())
+            .args(["fleet", command, "--help"])
+            .output()
+            .expect("help runs");
+        assert!(output.status.success(), "{command}: {output:?}");
+        let text = String::from_utf8_lossy(&output.stdout);
+        for option in options {
+            assert!(
+                text.contains(option),
+                "{command} help is missing {option}: {text}"
+            );
+        }
+    }
+    for arguments in [
+        vec!["fleet", "resolve"],
+        vec!["fleet", "dispatch", "--binding-key", "team/example/make"],
+        vec!["fleet", "result"],
+        vec!["fleet", "recover"],
+        vec!["fleet", "authorize-recovery", "--standing-sha256", "x"],
+        vec!["fleet", "show", "--config-dir", "/absent-folder"],
+    ] {
+        kontor(home.path())
+            .args(&arguments)
+            .assert()
+            .code(2)
+            .stdout("")
+            .stderr(predicate::str::is_empty().not());
+    }
+}

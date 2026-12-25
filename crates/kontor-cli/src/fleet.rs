@@ -1,26 +1,335 @@
-//! `kontor fleet`: apply an edited private fleet with one command.
+//! `kontor fleet`: hand agent-work commands to the workflow pack's program.
 //!
-//! The rules live in the workflow pack's `kontor_fleet` program, which the
-//! dispatcher and the watcher use too. This group only selects the folder and
-//! hands the terminal over, so there is no second implementation of them.
+//! The rules live in `kontor-fleet`. This group declares one shared table for
+//! its commands and options, gives them help and completion, chooses the
+//! folder and hands the terminal over. There is no second implementation.
 
+use std::ffi::OsStr;
 use std::io::ErrorKind;
 use std::path::Path;
 use std::process::Command;
 
-use clap::ArgMatches;
+use clap::{Arg, ArgAction, ArgMatches, Command as ClapCommand, ValueHint};
+use clap_complete::engine::{ArgValueCompleter, CompletionCandidate};
+use serde_yaml_ng::Value as Yaml;
 
 use crate::output::{self, ExitClass};
 
 /// The workflow pack's program. The project's Python package installs it.
 const PROGRAM: &str = "kontor-fleet";
 
+#[derive(Clone, Copy)]
+enum ValueKind {
+    Flag,
+    Value,
+    Multiple,
+}
+
+#[derive(Clone, Copy)]
+enum Completion {
+    None,
+    BindingKey,
+}
+
+struct OptionSpec {
+    id: &'static str,
+    long: &'static str,
+    value_name: &'static str,
+    kind: ValueKind,
+    required: bool,
+    hint: Option<ValueHint>,
+    completion: Completion,
+    help: &'static str,
+}
+
+const fn flag(id: &'static str, long: &'static str, help: &'static str) -> OptionSpec {
+    OptionSpec {
+        id,
+        long,
+        value_name: "",
+        kind: ValueKind::Flag,
+        required: false,
+        hint: None,
+        completion: Completion::None,
+        help,
+    }
+}
+
+const fn value(
+    id: &'static str,
+    long: &'static str,
+    value_name: &'static str,
+    help: &'static str,
+) -> OptionSpec {
+    OptionSpec {
+        id,
+        long,
+        value_name,
+        kind: ValueKind::Value,
+        required: false,
+        hint: None,
+        completion: Completion::None,
+        help,
+    }
+}
+
+const fn required(mut option: OptionSpec) -> OptionSpec {
+    option.required = true;
+    option
+}
+
+const fn hint(mut option: OptionSpec, hint: ValueHint) -> OptionSpec {
+    option.hint = Some(hint);
+    option
+}
+
+const fn bindings(mut option: OptionSpec) -> OptionSpec {
+    option.completion = Completion::BindingKey;
+    option
+}
+
+const fn repeat(mut option: OptionSpec) -> OptionSpec {
+    option.kind = ValueKind::Multiple;
+    option
+}
+
+const fn dir(id: &'static str, long: &'static str, help: &'static str) -> OptionSpec {
+    hint(value(id, long, "PATH", help), ValueHint::DirPath)
+}
+
+const CONFIG_DIR: OptionSpec = dir(
+    "config_dir",
+    "config-dir",
+    "Private config folder; overrides KONTOR_CONFIG_DIR",
+);
+
+struct CommandSpec {
+    name: &'static str,
+    about: &'static str,
+    options: &'static [OptionSpec],
+}
+
+/// The one command and option table for the `fleet` group.
+const COMMANDS: &[CommandSpec] = &[
+    CommandSpec {
+        name: "apply",
+        about: "Apply your edited private fleet: check, show, ask, then switch or undo.",
+        options: &[
+            value("yes", "yes", "DIGEST", "Approve the shown change"),
+            value("label", "label", "LABEL", "Count covered watcher roles"),
+            CONFIG_DIR,
+        ],
+    },
+    CommandSpec {
+        name: "show",
+        about: "Report the effective project configuration and policy hash.",
+        options: &[
+            flag("sync", "sync", "Fetch and reconcile replicas"),
+            value("pin", "pin", "DIGEST", "Inspect a historical snapshot"),
+            hint(
+                value("worktree", "worktree", "PATH", "Check a config override"),
+                ValueHint::DirPath,
+            ),
+            CONFIG_DIR,
+        ],
+    },
+    CommandSpec {
+        name: "resolve",
+        about: "Resolve a new Paseo-direct assignment without sending work.",
+        options: &[
+            required(bindings(value(
+                "binding_key",
+                "binding-key",
+                "KEY",
+                "Binding key from the fleet",
+            ))),
+            hint(
+                value("host_file", "host-file", "PATH", "Private host file"),
+                ValueHint::FilePath,
+            ),
+            repeat(value(
+                "unavailable_account",
+                "unavailable-account",
+                "ACCOUNT",
+                "Unavailable account slot",
+            )),
+            repeat(value(
+                "excluded_vendor",
+                "excluded-vendor",
+                "VENDOR",
+                "Excluded vendor",
+            )),
+            hint(
+                value(
+                    "assignment",
+                    "assignment",
+                    "PATH",
+                    "Prepare assignment guidance",
+                ),
+                ValueHint::FilePath,
+            ),
+            CONFIG_DIR,
+        ],
+    },
+    CommandSpec {
+        name: "dispatch",
+        about: "Dispatch or observe one supervised direct task.",
+        options: &[
+            required(bindings(value(
+                "binding_key",
+                "binding-key",
+                "KEY",
+                "Binding key from the fleet",
+            ))),
+            hint(
+                value("host_file", "host-file", "PATH", "Private host file"),
+                ValueHint::FilePath,
+            ),
+            required(hint(
+                value("assignment", "assignment", "PATH", "Immutable assignment"),
+                ValueHint::FilePath,
+            )),
+            required(hint(
+                value(
+                    "placement",
+                    "placement",
+                    "PATH",
+                    "Named workspace placement",
+                ),
+                ValueHint::FilePath,
+            )),
+            repeat(value(
+                "unavailable_account",
+                "unavailable-account",
+                "ACCOUNT",
+                "Unavailable account slot",
+            )),
+            repeat(value(
+                "excluded_vendor",
+                "excluded-vendor",
+                "VENDOR",
+                "Excluded vendor",
+            )),
+            flag("observe", "observe", "Read back without starting work"),
+            flag("supervise", "supervise", "Supervise with the named watcher"),
+            flag(
+                "no_supervise",
+                "no-supervise",
+                "Do not supervise this assignment",
+            ),
+            flag(
+                "guard_dispatch",
+                "guard-dispatch",
+                "Protect a new local dispatch",
+            ),
+            value(
+                "record_acceptance",
+                "record-acceptance",
+                "MESSAGE_ID",
+                "Record a guarded reply",
+            ),
+            value("pin", "pin", "DIGEST", "Read an earlier admission"),
+            value("label", "label", "LABEL", "Require this authorized watcher"),
+            CONFIG_DIR,
+        ],
+    },
+    CommandSpec {
+        name: "result",
+        about: "Record verified independent guidance evidence.",
+        options: &[
+            required(hint(
+                value("result", "result", "PATH", "Verified evidence file"),
+                ValueHint::FilePath,
+            )),
+            value("pin", "pin", "DIGEST", "Verify the original snapshot"),
+            CONFIG_DIR,
+        ],
+    },
+    CommandSpec {
+        name: "recover",
+        about: "Reconcile the installed watcher's enrolled work.",
+        options: &[
+            required(value(
+                "digest",
+                "digest",
+                "DIGEST",
+                "Exact watcher grant digest",
+            )),
+            value("label", "label", "LABEL", "Name the authorized watcher job"),
+            CONFIG_DIR,
+        ],
+    },
+    CommandSpec {
+        name: "authorize-recovery",
+        about: "Amend an existing stopped watcher.",
+        options: &[
+            required(value(
+                "standing_sha256",
+                "standing-sha256",
+                "SHA256",
+                "Digest of standing delegation",
+            )),
+            required(repeat(bindings(value(
+                "binding_key",
+                "binding-key",
+                "KEY",
+                "Binding key from the fleet",
+            )))),
+            value("label", "label", "LABEL", "Name the authorized watcher job"),
+            CONFIG_DIR,
+        ],
+    },
+];
+
+pub(crate) fn group() -> ClapCommand {
+    let mut group = ClapCommand::new("fleet")
+        .about("Start, check and record Paseo-direct agent work.")
+        .subcommand_required(true)
+        .arg_required_else_help(true);
+    for command in COMMANDS {
+        let mut sub = ClapCommand::new(command.name).about(command.about);
+        for option in command.options {
+            sub = sub.arg(build_arg(option));
+        }
+        group = group.subcommand(sub);
+    }
+    group
+}
+
+fn build_arg(spec: &OptionSpec) -> Arg {
+    let mut arg = Arg::new(spec.id).long(spec.long).help(spec.help);
+    arg = match spec.kind {
+        ValueKind::Flag => arg.action(ArgAction::SetTrue),
+        ValueKind::Value => arg
+            .value_name(spec.value_name)
+            .action(ArgAction::Set)
+            .required(spec.required),
+        ValueKind::Multiple => arg
+            .value_name(spec.value_name)
+            .action(ArgAction::Append)
+            .required(spec.required),
+    };
+    if let Some(hint) = spec.hint {
+        arg = arg.value_hint(hint);
+    }
+    if let Completion::BindingKey = spec.completion {
+        arg = arg.add(ArgValueCompleter::new(|current: &OsStr| {
+            binding_completion(current)
+        }));
+    }
+    arg
+}
+
 pub(crate) fn run(matches: &ArgMatches) -> ExitClass {
-    let Some(("apply", apply)) = matches.subcommand() else {
+    let Some((name, command)) = matches.subcommand() else {
         output::note("fleet needs a command, such as apply");
         return ExitClass::Local;
     };
-    let flag = apply.get_one::<String>("config_dir").map(Path::new);
+    let Some(spec) = COMMANDS.iter().find(|entry| entry.name == name) else {
+        output::note("fleet needs a command, such as apply");
+        return ExitClass::Local;
+    };
+    let flag = command.get_one::<String>("config_dir").map(Path::new);
     let folder = match crate::selection::selected_config_dir(flag) {
         Ok(folder) => folder,
         Err(problem) => {
@@ -33,9 +342,25 @@ pub(crate) fn run(matches: &ArgMatches) -> ExitClass {
     if let Some(folder) = folder {
         program.arg("--config-dir").arg(folder);
     }
-    program.arg("apply");
-    if let Some(digest) = apply.get_one::<String>("yes") {
-        program.arg("--yes").arg(digest);
+    program.arg(spec.name);
+    for option in spec.options {
+        if option.id == "config_dir" {
+            continue;
+        }
+        match option.kind {
+            ValueKind::Flag => {
+                if command.get_flag(option.id) {
+                    program.arg(format!("--{}", option.long));
+                }
+            }
+            ValueKind::Value | ValueKind::Multiple => {
+                if let Some(values) = command.get_many::<String>(option.id) {
+                    for value in values {
+                        program.arg(format!("--{}", option.long)).arg(value);
+                    }
+                }
+            }
+        }
     }
     hand_over(program)
 }
@@ -68,4 +393,71 @@ fn refused(error: &std::io::Error) -> ExitClass {
         "kontor-fleet cannot be started"
     });
     ExitClass::Local
+}
+
+/// Read binding keys from the selected fleet, without state writes or network.
+fn binding_completion(current: &OsStr) -> Vec<CompletionCandidate> {
+    let Some(config_dir) = selected_completion_config() else {
+        return Vec::new();
+    };
+    let Ok(Some(folder)) = crate::selection::selected_config_dir(Some(Path::new(&config_dir)))
+    else {
+        return Vec::new();
+    };
+    let Some(keys) = binding_keys(&folder) else {
+        return Vec::new();
+    };
+    let prefix = current.to_string_lossy();
+    keys.into_iter()
+        .filter(|key| key.starts_with(prefix.as_ref()))
+        .map(CompletionCandidate::new)
+        .collect()
+}
+
+fn selected_completion_config() -> Option<String> {
+    crate::git::completion_config_dir()
+        .or_else(|| std::env::var("KONTOR_CONFIG_DIR").ok())
+        .filter(|value| !value.trim().is_empty())
+}
+
+fn binding_keys(folder: &Path) -> Option<Vec<String>> {
+    let entry = folder.join("orchestration/orchestration.yml");
+    let entry = entry.canonicalize().ok()?;
+    if !entry.starts_with(folder) || !entry.is_file() {
+        return None;
+    }
+    let document = read_yaml(&entry)?;
+    let reference = document.get("fleet")?.as_str()?;
+    let relative = Path::new(reference);
+    if relative.is_absolute()
+        || relative
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+        || !matches!(
+            relative.extension().and_then(OsStr::to_str),
+            Some("yml" | "yaml")
+        )
+    {
+        return None;
+    }
+    let fleet = folder.join(relative).canonicalize().ok()?;
+    if !fleet.starts_with(folder) || !fleet.is_file() {
+        return None;
+    }
+    let document = read_yaml(&fleet)?;
+    let mut keys: Vec<String> = document
+        .get("bindings")?
+        .as_mapping()?
+        .keys()
+        .filter_map(Yaml::as_str)
+        .map(str::to_owned)
+        .collect();
+    keys.sort();
+    keys.dedup();
+    Some(keys)
+}
+
+fn read_yaml(path: &Path) -> Option<Yaml> {
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_yaml_ng::from_str(&text).ok()
 }

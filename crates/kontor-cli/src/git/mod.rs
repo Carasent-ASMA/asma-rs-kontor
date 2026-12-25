@@ -33,6 +33,10 @@ pub(crate) fn capture_completion_context() {
     checkout::capture_completion_context();
 }
 
+pub(crate) fn completion_config_dir() -> Option<String> {
+    checkout::completion_config_dir()
+}
+
 pub(crate) fn checkout_completion_candidates() -> Vec<clap_complete::engine::CompletionCandidate> {
     checkout::completion_candidates()
 }

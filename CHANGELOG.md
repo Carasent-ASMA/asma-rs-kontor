@@ -69,6 +69,18 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `kontor fleet show`, `resolve`, `dispatch`, `result`, `recover` and
+  `authorize-recovery` hand over to the workflow pack's `kontor-fleet` program
+  with explicit options, help, Tab completion, and the program's exit code.
+  `kontor-fleet` gains `recover --digest`, `resolve --assignment` guidance,
+  `config_dir` and `policy_hash` in its answers, dispatch `--supervise` and
+  `--no-supervise`, held-replica refusal for a followed release, and refusal
+  reasons on standard error without host values. The watcher job label comes
+  from `launchd.labels.watcher` in the private host file, with optional
+  `launchd.grant_schema` for the installed grant format; an explicit `--label`
+  wins and a missing label dispatches as `--no-supervise`.
+- `project.cli.operations` may name `fleet` to hand `show`, `resolve`,
+  `dispatch`, `result`, `recover` and `authorize-recovery` to `kontor fleet`.
 - `kontor git status` shows the selected workspace's repository status as a tree
   or schema-v1 JSON, with `--full`, `--all`, `--json`, `--deep`, `--watch`,
   `--config-dir` and `--project-root`. It is a local command group with no

@@ -98,3 +98,7 @@ launchd:
   labels:
     daemon: com.example.kontor.daemon
     desk: com.example.kontor.desk
+    # The watcher job's label. Without it, direct dispatch runs unsupervised.
+    watcher: com.example.kontor.watcher
+  # Optional installed watcher grant format; omitted uses the current format.
+  grant_schema: example/direct-supervision@1

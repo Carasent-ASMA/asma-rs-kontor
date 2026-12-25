@@ -308,7 +308,7 @@ It is a bootstrap input, never an activated policy.
 | `provider_accounts` | mapping | Logical fleet slot → `{provider, native_alias, harness, credential, serves, efforts?, qualification?}`. `native_alias` is this host's runtime account id; `credential` is a reference, never a value; `serves` maps each canonical fleet model to the model id this route launches (`route_model_id`); a cross-provider route, or a route with a different launch id, also states `qualification`. |
 | `routes` | mapping | Fleet domain → ordered logical slots this host enables. A slot omitted here is unavailable on this host. |
 | `keychain` | mapping | `service_prefix` for credential references. |
-| `launchd` | mapping | Service labels for the daemon and desk. |
+| `launchd` | mapping | `labels.daemon` and `labels.desk` name local services; optional `labels.watcher` names the direct-supervision watcher job and optional `grant_schema` names its installed grant format (default `kontor/direct-supervision@1`). A dispatch without an explicit `--label` uses this watcher label; without either label it runs as `--no-supervise`. |
 
 **Task checkout sources.** `host.checkouts.root` identifies the existing source
 whose canonical checkout root equals the durable `Project.root_path`.
@@ -653,7 +653,7 @@ and ASMA's concrete values are the test case in
 | `branch` | mapping | `types`, `pattern`, `commit_pattern`; the grammar, not a copy of one branch. Optional `display_order` is a permutation of `types`, the order a project CLI lists them in. kontord checks it at startup and in the bundle reader, then ignores it: `types` keeps its authored order and stays the grammar. kontord refuses any other key, and a daemon older than ASMA-9561 refuses `display_order` too. |
 | `forge` | mapping | `kind`, `organization`, `repositories`, `base_branch`. |
 | `runtime` | mapping | `matrix` of `{name, harness, provider}` launch combinations. |
-| `cli` | mapping | `command` and `verbs` for text and checks that must not hard-code one tool; `host.project_cli.<command>` binds the executable. Optional `operations` delegates `git-task-integrate` to `kontor`; it may also name `git-status` to hand `git status` to `kontor git status`, `git-checkout` to hand `git checkout` to `kontor git checkout`, or `git-branch` to hand branch creation to `kontor git branch create` (or `kontor git checkout -b`). Optional `alias` names one shell alias for `kontor`: it must match `^[a-z][a-z0-9-]{0,31}$` and must not be `kontor`; without it `kontor shell-init` emits no alias. The alias exists only in interactive shells; scripts and non-interactive shells leave any program of that name alone, and the alias runs `kontor` from `PATH`. A name already defined as a function, alias, shell builtin, global alias or reserved word is left unchanged with a warning. `shell-init` reads only `alias` and ignores other `cli` keys; an older daemon ignores the setting, and an older `kontor` has no `shell-init`. See [Shell completion and alias](SETUP-A-PROJECT.md#shell-completion-and-alias). |
+| `cli` | mapping | `command` and `verbs` for text and checks that must not hard-code one tool; `host.project_cli.<command>` binds the executable. Optional `operations` delegates `git-task-integrate` to `kontor`; it may also name `git-status` to hand `git status` to `kontor git status`, `git-checkout` to hand `git checkout` to `kontor git checkout`, `git-branch` to hand branch creation to `kontor git branch create` (or `kontor git checkout -b`), or `fleet` to hand `show`, `resolve`, `dispatch`, `result`, `recover` and `authorize-recovery` to `kontor fleet`. Optional `alias` names one shell alias for `kontor`: it must match `^[a-z][a-z0-9-]{0,31}$` and must not be `kontor`; without it `kontor shell-init` emits no alias. The alias exists only in interactive shells; scripts and non-interactive shells leave any program of that name alone, and the alias runs `kontor` from `PATH`. A name already defined as a function, alias, shell builtin, global alias or reserved word is left unchanged with a warning. `shell-init` reads only `alias` and ignores other `cli` keys; an older daemon ignores the setting, and an older `kontor` has no `shell-init`. See [Shell completion and alias](SETUP-A-PROJECT.md#shell-completion-and-alias). |
 | `team_pack` | path | Folder-relative YAML manifest selecting profile/team, operational-domain and committee candidates; see the selected-pack contract below. |
 | `fleet` | path | Folder-relative fleet policy; must agree with the bundle selector. |
 | `supervision` | path | Folder-relative `autonomous_tpm_v1` cadence profile. The separate watchdog policy is `paseo-supervision.yml` in the selected folder. |
@@ -2893,6 +2893,31 @@ evidence for a missed finish. On hosts without that capability,
 an unwitnessed idle reply stays unconfirmed. Keep the assignment for
 reconciliation and verify the outcome independently.
 
+### Starting, checking and recording agent work
+
+`kontor fleet` hands the six direct-supervision commands to the same
+`kontor-fleet` program that owns their rules, passing each explicit option on
+and returning its exit code:
+
+```sh
+kontor fleet show [--sync]
+kontor fleet resolve --binding-key KEY --host-file HOST [--assignment FILE]
+kontor fleet dispatch --binding-key KEY --host-file HOST --assignment FILE --placement FILE [--observe]
+kontor fleet result --result FILE
+kontor fleet recover --digest DIGEST
+kontor fleet authorize-recovery --standing-sha256 SHA256 --binding-key KEY
+```
+
+Each takes `--config-dir PATH` or `KONTOR_CONFIG_DIR`. A registered project
+folder uses that project's machine selection; any other chosen folder is read
+directly for that call and never changes the machine's saved selection. Reading
+(`show`, `resolve`, `dispatch --observe`, `result`) starts nothing and does not
+move a saved selection. The watcher job name and optional grant format come
+from `launchd.labels.watcher` and `launchd.grant_schema` in the selected
+folder's private `host.yml`; an explicit `--label` wins. Without a watcher label
+dispatch behaves as `--no-supervise`, and `--supervise`/`--no-supervise` choose
+explicitly. A dispatch refuses a followed release whose replicas are held.
+
 ### Applying an edited private fleet
 
 A project with its own local configuration folder and a macOS launchd service
@@ -2915,8 +2940,9 @@ private folder registered on this computer, which the command prints. With two o
 more registered folders it asks for `--config-dir`.
 
 To see how many approved roles the watcher still covers after the change, name
-the watcher in `orchestration/tooling.yml`. `label` is its launchd label and
-`schema` is needed only when its record uses another one:
+the watcher in `host.yml` under `launchd.labels.watcher` (and its optional grant
+format in `launchd.grant_schema`), or keep the older project setting in
+`orchestration/tooling.yml`:
 
 ```yaml
 direct_delivery:

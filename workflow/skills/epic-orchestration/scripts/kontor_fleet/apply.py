@@ -615,20 +615,53 @@ def execute(plan: Plan, approval: str) -> dict:
 
 
 def _reason(error: BaseException) -> str:
-    """Only this package's own messages are known to hold no private text.
-
-    The two that name a path come from a followed repository, which `prepare` refuses.
-    """
+    """Return a short refusal reason without host values, paths or secrets."""
     if isinstance(error, (ApplyError, direct.DirectRouteError, tracking.SelectionError,
                           guidance.GuidanceError)):
         return str(error)
+    if isinstance(error, ValueError):
+        text = str(error)
+        if text and len(text) <= 300 and "\n" not in text and "\r" not in text:
+            return text
+        return "The operation was refused."
+    if isinstance(error, OSError):
+        return error.strerror or "The operating system refused the operation."
+    if isinstance(error, sqlite3.Error):
+        return "The local record could not be read or written."
+    if isinstance(error, direct.yaml.YAMLError):
+        return "Invalid YAML configuration."
     if isinstance(error, KeyboardInterrupt):
         return "Stopped."
     return f"Unexpected {type(error).__name__}."
 
 
+def host_watcher(folder: Path) -> tuple[str | None, str | None]:
+    """Read the optional watcher label and grant format from the private host file."""
+    path = folder / _HOST
+    try:
+        data = _regular(path)
+    except FileNotFoundError:
+        return None, None
+    host = direct._mapping(_yaml(data))
+    launchd = direct._mapping(host.get("launchd") or {})
+    labels = direct._mapping(launchd.get("labels") or {})
+    label = labels.get("watcher")
+    schema = launchd.get("grant_schema")
+    return (
+        guidance._text(label) if label is not None else None,
+        guidance._text(schema) if schema is not None else None,
+    )
+
+
 def observer(project: Project) -> watcher.Watcher | None:
-    """The watcher that the project names, or none."""
+    """The watcher that the host file or project setting names, or none."""
+    label, schema = host_watcher(project.config)
+    if label is not None:
+        return watcher.Watcher(
+            project,
+            watcher.LaunchAgent(label, config=project.config),
+            schema=schema or watcher._SCHEMA,
+        )
     settings = project.config / "orchestration/tooling.yml"
     if not settings.exists():
         return None

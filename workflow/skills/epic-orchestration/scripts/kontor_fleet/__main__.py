@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sqlite3
 import sys
@@ -19,8 +20,18 @@ if __name__ == "__main__" and not __package__:
     raise SystemExit(entry())
 
 from . import direct, dispatch, guidance, watcher  # noqa: E402
-from .apply import _reason, command  # noqa: E402
-from .project import Project, _identity, enrolled  # noqa: E402
+from .apply import _reason, command, host_watcher  # noqa: E402
+from .project import (  # noqa: E402
+    Project,
+    SelectionError,
+    _digest,
+    _fleet,
+    _folder,
+    _identity,
+    _read_local,
+    _regular,
+    enrolled,
+)
 
 
 class _Once(argparse.Action):
@@ -53,9 +64,9 @@ def _commands() -> argparse.ArgumentParser:
     change.add_argument("--yes", metavar="DIGEST", help="Approve exactly the change that an earlier run showed.")
     change.add_argument("--label", help="Also count the roles that this watcher still covers.")
     tick = commands.add_parser("tick", help="Observe enrolled orphans from an existing watcher.")
-    tick.add_argument("--label", required=True)
+    tick.add_argument("--label", help="Name the authorized watcher job.")
     authorize = commands.add_parser("authorize-recovery", help="Amend an existing stopped watcher.")
-    authorize.add_argument("--label", required=True)
+    authorize.add_argument("--label", help="Name the authorized watcher job.")
     authorize.add_argument("--standing-sha256", required=True)
     authorize.add_argument("--binding-key", required=True, action="append")
     finish = commands.add_parser("result", help="Record independent guidance evidence.")
@@ -67,9 +78,11 @@ def _commands() -> argparse.ArgumentParser:
         p.add_argument("--host-file", type=Path)
         p.add_argument("--unavailable-account", action="append", default=[])
         p.add_argument("--excluded-vendor", action="append", default=[])
+    route.add_argument("--assignment", type=Path, help="Prepare guidance for this assignment.")
     run.add_argument("--assignment", type=Path, required=True)
     run.add_argument("--placement", type=Path, required=True)
     run.add_argument("--observe", action="store_true")
+    run.add_argument("--supervise", action=argparse.BooleanOptionalAction, default=None)
     run.add_argument(
         "--guard-dispatch",
         action="store_true",
@@ -85,7 +98,130 @@ def _commands() -> argparse.ArgumentParser:
     )
     finish.add_argument("--pin", help="Verify evidence for the original snapshot.")
     run.add_argument("--label", help="Require enrollment with this authorized watcher.")
+    recover = commands.add_parser("recover", help="Reconcile the installed watcher's enrolled work.")
+    recover.add_argument("--digest", required=True)
+    recover.add_argument("--label", help="Name the authorized watcher job.")
     return parser
+
+
+def _target(config: Path) -> tuple[Project | None, bool, Path]:
+    """Recognise the registered machine folder; every other chosen folder is one-off."""
+    folder = _folder(config)
+    try:
+        project = Project(folder, create_state=False)
+    except FileNotFoundError:
+        return None, False, folder
+    record = getattr(project, "record", None)
+    if record is not None and not (record.exists() or record.is_symlink()):
+        return None, False, folder
+    try:
+        project._profile()
+    except SelectionError as error:
+        if str(error) == "This identity belongs to another configuration directory.":
+            return None, False, folder
+        raise
+    return project, getattr(project, "config", folder) == folder, folder
+
+
+def _override_report(folder: Path) -> dict:
+    return dict(
+        project=_identity(folder),
+        source="override",
+        config_dir=str(folder),
+        snapshot=None,
+        shared_fleet=False,
+        policy_hash=hashlib.sha256(_regular(_fleet(folder))).hexdigest(),
+    )
+
+
+def _selection(
+    project: Project, pin: Path, *, require_sync: bool = False, with_replicas: bool = True
+) -> dict:
+    profile = project._profile()
+    if profile.get("source") == "tracked":
+        tracker = project.tracker()
+        if tracker is not None and hasattr(tracker, "selection_report"):
+            report = dict(tracker.selection_report(pin, True))
+            source = report.get("source")
+            if with_replicas and isinstance(source, str) and source.startswith("origin/"):
+                replicas = tracker.sync_replicas(pin)
+                realm = replicas.get("realm") if isinstance(replicas, dict) else None
+                if require_sync and (
+                    not isinstance(replicas, dict)
+                    or replicas.get("status") == "held"
+                    or (isinstance(realm, dict) and realm.get("status") == "held")
+                ):
+                    raise ValueError("Fleet replica sync held. Check fleet selection --sync.")
+                report["replicas"] = replicas
+            return report
+    return dict(
+        config_dir=str(pin),
+        policy_hash=hashlib.sha256(_regular(_fleet(pin))).hexdigest(),
+        source="saved",
+    )
+
+
+def _selection_changed(project: Project, pin: Path) -> bool:
+    try:
+        profile = project._profile()
+        if profile.get("source") == "local":
+            shared = Path(profile["shared_fleet"]) if "shared_fleet" in profile else None
+            if _digest(_read_local(project.config, shared)) != pin.name:
+                return True
+        return project.selected() != pin
+    except (OSError, ValueError):
+        return True
+
+
+def _check_handoff(project: Project | None, own: bool, pin: Path, host: Path, route: dict) -> None:
+    """Recheck the original proposal and host, never refreshing the selection."""
+    if own and project is not None and getattr(project, "config", None) is not None:
+        if _selection_changed(project, pin):
+            raise ValueError("selected config changed during guidance")
+    try:
+        current = hashlib.sha256(_regular(_fleet(pin))).hexdigest()
+    except (OSError, ValueError):
+        current = None
+    if current != route.get("policy_hash"):
+        raise ValueError("selected policy changed during guidance")
+    try:
+        watcher.check_handoff(pin, host, route)
+    except ValueError as exc:
+        try:
+            changed = (
+                host.is_symlink()
+                or not host.is_file()
+                or hashlib.sha256(host.read_bytes()).hexdigest() != route.get("host_hash")
+            )
+        except OSError:
+            changed = True
+        if changed:
+            raise ValueError("selected host changed during guidance") from exc
+        raise ValueError(
+            "direct route is no longer valid. Resolve the assignment again."
+        ) from exc
+
+
+def _watch_owner(machine: Project, label: str, schema: str | None):
+    source = machine if machine._profile()["source"] == "local" else machine.tracker()
+    config = getattr(machine, "config", None)
+    job_config = config if config is not None else Path(label)
+    return watcher.Watcher(
+        source,
+        watcher.LaunchAgent(label, config=job_config),
+        schema=schema or watcher._SCHEMA,
+    )
+
+
+def _apply_owner(project: Project, label: str | None, folder: Path):
+    if label is None:
+        return None
+    schema = host_watcher(folder)[1] or watcher._SCHEMA
+    return watcher.Watcher(
+        project if project._profile()["source"] == "local" else project.tracker(),
+        watcher.LaunchAgent(label, config=folder),
+        schema=schema,
+    )
 
 
 def run(args: argparse.Namespace):
@@ -102,43 +238,12 @@ def run(args: argparse.Namespace):
     guessed = args.config_dir is None
     if guessed:
         args.config_dir = enrolled()
-    project = Project(
-        args.config_dir,
-        create_state=(
-            not observe
-            and acceptance is None
-            and args.action not in ("tick", "authorize-recovery", "apply")
-        ),
-    )
-    if guessed:
-        print(f"Folder: {project.config}", file=sys.stderr)
-    if args.action == "bind":
-        if args.branch != "master" and not args.repository:
-            raise ValueError("Branch requires a repository.")
-        pin = project.bind(repo=args.repository, branch=args.branch, shared=args.shared_fleet)
-        return project.report(pin)
-    if args.action == "show":
-        if args.worktree:
-            other = Project(args.worktree)
-            if other.identity != project.identity:
-                raise ValueError("Wrong project.")
-            return dict(project.report(other.config), source="worktree", snapshot=None)
-        pin = project.retained(args.pin) if args.pin else project.current(force=args.sync)
-        return project.report(pin)
-    if args.action == "defaults":
-        from .defaults import update
-
-        source = project._profile()
-        if args.apply and source["source"] != "local":
-            raise ValueError("Update tracked defaults through a reviewed source change.")
-        return update(project.config, project.state / "defaults.json", apply=args.apply)
-    owner = None
-    if getattr(args, "label", None) is not None and not observe:
-        source = project if project._profile()["source"] == "local" else project.tracker()
-        owner = watcher.Watcher(source, watcher.LaunchAgent(args.label, config=args.config_dir))
-    if args.action == "tick":
-        return owner.tick()
     if args.action == "apply":
+        project = Project(args.config_dir, create_state=False)
+        if guessed:
+            print(f"Folder: {project.config}", file=sys.stderr)
+        owner = _apply_owner(project, getattr(args, "label", None), args.config_dir)
+
         def show(line):
             print(line, file=sys.stderr)
 
@@ -153,37 +258,116 @@ def run(args: argparse.Namespace):
             show=show,
             ask=ask if sys.stdin.isatty() else None,
         )
-    if getattr(args, "pin", None):
-        if args.action != "result" and not observe and acceptance is None:
-            raise ValueError("A historical snapshot cannot grant a new dispatch.")
-        pin = project.retained(args.pin)
-    elif observe or acceptance is not None or (
-        args.action == "authorize-recovery" and project._profile()["source"] == "local"
-    ):
-        pin = project.selected()
-    else:
-        pin = project.current(force=True)
-    if args.action == "authorize-recovery":
+    if args.action == "bind":
+        if args.branch != "master" and not args.repository:
+            raise ValueError("Branch requires a repository.")
+        project = Project(args.config_dir, create_state=True)
+        pin = project.bind(repo=args.repository, branch=args.branch, shared=args.shared_fleet)
+        return project.report(pin)
+    if args.action == "defaults":
+        from .defaults import update
+
+        project = Project(args.config_dir, create_state=True)
+        source = project._profile()
+        if args.apply and source["source"] != "local":
+            raise ValueError("Update tracked defaults through a reviewed source change.")
+        return update(project.config, project.state / "defaults.json", apply=args.apply)
+
+    machine, own, folder = _target(args.config_dir)
+    target = machine if own else None
+    config = getattr(target, "config", folder) if target is not None else folder
+    if args.action == "show":
+        if args.worktree:
+            if target is not None:
+                other = Project(args.worktree, create_state=False)
+                if other.identity != target.identity:
+                    raise ValueError("Wrong project.")
+                return dict(target.report(other.config), source="worktree", snapshot=None)
+            other = _folder(args.worktree)
+            if _identity(other) != _identity(folder):
+                raise ValueError("Wrong project.")
+            result = _override_report(other)
+            result.update(source="worktree", snapshot=None)
+            return result
+        if target is None:
+            if args.pin:
+                raise ValueError("A chosen folder has no retained snapshots.")
+            return _override_report(folder)
+        pin = target.retained(args.pin) if args.pin else target.current(force=args.sync)
+        result = dict(target.report(pin))
+        if not args.pin and target._profile().get("source") == "tracked":
+            report = _selection(target, pin, require_sync=False, with_replicas=args.sync)
+            if "revision" in report:
+                result["revision"] = report.get("revision")
+                result["checked"] = report.get("checked")
+            if "replicas" in report:
+                result["replicas"] = report["replicas"]
+        return result
+    if args.action in ("recover", "tick", "authorize-recovery"):
+        if target is None:
+            raise ValueError("This folder is not a registered project.")
+        host_label, host_schema = host_watcher(config)
+        label = getattr(args, "label", None) or host_label
+        if label is None:
+            raise ValueError("The host file names no watcher label.")
+        owner = _watch_owner(target, label, host_schema)
+        if args.action == "tick":
+            return owner.tick()
+        pin = target.selected()
+        if args.action == "recover":
+            return owner.recover(pin, args.digest)
         return owner.authorize(pin, args.standing_sha256, tuple(args.binding_key))
     if args.action == "result":
+        if target is None:
+            if args.pin:
+                raise ValueError("A chosen folder has no retained snapshots.")
+            return guidance.record(folder, args.result)
+        pin = target.retained(args.pin) if args.pin else target.selected()
         return guidance.record(pin, args.result)
-    host = args.host_file or project.config / "host.yml"
+    host = args.host_file or config / "host.yml"
     unavailable = tuple(args.unavailable_account)
     excluded = tuple(args.excluded_vendor)
     if args.action == "resolve":
-        return direct.resolve_direct(
+        if target is not None:
+            pin = target.current(force=True)
+            selection = _selection(target, pin, require_sync=args.assignment is not None)
+        else:
+            pin = folder
+            selection = dict(
+                config_dir=str(folder),
+                policy_hash=hashlib.sha256(_regular(_fleet(folder))).hexdigest(),
+                source="override",
+            )
+        route = direct.resolve_direct(
             pin,
             host,
             args.binding_key,
             unavailable_accounts=unavailable,
             excluded_vendors=excluded,
         )
+        if selection.get("policy_hash") != route.get("policy_hash"):
+            raise ValueError("selected policy changed during resolution")
+        try:
+            current = hashlib.sha256(_regular(_fleet(pin))).hexdigest()
+        except (OSError, ValueError):
+            current = None
+        if current != route.get("policy_hash"):
+            raise ValueError("selected policy changed before handoff")
+        proposal = dict(selection)
+        proposal.update(route)
+        if args.assignment is not None:
+            proposal["guidance"] = guidance.prepare(pin, route, args.assignment)
+            _check_handoff(target, own, pin, host, route)
+        return proposal
 
     if acceptance is not None:
         from .foreground import record_acceptance
 
+        if target is None:
+            raise ValueError("Recording a guarded receipt requires a registered project.")
+        pin = target.retained(args.pin) if args.pin else target.selected()
         return record_acceptance(
-            project,
+            target,
             acceptance,
             pin,
             host,
@@ -197,8 +381,11 @@ def run(args: argparse.Namespace):
     if guarded:
         from .foreground import run as protect
 
+        if target is None:
+            raise ValueError("Foreground protection requires a registered project.")
+        pin = target.retained(args.pin) if args.pin else target.current(force=True)
         result = protect(
-            project,
+            target,
             pin,
             host,
             args.binding_key,
@@ -209,29 +396,63 @@ def run(args: argparse.Namespace):
         )
         return dict(result, snapshot=pin.name)
 
-    def before_effect(selected, machine, route):
-        if project.current() != selected or _identity(selected) != project.identity:
-            raise ValueError("Selection moved before delivery.")
-        watcher.check_handoff(selected, machine, route)
+    if args.action == "dispatch":
+        selection = None
+        if args.observe:
+            if args.pin:
+                if target is None:
+                    raise ValueError("A chosen folder has no retained snapshots.")
+                pin = target.retained(args.pin)
+            else:
+                pin = target.selected() if target is not None else folder
+            supervise = False
+            label, schema = getattr(args, "label", None), None
+        else:
+            if args.pin:
+                raise ValueError("A historical snapshot cannot grant a new dispatch.")
+            if target is not None:
+                pin = target.current(force=True)
+                selection = _selection(target, pin, require_sync=True)
+            else:
+                pin = folder
+            host_label, schema = host_watcher(folder)
+            label = args.label if args.label is not None else host_label
+            if args.supervise is not None:
+                supervise = bool(args.supervise)
+            else:
+                supervise = label is not None
+        explicit_label = getattr(args, "label", None) is not None
+        owner = None
+        if not args.observe and supervise and label is not None and target is not None:
+            owner = _watch_owner(target, label, schema)
+        if owner is not None:
+            def registration(selected, binding):
+                return owner.registration(selected, binding, host)
+        else:
+            registration = None
 
-    def registration(selected, binding):
-        return owner.registration(selected, binding, host)
+        def check(selected, host_file, route):
+            _check_handoff(target, own, selected, host_file, route)
 
-    receipt = dispatch.dispatch(
-        pin,
-        host,
-        args.binding_key,
-        args.assignment,
-        args.placement,
-        unavailable,
-        excluded,
-        before_effect,
-        observe=args.observe,
-        supervise=not args.observe,
-        watch_grant=registration if owner else None,
-        require_watch=owner is not None,
-    )
-    return dict(receipt, snapshot=pin.name)
+        receipt = dispatch.dispatch(
+            pin,
+            host,
+            args.binding_key,
+            args.assignment,
+            args.placement,
+            unavailable,
+            excluded,
+            check,
+            observe=args.observe,
+            supervise=supervise,
+            watch_grant=registration,
+            require_watch=explicit_label and supervise and not args.observe,
+        )
+        answer = dict(receipt, snapshot=pin.name, config_dir=str(pin))
+        if selection is not None and "replicas" in selection:
+            answer["replicas"] = selection["replicas"]
+        return answer
+    raise ValueError("Unknown command.")
 
 
 def main() -> int:
@@ -249,11 +470,12 @@ def main() -> int:
             return tpm_supervision.main(args.options, scope=Scope(args.config_dir, args.epic))
         result = run(args)
     except (ValueError, KeyError, OSError, sqlite3.Error, direct.yaml.YAMLError) as error:
+        reason = _reason(error)
         held = {"status": "held", "operation": args.action}
         if args.action == "apply":
-            held["reason"] = _reason(error)
+            held["reason"] = reason
+        print(reason, file=sys.stderr)
         if person:
-            print(held["reason"], file=sys.stderr)
             return 1
         print(json.dumps(held))
         return 1

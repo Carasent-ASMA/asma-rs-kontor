@@ -251,8 +251,11 @@ def test_observe_reads_recorded_selector_without_sync_or_bootstrap(projects, mon
         "--binding-key", "team/a/b", "--assignment", "task", "--placement", "place",
     ]
     monkeypatch.setattr(sys, "argv", flags)
-    assert main() == 1 and not project.state.exists()
-    assert json.loads(capsys.readouterr().out)["status"] == "held"
+    assert main() == 0 and not project.state.exists()
+    override = json.loads(capsys.readouterr().out)
+    assert override["config_dir"] == str(config) and override["snapshot"] == config.name
+    assert observed == [config]
+    observed.clear()
     pin = project.bind()
     _fleet(config).write_bytes(_fleet(config).read_bytes() + b"# not yet selected\n")
     assert main() == 0 and json.loads(capsys.readouterr().out)["snapshot"] == pin.name
