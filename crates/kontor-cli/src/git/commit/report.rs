@@ -170,10 +170,16 @@ pub(super) fn report_extras(
     let Ok(committed) = checks::committed_paths(repo, old_head, new_head, false) else {
         return;
     };
-    let shown: BTreeSet<&[u8]> = selected.iter().map(Vec::as_slice).collect();
+    fn normalized(path: &[u8]) -> &[u8] {
+        path.strip_suffix(b"/").unwrap_or(path)
+    }
+    let shown: BTreeSet<&[u8]> = selected
+        .iter()
+        .map(|path| normalized(path.as_slice()))
+        .collect();
     let extra: BTreeSet<&[u8]> = committed
         .iter()
-        .map(Vec::as_slice)
+        .map(|path| normalized(path.as_slice()))
         .filter(|path| !shown.contains(path))
         .collect();
     if !extra.is_empty() {

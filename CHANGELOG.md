@@ -72,8 +72,8 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `kontor git commit -m <message> [--push]` commits the chosen files in one
   repository and can publish the branch to its own remote branch. It selects
   the staged index by default, widens selection with `--include-unstaged`
-  (`git commit -a`) and `--include-untracked` (literal pathspec staging with
-  rollback of exactly those files if no commit is made), applies
+  (`git commit -a`) and `--include-untracked` (literal pathspec staging and
+  rollback of exactly those files after an ordinary failure or Ctrl+C), applies
   `orchestration/tooling.yml` subject rules and the existing body markers,
   preflights unfinished Git operations, conflicts, detached HEAD, `index.lock`
   and push policy, and can attest a GitHub push through Kontor. It supports
