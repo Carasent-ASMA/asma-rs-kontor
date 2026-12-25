@@ -48,7 +48,6 @@ vi.mock("@getpaseo/plugin/client/react-native", () => ({
 }));
 
 import { HostMonitorFooterItem } from "../client/host-monitor/footer";
-import { CHAT_SCREEN_ID } from "../client/chat-page";
 import { installationOf } from "../client/installations";
 import { selectSessionServer } from "../client/session-server";
 import type { DirectoryClient } from "../client/session-directory";
@@ -139,15 +138,14 @@ describe("Kontor client entry", () => {
 
     const cleanup = contribute(client);
 
-    expect(calls.map((call) => call.kind)).toEqual(["screen", "screen", "sidebar", "command", "command", "command", "footer"]);
+    expect(calls.map((call) => call.kind)).toEqual(["screen", "sidebar", "command", "command", "command", "footer"]);
 
     const screen = calls[0]!.value as ScreenContribution;
     expect(screen.id).toBe(SESSIONS_SCREEN_ID);
     expect(screen.title).toBe("Kontor");
     expect(typeof screen.Component).toBe("function");
-    expect((calls[1]!.value as ScreenContribution).id).toBe(CHAT_SCREEN_ID);
 
-    const sidebar = calls[2]!.value as SidebarContribution;
+    const sidebar = calls[1]!.value as SidebarContribution;
     expect(sidebar.id).toBe(SESSIONS_SIDEBAR_ID);
     expect(sidebar.title).toBe("Kontor");
     expect(typeof sidebar.Component).toBe("function");
@@ -163,7 +161,7 @@ describe("Kontor client entry", () => {
     expect(reactEffects.current).toHaveLength(1);
     reactEffects.current[0]!();
 
-    const command = calls[3]!.value as CommandContribution;
+    const command = calls[2]!.value as CommandContribution;
     expect(command.id).toBe(SESSIONS_COMMAND_ID);
     expect(command.title).toBe("Open Kontor");
     expect(command.context).toBe("global");
@@ -172,7 +170,7 @@ describe("Kontor client entry", () => {
     command.onSelect({ openScreen: (input) => opened.push(input) });
     expect(opened).toEqual([overview]);
 
-    const backCommand = calls[4]!.value as CommandContribution;
+    const backCommand = calls[3]!.value as CommandContribution;
     expect(backCommand.id).toBe(BACK_COMMAND_ID);
     expect(backCommand.id).not.toBe(SESSIONS_COMMAND_ID);
     expect(backCommand.title).toBe("Back to Kontor");
@@ -185,7 +183,7 @@ describe("Kontor client entry", () => {
     // Returning to Kontor never rewrites an opening time.
     expect(recordVisit).not.toHaveBeenCalled();
 
-    const switchCommand = calls[5]!.value as CommandContribution;
+    const switchCommand = calls[4]!.value as CommandContribution;
     expect(switchCommand.id).toBe(SWITCH_COMMAND_ID);
     expect(switchCommand.title).toBe("Start or switch Kontor session…");
     expect(switchCommand.context).toBe("global");
@@ -196,7 +194,7 @@ describe("Kontor client entry", () => {
     // Opening the sheet records nothing: only an open is a visit.
     expect(recordVisit).not.toHaveBeenCalled();
 
-    const footer = calls[6]!.value as FooterContribution;
+    const footer = calls[5]!.value as FooterContribution;
     expect(footer).toEqual({
       id: HOST_MONITOR_FOOTER_ID,
       title: "Host monitor",
@@ -208,7 +206,7 @@ describe("Kontor client entry", () => {
 
     cleanup();
     expect(stopReturnControl).toHaveBeenCalledTimes(1);
-    expect(cleaned).toEqual(["sidebar view", "sidebar view", "sidebar view", "screen", "screen", "sidebar", "command", "command", "command", "footer"]);
+    expect(cleaned).toEqual(["sidebar view", "sidebar view", "sidebar view", "screen", "sidebar", "command", "command", "command", "footer"]);
   });
 
   // Paseo resolves "kontor/<view id>" to the first installation in host order, so an older build on another host owns "kontor".

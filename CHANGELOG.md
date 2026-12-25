@@ -69,10 +69,9 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- The Kontor Paseo plugin can open a chat chosen in its sidebar on Kontor's own
-  page showing Paseo's own chat, without a workspace tab row: **More → Settings
-  → Chats without tabs**, per device and off by default. It needs Paseo 0.20 or
-  newer. **Open in workspace** opens the same chat with its tabs (ASMA-9792).
+- The Kontor Paseo plugin's **More → Settings → Hide chat tabs** device setting
+  hides Paseo's workspace tab row while a chat is open and the Kontor sidebar
+  view is shown; the row stays for a file or terminal (ASMA-9792).
 - `kontor git status` shows the selected workspace's repository status as a tree
   or schema-v1 JSON, with `--full`, `--all`, `--json`, `--deep`, `--watch`,
   `--config-dir` and `--project-root`. It is a local command group with no

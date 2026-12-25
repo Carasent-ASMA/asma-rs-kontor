@@ -21,7 +21,6 @@ vi.mock("react", () => ({
   useMemo: (fn: () => unknown) => fn(),
   useEffect: (fn: () => void, deps: unknown[]) => harness.current.react.useEffect(fn, deps),
 }));
-vi.mock("../client/chat-page", () => ({ useChatsWithoutTabs: () => false, useShownChat: () => null }));
 vi.mock("../client/anchored-menu", () => ({ AnchoredMenu: "AnchoredMenu", MenuItem: "MenuItem" }));
 vi.mock("react-native", () => ({ Text: "Text", View: "View" }));
 vi.mock("@getpaseo/plugin/client", () => ({
@@ -29,6 +28,7 @@ vi.mock("@getpaseo/plugin/client", () => ({
   useHosts: () => model.hosts,
   useAgents: () => [],
   useWorkspaces: () => [],
+  useSettings: () => ({ status: "loading" }),
 }));
 vi.mock("@getpaseo/plugin/client/react-native", () => ({ useToast: () => ({ error: () => {}, show: () => {} }) }));
 vi.mock("../client/use-session-directory", () => ({

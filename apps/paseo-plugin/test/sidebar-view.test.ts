@@ -3,7 +3,6 @@ import { describe, expect, it, vi } from "vitest";
 vi.mock("react-native", () => ({ Text: "Text", View: "View", Pressable: "Pressable", ScrollView: "ScrollView" }));
 vi.mock("@getpaseo/plugin/client", () => ({ useHosts: () => [], useAgents: () => [], useWorkspaces: () => [] }));
 vi.mock("@getpaseo/plugin/client/react-native", () => ({ Icon: "Icon", useToast: () => ({ error: () => {}, show: () => {} }) }));
-vi.mock("../client/chat-page", () => ({ useChatsWithoutTabs: () => false, useShownChat: () => null }));
 vi.mock("../client/anchored-menu", () => ({ AnchoredMenu: "AnchoredMenu", MenuItem: "MenuItem" }));
 vi.mock("../client/control-help", () => ({ ControlHelpProvider: "ControlHelpProvider" }));
 vi.mock("../client/start-switch-sheet", () => ({ useStartSwitch: () => ({ header: null, body: null, footer: null }) }));

@@ -71,7 +71,6 @@ vi.mock("../client/keyboard-shortcuts", async (original) => ({
 }));
 
 import { KontorScreen } from "../client/kontor-screen";
-import { ChatPage, useShownChat } from "../client/chat-page";
 import { DESTINATIONS, hostNavigation, navigate, NO_SCOPE, readRouteView, sessionScopeKey, type KontorRoute } from "../client/navigation-state";
 import { patchSessionView, readSessionView } from "../client/session-view-store";
 import type { SwitchView } from "../client/session-state-shortcuts";
@@ -93,6 +92,7 @@ import { ReadOnlyPage } from "../client/read-only-pages";
 import { TeamsSourcePage } from "../client/teams-source-page";
 import { OrganizationSettingsPage } from "../client/organization-settings-page";
 import { KeyboardSettingsCard } from "../client/keyboard-settings-card";
+import { HideChatTabsCard } from "../client/hide-chat-tabs";
 import { StartSwitchSheet, switchList } from "../client/start-switch-sheet";
 import { handOffOpen, takeHandOff, withdrawHandOff } from "../client/session-actions";
 
@@ -126,7 +126,6 @@ function mount(compact: boolean, initial?: Partial<KontorRoute>, at: { hostId?: 
   const component = entry.type as (props: PluginScreenProps) => ReactNode;
   let tree: ReactNode, drawn = 0;
   const committed: (readonly unknown[] | undefined)[] = [];
-  const cleanups = new Map<number, () => void>();
   const render = () => { model.cursor = 0; model.effects = []; drawn = model.updates; tree = component(props); };
   render();
   return {
@@ -139,13 +138,10 @@ function mount(compact: boolean, initial?: Partial<KontorRoute>, at: { hostId?: 
         const last = committed[index];
         if (deps && last && deps.length === last.length && deps.every((dep, at) => Object.is(dep, last[at]))) return;
         committed[index] = deps;
-        const cleanup = effect();
-        if (typeof cleanup === "function") cleanups.set(index, cleanup);
+        effect();
       });
       this.flush();
     },
-    /** Runs this page's effect cleanups, as React does when the page goes away. */
-    unmount() { for (const cleanup of [...cleanups.values()].reverse()) cleanup(); cleanups.clear(); },
     action(label: string) { const action = elements(tree).find((element) => element.props.label === label); if (!action) throw new Error(`Missing action ${label}`); return action; },
     click(label: string) { const action = this.action(label); const press = action.props.onPress; expect(typeof press).toBe("function"); if (typeof press === "function") press(); render(); },
     elements() { return elements(tree); },
@@ -171,39 +167,6 @@ it("passes the native Retry action through the HostScreen directory facade", () 
   expect(directory.retry).toBe(model.nativeRetry);
   directory.retry();
   expect(model.nativeRetry).toHaveBeenCalledOnce();
-});
-
-it("clears the shown chat and hides the covered chat page while the Kontor screen is on top", () => {
-  const chat = (() => {
-    const slots: unknown[] = [];
-    let effects: typeof model.effects = [];
-    const cleanups: Array<() => void> = [];
-    const withHooks = <T,>(run: () => T): T => {
-      const saved = { slots: model.slots, cursor: model.cursor, effects: model.effects, updates: model.updates };
-      model.slots = slots; model.cursor = 0;
-      try { return run(); } finally { model.slots = saved.slots; model.cursor = saved.cursor; model.effects = saved.effects; model.updates = saved.updates; }
-    };
-    return {
-      /** True while the chat page draws its chat rather than a covered placeholder. */
-      draw: () => withHooks(() => { model.effects = [];
-        const tree = ChatPage({ theme: { colors: {} }, host: { id: "srv_chat", label: "Host" }, layout: { compact: false, platform: "ios" }, params: { hostId: "srv_chat", agentId: "agt_chat" }, navigation: { openAgent: vi.fn(), openWorkspace: vi.fn(), openBrowser: vi.fn() } } as never);
-        effects = model.effects;
-        return isValidElement<Record<string, unknown>>(tree) && tree.props.testID === "kontor-chat-page"; }),
-      commit: () => withHooks(() => { for (const { effect } of effects) { const cleanup = effect(); if (typeof cleanup === "function") cleanups.push(cleanup); } }),
-      unmount: () => { for (const cleanup of cleanups.reverse()) cleanup(); cleanups.length = 0; },
-    };
-  })();
-  const screen = mount(false, { tab: "Overview" }, { hostId: "srv_kontor" });
-  try {
-    expect(chat.draw()).toBe(false);
-    chat.commit();
-    expect(chat.draw()).toBe(true);
-    expect(useShownChat()).toEqual({ hostId: "srv_chat", agentId: "agt_chat" });
-    screen.commit();
-    expect(useShownChat()).toBeNull();
-    expect(chat.draw()).toBe(false);
-  } finally { screen.unmount(); chat.unmount(); }
-  expect(useShownChat()).toBeNull();
 });
 
 describe("Kontor shell native actions", () => {
@@ -654,6 +617,11 @@ describe("Kontor shell native actions", () => {
     (card.props.copy as (text: string, what: string) => void)("Kontor received Cmd+`.", "Test result"); await Promise.resolve(); await Promise.resolve();
     expect(model.copyText).toHaveBeenCalledExactlyOnceWith("Kontor received Cmd+`.");
     expect(model.toastShow).toHaveBeenCalledExactlyOnceWith("Test result copied");
+  });
+  it("gives Settings the Hide chat tabs card, kept per device", () => {
+    const screen = mount(false, { tab: "Settings" });
+    const settings = screen.elements().find((node) => node.type === OrganizationSettingsPage)!;
+    expect((settings.props.hideChatTabs as ReactElement<Record<string, unknown>>).type).toBe(HideChatTabsCard);
   });
   it("restores the Plan reader view through Back and keeps it per plan", () => {
     model.sources = ["plan-a", "plan-b"].map((id) => ({ id, title: id, kind: "plan", path: `/configured/${id}.md`, workstream: null, epic: null, projectId: null, revisionKind: "working copy" }));

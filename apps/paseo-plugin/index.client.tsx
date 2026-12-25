@@ -12,7 +12,6 @@ import { contributePromotionCommand } from "./client/promotion-command";
 import { registerTopicOffer } from "./client/topic-offer";
 import { registerLimitNote } from "./client/limit-switch";
 import { KontorScreen } from "./client/kontor-screen";
-import { CHAT_SCREEN_ID, ChatPage, chatPageTitle, chatScreen, type ShownChat } from "./client/chat-page";
 import { contributePlanControl } from "./client/plan-control";
 import { installationOf, joinInstallations, type Installation } from "./client/installations";
 import { readPagesUntilJoined } from "./client/session-pages";
@@ -100,7 +99,6 @@ export default function contribute(client: PluginClientContext): () => void {
       title: "Kontor",
       Component: SummaryScreen,
     }),
-    client.addScreen({ id: CHAT_SCREEN_ID, title: chatPageTitle, Component: ChatPage }),
     client.addSidebarHeaderItem({
       id: SESSIONS_SIDEBAR_ID,
       title: "Kontor",
@@ -174,15 +172,12 @@ export default function contribute(client: PluginClientContext): () => void {
     open() { client.openScreen(overviewEntry()); },
     readPage: (input) => client.rpc(readSessionPage, input),
   };
-  // One function for every render, so the sidebar's navigation keeps its identity.
-  const onOpenChat = (chat: ShownChat, title?: string) => client.openScreen(chatScreen(chat, title));
   const sidebarView: Omit<PluginSidebarViewContribution, "id"> = {
     title: "Kontor",
     description: "Start or switch: session states, search and your desks, epics and workspaces.",
     Component: (props) => createElement(KontorSidebarView, {
       ...props, installation,
       onOpenKontor: (key: string, handoffHost: string) => openKontor((input) => client.openScreen(input), SESSIONS_SCREEN_ID, key, handoffHost),
-      onOpenChat,
     }),
   };
   installation.show();
