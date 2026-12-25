@@ -67,6 +67,22 @@ pub(super) fn run_input(repo: &Path, args: &[&str], input: &[u8]) -> Outcome {
     outcome(runner::write_git_with_input(repo, args, input))
 }
 
+/// A network fetch for the merged-pull-request guard, bounded by a timeout
+/// and stopped at once on an interrupt.
+pub(super) fn network_fetch(repo: &Path, args: &[&str]) -> Outcome {
+    let mut envs = Vec::new();
+    if let Some((key, value)) = push_ssh_env(repo, false) {
+        envs.push((key, value));
+    }
+    outcome(runner::network_git_with_timeout(
+        repo,
+        args,
+        &envs,
+        false,
+        runner::NETWORK_TIMEOUT,
+    ))
+}
+
 /// Check a remote even after Ctrl+C, without a terminal prompt and with a
 /// timeout.
 pub(super) fn remote_check(repo: &Path, args: &[&str]) -> Outcome {

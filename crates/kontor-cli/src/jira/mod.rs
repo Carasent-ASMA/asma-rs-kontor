@@ -11,6 +11,7 @@ mod describe;
 mod picker;
 mod search;
 mod site;
+mod status;
 mod time;
 mod transition;
 mod transition_errors;
@@ -52,6 +53,38 @@ pub(crate) fn create_option_candidates(
 
 pub(crate) fn create_ticket_types() -> &'static [&'static str] {
     create::TICKET_TYPES
+}
+
+pub(crate) fn transition_candidates_for(
+    config_dir: Option<&str>,
+    key: &str,
+    current: &OsStr,
+) -> Vec<CompletionCandidate> {
+    completion::transition_candidates_for(config_dir, key, current)
+}
+
+pub(crate) fn issue_key_in_branch(branch: &str, project_key: &str) -> Option<String> {
+    completion::issue_key_from_branch_name(branch, project_key)
+}
+
+pub(crate) use status::StatusRead;
+
+pub(crate) fn read_status(config_dir: Option<&str>, key: &str) -> StatusRead {
+    status::read(config_dir, key)
+}
+
+pub(crate) fn apply_transition(
+    key: String,
+    to: String,
+    dry_run: bool,
+    config_dir: Option<String>,
+) -> ExitClass {
+    transition::run(transition::TransitionOptions {
+        key,
+        to,
+        dry_run,
+        config_dir,
+    })
 }
 
 pub(crate) fn run(matches: &ArgMatches) -> ExitClass {

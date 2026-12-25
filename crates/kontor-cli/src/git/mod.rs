@@ -12,8 +12,11 @@ mod catalog;
 pub(crate) mod checkout;
 mod commit;
 mod config;
+mod gh;
 mod gitcmd;
 mod jira;
+mod merge_facts;
+mod merge_pr;
 mod name;
 mod publication;
 mod render;
@@ -57,6 +60,44 @@ pub(crate) fn branch_hotpatch_completion(
     current: &std::ffi::OsStr,
 ) -> Vec<clap_complete::engine::CompletionCandidate> {
     branch::hotpatch_version_candidates(current)
+}
+
+pub(crate) fn commit_transition_completion(
+    current: &std::ffi::OsStr,
+) -> Vec<clap_complete::engine::CompletionCandidate> {
+    let context = checkout::selection::completion_context();
+    let Some((settings, branch_config, root, entries, alias)) =
+        checkout::selection::completion_load_branch_workspace()
+    else {
+        return Vec::new();
+    };
+    let Ok(cwd) = std::env::current_dir().map(|path| path.canonicalize().unwrap_or(path)) else {
+        return Vec::new();
+    };
+    let Ok((_, path)) = commit::resolve_location(
+        context.repo.as_deref(),
+        &cwd,
+        &root,
+        &entries,
+        &alias,
+        &settings,
+    ) else {
+        return Vec::new();
+    };
+    let Some(branch) = commit::current_branch_for(&path, false) else {
+        return Vec::new();
+    };
+    let Some(project_key) = branch_config
+        .tracker_project_key
+        .clone()
+        .or_else(|| settings.project_key.clone())
+    else {
+        return Vec::new();
+    };
+    let Some(key) = crate::jira::issue_key_in_branch(&branch, &project_key) else {
+        return Vec::new();
+    };
+    crate::jira::transition_candidates_for(context.config_dir.as_deref(), &key, current)
 }
 
 pub(crate) fn worktree_issue_completion(
@@ -110,6 +151,9 @@ pub(crate) fn run(git_matches: &ArgMatches) -> ExitClass {
     }
     if name == "commit" {
         return commit::run(git_matches, status_matches);
+    }
+    if name == "merge-pr" {
+        return merge_pr::run(git_matches, status_matches);
     }
     if name != "status" {
         output::note(format!("unknown git command: {name}"));

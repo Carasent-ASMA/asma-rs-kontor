@@ -127,8 +127,8 @@ assert_cmd = "=2.2.2"
 predicates = "=3.1.4"
 wiremock = "=0.6.5"
 
-tauri = "=2.11.5"
-tauri-build = "=2.6.3"
+tauri = "=2.12.7"
+tauri-build = "=2.7.6"
 
 # Dev builds carry line tables only. Full DWARF debug info is the dominant cost
 # of target/ (the 1 TB dev disk filled to 94% on 2026-09-17, driven by parallel

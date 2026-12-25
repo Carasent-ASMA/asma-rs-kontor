@@ -107,6 +107,31 @@ pub(crate) fn transition_candidates(current: &OsStr) -> Vec<CompletionCandidate>
         .collect()
 }
 
+pub(crate) fn transition_candidates_for(
+    config_dir: Option<&str>,
+    key: &str,
+    current: &OsStr,
+) -> Vec<CompletionCandidate> {
+    let Some(current) = current.to_str() else {
+        return Vec::new();
+    };
+    let Ok(tracker) = load_tracker(config_dir) else {
+        return Vec::new();
+    };
+    let Ok(client) = build_client(&tracker, ClientSettings::completion()) else {
+        return Vec::new();
+    };
+    let key = normalize_issue_key(key);
+    let Ok(value) = run_future(client.issue_transitions_value(&key)) else {
+        return Vec::new();
+    };
+    let transitions = parse_transitions(&value);
+    completion_candidates(&transitions, current)
+        .into_iter()
+        .map(|(value, help)| CompletionCandidate::new(value).help(Some(safe_text(&help).into())))
+        .collect()
+}
+
 fn resolve_issue_key(context: &Context, project_key: &str) -> Option<String> {
     for arg in &context.args {
         let normalized = normalize_issue_key(arg);
@@ -141,7 +166,7 @@ fn branch_name(context: &Context) -> Option<String> {
     Some(branch.trim().to_owned())
 }
 
-fn issue_key_from_branch_name(branch: &str, project_key: &str) -> Option<String> {
+pub(crate) fn issue_key_from_branch_name(branch: &str, project_key: &str) -> Option<String> {
     let prefix = format!("{project_key}-");
     let bytes = branch.as_bytes();
     let mut start = 0;
