@@ -120,6 +120,7 @@ fn write_catalog(root: &Path, entries: &[&str]) {
 enum ModuleLayout {
     InFolder,
     ExternalGitDir,
+    SeparateGitDir,
 }
 
 struct Fixture {
@@ -137,6 +138,10 @@ impl Fixture {
 
     fn new_submodule_layout(entries: &[&str]) -> Self {
         Self::with_layout(entries, ModuleLayout::ExternalGitDir)
+    }
+
+    fn new_separate_git_dir_layout(entries: &[&str]) -> Self {
+        Self::with_layout(entries, ModuleLayout::SeparateGitDir)
     }
 
     fn with_layout(entries: &[&str], layout: ModuleLayout) -> Self {
@@ -170,12 +175,61 @@ impl Fixture {
     }
 
     fn module(&self, path: &str) -> PathBuf {
+        if matches!(self.layout, ModuleLayout::SeparateGitDir) {
+            return self.clone_separate_git_dir_module(path);
+        }
         let module = self.root.join(path);
         let origin = self.origin(path);
         init_repo(&module, Some(&origin));
         if matches!(self.layout, ModuleLayout::ExternalGitDir) {
             self.externalize_module_git_dir(path, &module);
         }
+        module
+    }
+
+    fn clone_separate_git_dir_module(&self, path: &str) -> PathBuf {
+        let origin = self.origin(path);
+        let seed = self
+            .temp
+            .path()
+            .join(format!("seed-separate-{}", path.replace('/', "-")));
+        init_repo(&seed, Some(&origin));
+        let git_dir = self.root.join(".git/modules").join(path);
+        let module = self.root.join(path);
+        fs::create_dir_all(git_dir.parent().unwrap()).unwrap();
+        fs::create_dir_all(module.parent().unwrap()).unwrap();
+        git(
+            self.temp.path(),
+            &[
+                "clone",
+                "-q",
+                "--separate-git-dir",
+                git_dir.to_str().unwrap(),
+                origin.to_str().unwrap(),
+                module.to_str().unwrap(),
+            ],
+        );
+        git(&module, &["config", "user.name", "Test"]);
+        git(&module, &["config", "user.email", "test@example.com"]);
+        fs::remove_dir_all(seed).unwrap();
+        assert!(module.join(".git").is_file());
+        let worktree = git_try(&module, &["config", "--get", "core.worktree"]);
+        assert!(
+            !worktree.status.success()
+                || String::from_utf8_lossy(&worktree.stdout).trim().is_empty(),
+            "separate-git-dir clone must have empty core.worktree"
+        );
+        let listed = git(&module, &["worktree", "list", "--porcelain"]);
+        let first = listed
+            .lines()
+            .next()
+            .and_then(|line| line.strip_prefix("worktree "))
+            .unwrap_or_else(|| panic!("missing first worktree entry: {listed}"));
+        assert_eq!(
+            Path::new(first).canonicalize().unwrap(),
+            git_dir.canonicalize().unwrap(),
+            "test layout must make git worktree list name the separate Git folder"
+        );
         module
     }
 
@@ -220,7 +274,9 @@ impl Fixture {
     fn absolute_git_dir(&self, path: &str) -> PathBuf {
         match self.layout {
             ModuleLayout::InFolder => self.root.join(path).join(".git"),
-            ModuleLayout::ExternalGitDir => self.root.join(".git/modules").join(path),
+            ModuleLayout::ExternalGitDir | ModuleLayout::SeparateGitDir => {
+                self.root.join(".git/modules").join(path)
+            }
         }
     }
 
@@ -5652,4 +5708,183 @@ fn external_git_layout_linked_worktree_owner_both_directions() {
     assert_eq!(output.status.code(), Some(0), "{}", combined(&output));
     assert_eq!(branch(&linked), "feature");
     assert_eq!(linked_before.1, head(&linked));
+}
+
+#[test]
+fn separate_git_dir_layout_stays_switches_and_blocks_linked_worktree() {
+    let fixture = Fixture::new_separate_git_dir_layout(&["shared/one", "linked/two"]);
+    let module = fixture.module("shared/one");
+    add_branch(&module, "develop");
+    let remote_commit = push_remote_update(&fixture, "shared/one", "remote-clone", |root| {
+        write_file_at(root, "remote.txt", "remote update\n");
+    });
+
+    let output = fixture.checkout(&module, &["master"]);
+    assert_eq!(output.status.code(), Some(0), "{}", combined(&output));
+    let text = combined(&output);
+    assert!(
+        text.contains("Checkout complete for 1 repo(s) + latest sync"),
+        "{text}"
+    );
+    assert_eq!(branch(&module), "master");
+    assert_eq!(head(&module), remote_commit);
+    assert_eq!(
+        fs::read_to_string(module.join("remote.txt")).unwrap(),
+        "remote update\n"
+    );
+
+    let output = fixture.checkout(&module, &["develop"]);
+    assert_eq!(output.status.code(), Some(0), "{}", combined(&output));
+    assert_eq!(branch(&module), "develop");
+    assert_eq!(status(&module), "");
+    let output = fixture.checkout(&module, &["master", "--no-latest"]);
+    assert_eq!(output.status.code(), Some(0), "{}", combined(&output));
+    assert_eq!(branch(&module), "master");
+    assert_eq!(head(&module), remote_commit);
+
+    let linked = fixture.root.join("linked/two");
+    fs::create_dir_all(linked.parent().unwrap()).unwrap();
+    git(
+        &module,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feature",
+            linked.to_str().unwrap(),
+            "master",
+        ],
+    );
+    assert_eq!(branch(&linked), "feature");
+    let main_before = (branch(&module), head(&module), status(&module));
+    let linked_before = (branch(&linked), head(&linked), status(&linked));
+    let output = fixture.checkout(&fixture.root, &["master", "--repo", "linked/two"]);
+    assert_eq!(output.status.code(), Some(1), "{}", combined(&output));
+    let text = combined(&output);
+    assert!(
+        text.contains("already checked out in another worktree"),
+        "{text}"
+    );
+    assert_eq!(
+        (branch(&module), head(&module), status(&module)),
+        main_before
+    );
+    assert_eq!(
+        (branch(&linked), head(&linked), status(&linked)),
+        linked_before
+    );
+}
+
+#[test]
+fn tag_and_branch_same_name_updates_and_switches_in_both_layouts() {
+    for layout in [ModuleLayout::InFolder, ModuleLayout::ExternalGitDir] {
+        let fixture = Fixture::with_layout(&["shared/one"], layout);
+        let module = fixture.module("shared/one");
+        add_branch(&module, "develop");
+        git(&module, &["tag", "master"]);
+        assert_eq!(
+            git(&module, &["symbolic-ref", "--short", "HEAD"]),
+            "heads/master",
+            "layout {layout:?}: tag same as branch must make --short ambiguous"
+        );
+
+        let remote_commit = push_remote_update(&fixture, "shared/one", "remote-clone", |root| {
+            write_file_at(root, "remote.txt", "remote update\n");
+        });
+        let output = fixture.checkout(&module, &["master"]);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "layout {layout:?}: {}",
+            combined(&output)
+        );
+        let text = combined(&output);
+        assert!(
+            text.contains("Checkout complete for 1 repo(s) + latest sync"),
+            "layout {layout:?}:\n{text}"
+        );
+        assert_eq!(
+            git(&module, &["symbolic-ref", "HEAD"]),
+            "refs/heads/master",
+            "layout {layout:?}"
+        );
+        assert_eq!(head(&module), remote_commit, "layout {layout:?}");
+        assert_eq!(
+            fs::read_to_string(module.join("remote.txt")).unwrap(),
+            "remote update\n",
+            "layout {layout:?}"
+        );
+
+        let output = fixture.checkout(&module, &["develop", "--no-latest"]);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "layout {layout:?}: {}",
+            combined(&output)
+        );
+        assert_eq!(
+            git(&module, &["symbolic-ref", "HEAD"]),
+            "refs/heads/develop",
+            "layout {layout:?}"
+        );
+        let output = fixture.checkout(&module, &["master", "--no-latest"]);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "layout {layout:?}: {}",
+            combined(&output)
+        );
+        assert_eq!(
+            git(&module, &["symbolic-ref", "HEAD"]),
+            "refs/heads/master",
+            "layout {layout:?}"
+        );
+        assert_eq!(head(&module), remote_commit, "layout {layout:?}");
+
+        let output = fixture.checkout(&module, &["develop", "--no-latest"]);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "layout {layout:?}: {}",
+            combined(&output)
+        );
+        let hook = fixture
+            .absolute_git_dir("shared/one")
+            .join("hooks/post-checkout");
+        fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        fs::write(
+            &hook,
+            "#!/bin/sh\necho 'post-checkout failed loudly' >&2\nexit 7\n",
+        )
+        .unwrap();
+        let mut permissions = fs::metadata(&hook).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&hook, permissions).unwrap();
+        let output = fixture.checkout(&module, &["master", "--no-latest"]);
+        assert_ne!(
+            output.status.code(),
+            Some(0),
+            "layout {layout:?}: {}",
+            combined(&output)
+        );
+        let text = combined(&output);
+        assert!(
+            text.contains("switched to 'master' but a hook failed"),
+            "layout {layout:?}:\n{text}"
+        );
+        assert!(
+            text.contains("shared/one: switched"),
+            "layout {layout:?}:\n{text}"
+        );
+        assert!(
+            !text.contains("shared/one: not switched"),
+            "layout {layout:?}:\n{text}"
+        );
+        assert_eq!(
+            git(&module, &["symbolic-ref", "HEAD"]),
+            "refs/heads/master",
+            "layout {layout:?}"
+        );
+    }
 }

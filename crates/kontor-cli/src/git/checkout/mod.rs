@@ -1016,16 +1016,6 @@ fn branch_exists_on_origin(path: &Path, branch: &str, verbose: bool) -> bool {
     .success()
 }
 
-fn resolve_git_relative(path: &Path, value: &str) -> PathBuf {
-    let candidate = Path::new(value);
-    let joined = if candidate.is_absolute() {
-        candidate.to_path_buf()
-    } else {
-        path.join(candidate)
-    };
-    joined.canonicalize().unwrap_or(joined)
-}
-
 struct WorktreeListEntry {
     path: String,
     branch: Option<String>,
@@ -1056,7 +1046,7 @@ fn parse_worktree_list(output: &str) -> Vec<WorktreeListEntry> {
     entries
 }
 
-fn main_worktree_owner(path: &Path, common_dir: &Path, listed: &str, verbose: bool) -> String {
+fn main_worktree_owner(path: &Path, listed: &str, verbose: bool) -> String {
     let configured = process::read_git(path, &["config", "--get", "core.worktree"], verbose);
     if configured.success() {
         let value = configured.stdout.trim();
@@ -1065,7 +1055,7 @@ fn main_worktree_owner(path: &Path, common_dir: &Path, listed: &str, verbose: bo
             let resolved = if relative.is_absolute() {
                 relative.to_path_buf()
             } else {
-                common_dir.join(relative)
+                Path::new(listed).join(relative)
             };
             let resolved = resolved.canonicalize().unwrap_or(resolved);
             return resolved.to_string_lossy().into_owned();
@@ -1079,43 +1069,21 @@ fn other_worktree_owner(path: &Path, branch: &str, verbose: bool) -> Option<Stri
     if !result.success() {
         return None;
     }
-    let git_dir = process::read_git(path, &["rev-parse", "--git-dir"], verbose);
-    let common = process::read_git(path, &["rev-parse", "--git-common-dir"], verbose);
-    let is_main_worktree = git_dir.success()
-        && common.success()
-        && !git_dir.stdout.trim().is_empty()
-        && !common.stdout.trim().is_empty()
-        && resolve_git_relative(path, git_dir.stdout.trim())
-            == resolve_git_relative(path, common.stdout.trim());
-    let common_dir = if common.success() && !common.stdout.trim().is_empty() {
-        Some(resolve_git_relative(path, common.stdout.trim()))
-    } else {
-        None
-    };
     let wanted = format!("refs/heads/{branch}");
-    let repo_path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     for (position, entry) in parse_worktree_list(&result.stdout).into_iter().enumerate() {
         if entry.branch.as_deref() != Some(wanted.as_str()) {
             continue;
         }
-        if position == 0 && is_main_worktree {
-            continue;
-        }
         let owner = if position == 0 {
-            match &common_dir {
-                Some(common_dir) => main_worktree_owner(path, common_dir, &entry.path, verbose),
-                None => entry.path.clone(),
-            }
+            main_worktree_owner(path, &entry.path, verbose)
         } else {
-            entry.path.clone()
+            entry.path
         };
         let owner_path = Path::new(&owner);
         let canonical = owner_path
             .canonicalize()
             .unwrap_or_else(|_| owner_path.to_path_buf());
-        if canonical != repo_path && Path::new(&entry.path) != path {
-            return Some(canonical.to_string_lossy().into_owned());
-        }
+        return Some(canonical.to_string_lossy().into_owned());
     }
     None
 }
@@ -1542,16 +1510,13 @@ fn interrupted_result(plan: &PlanItem) -> RepoResult {
 }
 
 fn current_branch(path: &Path, verbose: bool) -> Option<String> {
-    let result = process::cleanup_read_git(
-        path,
-        &["symbolic-ref", "--quiet", "--short", "HEAD"],
-        verbose,
-    );
+    let result = process::cleanup_read_git(path, &["symbolic-ref", "--quiet", "HEAD"], verbose);
     if !result.success() {
         return None;
     }
     let value = result.stdout.trim();
-    (!value.is_empty()).then(|| value.to_owned())
+    let name = value.strip_prefix("refs/heads/")?;
+    (!name.is_empty()).then(|| name.to_owned())
 }
 
 fn interrupted_failure(label: &str) -> Failure {
