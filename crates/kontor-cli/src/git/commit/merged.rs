@@ -27,15 +27,7 @@ fn safe(value: &str) -> String {
     gh::safe_text(value)
 }
 
-fn first_line(text: &str) -> String {
-    text.lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .map(gh::safe_text)
-        .unwrap_or_default()
-}
-
-fn list_merged_pars(rows: &Value) -> Result<Vec<MergedPr>, String> {
+fn parse_merged_prs(rows: &Value) -> Result<Vec<MergedPr>, String> {
     let Some(rows) = rows.as_array() else {
         return Err("gh pr list --state merged did not return a JSON list".to_owned());
     };
@@ -69,25 +61,8 @@ fn list_merged_prs(
     source_branch: &str,
     destination_branch: &str,
 ) -> Result<Vec<MergedPr>, LookupError> {
-    let arguments: Vec<String> = [
-        "pr",
-        "list",
-        "--repo",
-        repo_slug,
-        "--head",
-        source_branch,
-        "--base",
-        destination_branch,
-        "--state",
-        "merged",
-        "--json",
-        "url,number,headRefOid",
-        "--limit",
-        "100",
-    ]
-    .iter()
-    .map(|value| (*value).to_owned())
-    .collect();
+    let arguments =
+        super::pr_lookup::merged_list_arguments(repo_slug, source_branch, destination_branch);
     match gh::call_gh(&arguments, gh::GH_TIMEOUT, false) {
         GhCall::Missing => Err(LookupError::Failure(
             "GitHub CLI not found in PATH".to_owned(),
@@ -117,7 +92,7 @@ fn list_merged_prs(
                     "gh pr list --state merged returned unreadable JSON".to_owned(),
                 )
             })?;
-            list_merged_pars(&payload).map_err(LookupError::Failure)
+            parse_merged_prs(&payload).map_err(LookupError::Failure)
         }
     }
 }
@@ -159,11 +134,12 @@ fn is_ancestor(repo_path: &Path, ancestor: &str, descendant: &str) -> Result<boo
     if result.code == 1 {
         return Ok(false);
     }
-    let detail = first_line(if result.stderr.trim().is_empty() {
+    let detail = gh::first_line(if result.stderr.trim().is_empty() {
         &result.stdout
     } else {
         &result.stderr
-    });
+    })
+    .unwrap_or_default();
     let suffix = if detail.is_empty() {
         String::new()
     } else {
@@ -179,11 +155,12 @@ fn is_ancestor(repo_path: &Path, ancestor: &str, descendant: &str) -> Result<boo
 fn is_shallow_repository(repo_path: &Path) -> Result<bool, LookupError> {
     let result = read_git_checked(repo_path, &["rev-parse", "--is-shallow-repository"])?;
     if !result.success() {
-        let detail = first_line(if result.stderr.trim().is_empty() {
+        let detail = gh::first_line(if result.stderr.trim().is_empty() {
             &result.stdout
         } else {
             &result.stderr
-        });
+        })
+        .unwrap_or_default();
         let suffix = if detail.is_empty() {
             String::new()
         } else {
@@ -205,7 +182,7 @@ fn shallow_dry_run_failure(merged: &MergedPr, branch: &str) -> String {
 }
 
 fn fetch_outcome(output: &process::Outcome) -> String {
-    let detail = first_line(&output.output);
+    let detail = gh::first_line(&output.output).unwrap_or_default();
     if detail.is_empty() {
         format!("exit {}", output.code)
     } else {

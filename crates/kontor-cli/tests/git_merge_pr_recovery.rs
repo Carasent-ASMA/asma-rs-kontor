@@ -90,11 +90,11 @@ fn lost_merge_answer_rereads_true_state_and_never_retries_the_merge() {
 }
 
 #[test]
-fn merge_timeout_is_bounded_recovers_merged_and_exits_124() {
+fn merge_killed_gh_answer_recovers_merged_and_exits_zero() {
     let (fixture, gh, module, sha) = fixture_with_gh();
     let good = facts(
         73,
-        "EXM-60 Timeout merge",
+        "EXM-60 Killed merge",
         BRANCH,
         &sha,
         "master",
@@ -104,18 +104,14 @@ fn merge_timeout_is_bounded_recovers_merged_and_exits_124() {
     );
     let url = "https://github.com/example/one/pull/73";
     gh.set_command("pr view", json!([view_response(good)]));
-    gh.set_command("pr merge", json!([{"exit": 0, "sleep": 10}]));
+    gh.set_command("pr merge", json!([{"kill": 9}]));
     gh.set_command(
         "pr view state",
         json!([{"exit": 0, "stdout": format!("{{\"state\":\"MERGED\",\"url\":\"{url}\"}}\n")}]),
     );
-    let started = Instant::now();
     let output = gh.merge_pr(&fixture, &module, &["--pr", "73"]);
-    let elapsed = started.elapsed();
     let text = combined(&output);
-    assert_eq!(output.status.code(), Some(124), "{text}");
-    assert!(elapsed < Duration::from_secs(20), "took {elapsed:?}");
-    assert!(text.contains("GitHub merge timed out for PR #73"), "{text}");
+    assert_eq!(output.status.code(), Some(0), "{text}");
     assert!(
         text.contains(&format!("Pull request is merged: {url}")),
         "{text}"

@@ -92,7 +92,10 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   title, stops without a PR or status change when the work is already merged
   (deepening shallow history on a real run), reports a lost GitHub answer by
   re-reading the true state, applies a Jira transition only when the PR is open,
-  and sends GitHub text through a timeout and terminal-safe output. `--force`
+  and sends GitHub text through a timeout and terminal-safe output. GitHub
+  calls time out after 120 seconds, a re-read after a lost answer or
+  `gh auth status` after 30 seconds, and the merged-work fetch uses the
+  10-minute network Git limit. `--force`
   pushes and opens the PR without creating a commit, and `--dry-run` changes
   nothing locally, on GitHub or in Jira while still reading what it needs.
 - `kontor git merge-pr [--pr <number>] [--match-head <sha>] [--delete-branch]

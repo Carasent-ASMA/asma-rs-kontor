@@ -118,7 +118,6 @@ pub(crate) fn worktree_module_completion() -> Vec<clap_complete::engine::Complet
 
 pub(crate) fn run_worktree(worktree_matches: &ArgMatches) -> ExitClass {
     worktree::run(worktree_matches)
-
 }
 
 pub(crate) fn run(git_matches: &ArgMatches) -> ExitClass {

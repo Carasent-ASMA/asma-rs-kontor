@@ -55,22 +55,6 @@ fn parse_options(git_matches: &ArgMatches, matches: &ArgMatches) -> Options {
     }
 }
 
-fn first_line(text: &str) -> String {
-    text.lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .map(gh::safe_text)
-        .unwrap_or_default()
-}
-
-fn detail_line(output: &gh::GhOutput) -> String {
-    first_line(if output.stderr.trim().is_empty() {
-        &output.stdout
-    } else {
-        &output.stderr
-    })
-}
-
 fn read_pull_request(repo_slug: &str, selector: &str) -> Result<PullRequestFacts, ExitClass> {
     let arguments: Vec<String> = [
         "pr",
@@ -115,7 +99,7 @@ fn read_pull_request(repo_slug: &str, selector: &str) -> Result<PullRequestFacts
             gh::safe_text(selector),
             gh::safe_text(repo_slug)
         ));
-        let detail = detail_line(&output);
+        let detail = output.detail();
         if !detail.is_empty() {
             commit::say(detail);
         }
@@ -145,7 +129,7 @@ fn report_merge_failure(
         } else {
             commit::error(format!("GitHub refused to merge PR #{}", facts.number));
         }
-        let detail = detail_line(output);
+        let detail = output.detail();
         if !detail.is_empty() {
             commit::say(detail);
         }
@@ -156,15 +140,8 @@ fn report_merge_failure(
     if let Some((state, url)) = recovered.as_ref() {
         let url = gh::safe_text(url);
         if state.eq_ignore_ascii_case("MERGED") {
-            if output.timed_out {
-                commit::error(format!("GitHub merge timed out for PR #{}", facts.number));
-            }
             commit::say(format!("Pull request is merged: {url}"));
-            return if output.timed_out {
-                ExitClass::Code(124)
-            } else {
-                ExitClass::Success
-            };
+            return ExitClass::Success;
         }
         if state.eq_ignore_ascii_case("OPEN") {
             report_error();
@@ -357,6 +334,7 @@ pub(super) fn run(git_matches: &ArgMatches, matches: &ArgMatches) -> ExitClass {
             gh::safe_text(&facts.title),
             short_sha(&facts.head_sha)
         ));
+        commit::say("Dry run: Kontor publication attestation was not requested or checked");
         return ExitClass::Success;
     }
     if runner::interrupted() {
@@ -402,4 +380,52 @@ pub(super) fn run(git_matches: &ArgMatches, matches: &ArgMatches) -> ExitClass {
     }
     let recovered = commit::recover_pr_state(&repo_slug, &recovery_selector);
     report_merge_failure(&facts, &repo_slug, &recovery_selector, &output, recovered)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn facts() -> PullRequestFacts {
+        PullRequestFacts {
+            number: 73,
+            url: "https://github.com/example/one/pull/73".to_owned(),
+            title: "EXM-60 Timeout merge".to_owned(),
+            head_ref: "feat/EXM-60-merge".to_owned(),
+            head_sha: "a".repeat(40),
+            base_ref: "master".to_owned(),
+            state: "OPEN".to_owned(),
+            is_draft: false,
+            body: String::new(),
+        }
+    }
+
+    #[test]
+    fn cleared_up_lost_merge_answer_is_success_also_after_timeout() {
+        let output = gh::GhOutput {
+            code: 124,
+            timed_out: true,
+            ..Default::default()
+        };
+        let url = "https://github.com/example/one/pull/73".to_owned();
+        let class = report_merge_failure(
+            &facts(),
+            "example/one",
+            "73",
+            &output,
+            Some(("MERGED".to_owned(), url)),
+        );
+        assert_eq!(class, ExitClass::Success);
+        let class = report_merge_failure(
+            &facts(),
+            "example/one",
+            "73",
+            &output,
+            Some((
+                "OPEN".to_owned(),
+                "https://github.com/example/one/pull/73".to_owned(),
+            )),
+        );
+        assert_eq!(class, ExitClass::Code(124));
+    }
 }

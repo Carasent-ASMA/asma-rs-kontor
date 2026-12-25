@@ -96,6 +96,10 @@ stderr = response.get("stderr", "")
 sleep = float(response.get("sleep", 0))
 if sleep > 0:
     time.sleep(sleep)
+kill_signal = response.get("kill")
+if kill_signal:
+    os.kill(os.getpid(), int(kill_signal))
+    sys.exit(0)
 if stdout:
     sys.stdout.write(stdout)
 if stderr:

@@ -432,3 +432,45 @@ fn dry_run_previews_pr_without_commit_push_or_create() {
             .all(|call| call.argv[0] != "pr" || call.argv[1] == "list")
     );
 }
+
+#[test]
+fn create_pr_refuses_unreadable_upstream_before_commit_push_or_github() {
+    let fixture = Fixture::new(&["shared/one"]);
+    let gh = FakeGh::install(&fixture);
+    let module = module_with_github(&fixture);
+    git(&module, &["switch", "-q", "-c", "feat/EXM-20-upstream"]);
+    staged(&module, "upstream\n");
+    git(
+        &module,
+        &["config", "branch.feat/EXM-20-upstream.remote", "origin"],
+    );
+    git(
+        &module,
+        &[
+            "config",
+            "branch.feat/EXM-20-upstream.merge",
+            "refs/heads/feat/EXM-20-upstream",
+        ],
+    );
+    let ref_path = git_path(&module, "refs/remotes/origin/feat/EXM-20-upstream");
+    std::fs::create_dir_all(ref_path.parent().unwrap()).unwrap();
+    std::fs::write(&ref_path, "not-a-sha\n").unwrap();
+    let before = head(&module);
+    let output = gh.commit(
+        &fixture,
+        &module,
+        &["-m", "feat: Upstream", "--push", "--create-pr"],
+    );
+    let text = combined(&output);
+    assert_ne!(output.status.code(), Some(0), "{text}");
+    assert!(
+        text.contains(
+            "Cannot establish the push state of shared/one branch 'feat/EXM-20-upstream'"
+        ),
+        "{text}"
+    );
+    assert!(text.contains("Refusing to continue"), "{text}");
+    assert_eq!(head(&module), before);
+    assert_eq!(status(&module), "M  tracked.txt");
+    assert!(gh.invocations().is_empty(), "{:?}", gh.invocations());
+}

@@ -39,9 +39,10 @@ impl FakeGh {
         fs::write(
             &wrapper,
             format!(
-                "#!/bin/sh\ncase \" $* \" in\n  *' remote get-url '*) exec '{}' \"$@\" ;;\nesac\nexec '{}' -c url.{}.insteadOf=https://github.com/example/one.git \"$@\"\n",
+                "#!/bin/sh\ncase \" $* \" in\n  *' remote get-url '*) exec '{}' \"$@\" ;;\nesac\nexec '{}' -c url.{}.insteadOf=https://github.com/example/one.git -c url.{}.insteadOf=https://github.com/example/two.git \"$@\"\n",
                 real_git.display(),
                 real_git.display(),
+                local_origin.display(),
                 local_origin.display()
             ),
         )

@@ -70,14 +70,19 @@ fn squash_merge_success_uses_exact_bound_command_and_dry_run_changes_nothing() {
         text.contains("gh pr merge 60 --repo example/one --squash --match-head-commit"),
         "{text}"
     );
+    assert!(
+        text.contains("Dry run: Kontor publication attestation was not requested or checked"),
+        "{text}"
+    );
 }
 
 #[test]
 fn merge_attests_exact_pr_title_and_head_but_dry_run_and_without_attestation_skip_it() {
     let (fixture, gh, module, sha) = fixture_with_gh();
     let server = RealmServer::start(json!([project_entry(PROJECT_ID, &fixture.root)]));
-    let state_root = fixture.home.join(".local/state/kontor/exm");
+    let state_root = fixture.temp.path().join("custom-merge-realm");
     write_realm_state(&state_root, &server.url);
+    let state_root_arg = state_root.to_str().unwrap();
     let good = facts(
         61,
         "EXM-60 Attested merge",
@@ -97,7 +102,11 @@ fn merge_attests_exact_pr_title_and_head_but_dry_run_and_without_attestation_ski
     );
 
     view_ok(&fixture, &gh, good.clone());
-    let output = gh.merge_pr(&fixture, &module, &["--pr", "61"]);
+    let output = gh.merge_pr(
+        &fixture,
+        &module,
+        &["--pr", "61", "--state-root", state_root_arg],
+    );
     let text = combined(&output);
     assert_eq!(output.status.code(), Some(0), "{text}");
     let requests = server.attest_requests();
@@ -120,7 +129,17 @@ fn merge_attests_exact_pr_title_and_head_but_dry_run_and_without_attestation_ski
 
     gh.reset_log();
     view_ok(&fixture, &gh, good.clone());
-    let output = gh.merge_pr(&fixture, &module, &["--pr", "61", "--without-attestation"]);
+    let output = gh.merge_pr(
+        &fixture,
+        &module,
+        &[
+            "--pr",
+            "61",
+            "--state-root",
+            state_root_arg,
+            "--without-attestation",
+        ],
+    );
     let text = combined(&output);
     assert_eq!(output.status.code(), Some(0), "{text}");
     assert!(

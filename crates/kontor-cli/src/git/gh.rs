@@ -7,11 +7,11 @@ use std::time::Duration;
 
 use super::checkout::process as runner;
 
-pub(super) const GH_TIMEOUT: Duration = Duration::from_secs(8);
-pub(super) const GH_RECOVERY_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const GH_TIMEOUT: Duration = Duration::from_secs(120);
+pub(super) const GH_RECOVERY_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) const PR_VIEW_FIELDS: &str =
     "number,url,title,body,headRefName,headRefOid,baseRefName,state,isDraft,mergeStateStatus";
-const GH_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
+const GH_AUTH_TIMEOUT: Duration = Duration::from_secs(30);
 const TOKEN_VARS: [&str; 3] = ["COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"];
 
 #[derive(Debug, Default)]
@@ -48,7 +48,7 @@ fn trimmed_env(name: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-fn first_line(text: &str) -> Option<String> {
+pub(super) fn first_line(text: &str) -> Option<String> {
     text.lines()
         .map(str::trim)
         .find(|line| !line.is_empty())
@@ -250,6 +250,35 @@ pub(super) fn slug_warning(repo_path: &Path, error: RepoSlugError) -> String {
         RepoSlugError::NotGithub => format!("Remote host is not GitHub for repo: {path}"),
         RepoSlugError::InvalidSlug => {
             format!("Cannot parse GitHub owner/repo from remote for repo: {path}")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn github_time_limits_are_bounded_and_use_a_short_test_parameter() {
+        assert_eq!(GH_TIMEOUT, Duration::from_secs(120));
+        assert_eq!(GH_RECOVERY_TIMEOUT, Duration::from_secs(30));
+        assert_eq!(GH_AUTH_TIMEOUT, Duration::from_secs(30));
+        for recover in [false, true] {
+            let mut command = Command::new("sleep");
+            command.arg("5");
+            let started = Instant::now();
+            let result = runner::run_program(command, Duration::from_millis(100), recover);
+            assert_eq!(result.code, 124);
+            assert!(result.timed_out);
+            assert!(
+                result
+                    .stderr
+                    .contains("network command timed out after 100 ms"),
+                "{}",
+                result.stderr
+            );
+            assert!(started.elapsed() < Duration::from_secs(2));
         }
     }
 }

@@ -339,48 +339,105 @@ fn lost_pr_create_answer_unknown_reports_check_and_exit_code() {
 }
 
 #[test]
-fn pr_create_timeout_is_bounded_recovers_open_and_exits_124() {
+fn pr_create_killed_gh_answer_recovers_open_and_exits_zero() {
     let fixture = Fixture::new(&["shared/one"]);
     let gh = FakeGh::install(&fixture);
     let module = module_with_github(&fixture);
-    prepare_push_pr(&module, "feat/EXM-20-timeout");
+    prepare_push_pr(&module, "feat/EXM-20-killed");
     gh.set_command(
         "pr list open",
         json!([
             {"exit": 0, "stdout": "[]"},
             {
                 "exit": 0,
-                "stdout": "[{\"url\":\"https://github.com/example/one/pull/100\",\"title\":\"EXM-20 Timeout\",\"number\":100}]\n"
+                "stdout": "[{\"url\":\"https://github.com/example/one/pull/100\",\"title\":\"EXM-20 Killed\",\"number\":100}]\n"
             }
         ]),
     );
-    gh.set_command(
-        "pr create",
-        json!([{"exit": 0, "sleep": 10, "stdout": "https://github.com/example/one/pull/100\n"}]),
-    );
-    let started = Instant::now();
+    gh.set_command("pr create", json!([{"kill": 9}]));
     let output = gh.commit(
         &fixture,
         &module,
-        &["-m", "feat: Timeout", "--push", "--create-pr"],
+        &["-m", "feat: Killed", "--push", "--create-pr"],
     );
-    let elapsed = started.elapsed();
     let text = combined(&output);
-    assert_eq!(output.status.code(), Some(124), "{text}");
-    assert!(elapsed < Duration::from_secs(20), "took {elapsed:?}");
-    assert!(
-        text.contains("GitHub PR creation timed out for shared/one"),
-        "{text}"
-    );
+    assert_eq!(output.status.code(), Some(0), "{text}");
     assert!(
         text.contains("Pull request is open: https://github.com/example/one/pull/100"),
         "{text}"
     );
     assert!(
-        text.contains("Commit and push already completed for shared/one; PR step timed out"),
+        text.contains("Commit flow complete for shared/one"),
         "{text}"
     );
     assert_eq!(calls_starting(&gh, &["pr", "create"]).len(), 1);
+}
+
+#[test]
+fn lost_pr_create_answer_recovers_open_and_applies_the_status_change() {
+    let server = JiraServer::start(vec![jira_issue(
+        500,
+        "EXM-20",
+        "Bug",
+        "Recovered transition",
+        "2026-01-01T00:00:00.000Z",
+        &[],
+    )]);
+    server.set_transitions(
+        "EXM-20",
+        vec![json!({
+            "id": "41",
+            "name": "In Review",
+            "to": {"name": "In Review", "statusCategory": {"key": "indeterminate", "name": "In Review"}}
+        })],
+    );
+    let fixture = Fixture::new_with_site(&["shared/one"], Some(&server.url));
+    let gh = FakeGh::install(&fixture);
+    let module = module_with_github(&fixture);
+    prepare_push_pr(&module, "feat/EXM-20-recovered");
+    gh.set_command(
+        "pr list open",
+        json!([
+            {"exit": 0, "stdout": "[]"},
+            {
+                "exit": 0,
+                "stdout": "[{\"url\":\"https://github.com/example/one/pull/102\",\"title\":\"EXM-20 Recovered\",\"number\":102}]\n"
+            }
+        ]),
+    );
+    gh.set_command(
+        "pr create",
+        json!([{"exit": 1, "stderr": "connection reset"}]),
+    );
+    let mut command = gh.command(&fixture, &module);
+    fixture.with_jira(&mut command, &server.url);
+    command
+        .arg("git")
+        .arg("commit")
+        .arg("--config-dir")
+        .arg(&fixture.config)
+        .arg("--project-root")
+        .arg(&fixture.root)
+        .args([
+            "-m",
+            "feat: Recovered",
+            "--push",
+            "--create-pr",
+            "--transition",
+            "In Review",
+        ]);
+    let output = command.output().unwrap();
+    let text = combined(&output);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(
+        text.contains("Pull request is open: https://github.com/example/one/pull/102"),
+        "{text}"
+    );
+    assert_eq!(server.changes().len(), 1, "{:?}", server.changes());
+    assert!(
+        text.contains("Jira issue transitioned: EXM-20 -> In Review (In Review)"),
+        "{text}"
+    );
 }
 
 #[test]

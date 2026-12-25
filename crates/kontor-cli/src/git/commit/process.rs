@@ -12,7 +12,6 @@ use std::time::Duration;
 use super::super::checkout::process as runner;
 
 const VERIFY_TIMEOUT: Duration = Duration::from_secs(15);
-const NETWORK_TIMEOUT: Duration = Duration::from_secs(30);
 const KEEPALIVE: &str =
     "ssh -o ServerAliveInterval=20 -o ServerAliveCountMax=30 -o TCPKeepAlive=yes";
 const KEEPALIVE_BATCH: &str =
@@ -75,11 +74,12 @@ pub(super) fn network_fetch(repo: &Path, args: &[&str]) -> Outcome {
     if let Some((key, value)) = push_ssh_env(repo, false) {
         envs.push((key, value));
     }
-    outcome(runner::network_git_timeout(
+    outcome(runner::network_git_with_timeout(
         repo,
         args,
         &envs,
-        NETWORK_TIMEOUT,
+        false,
+        runner::NETWORK_TIMEOUT,
     ))
 }
 

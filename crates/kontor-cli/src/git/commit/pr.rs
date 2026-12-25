@@ -16,6 +16,7 @@ use super::report::{clamp_code, error, say, warn};
 use super::target::{Options, Target};
 use super::title;
 
+#[derive(Debug, PartialEq, Eq)]
 pub(super) enum PrStep {
     Open,
     Stop { code: u8, merged: bool },
@@ -141,14 +142,6 @@ fn recovered_outcome(
 ) -> PrStep {
     match state {
         RecoveredState::Open(url) => {
-            if output.timed_out {
-                error(format!(
-                    "GitHub PR creation timed out for {}",
-                    ctx.target.label
-                ));
-                say(format!("Pull request is open: {}", gh::safe_text(&url)));
-                return PrStep::TimedOut;
-            }
             say(format!("Pull request is open: {}", gh::safe_text(&url)));
             PrStep::Open
         }
@@ -384,4 +377,48 @@ pub(super) fn create_or_reuse(
         };
     }
     create_pr(ctx, &repo_slug, &resolved_title, &resolved_body, pushed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn cleared_up_lost_create_answer_is_open_also_after_timeout() {
+        let target = Target {
+            label: "shared/one".to_owned(),
+            path: PathBuf::from("."),
+        };
+        let branch_settings = BranchSettings {
+            tracker_site: None,
+            tracker_project_key: Some("EXM".to_owned()),
+            branch_types: None,
+            branch_display_order: None,
+            branch_rules: None,
+        };
+        let options = Options::default();
+        let context = PrContext {
+            target: &target,
+            branch: "feat/EXM-20-timeout",
+            base_branch: "master",
+            branch_settings: &branch_settings,
+            project_key: Some("EXM"),
+            workspace_root: Path::new("."),
+            options: &options,
+        };
+        let output = gh::GhOutput {
+            code: 124,
+            timed_out: true,
+            ..Default::default()
+        };
+        let step = recovered_outcome(
+            &context,
+            "example/one",
+            true,
+            &output,
+            RecoveredState::Open("https://github.com/example/one/pull/100".to_owned()),
+        );
+        assert_eq!(step, PrStep::Open);
+    }
 }

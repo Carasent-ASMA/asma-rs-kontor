@@ -73,7 +73,7 @@ fn open_list_arguments(
     .collect()
 }
 
-fn merged_list_arguments(
+pub(super) fn merged_list_arguments(
     repo_slug: &str,
     source_branch: &str,
     destination_branch: &str,

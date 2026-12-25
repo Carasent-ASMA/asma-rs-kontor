@@ -256,3 +256,57 @@ fn without_attestation_warns_and_creates_pr_without_contacting_realm() {
     assert!(server.attest_requests().is_empty());
     assert_eq!(create_calls(&gh), 1);
 }
+
+#[test]
+fn pr_attestation_uses_push_address_and_state_root_option() {
+    let fixture = Fixture::new(&["shared/one"]);
+    let option_server = RealmServer::start(projects_for(&fixture));
+    let env_server = RealmServer::start(projects_for(&fixture));
+    let option_root = fixture.temp.path().join("option-realm");
+    let env_root = fixture.temp.path().join("env-realm");
+    write_realm_state(&option_root, &option_server.url);
+    write_realm_state(&env_root, &env_server.url);
+    let gh = FakeGh::install(&fixture);
+    let module = fixture.module("shared/one");
+    use_github_origin(&module, &fixture, "example/one");
+    git(
+        &module,
+        &[
+            "config",
+            "remote.origin.pushurl",
+            "https://github.com/example/two.git",
+        ],
+    );
+    git(&module, &["switch", "-q", "-c", "feat/EXM-30-push-address"]);
+    staged(
+        &module,
+        "push address
+",
+    );
+    let output = gh.commit_with_env(
+        &fixture,
+        &module,
+        &[("KONTOR_STATE_ROOT", env_root.to_str().unwrap())],
+        &[
+            "--state-root",
+            option_root.to_str().unwrap(),
+            "-m",
+            "feat: Push address",
+            "--push",
+            "--create-pr",
+        ],
+    );
+    let text = combined(&output);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(env_server.attest_requests().is_empty(), "{text}");
+    let requests = option_server.attest_requests();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    for request in requests {
+        assert_eq!(
+            request.body.as_ref().unwrap()["repository"],
+            "example/two",
+            "{text}"
+        );
+    }
+    assert_eq!(create_calls(&gh), 1);
+}
