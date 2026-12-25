@@ -215,7 +215,7 @@ def test_resolve_assignment_prepares_guidance_and_rechecks_host_and_policy(world
         "--binding-key", BINDING, "--host-file", str(host), "--assignment", str(assignment),
     )
     assert code == 1 and json.loads(out)["status"] == "held"
-    assert "selected host changed during guidance" in err
+    assert err.strip() == "selected host changed during guidance" and str(host) not in err
 
 
 def test_dispatch_label_precedence_supervise_defaults_and_observe(world, monkeypatch, capsys):

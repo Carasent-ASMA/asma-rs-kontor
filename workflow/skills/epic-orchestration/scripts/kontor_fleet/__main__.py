@@ -416,31 +416,75 @@ def run(args: argparse.Namespace):
                 supervise = label is not None
         explicit_label = args.label is not None
         owner = None
+        watch_reason = None
+        grant_seen = False
+        if not args.observe and supervise and label is None:
+            watch_reason = watcher.NO_WATCHER
         if not args.observe and supervise and label is not None and target is not None:
             owner = _watch_owner(target, label, schema)
         if owner is not None:
             def registration(selected, binding):
-                return owner.registration(selected, binding, host)
+                nonlocal grant_seen, watch_reason
+                token = owner.registration(selected, binding, host)
+                if token:
+                    grant_seen = True
+                else:
+                    try:
+                        watch_reason = owner.unwatched_reason(selected, binding, host)
+                    except Exception:
+                        watch_reason = watcher.WATCH_UNUSABLE
+                return token
         else:
             registration = None
 
         def check(selected, host_file, route):
             _check_handoff(target, own, selected, host_file, route)
 
-        receipt = dispatch.dispatch(
-            pin,
-            host,
-            args.binding_key,
-            args.assignment,
-            args.placement,
-            unavailable,
-            excluded,
-            check,
-            observe=args.observe,
-            supervise=supervise,
-            watch_grant=registration,
-            require_watch=explicit_label and supervise and not args.observe,
-        )
+        require_watch = explicit_label and supervise and not args.observe
+        try:
+            receipt = dispatch.dispatch(
+                pin,
+                host,
+                args.binding_key,
+                args.assignment,
+                args.placement,
+                unavailable,
+                excluded,
+                check,
+                observe=args.observe,
+                supervise=supervise,
+                watch_grant=registration,
+                require_watch=require_watch,
+            )
+        except ValueError as error:
+            if (
+                require_watch
+                and watch_reason is not None
+                and not grant_seen
+                and str(error) in {
+                    "Missing watcher grant or verified parent.",
+                    "Missing watcher grant for supervised dispatch; nothing was started.",
+                }
+            ):
+                reason = watch_reason[0].upper() + watch_reason[1:] + "."
+                raise ValueError(f"{reason} Nothing was started.") from None
+            raise
+        if supervise and not args.observe and not grant_seen:
+            reason = watch_reason
+            if reason is None:
+                if label is None:
+                    reason = watcher.NO_WATCHER
+                elif owner is not None:
+                    try:
+                        reason = owner.unwatched_reason(pin, args.binding_key, host)
+                    except Exception:
+                        reason = watcher.WATCH_UNUSABLE
+                else:
+                    reason = watcher.WATCH_UNUSABLE
+            print(
+                f"Warning: {reason}; dispatch continues without supervision.",
+                file=sys.stderr,
+            )
         answer = dict(receipt, snapshot=pin.name, config_dir=str(pin))
         if selection is not None and "replicas" in selection:
             answer["replicas"] = selection["replicas"]

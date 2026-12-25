@@ -309,6 +309,11 @@ fn build_arg(spec: &OptionSpec) -> Arg {
             .action(ArgAction::Append)
             .required(spec.required),
     };
+    if spec.id == "supervise" {
+        arg = arg.overrides_with("no_supervise");
+    } else if spec.id == "no_supervise" {
+        arg = arg.overrides_with("supervise");
+    }
     if let Some(hint) = spec.hint {
         arg = arg.value_hint(hint);
     }
@@ -340,7 +345,7 @@ pub(crate) fn run(matches: &ArgMatches) -> ExitClass {
     let mut program = Command::new(PROGRAM);
     // Without a named folder the program uses the one it has registered.
     if let Some(folder) = folder {
-        program.arg("--config-dir").arg(folder);
+        program.arg(format!("--config-dir={}", folder.display()));
     }
     program.arg(spec.name);
     for option in spec.options {
@@ -356,7 +361,7 @@ pub(crate) fn run(matches: &ArgMatches) -> ExitClass {
             ValueKind::Value | ValueKind::Multiple => {
                 if let Some(values) = command.get_many::<String>(option.id) {
                     for value in values {
-                        program.arg(format!("--{}", option.long)).arg(value);
+                        program.arg(format!("--{}={value}", option.long));
                     }
                 }
             }

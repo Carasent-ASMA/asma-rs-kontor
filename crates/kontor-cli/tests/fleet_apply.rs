@@ -33,13 +33,13 @@ fn the_program_gets_the_choice_and_its_exit_code_returns() {
         .code(7)
         .stdout("[apply]\n");
     let folder = home.path().canonicalize().expect("a folder");
-    let named = format!("[--config-dir]\n[{}]\n[apply]\n", folder.display());
+    let named = format!("[--config-dir={}]\n[apply]\n", folder.display());
     kontor(home.path())
         .args(["fleet", "apply", "--yes", "abc", "--config-dir"])
         .arg(home.path())
         .assert()
         .code(7)
-        .stdout(format!("{named}[--yes]\n[abc]\n"));
+        .stdout(format!("{named}[--yes=abc]\n"));
     kontor(home.path())
         .env("KONTOR_CONFIG_DIR", home.path())
         .args(["fleet", "apply"])
@@ -96,7 +96,7 @@ fn a_missing_or_blocked_program_is_named() {
 fn every_agent_work_command_forwards_explicit_options_one_by_one() {
     let home = installed();
     let folder = home.path().canonicalize().expect("a folder");
-    let named = format!("[--config-dir]\n[{}]\n", folder.display());
+    let named = format!("[--config-dir={}]\n", folder.display());
     let cases: Vec<(Vec<&str>, String)> = vec![
         (
             vec!["fleet", "show", "--sync", "--config-dir"],
@@ -120,9 +120,9 @@ fn every_agent_work_command_forwards_explicit_options_one_by_one() {
                 "--assignment",
                 "assignment.json",
             ],
-            "[resolve]\n[--binding-key]\n[team/example/make]\n[--host-file]\n[host.yml]\n\
-             [--unavailable-account]\n[one]\n[--unavailable-account]\n[two]\n\
-             [--excluded-vendor]\n[red]\n[--assignment]\n[assignment.json]\n"
+            "[resolve]\n[--binding-key=team/example/make]\n[--host-file=host.yml]\n\
+             [--unavailable-account=one]\n[--unavailable-account=two]\n\
+             [--excluded-vendor=red]\n[--assignment=assignment.json]\n"
                 .to_owned(),
         ),
         (
@@ -145,9 +145,9 @@ fn every_agent_work_command_forwards_explicit_options_one_by_one() {
                 "--excluded-vendor",
                 "blue",
             ],
-            "[dispatch]\n[--binding-key]\n[team/example/make]\n[--host-file]\n[host.yml]\n\
-             [--assignment]\n[assignment.json]\n[--placement]\n[placement.json]\n\
-             [--excluded-vendor]\n[red]\n[--excluded-vendor]\n[blue]\n[--observe]\n\
+            "[dispatch]\n[--binding-key=team/example/make]\n[--host-file=host.yml]\n\
+             [--assignment=assignment.json]\n[--placement=placement.json]\n\
+             [--excluded-vendor=red]\n[--excluded-vendor=blue]\n[--observe]\n\
              [--no-supervise]\n"
                 .to_owned(),
         ),
@@ -166,9 +166,9 @@ fn every_agent_work_command_forwards_explicit_options_one_by_one() {
                 "--label",
                 "example.watcher",
             ],
-            "[dispatch]\n[--binding-key]\n[team/example/make]\n[--assignment]\n\
-             [assignment.json]\n[--placement]\n[placement.json]\n[--supervise]\n\
-             [--label]\n[example.watcher]\n"
+            "[dispatch]\n[--binding-key=team/example/make]\n\
+             [--assignment=assignment.json]\n[--placement=placement.json]\n[--supervise]\n\
+             [--label=example.watcher]\n"
                 .to_owned(),
         ),
         (
@@ -181,8 +181,8 @@ fn every_agent_work_command_forwards_explicit_options_one_by_one() {
                 "--pin",
                 "0123456789abcdef0123456789abcdef01234567",
             ],
-            "[result]\n[--result]\n[result.json]\n\
-             [--pin]\n[0123456789abcdef0123456789abcdef01234567]\n"
+            "[result]\n[--result=result.json]\n\
+             [--pin=0123456789abcdef0123456789abcdef01234567]\n"
                 .to_owned(),
         ),
         (
@@ -195,8 +195,8 @@ fn every_agent_work_command_forwards_explicit_options_one_by_one() {
                 "--label",
                 "example.watcher",
             ],
-            "[recover]\n[--digest]\n[0123456789abcdef0123456789abcdef01234567]\n\
-             [--label]\n[example.watcher]\n"
+            "[recover]\n[--digest=0123456789abcdef0123456789abcdef01234567]\n\
+             [--label=example.watcher]\n"
                 .to_owned(),
         ),
         (
@@ -211,10 +211,10 @@ fn every_agent_work_command_forwards_explicit_options_one_by_one() {
                 "--binding-key",
                 "team/example/verify",
             ],
-            "[authorize-recovery]\n[--standing-sha256]\n\
-             [abcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcd]\n\
-             [--binding-key]\n[team/example/make]\n[--binding-key]\n\
-             [team/example/verify]\n"
+            "[authorize-recovery]\n\
+             [--standing-sha256=abcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcd]\n\
+             [--binding-key=team/example/make]\n\
+             [--binding-key=team/example/verify]\n"
                 .to_owned(),
         ),
     ];
@@ -239,6 +239,64 @@ fn every_agent_work_command_forwards_explicit_options_one_by_one() {
         .assert()
         .code(7)
         .stdout(format!("{named}[show]\n"));
+}
+
+#[test]
+fn the_last_supervision_switch_wins() {
+    let home = installed();
+    let base = [
+        "fleet",
+        "dispatch",
+        "--binding-key",
+        "team/example/make",
+        "--host-file",
+        "host.yml",
+        "--assignment",
+        "assignment.json",
+        "--placement",
+        "placement.json",
+    ];
+    for (flags, expected) in [
+        (vec!["--no-supervise", "--supervise"], "[--supervise]"),
+        (vec!["--supervise", "--no-supervise"], "[--no-supervise]"),
+    ] {
+        let output = kontor(home.path())
+            .args(base)
+            .args(flags)
+            .output()
+            .expect("the program runs");
+        assert_eq!(output.status.code(), Some(7), "{output:?}");
+        let switches: Vec<String> = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter(|line| *line == "[--supervise]" || *line == "[--no-supervise]")
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(switches, vec![expected], "{output:?}");
+    }
+}
+
+#[test]
+fn values_are_passed_on_as_one_word() {
+    let home = installed();
+    let output = kontor(home.path())
+        .args([
+            "fleet",
+            "dispatch",
+            "--binding-key=-dash",
+            "--host-file=",
+            "--assignment=assignment.json",
+            "--placement=placement.json",
+            "--no-supervise",
+        ])
+        .output()
+        .expect("the program runs");
+    assert_eq!(output.status.code(), Some(7), "{output:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "[dispatch]\n[--binding-key=-dash]\n[--host-file=]\n\
+         [--assignment=assignment.json]\n[--placement=placement.json]\n[--no-supervise]\n",
+        "{output:?}"
+    );
 }
 
 #[test]

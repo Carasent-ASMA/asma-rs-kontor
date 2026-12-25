@@ -2902,7 +2902,7 @@ and returning its exit code:
 ```sh
 kontor fleet show [--sync]
 kontor fleet resolve --binding-key KEY --host-file HOST [--assignment FILE]
-kontor fleet dispatch --binding-key KEY --host-file HOST --assignment FILE --placement FILE [--observe]
+kontor fleet dispatch --binding-key KEY --host-file HOST --assignment FILE --placement FILE [--observe] [--pin DIGEST] [--supervise | --no-supervise] [--label LABEL]
 kontor fleet result --result FILE
 kontor fleet recover --digest DIGEST
 kontor fleet authorize-recovery --standing-sha256 SHA256 --binding-key KEY
@@ -2912,13 +2912,15 @@ Each takes `--config-dir PATH` or `KONTOR_CONFIG_DIR`. A registered project
 folder uses that project's machine selection; any other chosen folder is read
 directly for that call and never changes the machine's saved selection. Naming
 the registered project folder explicitly with `--config-dir` still counts as
-the machine's own folder. Reading (`show`, `resolve`, `dispatch --observe`,
-`result`) starts nothing and does not move a saved selection. The watcher job
-name and optional grant format come from the existing `direct_delivery.watcher`
-setting (`label` and optional `schema`) in the registered project folder's
-`orchestration/tooling.yml`; an explicit `--label` wins. Without a watcher
-label dispatch behaves as `--no-supervise`, and `--supervise`/`--no-supervise`
-choose explicitly. A dispatch refuses a followed release whose replicas are held.
+the machine's own folder. `show` and `resolve` may take over a pending edit of
+the machine's own folder, as `asma fleet` does today. Only `dispatch --observe`
+and `result` never move the saved selection; a folder chosen for one call never
+does. The watcher job name and optional grant format come from the existing
+`direct_delivery.watcher` setting (`label` and optional `schema`) in the
+registered project folder's `orchestration/tooling.yml`; an explicit `--label`
+wins. Without a watcher label dispatch behaves as `--no-supervise`, and
+`--supervise`/`--no-supervise` choose explicitly. A dispatch refuses a followed
+release whose replicas are held.
 
 ### Applying an edited private fleet
 

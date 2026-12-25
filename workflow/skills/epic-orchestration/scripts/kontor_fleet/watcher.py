@@ -25,6 +25,24 @@ from .project import Project
 _AMENDMENT = "DIRECT-SUPERVISION.json"
 _SCHEMA = "kontor/direct-supervision@1"
 _JOB_SCHEMA = "kontor/direct-supervision@2"
+NO_WATCHER = "no watcher is named in direct_delivery.watcher"
+NO_GRANT = "no grant is installed"
+GRANT_FORMAT = (
+    "the installed grant does not fit (another format name); "
+    "set direct_delivery.watcher.schema to match it"
+)
+GRANT_FOLDER = (
+    "the installed grant does not fit (another folder); "
+    "check direct_delivery.watcher.schema"
+)
+GRANT_BINDING = "the installed grant does not include this binding"
+WATCH_UNUSABLE = "the watcher cannot supervise this assignment"
+
+
+def _sentence(reason: str) -> str:
+    return reason[0].upper() + reason[1:] + "."
+
+
 _JOB_ENV = (
     "AUTONOMY_COORDINATOR", "AUTONOMY_DELEGATION", "AUTONOMY_SUPERVISION", "XDG_STATE_HOME", "PATH"
 )
@@ -327,8 +345,10 @@ class Watcher:
             raise ValueError("Unsafe watcher directory.")
         if proof.job:
             expected = Project(proof.job.config, create_state=False)
-            if expected.selector != self.tracker.selector or self.schema != _SCHEMA:
-                raise ValueError("Project worker selection changed.")
+            if expected.selector != self.tracker.selector:
+                raise ValueError(_sentence(GRANT_FOLDER))
+            if self.schema != _SCHEMA:
+                raise ValueError(_sentence(GRANT_FORMAT))
         guidance._sha(proof.digest)
         guidance._sha(proof.owner)
         return proof
@@ -433,6 +453,55 @@ class Watcher:
             os.fsync(output.fileno())
         return {"amendment": str(amendment), "digest": hashlib.sha256(data).hexdigest()}
 
+    def unwatched_reason(self, pin: Path, binding: str, host: Path | None = None) -> str:
+        """Fixed reason this watcher cannot watch the assignment, without host values."""
+        try:
+            proof = self._standing()
+        except FileNotFoundError:
+            return NO_GRANT
+        except (OSError, ValueError) as error:
+            text = str(error)
+            if text == _sentence(GRANT_FORMAT):
+                return GRANT_FORMAT
+            if text == _sentence(GRANT_FOLDER) or "tick command" in text:
+                return GRANT_FOLDER
+            return WATCH_UNUSABLE
+        except Exception:
+            return WATCH_UNUSABLE
+        amendment = proof.folder / _AMENDMENT
+        try:
+            _owned(amendment, private=True)
+            grant, _ = guidance._json(amendment)
+        except FileNotFoundError:
+            return NO_GRANT
+        except Exception:
+            return WATCH_UNUSABLE
+        expected_schema = _JOB_SCHEMA if proof.job else self.schema
+        if grant.get("schema") != expected_schema:
+            return GRANT_FORMAT
+        if grant.get("selector") != str(self.tracker.selector):
+            return GRANT_FOLDER
+        if not isinstance(grant.get("bindings"), list) or binding not in grant["bindings"]:
+            return GRANT_BINDING
+        try:
+            source = self._source(pin, retained=False)
+        except Exception:
+            return WATCH_UNUSABLE
+        if any(grant.get(k) != v for k, v in source.items()):
+            return GRANT_FOLDER
+        try:
+            self.read_grant(enrolling=True, host=host)
+        except ValueError as error:
+            text = str(error)
+            if text == _sentence(GRANT_FORMAT):
+                return GRANT_FORMAT
+            if text == _sentence(GRANT_FOLDER):
+                return GRANT_FOLDER
+            return WATCH_UNUSABLE
+        except Exception:
+            return WATCH_UNUSABLE
+        return WATCH_UNUSABLE
+
     def read_grant(
         self, *, executing: bool = False, enrolling: bool = False, host: Path | None = None
     ) -> tuple[dict, str]:
@@ -461,9 +530,12 @@ class Watcher:
                 != (self.tracker.branch, self.tracker.config_path)
             ):
                 raise ValueError("Expected a tracked delegation.")
+        if grant.get("schema") != (_JOB_SCHEMA if proof.job else self.schema):
+            raise ValueError(_sentence(GRANT_FORMAT))
+        if grant.get("selector") != str(self.tracker.selector):
+            raise ValueError(_sentence(GRANT_FOLDER))
         if (
             os.path.lexists(proof.folder / "DISABLED")
-            or grant.get("schema") != (_JOB_SCHEMA if proof.job else self.schema)
             or grant.get("standing_sha256") != proof.digest
             or grant.get("status") != "active"
             or grant.get("owner") != proof.owner
@@ -473,7 +545,6 @@ class Watcher:
             or not all(isinstance(key, str) and key for key in grant["bindings"])
             or grant["bindings"] != sorted(set(grant["bindings"]))
             or not grant["bindings"]
-            or grant.get("selector") != str(self.tracker.selector)
         ):
             raise ValueError("Watcher authorization stopped or changed.")
         guidance._sha(grant.get("project"))
@@ -532,7 +603,7 @@ class Watcher:
 
         grant = authorized()
         if any(grant.get(k) != v for k, v in self._source(pin).items()):
-            raise ValueError("Direct supervision project changed.")
+            raise ValueError(_sentence(GRANT_FOLDER))
 
         def active_digest() -> str:
             authorized()

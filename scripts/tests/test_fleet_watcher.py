@@ -1172,3 +1172,33 @@ def test_worker_requires_declared_state_and_absolute_tool_paths(installed):
         with pytest.raises(ValueError):
             job.authorize(pin, proof.digest, (BINDING,))
     assert not (proof.folder / "DIRECT-SUPERVISION.json").exists()
+
+
+def test_grant_format_mismatch_has_specific_reason_and_setting(installed):
+    job, pin = installed
+    authorize(installed)
+    other = watcher.Watcher(job.tracker, job.standing)
+    assert other.registration(pin, BINDING) is None
+    reason = other.unwatched_reason(pin, BINDING)
+    assert reason == watcher.GRANT_FORMAT
+    assert "another format name" in reason
+    assert "direct_delivery.watcher.schema" in reason
+    with pytest.raises(ValueError, match="another format name") as refused:
+        other.recover(pin, "0" * 64)
+    assert "direct_delivery.watcher.schema" in str(refused.value)
+    assert "Watcher authorization stopped or changed" not in str(refused.value)
+
+
+@pytest.mark.parametrize("field, value", [("selector", "/another/folder/selected"), ("origin", "0" * 64)])
+def test_grant_folder_mismatch_has_specific_reason_and_setting(installed, field, value):
+    job, pin = installed
+    authorize(installed)
+    amendment = job.standing().folder / "DIRECT-SUPERVISION.json"
+    grant = json.loads(amendment.read_bytes())
+    grant[field] = value
+    amendment.write_text(json.dumps(grant))
+    assert job.registration(pin, BINDING) is None
+    reason = job.unwatched_reason(pin, BINDING)
+    assert reason == watcher.GRANT_FOLDER
+    assert "another folder" in reason
+    assert "direct_delivery.watcher.schema" in reason
