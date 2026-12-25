@@ -1,20 +1,24 @@
-//! The selected configuration values `kontor git status` needs.
+//! Selected configuration values for local Git commands.
 //!
-//! The workspace repository catalog and worktree convention are required and
-//! refused by key name when absent or invalid. The root display/scope alias
-//! comes from `project.resource_roots.modules` when set; otherwise the caller
-//! uses the workspace folder name.
+//! `git status` and `git checkout` read only the workspace repository catalog,
+//! worktree convention, base branch and root alias. Branch creation also reads
+//! `project.tracker` and `project.branch`; keeping that parse behind
+//! [`load_branch`] means an unrelated invalid branch or tracker block never
+//! breaks status, checkout or their completion.
 
 use std::path::Path;
 
+use kontor_core::branch::{BranchType, ProjectBranchRules};
 use serde_yaml_ng::Value as Yaml;
 
-const ENTRY: &str = "orchestration/orchestration.yml";
+use crate::jira::config::{read_project, tracker_settings};
 
 #[derive(Debug, Clone)]
 pub(crate) struct Settings {
     /// Workspace-root-relative repository list file.
     pub repository_catalog: String,
+    /// Confirmed tracker project key from `project.key` when present.
+    pub project_key: Option<String>,
     /// Display/scope alias derived from `project.resource_roots.modules` when set.
     pub root_alias: Option<String>,
     /// Fixed managed root prefix of `project.worktree_layout`.
@@ -23,33 +27,36 @@ pub(crate) struct Settings {
     pub base_branch: Option<String>,
 }
 
-pub(crate) fn load(config_dir: Option<&str>) -> Result<Settings, String> {
-    let root = crate::selection::selected_config_dir(config_dir.map(Path::new))
-        .map_err(str::to_owned)?
-        .ok_or_else(|| {
-            "config folder selection missing: pass --config-dir or set KONTOR_CONFIG_DIR".to_owned()
-        })?;
-    let entry = root.join(ENTRY).canonicalize().map_err(|_| {
-        "selected config folder has no readable orchestration/orchestration.yml".to_owned()
-    })?;
-    if !entry.starts_with(&root) || !entry.is_file() {
-        return Err(
-            "orchestration/orchestration.yml must be a file inside the selected config folder"
-                .to_owned(),
-        );
-    }
-    let text = std::fs::read_to_string(&entry)
-        .map_err(|_| "orchestration/orchestration.yml cannot be read".to_owned())?;
-    let value: Yaml = serde_yaml_ng::from_str(&text)
-        .map_err(|_| "invalid orchestration configuration YAML".to_owned())?;
-    if value["schema_version"].as_u64() != Some(1) {
-        return Err("unsupported orchestration schema_version".to_owned());
-    }
-    let project = value
-        .get("project")
-        .and_then(Yaml::as_mapping)
-        .ok_or_else(|| "orchestration.yml project must be a mapping".to_owned())?;
+/// Branch-creation-only values from `project.tracker` and `project.branch`.
+#[derive(Debug, Clone)]
+pub(crate) struct BranchSettings {
+    /// Configured Jira site from `project.tracker.site` when present.
+    pub tracker_site: Option<String>,
+    /// Configured tracker project key from `project.tracker.project_key`.
+    pub tracker_project_key: Option<String>,
+    /// Configured ordinary branch types in authored order.
+    pub branch_types: Option<Vec<BranchType>>,
+    /// Optional CLI presentation order, a permutation of `branch_types`.
+    pub branch_display_order: Option<Vec<BranchType>>,
+    /// The validated project branch rules when `project.branch` is present.
+    pub branch_rules: Option<ProjectBranchRules>,
+}
 
+pub(crate) fn load(config_dir: Option<&str>) -> Result<Settings, String> {
+    let project = read_project(config_dir)?;
+    base_settings(&project)
+}
+
+/// Read the base configuration plus the tracker and branch policy only branch
+/// creation needs.
+pub(crate) fn load_branch(config_dir: Option<&str>) -> Result<(Settings, BranchSettings), String> {
+    let project = read_project(config_dir)?;
+    let settings = base_settings(&project)?;
+    let branch = branch_settings(&project)?;
+    Ok((settings, branch))
+}
+
+fn base_settings(project: &serde_yaml_ng::Mapping) -> Result<Settings, String> {
     let repository_catalog = match project.get("repository_catalog") {
         None | Some(Yaml::Null) => {
             return Err("project.repository_catalog is missing".to_owned());
@@ -60,6 +67,13 @@ pub(crate) fn load(config_dir: Option<&str>) -> Result<Settings, String> {
             .ok_or_else(|| "invalid project.repository_catalog".to_owned())?
             .to_owned(),
     };
+
+    let project_key = project
+        .get("key")
+        .and_then(Yaml::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
 
     let base_branch = match project.get("forge") {
         None | Some(Yaml::Null) => None,
@@ -79,7 +93,6 @@ pub(crate) fn load(config_dir: Option<&str>) -> Result<Settings, String> {
             }
         }
     };
-
     let root_alias = match project.get("resource_roots") {
         None | Some(Yaml::Null) => None,
         Some(roots) => {
@@ -121,9 +134,85 @@ pub(crate) fn load(config_dir: Option<&str>) -> Result<Settings, String> {
 
     Ok(Settings {
         repository_catalog,
+        project_key,
         root_alias,
         worktree_root: worktree_root.to_owned(),
         base_branch,
+    })
+}
+
+fn branch_settings(project: &serde_yaml_ng::Mapping) -> Result<BranchSettings, String> {
+    let tracker = tracker_settings(project)?;
+    let tracker_site = tracker.site;
+    let tracker_project_key = tracker.project_key;
+    let project_key = project
+        .get("key")
+        .and_then(Yaml::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+
+    let (branch_types, branch_display_order, branch_rules) = match project.get("branch") {
+        None | Some(Yaml::Null) => (None, None, None),
+        Some(branch) => {
+            let branch = branch
+                .as_mapping()
+                .ok_or_else(|| "invalid project.branch".to_owned())?;
+            let types_value = branch
+                .get("types")
+                .ok_or_else(|| "project.branch.types is missing".to_owned())?;
+            let types: Vec<BranchType> = serde_yaml_ng::from_value(types_value.clone())
+                .map_err(|_| "invalid project.branch.types".to_owned())?;
+            if types.is_empty()
+                || types
+                    .iter()
+                    .enumerate()
+                    .any(|(index, kind)| types[..index].contains(kind))
+            {
+                return Err("invalid project.branch.types".to_owned());
+            }
+            let display_order = match branch.get("display_order") {
+                None | Some(Yaml::Null) => None,
+                Some(value) => {
+                    let order: Vec<BranchType> = serde_yaml_ng::from_value(value.clone())
+                        .map_err(|_| "invalid project.branch.display_order".to_owned())?;
+                    if order.len() != types.len() || !types.iter().all(|kind| order.contains(kind))
+                    {
+                        return Err(
+                            "project.branch.display_order must be a permutation of project.branch.types"
+                                .to_owned(),
+                        );
+                    }
+                    Some(order)
+                }
+            };
+            let rules = match (
+                branch.get("pattern").and_then(Yaml::as_str),
+                branch.get("commit_pattern").and_then(Yaml::as_str),
+                tracker_project_key.as_deref().or(project_key.as_deref()),
+            ) {
+                (Some(pattern), Some(commit_pattern), Some(project_key)) => {
+                    let rules = ProjectBranchRules {
+                        project_key: project_key.to_owned(),
+                        types: types.clone(),
+                        pattern: pattern.to_owned(),
+                        commit_pattern: commit_pattern.to_owned(),
+                    };
+                    rules.validate().map_err(str::to_owned)?;
+                    Some(rules)
+                }
+                _ => None,
+            };
+            (Some(types), display_order, rules)
+        }
+    };
+
+    Ok(BranchSettings {
+        tracker_site,
+        tracker_project_key,
+        branch_types,
+        branch_display_order,
+        branch_rules,
     })
 }
 

@@ -11,7 +11,8 @@ export async function readUsageLedger(root: string): Promise<LedgerSnapshot> {
   const path = await statsPath(root, "usage.json"), { mtimeMs, size } = await stat(path), key = `${path}:${mtimeMs}:${size}`;
   if (cached?.key === key) return cached.snapshot;
   const raw = await readReportFile(path, REPORT_MAX_BYTES), data = usageLedgerSchema.parse(JSON.parse(raw));
-  data.facts.sort((a, b) => a[0] - b[0]);
+  const { facts, active } = data, order = facts.map((_, i) => i).sort((a, b) => facts[a]![0] - facts[b]![0]);
+  data.facts = order.map((i) => facts[i]!); if (active) data.active = order.map((i) => active[i]!);
   cached = { key, snapshot: { data, revision: createHash("sha256").update(raw).digest("hex") } };
   return cached.snapshot;
 }

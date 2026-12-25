@@ -20,6 +20,7 @@ static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 static INSTALL: Once = Once::new();
 
 const NETWORK_GRACE: Duration = Duration::from_secs(2);
+pub(crate) const NETWORK_TIMEOUT: Duration = Duration::from_secs(600);
 
 const NOISE_PREFIXES: &[&str] = &[
     "** WARNING: connection is not using a post-quantum key exchange algorithm.",
@@ -30,7 +31,7 @@ const NOISE_PREFIXES: &[&str] = &[
     "hint:",
 ];
 
-pub(super) fn install_interrupt_handler() {
+pub(crate) fn install_interrupt_handler() {
     INSTALL.call_once(|| {
         let (ready_sender, ready_receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -89,25 +90,26 @@ pub(super) fn install_interrupt_handler() {
     });
 }
 
-pub(super) fn interrupted() -> bool {
+pub(crate) fn interrupted() -> bool {
     INTERRUPTED.load(Ordering::SeqCst)
 }
 
 #[derive(Debug)]
-pub(super) struct RunResult {
+pub(crate) struct RunResult {
     pub code: i32,
     pub stdout: String,
     pub stderr: String,
     pub interrupted: bool,
+    pub timed_out: bool,
 }
 
 impl RunResult {
-    pub(super) fn success(&self) -> bool {
+    pub(crate) fn success(&self) -> bool {
         self.code == 0 && !self.interrupted
     }
 
     /// The one-line git diagnosis the present command reports.
-    pub(super) fn detail(&self) -> String {
+    pub(crate) fn detail(&self) -> String {
         let stderr_lines: Vec<String> = self
             .stderr
             .lines()
@@ -146,13 +148,13 @@ fn is_noise(line: &str) -> bool {
     NOISE_PREFIXES.iter().any(|prefix| line.starts_with(prefix))
 }
 
-pub(super) fn say(text: impl std::fmt::Display) {
+pub(crate) fn say(text: impl std::fmt::Display) {
     let mut out = std::io::stdout();
     let _ = writeln!(out, "{text}");
     let _ = out.flush();
 }
 
-pub(super) fn error(text: impl std::fmt::Display) {
+pub(crate) fn error(text: impl std::fmt::Display) {
     crate::output::note(text);
 }
 
@@ -176,7 +178,7 @@ pub(super) fn shell_quote(value: &str) -> String {
     quoted
 }
 
-pub(super) fn display_command(cwd: &Path, args: &[&str]) -> String {
+pub(crate) fn display_command(cwd: &Path, args: &[&str]) -> String {
     let mut parts = vec![
         "git".to_owned(),
         "-C".to_owned(),
@@ -214,6 +216,19 @@ fn interrupt_group(_pid: u32) -> bool {
 }
 
 #[cfg(unix)]
+fn interrupt_process(pid: u32) -> bool {
+    let Some(pid) = rustix::process::Pid::from_raw(pid as i32) else {
+        return false;
+    };
+    rustix::process::kill_process(pid, rustix::process::Signal::INT).is_ok()
+}
+
+#[cfg(not(unix))]
+fn interrupt_process(_pid: u32) -> bool {
+    false
+}
+
+#[cfg(unix)]
 fn kill_group(pid: u32) {
     if let Some(pid) = rustix::process::Pid::from_raw(pid as i32) {
         let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
@@ -224,7 +239,7 @@ fn kill_group(pid: u32) {
 fn kill_group(_pid: u32) {}
 
 fn execute(command: Command, display: String, verbose: bool, policy: InterruptPolicy) -> RunResult {
-    execute_with_input(command, display, verbose, policy, None)
+    execute_full(command, display, verbose, policy, None, false, None)
 }
 
 fn execute_with_input(
@@ -234,16 +249,36 @@ fn execute_with_input(
     policy: InterruptPolicy,
     input: Option<&[u8]>,
 ) -> RunResult {
-    if verbose {
+    execute_full(command, display, verbose, policy, input, false, None)
+}
+
+fn execute_full(
+    mut command: Command,
+    display: String,
+    verbose: bool,
+    policy: InterruptPolicy,
+    input: Option<&[u8]>,
+    terminal: bool,
+    timeout: Option<Duration>,
+) -> RunResult {
+    if verbose && !display.is_empty() {
         say(&display);
     }
-    let mut command = command;
-    command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    if input.is_some() {
-        command.stdin(Stdio::piped());
+    if terminal {
+        command
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit());
+    } else {
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        if input.is_some() {
+            command.stdin(Stdio::piped());
+        } else {
+            command.stdin(Stdio::null());
+        }
     }
     #[cfg(unix)]
-    if matches!(policy, InterruptPolicy::Local | InterruptPolicy::Network) {
+    if !terminal && matches!(policy, InterruptPolicy::Local | InterruptPolicy::Network) {
         use std::os::unix::process::CommandExt as _;
         command.process_group(0);
     }
@@ -255,6 +290,7 @@ fn execute_with_input(
                 stdout: String::new(),
                 stderr: format!("could not start git: {error}"),
                 interrupted: false,
+                timed_out: false,
             };
         }
     };
@@ -265,11 +301,18 @@ fn execute_with_input(
             let _ = pipe.write_all(&bytes);
         })
     });
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-    let stdout_thread = std::thread::spawn(move || read_all(stdout_pipe));
-    let stderr_thread = std::thread::spawn(move || read_all(stderr_pipe));
+    let stdout_thread = (!terminal).then(|| {
+        let pipe = child.stdout.take();
+        std::thread::spawn(move || read_all(pipe))
+    });
+    let stderr_thread = (!terminal).then(|| {
+        let pipe = child.stderr.take();
+        std::thread::spawn(move || read_all(pipe))
+    });
+    let started = Instant::now();
+    let deadline = timeout.map(|limit| started + limit);
     let mut interrupted_run = false;
+    let mut timed_out = false;
     let mut kill_deadline: Option<Instant> = None;
     let code = loop {
         match child.try_wait() {
@@ -280,8 +323,19 @@ fn execute_with_input(
                 break status.code().unwrap_or(1);
             }
             Ok(None) => {
+                let expired = deadline.is_some_and(|deadline| Instant::now() >= deadline);
                 match policy {
-                    InterruptPolicy::Local => {}
+                    InterruptPolicy::Local => {
+                        if expired {
+                            timed_out = true;
+                            if !terminal {
+                                kill_group(child.id());
+                            }
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            break 124;
+                        }
+                    }
                     InterruptPolicy::Read => {
                         if interrupted() {
                             let _ = child.kill();
@@ -289,11 +343,34 @@ fn execute_with_input(
                             interrupted_run = true;
                             break 130;
                         }
+                        if expired {
+                            timed_out = true;
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            break 124;
+                        }
                     }
                     InterruptPolicy::Network => {
                         if kill_deadline.is_none() && interrupted() {
                             interrupted_run = true;
-                            if !interrupt_group(child.id()) {
+                            let sent = if terminal {
+                                interrupt_process(child.id())
+                            } else {
+                                interrupt_group(child.id())
+                            };
+                            if !sent {
+                                let _ = child.kill();
+                            }
+                            kill_deadline = Some(Instant::now() + NETWORK_GRACE);
+                        }
+                        if kill_deadline.is_none() && expired {
+                            timed_out = true;
+                            let sent = if terminal {
+                                interrupt_process(child.id())
+                            } else {
+                                interrupt_group(child.id())
+                            };
+                            if !sent {
                                 let _ = child.kill();
                             }
                             kill_deadline = Some(Instant::now() + NETWORK_GRACE);
@@ -301,49 +378,102 @@ fn execute_with_input(
                         if let Some(deadline) = kill_deadline
                             && Instant::now() >= deadline
                         {
-                            kill_group(child.id());
+                            if !terminal {
+                                kill_group(child.id());
+                            }
                             let _ = child.kill();
                             let _ = child.wait();
-                            break 130;
+                            break if interrupted_run { 130 } else { 124 };
                         }
                     }
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
             Err(_) => {
-                kill_group(child.id());
+                if !terminal {
+                    kill_group(child.id());
+                }
                 let _ = child.kill();
                 let _ = child.wait();
                 break 1;
             }
         }
     };
-    if interrupted_run && matches!(policy, InterruptPolicy::Network) {
+    if !terminal && interrupted_run && matches!(policy, InterruptPolicy::Network) {
         // Make sure no network helper still holds the output pipes open.
         kill_group(child.id());
     }
-    let stdout = stdout_thread.join().unwrap_or_default();
-    let stderr = stderr_thread.join().unwrap_or_default();
+    let stdout = stdout_thread
+        .and_then(|thread| thread.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_thread
+        .and_then(|thread| thread.join().ok())
+        .unwrap_or_default();
     if let Some(thread) = stdin_thread {
         let _ = thread.join();
     }
-    if verbose {
-        for line in stderr.lines().chain(stdout.lines()) {
+    if verbose && !terminal {
+        for line in stderr.lines() {
             if !line.trim().is_empty() {
                 say(format!("git: {}", line.trim_end()));
+            }
+        }
+        // Machine lists such as `ls-tree -z` and `check-ignore -z` are NUL
+        // separated. The command itself is still shown above, but raw NUL
+        // output is kept out of the terminal.
+        if !stdout.contains('\0') {
+            for line in stdout.lines() {
+                if !line.trim().is_empty() {
+                    say(format!("git: {}", line.trim_end()));
+                }
             }
         }
     }
     let interrupted = match policy {
         InterruptPolicy::Local => false,
         InterruptPolicy::Read => interrupted_run || interrupted(),
-        InterruptPolicy::Network => interrupted_run,
+        InterruptPolicy::Network => interrupted_run || (terminal && interrupted() && code != 0),
+    };
+    let stderr = if timed_out {
+        let mut text = stderr;
+        if !text.trim().is_empty() {
+            text.push('\n');
+        }
+        text.push_str(&format!(
+            "network command timed out after {}",
+            describe_duration(timeout.unwrap_or(NETWORK_TIMEOUT))
+        ));
+        text
+    } else {
+        stderr
     };
     RunResult {
-        code: if interrupted { 130 } else { code },
+        code: if interrupted {
+            130
+        } else if timed_out {
+            124
+        } else {
+            code
+        },
         stdout,
         stderr,
         interrupted,
+        timed_out,
+    }
+}
+
+fn describe_duration(duration: Duration) -> String {
+    let millis = duration.as_millis();
+    if millis >= 60_000 && millis.is_multiple_of(60_000) {
+        let minutes = millis / 60_000;
+        format!("{minutes} minute{}", if minutes == 1 { "" } else { "s" })
+    } else if millis >= 1_000 && millis.is_multiple_of(1_000) {
+        let seconds = millis / 1_000;
+        format!("{seconds} second{}", if seconds == 1 { "" } else { "s" })
+    } else if millis >= 1_000 {
+        format!("{:.1} seconds", duration.as_secs_f64())
+    } else {
+        format!("{millis} ms")
     }
 }
 
@@ -369,7 +499,7 @@ fn read_all(pipe: Option<impl Read>) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-pub(super) fn read_git(cwd: &Path, args: &[&str], verbose: bool) -> RunResult {
+pub(crate) fn read_git(cwd: &Path, args: &[&str], verbose: bool) -> RunResult {
     let mut command = gitcmd::read_only(cwd);
     command.args(args);
     execute(
@@ -399,7 +529,7 @@ pub(super) fn read_git_with_input(
 }
 
 /// A local file-changing command that is always allowed to finish.
-pub(super) fn write_git(cwd: &Path, args: &[&str], verbose: bool) -> RunResult {
+pub(crate) fn write_git(cwd: &Path, args: &[&str], verbose: bool) -> RunResult {
     let mut command = gitcmd::write(cwd);
     command.args(args);
     execute(
@@ -411,14 +541,31 @@ pub(super) fn write_git(cwd: &Path, args: &[&str], verbose: bool) -> RunResult {
 }
 
 /// A network command: the only step that may be stopped on interrupt.
-pub(super) fn network_git(cwd: &Path, args: &[&str], verbose: bool) -> RunResult {
+pub(crate) fn network_git(cwd: &Path, args: &[&str], verbose: bool) -> RunResult {
+    network_git_with_timeout(cwd, args, &[], verbose, NETWORK_TIMEOUT)
+}
+
+/// A network command with an explicit time limit; tests pass a short limit.
+pub(crate) fn network_git_with_timeout(
+    cwd: &Path,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    verbose: bool,
+    timeout: Duration,
+) -> RunResult {
     let mut command = gitcmd::write(cwd);
     command.args(args);
-    execute(
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    execute_full(
         command,
         display_command(cwd, args),
         verbose,
         InterruptPolicy::Network,
+        None,
+        false,
+        Some(timeout),
     )
 }
 
@@ -446,6 +593,106 @@ pub(super) fn cleanup_git(cwd: &Path, args: &[&str], verbose: bool) -> RunResult
     )
 }
 
+/// Run a foreground Git command for commit or push. With a terminal the
+/// child inherits the person's stdin, stdout and stderr; without one its
+/// output is captured and its stdin is closed. Ctrl+C reaches Git either way.
+pub(crate) fn interactive_git(
+    cwd: &Path,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    terminal: bool,
+) -> RunResult {
+    let mut command = gitcmd::interactive(cwd, terminal);
+    command.args(args);
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    execute_full(
+        command,
+        String::new(),
+        false,
+        InterruptPolicy::Network,
+        None,
+        terminal,
+        None,
+    )
+}
+
+/// Run one program without a terminal, capturing its output with a timeout.
+/// An interrupt stops it like a network Git step: SIGINT to its process group,
+/// two seconds to end by itself, then kill. A recovery read ignores an earlier
+/// interrupt and still ends at the timeout.
+pub(crate) fn run_program(command: Command, timeout: Duration, recover: bool) -> RunResult {
+    execute_full(
+        command,
+        String::new(),
+        false,
+        if recover {
+            InterruptPolicy::Local
+        } else {
+            InterruptPolicy::Network
+        },
+        None,
+        false,
+        Some(timeout),
+    )
+}
+
+/// A recovery read that ignores an earlier interrupt and still ends at the
+/// timeout, used after a network answer was lost.
+pub(crate) fn recover_read_git(cwd: &Path, args: &[&str], timeout: Duration) -> RunResult {
+    let mut command = gitcmd::read_only(cwd);
+    command.args(args);
+    execute_full(
+        command,
+        String::new(),
+        false,
+        InterruptPolicy::Local,
+        None,
+        false,
+        Some(timeout),
+    )
+}
+
+/// Run a network check such as `ls-remote`, even after an interrupt, with a
+/// timeout and no terminal prompt.
+pub(crate) fn remote_git(
+    cwd: &Path,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    timeout: Duration,
+) -> RunResult {
+    let mut command = gitcmd::interactive(cwd, false);
+    command.args(args);
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    execute_full(
+        command,
+        String::new(),
+        false,
+        InterruptPolicy::Local,
+        None,
+        false,
+        Some(timeout),
+    )
+}
+
+/// Run a write command with bytes on stdin, such as literal pathspec staging.
+pub(crate) fn write_git_with_input(cwd: &Path, args: &[&str], input: &[u8]) -> RunResult {
+    let mut command = gitcmd::write(cwd);
+    command.args(args);
+    execute_full(
+        command,
+        String::new(),
+        false,
+        InterruptPolicy::Local,
+        Some(input),
+        false,
+        None,
+    )
+}
+
 /// A collision-resistant token for one safe-carry stash message.
 pub(super) fn unique_token() -> String {
     let mut bytes = [0_u8; 16];
@@ -469,4 +716,38 @@ pub(super) fn unique_token() -> String {
     }
     token.push_str(&format!("-{}", std::process::id()));
     token
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn network_timeout_uses_parameter_and_reports_duration() {
+        assert_eq!(NETWORK_TIMEOUT, Duration::from_secs(600));
+        let mut command = Command::new("sleep");
+        command.arg("5");
+        let started = Instant::now();
+        let result = execute_full(
+            command,
+            String::new(),
+            false,
+            InterruptPolicy::Network,
+            None,
+            false,
+            Some(Duration::from_millis(100)),
+        );
+        assert_eq!(result.code, 124);
+        assert!(result.timed_out);
+        assert!(
+            result
+                .stderr
+                .contains("network command timed out after 100 ms"),
+            "{}",
+            result.stderr
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(describe_duration(Duration::from_secs(600)), "10 minutes");
+        assert_eq!(describe_duration(Duration::from_secs(15)), "15 seconds");
+    }
 }

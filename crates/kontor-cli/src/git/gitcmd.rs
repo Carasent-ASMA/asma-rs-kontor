@@ -32,10 +32,12 @@ const FALLBACK_LOCAL_ENV_VARS: &[&str] = &[
 fn local_env_vars() -> &'static [String] {
     static VARS: OnceLock<Vec<String>> = OnceLock::new();
     VARS.get_or_init(|| {
-        let output = Command::new("git")
+        let mut probe = Command::new("git");
+        probe
             .args(["rev-parse", "--local-env-vars"])
-            .stdin(Stdio::null())
-            .output();
+            .stdin(Stdio::null());
+        strip_jira_environment(&mut probe);
+        let output = probe.output();
         if let Ok(output) = output
             && output.status.success()
         {
@@ -56,12 +58,23 @@ fn local_env_vars() -> &'static [String] {
     })
 }
 
+fn strip_jira_environment(command: &mut Command) {
+    for (key, _) in std::env::vars_os() {
+        if key.as_encoded_bytes().starts_with(b"JIRA_") {
+            command.env_remove(key);
+        }
+    }
+}
+
 fn base_command(read_only: bool) -> Command {
     let mut command = Command::new("git");
     for key in local_env_vars() {
         command.env_remove(key);
     }
     command.env("GIT_TERMINAL_PROMPT", "0").stdin(Stdio::null());
+    // Jira login and tracker settings stay in this process; no Git child
+    // inherits any of them.
+    strip_jira_environment(&mut command);
     if read_only {
         command.env("GIT_NO_LAZY_FETCH", "1");
     } else {
@@ -93,6 +106,26 @@ pub(crate) fn read_only(cwd: &Path) -> Command {
 /// changed by its own command.
 pub(crate) fn write(cwd: &Path) -> Command {
     let mut command = base_command(false);
+    command
+        .arg("-C")
+        .arg(cwd)
+        .args(["-c", "submodule.recurse=false"])
+        .args(["-c", "fetch.recurseSubmodules=false"]);
+    command
+}
+
+/// A Git command that may ask the person in the terminal: commit and push.
+///
+/// It keeps the environment plain Git gives a hook, minus every Jira
+/// credential variable, and does not close stdin or create a background
+/// process group when the person has a terminal. Without a terminal a network
+/// command disables terminal prompts so nothing waits forever.
+pub(crate) fn interactive(cwd: &Path, terminal: bool) -> Command {
+    let mut command = base_command(false);
+    command.env_remove("GIT_TERMINAL_PROMPT");
+    if !terminal {
+        command.env("GIT_TERMINAL_PROMPT", "0");
+    }
     command
         .arg("-C")
         .arg(cwd)

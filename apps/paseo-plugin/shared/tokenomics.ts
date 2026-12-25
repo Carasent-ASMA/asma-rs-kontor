@@ -47,7 +47,7 @@ export const tokenomicsQuerySchema = z.object({
   offsets: z.record(text, z.number().int().min(0).max(1_000_000)).default({}),
   /** The Overview's own selection: its period, how usage is grouped, what colours it, and the rows opened on the way down. */
   usage: z.object({ period: z.string().regex(/^(1|7|14|30|90|all|m:\d{4}-\d{2})$/).refine((s) => !s.startsWith("m:") || validDay(`${s.slice(2)}-01`)).default("30"),
-    by: usageGroup.default("ws"), split: z.enum(["role", "vendor", "tool"]).default("role"), measure: z.enum(["tok", "cost"]).default("tok"),
+    by: usageGroup.default("ws"), split: z.enum(["role", "vendor", "tool"]).default("role"), measure: z.enum(["tok", "cost", "act"]).default("tok"),
     path: z.array(z.object({ by: usageGroup, value: text })).max(16).default([]), rows: z.number().int().min(1).max(100_000).default(10) }).strict().prefault({}),
 }).strict();
 export type TokenomicsQuery = z.infer<typeof tokenomicsQuerySchema>;

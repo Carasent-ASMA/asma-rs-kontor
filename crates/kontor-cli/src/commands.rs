@@ -21,11 +21,11 @@
 //! second naming decision per command.
 
 use clap::{Arg, ArgAction, ArgMatches, Command};
-use clap_complete::engine::{ArgValueCandidates, CompletionCandidate};
+use clap_complete::engine::{ArgValueCandidates, ArgValueCompleter, CompletionCandidate};
 use kontor_mcp::{ArgType, CallerTier, REGISTRY, ToolSpec};
 
 /// Command groups declared directly in the CLI beside the registry commands.
-pub(crate) const EXPLICIT_GROUPS: &[&str] = &["fleet", "git"];
+pub(crate) const EXPLICIT_GROUPS: &[&str] = &["fleet", "git", "jira", "worktree"];
 
 /// The only spellings `str::parse::<bool>` accepts.
 const BOOL_VALUES: &[&str] = &["true", "false"];
@@ -125,6 +125,8 @@ fn explicit_command(name: &str) -> Command {
     match name {
         "fleet" => fleet_group(),
         "git" => git_group(),
+        "jira" => jira_group(),
+        "worktree" => worktree_group(),
         other => panic!("explicit command group {other} is not declared"),
     }
 }
@@ -158,6 +160,102 @@ fn fleet_group() -> Command {
         )
 }
 
+/// The `jira` group: search and change an issue status with no daemon.
+fn jira_group() -> Command {
+    Command::new("jira")
+        .about("Search Jira issues and change an issue status.")
+        .subcommand_required(true)
+        .arg_required_else_help(true)
+        .subcommand(
+            Command::new("search")
+                .about("Search selected-project issues and print one JSON object.")
+                .arg(
+                    Arg::new("query")
+                        .short('q')
+                        .long("query")
+                        .value_name("QUERY")
+                        .action(ArgAction::Set)
+                        .default_value("")
+                        .allow_hyphen_values(true)
+                        .help("Text or a selected-project tracker key; empty lists the newest eligible issues"),
+                )
+                .arg(
+                    Arg::new("class")
+                        .long("class")
+                        .value_name("CLASS")
+                        .action(ArgAction::Set)
+                        .value_parser(["epic", "non-epic", "eligible"])
+                        .help("Restrict the issue-type class"),
+                )
+                .arg(
+                    Arg::new("all")
+                        .long("all")
+                        .action(ArgAction::SetTrue)
+                        .help("Include issues whose status category is Done"),
+                )
+                .arg(
+                    Arg::new("limit")
+                        .long("limit")
+                        .value_name("N")
+                        .action(ArgAction::Set)
+                        .default_value("50")
+                        .value_parser(clap::value_parser!(u32).range(1..=50))
+                        .help("Maximum issues to return (1 to 50)"),
+                )
+                .arg(jira_config_dir_arg())
+                .arg(jira_project_root_arg()),
+        )
+        .subcommand(
+            Command::new("transition")
+                .about("Change one Jira issue status.")
+                .arg(
+                    Arg::new("key")
+                        .value_name("KEY")
+                        .required(true)
+                        .action(ArgAction::Set)
+                        .add(ArgValueCompleter::new(|current: &std::ffi::OsStr| {
+                            crate::jira::issue_candidates(current)
+                        }))
+                        .help("Jira issue key or bare numeric id"),
+                )
+                .arg(
+                    Arg::new("to")
+                        .long("to")
+                        .value_name("STATUS")
+                        .required(true)
+                        .action(ArgAction::Set)
+                        .add(ArgValueCompleter::new(|current: &std::ffi::OsStr| {
+                            crate::jira::transition_candidates(current)
+                        }))
+                        .help("Target transition or status, by name or id"),
+                )
+                .arg(
+                    Arg::new("dry_run")
+                        .long("dry-run")
+                        .action(ArgAction::SetTrue)
+                        .help("Resolve the transition and print it without applying"),
+                )
+                .arg(jira_config_dir_arg())
+                .arg(jira_project_root_arg()),
+        )
+}
+
+fn jira_config_dir_arg() -> Arg {
+    Arg::new("config_dir")
+        .long("config-dir")
+        .value_name("PATH")
+        .action(ArgAction::Set)
+        .help("Selected project config folder; overrides KONTOR_CONFIG_DIR")
+}
+
+fn jira_project_root_arg() -> Arg {
+    Arg::new("project_root")
+        .long("project-root")
+        .value_name("PATH")
+        .action(ArgAction::Set)
+        .help("Workspace root used to find the branch name for completion")
+}
+
 /// The `git` group: local Git inspection with no route or credential.
 fn git_group() -> Command {
     Command::new("git")
@@ -173,12 +271,19 @@ fn git_group() -> Command {
                 .help("Target repository, path or workspace root alias"),
         )
         .subcommand(
+            branch_source_options(
             Command::new("checkout")
                 .about("Switch branches in the selected workspace's repositories.")
                 .arg(
+                    Arg::new("create_branch")
+                        .short('b')
+                        .action(ArgAction::SetTrue)
+                        .help("Create a branch from a Jira issue or hotpatch tag"),
+                )
+                .arg(
                     Arg::new("branch")
                         .value_name("BRANCH")
-                        .required(true)
+                        .required(false)
                         .add(ArgValueCandidates::new(crate::git::checkout_completion_candidates)),
                 )
                 .arg(
@@ -246,6 +351,260 @@ fn git_group() -> Command {
                         .action(ArgAction::Set)
                         .help("Workspace root; defaults to walking up to the repository catalog"),
                 ),
+            ),
+        )
+        .subcommand(
+            Command::new("branch")
+                .about("Create or list branches in the selected repository.")
+                .subcommand_required(true)
+                .arg_required_else_help(true)
+                .subcommand(
+                    branch_source_options(
+                        Command::new("create")
+                            .about("Create a branch from a Jira issue or hotpatch tag.")
+                            .arg(
+                                Arg::new("dry_run")
+                                    .long("dry-run")
+                                    .action(ArgAction::SetTrue)
+                                    .help("Show planned branch commands"),
+                            )
+                            .arg(
+                                Arg::new("verbose")
+                                    .long("verbose")
+                                    .action(ArgAction::SetTrue)
+                                    .help("Show the underlying Git commands and output"),
+                            )
+                            .arg(
+                                Arg::new("config_dir")
+                                    .long("config-dir")
+                                    .value_name("PATH")
+                                    .action(ArgAction::Set)
+                                    .help("Selected project config folder; overrides KONTOR_CONFIG_DIR"),
+                            )
+                            .arg(
+                                Arg::new("project_root")
+                                    .long("project-root")
+                                    .value_name("PATH")
+                                    .action(ArgAction::Set)
+                                    .help("Workspace root; defaults to walking up to the repository catalog"),
+                            ),
+                    ),
+                )
+                .subcommand(
+                    Command::new("list")
+                        .about("List branches in the selected repository.")
+                        .arg(
+                            Arg::new("all")
+                                .long("all")
+                                .action(ArgAction::SetTrue)
+                                .help("Show local and remote branches"),
+                        )
+                        .arg(
+                            Arg::new("config_dir")
+                                .long("config-dir")
+                                .value_name("PATH")
+                                .action(ArgAction::Set)
+                                .help("Selected project config folder; overrides KONTOR_CONFIG_DIR"),
+                        )
+                        .arg(
+                            Arg::new("project_root")
+                                .long("project-root")
+                                .value_name("PATH")
+                                .action(ArgAction::Set)
+                                .help("Workspace root; defaults to walking up to the repository catalog"),
+                        ),
+                ),
+        )
+        .subcommand(
+            Command::new("commit")
+                .about("Commit chosen files in one repository and optionally push the branch.")
+                .arg(
+                    Arg::new("message")
+                        .short('m')
+                        .long("message")
+                        .value_name("MESSAGE")
+                        .action(ArgAction::Set)
+                        .allow_hyphen_values(true)
+                        .help("Commit message for the selected changes"),
+                )
+                .arg(
+                    Arg::new("include_unstaged")
+                        .long("include-unstaged")
+                        .action(ArgAction::SetTrue)
+                        .help("Also include changed tracked files that are not staged"),
+                )
+                .arg(
+                    Arg::new("include_untracked")
+                        .long("include-untracked")
+                        .action(ArgAction::SetTrue)
+                        .help("Also include non-ignored untracked files"),
+                )
+                .arg(
+                    Arg::new("push")
+                        .long("push")
+                        .action(ArgAction::SetTrue)
+                        .help("Publish the branch to its remote branch after committing"),
+                )
+                .arg(
+                    Arg::new("create_pr")
+                        .long("create-pr")
+                        .action(ArgAction::SetTrue)
+                        .help("After a successful push, create or reuse the GitHub pull request"),
+                )
+                .arg(
+                    Arg::new("draft")
+                        .long("draft")
+                        .action(ArgAction::SetTrue)
+                        .help("With --create-pr, open a new pull request as a draft"),
+                )
+                .arg(
+                    Arg::new("pr_title")
+                        .long("pr-title")
+                        .value_name("TITLE")
+                        .action(ArgAction::Set)
+                        .allow_hyphen_values(true)
+                        .help("With --create-pr, override the pull request title"),
+                )
+                .arg(
+                    Arg::new("pr_body")
+                        .long("pr-body")
+                        .value_name("BODY")
+                        .action(ArgAction::Set)
+                        .allow_hyphen_values(true)
+                        .help("With --create-pr, override the pull request body"),
+                )
+                .arg(
+                    Arg::new("force")
+                        .long("force")
+                        .action(ArgAction::SetTrue)
+                        .help("With --create-pr, push the branch and open the PR without creating a commit"),
+                )
+                .arg(
+                    Arg::new("transition")
+                        .long("transition")
+                        .value_name("TRANSITION")
+                        .action(ArgAction::Set)
+                        .allow_hyphen_values(true)
+                        .add(ArgValueCompleter::new(|current: &std::ffi::OsStr| {
+                            crate::git::commit_transition_completion(current)
+                        }))
+                        .help("With --create-pr, transition the branch issue after the PR is open"),
+                )
+                .arg(
+                    Arg::new("allow_protected_push")
+                        .long("allow-protected-push")
+                        .action(ArgAction::SetTrue)
+                        .help("Allow pushing a protected branch and append the policy notice"),
+                )
+                .arg(
+                    Arg::new("without_attestation")
+                        .long("without-attestation")
+                        .action(ArgAction::SetTrue)
+                        .help("Publish without a Kontor publication attestation"),
+                )
+                .arg(
+                    Arg::new("skip_jira_key")
+                        .long("skip-jira-key")
+                        .action(ArgAction::SetTrue)
+                        .help("Append --skip-jira-key to the commit message body"),
+                )
+                .arg(
+                    Arg::new("force_release")
+                        .long("force-release")
+                        .action(ArgAction::SetTrue)
+                        .help("Append --force-release to the commit message body"),
+                )
+                .arg(
+                    Arg::new("skip_build")
+                        .long("skip-build")
+                        .action(ArgAction::SetTrue)
+                        .help("Append [skip build] to the commit message body"),
+                )
+                .arg(
+                    Arg::new("dry_run")
+                        .long("dry-run")
+                        .action(ArgAction::SetTrue)
+                        .help("Run every preflight and show planned commands without changing anything"),
+                )
+                .arg(
+                    Arg::new("verbose")
+                        .long("verbose")
+                        .action(ArgAction::SetTrue)
+                        .help("Show the underlying Git commands and output"),
+                )
+                .arg(
+                    Arg::new("show_commands")
+                        .long("show-commands")
+                        .action(ArgAction::SetTrue)
+                        .help("Show planned Git commands without full Git output"),
+                )
+                .arg(
+                    Arg::new("config_dir")
+                        .long("config-dir")
+                        .value_name("PATH")
+                        .action(ArgAction::Set)
+                        .help("Selected project config folder; overrides KONTOR_CONFIG_DIR"),
+                )
+                .arg(
+                    Arg::new("project_root")
+                        .long("project-root")
+                        .value_name("PATH")
+                        .action(ArgAction::Set)
+                        .help("Workspace root; defaults to walking up to the repository catalog"),
+                ),
+        )
+        .subcommand(
+            Command::new("merge-pr")
+                .about("Squash-merge the attested pull request, bound to its judged head.")
+                .arg(
+                    Arg::new("pr")
+                        .long("pr")
+                        .value_name("NUMBER")
+                        .action(ArgAction::Set)
+                        .value_parser(clap::value_parser!(i64))
+                        .allow_hyphen_values(true)
+                        .help("Pull request number; defaults to the open PR of the current branch"),
+                )
+                .arg(
+                    Arg::new("match_head")
+                        .long("match-head")
+                        .value_name("SHA")
+                        .action(ArgAction::Set)
+                        .allow_hyphen_values(true)
+                        .help("Refuse unless the pull request is still at this head commit"),
+                )
+                .arg(
+                    Arg::new("delete_branch")
+                        .long("delete-branch")
+                        .action(ArgAction::SetTrue)
+                        .help("Delete the branch after merging"),
+                )
+                .arg(
+                    Arg::new("without_attestation")
+                        .long("without-attestation")
+                        .action(ArgAction::SetTrue)
+                        .help("Merge without a Kontor publication attestation (explicit exception)"),
+                )
+                .arg(
+                    Arg::new("dry_run")
+                        .long("dry-run")
+                        .action(ArgAction::SetTrue)
+                        .help("Show the merge that would run without changing anything"),
+                )
+                .arg(
+                    Arg::new("config_dir")
+                        .long("config-dir")
+                        .value_name("PATH")
+                        .action(ArgAction::Set)
+                        .help("Selected project config folder; overrides KONTOR_CONFIG_DIR"),
+                )
+                .arg(
+                    Arg::new("project_root")
+                        .long("project-root")
+                        .value_name("PATH")
+                        .action(ArgAction::Set)
+                        .help("Workspace root; defaults to walking up to the repository catalog"),
+                ),
         )
         .subcommand(
             Command::new("status")
@@ -294,6 +653,189 @@ fn git_group() -> Command {
                         .action(ArgAction::Set)
                         .help("Workspace root; defaults to walking up to the repository catalog"),
                 ),
+        )
+}
+
+/// The `worktree` group: child-repo worktrees below `.worktrees`.
+fn worktree_group() -> Command {
+    let module_arg = |required: bool| {
+        let arg = Arg::new("mod")
+            .long("mod")
+            .value_name("MODULE")
+            .action(ArgAction::Set)
+            .add(ArgValueCandidates::new(
+                crate::git::worktree_module_completion,
+            ))
+            .help("Catalog path of the module (e.g. shared/one)");
+        if required { arg.required(true) } else { arg }
+    };
+    Command::new("worktree")
+        .about("Create, list and remove child-repository worktrees.")
+        .subcommand_required(true)
+        .arg_required_else_help(true)
+        .subcommand(
+            Command::new("add")
+                .about("Create a child worktree for one catalog module.")
+                .arg(
+                    Arg::new("issue")
+                        .value_name("ISSUE")
+                        .required(true)
+                        .action(ArgAction::Set)
+                        .add(ArgValueCompleter::new(|current: &std::ffi::OsStr| {
+                            crate::git::worktree_issue_completion(current)
+                        }))
+                        .help("Jira issue key, e.g. KEY-123"),
+                )
+                .arg(module_arg(true))
+                .arg(
+                    Arg::new("dry_run")
+                        .long("dry-run")
+                        .action(ArgAction::SetTrue)
+                        .help("Show what would happen without changing anything"),
+                )
+                .arg(
+                    Arg::new("verbose")
+                        .long("verbose")
+                        .action(ArgAction::SetTrue)
+                        .help("Show underlying Git commands and output"),
+                )
+                .arg(
+                    Arg::new("config_dir")
+                        .long("config-dir")
+                        .value_name("PATH")
+                        .action(ArgAction::Set)
+                        .help("Selected project config folder; overrides KONTOR_CONFIG_DIR"),
+                )
+                .arg(
+                    Arg::new("project_root")
+                        .long("project-root")
+                        .value_name("PATH")
+                        .action(ArgAction::Set)
+                        .help("Workspace root; defaults to walking up to the repository catalog"),
+                ),
+        )
+        .subcommand(
+            Command::new("list")
+                .about("List child worktrees below .worktrees.")
+                .arg(module_arg(false))
+                .arg(
+                    Arg::new("verbose")
+                        .long("verbose")
+                        .action(ArgAction::SetTrue)
+                        .help("Show underlying Git commands and output"),
+                )
+                .arg(
+                    Arg::new("config_dir")
+                        .long("config-dir")
+                        .value_name("PATH")
+                        .action(ArgAction::Set)
+                        .help("Selected project config folder; overrides KONTOR_CONFIG_DIR"),
+                )
+                .arg(
+                    Arg::new("project_root")
+                        .long("project-root")
+                        .value_name("PATH")
+                        .action(ArgAction::Set)
+                        .help("Workspace root; defaults to walking up to the repository catalog"),
+                ),
+        )
+        .subcommand(
+            Command::new("remove")
+                .about("Remove a child worktree, never the canonical clone.")
+                .arg(
+                    Arg::new("issue")
+                        .value_name("ISSUE")
+                        .required(true)
+                        .action(ArgAction::Set)
+                        .add(ArgValueCompleter::new(|current: &std::ffi::OsStr| {
+                            crate::git::worktree_remove_completion(current)
+                        }))
+                        .help("Jira issue key or worktree slug"),
+                )
+                .arg(module_arg(true))
+                .arg(
+                    Arg::new("force")
+                        .long("force")
+                        .action(ArgAction::SetTrue)
+                        .help("Remove despite commits absent from remotes or dangling commits"),
+                )
+                .arg(
+                    Arg::new("dry_run")
+                        .long("dry-run")
+                        .action(ArgAction::SetTrue)
+                        .help("Show what would happen without changing anything"),
+                )
+                .arg(
+                    Arg::new("verbose")
+                        .long("verbose")
+                        .action(ArgAction::SetTrue)
+                        .help("Show underlying Git commands and output"),
+                )
+                .arg(
+                    Arg::new("config_dir")
+                        .long("config-dir")
+                        .value_name("PATH")
+                        .action(ArgAction::Set)
+                        .help("Selected project config folder; overrides KONTOR_CONFIG_DIR"),
+                )
+                .arg(
+                    Arg::new("project_root")
+                        .long("project-root")
+                        .value_name("PATH")
+                        .action(ArgAction::Set)
+                        .help("Workspace root; defaults to walking up to the repository catalog"),
+                ),
+        )
+}
+
+/// Branch-create source options shared by both spellings.
+fn branch_source_options(command: Command) -> Command {
+    command
+        .arg(
+            Arg::new("from")
+                .long("from")
+                .value_name("KEY")
+                .action(ArgAction::Set)
+                .allow_hyphen_values(true)
+                .add(ArgValueCompleter::new(|current: &std::ffi::OsStr| {
+                    crate::git::branch_issue_completion(current)
+                }))
+                .help("Jira issue key or search term for the selected project"),
+        )
+        .arg(
+            Arg::new("from_hotpatch")
+                .long("from-hotpatch")
+                .value_name("VERSION")
+                .action(ArgAction::Set)
+                .allow_hyphen_values(true)
+                .add(ArgValueCompleter::new(|current: &std::ffi::OsStr| {
+                    crate::git::branch_hotpatch_completion(current)
+                }))
+                .help("Create or switch releases/v{version} from a matching git tag"),
+        )
+        .arg(
+            Arg::new("branch_type")
+                .long("type")
+                .value_name("TYPE")
+                .action(ArgAction::Set)
+                .default_value("auto")
+                .allow_hyphen_values(true)
+                .add(ArgValueCandidates::new(crate::git::branch_type_completion))
+                .help("Branch type from the selected project policy; auto derives it from the Jira issue type"),
+        )
+        .arg(
+            Arg::new("title")
+                .long("title")
+                .value_name("TITLE")
+                .action(ArgAction::Set)
+                .allow_hyphen_values(true)
+                .help("Optional branch description override"),
+        )
+        .arg(
+            Arg::new("manual")
+                .long("manual")
+                .action(ArgAction::SetTrue)
+                .help("Skip the Jira API and use explicit --type and --title"),
         )
 }
 

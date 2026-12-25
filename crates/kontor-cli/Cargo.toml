@@ -43,6 +43,9 @@ kontor-policy = { path = "../kontor-policy", version = "=0.3.0" }
 # ASMA-9240: the named chain preview reads its typed request (instants,
 # efforts and content hashes) through kontor-core's canonical serde types.
 kontor-core = { path = "../kontor-core", version = "=0.3.0" }
+# ASMA-9784: Git branch creation reads Jira as a person at a shell with a direct
+# read-only client, not a governed connector or a realm keychain entry.
+kontor-jira = { path = "../kontor-jira", version = "=0.3.0" }
 
 [dev-dependencies]
 assert_cmd = { workspace = true }

@@ -9,15 +9,16 @@ use clap_complete::engine::CompletionCandidate;
 use serde_json::Value as Json;
 
 use super::super::catalog::{self, RepoEntry};
-use super::super::config::{self, Settings};
+use super::super::config::{self, BranchSettings, Settings};
 use super::super::gitcmd::worktree_stdout;
 use super::super::scope as workspace_scope;
 
 #[derive(Debug, Clone, Default)]
-struct CompletionContext {
-    repo: Option<String>,
-    config_dir: Option<String>,
-    project_root: Option<String>,
+pub(crate) struct CompletionContext {
+    pub repo: Option<String>,
+    pub module: Option<String>,
+    pub config_dir: Option<String>,
+    pub project_root: Option<String>,
 }
 
 static COMPLETION_CONTEXT: OnceLock<CompletionContext> = OnceLock::new();
@@ -46,6 +47,9 @@ pub(super) fn capture_completion_context() {
             false
         };
         if take("--repo", &mut context.repo) {
+            continue;
+        }
+        if take("--mod", &mut context.module) {
             continue;
         }
         if take("--config-dir", &mut context.config_dir) {
@@ -159,7 +163,28 @@ fn common_branches(root: &Path, entries: &[RepoEntry]) -> Vec<String> {
         .unwrap_or_default()
 }
 
-pub(super) fn root_alias(root: &Path, settings: &Settings) -> String {
+pub(crate) fn completion_context() -> CompletionContext {
+    COMPLETION_CONTEXT.get().cloned().unwrap_or_default()
+}
+
+pub(crate) fn completion_load_branch_workspace()
+-> Option<(Settings, BranchSettings, PathBuf, Vec<RepoEntry>, String)> {
+    let context = completion_context();
+    let (settings, branch) = config::load_branch(context.config_dir.as_deref()).ok()?;
+    let cwd = std::env::current_dir().ok()?.canonicalize().ok()?;
+    let root = super::super::resolve_workspace_root(
+        &cwd,
+        context.project_root.as_deref(),
+        &settings.repository_catalog,
+    )
+    .ok()?;
+    let mut entries = catalog::load(&root, &settings.repository_catalog).ok()?;
+    entries.sort_by(|left, right| left.path.cmp(&right.path));
+    let alias = root_alias(&root, &settings);
+    Some((settings, branch, root, entries, alias))
+}
+
+pub(crate) fn root_alias(root: &Path, settings: &Settings) -> String {
     match settings.root_alias.as_deref() {
         Some(alias) => alias.to_owned(),
         None => root
@@ -169,7 +194,7 @@ pub(super) fn root_alias(root: &Path, settings: &Settings) -> String {
     }
 }
 
-pub(super) fn is_root_scope(scope: &str, root_alias: &str) -> bool {
+pub(crate) fn is_root_scope(scope: &str, root_alias: &str) -> bool {
     scope == root_alias || matches!(scope, "root" | ".")
 }
 
@@ -193,7 +218,7 @@ pub(super) struct Selection {
     pub primary_label: String,
 }
 
-pub(super) fn resolve_single_entry(
+pub(crate) fn resolve_single_entry(
     scope: &str,
     entries: &[RepoEntry],
     root: &Path,
@@ -375,12 +400,32 @@ fn resolve_entry_from_link_spec(
 
 /// Read only the selected project configuration and workspace root for a
 /// command; always pair this with the explicit `--config-dir` selection.
-pub(super) fn load_workspace(
+pub(crate) fn load_workspace(
     config_dir: Option<&str>,
     project_root: Option<&str>,
     cwd: &Path,
 ) -> Result<(Settings, PathBuf, Vec<RepoEntry>, String), String> {
     let settings = config::load(config_dir)?;
+    load_workspace_with(settings, project_root, cwd)
+}
+
+/// Branch-creation workspace load: also parse `project.tracker` and
+/// `project.branch`, which status and checkout deliberately do not read.
+pub(crate) fn load_branch_workspace(
+    config_dir: Option<&str>,
+    project_root: Option<&str>,
+    cwd: &Path,
+) -> Result<(Settings, BranchSettings, PathBuf, Vec<RepoEntry>, String), String> {
+    let (settings, branch) = config::load_branch(config_dir)?;
+    let (settings, root, entries, alias) = load_workspace_with(settings, project_root, cwd)?;
+    Ok((settings, branch, root, entries, alias))
+}
+
+fn load_workspace_with(
+    settings: Settings,
+    project_root: Option<&str>,
+    cwd: &Path,
+) -> Result<(Settings, PathBuf, Vec<RepoEntry>, String), String> {
     let root =
         super::super::resolve_workspace_root(cwd, project_root, &settings.repository_catalog)?;
     let mut entries =
