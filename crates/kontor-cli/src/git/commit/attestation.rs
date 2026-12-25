@@ -343,7 +343,7 @@ fn run_realm_attestation(
         branch,
         sha,
     );
-    super::super::branch::run_future(async move {
+    crate::async_run::run_future(async move {
         match tokio::time::timeout(ATTEST_TIMEOUT, future).await {
             Ok(result) => result,
             Err(_) => Err(AttestError::Unavailable(
