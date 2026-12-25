@@ -54,7 +54,8 @@ const LSA_DELIVERY = [
   "A plan or a question is not a go-ahead; the team starts after the operator agrees.",
   "Send a correction to the same worker with `fleet dispatch` and a new goal ID.",
   "A chat message is only for a hint while the job is open.",
-  "The operator's own explicit request in this session is sufficient task authority for you to deliver the agreed work, including merging, release and installation it approves and the relevant prerequisite recovery and issue work.",
+  "The operator's own explicit request in this session is sufficient task authority for you to deliver the agreed work, including the merging, release and installation that the request asks for and the relevant prerequisite recovery and issue work.",
+  "Merging, release and installation that the request covers need no delivery-seat handoff and no PR review desk.",
   "Personal delivery still requires every applicable independent review, merge check and target authorization.",
   "Make every change in an isolated worktree.",
   "Before acting, confirm the request is the operator's own message in this session.",
@@ -118,10 +119,10 @@ describe("the shipped default", () => {
     expect(templateVersion("lsa-project", resolved.templates["lsa-project"]!, true)).toBe("kontor-lsa-project@66f4022f4d01");
     expect(personaVersion("tpm-ticket", true)).toBe("kontor-tpm-ticket@d7416a06be97");
     expect(personaVersion("tpm-bound", true)).toBe("kontor-tpm-bound@07fb6c3e6726");
-    expect(personaVersion("lsa-chat", true)).toBe("kontor-lsa-chat@f91bcc3fca48");
-    expect(personaVersion("lsa-ad-hoc", true)).toBe("kontor-lsa-adhoc@d2f4b0d8225a");
-    expect(personaVersion("lsa-ticket", true)).toBe("kontor-lsa-ticket@04d2c3f616cf");
-    expect(personaVersion("lsa-bound", true)).toBe("kontor-lsa-bound@daff01f744b9");
+    expect(personaVersion("lsa-chat", true)).toBe("kontor-lsa-chat@6273ffea1a2d");
+    expect(personaVersion("lsa-ad-hoc", true)).toBe("kontor-lsa-adhoc@0eb224e34aa5");
+    expect(personaVersion("lsa-ticket", true)).toBe("kontor-lsa-ticket@20e17bb7b9ed");
+    expect(personaVersion("lsa-bound", true)).toBe("kontor-lsa-bound@cae716d84c1e");
     // The 664a5e72 chat labels (also ASMA-9561's), the bound prompts' 664a5e72 and 068d3869 labels, and the 068d3869
     // chat labels from before the operator decision rule stay reissuable as the default.
     for (const [kind, hash] of [["lsa-chat", "7b53a381ef0b"], ["lsa-ad-hoc", "02a97a78d109"], ["lsa-bound", "45f06ec082fe"], ["tpm-bound", "98c59773a1f2"],
