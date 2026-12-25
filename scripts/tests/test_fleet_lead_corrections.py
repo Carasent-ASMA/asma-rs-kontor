@@ -173,11 +173,18 @@ export function createHostClient(){
     return {deliveryStatus:"queued",messageId:options.messageId,activeTurnBehavior:"queue"};
   },
   switchAgentProvider:async(id,options)=>{
-    const raw=fs.existsSync("handoff-calls.json") ?
-      JSON.parse(fs.readFileSync("handoff-calls.json","utf8")).result : null;
-    const blocks=raw?.attachment ? [raw.attachment.text,options.text] : [options.text];
+    const {buildProviderSwitchHandoff}=await import("../../../formatter.js");
+    const doc=load(), page=doc.pages?.[id] ?? doc.page;
+    const agent=doc.agents?.[id] ?? doc.agent;
+    const total=doc.historyCounts?.[id] ?? page.entries.length;
+    const {summary,attachment}=buildProviderSwitchHandoff({
+      rows:page.entries.slice(-80),hasOlder:total>80,
+      fromProvider:agent.provider,toProvider:options.provider,
+      agentTitle:agent.title,cwd:agent.cwd
+    });
+    const blocks=attachment?[attachment.text,options.text]:[options.text];
     fs.appendFileSync("switch-requests",JSON.stringify({
-      id,options,summary:raw?.summary??null,blocks
+      id,options,summary,blocks
     })+"\n");
     return {ok:true};
   }
@@ -437,6 +444,10 @@ class World:
             "host": "host",
             "agents": agents,
             "pages": pages,
+            "historyCounts": {
+                identity: len(agent["entries"])
+                for identity, agent in self.agents.items()
+            },
             "queue": [],
             "plugins": deepcopy(self.plugins),
             "pool": deepcopy(self.pool),
@@ -1242,24 +1253,13 @@ class LeadCorrections(unittest.TestCase):
         self.goals: dict[str, tuple[Path, Path, str, str, str]] = {}
         if Path(FORMATTER_PATH).is_file() and shutil.which("node"):
             native = Path(FORMATTER_PATH).resolve(strict=True)
-            wrapper = (
-                'import fs from "node:fs";\n'
-                f'const native = await import({json.dumps(native.as_uri())});\n'
-                "export function buildProviderSwitchHandoff(input){\n"
-                "  const result = native.buildProviderSwitchHandoff(input);\n"
-                '  fs.writeFileSync("handoff-calls.json", JSON.stringify({result}));\n'
-                "  return result;\n"
-                "}\n"
-                "export const prependHandoffAttachment = native.prependHandoffAttachment;\n"
-                "export const renderProviderPromptText = native.renderProviderPromptText;\n"
-            )
-            (self.cli / "formatter.js").write_text(wrapper)
+            (self.cli / "formatter.js").symlink_to(native)
             formatter = (
                 self.cli.parent
                 / "server/dist/server/server/agent/provider-switch/handoff-context.js"
             )
             formatter.parent.mkdir(parents=True, exist_ok=True)
-            formatter.write_text(wrapper)
+            formatter.symlink_to(native)
             sdk = self.cli / "node_modules/@anthropic-ai/claude-agent-sdk"
             sdk.mkdir(parents=True)
             (sdk / "package.json").write_text(
@@ -1753,7 +1753,15 @@ class LeadCorrections(unittest.TestCase):
         self.assertEqual(len(self.world.requests()), 3)
 
     def chain_correction(
-        self, chain: str, source: str, target: str
+        self,
+        chain: str,
+        source: str,
+        target: str,
+        *,
+        first_job_rows: int | None = None,
+        correction_rows: int | None = None,
+        minimum_total: int = 0,
+        late_rows: int = 0,
     ) -> tuple[str, dict]:
         policy = self.root / "orchestration/fleet.yml"
         policy.write_text(
@@ -1767,7 +1775,15 @@ class LeadCorrections(unittest.TestCase):
         worker = next(iter(self.world.agents))
         self.assertEqual(self.world.agents[worker]["provider"], source)
         self.world.commit_file(f"{build}.txt", "built\n")
+        entries = self.world.agents[worker]["entries"]
+        if first_job_rows is not None:
+            extra = first_job_rows - len(entries) - 1
+            self.assertGreaterEqual(extra, 0)
+            self.world.fill_entries(worker, extra)
+            self.assertEqual(len(entries), first_job_rows - 1)
         self.world.finish_turn(worker, "Built one change.")
+        if first_job_rows is not None:
+            self.assertEqual(len(entries), first_job_rows)
         self.assertTrue(self.record(build)["recorded"])
         before_title = self.world.agents[worker]["title"]
         before_labels = deepcopy(self.world.agents[worker]["labels"])
@@ -1775,10 +1791,38 @@ class LeadCorrections(unittest.TestCase):
         self.assertEqual(before_labels["operation"], build)
         self.assertEqual(before_labels["role"], "DEV")
 
+        before_fix = len(entries)
         self.define_goal(fix, "DEV", BINDING_CHAIN, FIX_BRIEF)
         self.assertEqual(self.deliver(fix)["status"], "accepted")
         self.assertEqual(self.state(fix)["attempts"][-1]["agent_id"], worker)
+        if correction_rows is not None:
+            limit_rows = 2 if source == "claude" else 1
+            extra = correction_rows - (len(entries) - before_fix) - limit_rows
+            self.assertGreaterEqual(extra, 0)
+            self.world.fill_entries(worker, extra)
         self.world.usage_limit(worker)
+        if late_rows:
+            agent = self.world.agents[worker]
+            for index in range(late_rows):
+                self.world.add_entry(
+                    agent,
+                    dict(
+                        type="tool_call",
+                        name="late_probe",
+                        callId=f"late-tool-{index}",
+                        status="completed",
+                        error=None,
+                        detail=dict(type="unknown", input="late"),
+                    ),
+                    None,
+                )
+            self.world.write()
+        if correction_rows is not None:
+            self.assertEqual(
+                len(entries) - before_fix, correction_rows + late_rows
+            )
+        self.assertLess(len(entries) - before_fix, 80)
+        self.assertGreaterEqual(len(entries), minimum_total)
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("PASEO_AGENT_ID", None)
             results = d.supervision.sweep(
@@ -1801,6 +1845,11 @@ class LeadCorrections(unittest.TestCase):
         self.assertEqual(step["switch"]["target"]["provider"], target)
         self.assertEqual(step["switch"]["source"]["provider"], source)
         self.assertEqual(step["accepted_id"], step["switch"]["id"])
+        self.assertIsInstance(step["switch"].get("admission"), dict)
+        self.assertEqual(
+            step["switch"]["admission"]["composed"],
+            step["switch"]["intent"]["composed"],
+        )
         self.assertEqual(
             [entry["item"]["type"] for entry in self.world.agents[worker]["entries"]].count(
                 "provider_switch"
@@ -1870,14 +1919,88 @@ class LeadCorrections(unittest.TestCase):
         "needs the qualified Paseo formatter and Node",
     )
     def test_correction_claude_usage_limit_moves_worker_once_in_same_chat(self):
-        self.chain_correction("chain-claude", "claude", "opencode")
+        self.chain_correction(
+            "chain-claude",
+            "claude",
+            "opencode",
+            first_job_rows=30,
+            correction_rows=6,
+        )
 
     @unittest.skipUnless(
         HAS_FORMATTER and shutil.which("node"),
         "needs the qualified Paseo formatter and Node",
     )
     def test_correction_opencode_usage_limit_moves_worker_once_in_same_chat(self):
-        self.chain_correction("chain-opencode", "opencode", "claude")
+        self.chain_correction(
+            "chain-opencode",
+            "opencode",
+            "claude",
+            first_job_rows=30,
+            correction_rows=6,
+        )
+
+    @unittest.skipUnless(
+        HAS_FORMATTER and shutil.which("node"),
+        "needs the qualified Paseo formatter and Node",
+    )
+    def test_correction_usage_limit_with_late_rows_keeps_paseo_handover_text(self):
+        # A connection error never moves: _SWITCH_REASONS in dispatch.py is
+        # {"capacity", "handoff", "pool_exhausted"} and `switching = reason in
+        # _SWITCH_REASONS` excludes transport. Use a usage limit with late rows
+        # behind the error row instead, after a first job in the same chat.
+        worker, state = self.chain_correction(
+            "chain-opencode",
+            "opencode",
+            "claude",
+            first_job_rows=30,
+            correction_rows=6,
+            late_rows=2,
+        )
+        step = state["recovery"]["attempts"][0]
+        paseo = self.world.switch_calls[0]
+        expected = hashlib.sha256(
+            json.dumps(
+                paseo["blocks"], ensure_ascii=False, separators=(",", ":")
+            ).encode()
+        ).hexdigest()
+        self.assertEqual(step["switch"]["intent"]["blocks"], expected)
+        text = paseo["blocks"][0]
+        self.assertIn("Built one change.", text)
+        self.assertIn("Address the checker findings.", text)
+        self.assertIn("Quota exceeded", text)
+        self.assertIn("[Late probe]", text)
+        self.assertLess(text.index("Quota exceeded"), text.index("[Late probe]"))
+
+    @unittest.skipUnless(
+        HAS_FORMATTER and shutil.which("node"),
+        "needs the qualified Paseo formatter and Node",
+    )
+    def test_correction_with_first_job_and_correction_above_80_rows_moves_after_limit(
+        self,
+    ):
+        self.chain_correction(
+            "chain-claude",
+            "claude",
+            "opencode",
+            first_job_rows=60,
+            correction_rows=40,
+            minimum_total=81,
+        )
+
+    @unittest.skipUnless(
+        HAS_FORMATTER and shutil.which("node"),
+        "needs the qualified Paseo formatter and Node",
+    )
+    def test_correction_after_more_than_1000_rows_moves_after_limit(self):
+        self.chain_correction(
+            "chain-claude",
+            "claude",
+            "opencode",
+            first_job_rows=1100,
+            correction_rows=6,
+            minimum_total=1001,
+        )
 
     def arm_ready_mutation(
         self, worker: str, change: dict, *, apply: bool = True, at: int = 2

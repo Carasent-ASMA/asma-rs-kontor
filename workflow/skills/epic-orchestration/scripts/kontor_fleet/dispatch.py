@@ -2864,7 +2864,9 @@ def _dispatch(
         except (ValueError, OSError):
             raise DispatchError(
                 "The readiness message is not confirmed; the order was not sent. "
-                "Run the command again."
+                "Run the command again. If you see this message twice, archive "
+                "the worker if it is yours and run the command again. A fresh "
+                "worker starts then."
             ) from None
         if result == {"unusable": True}:
             if closed and not correction_retry:

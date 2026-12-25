@@ -581,14 +581,14 @@ try {
           i.status!=="completed" || i.error!=null || m?.event!=="message" ||
           m.sender?.id!==parent.owner || m.sender.serverId!=null ||
           typeof m.text!=="string" || !m.text.trim()) throw Error();
-      const mapped={...e,item:{type:"parent_input",messageId:match[1],text:m.text} };
-      return ["plan","switch","proof"].includes(operation?.step) ? {...mapped,originalItem:i} : mapped;
+      return {...e,item:{type:"parent_input",messageId:match[1],text:m.text} };
     });
     const [probe,work]=entries.filter(isInput);
     if (probe?.item.type!=="parent_input" || probe.item.messageId!==parent.probe ||
         (work && (work.item.type!=="parent_input" || work.item.messageId!==parent.id))) throw Error();
     return {...page,entries,hasOlder:false,
-      window:{...page.window,minSeq:entries[0].seqStart} };
+      window:{...page.window,minSeq:entries[0].seqStart},
+      source:page.entries,sourceHasOlder:page.hasOlder};
   }
 
   function sameSeat(a,agent,sid,settled) {
@@ -726,9 +726,15 @@ try {
         history.findLast(isInput)?.item.messageId!==operation.priorInput ||
         source_?.type!=="assistant_message" || hash(source_.text)!==operation.last ||
         (operation.pool && pluginHash(history.at(-1).item)!==operation.pool)) throw Error();
-    const handoff=history.map(e=>({...e,item:e.originalItem??e.item}));
-    const context=buildProviderSwitchHandoff({rows:handoff,hasOlder:false,
-      fromProvider:source.provider,toProvider:target.provider,agentTitle:agent.title,cwd:agent.cwd});
+    const uncut=page.source ?? page.entries;
+    const handoff=proof
+      ? uncut.filter(e=>e.seqStart<page.activeSegmentStartSeq)
+      : uncut;
+    const context=buildProviderSwitchHandoff({
+      rows:handoff,
+      hasOlder:page.source ? page.sourceHasOlder : page.hasOlder,
+      fromProvider:source.provider,toProvider:target.provider,
+      agentTitle:agent.title,cwd:agent.cwd});
     if (!context.attachment || !context.summary.includedItems) throw Error();
     const composed=renderProviderPromptText(prependHandoffAttachment(text,context.attachment));
     const blocks=[context.attachment.text,text];
@@ -1905,7 +1911,11 @@ def settle(rows: list[dict]) -> list[dict]:
             end = index + 1
             while end < len(kept) and not _input(kept[end]) and _finished(kept[end]):
                 end += 1
-            if end > index + 1 and (end == len(kept) or _input(kept[end])):
+            if end > index + 1 and (
+                end == len(kept)
+                or _input(kept[end])
+                or kept[end].get("type") == "provider_switch"
+            ):
                 result.extend(kept[index + 1:end])
                 result.append(row)
                 index = end
