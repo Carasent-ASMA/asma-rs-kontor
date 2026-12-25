@@ -13,6 +13,7 @@ workspace = true
 
 [dependencies]
 # The one Paseo transport and session vocabulary; the desk frames nothing itself.
+kontor-core = { path = "../kontor-core", version = "=0.3.0" }
 kontor-runtime-paseo = { path = "../kontor-runtime-paseo", version = "=0.3.0" }
 clap = { workspace = true }
 futures = { workspace = true }

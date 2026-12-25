@@ -180,7 +180,7 @@ async fn refuse_second_desk(owner: u32, job: &str) -> Result<(), String> {
 }
 
 /// Write a file that is always complete for its readers.
-fn replace(file: &Path, content: &Value) -> Result<(), String> {
+pub(crate) fn replace(file: &Path, content: &Value) -> Result<(), String> {
     let new = file.with_extension("new");
     fs::write(&new, content.to_string())
         .and_then(|()| fs::rename(new, file))

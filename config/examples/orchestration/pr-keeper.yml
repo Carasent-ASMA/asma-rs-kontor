@@ -1,0 +1,17 @@
+# Neutral PR keeper example. These are sample values, not a deployment's
+# settings. The file is optional: without it the keeper does nothing.
+server: example-server-id
+paseo: /usr/local/bin/paseo
+gh: /usr/local/bin/gh
+folder: /var/lib/kontor/pr-keeper
+repositories:
+  - example/demo
+send: false
+only:
+  - example/demo#12
+start:
+  project: example-project
+  cwd: /workspace/example-demo
+  provider: claude
+  model: example-model
+  effort: high

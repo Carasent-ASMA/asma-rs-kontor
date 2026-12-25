@@ -51,7 +51,7 @@ pub struct Post {
 }
 
 impl Post {
-    fn by_desk(&self) -> bool {
+    pub(crate) fn by_desk(&self) -> bool {
         self.own && self.body.contains(&format!("<!-- {NAME} "))
     }
 
@@ -233,7 +233,7 @@ fn split(repository: &str) -> Result<(&str, &str), String> {
 }
 
 impl Forge {
-    async fn api(&self, path: &str, body: &Value) -> Result<Value, String> {
+    pub(crate) async fn api(&self, path: &str, body: &Value) -> Result<Value, String> {
         let work = async {
             let mut child = tokio::process::Command::new(&self.gh)
                 .args(["api", path, "--input", "-"])

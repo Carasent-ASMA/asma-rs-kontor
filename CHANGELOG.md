@@ -69,6 +69,7 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- An optional PR keeper started by `kontord` from `orchestration/pr-keeper.yml` wakes the lead chat for new comments on the logged-in account's open pull requests, follows answers on GitHub, reminds once and asks the owner when needed.
 - `kontor fleet show`, `resolve`, `dispatch`, `result`, `recover` and
   `authorize-recovery` hand over to the workflow pack's `kontor-fleet` program
   with explicit options, help, Tab completion, and the program's exit code.

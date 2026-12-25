@@ -138,6 +138,7 @@ until clean empty-state startup, project isolation and admission are qualified.
   orchestration/*.yml               workstreams and other project policy
   orchestration/tpm-supervision.yml  autonomous TPM cadence profile
   orchestration/pr-desk.yml         PR desk policy: start budget, active-PR policy, silence windows, round limits
+  orchestration/pr-keeper.yml       optional PR keeper inside kontord; without it that keeper does nothing
   orchestration/review-desk.yml     optional review desk inside kontord; without it that desk does nothing
   tracker/*.yml                     tracker connection, field/workflow specs and credential references
   packs/*.yml                       team and profile overlay, committee presets and role prompts
@@ -970,6 +971,25 @@ going back to an older desk, remove `state.json` there.
 Before its first review, after a change of Paseo or of the models and once a day,
 the desk tries to break out of a session with every model. It works only when no
 limit gives way. `kontor-review-desk probe` does the same by hand.
+
+### The PR keeper inside kontord
+
+`orchestration/pr-keeper.yml` selects the optional PR keeper that `kontord` runs
+next to the review desk. The file is optional and read again every minute.
+Without it, or with a `STOP` file in its `folder`, the keeper does nothing.
+
+| Key | Meaning |
+| --- | --- |
+| `server`, `paseo`, `gh`, `folder`, `repositories` | The Paseo server id, the `paseo` and `gh` commands, the keeper's folder, and the repositories as `owner/name`. |
+| `send` | `false` writes only what it would do to the log; no message is sent and no chat is started. |
+| `only` | Optional trial list of `owner/name#number`; only those pull requests are watched, with the comments they already have. |
+| `start` | Optional `project`, `cwd`, `provider`, `model` and `effort` for a new lead chat when no lead is found. Without it the owner is asked instead. |
+| `desk` | Optional name of a separate desk account; today the desk shares the logged-in account. |
+
+The keeper keeps `keeper.json` and `keeper.jsonl` in its `folder`: decisions,
+handed-over comments, chat and message ids, reminders and owner requests. It
+writes no code, approves nothing and merges nothing. A lost or broken
+`keeper.json` starts from now instead of handing over old comments again.
 
 ### The PR desk contract
 
