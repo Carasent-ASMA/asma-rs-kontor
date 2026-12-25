@@ -18,6 +18,7 @@ import tempfile
 import time
 import uuid
 from contextlib import closing
+from contextvars import ContextVar
 from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
@@ -103,6 +104,26 @@ def _rows(*args: str) -> list[dict]:
     rows = _paseo(*args)
     require(isinstance(rows, list), "Expected native placement records.")
     return [direct._mapping(row) for row in rows]
+
+
+# One watcher round reads the project and workspace lists once for all jobs.
+# A restart never uses them: it starts its own list before each check.
+_listing = ContextVar("listing", default=None)
+
+
+def _listed(*args: str) -> list[dict]:
+    shared = _listing.get()
+    if shared is None:
+        return _rows(*args)
+    if args not in shared:
+        shared[args] = _rows(*args)
+    return shared[args]
+
+
+def _fresh_listing() -> None:
+    """A restart or a send never reads the round's shared lists."""
+    if _listing.get() is not None:
+        _listing.set({})
 
 
 def _sha(text: str) -> str:
@@ -196,11 +217,11 @@ def _workspace(place: dict) -> None:
     space = "TSW • " + place["task"]
     if topic:
         require(project == "DESK • TICKETS", "Standalone ticket needs the Tickets desk.")
-    projects = [r["projectId"] for r in _rows("project", "ls") if r.get("name") == project]
+    projects = [r["projectId"] for r in _listed("project", "ls") if r.get("name") == project]
     require(projects == [place["project_id"]], "Project identity changed.")
     rows = [
         r
-        for r in _rows("workspace", "ls")
+        for r in _listed("workspace", "ls")
         if r.get("project") == project and (
             r.get("name") == space or (topic and str(r.get("name")).startswith(space + " • "))
         )
@@ -1736,6 +1757,7 @@ def _supervise(
             or _remaining(place, attempt) <= 0
         ):
             return receipt
+        _fresh_listing()
         offset = next(i for i in reversed(range(len(rows))) if rows[i]["type"] in reply.INPUT_TYPES)
         last = rows[-2] if pool else continuation.closing(info["Status"], rows, attempt["provider"])
         silent = last is continuation.CUT_OFF
@@ -1812,6 +1834,7 @@ def _supervise(
             failed = {a["agent_id"] for a in state["attempts"][:-1]}
 
             def recheck():
+                _fresh_listing()
                 require(
                     {s["id"] for s in _native(goal)}
                     == (
@@ -2119,6 +2142,7 @@ def _send(agent: str, prompt: str, release) -> None:
 
 
 def _start(path: Path, place: dict, attempt: dict, labels: dict, title: str, check: str) -> None:
+    _fresh_listing()
     command = [
         "run",
         "--title",
@@ -2837,6 +2861,7 @@ def _dispatch(
 
         def ready_release():
             nonlocal release_error
+            _fresh_listing()
             try:
                 check_handoff(path, host, route_value)
                 guard()
@@ -2936,6 +2961,7 @@ def _dispatch(
             return {**state, "status": "capacity"}
         if placing:
             require(not observe, "No pending effect to observe.")
+            _fresh_listing()
             _deadline(place)
             require(
                 {s.get("id") for s in _native(goal)} == {a["agent_id"] for a in attempts},
@@ -3028,6 +3054,7 @@ def _dispatch(
                     terminal=terminal,
                     parent_watched=watched_by_parent(),
                 )
+            _fresh_listing()
             while (
                 supervise and info.get("Status") == "running"
                 and _wait_turn(info, place, attempt)
@@ -3280,6 +3307,7 @@ def _dispatch(
 
         def release():
             nonlocal issued, lead_subscribed
+            _fresh_listing()
             require(not needs_watch or enrolled, _ENROLLMENT_FAILED)
             check_handoff(path, host, fresh)
             guard()

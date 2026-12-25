@@ -322,6 +322,7 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, revie
             return []
         jobs = db.execute("SELECT goal, request FROM supervised ORDER BY rowid").fetchall()
     results = []
+    listing = {}
     for goal, raw in jobs:
         try:
             request = json.loads(raw)
@@ -443,22 +444,26 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, revie
                     continue
                 verify()
 
-                receipt = dispatch._dispatch(
-                    pin,
-                    Path(request["host"]),
-                    request["binding"],
-                    Path(request["assignment"]),
-                    Path(request["placement"]),
-                    tuple(request["unavailable"]),
-                    tuple(request["excluded"]),
-                    guard,
-                    lease=(project, goal),
-                    supervise=not receipt_only,
-                    watch=request,
-                    orphan=goal,
-                    scan_until=scan_until if len(jobs) == 1 else None,
-                    authorize=verify,
-                )
+                shared = dispatch._listing.set(listing)
+                try:
+                    receipt = dispatch._dispatch(
+                        pin,
+                        Path(request["host"]),
+                        request["binding"],
+                        Path(request["assignment"]),
+                        Path(request["placement"]),
+                        tuple(request["unavailable"]),
+                        tuple(request["excluded"]),
+                        guard,
+                        lease=(project, goal),
+                        supervise=not receipt_only,
+                        watch=request,
+                        orphan=goal,
+                        scan_until=scan_until if len(jobs) == 1 else None,
+                        authorize=verify,
+                    )
+                finally:
+                    dispatch._listing.reset(shared)
                 status = receipt["status"]
         except (ValueError, OSError, TypeError, KeyError, IndexError, AttributeError):
             status = "held"

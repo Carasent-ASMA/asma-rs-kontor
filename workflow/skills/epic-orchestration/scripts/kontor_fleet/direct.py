@@ -114,7 +114,7 @@ def _index(value: object, key: str) -> dict[str, Document]:
     return index
 
 
-class _UniqueKeyLoader(yaml.SafeLoader):
+class _UniqueKeyLoader(getattr(yaml, "CSafeLoader", yaml.SafeLoader)):
     """Reject conflicting mapping entries before selecting any route."""
 
     def construct_mapping(
