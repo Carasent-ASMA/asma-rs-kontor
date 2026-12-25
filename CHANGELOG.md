@@ -82,6 +82,17 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `--no-supervise`.
 - `project.cli.operations` may name `fleet` to hand `show`, `resolve`,
   `dispatch`, `result`, `recover` and `authorize-recovery` to `kontor fleet`.
+- `kontor plan validate`, `sync`, `render`, `export` and `check-changes`
+  hand over to the workflow pack's `kontor-fleet` program, which runs the
+  shared `plan_graph.py` validator moved into
+  `workflow/skills/epic-orchestration/scripts/kontor_fleet/`. The project key
+  is `project.tracker.project_key` of the selected config folder; an explicit
+  `--project-key` wins. Only that key is read, so a missing fleet, an
+  unfinished snapshot or a stopped service does not hinder a plan check. The
+  standalone validator runs with `--project-key KEY` before its command, in
+  any folder, using only the Python standard library. `project.cli.operations`
+  may name `plan` to hand `validate`, `sync`, `render` and `export` to
+  `kontor plan`. An older `kontor` has no `plan` command.
 - `kontor jira create`, `kontor jira describe` and `kontor jira assign` are
   local Jira write commands with no daemon, credential file or MCP tool. Their
   closed Markdown-to-ADF converter lives in `kontor-jira` and accepts headings,

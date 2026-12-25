@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
+import os
 import sqlite3
 import sys
 from pathlib import Path
@@ -30,6 +32,7 @@ from .project import (  # noqa: E402
     _identity,
     _read_local,
     _regular,
+    _yaml,
     enrolled,
 )
 
@@ -43,7 +46,8 @@ class _Once(argparse.Action):
 
 def _commands() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m kontor_fleet", description=__doc__, allow_abbrev=False)
-    parser.add_argument("--config-dir", type=Path, action=_Once, help="Required, except for apply.")
+    parser.add_argument("--config-dir", type=Path, action=_Once, help="Required, except for apply and plan.")
+    parser.add_argument("--project-key", action=_Once, help="Tracker project key; overrides the selected config folder's key.")
     commands = parser.add_subparsers(dest="action", required=True)
     checkpoint = commands.add_parser("checkpoint", allow_abbrev=False, help="Manage one Direct owner checkpoint.")
     checkpoint.add_argument("--epic", required=True, action=_Once)
@@ -101,7 +105,107 @@ def _commands() -> argparse.ArgumentParser:
     recover = commands.add_parser("recover", help="Reconcile the installed watcher's enrolled work.")
     recover.add_argument("--digest", required=True)
     recover.add_argument("--label", help="Name the authorized watcher job.")
+    plan = commands.add_parser(
+        "plan",
+        help="Validate and project plan dependency graphs.",
+        description="Commands: validate, sync, render, export and check-changes.",
+    )
+    plan.add_argument("--config-dir", type=Path, action=_Once, dest="plan_config_dir")
+    plan.add_argument("--project-key", action=_Once, dest="plan_project_key")
+    plan.add_argument("options", nargs=argparse.REMAINDER, metavar="operation")
     return parser
+
+
+def _plan_config_key(folder: Path) -> str:
+    """Read only project.tracker.project_key from the selected config folder."""
+    folder = Path(folder).expanduser().resolve()
+    entry = folder / "orchestration/orchestration.yml"
+    if not entry.is_file():
+        raise ValueError("selected config folder has no orchestration/orchestration.yml")
+    document = _yaml(_regular(entry))
+    project_block = document.get("project") if isinstance(document, dict) else None
+    tracker = project_block.get("tracker") if isinstance(project_block, dict) else None
+    key = tracker.get("project_key") if isinstance(tracker, dict) else None
+    if not isinstance(key, str) or not key:
+        raise ValueError("project.tracker.project_key is missing in the selected config folder")
+    return key
+
+
+def _plan_arguments(args: argparse.Namespace) -> tuple[list[str], str | None]:
+    """Split plan options from the forwarded validator arguments."""
+    options = list(args.options)
+    for first, second in ((args.config_dir, args.plan_config_dir), (args.project_key, args.plan_project_key)):
+        if first is not None and second is not None:
+            raise ValueError("Specify one selector.")
+    config_dir = args.config_dir or args.plan_config_dir
+    project_key = args.project_key if args.project_key is not None else args.plan_project_key
+    forwarded: list[str] = []
+    help_requested = False
+    index = 0
+    while index < len(options):
+        token = options[index]
+        if token == "--":
+            forwarded.extend(options[index:])
+            break
+        if token in ("-h", "--help"):
+            help_requested = True
+            forwarded.append(token)
+            index += 1
+            continue
+        if token == "--config-dir" or token.startswith("--config-dir="):
+            if config_dir is not None:
+                raise ValueError("Specify one selector.")
+            if token == "--config-dir":
+                index += 1
+                if index >= len(options):
+                    raise ValueError("--config-dir needs PATH.")
+                config_dir = Path(options[index])
+            else:
+                config_dir = Path(token.split("=", 1)[1])
+            index += 1
+            continue
+        if token == "--project-key" or token.startswith("--project-key="):
+            if project_key is not None:
+                raise ValueError("Specify one selector.")
+            if token == "--project-key":
+                index += 1
+                if index >= len(options):
+                    raise ValueError("--project-key needs KEY.")
+                project_key = options[index]
+            else:
+                project_key = token.split("=", 1)[1]
+            index += 1
+            continue
+        forwarded.append(token)
+        index += 1
+    if help_requested:
+        return forwarded, project_key
+    if project_key is None:
+        if config_dir is None:
+            selected = os.environ.get("KONTOR_CONFIG_DIR")
+            if selected and selected.strip():
+                config_dir = Path(selected)
+        if config_dir is None:
+            raise ValueError("plan needs --config-dir, KONTOR_CONFIG_DIR or --project-key")
+        project_key = _plan_config_key(config_dir)
+    return forwarded, project_key
+
+
+def _run_plan(args: argparse.Namespace) -> int:
+    forwarded, project_key = _plan_arguments(args)
+    script = Path(__file__).resolve().with_name("plan_graph.py")
+    spec = importlib.util.spec_from_file_location("kontor_plan_graph", script)
+    if spec is None or spec.loader is None:
+        raise ValueError("plan validator cannot be loaded")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    argv = ["--project-key", project_key] if project_key is not None else []
+    previous = sys.argv
+    sys.argv = [str(script), *argv, *forwarded]
+    try:
+        return module.main()
+    finally:
+        sys.argv = previous
 
 
 def _target(config: Path) -> tuple[Project | None, bool, Path]:
@@ -497,8 +601,14 @@ def main() -> int:
     args = parser.parse_args()
     # Only a person who can answer reads plain text. Anything else gets the result.
     person = args.action == "apply" and sys.stdin.isatty() and sys.stdout.isatty()
-    if args.config_dir is None and args.action != "apply":
+    if args.config_dir is None and args.action not in ("apply", "plan"):
         parser.error("the following arguments are required: --config-dir")
+    if args.action == "plan":
+        try:
+            return _run_plan(args)
+        except (ValueError, OSError) as error:
+            print(_reason(error), file=sys.stderr)
+            return 1
     try:
         if args.action == "checkpoint":
             from . import tpm_supervision

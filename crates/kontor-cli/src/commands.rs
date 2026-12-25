@@ -25,7 +25,8 @@ use clap_complete::engine::{ArgValueCandidates, ArgValueCompleter, CompletionCan
 use kontor_mcp::{ArgType, CallerTier, REGISTRY, ToolSpec};
 
 /// Command groups declared directly in the CLI beside the registry commands.
-pub(crate) const EXPLICIT_GROUPS: &[&str] = &["fleet", "git", "jira", "session", "worktree"];
+pub(crate) const EXPLICIT_GROUPS: &[&str] =
+    &["fleet", "git", "jira", "plan", "session", "worktree"];
 
 /// The only spellings `str::parse::<bool>` accepts.
 const BOOL_VALUES: &[&str] = &["true", "false"];
@@ -126,6 +127,7 @@ fn explicit_command(name: &str) -> Command {
         "fleet" => fleet_group(),
         "git" => git_group(),
         "jira" => jira_group(),
+        "plan" => crate::fleet::plan_group(),
         "session" => session_group(),
         "worktree" => worktree_group(),
         other => panic!("explicit command group {other} is not declared"),
