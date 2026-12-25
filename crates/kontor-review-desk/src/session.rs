@@ -10,7 +10,7 @@ use kontor_runtime_paseo::client::{
 };
 use kontor_runtime_paseo::wire::{
     PaseoAgent, PaseoAgentCreated, PaseoAgentStatus, PaseoDirection, PaseoMessageAccepted,
-    PaseoProjection, PaseoTimelinePage, PaseoWorkspaceCreated,
+    PaseoProjection, PaseoTimelinePage, PaseoWorkspaceCreated, PaseoWorkspacePage,
 };
 use secrecy::SecretString;
 use serde::Serialize;
@@ -24,8 +24,20 @@ const POLL: Duration = Duration::from_secs(5);
 const SILENCE: Duration = Duration::from_secs(90);
 /// How many times in a row a question to Paseo may fail.
 const PATIENCE: u32 = 4;
+/// How long a room that got no answer may still appear in Paseo.
+const ROOM_WAIT: Duration = Duration::from_secs(180);
+/// The largest page of rooms Paseo returns.
+const ROOM_PAGE: u32 = 200;
+/// A bounded number of pages while looking for one room.
+const MOST_ROOM_PAGES: usize = 64;
 /// Why there is no report when the company refuses more work for now.
 pub const LIMIT: &str = "usage limit reached";
+
+enum Lookup {
+    Room(String),
+    Waiting,
+    Refused(String),
+}
 
 /// One review room in Paseo: a workspace whose folder is the prepared room.
 #[derive(Debug)]
@@ -83,13 +95,112 @@ impl<'a> Desk<'a> {
             room,
             timeout,
         };
-        let request = PaseoRpc::review_room_create(id(), project, desk.folder()?, title);
-        let created: PaseoWorkspaceCreated = desk.call(request, "PaseoWorkspaceCreated").await?;
-        desk.workspace = created
-            .workspace
-            .ok_or_else(|| created.error.unwrap_or("no room was opened".to_owned()))?
-            .id;
-        Ok(desk)
+        let folder = desk.folder()?.to_owned();
+        let request = PaseoRpc::review_room_create(id(), project, &folder, title);
+        if let Ok(frame) = desk.paseo.request(&request).await {
+            let created: PaseoWorkspaceCreated = frame
+                .resolve(&request, "PaseoWorkspaceCreated")
+                .map_err(|e| e.to_string())?;
+            let workspace = created.workspace.ok_or_else(|| {
+                created
+                    .error
+                    .unwrap_or_else(|| "no room was opened".to_owned())
+            })?;
+            if workspace.id.is_empty() {
+                return Err("the room has no id".to_owned());
+            }
+            if !workspace.project_id.is_empty() && workspace.project_id != project {
+                return Err(format!(
+                    "the room belongs to another project: {}",
+                    workspace.project_id
+                ));
+            }
+            if !workspace.workspace_directory.is_empty() && workspace.workspace_directory != folder
+            {
+                return Err("the room is in another folder".to_owned());
+            }
+            desk.workspace = workspace.id;
+            return Ok(desk);
+        }
+        // No answer: Paseo may still have made the room. Look for it and never
+        // create a second one for this folder.
+        let deadline = Instant::now() + ROOM_WAIT;
+        loop {
+            match desk.lookup_room(project, &folder).await {
+                Lookup::Room(id) => {
+                    desk.workspace = id;
+                    return Ok(desk);
+                }
+                Lookup::Refused(reason) => return Err(reason),
+                Lookup::Waiting => {}
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err("the room did not appear for this folder in time".to_owned());
+            }
+            tokio::time::sleep(POLL.min(deadline.saturating_duration_since(now))).await;
+        }
+    }
+
+    async fn lookup_room(&self, project: &str, folder: &str) -> Lookup {
+        let mut found = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..MOST_ROOM_PAGES {
+            let request = PaseoRpc::workspace_list(id(), project, ROOM_PAGE, cursor.as_deref());
+            let frame = match self.paseo.request(&request).await {
+                Ok(frame) => frame,
+                Err(_) => return Lookup::Waiting,
+            };
+            let page: PaseoWorkspacePage = match frame.resolve(&request, "PaseoWorkspacePage") {
+                Ok(page) => page,
+                Err(error) => return Lookup::Refused(error.to_string()),
+            };
+            if page.error.is_some() {
+                return Lookup::Refused("Paseo refused to list the rooms".to_owned());
+            }
+            found.extend(
+                page.entries
+                    .into_iter()
+                    .filter(|workspace| workspace.workspace_directory == folder),
+            );
+            let offered = page
+                .page_info
+                .next_cursor
+                .as_deref()
+                .is_some_and(|cursor| !cursor.is_empty());
+            if page.page_info.has_more != offered {
+                return Lookup::Refused("the room list is not complete".to_owned());
+            }
+            match page.page_info.next() {
+                Some(next) => cursor = Some(next.to_owned()),
+                None => {
+                    if found.len() > 1 {
+                        let ids: Vec<&str> = found
+                            .iter()
+                            .map(|workspace| workspace.id.as_str())
+                            .collect();
+                        return Lookup::Refused(format!(
+                            "several rooms have this folder: {}",
+                            ids.join(", ")
+                        ));
+                    }
+                    if let Some(workspace) = found.into_iter().next() {
+                        if workspace.project_id != project {
+                            return Lookup::Refused(format!(
+                                "the room for this folder belongs to another project: {}",
+                                workspace.project_id
+                            ));
+                        }
+                        if workspace.id.is_empty() {
+                            return Lookup::Refused("the room has no id".to_owned());
+                        }
+                        return Lookup::Room(workspace.id);
+                    }
+                    return Lookup::Waiting;
+                }
+            }
+        }
+        Lookup::Refused("the room list is too long".to_owned())
     }
 
     /// The Paseo workspace of this room.
@@ -361,9 +472,10 @@ fn last_words(page: &PaseoTimelinePage, seen: u64) -> Option<(String, u64)> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use kontor_runtime::adapter::RuntimeResult;
+    use kontor_runtime::adapter::{RuntimeError, RuntimeResult};
     use kontor_runtime_paseo::client::{PaseoFrame, PaseoOutput};
     use kontor_runtime_paseo::wire::PaseoServerInfo;
 
@@ -532,6 +644,166 @@ mod tests {
             assert_eq!(script.stopped.load(Ordering::Relaxed) == 1, !result);
             assert!(answer.is_err() || answer.unwrap().1.corrected == second);
         }
+    }
+
+    #[derive(Debug)]
+    struct Rooms {
+        refused: bool,
+        listings: Mutex<Vec<Vec<serde_json::Value>>>,
+        creates: AtomicUsize,
+        lists: AtomicUsize,
+    }
+
+    fn workspace(id: &str, project: &str, folder: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": id,
+            "projectId": project,
+            "workspaceDirectory": folder,
+            "workspaceKind": "directory",
+            "name": "room",
+        })
+    }
+
+    #[async_trait::async_trait]
+    impl PaseoTransport for Rooms {
+        async fn server_identity(&self) -> RuntimeResult<PaseoServerInfo> {
+            unreachable!()
+        }
+        async fn run(&self, _: &PaseoCommand) -> RuntimeResult<PaseoOutput> {
+            unreachable!()
+        }
+        async fn drain_stream(&self, _: &str) -> RuntimeResult<Vec<serde_json::Value>> {
+            unreachable!()
+        }
+        async fn request(&self, request: &PaseoRpc) -> RuntimeResult<PaseoFrame> {
+            match request.request_type {
+                "workspace.create.request" => {
+                    self.creates.fetch_add(1, Ordering::Relaxed);
+                    if self.refused {
+                        return Ok(PaseoFrame::failed(
+                            request.request_id.clone(),
+                            "workspace refused".to_owned(),
+                        ));
+                    }
+                    Err(RuntimeError::Transport {
+                        rule: "runtime did not answer within the request deadline",
+                    })
+                }
+                "fetch_workspaces_request" => {
+                    let n = self.lists.fetch_add(1, Ordering::Relaxed);
+                    let listings = self.listings.lock().unwrap();
+                    let entries = listings[n.min(listings.len() - 1)].clone();
+                    Ok(PaseoFrame::ok(
+                        request.response_type,
+                        request.request_id.clone(),
+                        serde_json::json!({
+                            "entries": entries,
+                            "pageInfo": {"hasMore": false, "nextCursor": null},
+                        }),
+                    ))
+                }
+                other => panic!("unexpected request {other}"),
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_room_that_answers_late_is_used_without_creating_a_second_one() {
+        let home = tempfile::tempdir().unwrap();
+        let room = home.path().join("room");
+        std::fs::create_dir_all(&room).unwrap();
+        let folder = room.canonicalize().unwrap().to_str().unwrap().to_owned();
+        let rooms = Rooms {
+            refused: false,
+            listings: Mutex::new(vec![
+                vec![],
+                vec![],
+                vec![workspace("w-late", "project", &folder)],
+            ]),
+            creates: AtomicUsize::new(0),
+            lists: AtomicUsize::new(0),
+        };
+        let desk = Desk::open(&rooms, "project", &room, "title", Duration::from_secs(600))
+            .await
+            .unwrap();
+        assert_eq!(desk.workspace(), "w-late");
+        assert_eq!(rooms.creates.load(Ordering::Relaxed), 1);
+        assert_eq!(rooms.lists.load(Ordering::Relaxed), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_room_that_never_appears_is_a_failure_and_is_created_once() {
+        let home = tempfile::tempdir().unwrap();
+        let room = home.path().join("room");
+        std::fs::create_dir_all(&room).unwrap();
+        let rooms = Rooms {
+            refused: false,
+            listings: Mutex::new(vec![vec![]]),
+            creates: AtomicUsize::new(0),
+            lists: AtomicUsize::new(0),
+        };
+        let error = Desk::open(&rooms, "project", &room, "title", Duration::from_secs(600))
+            .await
+            .unwrap_err();
+        assert!(error.contains("did not appear"), "{error}");
+        assert_eq!(rooms.creates.load(Ordering::Relaxed), 1);
+        assert!(rooms.lists.load(Ordering::Relaxed) > 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn two_rooms_or_a_room_of_another_project_are_refused_with_the_reason() {
+        let home = tempfile::tempdir().unwrap();
+        let room = home.path().join("room");
+        std::fs::create_dir_all(&room).unwrap();
+        let folder = room.canonicalize().unwrap().to_str().unwrap().to_owned();
+        let rooms = Rooms {
+            refused: false,
+            listings: Mutex::new(vec![vec![
+                workspace("one", "project", &folder),
+                workspace("two", "project", &folder),
+            ]]),
+            creates: AtomicUsize::new(0),
+            lists: AtomicUsize::new(0),
+        };
+        let error = Desk::open(&rooms, "project", &room, "title", Duration::from_secs(600))
+            .await
+            .unwrap_err();
+        assert!(error.contains("several rooms"), "{error}");
+        assert_eq!(rooms.creates.load(Ordering::Relaxed), 1);
+
+        let rooms = Rooms {
+            refused: false,
+            listings: Mutex::new(vec![vec![workspace("other", "elsewhere", &folder)]]),
+            creates: AtomicUsize::new(0),
+            lists: AtomicUsize::new(0),
+        };
+        let error = Desk::open(&rooms, "project", &room, "title", Duration::from_secs(600))
+            .await
+            .unwrap_err();
+        assert!(error.contains("another project"), "{error}");
+        assert_eq!(rooms.creates.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn a_clear_refusal_to_create_the_room_fails_at_once() {
+        let home = tempfile::tempdir().unwrap();
+        let room = home.path().join("room");
+        std::fs::create_dir_all(&room).unwrap();
+        let rooms = Rooms {
+            refused: true,
+            listings: Mutex::new(vec![vec![]]),
+            creates: AtomicUsize::new(0),
+            lists: AtomicUsize::new(0),
+        };
+        let error = Desk::open(&rooms, "project", &room, "title", Duration::from_secs(600))
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains("response type") || error.contains("refused"),
+            "{error}"
+        );
+        assert_eq!(rooms.creates.load(Ordering::Relaxed), 1);
+        assert_eq!(rooms.lists.load(Ordering::Relaxed), 0);
     }
 
     #[test]

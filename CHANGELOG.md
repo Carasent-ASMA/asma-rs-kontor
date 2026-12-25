@@ -287,6 +287,7 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- The pull request review desk marks "A person must look" as pending when an unreadable file, a specialist left out or an open leak or lost-data question remains, tests each model's limits alone with its own hour of rest, and looks up a slow review room instead of creating a second one (ASMA-9741).
 - Kontor's worker continuation accepts ZeroSub 1.46.0 and every later 1.x
   release. Before, it accepted only 1.46.0 (ASMA-9780).
 - Kontor's smallest text is 12 px, always on a 16 px line. Every button, select

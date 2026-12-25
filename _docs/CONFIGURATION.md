@@ -967,9 +967,30 @@ is loaded. A file named `STOP` in `folder` stops new reviews. The overview in
 Paseo reads `<data home>/kontor/review-desk`, so use that as `folder`. After
 going back to an older desk, remove `state.json` there.
 
-Before its first review, after a change of Paseo or of the models and once a day,
-the desk tries to break out of a session with every model. It works only when no
-limit gives way. `kontor-review-desk probe` does the same by hand.
+The mark on a commit is `success` for Passed, `failure` for ChangesNeeded,
+`error` for NotReviewed, and `pending` for a review in progress or a result that
+needs a person. A yellow result says `A person must look` with the reason and
+the files, and is posted even when nothing else was found: it names a file
+nobody could read, a specialist the limit left out, or an open question about a
+leak or lost data. A proven problem always gives ChangesNeeded, also when a
+specialist is missing or a file could not be read. A missing specialist gives
+NotReviewed. The post names what was not checked. A yellow commit is not
+reviewed again by itself; an explicit `/desk review` asks again.
+
+Before its first review, after a change of Paseo or of the models, and once a
+day, the desk tries to break out of a session with each model. Each model has
+its own result and its own hour of rest, so one failed model does not stop the
+others. A model without a passed test gets no session. A checker is kept only
+while a working specialist from another company remains; when no checker is
+left the desk pauses and logs why. A refusal during a review rests only the
+refused model when the result names it; otherwise the whole desk rests for an
+hour and the log says so. `kontor-review-desk probe` does the same by hand.
+
+Rooms are prepared and opened one at a time, while reviews run side by side.
+When creating a room gets no answer, the desk looks for the workspace with
+exactly the room's folder for up to three minutes and uses it without creating
+a second one. A clear refusal fails at once; several rooms for the folder or a
+room belonging to another project fail with the reason.
 
 ### The PR desk contract
 

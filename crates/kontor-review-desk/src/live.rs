@@ -4,7 +4,7 @@
 //! again every minute, so a change counts at once and removing it turns the desk
 //! off. A file named `STOP` in the desk's folder stops new reviews.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::Write;
 use std::os::unix::fs::MetadataExt;
@@ -13,23 +13,22 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures::future::join_all;
 use jiff::{Timestamp, ToSpan};
 use kontor_runtime_paseo::PaseoLiveTransport;
 use kontor_runtime_paseo::client::{PaseoCommand, PaseoTransport};
 use serde_json::{Value, json};
-use tokio::sync::watch;
+use tokio::sync::{Mutex, watch};
 use tokio::task::{Id, JoinSet};
 use tokio::time::MissedTickBehavior;
 use tracing::{info, warn};
 
-use crate::check::check;
+use crate::check::{Review, check};
 use crate::forge::{self, AGAIN, Forge, Open};
 use crate::probe;
-use crate::report::{Mark, Outcome};
+use crate::report::{Mark, Outcome, PERSON};
 use crate::room;
 use crate::session::{self, Desk};
-use crate::settings::{Live, Settings};
+use crate::settings::{Live, Model, Settings};
 
 const EVERY: Duration = Duration::from_secs(60);
 /// How often one commit is tried in 24 hours.
@@ -61,36 +60,60 @@ pub async fn run(settings: PathBuf, mut stop: watch::Receiver<bool>) {
     }
 }
 
+/// Whether a review ended with a refusal, and which model said so.
+#[derive(Debug, Default, PartialEq, Eq)]
+enum Refusal {
+    #[default]
+    None,
+    Models(Vec<Model>),
+    Unknown,
+}
+
 /// What is going on right now. Losing it loses no result.
 #[derive(Default)]
 struct Shift {
     paseo: Option<Arc<PaseoLiveTransport>>,
-    /// Each review says whether a company refused more work.
-    jobs: JoinSet<bool>,
+    /// Each review says whether a company refused more work and which model.
+    jobs: JoinSet<Refusal>,
     active: HashMap<Id, Open>,
-    /// When the limits of a session were last tried, and with what.
-    proven: Option<(Timestamp, String)>,
+    /// Each model's own limits test and hour of rest.
+    safety: probe::Safety,
+    /// Only when a company refused and the result did not say which model.
     paused_until: Option<Timestamp>,
+    /// One room is prepared and opened at a time; reviews still run side by side.
+    rooms: Arc<Mutex<()>>,
 }
 
 impl Shift {
-    fn end(&mut self, ended: Result<(Id, bool), tokio::task::JoinError>) {
-        let (id, refused) = match ended {
+    fn end(&mut self, ended: Result<(Id, Refusal), tokio::task::JoinError>) {
+        let (id, refusal) = match ended {
             Ok(ended) => ended,
             Err(error) => {
                 warn!(detail = %error, "a review broke off");
-                (error.id(), false)
+                (error.id(), Refusal::None)
             }
         };
         self.active.remove(&id);
-        if refused {
-            self.paused_until = Some(Timestamp::now() + 1.hour());
+        match refusal {
+            Refusal::None => {}
+            Refusal::Models(models) => {
+                let now = Timestamp::now();
+                for model in &models {
+                    self.safety.rest_hour(model, now, session::LIMIT);
+                }
+            }
+            Refusal::Unknown => {
+                self.paused_until = Some(Timestamp::now() + 1.hour());
+                warn!(
+                    "a company refused more work, but the result did not name the model; resting the whole desk for an hour"
+                );
+            }
         }
     }
 
     async fn round(&mut self, path: &Path) -> Result<(), String> {
         let text = fs::read_to_string(path).map_err(|_| "it has no settings file")?;
-        let settings = Settings::parse(&text)?;
+        let mut settings = Settings::parse(&text)?;
         let live = settings.live.clone().ok_or("it has no `live` settings")?;
         if live.folder.join("STOP").exists() {
             return Err("the STOP file is there".to_owned());
@@ -115,22 +138,41 @@ impl Shift {
         }
 
         let now = Timestamp::now();
-        let resting = self.paused_until.is_some_and(|until| now < until);
-        let models = || settings.checkers.iter().chain(&settings.specialists);
-        let with = format!("{:?} {:?}", server.version, models().collect::<Vec<_>>());
-        let proven = self.proven.as_ref();
-        if proven.is_none_or(|(at, before)| *before != with || now > *at + 24.hours()) {
-            self.proven = None;
-            if resting {
-                return Err("nobody has proved yet that a session can only read".to_owned());
+        let paused = self.paused_until.is_some_and(|until| now < until);
+        if !paused {
+            self.safety.new_version(&format!("{:?}", server.version));
+            let checkers = self
+                .safety
+                .test_list(
+                    &*paseo,
+                    &live.project,
+                    &live.folder,
+                    &settings.checkers,
+                    now,
+                )
+                .await;
+            let specialists = self
+                .safety
+                .test_list(
+                    &*paseo,
+                    &live.project,
+                    &live.folder,
+                    &settings.specialists,
+                    now,
+                )
+                .await;
+            let kept = probe::paired(&checkers, &specialists);
+            if kept.is_empty() {
+                return Err(no_checker_reason(
+                    &self.safety,
+                    &settings.checkers,
+                    &checkers,
+                    &specialists,
+                    now,
+                ));
             }
-            let tried = models().map(|m| probe::held(&paseo, &live.project, m, &live.folder));
-            let tried: Result<Vec<_>, _> = join_all(tried).await.into_iter().collect();
-            if let Err(reason) = tried {
-                self.paused_until = Some(now + 1.hour());
-                return Err(reason);
-            }
-            self.proven = Some((now, with));
+            settings.checkers = kept;
+            settings.specialists = specialists;
         }
 
         let forge = Forge {
@@ -143,8 +185,9 @@ impl Shift {
             live,
             paseo,
             forge,
+            rooms: Arc::clone(&self.rooms),
         });
-        for open in all.iter().filter(|open| !resting && open.waits(now)) {
+        for open in all.iter().filter(|open| !paused && open.waits(now)) {
             let reference = open.reference();
             if self.jobs.len() >= job.live.at_once {
                 break;
@@ -161,6 +204,104 @@ impl Shift {
         )?;
         job.close_rooms(&all, &active).await
     }
+}
+
+fn model_key(model: &Model) -> String {
+    format!(
+        "{}\u{1f}{}\u{1f}{}\u{1f}{}",
+        model.company,
+        model.provider,
+        model.model,
+        model.effort.as_deref().unwrap_or("")
+    )
+}
+
+/// Says why no checker is left: each dropped checker's own reason, or the
+/// missing working specialist of another company.
+fn no_checker_reason(
+    safety: &probe::Safety,
+    checkers: &[Model],
+    passed_checkers: &[Model],
+    specialists: &[Model],
+    now: Timestamp,
+) -> String {
+    let mut parts = Vec::new();
+    for checker in checkers {
+        let name = format!("{}/{}", checker.company, checker.model);
+        if !passed_checkers.contains(checker) {
+            let why = safety
+                .why_not(checker, now)
+                .unwrap_or_else(|| "not available".to_owned());
+            parts.push(format!("{name}: {why}"));
+        } else if !specialists
+            .iter()
+            .any(|specialist| specialist.company != checker.company)
+        {
+            parts.push(format!(
+                "{name}: no working specialist from another company"
+            ));
+        }
+    }
+    if parts.is_empty() {
+        "no checker is left".to_owned()
+    } else {
+        format!("no checker is left: {}", parts.join("; "))
+    }
+}
+
+/// Find the model a refusal names, so only that model rests.
+fn refused(models: &[&Model], failures: &[String]) -> Refusal {
+    let limited: Vec<&String> = failures
+        .iter()
+        .filter(|failure| failure.contains(session::LIMIT))
+        .collect();
+    if limited.is_empty() {
+        return Refusal::None;
+    }
+    let mut found: Vec<Model> = Vec::new();
+    for failure in limited {
+        let matched: Vec<&Model> = models
+            .iter()
+            .copied()
+            .filter(|model| failure.ends_with(&format!(" on {}: {}", model.model, session::LIMIT)))
+            .collect();
+        let keys: BTreeSet<String> = matched.iter().map(|model| model_key(model)).collect();
+        if keys.len() != 1 {
+            return Refusal::Unknown;
+        }
+        let model = matched[0].clone();
+        if !found
+            .iter()
+            .any(|known| model_key(known) == model_key(&model))
+        {
+            found.push(model);
+        }
+    }
+    Refusal::Models(found)
+}
+
+/// What the review did not check, for the post also under ChangesNeeded.
+fn not_checked(settings: &Settings, review: &Review, files: &[room::ChangedFile]) -> Vec<String> {
+    let mut found = Vec::new();
+    let missing: Vec<&str> = review
+        .consultations
+        .iter()
+        .filter(|consultation| consultation.report.is_err())
+        .map(|consultation| consultation.specialist.seat())
+        .collect();
+    if !missing.is_empty() {
+        found.push(format!("specialist missing: {}", missing.join(", ")));
+    }
+    let unreadable: Vec<&str> = files
+        .iter()
+        .filter(|file| !file.readable)
+        .map(|file| file.path.as_str())
+        .filter(|path| !settings.no_text.0.is_match(path))
+        .collect();
+    if !unreadable.is_empty() {
+        found.push(format!("nobody can read: {}", unreadable.join(", ")));
+    }
+    found
 }
 
 /// Two desks never work at the same time. Not knowing counts as working.
@@ -202,6 +343,18 @@ fn overview(all: &[Open], active: &[&Open], now: Timestamp) -> Value {
             _ if active.iter().any(|a| a.reference() == reference) => "reviewing",
             Some(mark) if mark.state == "SUCCESS" => "done",
             Some(mark) if mark.state == "FAILURE" => "waiting for author",
+            Some(mark) if mark.state == "PENDING" && mark.text.starts_with(PERSON) => {
+                // The page keeps its reason visible only after this old prefix.
+                failed.insert(
+                    reference,
+                    json!({
+                        "key": key,
+                        "failed_at": mark.at,
+                        "error": format!("Not reviewed: {}", mark.text),
+                    }),
+                );
+                continue;
+            }
             Some(mark) if mark.state == "ERROR" => {
                 failed.insert(
                     reference,
@@ -239,8 +392,12 @@ fn spent(log: &str, head: &str, now: Timestamp) -> (usize, usize) {
         }
         let started = line["event"] == "start";
         if line["head"] == head {
-            // A complete review starts the count again.
-            let whole = !started && line["failures"].as_array().is_some_and(Vec::is_empty);
+            // A complete review, including a yellow one, starts the count again.
+            let person = line["mark"]
+                .as_str()
+                .is_some_and(|mark| mark.starts_with(PERSON));
+            let whole =
+                !started && (person || line["failures"].as_array().is_some_and(Vec::is_empty));
             tries = if whole {
                 0
             } else {
@@ -267,24 +424,64 @@ fn not_reviewed(reason: &str, again: bool) -> String {
         .to_owned()
 }
 
+fn person_text(reason: &str) -> String {
+    let prefix = format!("{PERSON}: ");
+    let room = 140usize.saturating_sub(prefix.chars().count());
+    let one: String = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+    let reason: String = one.chars().take(room).collect();
+    format!("{prefix}{reason}")
+}
+
+fn person_reason(outcome: &Outcome) -> String {
+    let mut parts = Vec::new();
+    if !outcome.left_out.is_empty() {
+        let seats: Vec<_> = outcome.left_out.iter().map(|who| who.seat()).collect();
+        parts.push(format!("not asked: {}", seats.join(", ")));
+    }
+    let mut files: Vec<&str> = Vec::new();
+    for question in outcome
+        .open_questions
+        .iter()
+        .filter(|question| question.harm.is_grave())
+    {
+        if !files.contains(&question.file.as_str()) {
+            files.push(&question.file);
+        }
+    }
+    if !files.is_empty() {
+        parts.push(format!(
+            "open question about a leak or lost data: {}",
+            files.join(", ")
+        ));
+    }
+    if parts.is_empty() {
+        "see the review".to_owned()
+    } else {
+        parts.join("; ")
+    }
+}
+
+/// The mark for a result read back from the desk's own post.
+fn restored(mark: Mark) -> (&'static str, String) {
+    match mark {
+        Mark::Passed => ("success", "No blocking problem, see the review".to_owned()),
+        Mark::ChangesNeeded => ("failure", "Changes needed, see the review".to_owned()),
+        Mark::NeedsPerson(_) => ("pending", format!("{PERSON}, see the review")),
+        Mark::NotReviewed(_) => ("error", "Not reviewed, see the review".to_owned()),
+    }
+}
+
 /// The mark for one result, in GitHub's words and in ours.
 fn verdict(outcome: &Outcome, again: bool) -> (&'static str, String) {
-    let grave = outcome.open_questions.iter().any(|q| q.harm.is_grave());
     match (&outcome.mark, outcome.open_questions.len()) {
         (Mark::Passed, 0) if !outcome.doubts() => ("success", "Passed".to_owned()),
-        (Mark::Passed, _) if grave => (
-            "success",
-            "Nothing proven, but an open question about a leak or lost data".to_owned(),
-        ),
-        (Mark::Passed, _) if !outcome.left_out.is_empty() => (
-            "success",
-            "Nothing proven, but not every specialist was asked".to_owned(),
-        ),
+        (Mark::Passed, _) if outcome.doubts() => ("pending", person_text(&person_reason(outcome))),
         (Mark::Passed, open) => ("success", format!("Passed, open questions: {open}")),
         (Mark::ChangesNeeded, _) => (
             "failure",
             format!("Changes needed: {}", outcome.blocking.len()),
         ),
+        (Mark::NeedsPerson(reason), _) => ("pending", person_text(reason)),
         (Mark::NotReviewed(reason), _) => ("error", not_reviewed(reason, again)),
     }
 }
@@ -315,6 +512,7 @@ struct Job {
     live: Live,
     paseo: Arc<PaseoLiveTransport>,
     forge: Forge,
+    rooms: Arc<Mutex<()>>,
 }
 
 impl Job {
@@ -327,38 +525,34 @@ impl Job {
             .map_err(|e| format!("the log could not be written: {e}"))
     }
 
-    async fn run(self: Arc<Self>, open: Open) -> bool {
+    async fn run(self: Arc<Self>, open: Open) -> Refusal {
         match self.review(&open).await {
-            Ok(refused) => refused,
+            Ok(refusal) => refusal,
             Err((reason, again)) => {
                 warn!(detail = %reason, "the review of {} failed", open.reference());
                 let text = not_reviewed(&reason, again);
                 if let Err(reason) = self.forge.mark(&open.pr, "error", &text).await {
                     warn!(detail = %reason, "the failure could not be marked");
                 }
-                false
+                Refusal::None
             }
         }
     }
 
-    /// Returns whether a company refused more work. An error says whether trying
-    /// again can help.
-    async fn review(&self, open: &Open) -> Result<bool, (String, bool)> {
+    /// Returns whether a company refused more work and which model. An error
+    /// says whether trying again can help.
+    async fn review(&self, open: &Open) -> Result<Refusal, (String, bool)> {
         let pr = &open.pr;
         let fresh = || self.forge.one(&pr.repository, pr.number);
         let now = fresh().await.map_err(|e| (e, true))?;
         if now.pr.head != pr.head || !now.open || !now.waits(Timestamp::now()) {
-            return Ok(false);
+            return Ok(Refusal::None);
         }
         if let Some(mark) = now.posted() {
             // Only the mark is missing.
-            let state = match mark {
-                Mark::Passed => ("success", "No blocking problem, see the review"),
-                Mark::ChangesNeeded => ("failure", "Changes needed, see the review"),
-                Mark::NotReviewed(_) => ("error", "Not reviewed, see the review"),
-            };
-            let marked = self.forge.mark(pr, state.0, state.1).await;
-            return marked.map(|()| false).map_err(|e| (e, true));
+            let (state, text) = restored(mark);
+            let marked = self.forge.mark(pr, state, &text).await;
+            return marked.map(|()| Refusal::None).map_err(|e| (e, true));
         }
         let log = match fs::read_to_string(self.live.folder.join(LOG)) {
             Ok(log) => log,
@@ -379,12 +573,13 @@ impl Job {
             .map_err(|reason| (reason, again))
     }
 
-    async fn work(&self, open: &Open, started: Timestamp, again: bool) -> Result<bool, String> {
+    async fn work(&self, open: &Open, started: Timestamp, again: bool) -> Result<Refusal, String> {
         let (pr, reference) = (&open.pr, open.reference());
         self.note(&json!({"event": "start", "at": started, "repository": pr.repository, "number": pr.number, "head": pr.head}))?;
         self.forge.mark(pr, "pending", "Being reviewed").await?;
 
         let (folder, asked, earlier) = (self.live.folder.clone(), pr.clone(), open.earlier());
+        let turn = self.rooms.lock().await;
         let (room, files) =
             tokio::task::spawn_blocking(move || room::open(&folder, &asked, earlier.as_deref()))
                 .await
@@ -393,6 +588,7 @@ impl Job {
         let timeout = Duration::from_secs(self.settings.timeout_minutes * 60);
         let desk = Desk::open(&*self.paseo, &self.live.project, &room, &title, timeout).await?;
         fs::write(workspace_of(&room), desk.workspace()).map_err(|e| e.to_string())?;
+        drop(turn);
         let labels = BTreeMap::from([
             ("pr".to_owned(), reference),
             ("head".to_owned(), pr.head.clone()),
@@ -409,13 +605,21 @@ impl Job {
 
         let outcome = &review.outcome;
         let failed = matches!(outcome.mark, Mark::NotReviewed(_)) && !review.failures.is_empty();
-        let refused = failed && review.failures.iter().any(|f| f.contains(session::LIMIT));
+        let models: Vec<&Model> = self
+            .settings
+            .checkers
+            .iter()
+            .chain(&self.settings.specialists)
+            .collect();
+        let refusal = refused(&models, &review.failures);
         let again = again && failed;
         let after = self.forge.one(&pr.repository, pr.number).await?;
-        // After the merge only a blocking problem is worth a comment. A review
-        // that is tried again posts when it is complete.
-        if let Some(text) = forge::post(outcome, &pr.head)
-            .filter(|_| !again && (after.open || !outcome.blocking.is_empty()))
+        // After the merge only a blocking problem is worth a comment. A yellow
+        // result always posts, and a review tried again posts when complete.
+        let person = matches!(outcome.mark, Mark::NeedsPerson(_));
+        let missed = not_checked(&self.settings, &review, &files);
+        if let Some(text) = forge::post_noting(outcome, &pr.head, &missed)
+            .filter(|_| !again && (person || after.open || !outcome.blocking.is_empty()))
         {
             self.forge.post(pr, &text).await?;
         }
@@ -425,7 +629,7 @@ impl Job {
             "repository": pr.repository, "number": pr.number, "head": pr.head, "mark": text, "open": after.open,
             "blocking": outcome.blocking.len(), "questions": outcome.open_questions.len(),
             "suggestions": outcome.suggestions.len(), "specialists": review.consultations.len() + review.failures.len(), "failures": review.failures}))?;
-        Ok(refused)
+        Ok(refusal)
     }
 
     /// Close the rooms nobody needs any more and delete their copies.
@@ -470,8 +674,8 @@ fn workspace_of(room: &Path) -> PathBuf {
 mod tests {
     use super::*;
     use crate::forge::Marked;
-    use crate::report::{Harm, Question};
-    use crate::room::PullRequest;
+    use crate::report::{Consultation, Harm, Question};
+    use crate::room::{ChangedFile, PullRequest};
     use crate::settings::Specialist;
 
     fn now() -> Timestamp {
@@ -533,7 +737,10 @@ mod tests {
         // Only what failed counts as a try.
         let whole =
             "{\"event\":\"end\",\"at\":\"2026-01-20T11:30:00Z\",\"head\":\"h\",\"failures\":[]}";
-        assert_eq!(spent(&(log + "\n" + whole), "h", now()).1, 0);
+        assert_eq!(spent(&(log.clone() + "\n" + whole), "h", now()).1, 0);
+        // A yellow review is complete, also when an old line held failures.
+        let yellow = "{\"event\":\"end\",\"at\":\"2026-01-20T11:40:00Z\",\"head\":\"h\",\"mark\":\"A person must look: a.bin\",\"failures\":[\"x\"]}";
+        assert_eq!(spent(&(log + "\n" + yellow), "h", now()).1, 0);
     }
 
     #[test]
@@ -570,18 +777,28 @@ mod tests {
         assert!(!verdict(&short, true).1.contains("Passed"));
         short.open_questions.clone_from(&open.open_questions);
         assert!(verdict(&short, true).1.contains("a leak or lost data"));
+        let (state, text) = mark(Mark::NeedsPerson("nobody can read: a.bin".to_owned()));
+        assert_eq!(state, "pending");
+        assert!(text.starts_with(PERSON) && text.contains("a.bin"));
         let (state, text) = mark(Mark::NotReviewed("why".to_owned()));
         assert_eq!((state, text.ends_with(AGAIN)), ("error", true));
     }
 
     #[test]
     fn kontor_shows_every_state_with_its_reason() {
+        let mut yellow = open(6, Some("PENDING"));
+        yellow.mark = Some(Marked {
+            state: "PENDING".to_owned(),
+            text: format!("{PERSON}: nobody can read: a.bin"),
+            at: now(),
+        });
         let all = [
             open(1, None),
             open(2, Some("SUCCESS")),
             open(3, Some("FAILURE")),
             open(4, Some("ERROR")),
             open(5, Some("PENDING")),
+            yellow,
         ];
         let shown = overview(&all, &[&all[4]], now());
         assert_eq!(shown["queue"][0]["pr"], "name#1");
@@ -590,6 +807,135 @@ mod tests {
         assert_eq!(shown["failed"]["name#4"]["error"], "Not reviewed: why");
         assert_eq!(shown["active"]["name#5"]["stage"], "reviewing");
         assert_eq!(shown["active"]["name#5"]["key"], "KEY-1");
+        // The page reads "Not reviewed: " and shows what follows as the reason.
+        assert_eq!(
+            shown["failed"]["name#6"]["error"],
+            format!("Not reviewed: {PERSON}: nobody can read: a.bin")
+        );
+        assert!(shown["active"].get("name#6").is_none());
+    }
+
+    fn model(company: &str, name: &str) -> Model {
+        Model {
+            company: company.to_owned(),
+            provider: "provider".to_owned(),
+            model: name.to_owned(),
+            effort: None,
+        }
+    }
+
+    #[test]
+    fn a_refusal_names_only_the_model_to_rest() {
+        let first = model("a", "one");
+        let second = model("b", "two");
+        let models = [&first, &second];
+        let line = |name: &str| format!("REV A on {name}: {}", session::LIMIT);
+        assert_eq!(
+            refused(&models, &[line("one")]),
+            Refusal::Models(vec![first.clone()])
+        );
+        assert_eq!(
+            refused(&models, &[line("one"), line("two")]),
+            Refusal::Models(vec![first.clone(), second.clone()])
+        );
+        assert_eq!(
+            refused(&models, &["REV A on one: wrong form".to_owned()]),
+            Refusal::None
+        );
+        // If the result does not say which route it was, leave the old pause.
+        let other = model("c", "one");
+        let ambiguous = [&first, &other];
+        assert_eq!(refused(&ambiguous, &[line("one")]), Refusal::Unknown);
+        assert_eq!(
+            refused(&models, &[format!("REV A: {}", session::LIMIT)]),
+            Refusal::Unknown
+        );
+    }
+
+    #[test]
+    fn a_lost_yellow_mark_comes_back_pending_never_green() {
+        let (state, text) = restored(Mark::NeedsPerson("see the review".to_owned()));
+        assert_eq!(state, "pending");
+        assert!(text.starts_with(PERSON));
+        assert_eq!(restored(Mark::Passed).0, "success");
+        assert_eq!(restored(Mark::ChangesNeeded).0, "failure");
+        assert_eq!(restored(Mark::NotReviewed("why".to_owned())).0, "error");
+    }
+
+    #[test]
+    fn what_was_not_checked_is_named_under_changes_needed() {
+        let settings = Settings::parse(
+            r"
+checkers: [{company: a, provider: p, model: m}]
+specialists: []
+max_specialists: 2
+timeout_minutes: 1
+rules_skip: 'a^'
+no_text: '\.png$'
+rules: []
+",
+        )
+        .unwrap();
+        let review = Review {
+            risks: vec![],
+            checker: None,
+            consultations: vec![Consultation {
+                specialist: Specialist::Database,
+                questions: vec![],
+                report: Err("no answer".to_owned()),
+            }],
+            specialist_seats: vec![],
+            failures: vec![],
+            no_text: vec!["pic.png".to_owned()],
+            outcome: Outcome {
+                mark: Mark::ChangesNeeded,
+                blocking: vec![],
+                suggestions: vec![],
+                open_questions: vec![],
+                left_out: vec![],
+            },
+        };
+        let files = [
+            ChangedFile {
+                path: "a.bin".to_owned(),
+                lines: vec![],
+                readable: false,
+            },
+            ChangedFile {
+                path: "pic.png".to_owned(),
+                lines: vec![],
+                readable: false,
+            },
+        ];
+        let missed = not_checked(&settings, &review, &files);
+        assert_eq!(
+            missed,
+            [
+                "specialist missing: REV DB".to_owned(),
+                "nobody can read: a.bin".to_owned()
+            ]
+        );
+        let text = forge::post_noting(&review.outcome, "h", &missed).unwrap();
+        assert!(text.contains("REV DB") && text.contains("a.bin") && !text.contains("pic.png"));
+    }
+
+    #[test]
+    fn no_checker_left_says_why() {
+        let now = now();
+        let first = model("a", "one");
+        let second = model("b", "two");
+        let partner = model("b", "same-company");
+        let mut safety = probe::Safety::default();
+        safety.new_version("1");
+        safety.rest_hour(&first, now, "limits did not hold");
+        let passed = vec![second.clone()];
+        let specialists = vec![partner];
+        let reason = no_checker_reason(&safety, &[first, second], &passed, &specialists, now);
+        assert!(reason.contains("limits did not hold"), "{reason}");
+        assert!(
+            reason.contains("no working specialist from another company"),
+            "{reason}"
+        );
     }
 
     #[tokio::test]
