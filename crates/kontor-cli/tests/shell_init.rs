@@ -490,6 +490,53 @@ fn completion_walks_every_closed_value_option_including_bools_and_global_tier_in
             git_commands.iter().any(|candidate| candidate == "status"),
             "{shell}: kontor git missing status command"
         );
+        let fleet_commands = complete(shell, &["kontor", "fleet", ""]);
+        for command in [
+            "apply",
+            "show",
+            "resolve",
+            "dispatch",
+            "result",
+            "recover",
+            "authorize-recovery",
+        ] {
+            assert!(
+                fleet_commands.iter().any(|candidate| candidate == command),
+                "{shell}: kontor fleet missing command {command}"
+            );
+        }
+        let dispatch_options = complete(shell, &["kontor", "fleet", "dispatch", "--"]);
+        for option in [
+            "--binding-key",
+            "--host-file",
+            "--assignment",
+            "--placement",
+            "--unavailable-account",
+            "--excluded-vendor",
+            "--observe",
+            "--supervise",
+            "--no-supervise",
+            "--label",
+            "--pin",
+            "--config-dir",
+        ] {
+            assert!(
+                dispatch_options.iter().any(|candidate| candidate == option),
+                "{shell}: kontor fleet dispatch missing option {option}"
+            );
+        }
+        let resolve_options = complete(shell, &["kontor", "fleet", "resolve", "--"]);
+        for option in [
+            "--binding-key",
+            "--host-file",
+            "--assignment",
+            "--config-dir",
+        ] {
+            assert!(
+                resolve_options.iter().any(|candidate| candidate == option),
+                "{shell}: kontor fleet resolve missing option {option}"
+            );
+        }
         let status_options = complete(shell, &["kontor", "git", "status", "--"]);
         for option in [
             "--repo",
@@ -1689,4 +1736,73 @@ fn alias_forwards_arguments_and_returns_program_exit_code_in_real_shells() {
             "{shell}: {stdout}"
         );
     }
+}
+
+#[test]
+fn fleet_binding_key_completion_reads_the_selected_fleet_without_state_writes() {
+    let config = tempfile::tempdir().unwrap();
+    fs::create_dir_all(config.path().join("orchestration")).unwrap();
+    fs::write(
+        config.path().join("orchestration/orchestration.yml"),
+        "schema_version: 1\nfleet: orchestration/fleet.yml\nproject:\n  key: EXA\n",
+    )
+    .unwrap();
+    fs::write(
+        config.path().join("orchestration/fleet.yml"),
+        "schema_version: 2\nbindings:\n  team/example/verify: review\n  team/example/make: build\n  advisor/example/check: review\n",
+    )
+    .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    for shell in ["zsh", "fish"] {
+        let mut cmd = command();
+        cmd.env_clear()
+            .env("HOME", home.path())
+            .env("KONTOR_CONFIG_DIR", config.path());
+        let mut keys = run_completion(
+            cmd,
+            shell,
+            &[
+                "kontor",
+                "fleet",
+                "dispatch",
+                "--binding-key",
+                "team/example/",
+            ],
+        );
+        keys.sort();
+        assert_eq!(
+            keys,
+            vec!["team/example/make", "team/example/verify"],
+            "{shell}: binding completion candidates"
+        );
+        let mut cmd = command();
+        cmd.env_clear()
+            .env("HOME", home.path())
+            .env("KONTOR_CONFIG_DIR", config.path());
+        let keys = run_completion(
+            cmd,
+            shell,
+            &[
+                "kontor",
+                "fleet",
+                "authorize-recovery",
+                "--binding-key",
+                "advisor/",
+            ],
+        );
+        assert_eq!(
+            keys,
+            vec!["advisor/example/check"],
+            "{shell}: repeated option"
+        );
+    }
+    assert_eq!(
+        fs::read_dir(home.path()).unwrap().count(),
+        0,
+        "completion wrote under HOME"
+    );
+    assert!(
+        !home.path().join(".local").exists(),
+        "completion wrote local state"
+    );
 }

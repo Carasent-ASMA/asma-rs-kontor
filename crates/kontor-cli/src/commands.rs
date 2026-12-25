@@ -173,31 +173,7 @@ fn session_group() -> Command {
 
 /// The `fleet` group: it starts the workflow pack's own program.
 fn fleet_group() -> Command {
-    Command::new("fleet")
-        .about("Change which model each role uses.")
-        .subcommand_required(true)
-        .arg_required_else_help(true)
-        .subcommand(
-            Command::new("apply")
-                .about("Apply your edited private fleet: check, show, ask, then switch or undo.")
-                .arg(
-                    Arg::new("yes")
-                        .long("yes")
-                        .value_name("DIGEST")
-                        .action(ArgAction::Set)
-                        .help("Approve exactly the change that an earlier run showed"),
-                )
-                .arg(
-                    Arg::new("config_dir")
-                        .long("config-dir")
-                        .value_name("PATH")
-                        .action(ArgAction::Set)
-                        .help(
-                            "Private config folder; overrides KONTOR_CONFIG_DIR (default: the \
-                             folder registered on this computer)",
-                        ),
-                ),
-        )
+    crate::fleet::group()
 }
 
 /// The `jira` group: search and change an issue status with no daemon.
