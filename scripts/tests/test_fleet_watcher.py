@@ -21,20 +21,22 @@ from kontor_fleet import direct, guidance, supervision, watcher
 world = projects.world
 LABEL = "example.delivery"
 BINDING = delivery.BINDING
+OTHER_BINDING = "team/example/verify"
 
 
-def publish(world, role="DEV", switch=True, native=None):
+def publish(world, role="DEV", switch=True, native=None, watched=(BINDING,)):
     tracker, upstream, _, _ = world
     config = upstream / "config/orchestration"
+    roles = ", ".join(f"{binding}: {role}" for binding in watched)
     (config / "orchestration.yml").write_text(
         "schema_version: 1\nfleet: orchestration/fleet.yml\nproject:\n"
         "  key: TOOL\n  resource_roots: {a: example/a}\n  fleet: orchestration/fleet.yml\n"
     )
     (config / "tooling.yml").write_text(
         "direct_delivery:\n"
-        f"  roles: {{{BINDING}: {role}}}\n"
+        f"  roles: {{{roles}}}\n"
         "  modes: {codex: auto-review, claude: auto}\n"
-        f"  watch_bindings: [{BINDING}]\n"
+        f"  watch_bindings: [{', '.join(watched)}]\n"
         f"  native_switch_bindings: [{BINDING if switch else ''}]\n"
         + (f"  paseo_project: {{id: {native}, name: {native}}}\n" if native else "")
     )
@@ -1190,7 +1192,7 @@ def test_grant_format_mismatch_has_specific_reason_and_setting(installed):
 
 
 @pytest.mark.parametrize("field, value", [("selector", "/another/folder/selected"), ("origin", "0" * 64)])
-def test_grant_folder_mismatch_has_specific_reason_and_setting(installed, field, value):
+def test_grant_folder_mismatch_names_project_folder_and_help(installed, field, value):
     job, pin = installed
     authorize(installed)
     amendment = job.standing().folder / "DIRECT-SUPERVISION.json"
@@ -1200,5 +1202,33 @@ def test_grant_folder_mismatch_has_specific_reason_and_setting(installed, field,
     assert job.registration(pin, BINDING) is None
     reason = job.unwatched_reason(pin, BINDING)
     assert reason == watcher.GRANT_FOLDER
-    assert "another folder" in reason
-    assert "direct_delivery.watcher.schema" in reason
+    assert reason == (
+        "the installed grant is for another project folder; "
+        "authorize recovery again for this folder"
+    )
+    assert "direct_delivery.watcher.schema" not in reason
+    assert "/another/folder" not in reason
+
+
+def test_grant_missing_watched_binding_has_exact_reason(world, installed):
+    job, _ = installed
+    pin = publish(world, watched=(BINDING, OTHER_BINDING))
+    authorize((job, pin))
+    assert job.registration(pin, OTHER_BINDING) is None
+    reason = job.unwatched_reason(pin, OTHER_BINDING)
+    assert reason == "the installed grant does not include this binding"
+
+
+def test_unwatched_binding_that_fleet_does_not_watch_has_exact_reason(installed):
+    job, pin = installed
+    authorize(installed)
+    assert job.registration(pin, OTHER_BINDING) is None
+    reason = job.unwatched_reason(pin, OTHER_BINDING)
+    assert reason == "the fleet does not list this role as watched"
+
+
+def test_recover_without_grant_reports_no_grant_installed(installed):
+    job, pin = installed
+    with pytest.raises(ValueError) as refused:
+        job.recover(pin, "a" * 64)
+    assert str(refused.value) == "No grant is installed."

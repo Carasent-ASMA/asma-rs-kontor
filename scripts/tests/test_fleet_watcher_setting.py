@@ -145,9 +145,12 @@ def test_supervise_warns_when_no_grant_is_installed(
     assert str(folder) not in err and str(pin) not in err
 
 
-@pytest.mark.parametrize("reason", [watcher.GRANT_FORMAT, watcher.GRANT_FOLDER])
+@pytest.mark.parametrize(
+    "reason, schema_hint",
+    [(watcher.GRANT_FORMAT, True), (watcher.GRANT_FOLDER, False)],
+)
 def test_supervise_warns_when_installed_grant_does_not_fit(
-    world, monkeypatch, capsys, tmp_path, reason
+    world, monkeypatch, capsys, tmp_path, reason, schema_hint
 ):
     _, folder, machine, _ = world
     write_watcher(folder, label="example.watcher", schema="example/grant@1")
@@ -169,7 +172,7 @@ def test_supervise_warns_when_installed_grant_does_not_fit(
     assert err.strip().splitlines() == [
         f"Warning: {reason}; dispatch continues without supervision."
     ]
-    assert "direct_delivery.watcher.schema" in err
+    assert ("direct_delivery.watcher.schema" in err) is schema_hint
     assert str(folder) not in err and str(pin) not in err
 
 
@@ -242,3 +245,19 @@ def test_explicit_label_refusal_uses_true_watcher_reason(
     assert code == 1 and json.loads(out)["status"] == "held"
     assert err.strip() == "No grant is installed. Nothing was started."
     assert str(folder) not in err and str(pin) not in err
+
+
+def test_recover_without_grant_answers_no_grant_installed(
+    world, monkeypatch, capsys, tmp_path
+):
+    _, folder, _, _ = world
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    write_watcher(folder, label="example.watcher", schema="example/grant@1")
+    code, out, err = invoke(
+        monkeypatch, capsys, "--config-dir", str(folder), "recover",
+        "--digest", "a" * 64,
+    )
+    assert code == 1
+    assert json.loads(out) == {"status": "held", "operation": "recover"}
+    assert err.strip() == "No grant is installed."
+    assert str(folder) not in err

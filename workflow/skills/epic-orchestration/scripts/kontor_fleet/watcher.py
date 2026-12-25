@@ -32,10 +32,11 @@ GRANT_FORMAT = (
     "set direct_delivery.watcher.schema to match it"
 )
 GRANT_FOLDER = (
-    "the installed grant does not fit (another folder); "
-    "check direct_delivery.watcher.schema"
+    "the installed grant is for another project folder; "
+    "authorize recovery again for this folder"
 )
 GRANT_BINDING = "the installed grant does not include this binding"
+ROLE_NOT_WATCHED = "the fleet does not list this role as watched"
 WATCH_UNUSABLE = "the watcher cannot supervise this assignment"
 
 
@@ -481,6 +482,16 @@ class Watcher:
             return GRANT_FORMAT
         if grant.get("selector") != str(self.tracker.selector):
             return GRANT_FOLDER
+        try:
+            watched = _settings(pin).get("watch_bindings", [])
+        except Exception:
+            return WATCH_UNUSABLE
+        if not isinstance(watched, list) or any(
+            not isinstance(name, str) for name in watched
+        ):
+            return WATCH_UNUSABLE
+        if binding not in watched:
+            return ROLE_NOT_WATCHED
         if not isinstance(grant.get("bindings"), list) or binding not in grant["bindings"]:
             return GRANT_BINDING
         try:
@@ -601,7 +612,10 @@ class Watcher:
                 raise ValueError("Watcher delegation or selection changed.")
             return grant
 
-        grant = authorized()
+        try:
+            grant = authorized()
+        except FileNotFoundError:
+            raise ValueError(_sentence(NO_GRANT)) from None
         if any(grant.get(k) != v for k, v in self._source(pin).items()):
             raise ValueError(_sentence(GRANT_FOLDER))
 
