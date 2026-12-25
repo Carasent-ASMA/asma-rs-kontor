@@ -1,7 +1,7 @@
 import { useEffect, useState, useSyncExternalStore, type ComponentType } from "react";
 import { View } from "react-native";
 import { defineSettings } from "@getpaseo/plugin";
-import { useAgent, useSettings, type PluginOpenScreenInput, type PluginScreenProps } from "@getpaseo/plugin/client";
+import { useSettings, type PluginOpenScreenInput, type PluginScreenProps } from "@getpaseo/plugin/client";
 import * as paseoUi from "@getpaseo/plugin/client/ui";
 import { z } from "zod";
 import { sharedStore } from "./installations";
@@ -58,15 +58,9 @@ export function chatScreen({ hostId, agentId }: ShownChat, title?: string): Plug
   return { screenId: CHAT_SCREEN_ID, params: { hostId, agentId } };
 }
 
-/** Paseo's workspace address with that chat's tab open; a fresh load leaves the chat page behind it in history. */
-export function workspaceChatUrl(hostId: string, agentId: string, workspaceId: string): string {
-  return `/h/${encodeURIComponent(hostId)}/workspace/${encodeURIComponent(workspaceId)}?open=${encodeURIComponent(`agent:${agentId}`)}`;
-}
-
-export function ChatPage({ theme: { colors }, host, layout, params, navigation }: PluginScreenProps) {
+export function ChatPage({ theme: { colors }, host, params, navigation }: PluginScreenProps) {
   const { agentId, hostId = host.id } = params;
   const top = useTopPage(agentId ? { hostId, agentId } : undefined);
-  const agent = useAgent(agentId ?? "");
   const AgentChat = agentChat();
   if (!top) return <View style={{ flex: 1, backgroundColor: colors.surface0 }} />;
   return <View testID="kontor-chat-page" style={{ flex: 1, minHeight: 0, backgroundColor: colors.surface0 }}>
@@ -74,12 +68,7 @@ export function ChatPage({ theme: { colors }, host, layout, params, navigation }
       : <View style={{ padding: 12, paddingRight: 64 }}><Copy colors={colors}>{agentId ? "This Paseo app cannot show a chat here. Open it in the workspace." : "Choose a chat in the Kontor sidebar."}</Copy></View>}
     {/* Over the chat instead of in a row of its own: the page exists to give that height back. */}
     {agentId && navigation ? <View style={{ position: "absolute", top: 8, right: 16, borderRadius: 7, backgroundColor: colors.surface0 }}>
-      <IconButton label="Open in workspace" icon="PanelsTopLeft" colors={colors} onPress={() => {
-        const location = (globalThis as { location?: { assign?: (url: string) => void } }).location;
-        // Paseo's own navigation pops the chat page out of history; a fresh load keeps Back returning to it.
-        if (layout.platform === "web" && agent?.workspaceId && location?.assign) location.assign(workspaceChatUrl(hostId, agentId, agent.workspaceId));
-        else if (navigation) navigation.openAgent({ agentId, serverId: hostId });
-      }} />
+      <IconButton label="Open in workspace" icon="PanelsTopLeft" colors={colors} onPress={() => navigation.openAgent({ agentId, serverId: hostId })} />
     </View> : null}
   </View>;
 }

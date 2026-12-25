@@ -2,19 +2,18 @@ import { isValidElement, type ReactElement, type ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { deferredReact } from "./hermes-scoping";
 
-const host = vi.hoisted(() => ({ ui: {} as { AgentChat?: unknown }, settings: {} as Record<string, unknown>, agent: null as { workspaceId?: string } | null, page: null as unknown as ReturnType<typeof import("./hermes-scoping").deferredReact> }));
+const host = vi.hoisted(() => ({ ui: {} as { AgentChat?: unknown }, settings: {} as Record<string, unknown>, page: null as unknown as ReturnType<typeof import("./hermes-scoping").deferredReact> }));
 vi.mock("react", async (original) => ({ ...await original<typeof import("react")>(),
   useContext: () => null, useRef: (current: unknown) => ({ current }), useState: (initial: unknown) => host.page.react.useState(initial),
   useSyncExternalStore: (_subscribe: unknown, read: () => unknown) => read(), useEffect: (run: () => (() => void) | void, deps: unknown[]) => host.page.react.useEffect(run, deps) }));
 vi.mock("react-native", () => ({ BackHandler: { addEventListener: () => ({ remove: () => undefined }) }, Platform: { OS: "web" }, View: "View", Text: "Text", Pressable: "Pressable" }));
 vi.mock("@getpaseo/plugin/client", () => ({
-  useAgent: () => host.agent,
   useSettings: () => host.settings,
 }));
 vi.mock("@getpaseo/plugin/client/react-native", () => ({ Icon: "Icon" }));
 vi.mock("@getpaseo/plugin/client/ui", () => ({ get AgentChat() { return host.ui.AgentChat; } }));
 
-import { ChatPage, ChatPageSettingsCard, chatPageSettings, chatPageTitle, chatScreen, useChatsWithoutTabs, useShownChat, workspaceChatUrl } from "../client/chat-page";
+import { ChatPage, ChatPageSettingsCard, chatPageSettings, chatPageTitle, chatScreen, useChatsWithoutTabs, useShownChat } from "../client/chat-page";
 import { Action, IconButton } from "../client/page-controls";
 
 type Element = ReactElement<Record<string, unknown>>;
@@ -46,7 +45,7 @@ const mounted: ReturnType<typeof deferredReact>[] = [];
 const ready = (withoutTabs: boolean) => ({ status: "ready", values: { withoutTabs }, revision: "r1", saving: false, saveError: null, save: vi.fn(async () => true), reset: vi.fn() });
 
 describe("Chats without tabs", () => {
-  beforeEach(() => { vi.clearAllMocks(); host.ui = { AgentChat: "AgentChat" }; host.settings = ready(true); host.agent = null; host.page = deferredReact(); mounted.splice(0).forEach((page) => page.unmount()); });
+  beforeEach(() => { vi.clearAllMocks(); host.ui = { AgentChat: "AgentChat" }; host.settings = ready(true); host.page = deferredReact(); mounted.splice(0).forEach((page) => page.unmount()); });
 
   it("is off by default and kept per device", () => {
     expect(chatPageSettings).toMatchObject({ scope: "device" });
@@ -65,19 +64,6 @@ describe("Chats without tabs", () => {
     expect(elements.find(({ type }) => type === "AgentChat")!.props).toMatchObject({ agentId: "agt_1", hostId: "srv_b" });
     (action(elements, "Open in workspace").props.onPress as () => void)();
     expect(navigation.openAgent).toHaveBeenCalledExactlyOnceWith({ agentId: "agt_1", serverId: "srv_b" });
-  });
-
-  it("opens the chat in its workspace in the web app, so Back returns to the chat page", () => {
-    host.agent = { workspaceId: "wks_9" };
-    const assign = vi.fn();
-    vi.stubGlobal("location", { assign });
-    try {
-      const elements = open(chatScreen({ hostId: "srv_b", agentId: "agt_1" }).params!).draw();
-      (action(elements, "Open in workspace").props.onPress as () => void)();
-      expect(assign).toHaveBeenCalledExactlyOnceWith("/h/srv_b/workspace/wks_9?open=agent%3Aagt_1");
-      expect(navigation.openAgent).not.toHaveBeenCalled();
-      expect(workspaceChatUrl("a b", "x/y", "w")).toBe("/h/a%20b/workspace/w?open=agent%3Ax%2Fy");
-    } finally { vi.unstubAllGlobals(); }
   });
 
   it("puts the chat's title in Paseo's own header, and keeps it out of the page's address", () => {

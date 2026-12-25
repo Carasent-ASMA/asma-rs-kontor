@@ -933,8 +933,7 @@ workspace tab row. It needs Paseo 0.20 or newer; an older app keeps opening the
 workspace and the card says so. The page shows no task or subagent lists and no
 composer pills, so also no **← Kontor** pill; a chat that no longer exists shows
 **Agent not found**. **Open in workspace** in its corner opens the same chat
-with its tabs, files and terminals; on web it loads that chat's workspace
-address, so **Back** returns to the chat page. Other ways to open a session,
+with its tabs, files and terminals. Other ways to open a session,
 such as the Kontor screen and the composer popover, still use the workspace. The
 page's header shows the chat's title when chosen from the sidebar; after a
 reload it says **Chat** until the chat is chosen again, and the sidebar still
