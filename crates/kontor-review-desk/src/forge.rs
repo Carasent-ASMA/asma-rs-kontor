@@ -3,6 +3,7 @@
 //! GitHub holds the desk's memory: the mark on a commit says what was decided,
 //! and the desk's own post says why. Nothing else is needed after a restart.
 
+use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
@@ -225,6 +226,12 @@ pub struct Forge {
     pub gh: PathBuf,
 }
 
+fn split(repository: &str) -> Result<(&str, &str), String> {
+    repository
+        .split_once('/')
+        .ok_or_else(|| "a repository is written as owner/name".to_owned())
+}
+
 impl Forge {
     async fn api(&self, path: &str, body: &Value) -> Result<Value, String> {
         let work = async {
@@ -272,32 +279,84 @@ impl Forge {
 
     /// One question about a repository.
     fn query(repository: &str, talk: u8, what: &str) -> Result<Value, String> {
-        let (owner, name) = repository
-            .split_once('/')
-            .ok_or("a repository is written as owner/name")?;
+        let (owner, name) = split(repository)?;
         let query = format!(
             "query($owner:String!,$name:String!,$talk:Int!){{repository(owner:$owner,name:$name){{{what}}}}}"
         );
         Ok(json!({"query": query, "variables": {"owner": owner, "name": name, "talk": talk}}))
     }
 
-    /// The open pull requests, the most recently changed first, with the newest
-    /// comments.
+    /// The open pull requests that ask for a review, the most recently changed
+    /// first, with the newest comments. One search for all repositories: a
+    /// question for each of them uses up what GitHub allows in an hour.
+    ///
+    /// The desk closes the room of a pull request that is not in this list, so
+    /// half a list is an error. GitHub shows at most 1000 results.
     ///
     /// # Errors
     /// Says why GitHub gave no complete answer.
-    pub async fn open(&self, repository: &str) -> Result<Vec<Open>, String> {
-        let what = format!(
-            "pullRequests(states:OPEN,first:100,orderBy:{{field:UPDATED_AT,direction:DESC}}){{nodes{{{FIELDS}}}}}"
+    pub async fn open(&self, repositories: &[String]) -> Result<Vec<Open>, String> {
+        let mut find = "is:pr is:open draft:false sort:updated-desc".to_owned();
+        let mut names = String::new();
+        for (n, repository) in repositories.iter().enumerate() {
+            let (owner, name) = split(repository)?;
+            let _ = write!(find, " repo:{repository}");
+            // The search leaves out a wrong name without a word. This does not.
+            let _ = write!(
+                names,
+                " r{n}:repository(owner:{},name:{}){{nameWithOwner}}",
+                json!(owner),
+                json!(name)
+            );
+        }
+        let query = format!(
+            "query($find:String!,$after:String,$talk:Int!){{search(query:$find,type:ISSUE,first:100,after:$after){{issueCount pageInfo{{endCursor}} nodes{{...on PullRequest{{repository{{nameWithOwner}} {FIELDS}}}}}}}{names}}}"
         );
-        // Not insisting: the desk looks again in a minute anyway.
-        let answer = self
-            .api("graphql", &Self::query(repository, 10, &what)?)
-            .await?;
-        answer["data"]["repository"]["pullRequests"]["nodes"]
-            .as_array()
-            .and_then(|nodes| nodes.iter().map(|n| Open::read(repository, n)).collect())
-            .ok_or_else(|| format!("GitHub's list for {repository} is incomplete"))
+        let mut all: Vec<Open> = Vec::new();
+        let mut after = Value::Null;
+        loop {
+            let body =
+                json!({"query": query, "variables": {"find": find, "after": after, "talk": 10}});
+            // Not insisting: the desk looks again in a minute anyway.
+            let answer = self.api("graphql", &body).await?;
+            let data = &answer["data"];
+            for (n, repository) in repositories.iter().enumerate() {
+                let now = data[format!("r{n}")]["nameWithOwner"].as_str();
+                if now.is_none_or(|now| !now.eq_ignore_ascii_case(repository)) {
+                    return Err(format!("GitHub has another name for {repository}"));
+                }
+            }
+            let search = &data["search"];
+            let page: Option<Vec<Open>> = search["nodes"].as_array().and_then(|nodes| {
+                let read = |node: &Value| {
+                    let found = node["repository"]["nameWithOwner"].as_str()?;
+                    // Never one that is not in the settings, whatever the search says.
+                    let ours = |name: &&String| name.eq_ignore_ascii_case(found);
+                    Open::read(repositories.iter().find(ours)?, node)
+                };
+                nodes.iter().map(read).collect()
+            });
+            let (Some(page), Some(count)) = (page, search["issueCount"].as_u64()) else {
+                return Err("GitHub's list is not the one the desk asked for".to_owned());
+            };
+            // A change between two pages can show one twice and hide another.
+            let before = all.len();
+            for open in page {
+                let same = |o: &Open| {
+                    (&o.pr.repository, o.pr.number) == (&open.pr.repository, open.pr.number)
+                };
+                if !all.iter().any(same) {
+                    all.push(open);
+                }
+            }
+            if all.len() as u64 >= count {
+                return Ok(all);
+            }
+            if all.len() == before {
+                return Err("GitHub's list of open pull requests is not complete".to_owned());
+            }
+            after = search["pageInfo"]["endCursor"].clone();
+        }
     }
 
     /// One pull request as it is now, open or not, with the whole discussion.
@@ -485,7 +544,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let gh = folder.join("gh");
         let text = format!(
-            "#!/bin/sh\ncd '{}'\ncat >/dev/null\necho \"$2\" >>calls\nn=$(grep -c \"^$2$\" calls)\n{script}\n",
+            "#!/bin/sh\ncd '{}'\ncat >asked\necho \"$2\" >>calls\nn=$(grep -c \"^$2$\" calls)\n{script}\n",
             folder.display()
         );
         std::fs::write(&gh, text).unwrap();
@@ -549,6 +608,55 @@ mod tests {
             gh(home.path(), &script).post(&pr, "text").await.unwrap();
             assert_eq!(calls(home.path(), "reviews"), sent);
         }
+    }
+
+    #[tokio::test]
+    async fn one_search_covers_all_repositories_and_no_others() {
+        let names = ["owner/one".to_owned(), "owner/two".to_owned()];
+        let found = |name: &str| {
+            let mut found = raw(Value::Null, json!([]));
+            found["repository"] = json!({"nameWithOwner": name});
+            found
+        };
+        let ask = async |names: &[String], second: &str, count: u64, pages: &[Value]| {
+            let home = tempfile::tempdir().unwrap();
+            for (n, found) in (1..).zip(pages) {
+                let answer = json!({"data": {
+                    "search": {"issueCount": count, "pageInfo": {"endCursor": n.to_string()}, "nodes": found},
+                    "r0": {"nameWithOwner": "owner/one"}, "r1": {"nameWithOwner": second}}});
+                std::fs::write(home.path().join(format!("page{n}")), answer.to_string()).unwrap();
+            }
+            let open = gh(home.path(), "exec cat page$n").open(names).await;
+            let read = |file| std::fs::read_to_string(home.path().join(file)).unwrap();
+            let asked: Value = serde_json::from_str(&read("asked")).unwrap();
+            assert_eq!(read("calls").lines().count(), pages.len());
+            let open = open.map(|all| all.iter().map(Open::reference).collect::<Vec<_>>());
+            (open, asked["variables"].clone())
+        };
+        let (one, two) = (found("Owner/One"), found("owner/two"));
+
+        let (open, asked) = ask(&names, "owner/two", 2, &[json!([two, one])]).await;
+        assert_eq!(open.unwrap(), ["two#7", "one#7"]);
+        let find = asked["find"].as_str().unwrap();
+        assert!(find.contains("is:open draft:false"), "{find}");
+        assert!(find.contains(" repo:owner/one repo:owner/two"), "{find}");
+
+        // More than one page. Half a list would close rooms that are in use.
+        let (open, asked) = ask(&names, "owner/two", 2, &[json!([two]), json!([one])]).await;
+        assert_eq!(open.unwrap(), ["two#7", "one#7"]);
+        assert_eq!(asked["after"], "1");
+        for second in [json!([]), json!([two])] {
+            let (half, _) = ask(&names, "owner/two", 2, &[json!([two]), second]).await;
+            assert!(half.unwrap_err().contains("not complete"));
+        }
+
+        // Renamed, so the search would leave it out without a word.
+        let (renamed, _) = ask(&names, "owner/new", 0, &[json!([])]).await;
+        assert!(renamed.unwrap_err().contains("owner/two"));
+        // A list without names searches all of GitHub.
+        let strange = [json!([found("stranger/one")])];
+        assert!(ask(&names, "owner/two", 1, &strange).await.0.is_err());
+        assert!(ask(&[], "owner/two", 1, &strange).await.0.is_err());
     }
 
     fn comment(body: &str, who: &str) -> Value {
