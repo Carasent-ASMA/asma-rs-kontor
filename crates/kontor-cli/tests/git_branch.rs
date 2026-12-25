@@ -664,6 +664,66 @@ if cmd:
     scan(fixture.temp.path());
 }
 
+fn assert_verbose_controls_are_clean(text: &str, context: &str) {
+    for (index, character) in text.chars().enumerate() {
+        assert!(
+            !character.is_control() || matches!(character, '\t' | '\n'),
+            "{context}: control character U+{:04X} at {index}: {text:?}",
+            u32::from(character)
+        );
+    }
+}
+
+#[test]
+fn verbose_prints_commands_without_nul_or_other_control_characters() {
+    let fixture = Fixture::new(&["shared/one"]);
+    let module = fixture.module("shared/one");
+
+    let output = fixture.branch_create(
+        &module,
+        &[
+            "--manual",
+            "--from",
+            "EXM-1",
+            "--type",
+            "feat",
+            "--title",
+            "Verbose output",
+            "--verbose",
+        ],
+    );
+    let text = combined(&output);
+    assert_eq!(output.status.code(), Some(0), "{text:?}");
+    assert_verbose_controls_are_clean(&text, "git branch create --verbose");
+    assert!(
+        text.contains("ls-tree -r -z --name-only --full-tree"),
+        "{text:?}"
+    );
+    assert!(text.contains("ls-files -s -z"), "{text:?}");
+    assert!(text.contains("switch --no-recurse-submodules"), "{text:?}");
+
+    let output = fixture.run_git(
+        &module,
+        &[
+            "checkout",
+            "--config-dir",
+            fixture.config.to_str().unwrap(),
+            "master",
+            "--no-latest",
+            "--verbose",
+        ],
+    );
+    let text = combined(&output);
+    assert_eq!(output.status.code(), Some(0), "{text:?}");
+    assert_verbose_controls_are_clean(&text, "git checkout --verbose");
+    assert!(
+        text.contains("ls-tree -r -z --name-only --full-tree"),
+        "{text:?}"
+    );
+    assert!(text.contains("ls-files -s -z"), "{text:?}");
+    assert!(text.contains("switch --no-recurse-submodules"), "{text:?}");
+}
+
 #[test]
 fn fetch_uses_only_the_configured_base_and_creates_from_the_fetched_commit() {
     let server = JiraServer::start(vec![jira_issue(

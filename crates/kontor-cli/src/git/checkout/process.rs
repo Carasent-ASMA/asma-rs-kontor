@@ -328,9 +328,19 @@ fn execute_with_input(
         let _ = thread.join();
     }
     if verbose {
-        for line in stderr.lines().chain(stdout.lines()) {
+        for line in stderr.lines() {
             if !line.trim().is_empty() {
                 say(format!("git: {}", line.trim_end()));
+            }
+        }
+        // Machine lists such as `ls-tree -z` and `check-ignore -z` are NUL
+        // separated. The command itself is still shown above, but raw NUL
+        // output is kept out of the terminal.
+        if !stdout.contains('\0') {
+            for line in stdout.lines() {
+                if !line.trim().is_empty() {
+                    say(format!("git: {}", line.trim_end()));
+                }
             }
         }
     }
