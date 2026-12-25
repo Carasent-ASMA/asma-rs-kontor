@@ -557,13 +557,14 @@ try {
           m.sender?.id!==parent.owner || m.sender.serverId!=null ||
           typeof m.text!=="string" || !m.text.trim()) throw Error();
       const mapped={...e,item:{type:"parent_input",messageId:match[1],text:m.text} };
-      return ["plan","switch","proof"].includes(operation?.step) ? {...mapped,originalItem:i} : mapped;
+      return mapped;
     });
     const [probe,work]=entries.filter(isInput);
     if (probe?.item.type!=="parent_input" || probe.item.messageId!==parent.probe ||
         (work && (work.item.type!=="parent_input" || work.item.messageId!==parent.id))) throw Error();
     return {...page,entries,hasOlder:false,
-      window:{...page.window,minSeq:entries[0].seqStart} };
+      window:{...page.window,minSeq:entries[0].seqStart},
+      source:page.entries,sourceHasOlder:page.hasOlder};
   }
 
   function sameSeat(a,agent,sid,settled) {
@@ -687,8 +688,7 @@ try {
     const expected = proof ? target : source;
     const prior = operation.intent;
     const input = accepted?.item;
-    if (page.hasOlder ||
-        (agent.backgroundWork?.runningCount ?? agent.backgroundWork?.count ?? 0) !== 0 ||
+    if ((agent.backgroundWork?.runningCount ?? agent.backgroundWork?.count ?? 0) !== 0 ||
         expected.provider!==agent.provider || expected.model!==agent.model ||
         expected.mode!==agent.currentModeId ||
         expected.effort!==(agent.effectiveThinkingOptionId??agent.thinkingOptionId??null) ||
@@ -701,9 +701,15 @@ try {
         history.findLast(isInput)?.item.messageId!==operation.priorInput ||
         cause?.type!=="assistant_message" || hash(cause.text)!==operation.last ||
         (operation.pool && pluginHash(history.at(-1).item)!==operation.pool)) throw Error();
-    const handoff=history.map(e=>({...e,item:e.originalItem??e.item}));
-    const context=buildProviderSwitchHandoff({rows:handoff,hasOlder:false,
-      fromProvider:source.provider,toProvider:target.provider,agentTitle:agent.title,cwd:agent.cwd});
+    const uncut=page.source ?? page.entries;
+    const handoff=proof
+      ? uncut.filter(e=>e.seqStart<page.activeSegmentStartSeq)
+      : uncut;
+    const context=buildProviderSwitchHandoff({
+      rows:handoff,
+      hasOlder:page.source ? page.sourceHasOlder : page.hasOlder,
+      fromProvider:source.provider,toProvider:target.provider,
+      agentTitle:agent.title,cwd:agent.cwd});
     if (!context.attachment || !context.summary.includedItems) throw Error();
     const composed=renderProviderPromptText(prependHandoffAttachment(text,context.attachment));
     const blocks=[context.attachment.text,text];
