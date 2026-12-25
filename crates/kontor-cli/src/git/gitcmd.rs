@@ -35,10 +35,8 @@ fn local_env_vars() -> &'static [String] {
         let mut probe = Command::new("git");
         probe
             .args(["rev-parse", "--local-env-vars"])
-            .env_remove("JIRA_EMAIL")
-            .env_remove("JIRA_API_TOKEN")
-            .env_remove("JIRA_TOKEN")
             .stdin(Stdio::null());
+        strip_jira_environment(&mut probe);
         let output = probe.output();
         if let Ok(output) = output
             && output.status.success()
@@ -60,16 +58,23 @@ fn local_env_vars() -> &'static [String] {
     })
 }
 
+fn strip_jira_environment(command: &mut Command) {
+    for (key, _) in std::env::vars_os() {
+        if key.as_encoded_bytes().starts_with(b"JIRA_") {
+            command.env_remove(key);
+        }
+    }
+}
+
 fn base_command(read_only: bool) -> Command {
     let mut command = Command::new("git");
     for key in local_env_vars() {
         command.env_remove(key);
     }
     command.env("GIT_TERMINAL_PROMPT", "0").stdin(Stdio::null());
-    // Jira credentials stay in this process; no Git child inherits them.
-    command.env_remove("JIRA_EMAIL");
-    command.env_remove("JIRA_API_TOKEN");
-    command.env_remove("JIRA_TOKEN");
+    // Jira login and tracker settings stay in this process; no Git child
+    // inherits any of them.
+    strip_jira_environment(&mut command);
     if read_only {
         command.env("GIT_NO_LAZY_FETCH", "1");
     } else {
@@ -118,16 +123,6 @@ pub(crate) fn write(cwd: &Path) -> Command {
 pub(crate) fn interactive(cwd: &Path, terminal: bool) -> Command {
     let mut command = base_command(false);
     command.env_remove("GIT_TERMINAL_PROMPT");
-    let jira_names: Vec<OsString> = std::env::vars_os()
-        .filter_map(|(name, _)| {
-            name.to_str()
-                .is_some_and(|text| text.starts_with("JIRA_"))
-                .then_some(name)
-        })
-        .collect();
-    for name in jira_names {
-        command.env_remove(name);
-    }
     if !terminal {
         command.env("GIT_TERMINAL_PROMPT", "0");
     }

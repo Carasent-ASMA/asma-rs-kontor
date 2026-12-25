@@ -853,6 +853,7 @@ if cmd == "fetch":
     let output = command.output().unwrap();
     let text = combined(&output);
     assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(text.contains("Cannot create task branch:"), "{text}");
     assert!(text.contains("failed to refresh origin/master"), "{text}");
     assert!(text.contains("simulated fetch failure"), "{text}");
     assert_eq!(

@@ -9,7 +9,7 @@
 //!
 //! Hand-written command groups live beside the generated commands in the same
 //! clap tree when a human-facing command has no tool, route, realm or credential.
-//! `git`, `jira` and `fleet` are declared and dispatched locally without a
+//! `git`, `jira`, `worktree` and `fleet` are declared and dispatched locally without a
 //! second command or completion list.
 //!
 //! The process holds exactly one credential tier, defaulting to `observer`: a
@@ -61,7 +61,9 @@ fn main() -> std::process::ExitCode {
 /// Parse, connect, dispatch one tool and print exactly one document.
 async fn run() -> ExitClass {
     let matches = commands::build().get_matches();
-    if let Some((group @ ("fleet" | "git" | "jira"), group_matches)) = matches.subcommand() {
+    if let Some((group @ ("fleet" | "git" | "jira" | "worktree"), group_matches)) =
+        matches.subcommand()
+    {
         if matches.get_one::<String>("base_url").is_some() {
             output::note("a local command calls no daemon, so it takes no --base-url");
             return ExitClass::Local;
@@ -75,6 +77,7 @@ async fn run() -> ExitClass {
             }
             "fleet" => fleet::run(group_matches),
             "jira" => jira::run(group_matches),
+            "worktree" => git::run_worktree(group_matches),
             _ => git::run(group_matches),
         };
     }

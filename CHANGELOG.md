@@ -136,6 +136,25 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `--config-dir` and `--project-root`; zsh and fish complete Jira issues, branch
   types and hotpatch versions. `project.cli.operations` may name `git-branch` to
   delegate to it; an older `kontor` has none of these commands or the operation.
+- `kontor worktree add`, `list` and `remove` manage child-repository
+  worktrees below `.worktrees` without creating a second superproject forest.
+  `add <issue> --mod <module>` accepts only a configured Jira issue key, refuses
+  a missing module, the workspace root and a path Git still records as a
+  worktree, fetches the configured base branch within 10 minutes, and creates a
+  new branch with no upstream while leaving the module checkout alone; a failed,
+  interrupted or concurrent add removes only the folder and branch its own run
+  made, and a race cannot remove another run's worktree. `list [--mod]` prints
+  module, branch or `detached`, short commit, folder and count, and marks a
+  deleted folder `(gone)`. `remove <issue> --mod <module> [--force]` refuses the
+  canonical clone and locked worktrees, checks the real folder Git recorded, and
+  refuses commits absent from remotes or dangling commits unless `--force`,
+  while uncommitted or untracked changes (even when status hides untracked
+  files) and nested submodules always stop; empty issue folders are removed and
+  branches stay. `add` and `remove` accept `--dry-run`, `--verbose`,
+  `--config-dir` and `--project-root`. zsh and fish complete Jira issues for
+  `add`, existing worktrees of the chosen module for `remove`, and catalog
+  modules for `--mod`. `project.cli.operations` may name `worktree`; an older
+  `kontor` has none of these commands or the operation.
 - `kontor shell-init --shell zsh|fish` prints plain shell setup for dynamic
   completion driven by the installed binary, plus a guarded alias function and
   completion when the selected configuration sets `project.cli.alias`. The alias

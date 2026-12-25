@@ -16,6 +16,7 @@ use super::super::scope as workspace_scope;
 #[derive(Debug, Clone, Default)]
 pub(crate) struct CompletionContext {
     pub repo: Option<String>,
+    pub module: Option<String>,
     pub config_dir: Option<String>,
     pub project_root: Option<String>,
 }
@@ -46,6 +47,9 @@ pub(super) fn capture_completion_context() {
             false
         };
         if take("--repo", &mut context.repo) {
+            continue;
+        }
+        if take("--mod", &mut context.module) {
             continue;
         }
         if take("--config-dir", &mut context.config_dir) {
@@ -180,7 +184,7 @@ pub(crate) fn completion_load_branch_workspace()
     Some((settings, branch, root, entries, alias))
 }
 
-pub(super) fn root_alias(root: &Path, settings: &Settings) -> String {
+pub(crate) fn root_alias(root: &Path, settings: &Settings) -> String {
     match settings.root_alias.as_deref() {
         Some(alias) => alias.to_owned(),
         None => root
