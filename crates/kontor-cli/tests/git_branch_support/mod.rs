@@ -560,8 +560,12 @@ pub fn push_new_commit(repo: &Path, file: &str, content: &str) -> String {
     oid
 }
 
-pub fn wait_for_marker(path: &Path, timeout: Duration) {
-    let deadline = Instant::now() + timeout;
+/// Only a stuck program reaches this limit. A busy computer needs many seconds
+/// to start one, so it says nothing about speed.
+pub const START_LIMIT: Duration = Duration::from_secs(60);
+
+pub fn wait_for_marker(path: &Path) {
+    let deadline = Instant::now() + START_LIMIT;
     while Instant::now() < deadline {
         if path.exists() {
             return;

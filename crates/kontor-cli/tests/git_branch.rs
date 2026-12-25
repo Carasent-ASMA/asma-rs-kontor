@@ -1787,7 +1787,7 @@ fn ctrl_c_during_jira_and_fetch_exits_130_and_leaves_everything_unchanged() {
         .arg(&fixture.config)
         .args(["--from", "EXM-1"]);
     let mut child = spawn_with_files(command, &stdout, &stderr);
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + START_LIMIT;
     while server.requests().is_empty() && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -1864,7 +1864,7 @@ if cmd == "fetch":
         .arg(&fetch_fixture.config)
         .args(["--from", "EXM-1"]);
     let mut child = spawn_with_files(command, &stdout, &stderr);
-    wait_for_marker(&marker, Duration::from_secs(5));
+    wait_for_marker(&marker);
     send_int(child.id());
     let started = std::time::Instant::now();
     let status_code = loop {
@@ -2023,7 +2023,7 @@ if cmd == "fetch" and "v5.0.0" in args:
         .arg(&fixture.config)
         .args(["--from-hotpatch", "5.0.0"]);
     let mut child = spawn_with_files(command, &stdout, &stderr);
-    wait_for_marker(&marker, Duration::from_secs(5));
+    wait_for_marker(&marker);
     send_int(child.id());
     let started = std::time::Instant::now();
     let status_code = loop {
