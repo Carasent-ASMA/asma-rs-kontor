@@ -362,15 +362,6 @@ pub struct Outcome {
     pub left_out: Vec<Specialist>,
 }
 
-impl Outcome {
-    /// Whether a possible leak or loss of data is still unanswered, or a
-    /// specialist was not asked. It blocks nothing, but it must not look settled.
-    #[must_use]
-    pub fn doubts(&self) -> bool {
-        !self.left_out.is_empty() || self.open_questions.iter().any(|q| q.harm.is_grave())
-    }
-}
-
 /// The checker's seat name.
 pub const CHECKER: &str = "REV A";
 

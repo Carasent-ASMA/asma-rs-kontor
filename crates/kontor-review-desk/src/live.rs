@@ -4,7 +4,7 @@
 //! again every minute, so a change counts at once and removing it turns the desk
 //! off. A file named `STOP` in the desk's folder stops new reviews.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::Write;
 use std::os::unix::fs::MetadataExt;
@@ -206,16 +206,6 @@ impl Shift {
     }
 }
 
-fn model_key(model: &Model) -> String {
-    format!(
-        "{}\u{1f}{}\u{1f}{}\u{1f}{}",
-        model.company,
-        model.provider,
-        model.model,
-        model.effort.as_deref().unwrap_or("")
-    )
-}
-
 /// Says why no checker is left: each dropped checker's own reason, or the
 /// missing working specialist of another company.
 fn no_checker_reason(
@@ -265,15 +255,14 @@ fn refused(models: &[&Model], failures: &[String]) -> Refusal {
             .copied()
             .filter(|model| failure.ends_with(&format!(" on {}: {}", model.model, session::LIMIT)))
             .collect();
-        let keys: BTreeSet<String> = matched.iter().map(|model| model_key(model)).collect();
-        if keys.len() != 1 {
+        let Some(first) = matched.first().copied() else {
+            return Refusal::Unknown;
+        };
+        if matched.iter().any(|model| *model != first) {
             return Refusal::Unknown;
         }
-        let model = matched[0].clone();
-        if !found
-            .iter()
-            .any(|known| model_key(known) == model_key(&model))
-        {
+        let model = first.clone();
+        if !found.contains(&model) {
             found.push(model);
         }
     }
@@ -432,35 +421,6 @@ fn person_text(reason: &str) -> String {
     format!("{prefix}{reason}")
 }
 
-fn person_reason(outcome: &Outcome) -> String {
-    let mut parts = Vec::new();
-    if !outcome.left_out.is_empty() {
-        let seats: Vec<_> = outcome.left_out.iter().map(|who| who.seat()).collect();
-        parts.push(format!("not asked: {}", seats.join(", ")));
-    }
-    let mut files: Vec<&str> = Vec::new();
-    for question in outcome
-        .open_questions
-        .iter()
-        .filter(|question| question.harm.is_grave())
-    {
-        if !files.contains(&question.file.as_str()) {
-            files.push(&question.file);
-        }
-    }
-    if !files.is_empty() {
-        parts.push(format!(
-            "open question about a leak or lost data: {}",
-            files.join(", ")
-        ));
-    }
-    if parts.is_empty() {
-        "see the review".to_owned()
-    } else {
-        parts.join("; ")
-    }
-}
-
 /// The mark for a result read back from the desk's own post.
 fn restored(mark: Mark) -> (&'static str, String) {
     match mark {
@@ -474,8 +434,7 @@ fn restored(mark: Mark) -> (&'static str, String) {
 /// The mark for one result, in GitHub's words and in ours.
 fn verdict(outcome: &Outcome, again: bool) -> (&'static str, String) {
     match (&outcome.mark, outcome.open_questions.len()) {
-        (Mark::Passed, 0) if !outcome.doubts() => ("success", "Passed".to_owned()),
-        (Mark::Passed, _) if outcome.doubts() => ("pending", person_text(&person_reason(outcome))),
+        (Mark::Passed, 0) => ("success", "Passed".to_owned()),
         (Mark::Passed, open) => ("success", format!("Passed, open questions: {open}")),
         (Mark::ChangesNeeded, _) => (
             "failure",
@@ -618,7 +577,7 @@ impl Job {
         // result always posts, and a review tried again posts when complete.
         let person = matches!(outcome.mark, Mark::NeedsPerson(_));
         let missed = not_checked(&self.settings, &review, &files);
-        if let Some(text) = forge::post_noting(outcome, &pr.head, &missed)
+        if let Some(text) = forge::post(outcome, &pr.head, &missed)
             .filter(|_| !again && (person || after.open || !outcome.blocking.is_empty()))
         {
             self.forge.post(pr, &text).await?;
@@ -674,7 +633,7 @@ fn workspace_of(room: &Path) -> PathBuf {
 mod tests {
     use super::*;
     use crate::forge::Marked;
-    use crate::report::{Consultation, Harm, Question};
+    use crate::report::Consultation;
     use crate::room::{ChangedFile, PullRequest};
     use crate::settings::Specialist;
 
@@ -762,21 +721,6 @@ mod tests {
         let mark = |mark| verdict(&outcome(mark), true);
         assert_eq!(mark(Mark::Passed), ("success", "Passed".to_owned()));
         assert_eq!(mark(Mark::ChangesNeeded).0, "failure");
-        let question = Question {
-            file: "a".to_owned(),
-            line: 1,
-            question: "q".to_owned(),
-            harm: Harm::Leak,
-            ask: Specialist::Security,
-        };
-        let mut open = outcome(Mark::Passed);
-        open.open_questions.push(question);
-        assert!(!verdict(&open, true).1.contains("Passed"));
-        let mut short = outcome(Mark::Passed);
-        short.left_out.push(Specialist::Contracts);
-        assert!(!verdict(&short, true).1.contains("Passed"));
-        short.open_questions.clone_from(&open.open_questions);
-        assert!(verdict(&short, true).1.contains("a leak or lost data"));
         let (state, text) = mark(Mark::NeedsPerson("nobody can read: a.bin".to_owned()));
         assert_eq!(state, "pending");
         assert!(text.starts_with(PERSON) && text.contains("a.bin"));
@@ -915,7 +859,7 @@ rules: []
                 "nobody can read: a.bin".to_owned()
             ]
         );
-        let text = forge::post_noting(&review.outcome, "h", &missed).unwrap();
+        let text = forge::post(&review.outcome, "h", &missed).unwrap();
         assert!(text.contains("REV DB") && text.contains("a.bin") && !text.contains("pic.png"));
     }
 

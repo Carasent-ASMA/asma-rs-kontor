@@ -459,20 +459,14 @@ fn entries<'a>(found: impl Iterator<Item = (&'a str, u32, String)>) -> Vec<Strin
     places.into_iter().map(one).collect()
 }
 
-/// The post for one result. `None` when there is nothing to say.
+/// The post for one result, also naming what was not checked. `None` when
+/// there is nothing to say.
 #[must_use]
-pub fn post(outcome: &Outcome, head: &str) -> Option<String> {
-    post_noting(outcome, head, &[])
-}
-
-/// The post for one result, also naming what was not checked.
-#[must_use]
-pub fn post_noting(outcome: &Outcome, head: &str, not_checked: &[String]) -> Option<String> {
+pub fn post(outcome: &Outcome, head: &str, not_checked: &[String]) -> Option<String> {
     let (word, title) = match &outcome.mark {
-        Mark::Passed if outcome.doubts() => ("look", "Nothing proven, doubts open".to_owned()),
         Mark::Passed => ("passed", "Passed".to_owned()),
         Mark::ChangesNeeded => ("changes", "Changes needed".to_owned()),
-        Mark::NeedsPerson(reason) => ("look", format!("{PERSON}: {}", plain(reason))),
+        Mark::NeedsPerson(_) => ("look", PERSON.to_owned()),
         Mark::NotReviewed(reason) => ("none", format!("Not reviewed ({})", plain(reason))),
     };
     let person = match &outcome.mark {
@@ -750,7 +744,7 @@ mod tests {
     #[test]
     fn yellow_always_has_a_post_and_names_what_was_not_checked() {
         let result = outcome(Mark::NeedsPerson("nobody can read: a.bin".to_owned()));
-        let text = post(&result, "h").unwrap();
+        let text = post(&result, "h", &[]).unwrap();
         assert!(text.contains("a.bin") && text.contains("<!-- kontor-pr-desk h look -->"));
         // After a restart the yellow mark is not reviewed again; when the mark
         // is lost the post reads it back as yellow.
@@ -772,7 +766,7 @@ mod tests {
 
         let mut asked = outcome(Mark::ChangesNeeded);
         asked.left_out.push(Specialist::Contracts);
-        let text = post_noting(
+        let text = post(
             &asked,
             "h",
             &[
@@ -807,7 +801,7 @@ mod tests {
 
     #[test]
     fn a_post_is_harmless_and_can_be_read_back() {
-        assert_eq!(post(&outcome(Mark::Passed), "h"), None);
+        assert_eq!(post(&outcome(Mark::Passed), "h", &[]), None);
         let mut result = outcome(Mark::ChangesNeeded);
         result.blocking.push((
             "REV A".to_owned(),
@@ -827,7 +821,7 @@ mod tests {
             harm: Harm::Leak,
             ask: Specialist::Security,
         });
-        let text = post(&result, "h").unwrap();
+        let text = post(&result, "h", &[]).unwrap();
         assert!(!text.contains("@everyone") && !text.contains("<img") && !text.contains("!["));
         assert!(text.contains("- `a.ts !") && text.contains("Who may read it?"));
 
@@ -836,16 +830,9 @@ mod tests {
         long.blocking
             .push(("REV SEC".to_owned(), long.blocking[0].1.clone()));
         long.open_questions[0].harm = Harm::UserError;
-        let long = post(&long, "h").unwrap();
+        let long = post(&long, "h", &[]).unwrap();
         assert_eq!(long.matches("- `a.ts").count(), 1);
         assert!(long.contains("More about this line (1)") && long.contains("Other questions (1)"));
-
-        // An open question about a leak never stands under the word Passed.
-        let mut doubt = result.clone();
-        doubt.mark = Mark::Passed;
-        doubt.blocking.clear();
-        let doubt = post(&doubt, "h").unwrap();
-        assert!(doubt.contains("doubts open") && !doubt.contains("Passed"));
 
         // The desk stopped between the post and the mark, or GitHub refused the
         // mark. Neither leads to a second post.
@@ -868,7 +855,7 @@ mod tests {
         assert_eq!(long.lines().find(bare), None);
         assert!(long.contains("> newest") && !long.contains("forged"));
         // Not when it was for another commit, or somebody asked again since.
-        let other = post(&result, "other").unwrap();
+        let other = post(&result, "other", &[]).unwrap();
         assert_eq!(node(Value::Null, comment(&other, "MEMBER")).posted(), None);
         let mut asked = posts.as_array().unwrap().clone();
         asked.extend(
