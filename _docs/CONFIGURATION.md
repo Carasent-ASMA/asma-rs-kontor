@@ -2924,7 +2924,8 @@ direct_delivery:
     label: com.example.kontor-watcher
 ```
 
-This only counts; it grants nothing.
+This only counts, after the change is active. It grants nothing, and a watcher
+that cannot be read is named without failing the change.
 
 The command reads the service from the launchd label in
 `launchd.labels.daemon`. It previews the fleet in Kontor, checks that each
@@ -2932,9 +2933,9 @@ changed chain has a usable model now, and lists every role with its models
 before and after. Project settings in `orchestration/orchestration.yml` are
 shown by key as added, changed or removed, with the old and new value. A change
 of comments or layout only is named as such and still applied. Nothing changes
-until the answer is yes. A person in a terminal reads plain text. When the output
-goes to a script, the last line is one JSON result, and a refusal has a
-`reason`. Without a terminal it returns an `approval` digest;
+until the answer is yes. A person in a terminal reads plain text. When the input
+or the output is not a terminal, the last line is one JSON result, and a refusal
+has a `reason`. Without a terminal to answer in it returns an `approval` digest;
 repeat the command with `--yes DIGEST` to approve exactly those files. Fleet,
 account and project edits are one change with one digest, which covers this file
 and every other setting in the folder because the selected snapshot contains

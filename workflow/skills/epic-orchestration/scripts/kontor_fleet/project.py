@@ -97,8 +97,13 @@ def enrolled() -> Path:
     """The one private folder registered on this computer, for a person who names none."""
     found = set()
     for record in (_state_root() / "kontor/projects").glob("*/source.json"):
-        value, _ = guidance._json(record)
-        folder = Path(guidance._text(value.get("config_dir")))
+        try:
+            value, _ = guidance._json(record)
+            folder = Path(guidance._text(value.get("config_dir")))
+        except ValueError:
+            raise SelectionError(
+                "A project record on this computer is unreadable. Choose the folder with --config-dir."
+            ) from None
         if value.get("source") == "local" and folder.is_dir():
             found.add(folder)
     if len(found) != 1:

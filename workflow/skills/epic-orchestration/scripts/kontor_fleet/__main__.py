@@ -19,7 +19,7 @@ if __name__ == "__main__" and not __package__:
     raise SystemExit(entry())
 
 from . import direct, dispatch, guidance, watcher  # noqa: E402
-from .apply import _reason, command, observer  # noqa: E402
+from .apply import _reason, command  # noqa: E402
 from .project import Project, _identity, enrolled  # noqa: E402
 
 
@@ -99,9 +99,9 @@ def run(args: argparse.Namespace):
             raise ValueError(
                 "Recording a guarded receipt is a separate local operation."
             )
-    if args.config_dir is None:
+    guessed = args.config_dir is None
+    if guessed:
         args.config_dir = enrolled()
-        print(f"Folder: {args.config_dir}", file=sys.stderr)
     project = Project(
         args.config_dir,
         create_state=(
@@ -110,6 +110,8 @@ def run(args: argparse.Namespace):
             and args.action not in ("tick", "authorize-recovery", "apply")
         ),
     )
+    if guessed:
+        print(f"Folder: {project.config}", file=sys.stderr)
     if args.action == "bind":
         if args.branch != "master" and not args.repository:
             raise ValueError("Branch requires a repository.")
@@ -147,7 +149,7 @@ def run(args: argparse.Namespace):
         return command(
             args.config_dir,
             approval=args.yes,
-            owner=owner or observer(project),
+            owner=owner,
             show=show,
             ask=ask if sys.stdin.isatty() else None,
         )
@@ -235,6 +237,8 @@ def run(args: argparse.Namespace):
 def main() -> int:
     parser = _commands()
     args = parser.parse_args()
+    # Only a person who can answer reads plain text. Anything else gets the result.
+    person = args.action == "apply" and sys.stdin.isatty() and sys.stdout.isatty()
     if args.config_dir is None and args.action != "apply":
         parser.error("the following arguments are required: --config-dir")
     try:
@@ -248,13 +252,14 @@ def main() -> int:
         held = {"status": "held", "operation": args.action}
         if args.action == "apply":
             held["reason"] = _reason(error)
-            if sys.stdout.isatty():
-                print(held["reason"], file=sys.stderr)
-                return 1
+        if person:
+            print(held["reason"], file=sys.stderr)
+            return 1
         print(json.dumps(held))
         return 1
-    if args.action == "apply" and sys.stdout.isatty():
-        # The person already read every line of it.
+    if person:
+        if result["status"] == "cancelled":
+            print("Nothing was changed.", file=sys.stderr)
         return 0
     print(json.dumps(result, sort_keys=True))
     rows = result if isinstance(result, list) else [result]

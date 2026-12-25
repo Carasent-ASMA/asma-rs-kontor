@@ -60,6 +60,10 @@ fn a_wrong_choice_starts_nothing() {
             vec!["fleet", "apply", "--base-url", "http://127.0.0.1:1"],
             "takes no --base-url",
         ),
+        (
+            vec!["fleet", "apply", "--state-root", "/another-realm"],
+            "takes no --state-root",
+        ),
         (vec!["fleet", "apply", "extra"], "unexpected argument"),
         (vec!["fleet"], "apply"),
     ] {
@@ -73,12 +77,17 @@ fn a_wrong_choice_starts_nothing() {
 }
 
 #[test]
-fn a_missing_program_is_named() {
-    let empty = tempfile::tempdir().expect("a folder");
-    kontor(empty.path())
-        .args(["fleet", "apply"])
-        .assert()
-        .code(2)
-        .stdout("")
-        .stderr(predicate::str::contains("kontor-fleet is not installed"));
+fn a_missing_or_blocked_program_is_named() {
+    let home = tempfile::tempdir().expect("a folder");
+    let refused = |reason: &str| {
+        kontor(home.path())
+            .args(["fleet", "apply"])
+            .assert()
+            .code(2)
+            .stdout("")
+            .stderr(predicate::str::contains(reason.to_owned()));
+    };
+    refused("kontor-fleet is not installed");
+    std::fs::write(home.path().join("kontor-fleet"), FAKE).expect("a file");
+    refused("kontor-fleet cannot be started");
 }

@@ -615,7 +615,10 @@ def execute(plan: Plan, approval: str) -> dict:
 
 
 def _reason(error: BaseException) -> str:
-    """Only this package's own messages are known to hold no private text."""
+    """Only this package's own messages are known to hold no private text.
+
+    The two that name a path come from a followed repository, which `prepare` refuses.
+    """
     if isinstance(error, (ApplyError, direct.DirectRouteError, tracking.SelectionError,
                           guidance.GuidanceError)):
         return str(error)
@@ -625,7 +628,7 @@ def _reason(error: BaseException) -> str:
 
 
 def observer(project: Project) -> watcher.Watcher | None:
-    """The watcher that the project names, only to count what it still covers."""
+    """The watcher that the project names, or none."""
     settings = project.config / "orchestration/tooling.yml"
     if not settings.exists():
         return None
@@ -672,12 +675,13 @@ def command(
             approval = plan.approval
         result = execute(plan, approval)
         show("Done. Kontor runs this fleet now.")
-    if owner is not None:
-        try:
+    try:
+        owner = owner or observer(plan.project)
+        if owner is not None:
             count, total = watched(owner, plan.project.selected())
             result.update(watched=count, approved=total)
             show(f"{count} of {total} approved roles are watched.")
-        except (OSError, ValueError):
-            result.update(watched=None)
-            show("The watch permission could not be read.")
+    except Exception:  # The fleet is already active. A count never turns that into a failure.
+        result.update(watched=None)
+        show("The watch permission could not be read.")
     return result

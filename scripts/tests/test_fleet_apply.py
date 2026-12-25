@@ -525,12 +525,12 @@ def test_standalone_command_reports_a_plain_reason(kontor, monkeypatch, capsys):
     assert main() == 0 and json.loads(capsys.readouterr().out)["status"] == "applied"
 
 
-def standalone(monkeypatch, capsys, *options, terminal=False, answer=""):
-    """Run the program as a person or a script does."""
+def standalone(monkeypatch, capsys, *options, terminal=False, typed=None, answer=""):
+    """Run the program as a person or a script does. `typed` differs when input is piped."""
     monkeypatch.setattr("sys.argv", ["kontor-fleet", *options])
     monkeypatch.setattr("sys.stdout.isatty", lambda: terminal)
     monkeypatch.setattr("sys.stdin", SimpleNamespace(
-        isatty=lambda: terminal, readline=lambda: answer + "\n"))
+        isatty=lambda: terminal if typed is None else typed, readline=lambda: answer + "\n"))
     code = main()
     return code, *capsys.readouterr()
 
@@ -539,6 +539,13 @@ def test_person_needs_no_folder_and_reads_plain_text(kontor, monkeypatch, capsys
     fleet = kontor.edit()
     code, out, err = standalone(monkeypatch, capsys, "apply", terminal=True, answer="no")
     assert (code, out) == (0, "") and f"Folder: {kontor.config}\n" in err and ROLE in err
+    assert err.endswith("Nothing was changed.\n") and kontor.runs(kontor.original)
+    # A piped yes is no person: the result says that nothing was applied.
+    code, out, _ = standalone(
+        monkeypatch, capsys, "apply", terminal=True, typed=False, answer="yes")
+    assert code == 0 and json.loads(out)["status"] == "approval_required"
+    code, out, _ = standalone(monkeypatch, capsys, "apply", typed=True, answer="no")
+    assert code == 0 and json.loads(out) == dict(status="cancelled")
     assert kontor.runs(kontor.original)
     kontor.fault = "busy"
     code, out, err = standalone(monkeypatch, capsys, "apply", terminal=True, answer="yes")
@@ -569,6 +576,13 @@ def test_folder_is_only_guessed_when_one_is_registered(kontor, monkeypatch, caps
     kontor.project.record.write_text(json.dumps(dict(record, source="tracked")))
     code, out, _ = standalone(monkeypatch, capsys, "apply")
     assert code == 1 and "no registered private folders" in json.loads(out)["reason"]
+    kontor.project.record.write_text(json.dumps(record))
+    other.record.write_text("broken")
+    code, out, err = standalone(monkeypatch, capsys, "apply")
+    assert code == 1 and "unreadable. Choose the folder" in json.loads(out)["reason"]
+    assert "Folder:" not in err
+    code, out, _ = standalone(monkeypatch, capsys, "--config-dir", str(kontor.config), "apply")
+    assert (code, json.loads(out)) == (0, dict(status="unchanged"))
     with pytest.raises(SystemExit):
         standalone(monkeypatch, capsys, "show")
     assert "required: --config-dir" in capsys.readouterr().err
@@ -593,9 +607,21 @@ def test_project_names_the_watcher_that_is_counted(kontor, monkeypatch, capsys):
     assert json.loads(out) == dict(status="unchanged", watched=2, approved=3)
     selected = kontor.project.selected()
     assert counted == [("example.watcher", kontor.config, "example/watch@1", selected)]
+
+
+def test_a_failed_count_never_hides_an_active_fleet(kontor, monkeypatch, capsys):
+    tooling = kontor.config / "orchestration/tooling.yml"
+    fleet = kontor.edit()
+    # No label, and later a label without a readable job.
     tooling.write_text("direct_delivery: {watcher: {schema: example/watch@1}}")
-    code, out, _ = standalone(monkeypatch, capsys, "apply")
-    assert code == 1 and json.loads(out)["reason"]
+    code, out, err = standalone(monkeypatch, capsys, "apply", terminal=True, answer="yes")
+    assert (code, out) == (0, "") and "Done." in err and kontor.runs(fleet)
+    assert err.endswith("The watch permission could not be read.\n")
+    tooling.write_text("direct_delivery: {watcher: {label: example.watcher}}")
+    for fault in (KeyError("Label"), TypeError(), RuntimeError()):
+        monkeypatch.setattr(apply, "watched", lambda *_, fault=fault: (_ for _ in ()).throw(fault))
+        code, out, _ = standalone(monkeypatch, capsys, "apply")
+        assert (code, json.loads(out)) == (0, dict(status="unchanged", watched=None))
 
 
 def test_project_setting_added_is_shown_and_applied(kontor):

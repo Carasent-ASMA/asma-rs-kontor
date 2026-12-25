@@ -63,6 +63,12 @@ async fn run() -> ExitClass {
             return ExitClass::Local;
         }
         return match group {
+            "fleet" if matches.get_one::<String>("state_root").is_some() => {
+                output::note(
+                    "fleet uses the service that host.yml names, so it takes no --state-root",
+                );
+                ExitClass::Local
+            }
             "fleet" => fleet::run(group_matches),
             _ => git::run(group_matches),
         };
