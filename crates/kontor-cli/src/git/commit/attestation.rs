@@ -179,8 +179,18 @@ fn parse_github_slug(url: &str) -> Option<String> {
     Some(slug.to_owned())
 }
 
-fn idempotency_key(repository: &str, branch: &str, sha: &str) -> String {
-    let material = format!("{repository}\n{branch}\n{sha}\n0\n");
+fn idempotency_key(
+    repository: &str,
+    branch: &str,
+    sha: &str,
+    pull_request: Option<u64>,
+    title: Option<&str>,
+) -> String {
+    let material = format!(
+        "{repository}\n{branch}\n{sha}\n{}\n{}",
+        pull_request.unwrap_or(0),
+        title.unwrap_or("")
+    );
     let digest = ContentHash::of(material.as_bytes());
     let short: String = digest.as_str().chars().take(32).collect();
     format!("kontor-cli-publication-{short}")
@@ -209,6 +219,7 @@ fn canonical_text(path: &Path) -> String {
         .into_owned()
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn realm_attest(
     state_root: PathBuf,
     workspace_root: Option<PathBuf>,
@@ -217,6 +228,8 @@ async fn realm_attest(
     base_branch: String,
     branch: String,
     sha: String,
+    pull_request: Option<u64>,
+    title: Option<String>,
 ) -> Result<Decision, AttestError> {
     let dispatcher = kontor_mcp::connect(&state_root, None, CallerTier::Operator)
         .map_err(|error| AttestError::Unavailable(error.to_string()))?;
@@ -270,8 +283,8 @@ async fn realm_attest(
             }
         }
     };
-    let key = idempotency_key(&repository, &branch, &sha);
-    let arguments = json!({
+    let key = idempotency_key(&repository, &branch, &sha, pull_request, title.as_deref());
+    let mut arguments = json!({
         "project_id": project_id,
         "idempotency_key": key,
         "repository": repository,
@@ -279,6 +292,12 @@ async fn realm_attest(
         "head_branch": branch,
         "head_sha": sha,
     });
+    if let Some(pull_request) = pull_request {
+        arguments["pull_request"] = json!(pull_request);
+    }
+    if let Some(title) = title {
+        arguments["title"] = json!(title);
+    }
     let envelope = dispatcher
         .call("kontor_publication_attest", &arguments)
         .await
@@ -326,6 +345,7 @@ async fn realm_attest(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_realm_attestation(
     state_root: PathBuf,
     workspace_root: Option<PathBuf>,
@@ -334,6 +354,8 @@ fn run_realm_attestation(
     base_branch: String,
     branch: String,
     sha: String,
+    pull_request: Option<u64>,
+    title: Option<String>,
 ) -> Result<Decision, AttestError> {
     let future = realm_attest(
         state_root,
@@ -343,6 +365,8 @@ fn run_realm_attestation(
         base_branch,
         branch,
         sha,
+        pull_request,
+        title,
     );
     crate::async_run::run_future(async move {
         match tokio::time::timeout(ATTEST_TIMEOUT, future).await {
@@ -369,6 +393,8 @@ pub(super) fn require_publication_attestation(
     without_attestation: bool,
     blocked: &str,
     verbose: bool,
+    pull_request: Option<u64>,
+    title: Option<&str>,
 ) -> Result<(), String> {
     let repositories = github_push_repos(repo_path, remote, verbose);
     if repositories.is_empty() {
@@ -406,6 +432,8 @@ pub(super) fn require_publication_attestation(
             base_branch.to_owned(),
             branch.to_owned(),
             sha.to_owned(),
+            pull_request,
+            title.map(str::to_owned),
         ) {
             Ok(Decision::Accepted {
                 attestation_id,

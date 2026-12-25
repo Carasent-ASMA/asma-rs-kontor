@@ -4,13 +4,13 @@ use kontor_jira::{JiraReadError, JiraReadFailure};
 use serde_json::Value;
 
 #[derive(Debug)]
-pub(super) struct Failure {
-    pub reason: String,
-    pub details: String,
+pub(crate) struct Failure {
+    pub(crate) reason: String,
+    pub(crate) details: String,
 }
 
 impl Failure {
-    pub(super) fn new(reason: impl Into<String>, details: impl Into<String>) -> Self {
+    pub(crate) fn new(reason: impl Into<String>, details: impl Into<String>) -> Self {
         Self {
             reason: reason.into(),
             details: details.into(),
@@ -18,7 +18,7 @@ impl Failure {
     }
 }
 
-pub(super) fn client_problem(problem: String) -> Failure {
+pub(crate) fn client_problem(problem: String) -> Failure {
     if problem.contains("JIRA_EMAIL") || problem.contains("JIRA_API_TOKEN") {
         Failure::new(
             "missing authentication",
@@ -60,7 +60,7 @@ pub(super) fn lookup_read_failure(error: &JiraReadError) -> Failure {
     http_failure(error, "transition list request")
 }
 
-pub(super) fn status_read_failure(error: &JiraReadError) -> Failure {
+pub(crate) fn status_read_failure(error: &JiraReadError) -> Failure {
     http_failure(error, "issue status request")
 }
 
@@ -89,7 +89,7 @@ pub(super) fn apply_failure(error: &JiraReadError) -> Failure {
     }
 }
 
-pub(super) fn parse_status_payload(payload: &Value) -> Result<(String, String), Failure> {
+pub(crate) fn parse_status_payload(payload: &Value) -> Result<(String, String), Failure> {
     let fields = payload
         .as_object()
         .and_then(|root| root.get("fields"))

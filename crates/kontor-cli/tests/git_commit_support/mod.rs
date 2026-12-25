@@ -3,9 +3,15 @@
 #[path = "../git_branch_support/mod.rs"]
 mod fixture;
 
+mod gh;
+mod merge;
 mod realm;
 
 pub use fixture::*;
+#[allow(unused_imports)]
+pub use gh::*;
+#[allow(unused_imports)]
+pub use merge::*;
 #[allow(unused_imports)]
 pub use realm::*;
 

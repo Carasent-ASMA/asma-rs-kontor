@@ -102,6 +102,9 @@ bytes = "=1.12.1"
 aws-lc-rs = "=1.18.1"
 sha2 = "=0.11.0"
 hex = "=0.4.3"
+# Closed Markdown -> Jira ADF conversion for local Jira commands (ASMA-9791).
+# HTML and getopts features stay off; the event stream is the only interface.
+pulldown-cmark = { version = "=0.13.6", default-features = false }
 
 secrecy = "=0.10.3"
 zeroize = "=1.9.0"
@@ -124,8 +127,8 @@ assert_cmd = "=2.2.2"
 predicates = "=3.1.4"
 wiremock = "=0.6.5"
 
-tauri = "=2.11.5"
-tauri-build = "=2.6.3"
+tauri = "=2.12.7"
+tauri-build = "=2.7.6"
 
 # Dev builds carry line tables only. Full DWARF debug info is the dominant cost
 # of target/ (the 1 TB dev disk filled to 94% on 2026-09-17, driven by parallel

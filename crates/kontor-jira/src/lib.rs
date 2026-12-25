@@ -11,9 +11,12 @@ use std::fmt;
 use kontor_core::DomainError;
 use kontor_core::ticket::StatusConflictKind;
 
+pub mod adf;
 mod connector;
 mod credentials;
 pub mod jira;
+pub mod markdown;
+mod markdown_build;
 pub mod read_only;
 
 pub use credentials::{

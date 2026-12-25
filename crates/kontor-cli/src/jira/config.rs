@@ -22,12 +22,16 @@ pub(crate) fn load_tracker(config_dir: Option<&str>) -> Result<TrackerSettings, 
     tracker_settings(&project)
 }
 
-pub(crate) fn read_project(config_dir: Option<&str>) -> Result<serde_yaml_ng::Mapping, String> {
-    let root = crate::selection::selected_config_dir(config_dir.map(Path::new))
+pub(crate) fn selected_root(config_dir: Option<&str>) -> Result<std::path::PathBuf, String> {
+    crate::selection::selected_config_dir(config_dir.map(Path::new))
         .map_err(str::to_owned)?
         .ok_or_else(|| {
             "config folder selection missing: pass --config-dir or set KONTOR_CONFIG_DIR".to_owned()
-        })?;
+        })
+}
+
+pub(crate) fn read_project(config_dir: Option<&str>) -> Result<serde_yaml_ng::Mapping, String> {
+    let root = selected_root(config_dir)?;
     let entry = root.join(ENTRY).canonicalize().map_err(|_| {
         "selected config folder has no readable orchestration/orchestration.yml".to_owned()
     })?;

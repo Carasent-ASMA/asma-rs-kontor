@@ -542,18 +542,22 @@ pub(crate) fn write_git(cwd: &Path, args: &[&str], verbose: bool) -> RunResult {
 
 /// A network command: the only step that may be stopped on interrupt.
 pub(crate) fn network_git(cwd: &Path, args: &[&str], verbose: bool) -> RunResult {
-    network_git_with_timeout(cwd, args, verbose, NETWORK_TIMEOUT)
+    network_git_with_timeout(cwd, args, &[], verbose, NETWORK_TIMEOUT)
 }
 
 /// A network command with an explicit time limit; tests pass a short limit.
 pub(crate) fn network_git_with_timeout(
     cwd: &Path,
     args: &[&str],
+    envs: &[(&str, &str)],
     verbose: bool,
     timeout: Duration,
 ) -> RunResult {
     let mut command = gitcmd::write(cwd);
     command.args(args);
+    for (key, value) in envs {
+        command.env(key, value);
+    }
     execute_full(
         command,
         display_command(cwd, args),
@@ -611,6 +615,42 @@ pub(crate) fn interactive_git(
         None,
         terminal,
         None,
+    )
+}
+
+/// Run one program without a terminal, capturing its output with a timeout.
+/// An interrupt stops it like a network Git step: SIGINT to its process group,
+/// two seconds to end by itself, then kill. A recovery read ignores an earlier
+/// interrupt and still ends at the timeout.
+pub(crate) fn run_program(command: Command, timeout: Duration, recover: bool) -> RunResult {
+    execute_full(
+        command,
+        String::new(),
+        false,
+        if recover {
+            InterruptPolicy::Local
+        } else {
+            InterruptPolicy::Network
+        },
+        None,
+        false,
+        Some(timeout),
+    )
+}
+
+/// A recovery read that ignores an earlier interrupt and still ends at the
+/// timeout, used after a network answer was lost.
+pub(crate) fn recover_read_git(cwd: &Path, args: &[&str], timeout: Duration) -> RunResult {
+    let mut command = gitcmd::read_only(cwd);
+    command.args(args);
+    execute_full(
+        command,
+        String::new(),
+        false,
+        InterruptPolicy::Local,
+        None,
+        false,
+        Some(timeout),
     )
 }
 

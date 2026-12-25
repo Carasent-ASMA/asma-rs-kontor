@@ -214,6 +214,205 @@ fn jira_group() -> Command {
                 .arg(jira_config_dir_arg())
                 .arg(jira_project_root_arg()),
         )
+        .subcommand(
+            Command::new("create")
+                .about("Create one Jira issue in the selected project.")
+                .arg(
+                    Arg::new("summary")
+                        .long("summary")
+                        .value_name("TEXT")
+                        .required(true)
+                        .action(ArgAction::Set)
+                        .help("Issue summary (title)."),
+                )
+                .arg(
+                    Arg::new("type")
+                        .long("type")
+                        .value_name("TYPE")
+                        .action(ArgAction::Set)
+                        .value_parser(clap::builder::PossibleValuesParser::new(
+                            crate::jira::create_ticket_types().iter().copied(),
+                        ))
+                        .add(ArgValueCompleter::new(|current: &std::ffi::OsStr| {
+                            crate::jira::create_type_candidates(current)
+                        }))
+                        .help("Work type, mapped to the Jira issue type from the selected config."),
+                )
+                .arg(
+                    Arg::new("issue_type")
+                        .long("issue-type")
+                        .value_name("NAME")
+                        .action(ArgAction::Set)
+                        .add(ArgValueCompleter::new(|current: &std::ffi::OsStr| {
+                            crate::jira::create_issue_type_candidates(current)
+                        }))
+                        .help("Exact Jira issue type name instead of --type."),
+                )
+                .arg(
+                    Arg::new("description")
+                        .long("description")
+                        .value_name("TEXT")
+                        .action(ArgAction::Set)
+                        .help("Markdown description."),
+                )
+                .arg(
+                    Arg::new("description_file")
+                        .long("description-file")
+                        .value_name("FILE")
+                        .action(ArgAction::Set)
+                        .help("Markdown description from a file."),
+                )
+                .arg(
+                    Arg::new("parent")
+                        .long("parent")
+                        .value_name("KEY")
+                        .action(ArgAction::Set)
+                        .help("Parent issue key."),
+                )
+                .arg(
+                    Arg::new("labels")
+                        .long("label")
+                        .value_name("LABEL")
+                        .action(ArgAction::Append)
+                        .help("Label to set (repeatable)."),
+                )
+                .arg(
+                    Arg::new("acceptance_criteria_file")
+                        .long("acceptance-criteria-file")
+                        .value_name("FILE")
+                        .action(ArgAction::Set)
+                        .help("Markdown; required for a User Story."),
+                )
+                .arg(
+                    Arg::new("repro_steps_file")
+                        .long("repro-steps-file")
+                        .value_name("FILE")
+                        .action(ArgAction::Set)
+                        .help("Markdown; required for a Bug."),
+                )
+                .arg(
+                    Arg::new("product")
+                        .long("product")
+                        .value_name("TEXT")
+                        .action(ArgAction::Set)
+                        .add(ArgValueCompleter::new(|current: &std::ffi::OsStr| {
+                            crate::jira::create_option_candidates("product", current)
+                        }))
+                        .help("Product select label (default from the selected config)."),
+                )
+                .arg(
+                    Arg::new("service")
+                        .long("service")
+                        .value_name("TEXT")
+                        .action(ArgAction::Set)
+                        .add(ArgValueCompleter::new(|current: &std::ffi::OsStr| {
+                            crate::jira::create_option_candidates("service_name", current)
+                        }))
+                        .help("Service name select label."),
+                )
+                .arg(
+                    Arg::new("severity")
+                        .long("severity")
+                        .value_name("TEXT")
+                        .action(ArgAction::Set)
+                        .add(ArgValueCompleter::new(|current: &std::ffi::OsStr| {
+                            crate::jira::create_option_candidates("severity", current)
+                        }))
+                        .help("Severity select label."),
+                )
+                .arg(
+                    Arg::new("assignee")
+                        .long("assignee")
+                        .value_name("ACCOUNT_ID|self")
+                        .action(ArgAction::Set)
+                        .default_value("self")
+                        .help("Assignee account id, or self for the authenticated account."),
+                )
+                .arg(
+                    Arg::new("no_assignee")
+                        .long("no-assignee")
+                        .action(ArgAction::SetTrue)
+                        .help("Create the issue unassigned instead of the default self-assignment."),
+                )
+                .arg(
+                    Arg::new("dry_run")
+                        .long("dry-run")
+                        .action(ArgAction::SetTrue)
+                        .help("Validate and print the resolved fields as JSON without creating."),
+                )
+                .arg(jira_config_dir_arg()),
+        )
+        .subcommand(
+            Command::new("describe")
+                .about("Set or repair one Jira issue description with a reviewed hash.")
+                .arg(
+                    Arg::new("description_file")
+                        .long("description-file")
+                        .value_name("FILE")
+                        .required(true)
+                        .action(ArgAction::Set)
+                        .help("Markdown body that replaces the description (whole-body)."),
+                )
+                .arg(
+                    Arg::new("expect_hash")
+                        .long("expect-hash")
+                        .value_name("HASH")
+                        .action(ArgAction::Set)
+                        .help("The current description hash this body was reviewed against."),
+                )
+                .arg(
+                    Arg::new("dry_run")
+                        .long("dry-run")
+                        .action(ArgAction::SetTrue)
+                        .help("Print the current and new ADF with hashes; writes nothing."),
+                )
+                .arg(jira_config_dir_arg())
+                .arg(
+                    Arg::new("key")
+                        .value_name("KEY")
+                        .required(true)
+                        .action(ArgAction::Set)
+                        .add(ArgValueCompleter::new(|current: &std::ffi::OsStr| {
+                            crate::jira::issue_candidates(current)
+                        }))
+                        .help("Jira issue key or bare numeric id"),
+                ),
+        )
+        .subcommand(
+            Command::new("assign")
+                .about("Set, re-point or clear one Jira issue assignee.")
+                .arg(
+                    Arg::new("to")
+                        .long("to")
+                        .value_name("ACCOUNT_ID|self")
+                        .action(ArgAction::Set)
+                        .default_value("self")
+                        .help("Assignee account id, or self for the authenticated account."),
+                )
+                .arg(
+                    Arg::new("unassign")
+                        .long("unassign")
+                        .action(ArgAction::SetTrue)
+                        .help("Clear the assignee instead of setting one."),
+                )
+                .arg(
+                    Arg::new("dry_run")
+                        .long("dry-run")
+                        .action(ArgAction::SetTrue)
+                        .help("Resolve and print the write without applying it."),
+                )
+                .arg(jira_config_dir_arg())
+                .arg(
+                    Arg::new("key")
+                        .value_name("KEY")
+                        .required(true)
+                        .action(ArgAction::Set)
+                        .add(ArgValueCompleter::new(|current: &std::ffi::OsStr| {
+                            crate::jira::issue_candidates(current)
+                        }))
+                        .help("Jira issue key or bare numeric id"),
+                ),
+        )
 }
 
 fn jira_config_dir_arg() -> Arg {
@@ -422,6 +621,51 @@ fn git_group() -> Command {
                         .help("Publish the branch to its remote branch after committing"),
                 )
                 .arg(
+                    Arg::new("create_pr")
+                        .long("create-pr")
+                        .action(ArgAction::SetTrue)
+                        .help("After a successful push, create or reuse the GitHub pull request"),
+                )
+                .arg(
+                    Arg::new("draft")
+                        .long("draft")
+                        .action(ArgAction::SetTrue)
+                        .help("With --create-pr, open a new pull request as a draft"),
+                )
+                .arg(
+                    Arg::new("pr_title")
+                        .long("pr-title")
+                        .value_name("TITLE")
+                        .action(ArgAction::Set)
+                        .allow_hyphen_values(true)
+                        .help("With --create-pr, override the pull request title"),
+                )
+                .arg(
+                    Arg::new("pr_body")
+                        .long("pr-body")
+                        .value_name("BODY")
+                        .action(ArgAction::Set)
+                        .allow_hyphen_values(true)
+                        .help("With --create-pr, override the pull request body"),
+                )
+                .arg(
+                    Arg::new("force")
+                        .long("force")
+                        .action(ArgAction::SetTrue)
+                        .help("With --create-pr, push the branch and open the PR without creating a commit"),
+                )
+                .arg(
+                    Arg::new("transition")
+                        .long("transition")
+                        .value_name("TRANSITION")
+                        .action(ArgAction::Set)
+                        .allow_hyphen_values(true)
+                        .add(ArgValueCompleter::new(|current: &std::ffi::OsStr| {
+                            crate::git::commit_transition_completion(current)
+                        }))
+                        .help("With --create-pr, transition the branch issue after the PR is open"),
+                )
+                .arg(
                     Arg::new("allow_protected_push")
                         .long("allow-protected-push")
                         .action(ArgAction::SetTrue)
@@ -468,6 +712,59 @@ fn git_group() -> Command {
                         .long("show-commands")
                         .action(ArgAction::SetTrue)
                         .help("Show planned Git commands without full Git output"),
+                )
+                .arg(
+                    Arg::new("config_dir")
+                        .long("config-dir")
+                        .value_name("PATH")
+                        .action(ArgAction::Set)
+                        .help("Selected project config folder; overrides KONTOR_CONFIG_DIR"),
+                )
+                .arg(
+                    Arg::new("project_root")
+                        .long("project-root")
+                        .value_name("PATH")
+                        .action(ArgAction::Set)
+                        .help("Workspace root; defaults to walking up to the repository catalog"),
+                ),
+        )
+        .subcommand(
+            Command::new("merge-pr")
+                .about("Squash-merge the attested pull request, bound to its judged head.")
+                .arg(
+                    Arg::new("pr")
+                        .long("pr")
+                        .value_name("NUMBER")
+                        .action(ArgAction::Set)
+                        .value_parser(clap::value_parser!(i64))
+                        .allow_hyphen_values(true)
+                        .help("Pull request number; defaults to the open PR of the current branch"),
+                )
+                .arg(
+                    Arg::new("match_head")
+                        .long("match-head")
+                        .value_name("SHA")
+                        .action(ArgAction::Set)
+                        .allow_hyphen_values(true)
+                        .help("Refuse unless the pull request is still at this head commit"),
+                )
+                .arg(
+                    Arg::new("delete_branch")
+                        .long("delete-branch")
+                        .action(ArgAction::SetTrue)
+                        .help("Delete the branch after merging"),
+                )
+                .arg(
+                    Arg::new("without_attestation")
+                        .long("without-attestation")
+                        .action(ArgAction::SetTrue)
+                        .help("Merge without a Kontor publication attestation (explicit exception)"),
+                )
+                .arg(
+                    Arg::new("dry_run")
+                        .long("dry-run")
+                        .action(ArgAction::SetTrue)
+                        .help("Show the merge that would run without changing anything"),
                 )
                 .arg(
                     Arg::new("config_dir")
