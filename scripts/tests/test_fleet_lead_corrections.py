@@ -1480,6 +1480,169 @@ class LeadCorrections(unittest.TestCase):
         self.world.write()
         self.assert_fresh_build("build-first", (older, newer))
 
+    def test_newest_closed_lets_a_ledger_read_error_through(self):
+        place = dict(project_id="p", workspace_id="w")
+        seats = [dict(id="worker-1"), dict(id="worker-2")]
+        with patch.object(
+            d.guidance, "_state_file", side_effect=OSError("unreadable")
+        ):
+            with self.assertRaises(OSError):
+                d._newest_closed("project", place, seats)
+
+    def two_closed(self) -> tuple[str, str]:
+        older = self.prepare_build("build-older")
+        self.world.close_worker(older)
+        self.world.account_override = "acct-red2"
+        self.world.write()
+        self.define_goal("build-newer", "DEV", BINDING_BUILD, BUILD_BRIEF)
+        self.assertEqual(self.deliver("build-newer")["status"], "accepted")
+        newer = next(i for i in self.world.agents if i != older)
+        self.world.commit_file("build-newer.txt", "built\n")
+        self.world.finish_turn(newer, "Built one change.")
+        self.assertTrue(self.record("build-newer")["recorded"])
+        return older, newer
+
+    def test_correction_to_newest_closed_beside_an_older_closed(self):
+        older, newer = self.two_closed()
+        self.world.close_worker(newer)
+        self.define_goal("fix-1", "DEV", BINDING_BUILD, FIX_BRIEF)
+        self.assertEqual(self.deliver("fix-1")["status"], "accepted")
+        self.assertEqual(self.state("fix-1")["attempts"][-1]["agent_id"], newer)
+        self.assertEqual(len(self.world.agents), 2)
+        self.assertEqual(
+            [m["kind"] for m in self.world.agents[newer]["messages"]],
+            ["ready", "order", "ready", "order"],
+        )
+        self.assertEqual(
+            [m["kind"] for m in self.world.agents[older]["messages"]],
+            ["ready", "order"],
+        )
+        self.finish_correction("fix-1", newer)
+
+    def test_correction_to_idle_worker_beside_an_older_closed(self):
+        older, newer = self.two_closed()
+        self.define_goal("fix-1", "DEV", BINDING_BUILD, FIX_BRIEF)
+        self.assertEqual(self.deliver("fix-1")["status"], "accepted")
+        self.assertEqual(self.state("fix-1")["attempts"][-1]["agent_id"], newer)
+        self.assertEqual(len(self.world.agents), 2)
+        self.assertEqual(
+            [m["kind"] for m in self.world.agents[newer]["messages"]],
+            ["ready", "order", "ready", "order"],
+        )
+        self.assertEqual(
+            [m["kind"] for m in self.world.agents[older]["messages"]],
+            ["ready", "order"],
+        )
+        self.finish_correction("fix-1", newer)
+
+    def assert_closed_worker_sdk_failure_starts_fresh(
+        self, goal: str, field: str, value
+    ) -> None:
+        worker = self.prepare_build(f"build-{goal}")
+        self.world.close_worker(worker)
+        self.world.agents[worker][field] = value
+        self.world.write()
+        before = len(self.world.agents[worker]["messages"])
+        self.define_goal(goal, "DEV", BINDING_BUILD, FIX_BRIEF)
+        self.assertEqual(self.deliver(goal)["status"], "accepted")
+        fresh = next(i for i in self.world.agents if i != worker)
+        self.assertEqual(len(self.world.agents), 2)
+        self.assertEqual(self.state(goal)["attempts"][-1]["agent_id"], fresh)
+        self.assertEqual(len(self.world.agents[worker]["messages"]), before)
+        self.assertEqual(
+            [m["kind"] for m in self.world.agents[fresh]["messages"]],
+            ["ready", "order"],
+        )
+        self.finish_correction(goal, fresh)
+
+    def test_first_order_beside_closed_worker_with_stored_error_starts_fresh(self):
+        self.assert_closed_worker_sdk_failure_starts_fresh(
+            "fix-stored-error", "lastError", "Synthetic crash"
+        )
+
+    def test_first_order_beside_closed_worker_with_unavailable_provider_starts_fresh(
+        self,
+    ):
+        self.assert_closed_worker_sdk_failure_starts_fresh(
+            "fix-provider-unavailable", "providerUnavailable", True
+        )
+
+    def prepare_new_build(self, goal: str) -> str:
+        known = set(self.world.agents)
+        self.define_goal(goal, "DEV", BINDING_BUILD, BUILD_BRIEF)
+        self.assertEqual(self.deliver(goal)["status"], "accepted")
+        worker = next(i for i in self.world.agents if i not in known)
+        self.world.commit_file(f"{goal}.txt", "built\n")
+        self.world.finish_turn(worker, "Built and committed one change.")
+        self.assertTrue(self.record(goal)["recorded"])
+        return worker
+
+    def test_first_order_beside_closed_worker_with_changed_identity_starts_fresh(self):
+        def parent(agent):
+            agent["parentAgentId"] = LEAD_OTHER
+            agent["labels"]["paseo.parent-agent-id"] = LEAD_OTHER
+
+        cases = (
+            ("parent", parent),
+            ("folder", lambda agent: agent.__setitem__("cwd", str(self.root / "x"))),
+            ("model", lambda agent: agent.__setitem__("model", "model-other")),
+            ("mode", lambda agent: agent.__setitem__("mode", "build")),
+            ("effort", lambda agent: agent.__setitem__("effort", "low")),
+        )
+        for name, mutate in cases:
+            with self.subTest(field=name):
+                worker = self.prepare_new_build(f"build-{name}")
+                mutate(self.world.agents[worker])
+                self.world.close_worker(worker)
+                self.world.write()
+                before = len(self.world.agents[worker]["messages"])
+                known = set(self.world.agents)
+                goal = f"fix-{name}"
+                self.define_goal(goal, "DEV", BINDING_BUILD, FIX_BRIEF)
+                self.assertEqual(self.deliver(goal)["status"], "accepted")
+                fresh = next(i for i in self.world.agents if i not in known)
+                self.assertEqual(len(self.world.agents), len(known) + 1)
+                self.assertEqual(self.state(goal)["attempts"][-1]["agent_id"], fresh)
+                self.assertEqual(len(self.world.agents[worker]["messages"]), before)
+                self.assertEqual(
+                    [m["kind"] for m in self.world.agents[fresh]["messages"]],
+                    ["ready", "order"],
+                )
+                self.finish_correction(goal, fresh)
+                for identity in (worker, fresh):
+                    self.world.archive_worker(identity)
+
+    def test_retry_after_stopped_correction_with_closed_worker_error_uses_archive_text(
+        self,
+    ):
+        worker = self.prepare_build("build-stopped")
+        self.world.close_worker(worker)
+        self.world.agents[worker]["lastError"] = "Synthetic crash"
+        self.world.write()
+        self.define_goal("fix-stopped", "DEV", BINDING_BUILD, FIX_BRIEF)
+        with patch.object(d, "_send_ready", side_effect=RuntimeError("stopped")):
+            with self.assertRaisesRegex(RuntimeError, "stopped"):
+                self.deliver("fix-stopped")
+        state = self.state("fix-stopped")
+        self.assertEqual(state["phase"], "placing")
+        self.assertEqual(state["attempts"][-1]["agent_id"], worker)
+        before_requests = len(self.world.requests())
+        before_messages = len(self.world.agents[worker]["messages"])
+        with self.assertRaises(ValueError) as caught:
+            self.deliver("fix-stopped")
+        self.assertEqual(str(caught.exception), d._WORKER_FRESH)
+        self.assertEqual(len(self.world.agents), 1)
+        self.assertEqual(len(self.world.requests()), before_requests)
+        self.assertEqual(len(self.world.agents[worker]["messages"]), before_messages)
+
+    def test_living_worker_with_stored_error_uses_archive_text(self):
+        worker = self.prepare_build("build-living-error")
+        self.world.agents[worker]["lastError"] = "Synthetic crash"
+        self.world.write()
+        self.define_goal("fix-living-error", "DEV", BINDING_BUILD, FIX_BRIEF)
+        error = self.refused("fix-living-error")
+        self.assertEqual(str(error), d._WORKER_FRESH)
+
     def test_replay_build_checker_rejection_and_closed_worker_correction(self):
         build = "build-1"
         check = "check-1"

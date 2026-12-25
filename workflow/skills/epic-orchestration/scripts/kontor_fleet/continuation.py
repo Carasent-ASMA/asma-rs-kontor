@@ -866,8 +866,8 @@ try {
     const {owner, titleHash, labels, text, messageId, source, workspace, cwd} = operation;
     const named=s=>typeof s==="string" && !!s.trim();
     const settled=a=>a?.status==="idle" || a?.status==="closed";
-    const matches=a=>named(id) && a?.id===id && !a.archivedAt && !a.internal &&
-      settled(a) && !a.lastError && !a.providerUnavailable &&
+    const matches=(a,usable=true)=>named(id) && a?.id===id && !a.archivedAt && !a.internal &&
+      settled(a) && (!usable || (!a.lastError && !a.providerUnavailable)) &&
       !a.activeTurn && !a.nextTurnPending && a.waitingOn===0 &&
       Array.isArray(a.pendingPermissions) && a.pendingPermissions.length===0 &&
       (a.backgroundWork?.runningCount ?? a.backgroundWork?.count ?? 0)===0 &&
@@ -897,13 +897,18 @@ try {
           page.projection!=="projected" || page.direction!=="tail" || page.error!==null ||
           [page.gap,page.reset,page.staleCursor,page.hasNewer].some(v=>v!==false) ||
           !Array.isArray(page.retirements) || page.retirements.length ||
-          !Array.isArray(page.entries) || !matches(seat) || !matches(page.agent) ||
-          hash(seat?.title??"")!==titleHash || hash(page.agent?.title??"")!==titleHash ||
+          !Array.isArray(page.entries)) return null;
+      if (hash(seat?.title??"")!==titleHash || hash(page.agent?.title??"")!==titleHash ||
           seat?.updatedAt!==page.agent?.updatedAt || seat?.status!==page.agent?.status ||
           (seat?.attentionReason??null)!==(page.agent?.attentionReason??null) ||
           seat?.labels?.["paseo.parent-agent-id"]!==owner ||
           (Object.hasOwn(seat?.labels??{},"paseo.parent-server-id") &&
            seat.labels["paseo.parent-server-id"]!==instance.serverId)) return null;
+      const usable=matches(seat) && matches(page.agent);
+      const blocked=matches(seat,false) && matches(page.agent,false) &&
+        (!!seat?.lastError || !!seat?.providerUnavailable) &&
+        (!!page.agent?.lastError || !!page.agent?.providerUnavailable);
+      if (!usable && !blocked) return null;
       if (typeof page.hasOlder!=="boolean") return null;
       if (page.entries.length) {
         if (!page.window || !Number.isSafeInteger(page.window.minSeq) ||
@@ -916,10 +921,15 @@ try {
       const inbox=await client.listAgentQueue(id,{timeout:5000});
       if (!inbox || inbox.held!==false || !Array.isArray(inbox.items) || inbox.items.length)
         return null;
+      if (blocked) return "unusable";
       return pluginHash([instance.serverId,page.epoch,page.activeSegmentStartSeq,page.window,
         seat,page.entries,inbox]);
     }
     const initial=await inspectReady().catch(()=>null);
+    if (initial==="unusable") {
+      fs.writeSync(operation.gate,"U");
+      throw Error();
+    }
     if (!initial) throw Error();
     gate("?");
     let ready=false;
@@ -1629,6 +1639,8 @@ def _issue(cli, command, operation, reserve):
                 signal = control.recv(1)
                 if notice and signal == b"L":
                     return {"window_exceeded": True}
+                if operation["step"] == "ready" and signal == b"U":
+                    return {"unusable": True}
                 if signal != b"?":
                     raise ValueError("Native continuation unavailable.")
                 confirm = reserve()

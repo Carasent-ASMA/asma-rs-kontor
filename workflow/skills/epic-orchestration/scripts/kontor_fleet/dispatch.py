@@ -707,35 +707,16 @@ def _send_ready(place, attempt, check, owner, release):
 
 def _newest_closed(project, place: dict, seats: list[dict]) -> dict:
     """Return the closed seat holding the newest job in this workspace."""
-    if len(seats) == 1 or not project:
-        return seats[0]
     slot = guidance._hash([place["project_id"], place["workspace_id"]])
-    try:
-        path = guidance._state_file(project, create=False)
-        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
-            rows = (
-                db.execute(
-                    "SELECT body FROM dispatch WHERE json_extract(body,'$.slot')=? "
-                    "ORDER BY rowid DESC",
-                    (slot,),
-                ).fetchall()
-                if db.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='dispatch'"
-                ).fetchone()
-                else []
-            )
-    except (OSError, sqlite3.Error, ValueError):
-        return seats[0]
+    path = guidance._state_file(project, create=False)
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
+        rows = db.execute(
+            "SELECT json_extract(body,'$.attempts[#-1].agent_id') FROM dispatch "
+            "WHERE json_extract(body,'$.slot')=? ORDER BY rowid DESC",
+            (slot,),
+        ).fetchall()
     by_id = {seat.get("id"): seat for seat in seats}
-    for (body,) in rows:
-        try:
-            state = direct._mapping(json.loads(body, object_pairs_hook=direct._unique))
-        except (TypeError, ValueError):
-            continue
-        attempts = state.get("attempts")
-        if not isinstance(attempts, list) or not attempts or not isinstance(attempts[-1], dict):
-            continue
-        agent = attempts[-1].get("agent_id")
+    for (agent,) in rows:
         if agent in by_id:
             return by_id[agent]
     return seats[0]
@@ -792,7 +773,7 @@ def _vacant(
     if correction:
         active = [seat for seat in correction if seat.get("status") != "closed"]
         if active:
-            require(len(correction) == 1, duplicate)
+            require(len(active) == 1, duplicate)
             selected = active[0]
             require(not _working(selected), _WORKER_BUSY)
             if not (
@@ -2793,7 +2774,7 @@ def _dispatch(
             and eligible()
         )
 
-    def correction_ready(attempt_value, route_value):
+    def correction_ready(attempt_value, route_value, closed=False):
         release_error = None
 
         def ready_release():
@@ -2827,6 +2808,10 @@ def _dispatch(
                 "The readiness message is not confirmed; the order was not sent. "
                 "Run the command again."
             ) from None
+        if result == {"unusable": True}:
+            if closed and not correction_retry:
+                return True
+            raise DispatchError(_WORKER_FRESH)
         if result == {"withheld": True}:
             if release_error is not None:
                 raise release_error
@@ -2838,9 +2823,11 @@ def _dispatch(
             _paseo("wait", attempt_value["agent_id"], "--timeout", "12")
         except direct.DirectRouteError:
             pass
+        return False
 
     correction_worker = None
     correction_retry = False
+    skip_correction = False
     while True:
         failed = tuple(a["account"] for a in attempts if a.get("refusal_id"))
         placing = state.get("phase") in (None, "capacity")
@@ -2871,7 +2858,9 @@ def _dispatch(
                 "Existing operation needs reconciliation.",
             )
             _checkout(place)
-            allow_correction = bool(not attempts and correction_allowed())
+            allow_correction = bool(
+                not attempts and correction_allowed() and not skip_correction
+            )
             seat = _vacant(
                 place, role, {a["agent_id"] for a in attempts},
                 known=_last_seat(project, state) if not attempts and "seat_scope" in state else None,
@@ -3030,7 +3019,7 @@ def _dispatch(
                             "This worker waits for an answer to a permission request. "
                             "Answer it and run the command again.",
                         )
-                        require(
+                        if (
                             current.get("Id") == seat["id"]
                             and current.get("Archived") is False
                             and current.get("ParentAgentId") == owner
@@ -3041,17 +3030,20 @@ def _dispatch(
                             )
                             and current.get("Thinking") == attempt["effort"]
                             and isinstance(current.get("Name"), str)
-                            and bool(current["Name"].strip()),
-                            _WORKER_FRESH,
-                        )
-                        attempt.update(
-                            correction=dict(
-                                labels=direct._mapping(seat.get("labels")),
-                                title=_sha(current["Name"]),
-                                message_id=str(uuid.uuid4()),
-                            ),
-                            agent_id=seat["id"],
-                        )
+                            and bool(current["Name"].strip())
+                        ):
+                            attempt.update(
+                                correction=dict(
+                                    labels=direct._mapping(seat.get("labels")),
+                                    title=_sha(current["Name"]),
+                                    message_id=str(uuid.uuid4()),
+                                ),
+                                agent_id=seat["id"],
+                            )
+                        elif seat.get("status") == "closed" and not correction_retry:
+                            seat = None
+                        else:
+                            raise DispatchError(_WORKER_FRESH)
                 else:
                     reuse = _reuse(project, state, seat, pin)
                     attempt.update(reuse=reuse, agent_id=reuse["agent_id"])
@@ -3093,7 +3085,13 @@ def _dispatch(
                 _deadline({"expires_at": route_window["valid_until"]})
             if "reuse" not in attempt:
                 if "correction" in attempt:
-                    correction_ready(attempt, route)
+                    if correction_ready(
+                        attempt, route, closed=seat.get("status") == "closed"
+                    ):
+                        attempts.clear()
+                        state["phase"] = None
+                        skip_correction = True
+                        continue
                 else:
                     _start(path, place, attempt, labels, title, check)
         info, rows = _inspect(place, attempt, labels, title, owner)
