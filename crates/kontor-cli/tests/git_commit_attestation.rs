@@ -1,0 +1,578 @@
+//! Publication attestation behavior for `kontor git commit --push` against a
+//! loopback stub of the Kontor realm API.
+
+#[path = "git_commit_support/mod.rs"]
+mod support;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde_json::{Value, json};
+use support::*;
+
+const PROJECT_ID: &str = "0195f7a0-0000-7000-8000-000000000001";
+const OTHER_PROJECT_ID: &str = "0195f7a0-0000-7000-8000-000000000002";
+
+fn feature(module: &Path) {
+    git(module, &["switch", "-q", "-c", "feat/EXM-30-attest"]);
+}
+
+fn staged(module: &Path, content: &str) {
+    write_file(module, "tracked.txt", content);
+    git(module, &["add", "tracked.txt"]);
+}
+
+fn default_state_root(fixture: &Fixture) -> PathBuf {
+    fixture.home.join(".local/state/kontor/exm")
+}
+
+fn github_origin(fixture: &Fixture, module: &Path, slug: &str) {
+    use_github_url_with_local_push(module, &fixture.origin("shared/one"), slug);
+}
+
+fn write_default_realm(fixture: &Fixture, server: &RealmServer) {
+    write_realm_state(&default_state_root(fixture), &server.url);
+}
+
+fn projects_for(fixture: &Fixture) -> Value {
+    json!([
+        project_entry(OTHER_PROJECT_ID, &fixture.temp.path().join("other-root")),
+        project_entry(PROJECT_ID, &fixture.root),
+    ])
+}
+
+fn refusal_body() -> Value {
+    json!({
+        "accepted": false,
+        "reasons": ["binding_mismatch"],
+        "attestation_id": "att-ref",
+    })
+}
+
+#[test]
+fn attests_github_push_with_matched_project_and_exact_publication_facts() {
+    let fixture = Fixture::new(&["shared/one"]);
+    let server = RealmServer::start(projects_for(&fixture));
+    write_default_realm(&fixture, &server);
+    let module = fixture.module("shared/one");
+    feature(&module);
+    github_origin(&fixture, &module, "example/one");
+    staged(&module, "attested\n");
+    let output = commit(&fixture, &module, &["-m", "feat: Attested push", "--push"]);
+    let text = combined(&output);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(
+        text.contains("Kontor attested 'feat/EXM-30-attest' (recorded att-1)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Pushed: origin -> refs/heads/feat/EXM-30-attest"),
+        "{text}"
+    );
+    assert_eq!(server.project_requests(), 1);
+    let requests = server.attest_requests();
+    assert_eq!(requests.len(), 1);
+    let request = &requests[0];
+    assert_eq!(request.method, "POST");
+    assert_eq!(
+        request.path,
+        format!("/v1/projects/{PROJECT_ID}/publication:attest")
+    );
+    assert_eq!(
+        request.authorization.as_deref(),
+        Some("Bearer realm-operator-secret")
+    );
+    let key = request.idempotency_key.as_deref().expect("idempotency key");
+    assert!(key.starts_with("kontor-cli-publication-"), "{key}");
+    assert_eq!(key.len(), "kontor-cli-publication-".len() + 32, "{key}");
+    let body = request.body.as_ref().expect("body");
+    assert_eq!(body["repository"], "example/one");
+    assert_eq!(body["base_branch"], "master");
+    assert_eq!(body["head_branch"], "feat/EXM-30-attest");
+    assert_eq!(body["head_sha"], head(&module));
+    assert_eq!(
+        git(
+            &fixture.origin("shared/one"),
+            &["rev-parse", "refs/heads/feat/EXM-30-attest"]
+        ),
+        head(&module)
+    );
+}
+
+#[test]
+fn governed_refusal_and_outage_stop_each_push_and_keep_the_commit() {
+    // Refusal with every governed spelling: legacy surface, neutral and
+    // project-derived surface names, and KONTOR_AUTH without a surface.
+    for (name, env) in [
+        (
+            "legacy-kontor",
+            vec![("ASMA_ORCHESTRATION_SURFACE", "kontor")],
+        ),
+        (
+            "legacy-kontor-governed",
+            vec![("ASMA_ORCHESTRATION_SURFACE", "kontor-governed")],
+        ),
+        ("neutral", vec![("KONTOR_ORCHESTRATION_SURFACE", "kontor")]),
+        (
+            "project-derived",
+            vec![("EXM_ORCHESTRATION_SURFACE", "kontor")],
+        ),
+        ("seat-auth", vec![("KONTOR_AUTH", "1")]),
+    ] {
+        let fixture = Fixture::new(&["shared/one"]);
+        let server = RealmServer::start(projects_for(&fixture));
+        write_default_realm(&fixture, &server);
+        server.set_attest_response(200, refusal_body());
+        let module = fixture.module("shared/one");
+        feature(&module);
+        github_origin(&fixture, &module, "example/one");
+        staged(&module, "governed\n");
+        let output = commit_with_env(
+            &fixture,
+            &module,
+            &env,
+            &["-m", "feat: Governed refusal", "--push"],
+        );
+        let text = combined(&output);
+        assert_ne!(output.status.code(), Some(0), "{name}: {text}");
+        assert!(
+            text.contains("Push blocked by policy: Kontor refused"),
+            "{name}: {text}"
+        );
+        assert!(text.contains("binding_mismatch"), "{name}: {text}");
+        assert!(text.contains("att-ref"), "{name}: {text}");
+        assert!(
+            text.contains("Push stopped before writing to origin"),
+            "{name}: {text}"
+        );
+        assert!(text.contains("is kept locally"), "{name}: {text}");
+        assert!(text.contains("Next:"), "{name}: {text}");
+        assert!(!text.contains("Pushed:"), "{name}: {text}");
+        assert_eq!(server.attest_requests().len(), 1, "{name}");
+        assert_eq!(commit_message(&module), "feat: Governed refusal", "{name}");
+        assert!(
+            git_try(
+                &fixture.origin("shared/one"),
+                &[
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    "refs/heads/feat/EXM-30-attest"
+                ]
+            )
+            .status
+            .code()
+                != Some(0),
+            "{name}: push must not reach the remote"
+        );
+    }
+
+    // Outage responses fail closed where Kontor governs.
+    for (status, body) in [
+        (
+            503,
+            json!({"code": "unavailable", "message": "daemon busy"}),
+        ),
+        (500, json!({"code": "internal", "message": "boom"})),
+    ] {
+        let fixture = Fixture::new(&["shared/one"]);
+        let server = RealmServer::start(projects_for(&fixture));
+        write_default_realm(&fixture, &server);
+        server.set_attest_response(status, body);
+        let module = fixture.module("shared/one");
+        feature(&module);
+        github_origin(&fixture, &module, "example/one");
+        staged(&module, "outage\n");
+        let output = commit_with_env(
+            &fixture,
+            &module,
+            &[("ASMA_ORCHESTRATION_SURFACE", "kontor")],
+            &["-m", "feat: Governed outage", "--push"],
+        );
+        let text = combined(&output);
+        assert_ne!(output.status.code(), Some(0), "{status}: {text}");
+        assert!(text.contains("Kontor could not attest"), "{status}: {text}");
+        assert!(text.contains("is kept locally"), "{status}: {text}");
+        assert!(!text.contains("Pushed:"), "{status}: {text}");
+        assert_eq!(commit_message(&module), "feat: Governed outage");
+        assert!(
+            git_try(
+                &fixture.origin("shared/one"),
+                &[
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    "refs/heads/feat/EXM-30-attest"
+                ]
+            )
+            .status
+            .code()
+                != Some(0),
+            "outage must not push"
+        );
+    }
+}
+
+#[test]
+fn unknown_surface_value_stops_the_push() {
+    let fixture = Fixture::new(&["shared/one"]);
+    let server = RealmServer::start(projects_for(&fixture));
+    write_default_realm(&fixture, &server);
+    let module = fixture.module("shared/one");
+    feature(&module);
+    github_origin(&fixture, &module, "example/one");
+    staged(&module, "unknown surface\n");
+    let output = commit_with_env(
+        &fixture,
+        &module,
+        &[("ASMA_ORCHESTRATION_SURFACE", "bogus")],
+        &["-m", "feat: Unknown surface", "--push"],
+    );
+    let text = combined(&output);
+    assert_ne!(output.status.code(), Some(0), "{text}");
+    assert!(text.contains("unsupported orchestration surface"), "{text}");
+    assert!(!text.contains("Pushed:"), "{text}");
+    assert_eq!(server.attest_requests().len(), 0);
+    assert_eq!(commit_message(&module), "feat: Unknown surface");
+}
+
+#[test]
+fn non_governed_refusal_or_outage_warns_only_and_pushes() {
+    let refusal_cases: [(&str, &[(&str, &str)]); 2] = [
+        ("default-paseo", &[]),
+        ("explicit-paseo", &[("ASMA_ORCHESTRATION_SURFACE", "paseo")]),
+    ];
+    for (name, env) in refusal_cases {
+        let fixture = Fixture::new(&["shared/one"]);
+        let server = RealmServer::start(projects_for(&fixture));
+        write_default_realm(&fixture, &server);
+        server.set_attest_response(200, refusal_body());
+        let module = fixture.module("shared/one");
+        feature(&module);
+        github_origin(&fixture, &module, "example/one");
+        staged(&module, "warned\n");
+        let output = commit_with_env(
+            &fixture,
+            &module,
+            env,
+            &["-m", "feat: Warned refusal", "--push"],
+        );
+        let text = combined(&output);
+        assert_eq!(output.status.code(), Some(0), "{name}: {text}");
+        assert!(text.contains("would refuse"), "{name}: {text}");
+        assert!(text.contains("publishing anyway"), "{name}: {text}");
+        assert!(
+            text.contains("Refusal recorded as attestation att-ref"),
+            "{name}: {text}"
+        );
+        assert!(
+            text.contains("Pushed: origin -> refs/heads/feat/EXM-30-attest"),
+            "{name}: {text}"
+        );
+        assert_eq!(server.attest_requests().len(), 1, "{name}");
+        assert_eq!(
+            git(
+                &fixture.origin("shared/one"),
+                &["rev-parse", "refs/heads/feat/EXM-30-attest"]
+            ),
+            head(&module),
+            "{name}"
+        );
+    }
+
+    let fixture = Fixture::new(&["shared/one"]);
+    let server = RealmServer::start(projects_for(&fixture));
+    write_default_realm(&fixture, &server);
+    server.set_attest_response(
+        503,
+        json!({"code": "unavailable", "message": "daemon busy"}),
+    );
+    let module = fixture.module("shared/one");
+    feature(&module);
+    github_origin(&fixture, &module, "example/one");
+    staged(&module, "warned outage\n");
+    let output = commit(&fixture, &module, &["-m", "feat: Warned outage", "--push"]);
+    let text = combined(&output);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(text.contains("Kontor could not attest"), "{text}");
+    assert!(
+        text.contains("publishing on the local branch grammar"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Pushed: origin -> refs/heads/feat/EXM-30-attest"),
+        "{text}"
+    );
+    assert_eq!(server.attest_requests().len(), 1);
+    assert_eq!(
+        git(
+            &fixture.origin("shared/one"),
+            &["rev-parse", "refs/heads/feat/EXM-30-attest"]
+        ),
+        head(&module)
+    );
+}
+
+#[test]
+fn skips_attestation_for_non_github_missing_realm_and_without_attestation() {
+    // Non-GitHub remote with a realm configured.
+    let fixture = Fixture::new(&["shared/one"]);
+    let server = RealmServer::start(projects_for(&fixture));
+    write_default_realm(&fixture, &server);
+    let module = fixture.module("shared/one");
+    feature(&module);
+    staged(&module, "non github\n");
+    let output = commit(&fixture, &module, &["-m", "feat: Non GitHub", "--push"]);
+    let text = combined(&output);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(
+        text.contains("Remote of shared/one is not GitHub; no Kontor attestation"),
+        "{text}"
+    );
+    assert_eq!(server.attest_requests().len(), 0);
+    assert_eq!(server.project_requests(), 0);
+    assert_eq!(
+        git(
+            &fixture.origin("shared/one"),
+            &["rev-parse", "refs/heads/feat/EXM-30-attest"]
+        ),
+        head(&module)
+    );
+
+    // Another non-GitHub host is also skipped.
+    let fixture = Fixture::new(&["shared/one"]);
+    let server = RealmServer::start(projects_for(&fixture));
+    write_default_realm(&fixture, &server);
+    let module = fixture.module("shared/one");
+    feature(&module);
+    git(
+        &module,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://gitlab.example.invalid/example/one.git",
+        ],
+    );
+    git(
+        &module,
+        &[
+            "config",
+            "remote.origin.pushurl",
+            fixture.origin("shared/one").to_str().unwrap(),
+        ],
+    );
+    staged(&module, "gitlab\n");
+    let output = commit(&fixture, &module, &["-m", "feat: GitLab", "--push"]);
+    let text = combined(&output);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(text.contains("not GitHub; no Kontor attestation"), "{text}");
+    assert_eq!(server.attest_requests().len(), 0);
+
+    // No realm is configured at all.
+    let fixture = Fixture::new(&["shared/one"]);
+    let server = RealmServer::start(projects_for(&fixture));
+    let module = fixture.module("shared/one");
+    feature(&module);
+    github_origin(&fixture, &module, "example/one");
+    staged(&module, "no realm\n");
+    let output = commit(&fixture, &module, &["-m", "feat: No realm", "--push"]);
+    let text = combined(&output);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(
+        text.contains("No Kontor realm is configured on this machine"),
+        "{text}"
+    );
+    assert_eq!(server.attest_requests().len(), 0);
+    assert_eq!(server.project_requests(), 0);
+
+    // Explicit override.
+    let fixture = Fixture::new(&["shared/one"]);
+    let server = RealmServer::start(projects_for(&fixture));
+    write_default_realm(&fixture, &server);
+    let module = fixture.module("shared/one");
+    feature(&module);
+    github_origin(&fixture, &module, "example/one");
+    staged(&module, "without attestation\n");
+    let output = commit(
+        &fixture,
+        &module,
+        &[
+            "-m",
+            "feat: Without attestation",
+            "--push",
+            "--without-attestation",
+        ],
+    );
+    let text = combined(&output);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(
+        text.contains("without a Kontor attestation (--without-attestation)"),
+        "{text}"
+    );
+    assert_eq!(server.attest_requests().len(), 0);
+    assert_eq!(
+        git(
+            &fixture.origin("shared/one"),
+            &["rev-parse", "refs/heads/feat/EXM-30-attest"]
+        ),
+        head(&module)
+    );
+}
+
+#[test]
+fn protected_push_skips_attestation_and_records_policy_notice() {
+    let fixture = Fixture::new(&["shared/one"]);
+    let server = RealmServer::start(projects_for(&fixture));
+    write_default_realm(&fixture, &server);
+    server.set_attest_response(200, refusal_body());
+    let module = fixture.module("shared/one");
+    github_origin(&fixture, &module, "example/one");
+    staged(&module, "protected attestation skip\n");
+    let output = commit_with_env(
+        &fixture,
+        &module,
+        &[("ASMA_ORCHESTRATION_SURFACE", "kontor")],
+        &[
+            "-m",
+            "feat: Protected skip",
+            "--push",
+            "--allow-protected-push",
+        ],
+    );
+    let text = combined(&output);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert_eq!(server.attest_requests().len(), 0);
+    assert_eq!(server.project_requests(), 0);
+    assert!(commit_message(&module).contains("[ASMA-POLICY] --allow-protected-push"));
+    assert_eq!(
+        git(
+            &fixture.origin("shared/one"),
+            &["rev-parse", "refs/heads/master"]
+        ),
+        head(&module)
+    );
+}
+
+#[test]
+fn attests_before_each_push_target_and_second_refusal_stops_second_push() {
+    let fixture = Fixture::new(&["shared/one"]);
+    let server = RealmServer::start(projects_for(&fixture));
+    write_default_realm(&fixture, &server);
+    server.set_attest_response(
+        200,
+        json!({"accepted": true, "attestation_id": "att-origin", "reasons": []}),
+    );
+    server.set_attest_response(200, refusal_body());
+
+    let module = fixture.module("shared/one");
+    feature(&module);
+    github_origin(&fixture, &module, "example/one");
+    let backup = fixture.temp.path().join("backup.git");
+    fs::create_dir_all(&backup).unwrap();
+    git(&backup, &["init", "-q", "--bare", "-b", "master"]);
+    git(
+        &module,
+        &[
+            "remote",
+            "add",
+            "backup",
+            "https://github.com/example/backup.git",
+        ],
+    );
+    git(
+        &module,
+        &["config", "remote.backup.pushurl", backup.to_str().unwrap()],
+    );
+    staged(&module, "two attested targets\n");
+    let output = commit_with_env(
+        &fixture,
+        &module,
+        &[("ASMA_ORCHESTRATION_SURFACE", "kontor")],
+        &["-m", "feat: Two attested remotes", "--push"],
+    );
+    let text = combined(&output);
+    assert_ne!(output.status.code(), Some(0), "{text}");
+    assert!(
+        text.contains("Kontor attested 'feat/EXM-30-attest' (recorded att-origin)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Pushed: origin -> refs/heads/feat/EXM-30-attest"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Push target: backup -> refs/heads/feat/EXM-30-attest"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Push stopped before writing to backup"),
+        "{text}"
+    );
+    assert!(!text.contains("Pushed: backup"), "{text}");
+    let requests = server.attest_requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[0].body.as_ref().unwrap()["repository"],
+        "example/one"
+    );
+    assert_eq!(
+        requests[1].body.as_ref().unwrap()["repository"],
+        "example/backup"
+    );
+    let origin_branch = git(
+        &fixture.origin("shared/one"),
+        &["rev-parse", "refs/heads/feat/EXM-30-attest"],
+    );
+    assert_eq!(origin_branch, head(&module));
+    assert!(
+        git_try(
+            &backup,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "refs/heads/feat/EXM-30-attest"
+            ]
+        )
+        .status
+        .code()
+            != Some(0),
+        "the refused second target must not receive the push"
+    );
+}
+
+#[test]
+fn project_id_and_state_root_environment_overrides() {
+    let fixture = Fixture::new(&["shared/one"]);
+    let server = RealmServer::start(json!([
+        project_entry(OTHER_PROJECT_ID, &fixture.temp.path().join("other-root")),
+        project_entry(PROJECT_ID, &fixture.root),
+    ]));
+    // State root from the project-derived variable, with a project id override
+    // that differs from the root-matched project.
+    let realm_dir = fixture.temp.path().join("custom-realm");
+    write_realm_state(&realm_dir, &server.url);
+    let module = fixture.module("shared/one");
+    feature(&module);
+    github_origin(&fixture, &module, "example/one");
+    staged(&module, "env overrides\n");
+    let output = commit_with_env(
+        &fixture,
+        &module,
+        &[
+            ("EXM_STATE_ROOT", realm_dir.to_str().unwrap()),
+            ("KONTOR_PROJECT_ID", OTHER_PROJECT_ID),
+        ],
+        &["-m", "feat: Env override", "--push"],
+    );
+    let text = combined(&output);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert_eq!(server.project_requests(), 0);
+    let requests = server.attest_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].path,
+        format!("/v1/projects/{OTHER_PROJECT_ID}/publication:attest")
+    );
+}

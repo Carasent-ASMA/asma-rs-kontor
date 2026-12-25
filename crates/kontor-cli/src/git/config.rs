@@ -17,6 +17,8 @@ const ENTRY: &str = "orchestration/orchestration.yml";
 pub(crate) struct Settings {
     /// Workspace-root-relative repository list file.
     pub repository_catalog: String,
+    /// Confirmed tracker project key from `project.key` when present.
+    pub project_key: Option<String>,
     /// Display/scope alias derived from `project.resource_roots.modules` when set.
     pub root_alias: Option<String>,
     /// Fixed managed root prefix of `project.worktree_layout`.
@@ -95,6 +97,13 @@ fn base_settings(project: &serde_yaml_ng::Mapping) -> Result<Settings, String> {
             .to_owned(),
     };
 
+    let project_key = project
+        .get("key")
+        .and_then(Yaml::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+
     let base_branch = match project.get("forge") {
         None | Some(Yaml::Null) => None,
         Some(forge) => {
@@ -155,6 +164,7 @@ fn base_settings(project: &serde_yaml_ng::Mapping) -> Result<Settings, String> {
 
     Ok(Settings {
         repository_catalog,
+        project_key,
         root_alias,
         worktree_root: worktree_root.to_owned(),
         base_branch,

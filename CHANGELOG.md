@@ -69,6 +69,19 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `kontor git commit -m <message> [--push]` commits the chosen files in one
+  repository and can publish the branch to its own remote branch. It selects
+  the staged index by default, widens selection with `--include-unstaged` and
+  `--include-untracked`, applies `orchestration/tooling.yml` subject rules and
+  the existing body markers, preflights unfinished Git operations, conflicts,
+  detached HEAD, `index.lock` and push policy, and can attest a GitHub push
+  through Kontor. It supports `--repo`, `--config-dir`, `--project-root`,
+  `--dry-run`, `--verbose`, `--show-commands`, `--allow-protected-push` and
+  `--without-attestation`; failed commits restore the index, hooks run once in
+  a plain Git environment without Jira credentials, and interrupted pushes
+  keep the commit and check the remote before reporting. It is a local command
+  group with no daemon, and `project.cli.operations` may name `git-commit` to
+  delegate to it.
 - `kontor git status` shows the selected workspace's repository status as a tree
   or schema-v1 JSON, with `--full`, `--all`, `--json`, `--deep`, `--watch`,
   `--config-dir` and `--project-root`. It is a local command group with no

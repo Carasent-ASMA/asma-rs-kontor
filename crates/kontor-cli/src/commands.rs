@@ -170,6 +170,7 @@ fn git_group() -> Command {
                 .value_name("NAME")
                 .global(true)
                 .action(ArgAction::Set)
+                .allow_hyphen_values(true)
                 .help("Target repository, path or workspace root alias"),
         )
         .subcommand(
@@ -315,6 +316,101 @@ fn git_group() -> Command {
                                 .action(ArgAction::Set)
                                 .help("Workspace root; defaults to walking up to the repository catalog"),
                         ),
+                ),
+        )
+        .subcommand(
+            Command::new("commit")
+                .about("Commit chosen files in one repository and optionally push the branch.")
+                .arg(
+                    Arg::new("message")
+                        .short('m')
+                        .long("message")
+                        .value_name("MESSAGE")
+                        .action(ArgAction::Set)
+                        .allow_hyphen_values(true)
+                        .help("Commit message for the selected changes"),
+                )
+                .arg(
+                    Arg::new("include_unstaged")
+                        .long("include-unstaged")
+                        .action(ArgAction::SetTrue)
+                        .help("Also include changed tracked files that are not staged"),
+                )
+                .arg(
+                    Arg::new("include_untracked")
+                        .long("include-untracked")
+                        .action(ArgAction::SetTrue)
+                        .help("Also include non-ignored untracked files"),
+                )
+                .arg(
+                    Arg::new("push")
+                        .long("push")
+                        .action(ArgAction::SetTrue)
+                        .help("Publish the branch to its remote branch after committing"),
+                )
+                .arg(
+                    Arg::new("allow_protected_push")
+                        .long("allow-protected-push")
+                        .action(ArgAction::SetTrue)
+                        .help("Allow pushing a protected branch and append the policy notice"),
+                )
+                .arg(
+                    Arg::new("without_attestation")
+                        .long("without-attestation")
+                        .action(ArgAction::SetTrue)
+                        .help("Publish without a Kontor publication attestation"),
+                )
+                .arg(
+                    Arg::new("skip_jira_key")
+                        .long("skip-jira-key")
+                        .action(ArgAction::SetTrue)
+                        .help("Append --skip-jira-key to the commit message body"),
+                )
+                .arg(
+                    Arg::new("force_release")
+                        .long("force-release")
+                        .action(ArgAction::SetTrue)
+                        .help("Append --force-release to the commit message body"),
+                )
+                .arg(
+                    Arg::new("skip_build")
+                        .long("skip-build")
+                        .action(ArgAction::SetTrue)
+                        .help("Append [skip build] to the commit message body"),
+                )
+                .arg(
+                    Arg::new("dry_run")
+                        .long("dry-run")
+                        .action(ArgAction::SetTrue)
+                        .help("Run every preflight and show planned commands without changing anything"),
+                )
+                .arg(
+                    Arg::new("verbose")
+                        .long("verbose")
+                        .action(ArgAction::SetTrue)
+                        .help("Show the underlying Git commands and output"),
+                )
+                .arg(
+                    Arg::new("show_commands")
+                        .long("show-commands")
+                        .action(ArgAction::SetTrue)
+                        .help("Show planned Git commands without full Git output"),
+                )
+                .arg(
+                    Arg::new("config_dir")
+                        .long("config-dir")
+                        .value_name("PATH")
+                        .action(ArgAction::Set)
+                        .allow_hyphen_values(true)
+                        .help("Selected project config folder; overrides KONTOR_CONFIG_DIR"),
+                )
+                .arg(
+                    Arg::new("project_root")
+                        .long("project-root")
+                        .value_name("PATH")
+                        .action(ArgAction::Set)
+                        .allow_hyphen_values(true)
+                        .help("Workspace root; defaults to walking up to the repository catalog"),
                 ),
         )
         .subcommand(
