@@ -58,6 +58,12 @@ describe("DenseSessionRow", () => {
     expect(look({ focused: true })).toMatchObject({ borderColor: "#111" });
   });
 
+  it("keeps 4px above and below its content, and draws the groups' separator only when another session follows", () => {
+    const style = (separated?: boolean) => { harness.fresh(); return elements(harness.current.render(() => DenseSessionRow({ entry: sessionEntry("agent-a"), colors: { ...(COLORS as object), border: "#ccc" } as never, clock: { now: NOW, zone: "UTC" }, opened: null, separated, onPress() {} })))[0]!.props.style; };
+    expect(style()).toMatchObject({ paddingVertical: 4 }); expect(style()).not.toHaveProperty("borderBottomWidth");
+    expect(style(true)).toMatchObject({ paddingVertical: 4, borderBottomWidth: 1, borderColor: "#ccc" });
+  });
+
   it.each([["select", "checkbox"], ["pick", "radio"]] as const)("toggles once from the body in %s mode, with its %s inside the body", (kind, role) => {
     const { tree, body, onPress } = row({ kind, selected: false });
     expect(body.props.role).toBe(role);

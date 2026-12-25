@@ -615,31 +615,54 @@ def execute(plan: Plan, approval: str) -> dict:
 
 
 def _reason(error: BaseException) -> str:
-    """Only this package's own messages are known to hold no private text.
-
-    The two that name a path come from a followed repository, which `prepare` refuses.
-    """
+    """Return a short refusal reason without host values, paths or secrets."""
     if isinstance(error, (ApplyError, direct.DirectRouteError, tracking.SelectionError,
                           guidance.GuidanceError)):
         return str(error)
+    if isinstance(error, ValueError):
+        text = str(error)
+        if text and len(text) <= 300 and "\n" not in text and "\r" not in text:
+            return text
+        return "The operation was refused."
+    if isinstance(error, OSError):
+        return error.strerror or "The operating system refused the operation."
+    if isinstance(error, sqlite3.Error):
+        return "The local record could not be read or written."
+    if isinstance(error, direct.yaml.YAMLError):
+        return "Invalid YAML configuration."
     if isinstance(error, KeyboardInterrupt):
         return "Stopped."
     return f"Unexpected {type(error).__name__}."
 
 
-def observer(project: Project) -> watcher.Watcher | None:
-    """The watcher that the project names, or none."""
-    settings = project.config / "orchestration/tooling.yml"
-    if not settings.exists():
+def watcher_setting(folder: Path) -> tuple[str | None, str | None] | None:
+    """Read direct_delivery.watcher from the project's orchestration/tooling.yml."""
+    settings = folder / "orchestration/tooling.yml"
+    try:
+        data = _regular(settings)
+    except FileNotFoundError:
         return None
-    named = direct._mapping(_yaml(_regular(settings)).get("direct_delivery", {})).get("watcher")
+    named = direct._mapping(_yaml(data).get("direct_delivery", {})).get("watcher")
     if named is None:
         return None
     named = direct._mapping(named)
+    label = named.get("label")
+    return (
+        guidance._text(label) if label is not None else None,
+        guidance._text(named.get("schema", watcher._SCHEMA)),
+    )
+
+
+def observer(project: Project) -> watcher.Watcher | None:
+    """The watcher that the project setting names, or none."""
+    setting = watcher_setting(project.config)
+    if setting is None:
+        return None
+    label, schema = setting
     return watcher.Watcher(
         project,
-        watcher.LaunchAgent(guidance._text(named.get("label")), config=project.config),
-        schema=guidance._text(named.get("schema", watcher._SCHEMA)),
+        watcher.LaunchAgent(guidance._text(label), config=project.config),
+        schema=schema,
     )
 
 

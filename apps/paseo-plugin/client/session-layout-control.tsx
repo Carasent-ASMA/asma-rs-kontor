@@ -7,16 +7,16 @@ import { nativeFocus, outlineFrame, primaryInk } from "./session-status-ink";
 import type { SessionLayout } from "./session-view-store";
 
 const HELP = {
-  flat: "Tree view. Show sessions in groups, such as desks and workstreams, instead of one plain list.",
-  grouped: "Tree view is on. Press to show sessions in one plain list again.",
+  flat: "Grouped view. Show sessions in groups, such as desks and workstreams, instead of one plain list.",
+  grouped: "Grouped view is on. Press to show sessions in one plain list again.",
 };
 
 /** The native note's width, and how long it stays unless a second tap closes it. */
 const NOTE_WIDTH = 240, NOTE_MS = 4000;
 
 /**
- * The one tree view toggle beside Search: off is the plain list, on is the tree. `disabled` says why a view has no tree:
- * the button keeps its help, which gives that reason, but changes nothing. The group carries the web's disabled state,
+ * The one Grouped view toggle beside Search: off is the plain list, on is the groups. `disabled` says why it cannot be
+ * changed: the button keeps its help, which gives that reason, but changes nothing. The group carries the web's disabled state,
  * since React Native Web's Pressable drops it unless pressing is off, and that would also end hover and hold help.
  * A press on the disabled toggle shows the reason: in the shared help on the web, in the toggle's own note on native.
  */
@@ -36,7 +36,7 @@ export function SessionLayoutControl({ value, colors, onChange, disabled }: {
   };
   const help = useActionHelp(native && disabled ? "" : disabled ?? HELP[value], button);
   return <View testID="sessions-layout" role="group" accessibilityLabel="Session layout" aria-disabled={disabled ? true : undefined} style={{ flexShrink: 0 }}>
-    <Pressable {...help.bindings} testID="sessions-tree-view" accessibilityRole="button" accessibilityLabel="Tree view"
+    <Pressable {...help.bindings} testID="sessions-tree-view" accessibilityRole="button" accessibilityLabel="Grouped view"
       accessibilityHint={disabled ?? HELP[value]} accessibilityState={{ selected: on, ...(disabled ? { disabled: true } : {}) }} aria-pressed={on}
       onPress={(event) => { if (disabled) { explain(event); return; } help.dismiss(); onChange(on ? "flat" : "grouped"); }}
       style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => ({ minHeight: CONTROL_HEIGHT, minWidth: CONTROL_HEIGHT, ...outlineFrame(colors, on, 8, 6),

@@ -86,7 +86,7 @@ export function OrganizationSettingsPage({ lookup, initialOffset, onScroll, stat
       {draft && values ? <>
         <Copy colors={colors}>Editing revision {draft.revision}{state.status === "ready" && state.revision !== draft.revision ? " · newer saved values exist; this draft must be reviewed" : ""}</Copy>
         <Copy colors={colors} muted small>Layout</Copy>
-        <View style={{ flexDirection: "row", flexWrap: "wrap" }}>{(["grouped", "flat"] as const).map((layout) => <Action key={layout} colors={colors} label={layout === "flat" ? "Plain list" : "Tree view"} selected={presentation?.layout === layout} onPress={() => update({ layout, grouping: presentation?.grouping ?? "hierarchy" })} />)}</View>
+        <View style={{ flexDirection: "row", flexWrap: "wrap" }}>{(["grouped", "flat"] as const).map((layout) => <Action key={layout} colors={colors} label={layout === "flat" ? "Plain list" : "Grouped view"} selected={presentation?.layout === layout} onPress={() => update({ layout, grouping: presentation?.grouping ?? "hierarchy" })} />)}</View>
         {presentation?.layout === "grouped" ? <>
           <Copy colors={colors} muted small>Group by</Copy>
           <View style={{ flexDirection: "row", flexWrap: "wrap" }}>{(["hierarchy", "role"] as const).map((grouping) => <Action key={grouping} colors={colors} label={grouping === "role" ? "Role" : "Desks & workstreams"} selected={presentation.grouping === grouping} onPress={() => update({ grouping })} />)}</View>

@@ -19,6 +19,7 @@ from . import direct, guidance
 # Only the issuing watcher can observe a fresh provider for this long.
 SWITCH_WAIT = 30
 FOREGROUND_RECHECK = 10
+QUIET = 60_000
 
 
 class DestinationUnavailable(ValueError):
@@ -525,6 +526,15 @@ try {
         "following","closed","pool"].some(k=>Object.hasOwn(operation,k))))) throw Error();
 
   const isInput=e=>e.item.type==="user_message" || e.item.type==="parent_input";
+  // Paseo can save rows that finished before a failure after its error row.
+  const cause=rows=>{
+    const at=rows.findLastIndex(e=>e.item.type==="assistant_message" &&
+      typeof e.item.text==="string" && e.item.text.startsWith("[System Error] "));
+    return at>rows.findLastIndex(isInput) && rows.slice(at+1).every(({item:i,turnId})=>turnId==null &&
+      (i.type==="reasoning" || (i.type==="compaction" && i.status==="completed") ||
+       (i.type==="tool_call" && ["completed","failed"].includes(i.status) && !i.callId?.startsWith("paseo-"))))
+      ? rows[at] : rows.at(-1);
+  };
   const parent=operation?.parentInput;
   function checkParent(a) {
     if (parent && (!parent.owner || a?.labels?.["paseo.parent-agent-id"]!==parent.owner ||
@@ -539,9 +549,30 @@ try {
     if (!parent) return page;
     checkParent(page.agent);
     if (reuse || operation.step==="review" || operation.reviewId!==undefined) throw Error();
+    let raw=page.entries;
+    const seen=new Map(), kept=[];
+    const isErrorItem=i=>i.type==="assistant_message" && typeof i.text==="string" &&
+      i.text.startsWith("[System Error] ");
+    for (const e of raw) {
+      const i=e.item, call=typeof i.callId==="string"?i.callId:"";
+      if (call.startsWith("paseo-agent-message:")) {
+        const content=pluginHash([i.agentMessage??null,i.text??null,i.name??null]);
+        if (seen.has(call) && seen.get(call)===content) continue;
+        seen.set(call,content);
+      }
+      if (kept.length && isErrorItem(i) && isErrorItem(kept.at(-1).item) &&
+          i.text===kept.at(-1).item.text) continue;
+      kept.push(e);
+    }
+    raw=kept;
+    const start=raw.findIndex(e=>
+      e.item?.callId==="paseo-agent-message:"+parent.probe ||
+      (isInput(e) && e.item?.messageId===parent.probe));
+    if (start<0) throw Error();
+    if (start>0) raw=raw.slice(start);
     // Keep native turn and source ranges. A peer has no clientMessageId and
     // cannot establish a committed reply just by delivering a message.
-    const entries=page.entries.map(e=>{
+    const entries=raw.map(e=>{
       const i=e.item, m=i.agentMessage;
       if (m===undefined && i.name!=="agent_message" &&
           !i.callId?.startsWith("paseo-agent-message:")) return e;
@@ -550,13 +581,14 @@ try {
           i.status!=="completed" || i.error!=null || m?.event!=="message" ||
           m.sender?.id!==parent.owner || m.sender.serverId!=null ||
           typeof m.text!=="string" || !m.text.trim()) throw Error();
-      const mapped={...e,item:{type:"parent_input",messageId:match[1],text:m.text} };
-      return ["plan","switch","proof"].includes(operation?.step) ? {...mapped,originalItem:i} : mapped;
+      return {...e,item:{type:"parent_input",messageId:match[1],text:m.text} };
     });
     const [probe,work]=entries.filter(isInput);
     if (probe?.item.type!=="parent_input" || probe.item.messageId!==parent.probe ||
         (work && (work.item.type!=="parent_input" || work.item.messageId!==parent.id))) throw Error();
-    return {...page,entries};
+    return {...page,entries,hasOlder:false,
+      window:{...page.window,minSeq:entries[0].seqStart},
+      source:page.entries,sourceHasOlder:page.hasOlder};
   }
 
   function sameSeat(a,agent,sid,settled) {
@@ -689,14 +721,20 @@ try {
         agent.cwd!==operation.cwd || agent.title!==operation.title) throw Error();
     const boundary = proof ? page.entries.findIndex(e=>e.seqStart===page.activeSegmentStartSeq) : page.entries.length;
     const history=page.entries.slice(0,boundary);
-    const cause=history.at(operation.pool ? -2 : -1)?.item;
+    const source_=(operation.pool ? history.at(-2) : cause(history))?.item;
     if (boundary<=0 || history.at(-1).seqEnd!==operation.seq ||
         history.findLast(isInput)?.item.messageId!==operation.priorInput ||
-        cause?.type!=="assistant_message" || hash(cause.text)!==operation.last ||
+        source_?.type!=="assistant_message" || hash(source_.text)!==operation.last ||
         (operation.pool && pluginHash(history.at(-1).item)!==operation.pool)) throw Error();
-    const handoff=history.map(e=>({...e,item:e.originalItem??e.item}));
-    const context=buildProviderSwitchHandoff({rows:handoff,hasOlder:false,
-      fromProvider:source.provider,toProvider:target.provider,agentTitle:agent.title,cwd:agent.cwd});
+    const uncut=page.source ?? page.entries;
+    const handoff=proof
+      ? uncut.filter(e=>e.seqStart<page.activeSegmentStartSeq)
+      : uncut;
+    const context=buildProviderSwitchHandoff({
+      rows:handoff,
+      hasOlder:page.source ? page.sourceHasOlder : page.hasOlder,
+      fromProvider:source.provider,toProvider:target.provider,
+      agentTitle:agent.title,cwd:agent.cwd});
     if (!context.attachment || !context.summary.includedItems) throw Error();
     const composed=renderProviderPromptText(prependHandoffAttachment(text,context.attachment));
     const blocks=[context.attachment.text,text];
@@ -849,6 +887,95 @@ try {
           fs.writeSync(gate,"="+pluginHash(ack));
       }
     }
+  } else if (operation?.step==="ready") {
+    const fs=await import("node:fs");
+    function gate(signal) {
+      const response=Buffer.alloc(1);
+      if (fs.writeSync(operation.gate,signal)!==1 ||
+          fs.readSync(operation.gate,response)!==1 || response.toString()!=="!") throw Error();
+    }
+    const {owner, titleHash, labels, text, messageId, source, workspace, cwd} = operation;
+    const named=s=>typeof s==="string" && !!s.trim();
+    const settled=a=>a?.status==="idle" || a?.status==="closed";
+    const matches=(a,usable=true)=>named(id) && a?.id===id && !a.archivedAt && !a.internal &&
+      settled(a) && (!usable || (!a.lastError && !a.providerUnavailable)) &&
+      !a.activeTurn && !a.nextTurnPending && a.waitingOn===0 &&
+      Array.isArray(a.pendingPermissions) && a.pendingPermissions.length===0 &&
+      (a.backgroundWork?.runningCount ?? a.backgroundWork?.count ?? 0)===0 &&
+      named(a.provider) && named(a.model) && a.provider===source.provider &&
+      a.model===source.model && a.currentModeId===source.mode &&
+      (a.effectiveThinkingOptionId??a.thinkingOptionId??null)===source.effort &&
+      a.workspaceId===workspace && a.cwd===cwd &&
+      (a.parentAgentId==null || a.parentAgentId===owner) &&
+      a.persistence?.provider===a.provider && a.persistence?.sessionId===a.runtimeInfo?.sessionId &&
+      named(a.runtimeInfo?.sessionId) && a.runtimeInfo?.provider===a.provider &&
+      a.runtimeInfo?.model===a.model &&
+      Object.entries(labels).every(([k,v])=>a.labels?.[k]===v) &&
+      process.env.PASEO_AGENT_ID===owner;
+    async function inspectReady() {
+      if (!named(id) || !named(owner) || !named(text) || !named(titleHash) ||
+          !/^[a-f0-9]{64}$/.test(titleHash) || !labels || typeof labels!=="object" ||
+          Array.isArray(labels) || !Object.values(labels).every(named) ||
+          !named(messageId) ||
+          !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(messageId) ||
+          !source || !Number.isFinite(operation.expiry) ||
+          typeof client.sendAgentMessage!=="function") return null;
+      const page=await client.fetchAgentTimeline(id,{direction:"tail",limit:1000,
+        projection:"projected",timeout:5000});
+      const seat=(await client.fetchAgent({agentId:id,timeout:5000}))?.agent;
+      const now=await readDaemonInstance(home);
+      if (!now || !isSameDaemonInstance(instance,now) || page.agentId!==id ||
+          page.projection!=="projected" || page.direction!=="tail" || page.error!==null ||
+          [page.gap,page.reset,page.staleCursor,page.hasNewer].some(v=>v!==false) ||
+          !Array.isArray(page.retirements) || page.retirements.length ||
+          !Array.isArray(page.entries)) return null;
+      if (hash(seat?.title??"")!==titleHash || hash(page.agent?.title??"")!==titleHash ||
+          seat?.updatedAt!==page.agent?.updatedAt || seat?.status!==page.agent?.status ||
+          (seat?.attentionReason??null)!==(page.agent?.attentionReason??null) ||
+          seat?.labels?.["paseo.parent-agent-id"]!==owner ||
+          (Object.hasOwn(seat?.labels??{},"paseo.parent-server-id") &&
+           seat.labels["paseo.parent-server-id"]!==instance.serverId)) return null;
+      const usable=matches(seat) && matches(page.agent);
+      const blocked=matches(seat,false) && matches(page.agent,false) &&
+        (!!seat?.lastError || !!seat?.providerUnavailable) &&
+        (!!page.agent?.lastError || !!page.agent?.providerUnavailable);
+      if (!usable && !blocked) return null;
+      if (typeof page.hasOlder!=="boolean") return null;
+      if (page.entries.length) {
+        if (!page.window || !Number.isSafeInteger(page.window.minSeq) ||
+            page.window.minSeq>page.entries[0].seqStart ||
+            (!page.hasOlder && page.window.minSeq!==page.entries[0].seqStart) ||
+            page.window.maxSeq!==page.entries.at(-1).seqEnd ||
+            page.window.nextSeq!==page.window.maxSeq+1) return null;
+      } else if (page.hasOlder || !page.window || page.window.minSeq!==0 ||
+                 page.window.maxSeq!==0 || page.window.nextSeq!==1) return null;
+      const inbox=await client.listAgentQueue(id,{timeout:5000});
+      if (!inbox || inbox.held!==false || !Array.isArray(inbox.items) || inbox.items.length)
+        return null;
+      if (blocked) return "unusable";
+      return pluginHash([instance.serverId,page.epoch,page.activeSegmentStartSeq,page.window,
+        seat,page.entries,inbox]);
+    }
+    const initial=await inspectReady().catch(()=>null);
+    if (initial==="unusable") {
+      fs.writeSync(operation.gate,"U");
+      throw Error();
+    }
+    if (!initial) throw Error();
+    gate("?");
+    let ready=false;
+    try {
+      const fresh=await inspectReady();
+      ready=fresh===initial;
+    } catch {}
+    if (ready) gate("+");
+    if (!ready || Date.now()>=operation.expiry) {
+      fs.writeSync(operation.gate,"-");
+      throw Error();
+    }
+    const sourceAgentId=process.env.PASEO_AGENT_ID?.trim() || undefined;
+    await client.sendAgentMessage(id,text,{messageId,activeTurnBehavior:"queue",sourceAgentId});
+    console.log(JSON.stringify({messageId}));
   } else if (operation?.step==="terminal") {
     // A bounded foreground wait. The stream carries the outcome. A second
     // read must find its newly saved metrics on the exact assistant row.
@@ -1143,8 +1270,7 @@ try {
       boundary.item.messageId!==following[0] || hash(boundary.item.text)!==following[1])) throw Error();
   const interval = boundary ? history.slice(0,history.indexOf(boundary)) : history;
   const tail = interval.at(-1);
-  const reply = inspectPool ? history.at(-2) : tail;
-  const last = reply?.item;
+  const reply = inspectPool ? history.at(-2) : cause(interval);
   const accepted = interval.findLast(isInput);
   const input = accepted?.item;
   const agent = (await client.fetchAgent({agentId:id,timeout:5000}))?.agent;
@@ -1152,6 +1278,28 @@ try {
   const queue = await client.listAgentQueue(id,{timeout:5000});
   const now = await readDaemonInstance(home);
   const sid = agent?.runtimeInfo?.sessionId;
+  // OpenCode can end one turn twice: failed, then succeeded without any work.
+  // Paseo reads the second end and shows no error. Only this exact pair counts.
+  let cut;
+  const turnId=accepted?.turnId;
+  const turnStart=typeof turnId==="string" && turnId.trim()
+    ? history.find(e=>e.turnId===turnId) : undefined;
+  const turnStartTime=turnStart ? Date.parse(turnStart.timestamp) : NaN;
+  if (operation?.step!=="reply" && agent?.provider==="opencode" && agent.status==="idle" &&
+      !agent.lastError && (tail===accepted ||
+        (tail?.item.type==="tool_call" && ["completed","failed"].includes(tail.item.status))) &&
+      /^ses_[A-Za-z0-9]{10,64}$/.test(sid)) {
+    const newest=(await openCodeRead("GET","/api/session/"+sid+"/message?limit=2&order=desc")).data;
+    const [end,failed]=Array.isArray(newest)?newest:[];
+    if (end?.type==="idle" && end.outcome==="succeeded" && !end.error &&
+        failed?.type==="idle" && failed.outcome==="failed" &&
+        failed.error?.message==="The operation timed out." &&
+        Number.isFinite(turnStartTime) &&
+        Number.isFinite(failed.time?.created) && Number.isFinite(end.time?.created) &&
+        failed.time.created>turnStartTime && end.time.created>turnStartTime)
+      cut={type:"assistant_message",text:"[System Error] The operation timed out."};
+  }
+  const last = cut ?? reply?.item;
   if (!now || !isSameDaemonInstance(instance,now) || page.error || page.reset || page.gap ||
       page.staleCursor || page.agentId!==id ||
       (operation?.step==="reply" ? page.hasNewer!==(prefix || later) : page.hasNewer) ||
@@ -1170,7 +1318,11 @@ try {
     last:hash(last.text),input:input.messageId,seq:tail.seqEnd,
     started:typeof accepted.turnId==="string" && !!accepted.turnId.trim() &&
             (!tail.turnId || tail.turnId===accepted.turnId),
-    error:agent.lastError?hash(agent.lastError):null
+    error:agent.lastError?hash(agent.lastError):null,
+    // Paseo's own restart message has no client ID. A person's or peer's message has one.
+    own:interval.filter(e=>e.item.type==="user_message" && e.item.clientMessageId===undefined &&
+      !e.rejected && !e.item.images?.length).map(e=>e.item.messageId),
+    quiet:Date.now()-Math.max(...interval.map(e=>Date.parse(e.timestamp)))
   };
   if (operation?.step==="reply") {
     // The logs CLI omits native provider, turn and sequence provenance.
@@ -1385,16 +1537,18 @@ try {
         evidence.model!==source.model || evidence.mode!==source.mode ||
         evidence.effort!==source.effort || !Number.isSafeInteger(seq)) throw Error();
     const entries=page.entries, prior=entries.findIndex(e=>e.seqEnd===seq);
-    const earlier=entries.slice(0,prior+1).findLast(isInput);
+    const earlier=entries.slice(0,prior+1).findLast(isInput),
+      ended=operation.silent ? entries[prior] : cause(entries.slice(0,prior+1));
     // A projected tool can span a concurrent tool's start. Only the
     // causal input and reply boundaries must be strictly ordered.
     const valid=e=>e && !e.rejected && Number.isSafeInteger(e.seqStart) &&
       Number.isSafeInteger(e.seqEnd) && e.seqStart<=e.seqEnd;
-    if (![earlier,entries[prior],accepted,tail].every(valid) ||
-        earlier.seqEnd>=entries[prior].seqStart || entries[prior].item.type!=="assistant_message" ||
-        hash(entries[prior].item.text)!==operation.last || typeof earlier?.turnId!=="string" ||
-        !earlier.turnId.trim() || entries[prior].provider!==agent.provider ||
-        (entries[prior].turnId!==earlier.turnId && (entries[prior].turnId!=null || operation.error===null)) ||
+    if (![earlier,entries[prior],ended,accepted,tail].every(valid) ||
+        (operation.silent ? ended!==earlier && ended.item.type!=="tool_call" :
+          earlier.seqEnd>=ended.seqStart || ended.item.type!=="assistant_message" ||
+          hash(ended.item.text)!==operation.last) || typeof earlier?.turnId!=="string" ||
+        !earlier.turnId.trim() || ended.provider!==agent.provider ||
+        (ended.turnId!==earlier.turnId && (ended.turnId!=null || operation.error===null)) ||
         tail.provider!==agent.provider ||
         earlier.item.messageId!==priorInput || earlier.provider!==agent.provider ||
         earlier.item.messageId===messageId) throw Error();
@@ -1410,7 +1564,8 @@ try {
           resumed.turnId===earlier.turnId || resumed.seqStart<=seq ||
           resumed.seqEnd>=tail.seqStart ||
           entries.filter(e=>isInput(e) && e.item.messageId===messageId).length!==1 ||
-          later.some(e=>e.item.type!=="parent_input" || peer(e)) ||
+          later.some(e=>peer(e) || (e.item.type!=="parent_input" &&
+            !(operation.paseo && e.item.text===operation.paseo && evidence.own.includes(e.item.messageId)))) ||
           entries.slice(prior+1).some(e=>peer(e) ||
             (e!==resumed && e.item.messageId===messageId)) ||
           (!later.length && tail.turnId!==resumed.turnId &&
@@ -1419,6 +1574,7 @@ try {
       evidence.admission={first:resumed.seqStart,turn:hash(resumed.turnId),session:evidence.session};
     } else {
       if (earlier!==accepted || entries[prior]!==tail || evidence.error!==operation.error ||
+          !!operation.silent!==!!cut || evidence.last!==operation.last ||
           evidence.status!==(operation.error===null?"idle":"error") ||
           !Number.isFinite(operation.expiry) || Date.now()>=operation.expiry ||
           typeof client.sendAgentMessage!=="function") throw Error();
@@ -1543,6 +1699,8 @@ def _issue(cli, command, operation, reserve):
                 signal = control.recv(1)
                 if notice and signal == b"L":
                     return {"window_exceeded": True}
+                if operation["step"] == "ready" and signal == b"U":
+                    return {"unusable": True}
                 if signal != b"?":
                     raise ValueError("Native continuation unavailable.")
                 confirm = reserve()
@@ -1701,6 +1859,79 @@ def _strip_code(text: str) -> str:
     return re.sub(r"\n\ncode: [^\n]+$", "", text)
 
 
+# The error OpenCode recorded for a cut-off turn that Paseo shows as finished.
+CUT_OFF = dict(type="assistant_message", text="[System Error] The operation timed out.")
+
+
+def closing(status: str, rows: list[dict], provider: str | None) -> dict:
+    """The last row, or the hidden timeout. Only the bridge can prove the timeout."""
+    last = rows[-1]
+    # Rows 0 to 2 are the readiness check, its answer and the order itself.
+    if provider == "opencode" and status == "idle" and len(rows) > 3 and (
+        last.get("type") in ("user_message", "parent_input")
+        or last.get("type") == "tool_call" and last.get("status") in ("completed", "failed")
+    ):
+        return CUT_OFF
+    return last
+
+
+def _is_error(row: dict) -> bool:
+    text = row.get("text")
+    return (row.get("type") == "assistant_message" and isinstance(text, str)
+            and text.startswith("[System Error] "))
+
+
+def _finished(row: dict) -> bool:
+    if row.get("type") == "reasoning":
+        return True
+    if row.get("type") == "compaction":
+        return row.get("status") == "completed"
+    if row.get("type") == "tool_call":
+        return (row.get("status") in ("completed", "failed")
+                and not str(row.get("callId", "")).startswith("paseo-"))
+    return False
+
+
+def _input(row: dict) -> bool:
+    return (row.get("type") in ("user_message", "parent_input")
+            or str(row.get("callId", "")).startswith("paseo-agent-message:"))
+
+
+def settle(rows: list[dict]) -> list[dict]:
+    """Paseo can save rows that finished before a failure after its error row."""
+    kept, seen = [], {}
+    for row in rows:
+        call = str(row.get("callId", ""))
+        if call.startswith("paseo-agent-message:"):
+            content = (row.get("agentMessage"), row.get("text"), row.get("name"))
+            if call in seen and seen[call] == content:
+                continue
+            seen[call] = content
+        if kept and _is_error(row) and _is_error(kept[-1]) and row.get("text") == kept[-1].get("text"):
+            continue
+        kept.append(row)
+    result = []
+    index = 0
+    while index < len(kept):
+        row = kept[index]
+        if _is_error(row):
+            end = index + 1
+            while end < len(kept) and not _input(kept[end]) and _finished(kept[end]):
+                end += 1
+            if end > index + 1 and (
+                end == len(kept)
+                or _input(kept[end])
+                or kept[end].get("type") == "provider_switch"
+            ):
+                result.extend(kept[index + 1:end])
+                result.append(row)
+                index = end
+                continue
+        result.append(row)
+        index += 1
+    return result
+
+
 def error_text(text: str) -> str:
     """Paseo's stored error without the system prefix or transport code line."""
     return _strip_code(text.removeprefix("[System Error] "))
@@ -1722,8 +1953,25 @@ def transport_error(error: str, provider: str | None = None) -> bool:
     )
 
 
+def resume_prompt() -> str | None:
+    """The exact text Paseo sends to a chat that its own restart interrupted."""
+    path = Path(os.environ.get("PASEO_HOME") or Path.home() / ".paseo") / "config.json"
+    try:
+        agents = json.loads(path.read_text(encoding="utf-8")).get("agents") or {}
+    except (OSError, ValueError, AttributeError, TypeError):
+        return None
+    if not isinstance(agents, dict):
+        return None
+    text = agents.get("resumePrompt", "Resume working.")
+    return text if isinstance(text, str) and text.strip() else None
+
+
+def own_input(row: dict) -> bool:
+    return row.get("type") == "user_message" and row.get("text") == resume_prompt()
+
+
 def session(
-    place: dict, attempt: dict, status: str, last: dict, input_id: str, pool=None
+    place: dict, attempt: dict, status: str, last: dict, input_id: str, pool=None, own=()
 ) -> tuple[str, int]:
     if pool is None:
         evidence = _native(attempt)
@@ -1731,9 +1979,11 @@ def session(
         evidence = _native(attempt, dict(step="pool", pool=pool, priorInput=input_id))
         guidance._sha(evidence.get("pool"))
     expected_error = None
+    connection_error = False
     if status == "error":
         error = error_text(guidance._text(last.get("text")))
         expected_error = hashlib.sha256(error.encode()).hexdigest()
+        connection_error = transport_error(error, attempt.get("provider"))
     if (
         evidence.get("status") != status
         or evidence.get("last")
@@ -1746,6 +1996,18 @@ def session(
         or any(evidence.get(k) != attempt[k] for k in ("provider", "model", "mode", "effort"))
     ):
         raise ValueError("Native turn evidence changed.")
+    own = tuple(own)
+    reported = evidence.get("own")
+    if own and (
+        not isinstance(reported, list)
+        or not all(isinstance(item, str) and item for item in own)
+        or not set(own) <= set(reported)
+    ):
+        raise ValueError("Native turn evidence changed.")
+    if connection_error or last is CUT_OFF:
+        quiet = evidence.get("quiet")
+        if type(quiet) not in (int, float) or quiet < QUIET:
+            raise ValueError("Late rows can still arrive.")
     return guidance._sha(evidence.get("session")), evidence["seq"]
 
 
@@ -2044,9 +2306,11 @@ def trigger(
     repairs = not pool and status == "idle" and checkpoint(fields, rows[-1])
     passes: dict[str, int] = {}
     calls = set()
-    later_success = False
+    later_success = went_on = False
     for row in reversed(rows):
-        if row.get("type") == "assistant_message":
+        if row.get("type") == "assistant_message" or (
+            row.get("type") == "compaction" and row.get("status") == "completed"
+        ):
             continue
         call = row.get("callId")
         if (
@@ -2063,6 +2327,7 @@ def trigger(
             continue
         check = _assertion_check(row, cwd) if repairs else None
         if row.get("status") == "completed" and not row.get("error"):
+            went_on = True
             detail = row.get("detail")
             if repairs and row.get("name") == "shell" and isinstance(detail, dict):
                 if "exitCode" in detail:
@@ -2074,7 +2339,11 @@ def trigger(
                 passes[check] = passes.get(check, 0) + 1
         elif check and passes.get(check):
             passes[check] -= 1
-        elif transport and row.get("status") == "failed" and not _tool_refused(row, provider):
+        elif transport and row.get("status") == "failed" and (
+            not _tool_refused(row, provider)
+            or (provider == "opencode" and went_on and isinstance(row.get("error"), dict)
+                and row["error"].get("type") == "permission.rejected")
+        ):
             continue
         elif not _failed_read(row) and not (
             repairs and later_success and _missing_shell_read(row, cwd)
@@ -2143,11 +2412,13 @@ def native_resume(attempt, place, title, record, *, reserve=None):
         {"message_id": attempt["accepted_id"]}, record["nonce"], lead_follow=lead_follow
     )
     message_id = resume["id"]
+    silent = resume.get("silent") is True
     if (
         not isinstance(message_id, str)
         or str(uuid.UUID(message_id, version=4)) != message_id
         or hashlib.sha256(message.encode()).hexdigest() != record["prompt_hash"]
-        or (resume["error"] is None) != (record["reason"] == "checkpoint")
+        or (silent and record["reason"] != "transport")
+        or (resume["error"] is None) != (record["reason"] == "checkpoint" or silent)
     ):
         raise ValueError("Changed continuation intent.")
     operation = dict(
@@ -2164,6 +2435,8 @@ def native_resume(attempt, place, title, record, *, reserve=None):
         error=resume["error"],
         last=guidance._sha(resume["last"]),
         expiry=resume["expiry"],
+        paseo=resume_prompt(),
+        silent=silent,
     )
     if reserve:
         return _native(attempt, operation, reserve=reserve)

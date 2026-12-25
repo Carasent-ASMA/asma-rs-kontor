@@ -76,7 +76,7 @@ export function primaryInk(colors: Colors): string {
 export const selectedBorder = (colors: Colors): number => surfaceIsDark(colors) ? 1 : 2;
 
 /**
- * The frame of a secondary outline button. An active filter or Tree view turns the border primary at `selectedBorder`, and its
+ * The frame of a secondary outline button. An active filter or Grouped view turns the border primary at `selectedBorder`, and its
  * label and icon take `primaryInk`; no check mark. A button that only opens something keeps the normal frame while open. A thicker
  * border takes its room from the padding, so nothing moves.
  */

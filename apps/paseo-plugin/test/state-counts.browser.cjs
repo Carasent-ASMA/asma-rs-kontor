@@ -9,7 +9,7 @@ assert.ok(origin && output);
 fs.mkdirSync(output, { recursive: true });
 const report = { cases: [], nativeDeviceAndScreenReaderAcceptance: 'unverified' };
 const baseline = process.env.BASELINE_BOUNDS ? JSON.parse(fs.readFileSync(process.env.BASELINE_BOUNDS, 'utf8')) : null;
-// Tree view is one toggle: off is the plain list, on is the tree.
+// Grouped view is one toggle: off is the plain list, on is the tree.
 async function treeView(page, on) {
   const toggle = page.getByTestId('sessions-tree-view');
   if ((await toggle.getAttribute('aria-pressed')) !== String(on)) await toggle.click();
