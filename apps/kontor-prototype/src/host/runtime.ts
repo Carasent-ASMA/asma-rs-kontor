@@ -1,3 +1,4 @@
+import { fleetRpc } from "../fixtures/fleet";
 import { fixtureFolder } from "./projects";
 import { tokenomicsRpc } from "../fixtures/tokenomics";
 import { capacityFixture } from "../fixtures/ai-capacity";
@@ -219,6 +220,7 @@ export async function invokeRpc(method: string, input: unknown): Promise<unknown
   if (NAVIGATOR_RPCS.has(method)) return navigator.invoke(method, input);
   if (method.startsWith("sessions.takeover-")) return takeover.invoke(method, input);
   if (method.startsWith("sessions.")) return lifecycleRpc(method, input);
+  if (method.startsWith("fleet.")) return fleetRpc(method, input);
   if (method === "pr-desk.read") {
     const mode = params.get("desk") ?? "normal";
     return scenario.id === "desk-review" && mode !== "missing" ? deskFixture(mode) : null;

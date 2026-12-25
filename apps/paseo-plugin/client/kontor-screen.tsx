@@ -18,6 +18,7 @@ import { KeyboardSettingsCard } from "./keyboard-settings-card";
 import { useHostMonitorSettings } from "./use-host-monitor-settings";
 import { HostMonitorSettingsCard } from "./host-monitor-settings-card";
 import { LimitSwitchSettingsCard } from "./limit-switch";
+import { FleetPage } from "./fleet-page";
 import { useReadSources } from "./use-read-sources";
 import { useResponsibility } from "./use-responsibility";
 import { useKontorStatus } from "./use-kontor-status";
@@ -409,6 +410,7 @@ function HostScreen(props: PluginScreenProps) {
     keyboard={<KeyboardSettingsCard state={keyboard.state} save={keyboard.save} colors={colors} web={layout.platform === "web"} root={rootRef} copy={copy} />}
     limitSwitch={<LimitSwitchSettingsCard colors={colors} compact={layout.compact} />}
     hostMonitor={<HostMonitorSettingsCard state={hostMonitor.state} save={hostMonitor.save} colors={colors} />} />;
+  else if (route.tab === "Fleet") page = <FleetPage key={host.id} colors={colors} compact={layout.compact} />;
   else if (route.tab === "Board" || route.tab === "Graph") page = <GraphPage key={routeViewKey(route)} mode={route.tab} hostId={host.id} theme={{ ...props.theme, colors }} compact={layout.compact} sources={sources} selectedId={route.sourceId} reads={reads} available={sourceState.available} error={sourceState.error} epicKey={scopedEpic} onBoard={() => visit({ tab: "Board" })}
     initialOffset={readRouteView(host.id, route).offset} onScroll={(offset) => writeRouteView(host.id, route, { offset })}
     onChooseSource={() => toggle("context")} onCopy={copy}
