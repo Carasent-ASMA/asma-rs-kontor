@@ -629,7 +629,10 @@ class World:
         if args[0] == "run":
             return done(self.start_worker(args[1:]))
         if args[0] == "send":
-            return done({"status": 500}, 1)
+            prompt_file = args[args.index("--prompt-file") + 1]
+            text = Path(prompt_file).read_text()
+            self.react(dict(id=args[1], text=text, options={}))
+            return done({"status": 200})
         return done({"status": 404}, 1)
 
     def start_worker(self, args) -> dict:
@@ -677,7 +680,12 @@ class World:
         agent["cwd"] = options["cwd"]
         agent["runtimeInfo"]["model"] = model
         ready_id = str(uuid.uuid4())
-        self.add_entry(agent, self.peer(parent, prompt, ready_id), "probe-turn")
+        probe = (
+            self.peer(parent, prompt, ready_id)
+            if parent
+            else dict(type="user_message", messageId=ready_id, text=prompt)
+        )
+        self.add_entry(agent, probe, "probe-turn")
         self.add_entry(agent, dict(type="assistant_message", text="READY"), "probe-turn")
         agent["messages"].append(
             dict(kind="ready", text=prompt, message_id=ready_id, source=parent)
@@ -820,19 +828,28 @@ class World:
         text = request["text"]
         options = request.get("options", {})
         message_id = options.get("messageId")
-        source = options.get("sourceAgentId") or self.lead
+        parent = os.environ.get("PASEO_AGENT_ID")
+        if message_id is None and not parent:
+            message_id = str(uuid.uuid4())
+        source = options.get("sourceAgentId") or parent or self.lead
         if "Placement check only. No tools or task effects. Reply READY and end this turn." in text:
             kind = "ready"
         elif text.startswith("Continue unfinished work on the original task"):
             kind = "resume"
         else:
             kind = "order"
+
+        def input_row() -> dict:
+            if parent:
+                return self.peer(source, text, message_id)
+            return dict(type="user_message", text=text, messageId=message_id)
+
         agent["messages"].append(
             dict(kind=kind, text=text, message_id=message_id, source=source)
         )
         turn = f"{kind}-{str(message_id)[:8]}"
         if kind == "ready":
-            self.add_entry(agent, self.peer(source, text, message_id), turn)
+            self.add_entry(agent, input_row(), turn)
             if not self.answer_ready:
                 agent["pending_ready_turn"] = turn
                 return
@@ -854,11 +871,11 @@ class World:
         elif kind == "order":
             if self.drop_order:
                 return
-            self.add_entry(agent, self.peer(source, text, message_id), turn)
+            self.add_entry(agent, input_row(), turn)
             agent["current_turn"] = turn
             agent["status"] = "running"
         else:
-            self.add_entry(agent, self.peer(source, text, message_id), turn)
+            self.add_entry(agent, input_row(), turn)
             agent["current_turn"] = turn
             if self.auto_resume_answer:
                 self.add_entry(
@@ -990,13 +1007,15 @@ class World:
     def write_observed(self, data: dict) -> None:
         (self.cli / "observed.json").write_text(json.dumps(data))
 
-    def usage_limit(self, identity: str, *, kind: str | None = None) -> None:
+    def usage_limit(
+        self, identity: str, *, kind: str | None = None, timestamp: str | None = None
+    ) -> None:
         agent = self.agents[identity]
         provider = agent["provider"]
         kind = kind or ("claude" if provider == "claude" else "opencode")
         if kind == "claude":
             seq = agent["entries"][-1]["seqEnd"] + 1
-            at = f"2026-01-01T00:00:{seq % 60:02d}.000Z"
+            at = timestamp or f"2026-01-01T00:00:{seq % 60:02d}.000Z"
             self.add_entry(
                 agent,
                 dict(type="assistant_message", text=LIMIT_ROW),
@@ -1088,6 +1107,7 @@ class World:
                 agent,
                 dict(type="assistant_message", text=row),
                 None,
+                timestamp=timestamp,
             )
             agent["status"] = "error"
             agent["lastError"] = d.continuation.error_text(row)
@@ -1337,6 +1357,11 @@ class LeadCorrections(unittest.TestCase):
         )
         self.goals[goal] = (assignment, placement, binding, role, brief)
         self.world.write()
+
+    @staticmethod
+    def recent_time(seconds: float = 5) -> str:
+        moment = datetime.now(timezone.utc) - timedelta(seconds=seconds)
+        return moment.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
 
     def deliver(self, goal: str):
         assignment, placement, binding, role, brief = self.goals[goal]
@@ -1761,6 +1786,8 @@ class LeadCorrections(unittest.TestCase):
         first_job_rows: int | None = None,
         correction_rows: int | None = None,
         minimum_total: int = 0,
+        late_rows: int = 0,
+        age_seconds: float | None = None,
     ) -> tuple[str, dict]:
         policy = self.root / "orchestration/fleet.yml"
         policy.write_text(
@@ -1799,9 +1826,29 @@ class LeadCorrections(unittest.TestCase):
             extra = correction_rows - (len(entries) - before_fix) - limit_rows
             self.assertGreaterEqual(extra, 0)
             self.world.fill_entries(worker, extra)
-        self.world.usage_limit(worker)
+        stamp = self.recent_time(age_seconds) if age_seconds is not None else None
+        self.world.usage_limit(worker, timestamp=stamp)
+        if late_rows:
+            agent = self.world.agents[worker]
+            for index in range(late_rows):
+                self.world.add_entry(
+                    agent,
+                    dict(
+                        type="tool_call",
+                        name="late_probe",
+                        callId=f"late-tool-{index}",
+                        status="completed",
+                        error=None,
+                        detail=dict(type="unknown", input="late"),
+                    ),
+                    None,
+                    timestamp=stamp,
+                )
+            self.world.write()
         if correction_rows is not None:
-            self.assertEqual(len(entries) - before_fix, correction_rows)
+            self.assertEqual(
+                len(entries) - before_fix, correction_rows + late_rows
+            )
         self.assertLess(len(entries) - before_fix, 80)
         self.assertGreaterEqual(len(entries), minimum_total)
         with patch.dict(os.environ, {}, clear=False):
@@ -1919,6 +1966,123 @@ class LeadCorrections(unittest.TestCase):
             "claude",
             first_job_rows=30,
             correction_rows=6,
+        )
+
+    @unittest.skipUnless(
+        HAS_FORMATTER and shutil.which("node"),
+        "needs the qualified Paseo formatter and Node",
+    )
+    def test_correction_usage_limit_with_late_rows_keeps_paseo_handover_text(self):
+        # A connection error never moves: _SWITCH_REASONS in dispatch.py is
+        # {"capacity", "handoff", "pool_exhausted"} and `switching = reason in
+        # _SWITCH_REASONS` excludes transport. Use a usage limit with late rows
+        # behind the error row instead, after a first job in the same chat.
+        worker, state = self.chain_correction(
+            "chain-opencode",
+            "opencode",
+            "claude",
+            first_job_rows=30,
+            correction_rows=6,
+            late_rows=2,
+        )
+        step = state["recovery"]["attempts"][0]
+        paseo = self.world.switch_calls[0]
+        expected = hashlib.sha256(
+            json.dumps(
+                paseo["blocks"], ensure_ascii=False, separators=(",", ":")
+            ).encode()
+        ).hexdigest()
+        self.assertEqual(step["switch"]["intent"]["blocks"], expected)
+        text = paseo["blocks"][0]
+        self.assertIn("Built one change.", text)
+        self.assertIn("Address the checker findings.", text)
+        self.assertIn("Quota exceeded", text)
+        self.assertIn("[Late probe]", text)
+        self.assertLess(text.index("Quota exceeded"), text.index("[Late probe]"))
+
+    @unittest.skipUnless(
+        HAS_FORMATTER and shutil.which("node"),
+        "needs the qualified Paseo formatter and Node",
+    )
+    def test_usage_limit_five_seconds_old_moves_in_one_watched_scan(self):
+        self.chain_correction(
+            "chain-claude",
+            "claude",
+            "opencode",
+            first_job_rows=30,
+            correction_rows=6,
+            age_seconds=5,
+        )
+
+    @unittest.skipUnless(
+        HAS_FORMATTER and shutil.which("node"),
+        "needs the qualified Paseo formatter and Node",
+    )
+    def test_usage_limit_five_seconds_old_moves_in_one_foreground_run(self):
+        tooling = self.root / "orchestration/tooling.yml"
+        tooling.write_text(
+            "direct_delivery:\n"
+            "  roles: {team/example/chain: DEV}\n"
+            "  modes: {claude: auto-review, codex: auto-review, opencode: build}\n"
+            "  native_switch_bindings: [team/example/chain]\n"
+        )
+        policy = self.root / "orchestration/fleet.yml"
+        policy.write_text(
+            POLICY.replace(
+                f"{BINDING_CHAIN}: chain-claude", f"{BINDING_CHAIN}: chain-opencode"
+            )
+        )
+        self.define_goal("fix-foreground-limit", "DEV", BINDING_CHAIN, FIX_BRIEF)
+        assignment, placement, binding, _, _ = self.goals["fix-foreground-limit"]
+
+        def deliver():
+            self.world.write()
+            return d.dispatch(
+                self.root,
+                self.host,
+                binding,
+                assignment,
+                placement,
+                (),
+                (),
+                lambda *_: None,
+                supervise=True,
+            )
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("PASEO_AGENT_ID", None)
+            with (
+                patch.object(d.reply, "wait", return_value=None),
+                patch.object(d, "_wait_turn", return_value=False),
+            ):
+                self.assertEqual(deliver()["status"], "accepted")
+                worker = next(iter(self.world.agents))
+                stamp = self.recent_time(5)
+                self.world.usage_limit(worker, timestamp=stamp)
+                for index in range(2):
+                    self.world.add_entry(
+                        self.world.agents[worker],
+                        dict(
+                            type="tool_call",
+                            name="late_probe",
+                            callId=f"late-tool-{index}",
+                            status="completed",
+                            error=None,
+                            detail=dict(type="unknown", input="late"),
+                        ),
+                        None,
+                        timestamp=stamp,
+                    )
+                self.world.write()
+                result = deliver()
+        self.assertIn(result["status"], ("accepted", "history_unconfirmed"))
+        self.assertEqual(len(self.world.switch_calls), 1)
+        self.assertEqual(self.world.agents[worker]["provider"], "claude")
+        state = self.state("fix-foreground-limit")
+        self.assertEqual(len(state["recovery"]["attempts"]), 1)
+        self.assertEqual(
+            state["recovery"]["attempts"][0]["switch"]["target"]["provider"],
+            "claude",
         )
 
     @unittest.skipUnless(
