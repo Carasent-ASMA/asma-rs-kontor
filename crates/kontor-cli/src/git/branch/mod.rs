@@ -7,28 +7,22 @@
 
 mod completion;
 mod hotpatch;
-mod jira;
-mod name;
 
-use std::ffi::OsStr;
-use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::path::Path;
 
 use clap::ArgMatches;
-use kontor_core::branch::BranchType;
 
 use crate::output::ExitClass;
 
+use super::base::{self, DEFAULT_REMOTE, FetchFailure};
 use super::checkout;
 use super::checkout::process::{self, RunResult, display_command, error, say};
 use super::checkout::selection;
 use super::config;
+use super::repo::{current_dir, infer_branch_scope, resolve_current_folder_repo, resolve_target};
+use super::{jira, name};
 
-const DEFAULT_REMOTE: &str = "origin";
-
-pub(crate) use completion::{
-    branch_type_candidates, hotpatch_version_candidates, issue_candidates,
-};
+pub(crate) use completion::{branch_type_candidates, hotpatch_version_candidates};
 
 /// True when `git checkout` carries branch-create options without `-b`.
 pub(crate) fn checkout_uses_branch_options(matches: &ArgMatches) -> bool {
@@ -343,7 +337,7 @@ fn run_create_with(
         error("Branch creation interrupted");
         return ExitClass::Code(130);
     }
-    let effective_type = resolve_branch_type(
+    let effective_type = name::resolve_branch_type(
         &options.branch_type,
         &issue,
         branch_config.branch_types.as_deref().unwrap_or(&[]),
@@ -367,9 +361,9 @@ fn run_create_with(
     say(format!("Branch name: {branch_name}"));
     say(format!(
         "Jira: {} · {} · {}",
-        jira::sanitize(&issue.key),
-        jira::sanitize(&issue.issue_type),
-        jira::sanitize(&issue.summary)
+        jira::safe_text(&issue.key),
+        jira::safe_text(&issue.issue_type),
+        jira::safe_text(&issue.summary)
     ));
 
     if checkout::branch_local_exists(&repo_path, &branch_name, options.verbose) {
@@ -394,8 +388,13 @@ fn run_create_with(
         error("project.forge.base_branch is missing");
         return ExitClass::Local;
     };
-    let source = match fetch_base_commit(&repo_path, &base_branch, options.dry_run, options.verbose)
-    {
+    let source = match base::fetch_base_commit(
+        &repo_path,
+        &base_branch,
+        options.dry_run,
+        options.verbose,
+        "task branch",
+    ) {
         Ok(commit) => commit,
         Err(FetchFailure::Interrupted) => {
             error("Branch creation interrupted");
@@ -467,220 +466,6 @@ fn run_hotpatch_create(
         say(format!("Branch ready: {branch_name}"));
     }
     class
-}
-
-fn current_dir() -> Result<PathBuf, &'static str> {
-    std::env::current_dir()
-        .and_then(|path| path.canonicalize())
-        .map_err(|_| "the current folder cannot be read")
-}
-
-fn resolve_target(
-    scope: &str,
-    root: &Path,
-    entries: &[super::catalog::RepoEntry],
-    root_alias: &str,
-    settings: &super::config::Settings,
-) -> Result<(String, PathBuf, Option<super::catalog::RepoEntry>), String> {
-    if selection::is_root_scope(scope, root_alias) {
-        return Ok((root_alias.to_owned(), root.to_path_buf(), None));
-    }
-    let Some(entry) =
-        selection::resolve_single_entry(scope, entries, root, &settings.worktree_root)
-    else {
-        return Err(format!("Submodule not found (or ambiguous): {scope}"));
-    };
-    let label = entry.path.clone();
-    let expected = if entry.path == "." {
-        root.to_path_buf()
-    } else {
-        root.join(&entry.path)
-    };
-    Ok((label, expected, Some(entry)))
-}
-
-fn resolve_current_folder_repo(
-    cwd: &Path,
-    expected: PathBuf,
-    entry: Option<&super::catalog::RepoEntry>,
-) -> PathBuf {
-    let expected = expected.canonicalize().unwrap_or(expected);
-    let Some(current_root) = git_toplevel(cwd) else {
-        return expected;
-    };
-    if current_root == expected || same_repo(&current_root, &expected, entry) {
-        return current_root;
-    }
-    expected
-}
-
-fn git_toplevel(path: &Path) -> Option<PathBuf> {
-    let output = super::gitcmd::worktree_stdout(path, &["rev-parse", "--show-toplevel"])?;
-    let value = output.trim();
-    if value.is_empty() {
-        return None;
-    }
-    Some(
-        Path::new(value)
-            .canonicalize()
-            .unwrap_or_else(|_| PathBuf::from(value)),
-    )
-}
-
-fn git_common_dir(path: &Path) -> Option<PathBuf> {
-    let output = super::gitcmd::worktree_stdout(path, &["rev-parse", "--git-common-dir"])?;
-    let value = output.trim();
-    if value.is_empty() {
-        return None;
-    }
-    let relative = Path::new(value);
-    let resolved = if relative.is_absolute() {
-        relative.to_path_buf()
-    } else {
-        path.join(relative)
-    };
-    Some(resolved.canonicalize().unwrap_or(resolved))
-}
-
-fn same_repo(current: &Path, expected: &Path, entry: Option<&super::catalog::RepoEntry>) -> bool {
-    if let (Some(left), Some(right)) = (git_common_dir(current), git_common_dir(expected))
-        && left == right
-    {
-        return true;
-    }
-    let current_urls = remote_urls(current);
-    if current_urls.is_empty() {
-        return false;
-    }
-    let expected_urls = remote_urls(expected);
-    let entry_url = entry
-        .map(|entry| normalize_git_url(&entry.url))
-        .filter(|value| !value.is_empty());
-    current_urls.iter().any(|url| {
-        expected_urls.contains(url)
-            || entry_url
-                .as_deref()
-                .is_some_and(|configured| configured == url.as_str())
-    })
-}
-
-fn remote_urls(path: &Path) -> std::collections::BTreeSet<String> {
-    let mut urls = std::collections::BTreeSet::new();
-    let Some(output) = super::gitcmd::worktree_stdout(path, &["remote", "-v"]) else {
-        return urls;
-    };
-    for line in output.lines() {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() >= 2 {
-            let normalized = normalize_git_url(parts[1]);
-            if !normalized.is_empty() {
-                urls.insert(normalized);
-            }
-        }
-    }
-    urls
-}
-
-fn normalize_git_url(url: &str) -> String {
-    let mut value = url.trim().to_lowercase();
-    value = value.strip_suffix(".git").unwrap_or(&value).to_owned();
-    if let Some(rest) = value.strip_prefix("git@") {
-        value = rest.replacen(':', "/", 1);
-    } else if let Some(rest) = value.strip_prefix("https://") {
-        value = strip_url_user(rest);
-    } else if let Some(rest) = value.strip_prefix("http://") {
-        value = strip_url_user(rest);
-    }
-    value.trim_matches('/').to_owned()
-}
-
-fn strip_url_user(value: &str) -> String {
-    match value.split_once('@') {
-        Some((_, rest)) => rest.to_owned(),
-        None => value.to_owned(),
-    }
-}
-
-fn infer_branch_scope(
-    root: &Path,
-    entries: &[super::catalog::RepoEntry],
-    root_alias: &str,
-    cwd: &Path,
-) -> Option<String> {
-    if let Some(scope) = super::scope::infer_from_cwd(root, entries, root_alias) {
-        return Some(scope);
-    }
-    let detected = git_toplevel(cwd)?;
-    let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    let mut candidate_entries: Vec<(String, PathBuf)> =
-        vec![(".".to_owned(), canonical_root.clone())];
-    for entry in entries {
-        let path = if entry.path == "." {
-            canonical_root.clone()
-        } else {
-            root.join(&entry.path)
-                .canonicalize()
-                .unwrap_or_else(|_| root.join(&entry.path))
-        };
-        candidate_entries.push((entry.path.clone(), path));
-    }
-    for (path_key, path) in &candidate_entries {
-        if *path == detected {
-            return Some(if path_key == "." {
-                root_alias.to_owned()
-            } else {
-                path_key.clone()
-            });
-        }
-    }
-    if let Some(common) = git_common_dir(&detected) {
-        for (path_key, path) in &candidate_entries {
-            if git_common_dir(path).as_ref() == Some(&common) {
-                return Some(if path_key == "." {
-                    root_alias.to_owned()
-                } else {
-                    path_key.clone()
-                });
-            }
-        }
-    }
-    let current_urls = remote_urls(&detected);
-    if !current_urls.is_empty() {
-        for entry in entries {
-            let configured = normalize_git_url(&entry.url);
-            if !configured.is_empty() && current_urls.contains(&configured) {
-                return Some(if entry.path == "." {
-                    root_alias.to_owned()
-                } else {
-                    entry.path.clone()
-                });
-            }
-        }
-    }
-    let repo_name = detected
-        .file_name()
-        .and_then(OsStr::to_str)
-        .map(str::trim)
-        .map(str::to_lowercase)?;
-    let mut matches = std::collections::BTreeSet::new();
-    for entry in entries {
-        let candidates = [
-            entry.path.to_lowercase(),
-            entry.repo_name().to_lowercase(),
-            Path::new(&entry.path)
-                .file_name()
-                .and_then(OsStr::to_str)
-                .unwrap_or("")
-                .to_lowercase(),
-        ];
-        if candidates.contains(&repo_name) {
-            matches.insert(entry.path.clone());
-        }
-    }
-    if matches.len() == 1 {
-        return matches.into_iter().next();
-    }
-    None
 }
 
 fn check_worktree_owner(
@@ -846,164 +631,4 @@ fn collision_message(label: &str, branch: &str, collisions: &[String]) -> String
     }
     message.push_str("; move or commit them before creating the branch");
     message
-}
-
-fn resolve_branch_type(
-    branch_type: &str,
-    issue: &jira::JiraIssue,
-    allowed: &[BranchType],
-) -> String {
-    if branch_type != "auto" {
-        return branch_type.to_owned();
-    }
-    let fallback = allowed
-        .first()
-        .map(|kind| kind.as_str().to_owned())
-        .unwrap_or_else(|| "feat".to_owned());
-    let lowered = issue.issue_type.to_lowercase();
-    if lowered.contains("bug") {
-        return if allowed.contains(&BranchType::Fix) {
-            "fix".to_owned()
-        } else {
-            fallback
-        };
-    }
-    if lowered.contains("release") {
-        return "releases".to_owned();
-    }
-    if lowered.contains("task") || lowered.contains("chore") {
-        return if allowed.contains(&BranchType::Chore) {
-            "chore".to_owned()
-        } else {
-            fallback
-        };
-    }
-    if allowed.contains(&BranchType::Feat) {
-        "feat".to_owned()
-    } else {
-        fallback
-    }
-}
-
-enum FetchFailure {
-    Interrupted,
-    Message(String),
-}
-
-const MAX_FETCH_ATTEMPTS: u32 = 4;
-const RETRY_DELAY_MS: u64 = 100;
-const RETRYABLE_FETCH_MARKERS: &[&str] = &["cannot lock ref", "unable to update local ref"];
-
-fn fetch_base_commit(
-    repo_path: &Path,
-    base_branch: &str,
-    dry_run: bool,
-    verbose: bool,
-) -> Result<String, FetchFailure> {
-    let tracking_ref = format!("refs/remotes/{DEFAULT_REMOTE}/{base_branch}");
-    let refspec = format!("refs/heads/{base_branch}:{tracking_ref}");
-    let args = [
-        "fetch",
-        "--no-tags",
-        "--no-recurse-submodules",
-        DEFAULT_REMOTE,
-        refspec.as_str(),
-    ];
-    if dry_run {
-        say(display_command(repo_path, &args));
-        return Ok(tracking_ref);
-    }
-    let mut last: Option<RunResult> = None;
-    for attempt in 1..=MAX_FETCH_ATTEMPTS {
-        if process::interrupted() {
-            return Err(FetchFailure::Interrupted);
-        }
-        let result = process::network_git(repo_path, &args, verbose);
-        if result.interrupted || process::interrupted() {
-            return Err(FetchFailure::Interrupted);
-        }
-        if result.success() {
-            let revision = format!("{tracking_ref}^{{commit}}");
-            let resolved =
-                process::read_git(repo_path, &["rev-parse", "--verify", &revision], false);
-            let commit = resolved.stdout.trim().to_owned();
-            if !resolved.success()
-                || commit.len() != 40
-                || !commit
-                    .bytes()
-                    .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-            {
-                return Err(FetchFailure::Message(format!(
-                    "Cannot resolve the freshly fetched {base_branch} commit"
-                )));
-            }
-            return Ok(commit);
-        }
-        let retryable = RETRYABLE_FETCH_MARKERS
-            .iter()
-            .any(|marker| result.stderr.to_lowercase().contains(marker));
-        last = Some(result);
-        if !retryable || attempt == MAX_FETCH_ATTEMPTS {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(RETRY_DELAY_MS * u64::from(attempt)));
-    }
-    let detail = last
-        .as_ref()
-        .map(|result| bounded_fetch_error(&result.stderr))
-        .unwrap_or_default();
-    let mut message =
-        format!("Cannot create task branch: failed to refresh {DEFAULT_REMOTE}/{base_branch}");
-    if !detail.is_empty() {
-        message.push_str(&format!(". git fetch failed:\n{detail}"));
-        message.push_str("\nResolve the git error above, then retry.");
-    } else {
-        message.push_str("\nCheck origin and network access, then retry.");
-    }
-    Err(FetchFailure::Message(message))
-}
-
-fn bounded_fetch_error(stderr: &str) -> String {
-    let lines: Vec<&str> = stderr
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect();
-    if lines.is_empty() {
-        return String::new();
-    }
-    let tail = lines[lines.len().saturating_sub(8)..].join("\n");
-    let bounded: String = if tail.chars().count() > 1200 {
-        let tail_chars: Vec<char> = tail.chars().collect();
-        format!(
-            "...{}",
-            tail_chars[tail_chars.len() - 1200..]
-                .iter()
-                .collect::<String>()
-        )
-    } else {
-        tail
-    };
-    redact_url_credentials(&bounded)
-}
-
-fn redact_url_credentials(text: &str) -> String {
-    let mut result = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(index) = rest.find("://") {
-        result.push_str(&rest[..index + 3]);
-        rest = &rest[index + 3..];
-        let credential_len = rest.find(|character: char| {
-            character == '@' || character == '/' || character.is_whitespace()
-        });
-        if let Some(at) = credential_len
-            && rest.as_bytes().get(at) == Some(&b'@')
-            && at > 0
-        {
-            result.push_str("***@");
-            rest = &rest[at + 1..];
-        }
-    }
-    result.push_str(rest);
-    result
 }
