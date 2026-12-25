@@ -497,7 +497,8 @@ every row of the current grouping.
 **Agent hours** add up the working time of every session, also when sessions run at
 the same time. The collector writes the seconds as `active`, one value per usage
 row: the recorded answer time where the tool keeps one, otherwise the time since the
-session's previous request, at most five minutes. The list is optional. Without it
+session's previous request, at most five minutes. Sub-agents inside one session
+share its clock. The list is optional. Without it
 the page shows tokens and cost only.
 
 Progress uses each captured check's aggregates; other Tokenomics pages re-cut the

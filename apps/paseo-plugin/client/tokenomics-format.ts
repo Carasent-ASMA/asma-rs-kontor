@@ -5,7 +5,7 @@ export function reportNumber(value: number): string {
   return a >= 1e9 ? `${(value / 1e9).toFixed(2)}B` : a >= 1e6 ? `${(value / 1e6).toFixed(1)}M` : a >= 1e3 ? `${(value / 1e3).toFixed(1)}K` : String(Math.round(value));
 }
 export const reportMoney = (value: number) => `$${value >= 100 ? value.toLocaleString("en-US", { maximumFractionDigits: 0 }) : value.toFixed(2)}`;
-export const reportHours = (hours: number) => hours > 0 && hours < 1 ? `${Math.max(1, Math.round(hours * 60))} min` : `${hours.toLocaleString("en-US", { maximumFractionDigits: hours < 10 ? 1 : 0 })} h`;
+export const reportHours = (hours: number) => hours > 0 && Math.round(hours * 60) < 60 ? `${Math.max(1, Math.round(hours * 60))} min` : `${hours.toLocaleString("en-US", { maximumFractionDigits: hours < 10 ? 1 : 0 })} h`;
 export function reportValue(value: string | number | null | undefined, label = ""): string {
   if (value == null) return "—";
   if (typeof value === "string") {

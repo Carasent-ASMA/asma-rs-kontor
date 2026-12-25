@@ -40,15 +40,15 @@ export function nextGroup(by: UsageGroup, value: string, path: readonly { by: Us
   return value === "" ? "session" : chain[by].find((g) => g !== by && !path.some((p) => p.by === g)) ?? "session";
 }
 
-const totalsSchema = z.object({ tokens: count, cost: count, hours: count, requests: count, sessions: count, fresh: count, read: count, write: count, output: count, unpriced: count });
+const totalsSchema = z.object({ tokens: count, cost: count, hours: count.default(0), requests: count, sessions: count, fresh: count, read: count, write: count, output: count, unpriced: count });
 export type UsageTotals = z.infer<typeof totalsSchema>;
 /** The total each measure ranks and draws. */
 export const USAGE_MEASURES = { tok: "tokens", cost: "cost", act: "hours" } as const satisfies Record<TokenomicsQuery["usage"]["measure"], keyof UsageTotals>;
 const partsSchema = z.array(z.tuple([text, count]));
 export const usageViewSchema = z.object({
   status: z.enum(["ready", "unavailable"]), message: text, revision: text.nullable(), generated: text, newest: text, jiraBase: text,
-  period: z.object({ from: text, to: text, label: text, prior: text.nullable() }), totals: totalsSchema, prior: totalsSchema.nullable(), timed: z.boolean(),
-  step: z.enum(["hour", "day", "week"]), series: z.array(z.object({ at: text, label: text, tokens: count, cost: count, hours: count, requests: count, parts: partsSchema, incomplete: z.boolean() })).max(4096),
+  period: z.object({ from: text, to: text, label: text, prior: text.nullable() }), totals: totalsSchema, prior: totalsSchema.nullable(), timed: z.boolean().default(false),
+  step: z.enum(["hour", "day", "week"]), series: z.array(z.object({ at: text, label: text, tokens: count, cost: count, hours: count.default(0), requests: count, parts: partsSchema, incomplete: z.boolean() })).max(4096),
   rows: z.array(z.object({ key: text, label: text, title: text, note: text, totals: totalsSchema, prior: count.nullable(), parts: partsSchema })).max(100_000), rowCount: count, rest: count,
   path: z.array(z.object({ by: text, value: text, label: text, title: text })),
   coverage: z.object({ epic: count, workstream: count, unpricedModels: z.array(text), gaps: z.array(z.tuple([text, text])), priorGaps: z.array(z.tuple([text, text])), since: text, partialBefore: z.boolean(), tools: z.array(z.object({ name: text, tokens: count, last: text })) }),
@@ -70,10 +70,12 @@ const periods = (last: string, months: string[] = []) => [{ value: "1", label: l
   ...months.map((m) => ({ value: `m:${m}`, label: new Date(`${m}-15T12:00:00Z`).toLocaleDateString("en-GB", { month: "long", year: "numeric", timeZone: "UTC" }) })), { value: "all", label: "All time" }];
 export const emptyUsage = (message: string): UsageView => ({ status: "unavailable", message, revision: null, generated: "", newest: "", jiraBase: "", period: { from: "", to: "", label: "", prior: null }, totals: done(blank()), prior: null, timed: false, step: "day", series: [], rows: [], rowCount: 0, rest: 0, path: [], coverage: { epic: 0, workstream: 0, unpricedModels: [], gaps: [], priorGaps: [], since: "", partialBefore: false, tools: [] }, options: { period: periods("Today") } });
 
+/** A ledger without working time cannot rank by it. */
+const measureOf = (d: UsageLedger, q: TokenomicsQuery) => q.usage.measure === "act" && !d.active ? "tok" : q.usage.measure;
 /** Checks run once a day; after a day and a half one was missed, as in the collector's own list of gaps. */
 const CHECK_LATE_MS = 36 * 3600_000;
 export function usageView(d: UsageLedger, q: TokenomicsQuery, revision: string, limit = q.usage.rows, now = Date.now()): UsageView {
-  const { by, split, path } = q.usage, measure = q.usage.measure === "act" && !d.active ? "tok" : q.usage.measure, generated = Date.parse(d.generated), today = dayOf(generated);
+  const { by, split, path } = q.usage, measure = measureOf(d, q), generated = Date.parse(d.generated), today = dayOf(generated);
   const first = d.facts.length ? dayOf(d.facts[0]![0] * 3600000) : today;
   const chosen = periodDays({ period: q.usage.period }, today), from = chosen?.[0] ?? first, to = chosen && chosen[1] < today ? chosen[1] : today;
   if (from > to) return { ...emptyUsage("The period starts after it ends."), revision };
@@ -148,7 +150,7 @@ export function usageView(d: UsageLedger, q: TokenomicsQuery, revision: string, 
 export function usageCsv(d: UsageLedger, q: TokenomicsQuery, revision: string): string {
   const v = usageView(d, q, revision, Infinity), group = USAGE_GROUPS[q.usage.by];
   return tokenomicsCsv({ tiles: [], notes: [], tables: [{ id: "usage", title: `Usage by ${group.toLowerCase()}`, note: "", chart: false,
-    columns: ["Key", "Name", "Tokens", "Uncached input", "Cache read", "Cache write", "Output", "Requests", "Sessions", "API-equivalent cost ($)", "Tokens without a price", ...(v.timed ? ["Agent hours"] : []), ...(v.prior ? [`${{ tok: "Tokens", cost: "Cost", act: "Agent hours" }[q.usage.measure]} in the previous period`] : [])],
+    columns: ["Key", "Name", "Tokens", "Uncached input", "Cache read", "Cache write", "Output", "Requests", "Sessions", "API-equivalent cost ($)", "Tokens without a price", ...(v.timed ? ["Agent hours"] : []), ...(v.prior ? [`${{ tok: "Tokens", cost: "Cost", act: "Agent hours" }[measureOf(d, q)]} in the previous period`] : [])],
     rows: v.rows.map((r) => ({ key: r.key, cells: [r.key, r.key === r.label ? r.title : r.label, r.totals.tokens, r.totals.fresh, r.totals.read, r.totals.write, r.totals.output, r.totals.requests, r.totals.sessions, r.totals.cost, r.totals.unpriced, ...(v.timed ? [r.totals.hours] : []), ...(v.prior ? [r.prior] : [])], detail: [] })) }] },
     [["Usage export", group], ["Period", `${v.period.from} to ${v.period.to}`], ["Opened", v.path.map((p) => p.label).join(" > ") || "all work"], ["Generated", v.generated], ["Source revision", revision],
       ["Cost interpretation", "List prices, not the invoice. Tokens without a price add nothing to cost."], ["Daily checks since", `${v.coverage.since}; earlier usage is incomplete`], ...v.coverage.gaps.map(([a, b]) => ["Checks missed", `${a} to ${b}; totals may be too low`]), ...(v.prior ? v.coverage.priorGaps : []).map(([a, b]) => ["Checks missed in the previous period", `${a} to ${b}; the comparison is approximate`])]);

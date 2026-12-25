@@ -56,8 +56,9 @@ afterEach(async () => { roots.splice(0).forEach((root) => root.unmount()); await
 
 describe("Tokenomics Overview page", () => {
   it("offers agent hours beside tokens and cost, unless the host has not recorded them", async () => {
-    open(); await until(() => text().includes("Review desk")); expect(text()).toContain("Agent hours3.7 h"); expect(text()).toContain("$10.00 · 3 h · 75%");
+    open(); await until(() => text().includes("Review desk")); expect(text()).toContain("Agent hours3.7 h"); expect(text()).toContain("$10.00 · 3 h · 75%"); expect(text()).toContain("$0.00+ · 30 min · 13%");
     tap("Hours"); await until(() => text().includes("Agent hours per day")); expect(text()).toContain("SWE2 h"); expect(text()).toContain("1.5K · $10.00 · 82%");
+    expect(button("20 Nov: ")!.getAttribute("aria-label")).toBe("20 Nov: 750 tokens, $6.00, 1.5 h of agent work"); tap("20 Nov: "); await until(() => text().includes("20 Nov · 750 · $6.00 · 1.5\u00a0h"));
   });
   it("falls back to tokens when the host has no agent hours", async () => {
     open({ answer: (query) => usageView({ ...usageLedgerFixture(), active: undefined }, { ...query, usage: { ...query.usage, measure: "act" } }, "fixture", undefined, now) }); await until(() => text().includes("Review desk"));

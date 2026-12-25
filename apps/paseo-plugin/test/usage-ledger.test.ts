@@ -50,11 +50,11 @@ describe("Tokenomics usage overview", () => {
   it("adds up agent hours in every total, and does without them in a ledger that has none", () => {
     const v = view({ measure: "act" }); expect(v.timed).toBe(true); expect(v.totals.hours).toBeCloseTo(3 + 2 / 3); expect(v.series.reduce((a, s) => a + s.hours, 0)).toBeCloseTo(v.totals.hours);
     expect(v.rows.map((r) => [r.label, r.parts])).toEqual([["Build", [["SWE", 2], ["QA", 1]]], ["Review desk", [["REV", 0.5]]], ["No workstream", [["DIRECT", 600 / 3600]]]]);
-    expect(view({ measure: "act", period: "14" }).rows.find((r) => r.key === "build")).toMatchObject({ prior: 2, totals: { hours: 1 } });
+    expect(view({ measure: "act", period: "14" })).toMatchObject({ prior: { hours: 2 } }); expect(view({ measure: "act", period: "14" }).rows.find((r) => r.key === "build")).toMatchObject({ prior: 2, totals: { hours: 1 } }); expect(view({ measure: "act", rows: 1 }).rest).toBeCloseTo(2 / 3);
     const csv = (data: UsageLedger) => usageCsv(data, tokenomicsQuerySchema.parse({ usage: { measure: "act", period: "14" } }), "rev"), old = { ...usageLedgerFixture(), active: undefined };
-    expect(csv(usageLedgerFixture())).toContain('"Agent hours","Agent hours in the previous period"'); expect(over(old)).toMatchObject({ timed: false, totals: { tokens: 2000, hours: 0 } }); expect(csv(old)).not.toContain('"Agent hours",');
+    expect(csv(usageLedgerFixture())).toContain('"Agent hours","Agent hours in the previous period"'); expect(csv(usageLedgerFixture())).toMatch(/^"build".*"1","2"$/m); expect(over(old)).toMatchObject({ timed: false, totals: { tokens: 2000, hours: 0 } }); expect(csv(old)).not.toContain("Agent hours"); expect(csv(old)).toContain("Tokens in the previous period");
     expect(usageLedgerSchema.safeParse({ ...old, active: [1] }).success).toBe(false);
-    expect([0, 0.004, 0.75, 1, 9.96, 1455.4].map(reportHours)).toEqual(["0 h", "1 min", "45 min", "1 h", "10 h", "1,455 h"]);
+    expect([0, 0.004, 0.75, 0.995, 1, 9.96, 1455.4].map(reportHours)).toEqual(["0 h", "1 min", "45 min", "1 h", "1 h", "10 h", "1,455 h"]);
   });
   it("counts a day by Oslo time and marks days with a missed check", () => {
     const v = view(); expect(v.series.filter((s) => s.incomplete).map((s) => s.at)).toEqual(["2026-11-10", "2026-11-11", "2026-11-12"]);
@@ -112,6 +112,8 @@ describe("Tokenomics usage overview", () => {
       await mkdir(join(root, "_stats")); expect((await readUsageView(root, query)).message).toContain("no usage ledger yet");
       await writeFile(join(root, "_stats/usage.json"), JSON.stringify(usageLedgerFixture())); expect((await readUsageView(root, query)).totals.tokens).toBe(2000);
       expect(await usageCsvExport(root, query)).toMatchObject({ filename: "usage-by-ws.csv", content: expect.stringContaining('"build","Build","1500"') });
+      const mixed = usageLedgerFixture(), hours = (await readUsageView(root, tokenomicsQuerySchema.parse({ page: "ledger", usage: { measure: "act", period: "all" } }))).rows; mixed.facts.reverse(); mixed.active!.reverse();
+      await writeFile(join(root, "_stats/usage.json"), `${JSON.stringify(mixed)}\n`); expect((await readUsageView(root, tokenomicsQuerySchema.parse({ page: "ledger", usage: { measure: "act", period: "all" } }))).rows).toEqual(hours);
       const wrong = usageLedgerFixture(); wrong.facts[0]![1] = 99; await writeFile(join(root, "_stats/usage.json"), JSON.stringify(wrong));
       expect(await readUsageView(root, query)).toMatchObject({ status: "unavailable", message: expect.stringContaining("malformed") });
       await writeFile(join(outside, "usage.json"), JSON.stringify(usageLedgerFixture())); await rm(join(root, "_stats/usage.json")); await symlink(join(outside, "usage.json"), join(root, "_stats/usage.json")); expect((await readUsageView(root, query)).status).toBe("unavailable");
