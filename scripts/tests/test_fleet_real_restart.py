@@ -181,6 +181,82 @@ class RealStopRows(unittest.TestCase):
         )
 
 
+class RestartMessages(unittest.TestCase):
+    PROBE = "00000000-0000-4000-8000-000000000241"
+    WORK = "00000000-0000-4000-8000-000000000242"
+    LEAD = "00000000-0000-4000-8000-000000000240"
+    WORK_TEXT = "Do the restart test"
+    RESUME = "Resume working."
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        home = Path(folder.name)
+        (home / "config.json").write_text(
+            json.dumps({"agents": {"resumePrompt": self.RESUME}})
+        )
+        env = patch.dict(os.environ, PASEO_HOME=str(home))
+        env.start()
+        self.addCleanup(env.stop)
+
+    def rows(self, *extra):
+        return [
+            dict(type="parent_input", messageId=self.PROBE, text="probe"),
+            dict(type="assistant_message", text="READY"),
+            dict(type="parent_input", messageId=self.WORK, text=self.WORK_TEXT),
+            *extra,
+        ]
+
+    def state(self):
+        attempt = dict(
+            agent_id="agent",
+            provider="opencode",
+            model="source",
+            mode="build",
+            effort="max",
+            account="one",
+            accepted_id=self.WORK,
+            ready_id=self.PROBE,
+            prompt_hash=hashlib.sha256(self.WORK_TEXT.encode()).hexdigest(),
+            parent_input=dict(owner=self.LEAD, id=self.WORK),
+        )
+        return dict(attempts=[attempt], recovery=dict(attempts=[]), phase="accepted")
+
+    def observe(self, rows, status):
+        return d._observe(
+            self.state(),
+            dict(Status=status, placement_unchanged=True),
+            rows,
+            "probe",
+            dict(cwd="/work", workspace_id="workspace"),
+            "Task",
+            lambda: None,
+        )
+
+    def test_bdf0804d_running_finished_and_error_stay_watched(self):
+        own = dict(type="user_message", messageId="msg_paseo", text=self.RESUME)
+        running = self.rows(done("b1"), own, done("b2"))
+        self.assertEqual(self.observe(running, "running")["status"], "accepted")
+        finished = [*running, answer("Finished.")]
+        self.assertEqual(self.observe(finished, "idle")["status"], "reply_candidate")
+        failed = [*running, ERROR]
+        self.assertEqual(self.observe(failed, "error")["status"], "interrupted")
+        self.assertEqual(
+            continuation.trigger(FIELDS, "error", failed[5:], provider="opencode"),
+            "transport",
+        )
+
+    def test_two_paseo_messages_and_other_text(self):
+        own1 = dict(type="user_message", messageId="msg_paseo_1", text=self.RESUME)
+        own2 = dict(type="user_message", messageId="msg_paseo_2", text=self.RESUME)
+        rows = self.rows(own1, own2, done("t1"), ERROR)
+        self.assertEqual(self.observe(rows, "error")["status"], "interrupted")
+        human = dict(type="user_message", messageId="human", text="Continue working please")
+        self.assertEqual(
+            self.observe(self.rows(human, ERROR), "error")["status"], "later_input"
+        )
+
+
 @unittest.skipUnless(__import__("shutil").which("node"), "needs Node for the bridge")
 class BridgeLateRows(unittest.TestCase):
     def setUp(self):
@@ -332,3 +408,127 @@ class BridgeLateRows(unittest.TestCase):
         )
         self.assertEqual(seq, 3)
         self.assertRegex(session, r"^[0-9a-f]{64}$")
+
+
+    def test_own_message_needs_no_client_message_id_in_bridge(self):
+        work = dict(type="user_message", messageId="paseo-1", text="Resume working.")
+        late = done("late")
+        self.write_page(
+            [
+                (1, "resume-turn", work),
+                (2, None, ERROR),
+                (3, None, late),
+            ]
+        )
+        evidence = continuation._native(self.attempt)
+        self.assertEqual(evidence["own"], ["paseo-1"])
+        session, seq = continuation.session(
+            self.place,
+            self.attempt,
+            "error",
+            ERROR,
+            "paseo-1",
+            own=["paseo-1"],
+        )
+        self.assertEqual(seq, 3)
+        self.assertRegex(session, r"^[0-9a-f]{64}$")
+        person = dict(work, clientMessageId="paseo-1")
+        self.write_page(
+            [
+                (1, "resume-turn", person),
+                (2, None, ERROR),
+                (3, None, late),
+            ]
+        )
+        evidence = continuation._native(self.attempt)
+        self.assertEqual(evidence["own"], [])
+        with self.assertRaises(ValueError):
+            continuation.session(
+                self.place,
+                self.attempt,
+                "error",
+                ERROR,
+                "paseo-1",
+                own=["paseo-1"],
+            )
+
+    def test_resume_proof_accepts_paseo_message_after_our_restart(self):
+        resume_id = "62b5b1e1-ad2a-4479-98c8-999cb2eef45a"
+        original = dict(type="user_message", messageId="original", text="Finish the draft")
+        nonce = "resume-" + "a" * 32
+        text = continuation.instruction({"message_id": "original"}, nonce)
+        our_input = dict(
+            type="user_message",
+            messageId=resume_id,
+            text=text,
+        )
+        own = dict(type="user_message", messageId="paseo-1", text="Resume working.")
+        self.write_page(
+            [
+                (1, "started", original),
+                (2, None, ERROR),
+                (3, "continued", our_input),
+                (4, "continued", own),
+                (5, "continued", answer("Completed")),
+            ],
+            status="idle",
+            last_error=None,
+        )
+        session = d.guidance._hash(["host", "agent", "session", "generation", 0])
+        record = dict(
+            nonce=nonce,
+            reason="transport",
+            prompt_hash=d._sha(text),
+            seq=2,
+            resume=dict(
+                id=resume_id,
+                prior_input="original",
+                last=d._sha(TIMEOUT),
+                error=d._sha("The operation timed out."),
+                session=session,
+                expiry=4102444800000,
+            ),
+        )
+        with patch.dict(
+            os.environ,
+            PASEO_HOME=self._resume_home(RestartMessages.RESUME),
+        ):
+            proof = continuation.native_resume(
+                dict(self.attempt, accepted_id="original"),
+                self.place,
+                "Task",
+                record,
+            )
+        self.assertEqual(proof["first"], 3)
+        person = dict(own, clientMessageId="paseo-1")
+        self.write_page(
+            [
+                (1, "started", original),
+                (2, None, ERROR),
+                (3, "continued", our_input),
+                (4, "continued", person),
+                (5, "continued", answer("Completed")),
+            ],
+            status="idle",
+            last_error=None,
+        )
+        with patch.dict(
+            os.environ,
+            PASEO_HOME=self._resume_home(RestartMessages.RESUME),
+        ):
+            with self.assertRaises(ValueError):
+                continuation.native_resume(
+                    dict(self.attempt, accepted_id="original"),
+                    self.place,
+                    "Task",
+                    record,
+                )
+
+    def _resume_home(self, text):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        home = Path(folder.name)
+        (home / "config.json").write_text(
+            json.dumps({"agents": {"resumePrompt": text}})
+        )
+        return str(home)

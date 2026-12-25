@@ -1277,6 +1277,9 @@ try {
     started:typeof accepted.turnId==="string" && !!accepted.turnId.trim() &&
             (!tail.turnId || tail.turnId===accepted.turnId),
     error:agent.lastError?hash(agent.lastError):null,
+    // Paseo's own restart message has no client ID. A person's or peer's message has one.
+    own:interval.filter(e=>e.item.type==="user_message" && e.item.clientMessageId===undefined &&
+      !e.rejected && !e.item.images?.length).map(e=>e.item.messageId),
     quiet:Date.now()-Math.max(...interval.map(e=>Date.parse(e.timestamp)))
   };
   if (operation?.step==="reply") {
@@ -1517,7 +1520,8 @@ try {
           resumed.turnId===earlier.turnId || resumed.seqStart<=seq ||
           resumed.seqEnd>=tail.seqStart ||
           entries.filter(e=>isInput(e) && e.item.messageId===messageId).length!==1 ||
-          later.some(e=>e.item.type!=="parent_input" || peer(e)) ||
+          later.some(e=>peer(e) || (e.item.type!=="parent_input" &&
+            !(operation.paseo && e.item.text===operation.paseo && evidence.own.includes(e.item.messageId)))) ||
           entries.slice(prior+1).some(e=>peer(e) ||
             (e!==resumed && e.item.messageId===messageId)) ||
           (!later.length && tail.turnId!==resumed.turnId &&
@@ -1873,8 +1877,25 @@ def transport_error(error: str, provider: str | None = None) -> bool:
     )
 
 
+def resume_prompt() -> str | None:
+    """The exact text Paseo sends to a chat that its own restart interrupted."""
+    path = Path(os.environ.get("PASEO_HOME") or Path.home() / ".paseo") / "config.json"
+    try:
+        agents = json.loads(path.read_text(encoding="utf-8")).get("agents") or {}
+    except (OSError, ValueError, AttributeError, TypeError):
+        return None
+    if not isinstance(agents, dict):
+        return None
+    text = agents.get("resumePrompt", "Resume working.")
+    return text if isinstance(text, str) and text.strip() else None
+
+
+def own_input(row: dict) -> bool:
+    return row.get("type") == "user_message" and row.get("text") == resume_prompt()
+
+
 def session(
-    place: dict, attempt: dict, status: str, last: dict, input_id: str, pool=None
+    place: dict, attempt: dict, status: str, last: dict, input_id: str, pool=None, own=()
 ) -> tuple[str, int]:
     if pool is None:
         evidence = _native(attempt)
@@ -1895,6 +1916,14 @@ def session(
         or evidence.get("error") != expected_error
         or any(evidence.get(k) != place[k] for k in ("workspace_id", "cwd"))
         or any(evidence.get(k) != attempt[k] for k in ("provider", "model", "mode", "effort"))
+    ):
+        raise ValueError("Native turn evidence changed.")
+    own = tuple(own)
+    reported = evidence.get("own")
+    if own and (
+        not isinstance(reported, list)
+        or not all(isinstance(item, str) and item for item in own)
+        or not set(own) <= set(reported)
     ):
         raise ValueError("Native turn evidence changed.")
     if status == "error":
@@ -2326,6 +2355,7 @@ def native_resume(attempt, place, title, record, *, reserve=None):
         error=resume["error"],
         last=guidance._sha(resume["last"]),
         expiry=resume["expiry"],
+        paseo=resume_prompt(),
     )
     if reserve:
         return _native(attempt, operation, reserve=reserve)

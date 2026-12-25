@@ -1149,7 +1149,7 @@ def _correlate(
                     if kind == "provider_switch":
                         receipt.update(status="later_input")
                         return None
-                    if kind in reply.INPUT_TYPES and not (
+                    if kind in reply.INPUT_TYPES and not continuation.own_input(row) and not (
                         kind == "parent_input"
                         and parent is not None
                         and (limit or lead_follow)
@@ -1221,7 +1221,7 @@ def _correlate(
     parent = _registered_parent(state)
     for row in rows[cursor:]:
         kind = row.get("type")
-        if kind not in reply.INPUT_TYPES:
+        if kind not in reply.INPUT_TYPES or continuation.own_input(row):
             continue
         if not (limit or lead_follow):
             receipt.update(status="later_input")
@@ -1277,12 +1277,16 @@ def _guard_work(place, attempt, info, rows, recovery, pool=None, *, allow_descen
         isinstance(last_input, str) and bool(last_input.strip()),
         "Missing continuation input.",
     )
+    own = [row.get("messageId") for row in rows if continuation.own_input(row)]
+    extra = {"own": own} if own else {}
     if pool:
         session, seq = continuation.session(
-            place, attempt, info["Status"], rows[-2], last_input, pool
+            place, attempt, info["Status"], rows[-2], last_input, pool, **extra
         )
     else:
-        session, seq = continuation.session(place, attempt, info["Status"], rows[-1], last_input)
+        session, seq = continuation.session(
+            place, attempt, info["Status"], rows[-1], last_input, **extra
+        )
     require(
         session == recovery["session"] and seq > (recovery["attempts"] or [recovery])[-1]["seq"],
         "Session or queue changed.",
