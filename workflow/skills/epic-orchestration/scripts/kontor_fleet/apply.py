@@ -635,44 +635,34 @@ def _reason(error: BaseException) -> str:
     return f"Unexpected {type(error).__name__}."
 
 
-def host_watcher(folder: Path) -> tuple[str | None, str | None]:
-    """Read the optional watcher label and grant format from the private host file."""
-    path = folder / _HOST
+def watcher_setting(folder: Path) -> tuple[str | None, str | None] | None:
+    """Read direct_delivery.watcher from the project's orchestration/tooling.yml."""
+    settings = folder / "orchestration/tooling.yml"
     try:
-        data = _regular(path)
+        data = _regular(settings)
     except FileNotFoundError:
-        return None, None
-    host = direct._mapping(_yaml(data))
-    launchd = direct._mapping(host.get("launchd") or {})
-    labels = direct._mapping(launchd.get("labels") or {})
-    label = labels.get("watcher")
-    schema = launchd.get("grant_schema")
+        return None
+    named = direct._mapping(_yaml(data).get("direct_delivery", {})).get("watcher")
+    if named is None:
+        return None
+    named = direct._mapping(named)
+    label = named.get("label")
     return (
         guidance._text(label) if label is not None else None,
-        guidance._text(schema) if schema is not None else None,
+        guidance._text(named.get("schema", watcher._SCHEMA)),
     )
 
 
 def observer(project: Project) -> watcher.Watcher | None:
-    """The watcher that the host file or project setting names, or none."""
-    label, schema = host_watcher(project.config)
-    if label is not None:
-        return watcher.Watcher(
-            project,
-            watcher.LaunchAgent(label, config=project.config),
-            schema=schema or watcher._SCHEMA,
-        )
-    settings = project.config / "orchestration/tooling.yml"
-    if not settings.exists():
+    """The watcher that the project setting names, or none."""
+    setting = watcher_setting(project.config)
+    if setting is None:
         return None
-    named = direct._mapping(_yaml(_regular(settings)).get("direct_delivery", {})).get("watcher")
-    if named is None:
-        return None
-    named = direct._mapping(named)
+    label, schema = setting
     return watcher.Watcher(
         project,
-        watcher.LaunchAgent(guidance._text(named.get("label")), config=project.config),
-        schema=guidance._text(named.get("schema", watcher._SCHEMA)),
+        watcher.LaunchAgent(guidance._text(label), config=project.config),
+        schema=schema,
     )
 
 

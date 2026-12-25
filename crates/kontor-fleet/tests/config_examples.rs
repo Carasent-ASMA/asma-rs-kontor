@@ -1298,18 +1298,6 @@ fn the_host_example_declares_every_bootstrap_section_without_a_secret() {
         document["binaries"].get("asma").is_none(),
         "the neutral host does not require an asma-named executable"
     );
-    let labels = required(&document["launchd"], "labels", "launchd");
-    for key in ["daemon", "desk", "watcher"] {
-        assert!(
-            !required_string(labels, key, "launchd.labels").is_empty(),
-            "launchd.labels.{key} is a non-empty invented job label"
-        );
-    }
-    assert_eq!(
-        required_string(&document["launchd"], "grant_schema", "launchd"),
-        "example/direct-supervision@1",
-        "the neutral host demonstrates an invented optional grant format"
-    );
     let project_command = required_string(&document["project_cli"], "example", "project_cli");
     assert!(
         !project_command.is_empty(),

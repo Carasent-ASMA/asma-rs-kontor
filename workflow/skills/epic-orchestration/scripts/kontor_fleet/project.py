@@ -21,6 +21,10 @@ from .tracking import SelectionError
 ENTRY = Path("orchestration/orchestration.yml")
 
 
+class OtherConfiguration(SelectionError):
+    """The project identity is registered to another configuration directory."""
+
+
 def _folder(path: Path) -> Path:
     if not path.is_absolute() or path.resolve(strict=True) != path or not path.is_dir():
         raise SelectionError("Expected an existing absolute directory without links.")
@@ -141,7 +145,7 @@ class Project:
         _private(self.state)
         value, _ = guidance._json(self.record)
         if value.get("config_dir") != str(self.config) or value.get("project") != self.identity:
-            raise SelectionError("This identity belongs to another configuration directory.")
+            raise OtherConfiguration("This identity belongs to another configuration directory.")
         return value
 
     def tracker(self, *, before_select: Callable[[Path], None] | None = None) -> tracking.Tracker:

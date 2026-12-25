@@ -75,10 +75,11 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `kontor-fleet` gains `recover --digest`, `resolve --assignment` guidance,
   `config_dir` and `policy_hash` in its answers, dispatch `--supervise` and
   `--no-supervise`, held-replica refusal for a followed release, and refusal
-  reasons on standard error without host values. The watcher job label comes
-  from `launchd.labels.watcher` in the private host file, with optional
-  `launchd.grant_schema` for the installed grant format; an explicit `--label`
-  wins and a missing label dispatches as `--no-supervise`.
+  reasons on standard error without host values. The watcher job label and
+  optional grant format come from the existing `direct_delivery.watcher`
+  setting in `orchestration/tooling.yml`, read from the registered project
+  folder; an explicit `--label` wins and a missing label dispatches as
+  `--no-supervise`.
 - `project.cli.operations` may name `fleet` to hand `show`, `resolve`,
   `dispatch`, `result`, `recover` and `authorize-recovery` to `kontor fleet`.
 - `kontor git commit -m <message> [--push]` commits the chosen files in one

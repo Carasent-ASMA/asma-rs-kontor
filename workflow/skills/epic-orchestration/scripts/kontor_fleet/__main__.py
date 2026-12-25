@@ -20,10 +20,10 @@ if __name__ == "__main__" and not __package__:
     raise SystemExit(entry())
 
 from . import direct, dispatch, guidance, watcher  # noqa: E402
-from .apply import _reason, command, host_watcher  # noqa: E402
+from .apply import _reason, command, watcher_setting  # noqa: E402
 from .project import (  # noqa: E402
+    OtherConfiguration,
     Project,
-    SelectionError,
     _digest,
     _fleet,
     _folder,
@@ -111,16 +111,13 @@ def _target(config: Path) -> tuple[Project | None, bool, Path]:
         project = Project(folder, create_state=False)
     except FileNotFoundError:
         return None, False, folder
-    record = getattr(project, "record", None)
-    if record is not None and not (record.exists() or record.is_symlink()):
+    if not (project.record.exists() or project.record.is_symlink()):
         return None, False, folder
     try:
         project._profile()
-    except SelectionError as error:
-        if str(error) == "This identity belongs to another configuration directory.":
-            return None, False, folder
-        raise
-    return project, getattr(project, "config", folder) == folder, folder
+    except OtherConfiguration:
+        return None, False, folder
+    return project, project.config == folder, folder
 
 
 def _override_report(folder: Path) -> dict:
@@ -140,20 +137,19 @@ def _selection(
     profile = project._profile()
     if profile.get("source") == "tracked":
         tracker = project.tracker()
-        if tracker is not None and hasattr(tracker, "selection_report"):
-            report = dict(tracker.selection_report(pin, True))
-            source = report.get("source")
-            if with_replicas and isinstance(source, str) and source.startswith("origin/"):
-                replicas = tracker.sync_replicas(pin)
-                realm = replicas.get("realm") if isinstance(replicas, dict) else None
-                if require_sync and (
-                    not isinstance(replicas, dict)
-                    or replicas.get("status") == "held"
-                    or (isinstance(realm, dict) and realm.get("status") == "held")
-                ):
-                    raise ValueError("Fleet replica sync held. Check fleet selection --sync.")
-                report["replicas"] = replicas
-            return report
+        report = dict(tracker.selection_report(pin, True))
+        source = report.get("source")
+        if with_replicas and isinstance(source, str) and source.startswith("origin/"):
+            replicas = tracker.sync_replicas(pin)
+            realm = replicas.get("realm") if isinstance(replicas, dict) else None
+            if require_sync and (
+                not isinstance(replicas, dict)
+                or replicas.get("status") == "held"
+                or (isinstance(realm, dict) and realm.get("status") == "held")
+            ):
+                raise ValueError("Fleet replica sync held. Check fleet selection --sync.")
+            report["replicas"] = replicas
+        return report
     return dict(
         config_dir=str(pin),
         policy_hash=hashlib.sha256(_regular(_fleet(pin))).hexdigest(),
@@ -175,7 +171,7 @@ def _selection_changed(project: Project, pin: Path) -> bool:
 
 def _check_handoff(project: Project | None, own: bool, pin: Path, host: Path, route: dict) -> None:
     """Recheck the original proposal and host, never refreshing the selection."""
-    if own and project is not None and getattr(project, "config", None) is not None:
+    if own and project is not None:
         if _selection_changed(project, pin):
             raise ValueError("selected config changed during guidance")
     try:
@@ -204,11 +200,9 @@ def _check_handoff(project: Project | None, own: bool, pin: Path, host: Path, ro
 
 def _watch_owner(machine: Project, label: str, schema: str | None):
     source = machine if machine._profile()["source"] == "local" else machine.tracker()
-    config = getattr(machine, "config", None)
-    job_config = config if config is not None else Path(label)
     return watcher.Watcher(
         source,
-        watcher.LaunchAgent(label, config=job_config),
+        watcher.LaunchAgent(label, config=machine.config),
         schema=schema or watcher._SCHEMA,
     )
 
@@ -216,12 +210,9 @@ def _watch_owner(machine: Project, label: str, schema: str | None):
 def _apply_owner(project: Project, label: str | None, folder: Path):
     if label is None:
         return None
-    schema = host_watcher(folder)[1] or watcher._SCHEMA
-    return watcher.Watcher(
-        project if project._profile()["source"] == "local" else project.tracker(),
-        watcher.LaunchAgent(label, config=folder),
-        schema=schema,
-    )
+    setting = watcher_setting(folder)
+    schema = setting[1] if setting is not None else None
+    return _watch_owner(project, label, schema)
 
 
 def run(args: argparse.Namespace):
@@ -242,7 +233,7 @@ def run(args: argparse.Namespace):
         project = Project(args.config_dir, create_state=False)
         if guessed:
             print(f"Folder: {project.config}", file=sys.stderr)
-        owner = _apply_owner(project, getattr(args, "label", None), args.config_dir)
+        owner = _apply_owner(project, args.label, args.config_dir)
 
         def show(line):
             print(line, file=sys.stderr)
@@ -275,7 +266,7 @@ def run(args: argparse.Namespace):
 
     machine, own, folder = _target(args.config_dir)
     target = machine if own else None
-    config = getattr(target, "config", folder) if target is not None else folder
+    config = target.config if target is not None else folder
     if args.action == "show":
         if args.worktree:
             if target is not None:
@@ -306,11 +297,12 @@ def run(args: argparse.Namespace):
     if args.action in ("recover", "tick", "authorize-recovery"):
         if target is None:
             raise ValueError("This folder is not a registered project.")
-        host_label, host_schema = host_watcher(config)
-        label = getattr(args, "label", None) or host_label
+        setting = watcher_setting(config)
+        named_label, schema = setting if setting is not None else (None, None)
+        label = args.label if args.label is not None else named_label
         if label is None:
-            raise ValueError("The host file names no watcher label.")
-        owner = _watch_owner(target, label, host_schema)
+            raise ValueError("The project settings name no watcher label.")
+        owner = _watch_owner(target, label, schema)
         if args.action == "tick":
             return owner.tick()
         pin = target.selected()
@@ -406,7 +398,7 @@ def run(args: argparse.Namespace):
             else:
                 pin = target.selected() if target is not None else folder
             supervise = False
-            label, schema = getattr(args, "label", None), None
+            label, schema = args.label, None
         else:
             if args.pin:
                 raise ValueError("A historical snapshot cannot grant a new dispatch.")
@@ -415,13 +407,14 @@ def run(args: argparse.Namespace):
                 selection = _selection(target, pin, require_sync=True)
             else:
                 pin = folder
-            host_label, schema = host_watcher(folder)
-            label = args.label if args.label is not None else host_label
+            setting = watcher_setting(config) if target is not None else None
+            named_label, schema = setting if setting is not None else (None, None)
+            label = args.label if args.label is not None else named_label
             if args.supervise is not None:
                 supervise = bool(args.supervise)
             else:
                 supervise = label is not None
-        explicit_label = getattr(args, "label", None) is not None
+        explicit_label = args.label is not None
         owner = None
         if not args.observe and supervise and label is not None and target is not None:
             owner = _watch_owner(target, label, schema)

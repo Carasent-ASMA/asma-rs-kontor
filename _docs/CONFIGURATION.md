@@ -308,7 +308,7 @@ It is a bootstrap input, never an activated policy.
 | `provider_accounts` | mapping | Logical fleet slot → `{provider, native_alias, harness, credential, serves, efforts?, qualification?}`. `native_alias` is this host's runtime account id; `credential` is a reference, never a value; `serves` maps each canonical fleet model to the model id this route launches (`route_model_id`); a cross-provider route, or a route with a different launch id, also states `qualification`. |
 | `routes` | mapping | Fleet domain → ordered logical slots this host enables. A slot omitted here is unavailable on this host. |
 | `keychain` | mapping | `service_prefix` for credential references. |
-| `launchd` | mapping | `labels.daemon` and `labels.desk` name local services; optional `labels.watcher` names the direct-supervision watcher job and optional `grant_schema` names its installed grant format (default `kontor/direct-supervision@1`). A dispatch without an explicit `--label` uses this watcher label; without either label it runs as `--no-supervise`. |
+| `launchd` | mapping | Service labels for the daemon and desk. |
 
 **Task checkout sources.** `host.checkouts.root` identifies the existing source
 whose canonical checkout root equals the durable `Project.root_path`.
@@ -2910,13 +2910,15 @@ kontor fleet authorize-recovery --standing-sha256 SHA256 --binding-key KEY
 
 Each takes `--config-dir PATH` or `KONTOR_CONFIG_DIR`. A registered project
 folder uses that project's machine selection; any other chosen folder is read
-directly for that call and never changes the machine's saved selection. Reading
-(`show`, `resolve`, `dispatch --observe`, `result`) starts nothing and does not
-move a saved selection. The watcher job name and optional grant format come
-from `launchd.labels.watcher` and `launchd.grant_schema` in the selected
-folder's private `host.yml`; an explicit `--label` wins. Without a watcher label
-dispatch behaves as `--no-supervise`, and `--supervise`/`--no-supervise` choose
-explicitly. A dispatch refuses a followed release whose replicas are held.
+directly for that call and never changes the machine's saved selection. Naming
+the registered project folder explicitly with `--config-dir` still counts as
+the machine's own folder. Reading (`show`, `resolve`, `dispatch --observe`,
+`result`) starts nothing and does not move a saved selection. The watcher job
+name and optional grant format come from the existing `direct_delivery.watcher`
+setting (`label` and optional `schema`) in the registered project folder's
+`orchestration/tooling.yml`; an explicit `--label` wins. Without a watcher
+label dispatch behaves as `--no-supervise`, and `--supervise`/`--no-supervise`
+choose explicitly. A dispatch refuses a followed release whose replicas are held.
 
 ### Applying an edited private fleet
 
@@ -2940,14 +2942,14 @@ private folder registered on this computer, which the command prints. With two o
 more registered folders it asks for `--config-dir`.
 
 To see how many approved roles the watcher still covers after the change, name
-the watcher in `host.yml` under `launchd.labels.watcher` (and its optional grant
-format in `launchd.grant_schema`), or keep the older project setting in
-`orchestration/tooling.yml`:
+the watcher in `orchestration/tooling.yml`. `label` is its launchd label and
+`schema` is needed only when its record uses another one:
 
 ```yaml
 direct_delivery:
   watcher:
     label: com.example.kontor-watcher
+    schema: example/direct-supervision@1
 ```
 
 This only counts, after the change is active. It grants nothing, and a watcher

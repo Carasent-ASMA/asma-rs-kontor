@@ -38,15 +38,22 @@ def sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def write_host(folder: Path, *, watcher_label=None, grant_schema=None, extra=None):
-    labels = {"daemon": "example.daemon"}
-    if watcher_label is not None:
-        labels["watcher"] = watcher_label
-    launchd = {"labels": labels}
-    if grant_schema is not None:
-        launchd["grant_schema"] = grant_schema
-    host = {"schema_version": 1, "launchd": launchd, **(extra or {})}
+def write_host(folder: Path, *, extra=None):
+    host = {"schema_version": 1, "launchd": {"labels": {"daemon": "example.daemon"}}}
+    host.update(extra or {})
     (folder / "host.yml").write_text(yaml.safe_dump(host))
+
+
+def write_watcher(folder: Path, *, label=None, schema=None):
+    path = folder / "orchestration/tooling.yml"
+    tooling = yaml.safe_load(path.read_text()) if path.exists() else {}
+    direct_delivery = tooling.setdefault("direct_delivery", {})
+    named = {key: value for key, value in (("label", label), ("schema", schema)) if value is not None}
+    if named:
+        direct_delivery["watcher"] = named
+    else:
+        direct_delivery.pop("watcher", None)
+    path.write_text(yaml.safe_dump(tooling))
 
 
 def inputs(root: Path) -> tuple[Path, Path]:
@@ -213,7 +220,8 @@ def test_resolve_assignment_prepares_guidance_and_rechecks_host_and_policy(world
 
 def test_dispatch_label_precedence_supervise_defaults_and_observe(world, monkeypatch, capsys):
     tmp_path, folder, machine, pin = world
-    write_host(folder, watcher_label="example.host-watcher", grant_schema="example/grant@1")
+    write_watcher(folder, label="example.watcher", schema="example/grant@1")
+    pin = machine.current(force=True)
     assignment, placement = inputs(tmp_path)
     seen = []
 
@@ -238,18 +246,19 @@ def test_dispatch_label_precedence_supervise_defaults_and_observe(world, monkeyp
     assert code == 0
     first = seen[-1]
     assert first["supervise"] and not first["require_watch"]
-    assert first["grant"] == "example.host-watcher:example/grant@1"
+    assert first["grant"] == "example.watcher:example/grant@1"
     assert json.loads(out)["config_dir"] == str(pin) and json.loads(out)["snapshot"] == pin.name
 
     code, _, _ = invoke(monkeypatch, capsys, *base, "--no-supervise")
     assert code == 0 and not seen[-1]["supervise"] and seen[-1]["watch_grant"] is None
     code, _, _ = invoke(monkeypatch, capsys, *base, "--supervise")
-    assert code == 0 and seen[-1]["supervise"] and seen[-1]["grant"].startswith("example.host-watcher:")
+    assert code == 0 and seen[-1]["supervise"] and seen[-1]["grant"].startswith("example.watcher:")
     code, _, _ = invoke(monkeypatch, capsys, *base, "--label", "example.explicit")
     assert code == 0 and seen[-1]["require_watch"]
     assert seen[-1]["grant"] == "example.explicit:example/grant@1"
 
-    write_host(folder)
+    write_watcher(folder)
+    pin = machine.current(force=True)
     code, _, _ = invoke(monkeypatch, capsys, *base)
     assert code == 0 and not seen[-1]["supervise"] and seen[-1]["watch_grant"] is None
     code, _, _ = invoke(monkeypatch, capsys, *base, "--supervise")
@@ -274,7 +283,7 @@ def test_dispatch_label_precedence_supervise_defaults_and_observe(world, monkeyp
 
 def test_result_recover_and_authorize_use_the_saved_snapshot(world, monkeypatch, capsys, tmp_path):
     _, folder, machine, pin = world
-    write_host(folder, watcher_label="example.watcher", grant_schema="example/grant@1")
+    write_watcher(folder, label="example.watcher", schema="example/grant@1")
     fleet = folder / "orchestration/fleet.yml"
     fleet.write_bytes(fleet.read_bytes() + b"# unselected\n")
     history = sorted(machine.history.iterdir())
@@ -332,17 +341,13 @@ def test_refusals_are_truthful_safe_and_change_nothing(world, monkeypatch, capsy
     _, folder, machine, pin = world
     secret = "SECRET-ACCOUNT-VALUE-12345.example.invalid"
     (folder / "host.yml").write_text(f"provider_accounts: [{secret}\n")
-    assignment, placement = inputs(tmp_path)
-    calls = []
-    monkeypatch.setattr(dispatch, "dispatch", lambda *args, **kwargs: calls.append(args) or {})
     code, out, err = invoke(
-        monkeypatch, capsys, "--config-dir", str(folder), "dispatch",
-        "--binding-key", BINDING, "--assignment", str(assignment),
-        "--placement", str(placement),
+        monkeypatch, capsys, "--config-dir", str(folder), "resolve",
+        "--binding-key", BINDING, "--host-file", str(folder / "host.yml"),
     )
     assert code == 1 and json.loads(out)["status"] == "held"
-    assert "Invalid YAML configuration." in err
-    assert secret not in out + err and not calls
+    assert "Cannot verify the selected fleet or host configuration." in err
+    assert secret not in out + err
 
     code, out, err = invoke(
         monkeypatch, capsys, "--config-dir", str(tmp_path / "absent"), "show",
@@ -420,7 +425,7 @@ def test_held_replica_refuses_dispatch_and_is_reported(tmp_path, monkeypatch, ca
     assert "checked" in shown
 
 
-def test_watcher_commands_use_host_label_schema_and_explicit_label(world, monkeypatch, capsys):
+def test_watcher_commands_use_project_setting_and_explicit_label(world, monkeypatch, capsys):
     _, folder, machine, pin = world
     seen = []
 
@@ -432,16 +437,28 @@ def test_watcher_commands_use_host_label_schema_and_explicit_label(world, monkey
     digest = "a" * 64
     code, out, err = invoke(monkeypatch, capsys, "--config-dir", str(folder), "recover", "--digest", digest)
     assert code == 1 and json.loads(out)["status"] == "held"
-    assert "The host file names no watcher label." in err
-    write_host(folder, watcher_label="example.host-watcher")
+    assert "The project settings name no watcher label." in err
+    write_watcher(folder, label="example.watcher")
     code, _, _ = invoke(monkeypatch, capsys, "--config-dir", str(folder), "recover", "--digest", digest)
-    assert code == 0 and seen[-1] == ("example.host-watcher", watcher._SCHEMA, pin, digest)
-    write_host(folder, watcher_label="example.host-watcher", grant_schema="example/grant@1")
+    assert code == 0 and seen[-1] == ("example.watcher", watcher._SCHEMA, pin, digest)
+    write_watcher(folder, label="example.watcher", schema="example/grant@1")
     code, _, _ = invoke(
         monkeypatch, capsys, "--config-dir", str(folder), "recover", "--digest", digest,
         "--label", "example.explicit",
     )
     assert code == 0 and seen[-1][:2] == ("example.explicit", "example/grant@1")
+    ticks = []
+    monkeypatch.setattr(
+        watcher.Watcher, "tick",
+        lambda self: ticks.append((self.standing.label, self.schema)) or [],
+    )
+    code, out, _ = invoke(monkeypatch, capsys, "--config-dir", str(folder), "tick")
+    assert code == 0 and json.loads(out) == []
+    assert ticks[-1] == ("example.watcher", "example/grant@1")
+    code, _, _ = invoke(
+        monkeypatch, capsys, "--config-dir", str(folder), "tick", "--label", "example.explicit",
+    )
+    assert code == 0 and ticks[-1] == ("example.explicit", "example/grant@1")
     authorized = []
 
     def authorize(self, selected, standing, bindings):
@@ -454,7 +471,7 @@ def test_watcher_commands_use_host_label_schema_and_explicit_label(world, monkey
         "--standing-sha256", "b" * 64, "--binding-key", BINDING,
     )
     assert code == 0 and authorized == [
-        ("example.host-watcher", "example/grant@1", pin, "b" * 64, (BINDING,))
+        ("example.watcher", "example/grant@1", pin, "b" * 64, (BINDING,))
     ]
     assert machine.selected() == pin
 
@@ -463,7 +480,7 @@ def test_chosen_folder_cannot_recover_or_authorize(world, monkeypatch, capsys, t
     _, folder, machine, pin = world
     chosen = tmp_path / "chosen"
     shutil.copytree(folder, chosen, ignore=shutil.ignore_patterns("host.yml"))
-    write_host(chosen, watcher_label="example.watcher")
+    write_watcher(chosen, label="example.watcher")
     for command in (["recover", "--digest", "a" * 64], [
         "authorize-recovery", "--standing-sha256", "b" * 64, "--binding-key", BINDING,
     ]):
