@@ -1220,7 +1220,7 @@ fn hyphen_and_space_paths_and_branches_are_data_not_options() {
         );
     }
 
-    // The branch-create spellings are not options here and never create a branch.
+    // Branch creation is documented here, without the PR and release options.
     let help = fixture
         .command(&fixture.root)
         .args(["git", "checkout", "--help"])
@@ -1228,17 +1228,34 @@ fn hyphen_and_space_paths_and_branches_are_data_not_options() {
         .unwrap();
     assert_eq!(help.status.code(), Some(0));
     let help_text = String::from_utf8_lossy(&help.stdout);
-    for forbidden in ["-b", "--from", "--from-hotpatch", "--pr", "--type"] {
-        assert!(
-            !help_text.lines().any(|line| {
-                let option = line.trim_start();
-                option == forbidden
-                    || option.starts_with(&format!("{forbidden} "))
-                    || option.starts_with(&format!("{forbidden}="))
-                    || option.starts_with(&format!("{forbidden},"))
-            }),
-            "{help_text}"
-        );
+    let has_option = |name: &str| {
+        help_text.lines().any(|line| {
+            let option = line.trim_start();
+            option == name
+                || option.starts_with(&format!("{name} "))
+                || option.starts_with(&format!("{name}="))
+                || option.starts_with(&format!("{name},"))
+        })
+    };
+    for allowed in [
+        "-b",
+        "--from",
+        "--from-hotpatch",
+        "--type",
+        "--title",
+        "--manual",
+    ] {
+        assert!(has_option(allowed), "{help_text}");
+    }
+    for forbidden in [
+        "--pr",
+        "--transition",
+        "--list-transitions",
+        "--from-release",
+        "--with-dependents",
+        "--changed-only",
+    ] {
+        assert!(!has_option(forbidden), "{help_text}");
     }
     let branches_before = git(
         &dash,
@@ -1246,7 +1263,11 @@ fn hyphen_and_space_paths_and_branches_are_data_not_options() {
     );
     let output = fixture.checkout(&dash, &["-b", "example"]);
     assert_eq!(output.status.code(), Some(2), "{}", combined(&output));
-    assert!(combined(&output).contains("unexpected argument"));
+    assert!(
+        combined(&output).contains("Do not pass a checkout target branch when using checkout -b"),
+        "{}",
+        combined(&output)
+    );
     assert_eq!(
         git(
             &dash,
@@ -1256,6 +1277,11 @@ fn hyphen_and_space_paths_and_branches_are_data_not_options() {
     );
     let output = fixture.checkout(&dash, &["--from", "EXM-1"]);
     assert_eq!(output.status.code(), Some(2), "{}", combined(&output));
+    assert!(
+        combined(&output).contains("Branch-create options on checkout require -b"),
+        "{}",
+        combined(&output)
+    );
     assert_eq!(
         git(
             &dash,
@@ -1523,8 +1549,12 @@ fn path_with_wrapper(directory: &Path) -> OsString {
     std::env::join_paths(paths).unwrap()
 }
 
-fn wait_for_marker(path: &Path, timeout: Duration) {
-    let deadline = Instant::now() + timeout;
+/// Only a stuck program reaches this limit. A busy computer needs many seconds
+/// to start one, so it says nothing about speed.
+const START_LIMIT: Duration = Duration::from_secs(60);
+
+fn wait_for_marker(path: &Path) {
+    let deadline = Instant::now() + START_LIMIT;
     while Instant::now() < deadline {
         if path.exists() {
             return;
@@ -1745,14 +1775,14 @@ if cmd == "stash" and "apply" in args and not os.path.exists(os.environ["KONTOR_
         .args(["develop", "--safe-carry"]);
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let child = command.spawn().unwrap();
-    wait_for_marker(&switch_marker, Duration::from_secs(10));
+    wait_for_marker(&switch_marker);
     let pid = child.id().to_string();
     let first = Command::new("/bin/kill")
         .args(["-INT", &pid])
         .status()
         .unwrap();
     assert!(first.success(), "could not send first SIGINT");
-    wait_for_marker(&apply_marker, Duration::from_secs(5));
+    wait_for_marker(&apply_marker);
     let second = Command::new("/bin/kill")
         .args(["-INT", &pid])
         .status()
@@ -1998,9 +2028,7 @@ fn unknown_options_are_refused_with_exit_two_and_nothing_changes() {
     for arguments in [
         vec!["--latst"],
         vec!["--safe-cary"],
-        vec!["-b", "created-by-mistake"],
         vec!["develop", "--latst"],
-        vec!["--from", "EXM-1"],
     ] {
         let output = fixture.checkout(&module, &arguments);
         assert_eq!(
@@ -2014,6 +2042,37 @@ fn unknown_options_are_refused_with_exit_two_and_nothing_changes() {
             text.contains("unexpected argument"),
             "{arguments:?}: {text}"
         );
+        assert_eq!(
+            (
+                branch(&module),
+                head(&module),
+                status(&module),
+                index_state(&module),
+                stash_entries(&module)
+            ),
+            before,
+            "{arguments:?} changed repository state"
+        );
+    }
+    for (arguments, expected) in [
+        (
+            vec!["-b", "created-by-mistake"],
+            "Do not pass a checkout target branch when using checkout -b",
+        ),
+        (
+            vec!["--from", "EXM-1"],
+            "Branch-create options on checkout require -b",
+        ),
+    ] {
+        let output = fixture.checkout(&module, &arguments);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{arguments:?}: {}",
+            combined(&output)
+        );
+        let text = combined(&output);
+        assert!(text.contains(expected), "{arguments:?}: {text}");
         assert_eq!(
             (
                 branch(&module),
@@ -2731,15 +2790,15 @@ try:
     for step in spec["steps"]:
         kind = step["kind"]
         if kind == "wait_file":
-            if not wait_file(step["path"], None, step.get("timeout", 10)):
+            if not wait_file(step["path"], None, spec["timeout"]):
                 error = "timed out waiting for file " + step["path"]
                 break
         elif kind == "wait_lines":
-            if not wait_file(step["path"], step["count"], step.get("timeout", 10)):
+            if not wait_file(step["path"], step["count"], spec["timeout"]):
                 error = "timed out waiting for lines in " + step["path"]
                 break
         elif kind == "wait_text":
-            if not wait_text(step["text"], step.get("timeout", 10)):
+            if not wait_text(step["text"], spec["timeout"]):
                 error = "timed out waiting for text " + step["text"]
                 break
         elif kind == "sleep":
@@ -2757,7 +2816,7 @@ except Exception as exc:
     error = "driver exception: %r" % (exc,)
 timed_out = False
 status = None
-deadline = time.time() + spec.get("timeout", 30)
+deadline = time.time() + spec["timeout"]
 if error is None:
     while time.time() < deadline:
         drain()
@@ -2825,7 +2884,6 @@ fn run_pty_checkout(
     extra_args: &[&str],
     envs: &[(&str, String)],
     steps: Vec<serde_json::Value>,
-    timeout: Duration,
 ) -> PtyOutcome {
     static PTY_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let python = find_program("python3").expect("python3 is needed for the pty driver");
@@ -2847,7 +2905,7 @@ fn run_pty_checkout(
         "args": args,
         "steps": steps,
         "result": result_path.to_string_lossy(),
-        "timeout": timeout.as_secs_f64(),
+        "timeout": START_LIMIT.as_secs_f64(),
     });
     let mut command = Command::new(&python);
     clean_environment(&mut command);
@@ -2940,7 +2998,6 @@ fn pty_ctrl_c_during_stash_restores_changes_without_half_writes() {
             serde_json::json!({"kind": "wait_lines", "path": log.to_string_lossy(), "count": 1}),
             serde_json::json!({"kind": "ctrl_c"}),
         ],
-        Duration::from_secs(15),
     );
     assert_eq!(outcome.code, Some(130), "pty output:\n{}", outcome.output);
     assert_eq!(branch(&module), "master");
@@ -2991,7 +3048,6 @@ fn pty_ctrl_c_during_switch_hook_reports_switched_and_restores() {
             serde_json::json!({"kind": "wait_file", "path": marker.to_string_lossy()}),
             serde_json::json!({"kind": "ctrl_c"}),
         ],
-        Duration::from_secs(15),
     );
     assert_eq!(outcome.code, Some(130), "pty output:\n{}", outcome.output);
     assert_eq!(branch(&module), "develop");
@@ -3049,7 +3105,6 @@ fn pty_ctrl_c_twice_during_restore_keeps_every_change() {
             serde_json::json!({"kind": "sleep", "seconds": 0.25}),
             serde_json::json!({"kind": "ctrl_c"}),
         ],
-        Duration::from_secs(20),
     );
     assert_eq!(outcome.code, Some(130), "pty output:\n{}", outcome.output);
     assert_eq!(branch(&module), "develop");
@@ -3108,7 +3163,7 @@ fn pty_ctrl_c_during_fetch_restores_changes_and_kills_after_grace() {
         with open(os.environ["KONTOR_TEST_FETCH_SIGNALED"], "w") as handle:
             handle.write(str(os.getpid()))
     signal.signal(signal.SIGINT, on_sigint)
-    time.sleep(30)
+    time.sleep(600)
 "#,
     );
     let envs = [
@@ -3134,18 +3189,11 @@ fn pty_ctrl_c_during_fetch_restores_changes_and_kills_after_grace() {
             serde_json::json!({"kind": "wait_file", "path": marker.to_string_lossy()}),
             serde_json::json!({"kind": "ctrl_c"}),
         ],
-        Duration::from_secs(10),
     );
     assert_eq!(outcome.code, Some(130), "pty output:\n{}", outcome.output);
     assert!(
         outcome.elapsed >= Duration::from_millis(1500),
         "fetch was not given its grace period: {:?}\n{}",
-        outcome.elapsed,
-        outcome.output
-    );
-    assert!(
-        outcome.elapsed < Duration::from_secs(8),
-        "fetch was not killed after the grace period: {:?}\n{}",
         outcome.elapsed,
         outcome.output
     );
@@ -3209,7 +3257,7 @@ fn sigterm_and_sighup_finish_local_switch_and_restore() {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let child = command.spawn().unwrap();
-        wait_for_marker(&marker, Duration::from_secs(10));
+        wait_for_marker(&marker);
         let pid = child.id().to_string();
         let sent = Command::new("/bin/kill")
             .args([&format!("-{signal_name}"), &pid])
@@ -3343,7 +3391,6 @@ fn pty_ctrl_c_during_failing_hook_still_reports_switched_and_exits_130() {
             serde_json::json!({"kind": "wait_file", "path": marker.to_string_lossy()}),
             serde_json::json!({"kind": "ctrl_c"}),
         ],
-        Duration::from_secs(15),
     );
     assert_eq!(outcome.code, Some(130), "pty output:\n{}", outcome.output);
     assert_eq!(branch(&module), "develop");

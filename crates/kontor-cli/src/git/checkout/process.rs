@@ -30,7 +30,7 @@ const NOISE_PREFIXES: &[&str] = &[
     "hint:",
 ];
 
-pub(super) fn install_interrupt_handler() {
+pub(crate) fn install_interrupt_handler() {
     INSTALL.call_once(|| {
         let (ready_sender, ready_receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -89,12 +89,12 @@ pub(super) fn install_interrupt_handler() {
     });
 }
 
-pub(super) fn interrupted() -> bool {
+pub(crate) fn interrupted() -> bool {
     INTERRUPTED.load(Ordering::SeqCst)
 }
 
 #[derive(Debug)]
-pub(super) struct RunResult {
+pub(crate) struct RunResult {
     pub code: i32,
     pub stdout: String,
     pub stderr: String,
@@ -102,12 +102,12 @@ pub(super) struct RunResult {
 }
 
 impl RunResult {
-    pub(super) fn success(&self) -> bool {
+    pub(crate) fn success(&self) -> bool {
         self.code == 0 && !self.interrupted
     }
 
     /// The one-line git diagnosis the present command reports.
-    pub(super) fn detail(&self) -> String {
+    pub(crate) fn detail(&self) -> String {
         let stderr_lines: Vec<String> = self
             .stderr
             .lines()
@@ -146,13 +146,13 @@ fn is_noise(line: &str) -> bool {
     NOISE_PREFIXES.iter().any(|prefix| line.starts_with(prefix))
 }
 
-pub(super) fn say(text: impl std::fmt::Display) {
+pub(crate) fn say(text: impl std::fmt::Display) {
     let mut out = std::io::stdout();
     let _ = writeln!(out, "{text}");
     let _ = out.flush();
 }
 
-pub(super) fn error(text: impl std::fmt::Display) {
+pub(crate) fn error(text: impl std::fmt::Display) {
     crate::output::note(text);
 }
 
@@ -176,7 +176,7 @@ pub(super) fn shell_quote(value: &str) -> String {
     quoted
 }
 
-pub(super) fn display_command(cwd: &Path, args: &[&str]) -> String {
+pub(crate) fn display_command(cwd: &Path, args: &[&str]) -> String {
     let mut parts = vec![
         "git".to_owned(),
         "-C".to_owned(),
@@ -328,9 +328,19 @@ fn execute_with_input(
         let _ = thread.join();
     }
     if verbose {
-        for line in stderr.lines().chain(stdout.lines()) {
+        for line in stderr.lines() {
             if !line.trim().is_empty() {
                 say(format!("git: {}", line.trim_end()));
+            }
+        }
+        // Machine lists such as `ls-tree -z` and `check-ignore -z` are NUL
+        // separated. The command itself is still shown above, but raw NUL
+        // output is kept out of the terminal.
+        if !stdout.contains('\0') {
+            for line in stdout.lines() {
+                if !line.trim().is_empty() {
+                    say(format!("git: {}", line.trim_end()));
+                }
             }
         }
     }
@@ -369,7 +379,7 @@ fn read_all(pipe: Option<impl Read>) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-pub(super) fn read_git(cwd: &Path, args: &[&str], verbose: bool) -> RunResult {
+pub(crate) fn read_git(cwd: &Path, args: &[&str], verbose: bool) -> RunResult {
     let mut command = gitcmd::read_only(cwd);
     command.args(args);
     execute(
@@ -399,7 +409,7 @@ pub(super) fn read_git_with_input(
 }
 
 /// A local file-changing command that is always allowed to finish.
-pub(super) fn write_git(cwd: &Path, args: &[&str], verbose: bool) -> RunResult {
+pub(crate) fn write_git(cwd: &Path, args: &[&str], verbose: bool) -> RunResult {
     let mut command = gitcmd::write(cwd);
     command.args(args);
     execute(
@@ -411,7 +421,7 @@ pub(super) fn write_git(cwd: &Path, args: &[&str], verbose: bool) -> RunResult {
 }
 
 /// A network command: the only step that may be stopped on interrupt.
-pub(super) fn network_git(cwd: &Path, args: &[&str], verbose: bool) -> RunResult {
+pub(crate) fn network_git(cwd: &Path, args: &[&str], verbose: bool) -> RunResult {
     let mut command = gitcmd::write(cwd);
     command.args(args);
     execute(

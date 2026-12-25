@@ -403,6 +403,15 @@ pub struct JiraPreflight {
     pub stats: JiraReadStats,
 }
 
+enum CredentialSource {
+    Keychain {
+        alias: String,
+        scope: JiraCredentialScope,
+        keychain: Arc<dyn KeychainBackend>,
+    },
+    Direct(crate::credentials::JiraCredentials),
+}
+
 /// The read-only Jira client.
 ///
 /// It has no method that can issue a Jira write. The credential is resolved for
@@ -411,9 +420,7 @@ pub struct JiraReadOnly {
     endpoint: Url,
     project_key: String,
     scope_jql: String,
-    credential_alias: String,
-    credential_scope: JiraCredentialScope,
-    keychain: Arc<dyn KeychainBackend>,
+    source: CredentialSource,
     client: Client,
     limits: JiraReadLimits,
     retry: JiraRetryPolicy,
@@ -469,7 +476,62 @@ impl JiraReadOnly {
                 "the credential alias is empty, oversized or unsupported",
             )
         })?;
-        let project_key = config.project_key.trim().to_owned();
+        Self::compose(
+            config.endpoint,
+            config.project_key,
+            config.scope_jql,
+            CredentialSource::Keychain {
+                alias: config.credential_alias,
+                scope: credential_scope,
+                keychain,
+            },
+            config.limits,
+            config.retry,
+        )
+    }
+
+    /// Compose a read-only client with a directly supplied e-mail and API token,
+    /// for a person at a shell who has no Kontor realm keychain entry.
+    ///
+    /// # Errors
+    /// A refused configuration or an empty, oversized or control-character
+    /// credential.
+    pub fn with_credentials(
+        endpoint: impl Into<String>,
+        project_key: impl Into<String>,
+        scope_jql: impl Into<String>,
+        email: impl Into<String>,
+        api_token: impl Into<String>,
+        limits: JiraReadLimits,
+        retry: JiraRetryPolicy,
+    ) -> Result<Self, JiraReadError> {
+        let credentials = crate::credentials::direct_credentials(email.into(), api_token.into())
+            .map_err(|_| {
+                JiraReadError::new(
+                    JiraReadFailure::Credential,
+                    JiraReadStats::default(),
+                    "the supplied credential is not supported",
+                )
+            })?;
+        Self::compose(
+            endpoint.into(),
+            project_key.into(),
+            scope_jql.into(),
+            CredentialSource::Direct(credentials),
+            limits,
+            retry,
+        )
+    }
+
+    fn compose(
+        endpoint: String,
+        project_key: String,
+        scope_jql: String,
+        source: CredentialSource,
+        limits: JiraReadLimits,
+        retry: JiraRetryPolicy,
+    ) -> Result<Self, JiraReadError> {
+        let project_key = project_key.trim().to_owned();
         if project_key.is_empty()
             || project_key.len() > MAX_PROJECT_KEY
             || !project_key.bytes().enumerate().all(|(index, byte)| {
@@ -486,7 +548,7 @@ impl JiraReadOnly {
                 "the project key is not an uppercase Jira project key",
             ));
         }
-        let scope_jql = config.scope_jql.trim().to_owned();
+        let scope_jql = scope_jql.trim().to_owned();
         if scope_jql.is_empty()
             || scope_jql.chars().count() > MAX_SCOPE_JQL
             || scope_jql.chars().any(char::is_control)
@@ -497,9 +559,9 @@ impl JiraReadOnly {
                 "the scope JQL is empty, oversized or contains a control character",
             ));
         }
-        let limits = validated_limits(config.limits)?;
-        let retry = validated_retry(config.retry)?;
-        let endpoint = validated_endpoint(&config.endpoint)?;
+        let limits = validated_limits(limits)?;
+        let retry = validated_retry(retry)?;
+        let endpoint = validated_endpoint(&endpoint)?;
         let client = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(limits.connect_timeout)
@@ -516,9 +578,7 @@ impl JiraReadOnly {
             endpoint,
             project_key,
             scope_jql,
-            credential_alias: config.credential_alias,
-            credential_scope,
-            keychain,
+            source,
             client,
             limits,
             retry,
@@ -546,7 +606,10 @@ impl JiraReadOnly {
     /// The credential alias, never the secret.
     #[must_use]
     pub fn credential_reference(&self) -> &str {
-        &self.credential_alias
+        match &self.source {
+            CredentialSource::Keychain { alias, .. } => alias,
+            CredentialSource::Direct(_) => "",
+        }
     }
 
     /// Prove the keychain entry resolves and Jira accepts an authenticated
@@ -730,8 +793,16 @@ impl JiraReadOnly {
     }
 
     async fn credentials(&self) -> Result<crate::credentials::JiraCredentials, JiraReadError> {
-        let keychain = Arc::clone(&self.keychain);
-        let target = self.credential_scope.target(&self.credential_alias);
+        let (alias, scope, keychain) = match &self.source {
+            CredentialSource::Direct(credentials) => return Ok(credentials.clone()),
+            CredentialSource::Keychain {
+                alias,
+                scope,
+                keychain,
+            } => (alias, scope, keychain),
+        };
+        let keychain = Arc::clone(keychain);
+        let target = scope.target(alias);
         let secret = tokio::time::timeout(
             MAX_CREDENTIAL_TIMEOUT,
             tokio::task::spawn_blocking(move || keychain.secret(&target)),

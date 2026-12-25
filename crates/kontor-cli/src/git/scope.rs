@@ -68,6 +68,7 @@ pub(crate) fn worktree_entry(
     }
     Some(RepoEntry {
         path: scope.to_owned(),
+        url: String::new(),
     })
 }
 
@@ -94,7 +95,10 @@ pub(crate) fn infer_from_cwd(
     if let Some(discovered) = discover_on_cwd_path(&root, &cwd)
         && !all.iter().any(|entry| entry.path == discovered)
     {
-        all.push(RepoEntry { path: discovered });
+        all.push(RepoEntry {
+            path: discovered,
+            url: String::new(),
+        });
     }
     all.sort_by(|left, right| left.path.cmp(&right.path));
     let mut best: Option<&RepoEntry> = None;

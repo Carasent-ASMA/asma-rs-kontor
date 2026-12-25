@@ -8,6 +8,7 @@ use serde_yaml_ng::Value as Yaml;
 #[derive(Debug, Clone)]
 pub(crate) struct RepoEntry {
     pub path: String,
+    pub url: String,
 }
 
 impl RepoEntry {
@@ -67,11 +68,11 @@ pub(crate) fn load(workspace_root: &Path, catalog: &str) -> Result<Vec<RepoEntry
                 "{display}: module {index}.path must be a non-empty string"
             ))
         })?;
-        if non_empty(mapping.get("url")).is_none() {
-            return Err(CatalogError(format!(
+        let module_url = non_empty(mapping.get("url")).ok_or_else(|| {
+            CatalogError(format!(
                 "{display}: module {index}.url must be a non-empty string"
-            )));
-        }
+            ))
+        })?;
         if let Some(branch) = mapping.get("branch")
             && !valid_branch(branch)
         {
@@ -86,6 +87,7 @@ pub(crate) fn load(workspace_root: &Path, catalog: &str) -> Result<Vec<RepoEntry
         }
         records.push(RepoEntry {
             path: module_path.to_owned(),
+            url: module_url.to_owned(),
         });
     }
     Ok(records)
