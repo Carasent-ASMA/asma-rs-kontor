@@ -1,6 +1,9 @@
 //! Direct Jira lookup for branch creation and completion, using the shared
 //! client setup in `crate::jira::client`.
 
+use std::ffi::OsStr;
+
+use clap_complete::engine::CompletionCandidate;
 use kontor_jira::{JiraReadError, JiraReadFailure};
 
 use crate::async_run::{Interrupted, run_future, run_future_interruptible};
@@ -8,19 +11,24 @@ use crate::jira::client::{
     ClientSettings, build_client, build_search_jql, build_search_query, convert_issue,
     filter_issues, looks_like_issue_key, normalize_issue_key, tracker_project_key,
 };
-pub(crate) use crate::jira::client::{JiraIssue, sanitize};
+pub(crate) use crate::jira::client::{JiraIssue, safe_text};
 use crate::jira::config::TrackerSettings;
 
 use crate::output::ExitClass;
 
-use super::super::checkout::process::{error, say};
-use super::super::config::BranchSettings;
+use super::checkout::process::{error, say};
+use super::checkout::selection;
+use super::config::{self, BranchSettings};
 
 fn tracker(settings: &BranchSettings) -> TrackerSettings {
     TrackerSettings {
         site: settings.tracker_site.clone(),
         project_key: settings.tracker_project_key.clone(),
     }
+}
+
+pub(crate) fn tracker_project_key_for_branch(settings: &BranchSettings) -> Result<String, String> {
+    tracker_project_key(&tracker(settings))
 }
 
 fn describe_failure(err: &JiraReadError, search: bool) -> (String, String) {
@@ -169,7 +177,7 @@ pub(crate) fn resolve_issue(
             return Err(ExitClass::Unexpected);
         }
     };
-    let shown_query = sanitize(&normalized);
+    let shown_query = safe_text(&normalized);
     if issues.len() == 1 {
         let issue = issues.into_iter().next().expect("one issue");
         say(format!("Resolved --from '{shown_query}' -> {}", issue.key));
@@ -197,4 +205,27 @@ pub(crate) fn completion_issues(
     current: &str,
 ) -> Option<Vec<JiraIssue>> {
     crate::jira::client::completion_issues(&tracker(settings), current)
+}
+
+/// `--from` / `worktree add` argument completion: matching Jira issues, with
+/// `type: summary` help text. Missing inputs and Jira failures stay silent.
+pub(crate) fn issue_candidates(current: &OsStr) -> Vec<CompletionCandidate> {
+    let Some(current) = current.to_str() else {
+        return Vec::new();
+    };
+    let context = selection::completion_context();
+    let Ok((_, settings)) = config::load_branch(context.config_dir.as_deref()) else {
+        return Vec::new();
+    };
+    let Some(issues) = completion_issues(&settings, current) else {
+        return Vec::new();
+    };
+    issues
+        .into_iter()
+        .map(|issue| {
+            let summary: String = issue.summary.chars().take(80).collect();
+            let help = format!("{}: {}", safe_text(&issue.issue_type), safe_text(&summary));
+            CompletionCandidate::new(issue.key).help(Some(help.into()))
+        })
+        .collect()
 }

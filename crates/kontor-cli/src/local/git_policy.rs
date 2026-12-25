@@ -15,7 +15,7 @@ use serde_yaml_ng::Value as Yaml;
 
 use crate::output::{self, ExitClass};
 
-mod commit;
+pub(crate) mod commit;
 mod worktree;
 
 pub(super) use worktree::{task::integrate, worktree_add};

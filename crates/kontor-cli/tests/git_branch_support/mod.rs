@@ -45,6 +45,9 @@ pub fn clean_environment(command: &mut Command) {
         "ASMA_ORCHESTRATION_SURFACE",
         "EXM_ORCHESTRATION_SURFACE",
         "KONTOR_AUTH",
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "COPILOT_GITHUB_TOKEN",
     ] {
         command.env_remove(name);
     }
