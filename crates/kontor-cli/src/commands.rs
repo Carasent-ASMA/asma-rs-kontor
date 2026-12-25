@@ -21,7 +21,7 @@
 //! second naming decision per command.
 
 use clap::{Arg, ArgAction, ArgMatches, Command};
-use clap_complete::engine::{ArgValueCandidates, CompletionCandidate};
+use clap_complete::engine::{ArgValueCandidates, ArgValueCompleter, CompletionCandidate};
 use kontor_mcp::{ArgType, CallerTier, REGISTRY, ToolSpec};
 
 /// Command groups declared directly in the CLI beside the registry commands.
@@ -143,12 +143,19 @@ fn git_group() -> Command {
                 .help("Target repository, path or workspace root alias"),
         )
         .subcommand(
+            branch_source_options(
             Command::new("checkout")
                 .about("Switch branches in the selected workspace's repositories.")
                 .arg(
+                    Arg::new("create_branch")
+                        .short('b')
+                        .action(ArgAction::SetTrue)
+                        .help("Create a branch from a Jira issue or hotpatch tag"),
+                )
+                .arg(
                     Arg::new("branch")
                         .value_name("BRANCH")
-                        .required(true)
+                        .required(false)
                         .add(ArgValueCandidates::new(crate::git::checkout_completion_candidates)),
                 )
                 .arg(
@@ -216,6 +223,69 @@ fn git_group() -> Command {
                         .action(ArgAction::Set)
                         .help("Workspace root; defaults to walking up to the repository catalog"),
                 ),
+            ),
+        )
+        .subcommand(
+            Command::new("branch")
+                .about("Create or list branches in the selected repository.")
+                .subcommand_required(true)
+                .arg_required_else_help(true)
+                .subcommand(
+                    branch_source_options(
+                        Command::new("create")
+                            .about("Create a branch from a Jira issue or hotpatch tag.")
+                            .arg(
+                                Arg::new("dry_run")
+                                    .long("dry-run")
+                                    .action(ArgAction::SetTrue)
+                                    .help("Show planned branch commands"),
+                            )
+                            .arg(
+                                Arg::new("verbose")
+                                    .long("verbose")
+                                    .action(ArgAction::SetTrue)
+                                    .help("Show the underlying Git commands and output"),
+                            )
+                            .arg(
+                                Arg::new("config_dir")
+                                    .long("config-dir")
+                                    .value_name("PATH")
+                                    .action(ArgAction::Set)
+                                    .help("Selected project config folder; overrides KONTOR_CONFIG_DIR"),
+                            )
+                            .arg(
+                                Arg::new("project_root")
+                                    .long("project-root")
+                                    .value_name("PATH")
+                                    .action(ArgAction::Set)
+                                    .help("Workspace root; defaults to walking up to the repository catalog"),
+                            ),
+                    ),
+                )
+                .subcommand(
+                    Command::new("list")
+                        .about("List branches in the selected repository.")
+                        .arg(
+                            Arg::new("all")
+                                .long("all")
+                                .action(ArgAction::SetTrue)
+                                .help("Show local and remote branches"),
+                        )
+                        .arg(
+                            Arg::new("config_dir")
+                                .long("config-dir")
+                                .value_name("PATH")
+                                .action(ArgAction::Set)
+                                .help("Selected project config folder; overrides KONTOR_CONFIG_DIR"),
+                        )
+                        .arg(
+                            Arg::new("project_root")
+                                .long("project-root")
+                                .value_name("PATH")
+                                .action(ArgAction::Set)
+                                .help("Workspace root; defaults to walking up to the repository catalog"),
+                        ),
+                ),
         )
         .subcommand(
             Command::new("status")
@@ -264,6 +334,57 @@ fn git_group() -> Command {
                         .action(ArgAction::Set)
                         .help("Workspace root; defaults to walking up to the repository catalog"),
                 ),
+        )
+}
+
+/// Branch-create source options shared by both spellings.
+fn branch_source_options(command: Command) -> Command {
+    command
+        .arg(
+            Arg::new("from")
+                .long("from")
+                .value_name("KEY")
+                .action(ArgAction::Set)
+                .allow_hyphen_values(true)
+                .add(ArgValueCompleter::new(|current: &std::ffi::OsStr| {
+                    crate::git::branch_issue_completion(current)
+                }))
+                .help("Jira issue key or search term for the selected project"),
+        )
+        .arg(
+            Arg::new("from_hotpatch")
+                .long("from-hotpatch")
+                .value_name("VERSION")
+                .action(ArgAction::Set)
+                .allow_hyphen_values(true)
+                .add(ArgValueCompleter::new(|current: &std::ffi::OsStr| {
+                    crate::git::branch_hotpatch_completion(current)
+                }))
+                .help("Create or switch releases/v{version} from a matching git tag"),
+        )
+        .arg(
+            Arg::new("branch_type")
+                .long("type")
+                .value_name("TYPE")
+                .action(ArgAction::Set)
+                .default_value("auto")
+                .allow_hyphen_values(true)
+                .add(ArgValueCandidates::new(crate::git::branch_type_completion))
+                .help("Branch type from the selected project policy; auto derives it from the Jira issue type"),
+        )
+        .arg(
+            Arg::new("title")
+                .long("title")
+                .value_name("TITLE")
+                .action(ArgAction::Set)
+                .allow_hyphen_values(true)
+                .help("Optional branch description override"),
+        )
+        .arg(
+            Arg::new("manual")
+                .long("manual")
+                .action(ArgAction::SetTrue)
+                .help("Skip the Jira API and use explicit --type and --title"),
         )
 }
 

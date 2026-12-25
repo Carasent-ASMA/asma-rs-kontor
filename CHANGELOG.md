@@ -96,6 +96,21 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   person's Git settings, and branch completion offers local and remote names in
   zsh and fish. `project.cli.operations` may name `git-checkout` to delegate to
   it; an older `kontor` has none of the command or the operation.
+- `kontor git checkout -b` and `kontor git branch create` create a branch from
+  a Jira issue with `--from`, from a hotpatch tag with `--from-hotpatch`, or
+  without Jira with `--manual --type --title`, and `kontor git branch list
+  [--all]` lists branches. Branch names follow `kontor-core` and the selected
+  project's `project.branch` policy; the tracker site and project key come from
+  `project.tracker`, while the person's `JIRA_EMAIL` and `JIRA_API_TOKEN` stay
+  in the process. New branches fetch only `project.forge.base_branch` from
+  `origin`, start at the exact fetched commit and have no upstream; existing
+  local branches switch without a fetch. Unfinished Git operations, a branch
+  held by another worktree, `index.lock` and local private or ignored files are
+  checked before any switch, and dry-run changes nothing. Both spellings share
+  `--type`, `--title`, `--manual`, `--dry-run`, `--verbose`, `--repo`,
+  `--config-dir` and `--project-root`; zsh and fish complete Jira issues, branch
+  types and hotpatch versions. `project.cli.operations` may name `git-branch` to
+  delegate to it; an older `kontor` has none of these commands or the operation.
 - `kontor shell-init --shell zsh|fish` prints plain shell setup for dynamic
   completion driven by the installed binary, plus a guarded alias function and
   completion when the selected configuration sets `project.cli.alias`. The alias

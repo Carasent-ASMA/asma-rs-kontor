@@ -32,10 +32,14 @@ const FALLBACK_LOCAL_ENV_VARS: &[&str] = &[
 fn local_env_vars() -> &'static [String] {
     static VARS: OnceLock<Vec<String>> = OnceLock::new();
     VARS.get_or_init(|| {
-        let output = Command::new("git")
+        let mut probe = Command::new("git");
+        probe
             .args(["rev-parse", "--local-env-vars"])
-            .stdin(Stdio::null())
-            .output();
+            .env_remove("JIRA_EMAIL")
+            .env_remove("JIRA_API_TOKEN")
+            .env_remove("JIRA_TOKEN")
+            .stdin(Stdio::null());
+        let output = probe.output();
         if let Ok(output) = output
             && output.status.success()
         {
@@ -62,6 +66,10 @@ fn base_command(read_only: bool) -> Command {
         command.env_remove(key);
     }
     command.env("GIT_TERMINAL_PROMPT", "0").stdin(Stdio::null());
+    // Jira credentials stay in this process; no Git child inherits them.
+    command.env_remove("JIRA_EMAIL");
+    command.env_remove("JIRA_API_TOKEN");
+    command.env_remove("JIRA_TOKEN");
     if read_only {
         command.env("GIT_NO_LAZY_FETCH", "1");
     } else {

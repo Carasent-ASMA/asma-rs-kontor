@@ -2723,6 +2723,7 @@ dependencies = [
  "kontor-daemon",
  "kontor-fleet",
  "kontor-fleet-activation",
+ "kontor-jira",
  "kontor-mcp",
  "kontor-policy",
  "kontor-profiles",

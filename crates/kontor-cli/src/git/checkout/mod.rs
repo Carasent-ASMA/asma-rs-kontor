@@ -5,8 +5,8 @@
 //! cleanup runs even after Ctrl+C, and never more than eight Git processes
 //! change files at once.
 
-mod process;
-mod selection;
+pub(crate) mod process;
+pub(crate) mod selection;
 mod stash;
 
 use std::collections::HashSet;
@@ -17,9 +17,10 @@ use clap::ArgMatches;
 
 use crate::output::ExitClass;
 
-use process::{display_command, error, say};
 use selection::{ChosenRepo, ScopeKind};
 use stash::SavedStash;
+
+use process::{display_command, error, say};
 
 pub(crate) fn capture_completion_context() {
     selection::capture_completion_context();
@@ -1857,10 +1858,52 @@ fn nonzero(code: i32) -> i32 {
     if code <= 0 || code > 255 { 1 } else { code }
 }
 
-fn clamp_code(code: i32) -> u8 {
+pub(crate) fn clamp_code(code: i32) -> u8 {
     if code <= 0 {
         1
     } else {
         u8::try_from(code).unwrap_or(1)
     }
+}
+
+/// Shared branch-creation preflight over the same repository inspection the
+/// checkout command uses: repository root, `index.lock`, and an unfinished
+/// merge, rebase, cherry-pick or revert.
+pub(crate) fn preflight_branch_repository(
+    path: &Path,
+    label: &str,
+    verbose: bool,
+) -> Result<(), String> {
+    let repo = ChosenRepo {
+        label: label.to_owned(),
+        path: path.to_path_buf(),
+    };
+    let inspection = inspect_repo(&repo, verbose)?;
+    let operations = inspection.operation_labels();
+    if !operations.is_empty() {
+        return Err(format!(
+            "{label}: Git operation in progress detected: {operations}"
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn branch_current(path: &Path, verbose: bool) -> Option<String> {
+    current_branch(path, verbose)
+}
+
+pub(crate) fn branch_local_exists(path: &Path, branch: &str, verbose: bool) -> bool {
+    branch_presence(path, branch, verbose).local
+}
+
+pub(crate) fn branch_worktree_owner(path: &Path, branch: &str, verbose: bool) -> Option<String> {
+    other_worktree_owner(path, branch, verbose)
+}
+
+pub(crate) fn branch_file_collisions(
+    path: &Path,
+    target_ref: &str,
+    verbose: bool,
+) -> Result<Vec<String>, String> {
+    local_path_collisions(path, target_ref, false, verbose)
 }

@@ -6,6 +6,7 @@
 //! the same workspace truth as the present project CLI with bounded Git
 //! concurrency and optional index locks disabled.
 
+mod branch;
 mod catalog;
 mod checkout;
 mod config;
@@ -36,13 +37,50 @@ pub(crate) fn checkout_completion_candidates() -> Vec<clap_complete::engine::Com
     checkout::completion_candidates()
 }
 
+pub(crate) fn branch_issue_completion(
+    current: &std::ffi::OsStr,
+) -> Vec<clap_complete::engine::CompletionCandidate> {
+    branch::issue_candidates(current)
+}
+
+pub(crate) fn branch_type_completion() -> Vec<clap_complete::engine::CompletionCandidate> {
+    branch::branch_type_candidates()
+}
+
+pub(crate) fn branch_hotpatch_completion(
+    current: &std::ffi::OsStr,
+) -> Vec<clap_complete::engine::CompletionCandidate> {
+    branch::hotpatch_version_candidates(current)
+}
+
 pub(crate) fn run(git_matches: &ArgMatches) -> ExitClass {
     let Some((name, status_matches)) = git_matches.subcommand() else {
         output::note("git needs a command, such as status");
         return ExitClass::Local;
     };
     if name == "checkout" {
+        if status_matches.get_flag("create_branch") {
+            return branch::run_checkout_create(git_matches, status_matches);
+        }
+        if branch::checkout_uses_branch_options(status_matches) {
+            output::note(branch::checkout_branch_options_error(status_matches));
+            return ExitClass::Local;
+        }
         return checkout::run(git_matches, status_matches);
+    }
+    if name == "branch" {
+        let Some((sub, sub_matches)) = status_matches.subcommand() else {
+            output::note("branch needs a command, such as create or list");
+            return ExitClass::Local;
+        };
+        return match sub {
+            "create" => branch::run_branch_create(git_matches, sub_matches),
+            "list" => branch::run_branch_list(git_matches, sub_matches),
+            other => {
+                output::note(format!("unknown git branch command: {other}"));
+                ExitClass::Local
+            }
+        };
     }
     if name != "status" {
         output::note(format!("unknown git command: {name}"));

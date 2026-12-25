@@ -1220,7 +1220,7 @@ fn hyphen_and_space_paths_and_branches_are_data_not_options() {
         );
     }
 
-    // The branch-create spellings are not options here and never create a branch.
+    // Branch creation is documented here, without the PR and release options.
     let help = fixture
         .command(&fixture.root)
         .args(["git", "checkout", "--help"])
@@ -1228,17 +1228,34 @@ fn hyphen_and_space_paths_and_branches_are_data_not_options() {
         .unwrap();
     assert_eq!(help.status.code(), Some(0));
     let help_text = String::from_utf8_lossy(&help.stdout);
-    for forbidden in ["-b", "--from", "--from-hotpatch", "--pr", "--type"] {
-        assert!(
-            !help_text.lines().any(|line| {
-                let option = line.trim_start();
-                option == forbidden
-                    || option.starts_with(&format!("{forbidden} "))
-                    || option.starts_with(&format!("{forbidden}="))
-                    || option.starts_with(&format!("{forbidden},"))
-            }),
-            "{help_text}"
-        );
+    let has_option = |name: &str| {
+        help_text.lines().any(|line| {
+            let option = line.trim_start();
+            option == name
+                || option.starts_with(&format!("{name} "))
+                || option.starts_with(&format!("{name}="))
+                || option.starts_with(&format!("{name},"))
+        })
+    };
+    for allowed in [
+        "-b",
+        "--from",
+        "--from-hotpatch",
+        "--type",
+        "--title",
+        "--manual",
+    ] {
+        assert!(has_option(allowed), "{help_text}");
+    }
+    for forbidden in [
+        "--pr",
+        "--transition",
+        "--list-transitions",
+        "--from-release",
+        "--with-dependents",
+        "--changed-only",
+    ] {
+        assert!(!has_option(forbidden), "{help_text}");
     }
     let branches_before = git(
         &dash,
@@ -1246,7 +1263,11 @@ fn hyphen_and_space_paths_and_branches_are_data_not_options() {
     );
     let output = fixture.checkout(&dash, &["-b", "example"]);
     assert_eq!(output.status.code(), Some(2), "{}", combined(&output));
-    assert!(combined(&output).contains("unexpected argument"));
+    assert!(
+        combined(&output).contains("Do not pass a checkout target branch when using checkout -b"),
+        "{}",
+        combined(&output)
+    );
     assert_eq!(
         git(
             &dash,
@@ -1256,6 +1277,11 @@ fn hyphen_and_space_paths_and_branches_are_data_not_options() {
     );
     let output = fixture.checkout(&dash, &["--from", "EXM-1"]);
     assert_eq!(output.status.code(), Some(2), "{}", combined(&output));
+    assert!(
+        combined(&output).contains("Branch-create options on checkout require -b"),
+        "{}",
+        combined(&output)
+    );
     assert_eq!(
         git(
             &dash,
@@ -1998,9 +2024,7 @@ fn unknown_options_are_refused_with_exit_two_and_nothing_changes() {
     for arguments in [
         vec!["--latst"],
         vec!["--safe-cary"],
-        vec!["-b", "created-by-mistake"],
         vec!["develop", "--latst"],
-        vec!["--from", "EXM-1"],
     ] {
         let output = fixture.checkout(&module, &arguments);
         assert_eq!(
@@ -2014,6 +2038,37 @@ fn unknown_options_are_refused_with_exit_two_and_nothing_changes() {
             text.contains("unexpected argument"),
             "{arguments:?}: {text}"
         );
+        assert_eq!(
+            (
+                branch(&module),
+                head(&module),
+                status(&module),
+                index_state(&module),
+                stash_entries(&module)
+            ),
+            before,
+            "{arguments:?} changed repository state"
+        );
+    }
+    for (arguments, expected) in [
+        (
+            vec!["-b", "created-by-mistake"],
+            "Do not pass a checkout target branch when using checkout -b",
+        ),
+        (
+            vec!["--from", "EXM-1"],
+            "Branch-create options on checkout require -b",
+        ),
+    ] {
+        let output = fixture.checkout(&module, &arguments);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{arguments:?}: {}",
+            combined(&output)
+        );
+        let text = combined(&output);
+        assert!(text.contains(expected), "{arguments:?}: {text}");
         assert_eq!(
             (
                 branch(&module),
