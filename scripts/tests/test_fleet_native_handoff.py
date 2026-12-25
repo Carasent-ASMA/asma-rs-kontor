@@ -2314,6 +2314,108 @@ class NativeHandoff(unittest.TestCase):
             d.continuation.native_switch(attempt, place, "Task", record, "plan"),
         )
 
+    def test_first_job_with_older_page_gets_no_switch_request(self):
+        cli = fake_cli(self)
+        native = Path(os.environ["PASEO_HANDOFF_FORMATTER"]).resolve(strict=True)
+        formatter = (
+            cli.parent / "server/dist/server/server/agent/provider-switch/handoff-context.js"
+        )
+        formatter.parent.mkdir(parents=True)
+        formatter.symlink_to(native)
+        (cli / "formatter.js").symlink_to(native)
+        rows = [
+            dict(
+                seqStart=1,
+                seqEnd=1,
+                turnId="initial",
+                provider="codex",
+                item=dict(
+                    type="user_message",
+                    messageId="input",
+                    text="Start the job",
+                ),
+            ),
+            dict(
+                seqStart=2,
+                seqEnd=2,
+                turnId="initial",
+                provider="codex",
+                item=dict(
+                    type="assistant_message",
+                    messageId="reply",
+                    text="KONTOR_HANDOFF test",
+                ),
+            ),
+        ]
+        page = dict(
+            agentId="id",
+            epoch="generation",
+            activeSegmentStartSeq=0,
+            entries=rows,
+            hasOlder=True,
+        )
+        agent = dict(
+            id="id",
+            title="Task",
+            provider="codex",
+            model="source",
+            currentModeId="auto-review",
+            effectiveThinkingOptionId="xhigh",
+            status="idle",
+            cwd="/work",
+            workspaceId="workspace",
+            labels={},
+            pendingPermissions=[],
+            waitingOn=0,
+            runtimeInfo={"sessionId": "before", "provider": "codex", "model": "source"},
+            persistence={"sessionId": "before", "provider": "codex"},
+        )
+        (cli / "page.json").write_text(
+            json.dumps(dict(page=dict(page, agent=agent), agent=agent, queue=[]))
+        )
+        attempt = dict(
+            agent_id="id",
+            accepted_id="input",
+            provider="codex",
+            model="source",
+            mode="auto-review",
+            effort="xhigh",
+        )
+        place = dict(cwd="/work", workspace_id="workspace")
+        session = d.guidance._hash(["host", "id", "before", "generation", 0])
+        text = d.continuation.instruction({"message_id": "input"}, "nonce")
+        record = dict(
+            switch=dict(
+                id="reserved",
+                source=attempt,
+                target=dict(
+                    provider="claude",
+                    model="destination",
+                    mode="auto",
+                    effort="xhigh",
+                ),
+                session=session,
+                last=d._sha("KONTOR_HANDOFF test"),
+                error=None,
+                prior_input="input",
+                expiry=4102444800000,
+            ),
+            nonce="nonce",
+            seq=2,
+            prompt_hash=d._sha(text),
+            reason="handoff",
+        )
+        for step in ("plan", "switch"):
+            with self.subTest(step=step):
+                with self.assertRaises(ValueError):
+                    intent = d.continuation.native_switch(
+                        attempt, place, "Task", record, step
+                    )
+                    if step == "plan":
+                        record["switch"]["intent"] = intent
+                self.assertFalse((cli / "sent.json").exists())
+                self.assertFalse((cli / "switch-calls").exists())
+
     def exercise(self, pooled):
         cli = fake_cli(self)
         sdk = cli / "node_modules/@anthropic-ai/claude-agent-sdk"
