@@ -14,12 +14,11 @@ use serde_json::{Value, json};
 
 use super::super::checkout::process::{display_command, read_git};
 use super::{say, warn};
+use crate::surface::{kontor_governs, surface_variable};
 
 const ATTEST_TIMEOUT: Duration = Duration::from_secs(60);
-const NEUTRAL_SURFACE_ENV: &str = "KONTOR_ORCHESTRATION_SURFACE";
 const NEUTRAL_STATE_ROOT_ENV: &str = "KONTOR_STATE_ROOT";
 const NEUTRAL_PROJECT_ID_ENV: &str = "KONTOR_PROJECT_ID";
-const LEGACY_SURFACE_ENV: &str = "ASMA_ORCHESTRATION_SURFACE";
 const LEGACY_PROJECT_ID_ENV: &str = "ASMA_KONTOR_PROJECT_ID";
 
 #[derive(Debug)]
@@ -37,7 +36,6 @@ enum Decision {
 #[derive(Debug)]
 enum AttestError {
     Unavailable(String),
-    Surface(String),
 }
 
 fn env_nonempty(name: &str) -> Option<String> {
@@ -69,30 +67,6 @@ fn first_env(candidates: Vec<String>) -> Option<(String, String)> {
         seen.push(name);
     }
     None
-}
-
-fn surface_env_value(project_key: Option<&str>) -> Option<(String, String)> {
-    let mut candidates = vec![NEUTRAL_SURFACE_ENV.to_owned()];
-    if let Some(name) = project_env_name(project_key, "ORCHESTRATION_SURFACE") {
-        candidates.push(name);
-    }
-    candidates.push(LEGACY_SURFACE_ENV.to_owned());
-    first_env(candidates)
-}
-
-fn kontor_governed(project_key: Option<&str>) -> Result<(bool, String), AttestError> {
-    if let Some((name, value)) = surface_env_value(project_key) {
-        let normalized = value.trim().to_ascii_lowercase();
-        return match normalized.as_str() {
-            "kontor" | "kontor-governed" => Ok((true, name)),
-            "paseo" | "paseo-direct" => Ok((false, name)),
-            other => Err(AttestError::Surface(format!(
-                "{name}={other}; expected paseo or kontor"
-            ))),
-        };
-    }
-    let seated = std::env::var_os("KONTOR_AUTH").is_some_and(|value| !value.is_empty());
-    Ok((seated, NEUTRAL_SURFACE_ENV.to_owned()))
 }
 
 fn state_root(project_key: Option<&str>) -> PathBuf {
@@ -420,17 +394,11 @@ pub(super) fn require_publication_attestation(
         );
         return Ok(());
     }
-    let (fail_closed, surface_env) = match kontor_governed(project_key) {
-        Ok(value) => value,
-        Err(AttestError::Surface(detail)) => {
-            return Err(format!(
-                "{blocked}: unsupported orchestration surface ({detail})"
-            ));
-        }
-        Err(AttestError::Unavailable(detail)) => {
-            return Err(format!("{blocked}: {detail}"));
-        }
-    };
+    // Without a project key the variable is KONTOR_ORCHESTRATION_SURFACE.
+    let surface_key = project_key.unwrap_or("KONTOR");
+    let surface_env = surface_variable(surface_key);
+    let fail_closed = kontor_governs(surface_key)
+        .map_err(|detail| format!("{blocked}: unsupported orchestration surface ({detail})"))?;
     let Some(base_branch) = base_branch else {
         return Err(format!("{blocked}: project.forge.base_branch is missing"));
     };
@@ -489,8 +457,5 @@ pub(super) fn require_publication_attestation(
                 "{blocked}: Kontor could not attest the publication ({detail})"
             ))
         }
-        Err(AttestError::Surface(detail)) => Err(format!(
-            "{blocked}: unsupported orchestration surface ({detail})"
-        )),
     }
 }

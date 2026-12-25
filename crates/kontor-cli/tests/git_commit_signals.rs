@@ -142,12 +142,10 @@ fn remove_commit_envs(command: &mut Command) {
     for name in [
         "KONTOR_AUTH",
         "KONTOR_STATE_ROOT",
-        "KONTOR_ORCHESTRATION_SURFACE",
         "KONTOR_PROJECT_ID",
         "KONTOR_CONFIG_DIR",
         "GIT_SSH_COMMAND",
         "GIT_SSH",
-        "ASMA_ORCHESTRATION_SURFACE",
         "ASMA_KONTOR_PROJECT_ID",
         "EXM_ORCHESTRATION_SURFACE",
         "EXM_KONTOR_PROJECT_ID",
@@ -366,7 +364,7 @@ if cmd == "commit":
         .stderr(Stdio::from(stderr))
         .spawn()
         .unwrap();
-    wait_for_marker(&marker, Duration::from_secs(15));
+    wait_for_marker(&marker);
     send_int(child.id());
     let waited = wait_for_child(&mut child, Duration::from_secs(15));
     if waited.is_none() {
@@ -438,7 +436,7 @@ if cmd == "push":
         .stderr(Stdio::from(stderr))
         .spawn()
         .unwrap();
-    wait_for_marker(&marker, Duration::from_secs(15));
+    wait_for_marker(&marker);
     send_int(child.id());
     let status = wait_for_child(&mut child, Duration::from_secs(15));
     if status.is_none() {

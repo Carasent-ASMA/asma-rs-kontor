@@ -101,22 +101,8 @@ fn attests_github_push_with_matched_project_and_exact_publication_facts() {
 
 #[test]
 fn governed_refusal_and_outage_stop_each_push_and_keep_the_commit() {
-    // Refusal with every governed spelling: legacy surface, neutral and
-    // project-derived surface names, and KONTOR_AUTH without a surface.
     for (name, env) in [
-        (
-            "legacy-kontor",
-            vec![("ASMA_ORCHESTRATION_SURFACE", "kontor")],
-        ),
-        (
-            "legacy-kontor-governed",
-            vec![("ASMA_ORCHESTRATION_SURFACE", "kontor-governed")],
-        ),
-        ("neutral", vec![("KONTOR_ORCHESTRATION_SURFACE", "kontor")]),
-        (
-            "project-derived",
-            vec![("EXM_ORCHESTRATION_SURFACE", "kontor")],
-        ),
+        ("surface", vec![("EXM_ORCHESTRATION_SURFACE", "kontor")]),
         ("seat-auth", vec![("KONTOR_AUTH", "1")]),
     ] {
         let fixture = Fixture::new(&["shared/one"]);
@@ -186,7 +172,7 @@ fn governed_refusal_and_outage_stop_each_push_and_keep_the_commit() {
         let output = commit_with_env(
             &fixture,
             &module,
-            &[("ASMA_ORCHESTRATION_SURFACE", "kontor")],
+            &[("EXM_ORCHESTRATION_SURFACE", "kontor")],
             &["-m", "feat: Governed outage", "--push"],
         );
         let text = combined(&output);
@@ -225,7 +211,7 @@ fn unknown_surface_value_stops_the_push() {
     let output = commit_with_env(
         &fixture,
         &module,
-        &[("ASMA_ORCHESTRATION_SURFACE", "bogus")],
+        &[("EXM_ORCHESTRATION_SURFACE", "bogus")],
         &["-m", "feat: Unknown surface", "--push"],
     );
     let text = combined(&output);
@@ -240,7 +226,7 @@ fn unknown_surface_value_stops_the_push() {
 fn non_governed_refusal_or_outage_warns_only_and_pushes() {
     let refusal_cases: [(&str, &[(&str, &str)]); 2] = [
         ("default-paseo", &[]),
-        ("explicit-paseo", &[("ASMA_ORCHESTRATION_SURFACE", "paseo")]),
+        ("explicit-paseo", &[("EXM_ORCHESTRATION_SURFACE", "paseo")]),
     ];
     for (name, env) in refusal_cases {
         let fixture = Fixture::new(&["shared/one"]);
@@ -432,7 +418,7 @@ fn protected_push_skips_attestation_and_records_policy_notice() {
     let output = commit_with_env(
         &fixture,
         &module,
-        &[("ASMA_ORCHESTRATION_SURFACE", "kontor")],
+        &[("EXM_ORCHESTRATION_SURFACE", "kontor")],
         &[
             "-m",
             "feat: Protected skip",
@@ -488,7 +474,7 @@ fn attests_before_each_push_target_and_second_refusal_stops_second_push() {
     let output = commit_with_env(
         &fixture,
         &module,
-        &[("ASMA_ORCHESTRATION_SURFACE", "kontor")],
+        &[("EXM_ORCHESTRATION_SURFACE", "kontor")],
         &["-m", "feat: Two attested remotes", "--push"],
     );
     let text = combined(&output);
