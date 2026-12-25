@@ -51,7 +51,7 @@ pub async fn run(settings: PathBuf, mut stop: watch::Receiver<bool>) {
                 let now = shift.round(&settings).await.err();
                 if now != trouble {
                     match &now {
-                        Some(reason) => warn!(%reason, "the review desk is not at work"),
+                        Some(reason) => warn!(detail = %reason, "the review desk is not at work"),
                         None => info!("the review desk is at work"),
                     }
                     trouble = now;
@@ -78,7 +78,7 @@ impl Shift {
         let (id, refused) = match ended {
             Ok(ended) => ended,
             Err(error) => {
-                warn!(%error, "a review broke off");
+                warn!(detail = %error, "a review broke off");
                 (error.id(), false)
             }
         };
@@ -336,10 +336,10 @@ impl Job {
         match self.review(&open).await {
             Ok(refused) => refused,
             Err((reason, again)) => {
-                warn!(pull_request = %open.reference(), %reason, "a review failed");
+                warn!(detail = %reason, "the review of {} failed", open.reference());
                 let text = not_reviewed(&reason, again);
                 if let Err(reason) = self.forge.mark(&open.pr, "error", &text).await {
-                    warn!(%reason, "the failure could not be marked");
+                    warn!(detail = %reason, "the failure could not be marked");
                 }
                 false
             }
@@ -421,14 +421,8 @@ impl Job {
         // that is tried again posts when it is complete.
         if let Some(text) = forge::post(outcome, &pr.head)
             .filter(|_| !again && (after.open || !outcome.blocking.is_empty()))
-            && let Err(reason) = self.forge.post(pr, &text).await
         {
-            // GitHub refuses a commit that was replaced. It may also have taken
-            // the post without saying so.
-            let after = self.forge.one(&pr.repository, pr.number).await?;
-            if after.pr.head == pr.head && after.posted().is_none() {
-                return Err(reason);
-            }
+            self.forge.post(pr, &text).await?;
         }
         let (state, text) = verdict(outcome, again);
         self.forge.mark(pr, state, &text).await?;

@@ -20,6 +20,12 @@ const NAME: &str = "kontor-pr-desk";
 const QUIET_DAYS: i64 = 14;
 /// Ends the text of a mark that is tried again by itself.
 pub const AGAIN: &str = "Tried again in an hour.";
+/// How long to wait before asking GitHub again.
+const PAUSES: [u64; 5] = if cfg!(test) {
+    [0; 5]
+} else {
+    [5, 15, 30, 60, 120]
+};
 /// The most a reviewer is given of the desk's last post, and of the answers.
 const MOST_TALK: usize = 30_000;
 
@@ -240,25 +246,39 @@ impl Forge {
             .map_err(|e| format!("gh could not run: {e}"))?;
         if !answer.status.success() {
             let detail = String::from_utf8_lossy(&answer.stderr);
+            // What GitHub said comes first. `gh` may add a link for logging in.
+            let said = detail.lines().find(|line| line.starts_with("gh: "));
             return Err(format!(
-                "GitHub refused {path}: {}",
-                detail.lines().last().unwrap_or("no reason")
+                "the GitHub call {path} failed: {}",
+                said.or(detail.lines().last()).unwrap_or("no reason")
             ));
         }
         serde_json::from_slice(&answer.stdout).map_err(|e| e.to_string())
     }
 
-    async fn query(&self, repository: &str, talk: u8, what: &str) -> Result<Value, String> {
+    /// Ask until GitHub answers. Only for what may arrive twice. A finished
+    /// review must not be lost to one broken connection.
+    async fn insist(&self, path: &str, body: &Value) -> Result<Value, String> {
+        for pause in PAUSES {
+            match self.api(path, body).await {
+                Err(reason) if !refused(&reason) => {
+                    tokio::time::sleep(Duration::from_secs(pause)).await;
+                }
+                answer => return answer,
+            }
+        }
+        self.api(path, body).await
+    }
+
+    /// One question about a repository.
+    fn query(repository: &str, talk: u8, what: &str) -> Result<Value, String> {
         let (owner, name) = repository
             .split_once('/')
             .ok_or("a repository is written as owner/name")?;
         let query = format!(
             "query($owner:String!,$name:String!,$talk:Int!){{repository(owner:$owner,name:$name){{{what}}}}}"
         );
-        let body =
-            json!({"query": query, "variables": {"owner": owner, "name": name, "talk": talk}});
-        let answer = self.api("graphql", &body).await?;
-        Ok(answer["data"]["repository"].clone())
+        Ok(json!({"query": query, "variables": {"owner": owner, "name": name, "talk": talk}}))
     }
 
     /// The open pull requests, the most recently changed first, with the newest
@@ -270,8 +290,11 @@ impl Forge {
         let what = format!(
             "pullRequests(states:OPEN,first:100,orderBy:{{field:UPDATED_AT,direction:DESC}}){{nodes{{{FIELDS}}}}}"
         );
-        let answer = self.query(repository, 10, &what).await?;
-        answer["pullRequests"]["nodes"]
+        // Not insisting: the desk looks again in a minute anyway.
+        let answer = self
+            .api("graphql", &Self::query(repository, 10, &what)?)
+            .await?;
+        answer["data"]["repository"]["pullRequests"]["nodes"]
             .as_array()
             .and_then(|nodes| nodes.iter().map(|n| Open::read(repository, n)).collect())
             .ok_or_else(|| format!("GitHub's list for {repository} is incomplete"))
@@ -282,14 +305,11 @@ impl Forge {
     /// # Errors
     /// Says why GitHub gave no complete answer.
     pub async fn one(&self, repository: &str, number: u64) -> Result<Open, String> {
+        let what = format!("pullRequest(number:{number}){{{FIELDS}}}");
         let answer = self
-            .query(
-                repository,
-                100,
-                &format!("pullRequest(number:{number}){{{FIELDS}}}"),
-            )
+            .insist("graphql", &Self::query(repository, 100, &what)?)
             .await?;
-        Open::read(repository, &answer["pullRequest"])
+        Open::read(repository, &answer["data"]["repository"]["pullRequest"])
             .ok_or_else(|| format!("GitHub's answer for {repository} is incomplete"))
     }
 
@@ -302,18 +322,41 @@ impl Forge {
         // GitHub refuses a longer text.
         let text: String = text.chars().take(140).collect();
         let body = json!({"state": state, "context": NAME, "description": text});
-        self.api(&path, &body).await.map(drop)
+        self.insist(&path, &body).await.map(drop)
     }
 
-    /// Post the findings as one review that approves and blocks nothing.
+    /// Post the findings as one review that approves and blocks nothing. It is
+    /// sent again only when GitHub does not have it.
     ///
     /// # Errors
     /// Says why GitHub refused it.
     pub async fn post(&self, pr: &PullRequest, text: &str) -> Result<(), String> {
         let path = format!("repos/{}/pulls/{}/reviews", pr.repository, pr.number);
         let body = json!({"event": "COMMENT", "commit_id": pr.head, "body": text});
-        self.api(&path, &body).await.map(drop)
+        for pause in PAUSES {
+            let Err(reason) = self.api(&path, &body).await else {
+                return Ok(());
+            };
+            tokio::time::sleep(Duration::from_secs(pause)).await;
+            // GitHub refuses a commit that was replaced. It may also have taken
+            // the post without saying so.
+            let after = self.one(&pr.repository, pr.number).await?;
+            if after.pr.head != pr.head || after.posted().is_some() {
+                return Ok(());
+            }
+            if refused(&reason) {
+                return Err(reason);
+            }
+        }
+        Err("GitHub did not take the review".to_owned())
     }
+}
+
+/// Whether GitHub gave a clear no, so that asking again would not help. In doubt
+/// it did not: asking once too often costs minutes, giving up costs a review.
+fn refused(reason: &str) -> bool {
+    let busy = reason.contains("rate limit") || reason.contains("(HTTP 429)");
+    !busy && (reason.contains("(HTTP 4") || reason.contains("Could not resolve to"))
 }
 
 /// Text from a model, made harmless: one line that mentions nobody, loads no
@@ -419,18 +462,93 @@ mod tests {
         NOW.parse().unwrap()
     }
 
-    fn node(mark: Value, comments: Value) -> Open {
-        let node = json!({
+    fn raw(mark: Value, comments: Value) -> Value {
+        json!({
             "number": 7, "title": "T", "body": "B", "state": "OPEN", "isDraft": false,
             "baseRefOid": "b", "headRefOid": "h", "author": {"__typename": "User"},
             "commits": {"nodes": [{"commit": {"committedDate": "2026-01-19T00:00:00Z", "status": {"context": mark}}}]},
             "comments": {"nodes": comments}, "reviews": {"nodes": []},
-        });
-        Open::read("owner/name", &node).unwrap()
+        })
+    }
+
+    fn node(mark: Value, comments: Value) -> Open {
+        Open::read("owner/name", &raw(mark, comments)).unwrap()
     }
 
     fn mark(state: &str, text: &str, at: &str) -> Value {
         json!({"state": state, "description": text, "createdAt": at})
+    }
+
+    /// A `gh` that notes each call and runs `script`, where `$n` says how often
+    /// this path was called.
+    fn gh(folder: &std::path::Path, script: &str) -> Forge {
+        use std::os::unix::fs::PermissionsExt;
+        let gh = folder.join("gh");
+        let text = format!(
+            "#!/bin/sh\ncd '{}'\ncat >/dev/null\necho \"$2\" >>calls\nn=$(grep -c \"^$2$\" calls)\n{script}\n",
+            folder.display()
+        );
+        std::fs::write(&gh, text).unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Forge { gh }
+    }
+
+    const BROKEN: &str = "{ echo 'net/http: TLS handshake timeout' >&2; exit 1; }";
+
+    #[tokio::test]
+    async fn a_broken_connection_loses_no_result() {
+        let pr = node(Value::Null, json!([])).pr;
+        let calls = |folder: &std::path::Path, path: &str| {
+            let calls = std::fs::read_to_string(folder.join("calls")).unwrap();
+            calls.lines().filter(|line| line.contains(path)).count()
+        };
+
+        let home = tempfile::tempdir().unwrap();
+        let forge = gh(
+            home.path(),
+            &format!("[ $n -ge 4 ] || {BROKEN}\necho '{{}}'"),
+        );
+        forge.mark(&pr, "success", "Passed").await.unwrap();
+        assert_eq!(calls(home.path(), "statuses"), 4);
+
+        // The words of `gh` 2.86. Only a clear no is not asked again.
+        let all = PAUSES.len() + 1;
+        for (words, asked) in [
+            ("gh: Not Found (HTTP 404)", 1),
+            (
+                "gh: Could not resolve to a PullRequest with the number of 7.",
+                1,
+            ),
+            (
+                "gh: Resource protected by organization SAML enforcement. (HTTP 403)\nAuthorize in your web browser: https://example.com/sso?request=secret",
+                1,
+            ),
+            (
+                "gh: You have exceeded a secondary rate limit. (HTTP 403)",
+                all,
+            ),
+            ("gh: Something went wrong while executing your query.", all),
+            ("gh: Bad Gateway (HTTP 502)", all),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let forge = gh(home.path(), &format!("echo '{words}' >&2; exit 1"));
+            let reason = forge.mark(&pr, "success", "Passed").await.unwrap_err();
+            assert!(!reason.contains("secret"), "{reason}");
+            assert_eq!(calls(home.path(), "statuses"), asked, "{words}");
+        }
+
+        // GitHub took the first post without saying so, or never got it.
+        let own = json!([{"body": "<!-- kontor-pr-desk h passed -->", "createdAt": NOW, "authorAssociation": "MEMBER", "viewerDidAuthor": true, "author": {"login": "desk"}}]);
+        for (posts, sent) in [(own, 1), (json!([]), 2)] {
+            let home = tempfile::tempdir().unwrap();
+            let answer = json!({"data": {"repository": {"pullRequest": raw(Value::Null, posts)}}});
+            std::fs::write(home.path().join("answer"), answer.to_string()).unwrap();
+            let script = format!(
+                "[ $2 = graphql ] && exec cat answer\n[ $n -ge 2 ] || {BROKEN}\necho '{{}}'"
+            );
+            gh(home.path(), &script).post(&pr, "text").await.unwrap();
+            assert_eq!(calls(home.path(), "reviews"), sent);
+        }
     }
 
     fn comment(body: &str, who: &str) -> Value {
