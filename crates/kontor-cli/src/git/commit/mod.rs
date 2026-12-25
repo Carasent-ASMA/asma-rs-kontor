@@ -3,12 +3,21 @@
 
 mod attestation;
 mod checks;
+mod flow;
+mod merged;
 mod message;
+mod policy;
+mod pr;
+mod pr_content;
+mod pr_lookup;
+mod pr_report;
 mod process;
 mod publish;
 mod push;
 mod report;
 mod target;
+mod title;
+mod transition;
 
 use std::path::Path;
 
@@ -31,9 +40,91 @@ pub(super) fn clamp_code(code: i32) -> u8 {
     report::clamp_code(code)
 }
 
+pub(super) fn current_branch_for(path: &Path, verbose: bool) -> Option<String> {
+    push::current_branch(path, verbose)
+}
+
+pub(super) fn resolve_location(
+    repo_option: Option<&str>,
+    cwd: &Path,
+    root: &Path,
+    entries: &[super::catalog::RepoEntry],
+    root_alias: &str,
+    settings: &super::config::Settings,
+) -> Result<(String, std::path::PathBuf), String> {
+    resolve_repository(repo_option, cwd, root, entries, root_alias, settings)
+        .map(|target| (target.label, target.path))
+}
+
+pub(super) fn recover_pr_state(repo_slug: &str, selector: &str) -> Option<(String, String)> {
+    pr_lookup::recover_pr_state(repo_slug, selector)
+}
+
+pub(super) fn policy_branch(
+    branch: &str,
+    branch_settings: &super::config::BranchSettings,
+    project_key: Option<&str>,
+) -> Result<(), String> {
+    policy::validate_branch(branch, branch_settings, project_key).map(|_| ())
+}
+
+pub(super) fn policy_title(
+    branch: &str,
+    title: &str,
+    branch_settings: &super::config::BranchSettings,
+    project_key: Option<&str>,
+) -> Result<(), String> {
+    policy::validate_pr_title_for_branch(branch, title, branch_settings, project_key)
+}
+
+pub(super) fn policy_release_title(branch: &str) -> Option<String> {
+    policy::release_title_expected(branch)
+}
+
+pub(super) fn policy_hints(
+    branch_settings: &super::config::BranchSettings,
+    project_key: Option<&str>,
+) -> Vec<String> {
+    policy::branch_hints(branch_settings, project_key)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn attest_merge(
+    repo_path: &Path,
+    label: &str,
+    branch: &str,
+    sha: &str,
+    base_branch: &str,
+    project_key: Option<&str>,
+    workspace_root: &Path,
+    without_attestation: bool,
+    verbose: bool,
+    pull_request: u64,
+    title: &str,
+) -> Result<(), String> {
+    attestation::require_publication_attestation(
+        repo_path,
+        "origin",
+        label,
+        branch,
+        sha,
+        Some(base_branch),
+        project_key,
+        Some(workspace_root),
+        without_attestation,
+        "Merge blocked by policy",
+        verbose,
+        Some(pull_request),
+        Some(title),
+    )
+}
+
 pub(super) fn run(git_matches: &ArgMatches, matches: &ArgMatches) -> ExitClass {
     install_interrupt_handler();
     let options = parse_options(git_matches, matches);
+    if flow::validate_flags(&options).is_err() {
+        return ExitClass::Unexpected;
+    }
     let cwd = match super::repo::current_dir() {
         Ok(path) => path,
         Err(problem) => {
@@ -116,6 +207,21 @@ pub(super) fn run(git_matches: &ArgMatches, matches: &ArgMatches) -> ExitClass {
             return ExitClass::Unexpected;
         }
     };
+    if options.create_pr {
+        if settings.base_branch.is_none() {
+            error("project.forge.base_branch is missing");
+            return ExitClass::Local;
+        }
+        if let Some(class) = flow::enforce_pr_source_branch(
+            &target,
+            &branch,
+            &branch_settings,
+            project_key.as_deref(),
+            settings.base_branch.as_deref(),
+        ) {
+            return class;
+        }
+    }
     let selection = match checks::selected_changes(
         &target.path,
         options.include_unstaged,
@@ -135,48 +241,59 @@ pub(super) fn run(git_matches: &ArgMatches, matches: &ArgMatches) -> ExitClass {
         return interrupted_before_change();
     }
     let mut built_message: Option<String> = None;
-    if let Some(raw_message) = options.message.as_deref() {
-        match message::validate_subject(raw_message, &rules, project_key.as_deref()) {
-            Ok(kind) => {
-                if kind == message::SubjectKind::TrackerOnly
-                    && !options.force_release
-                    && !options.skip_build
-                {
-                    let (warning, hint) = message::tracker_warning(
-                        message::first_line(raw_message),
-                        project_key.as_deref(),
-                    );
-                    warn(warning);
-                    say(hint);
+    if !options.force {
+        if let Some(raw_message) = options.message.as_deref() {
+            match message::validate_subject(raw_message, &rules, project_key.as_deref()) {
+                Ok(kind) => {
+                    if kind == message::SubjectKind::TrackerOnly
+                        && !options.force_release
+                        && !options.skip_build
+                    {
+                        let (warning, hint) = message::tracker_warning(
+                            message::first_line(raw_message),
+                            project_key.as_deref(),
+                        );
+                        warn(warning);
+                        say(hint);
+                    }
+                }
+                Err(problem) => {
+                    if checkout::process::interrupted() {
+                        return interrupted_before_change();
+                    }
+                    error(format!("Invalid commit message: {problem}"));
+                    return ExitClass::Unexpected;
                 }
             }
-            Err(problem) => {
-                if checkout::process::interrupted() {
-                    return interrupted_before_change();
-                }
-                error(format!("Invalid commit message: {problem}"));
-                return ExitClass::Unexpected;
-            }
+            let markers = message::Markers {
+                skip_jira_key: options.skip_jira_key,
+                force_release: options.force_release,
+                skip_build: options.skip_build,
+                allow_protected_push: options.allow_protected_push,
+            };
+            built_message = Some(message::build_message(
+                raw_message,
+                &markers,
+                &target.path,
+                project_key.as_deref(),
+            ));
+        } else if !selection.chosen.is_empty() {
+            error(format!(
+                "Changes are selected in {} but no commit message was provided",
+                target.label
+            ));
+            say("Use -m <message> (or --message <message>) for the commit message");
+            return ExitClass::Unexpected;
         }
-        let markers = message::Markers {
-            skip_jira_key: options.skip_jira_key,
-            force_release: options.force_release,
-            skip_build: options.skip_build,
-            allow_protected_push: options.allow_protected_push,
-        };
-        built_message = Some(message::build_message(
-            raw_message,
-            &markers,
-            &target.path,
-            project_key.as_deref(),
-        ));
-    } else if !selection.chosen.is_empty() {
-        error(format!(
-            "Changes are selected in {} but no commit message was provided",
-            target.label
-        ));
-        say("Use -m <message> (or --message <message>) for the commit message");
+    }
+    if options.create_pr
+        && let Some(title) = options.pr_title.as_deref()
+        && !title::validate_explicit(&branch, title, &branch_settings, project_key.as_deref())
+    {
         return ExitClass::Unexpected;
+    }
+    if options.force && !selection.chosen.is_empty() {
+        warn("Local uncommitted changes are ignored in --force mode; no commit will be created");
     }
     if checkout::process::interrupted() {
         return interrupted_before_change();
@@ -230,6 +347,40 @@ pub(super) fn run(git_matches: &ArgMatches, matches: &ArgMatches) -> ExitClass {
     if checkout::process::interrupted() {
         return interrupted_before_change();
     }
+    let transition_key = match transition::prepare(
+        &options,
+        &branch,
+        &target,
+        &branch_settings,
+        project_key.as_deref(),
+    ) {
+        transition::TransitionPlan::None => None,
+        transition::TransitionPlan::Apply { key } => Some(key),
+        transition::TransitionPlan::Refuse(class) => return class,
+    };
+    let base_branch = settings.base_branch.as_deref().unwrap_or("");
+    let flow = flow::Flow {
+        target: &target,
+        branch: &branch,
+        options: &options,
+        branch_settings: &branch_settings,
+        project_key: project_key.as_deref(),
+        workspace_root: &root,
+        base_branch,
+        transition_key: transition_key.as_deref(),
+    };
+
+    if options.force {
+        let Some(sha) = old_head.clone() else {
+            error(format!("No changes to commit in {}", target.label));
+            return ExitClass::Unexpected;
+        };
+        let Some(targets) = push_targets.as_ref() else {
+            error(format!("No changes to commit in {}", target.label));
+            return ExitClass::Unexpected;
+        };
+        return flow::run_force(&flow, &sha, targets);
+    }
 
     if selection.chosen.is_empty() {
         let Some(targets) = push_targets.as_ref() else {
@@ -258,9 +409,12 @@ pub(super) fn run(git_matches: &ArgMatches, matches: &ArgMatches) -> ExitClass {
                 say(format!("Push target: {}", push_target.label()));
             }
             say("Dry run complete");
+            if options.create_pr {
+                return flow::after_push(&flow, flow::FlowKind::PushOnly, false, false);
+            }
             return ExitClass::Success;
         }
-        return publish::run_push_only(
+        let class = publish::run_push_only(
             &target,
             &branch,
             &sha,
@@ -270,6 +424,10 @@ pub(super) fn run(git_matches: &ArgMatches, matches: &ArgMatches) -> ExitClass {
             project_key.as_deref(),
             &root,
         );
+        if class == ExitClass::Success && options.create_pr {
+            return flow::after_push(&flow, flow::FlowKind::PushOnly, true, false);
+        }
+        return class;
     }
 
     let raw_message = options.message.as_deref().unwrap_or("");
@@ -310,6 +468,9 @@ pub(super) fn run(git_matches: &ArgMatches, matches: &ArgMatches) -> ExitClass {
             }
         }
         say("Dry run complete");
+        if options.create_pr {
+            return flow::after_push(&flow, flow::FlowKind::Normal, false, true);
+        }
         return ExitClass::Success;
     }
 
@@ -420,7 +581,7 @@ pub(super) fn run(git_matches: &ArgMatches, matches: &ArgMatches) -> ExitClass {
         return ExitClass::Code(clamp_code(outcome.code));
     }
     if let Some(targets) = push_targets.as_ref() {
-        return publish::execute_push(
+        let class = publish::execute_push(
             &target,
             &branch,
             &sha,
@@ -430,6 +591,10 @@ pub(super) fn run(git_matches: &ArgMatches, matches: &ArgMatches) -> ExitClass {
             project_key.as_deref(),
             &root,
         );
+        if class == ExitClass::Success && options.create_pr {
+            return flow::after_push(&flow, flow::FlowKind::Normal, true, true);
+        }
+        return class;
     }
     ExitClass::Success
 }

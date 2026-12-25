@@ -445,6 +445,51 @@ fn git_group() -> Command {
                         .help("Publish the branch to its remote branch after committing"),
                 )
                 .arg(
+                    Arg::new("create_pr")
+                        .long("create-pr")
+                        .action(ArgAction::SetTrue)
+                        .help("After a successful push, create or reuse the GitHub pull request"),
+                )
+                .arg(
+                    Arg::new("draft")
+                        .long("draft")
+                        .action(ArgAction::SetTrue)
+                        .help("With --create-pr, open a new pull request as a draft"),
+                )
+                .arg(
+                    Arg::new("pr_title")
+                        .long("pr-title")
+                        .value_name("TITLE")
+                        .action(ArgAction::Set)
+                        .allow_hyphen_values(true)
+                        .help("With --create-pr, override the pull request title"),
+                )
+                .arg(
+                    Arg::new("pr_body")
+                        .long("pr-body")
+                        .value_name("BODY")
+                        .action(ArgAction::Set)
+                        .allow_hyphen_values(true)
+                        .help("With --create-pr, override the pull request body"),
+                )
+                .arg(
+                    Arg::new("force")
+                        .long("force")
+                        .action(ArgAction::SetTrue)
+                        .help("With --create-pr, push the branch and open the PR without creating a commit"),
+                )
+                .arg(
+                    Arg::new("transition")
+                        .long("transition")
+                        .value_name("TRANSITION")
+                        .action(ArgAction::Set)
+                        .allow_hyphen_values(true)
+                        .add(ArgValueCompleter::new(|current: &std::ffi::OsStr| {
+                            crate::git::commit_transition_completion(current)
+                        }))
+                        .help("With --create-pr, transition the branch issue after the PR is open"),
+                )
+                .arg(
                     Arg::new("allow_protected_push")
                         .long("allow-protected-push")
                         .action(ArgAction::SetTrue)
@@ -491,6 +536,59 @@ fn git_group() -> Command {
                         .long("show-commands")
                         .action(ArgAction::SetTrue)
                         .help("Show planned Git commands without full Git output"),
+                )
+                .arg(
+                    Arg::new("config_dir")
+                        .long("config-dir")
+                        .value_name("PATH")
+                        .action(ArgAction::Set)
+                        .help("Selected project config folder; overrides KONTOR_CONFIG_DIR"),
+                )
+                .arg(
+                    Arg::new("project_root")
+                        .long("project-root")
+                        .value_name("PATH")
+                        .action(ArgAction::Set)
+                        .help("Workspace root; defaults to walking up to the repository catalog"),
+                ),
+        )
+        .subcommand(
+            Command::new("merge-pr")
+                .about("Squash-merge the attested pull request, bound to its judged head.")
+                .arg(
+                    Arg::new("pr")
+                        .long("pr")
+                        .value_name("NUMBER")
+                        .action(ArgAction::Set)
+                        .value_parser(clap::value_parser!(i64))
+                        .allow_hyphen_values(true)
+                        .help("Pull request number; defaults to the open PR of the current branch"),
+                )
+                .arg(
+                    Arg::new("match_head")
+                        .long("match-head")
+                        .value_name("SHA")
+                        .action(ArgAction::Set)
+                        .allow_hyphen_values(true)
+                        .help("Refuse unless the pull request is still at this head commit"),
+                )
+                .arg(
+                    Arg::new("delete_branch")
+                        .long("delete-branch")
+                        .action(ArgAction::SetTrue)
+                        .help("Delete the branch after merging"),
+                )
+                .arg(
+                    Arg::new("without_attestation")
+                        .long("without-attestation")
+                        .action(ArgAction::SetTrue)
+                        .help("Merge without a Kontor publication attestation (explicit exception)"),
+                )
+                .arg(
+                    Arg::new("dry_run")
+                        .long("dry-run")
+                        .action(ArgAction::SetTrue)
+                        .help("Show the merge that would run without changing anything"),
                 )
                 .arg(
                     Arg::new("config_dir")

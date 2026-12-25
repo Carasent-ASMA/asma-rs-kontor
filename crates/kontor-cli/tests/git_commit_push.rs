@@ -680,7 +680,7 @@ fn push_password_in_remote_address_is_not_printed() {
 }
 
 #[test]
-fn command_usage_omits_multi_repo_and_auto_options() {
+fn command_usage_lists_publication_options_and_omits_multi_repo_auto_pull() {
     let fixture = Fixture::new(&["shared/one"]);
     let module = fixture.module("shared/one");
     let mut command = Command::new(binary());
@@ -697,6 +697,12 @@ fn command_usage_omits_multi_repo_and_auto_options() {
         "--include-unstaged",
         "--include-untracked",
         "--push",
+        "--create-pr",
+        "--draft",
+        "--pr-title",
+        "--pr-body",
+        "--force",
+        "--transition",
         "--allow-protected-push",
         "--without-attestation",
         "--skip-jira-key",
@@ -709,13 +715,7 @@ fn command_usage_omits_multi_repo_and_auto_options() {
     ] {
         assert!(text.contains(option), "missing {option} in help:\n{text}");
     }
-    for option in [
-        "--auto",
-        "--pull",
-        "--create-pr",
-        "--transition",
-        "--with-dependents",
-    ] {
+    for option in ["--auto", "--pull", "--with-dependents"] {
         assert!(
             !text.contains(option),
             "unexpected {option} in help:\n{text}"

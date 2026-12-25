@@ -547,6 +547,66 @@ pub(crate) fn interactive_git(
     )
 }
 
+/// Run one program without a terminal, capturing its output with a timeout.
+/// An interrupt stops it like a network Git step: SIGINT to its process group,
+/// two seconds to end by itself, then kill. A recovery read ignores an earlier
+/// interrupt and still ends at the timeout.
+pub(crate) fn run_program(command: Command, timeout: Duration, recover: bool) -> RunResult {
+    execute_full(
+        command,
+        String::new(),
+        false,
+        if recover {
+            InterruptPolicy::Local
+        } else {
+            InterruptPolicy::Network
+        },
+        None,
+        false,
+        Some(timeout),
+    )
+}
+
+/// A recovery read that ignores an earlier interrupt and still ends at the
+/// timeout, used after a network answer was lost.
+pub(crate) fn recover_read_git(cwd: &Path, args: &[&str], timeout: Duration) -> RunResult {
+    let mut command = gitcmd::read_only(cwd);
+    command.args(args);
+    execute_full(
+        command,
+        String::new(),
+        false,
+        InterruptPolicy::Local,
+        None,
+        false,
+        Some(timeout),
+    )
+}
+
+/// A network Git step without a terminal, bounded by a timeout and stopped at
+/// once on an interrupt.
+pub(crate) fn network_git_timeout(
+    cwd: &Path,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    timeout: Duration,
+) -> RunResult {
+    let mut command = gitcmd::interactive(cwd, false);
+    command.args(args);
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    execute_full(
+        command,
+        String::new(),
+        false,
+        InterruptPolicy::Network,
+        None,
+        false,
+        Some(timeout),
+    )
+}
+
 /// Run a network check such as `ls-remote`, even after an interrupt, with a
 /// timeout and no terminal prompt.
 pub(crate) fn remote_git(
