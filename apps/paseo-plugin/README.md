@@ -2034,8 +2034,10 @@ again. Confirmed operations keep their progress and recovery controls.
 
 On a host with a configured Tokenomics root, Overview reads the local PR desk
 through `pr-desk.read` once per minute while mounted. The server accepts no
-client path or mutation. It resolves `PR_DESK_DIR` or the PR-REVIEW folder
-under the XDG data home. Set the same override for the watchdog, report job
+client path or mutation. It resolves `PR_DESK_DIR`, the folder of the review
+desk inside `kontord` once that holds a `state.json`, or the PR-REVIEW folder
+under the XDG data home. The desk inside `kontord` sends no readiness and no
+alerts, so `Marked ready` stays zero. Set the same override for the watchdog, report job
 and plugin when moving the desk. A missing, invalid or over-limit snapshot
 (64 MiB or 500 PRs) shows an unavailable state. Desk observations older than
 15 minutes or more than five minutes ahead suppress readiness. Only a desk

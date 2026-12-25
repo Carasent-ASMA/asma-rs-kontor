@@ -135,7 +135,7 @@ describe("server entry floor mode", () => {
     const started = start();
     expect(started.hooks).toEqual(HOOKS);
     expect(started.info).toEqual([{ event: FLOOR_MODE_EVENT, floor: "enabled", reason: "not-configured", file }, placement("enforced")]);
-    expect(started.events).toEqual(["agent.open.before", "agent.turn.after", "workspace.created"]);
+    expect(started.events).toEqual(["agent.open.before", "agent.turn.after", "agent.turn.after", "workspace.created"]);
     expect(started.handlers.filter(name => name === "sessions.topic-choice")).toHaveLength(1);
     expect(started.errors).toEqual([]);
     expect(existsSync(join(home, "plugin-config"))).toBe(false);
@@ -155,9 +155,9 @@ describe("server entry floor mode", () => {
     const off = start();
     expect(off.hooks).toEqual(PLACEMENT_ONLY);
     expect(off.info).toEqual([{ event: FLOOR_MODE_EVENT, floor: "disabled", reason: "explicit-off", file }, placement("off")]);
-    expect(off.events).toEqual(["agent.open.before", "agent.turn.after", "workspace.created"]);
+    expect(off.events).toEqual(["agent.open.before", "agent.turn.after", "agent.turn.after", "workspace.created"]);
     expect(off.errors).toEqual([]);
-    expect(off.settings).toEqual(["organization", "keyboard", "host-monitor"]);
+    expect(off.settings).toEqual(["organization", "limit-switch", "keyboard", "host-monitor"]);
     expect(off.settings).toEqual(on.settings);
     expect(off.handlers).toEqual(on.handlers);
     expect(off.handlers).toEqual(expect.arrayContaining(["sources.list", "sources.summaries", "sources.read", "sources.associations", "kontor.status"]));

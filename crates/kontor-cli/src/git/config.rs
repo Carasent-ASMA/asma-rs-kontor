@@ -19,6 +19,8 @@ pub(crate) struct Settings {
     pub root_alias: Option<String>,
     /// Fixed managed root prefix of `project.worktree_layout`.
     pub worktree_root: String,
+    /// Configured base branch from `project.forge.base_branch` when present.
+    pub base_branch: Option<String>,
 }
 
 pub(crate) fn load(config_dir: Option<&str>) -> Result<Settings, String> {
@@ -57,6 +59,25 @@ pub(crate) fn load(config_dir: Option<&str>) -> Result<Settings, String> {
             .filter(|catalog| valid_relative_path(catalog))
             .ok_or_else(|| "invalid project.repository_catalog".to_owned())?
             .to_owned(),
+    };
+
+    let base_branch = match project.get("forge") {
+        None | Some(Yaml::Null) => None,
+        Some(forge) => {
+            let forge = forge
+                .as_mapping()
+                .ok_or_else(|| "invalid project.forge".to_owned())?;
+            match forge.get("base_branch") {
+                None | Some(Yaml::Null) => None,
+                Some(value) => {
+                    let branch = value
+                        .as_str()
+                        .filter(|branch| super::catalog::branch_name_ok(branch))
+                        .ok_or_else(|| "invalid project.forge.base_branch".to_owned())?;
+                    Some(branch.to_owned())
+                }
+            }
+        }
     };
 
     let root_alias = match project.get("resource_roots") {
@@ -102,6 +123,7 @@ pub(crate) fn load(config_dir: Option<&str>) -> Result<Settings, String> {
         repository_catalog,
         root_alias,
         worktree_root: worktree_root.to_owned(),
+        base_branch,
     })
 }
 

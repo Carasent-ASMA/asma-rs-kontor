@@ -9,14 +9,15 @@
 //!
 //! Hand-written command groups live beside the generated commands in the same
 //! clap tree when a human-facing command has no tool, route, realm or credential.
-//! The first is `git`, declared and dispatched locally without a second command
-//! or completion list.
+//! `git` and `fleet` are declared and dispatched locally without a second
+//! command or completion list.
 //!
 //! The process holds exactly one credential tier, defaulting to `observer`: a
 //! command that mutates has to be asked for with `--tier operator` or
 //! `--tier admin`, so a careless invocation reads rather than writes.
 
 mod commands;
+mod fleet;
 mod git;
 mod local;
 mod output;
@@ -33,6 +34,9 @@ fn main() -> std::process::ExitCode {
     // Handle it before building a runtime, parsing arguments or touching any
     // local or realm state. Only Kontor's own variable selects completion, so
     // another program's COMPLETE variable cannot replace a normal command.
+    if std::env::var_os(KONTOR_COMPLETE).is_some() {
+        git::capture_completion_context();
+    }
     CompleteEnv::with_factory(commands::build)
         .var(KONTOR_COMPLETE)
         .complete();
@@ -53,12 +57,21 @@ fn main() -> std::process::ExitCode {
 /// Parse, connect, dispatch one tool and print exactly one document.
 async fn run() -> ExitClass {
     let matches = commands::build().get_matches();
-    if let Some(("git", git_matches)) = matches.subcommand() {
+    if let Some((group @ ("fleet" | "git"), group_matches)) = matches.subcommand() {
         if matches.get_one::<String>("base_url").is_some() {
             output::note("a local command calls no daemon, so it takes no --base-url");
             return ExitClass::Local;
         }
-        return git::run(git_matches);
+        return match group {
+            "fleet" if matches.get_one::<String>("state_root").is_some() => {
+                output::note(
+                    "fleet uses the service that host.yml names, so it takes no --state-root",
+                );
+                ExitClass::Local
+            }
+            "fleet" => fleet::run(group_matches),
+            _ => git::run(group_matches),
+        };
     }
     let Some((tool, sub)) = commands::resolve(&matches) else {
         output::note("no command was named");

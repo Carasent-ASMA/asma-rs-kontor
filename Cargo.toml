@@ -16,6 +16,7 @@ members = [
     "crates/kontor-fleet-activation",
     "crates/kontor-scheduler",
     "crates/kontor-calendar",
+    "crates/kontor-review-desk",
     "crates/kontor-policy",
     "crates/kontor-jira",
     "crates/kontor-api",
@@ -94,6 +95,7 @@ utoipa = "=5.5.0"
 rmcp = { version = "=3.9.0", features = ["server"] }
 
 url = "=2.5.9"
+regex = "=1.13.1"
 bytes = "=1.12.1"
 # RSA signing for GitHub App JWTs (ASMA-8101). Already in the graph through
 # rustls; taking it as a direct dependency adds no new package.

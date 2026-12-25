@@ -27,6 +27,9 @@ kontor-runtime = { path = "../kontor-runtime", version = "=0.3.0" }
 # adapter, so it is the one crate that depends on the provider adapters. Nothing
 # below it does: `kontor-api` is stated against the port.
 kontor-runtime-paseo = { path = "../kontor-runtime-paseo", version = "=0.3.0" }
+# The pull request review desk. It works by itself with GitHub and Paseo, and
+# reads or writes no Realm state.
+kontor-review-desk = { path = "../kontor-review-desk", version = "=0.3.0" }
 kontor-store = { path = "../kontor-store", version = "=0.3.0" }
 # The optional observational work catalog. It owns a separate database, so this
 # edge never makes discovery a precondition of governed reconciliation.

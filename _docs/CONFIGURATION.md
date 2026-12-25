@@ -138,6 +138,7 @@ until clean empty-state startup, project isolation and admission are qualified.
   orchestration/*.yml               workstreams and other project policy
   orchestration/tpm-supervision.yml  autonomous TPM cadence profile
   orchestration/pr-desk.yml         PR desk policy: start budget, active-PR policy, silence windows, round limits
+  orchestration/review-desk.yml     optional review desk inside kontord; without it that desk does nothing
   tracker/*.yml                     tracker connection, field/workflow specs and credential references
   packs/*.yml                       team and profile overlay, committee presets and role prompts
   packs/session-prompts.yml         Paseo session prompts, launch switches and lead default; plugin-activated
@@ -652,7 +653,7 @@ and ASMA's concrete values are the test case in
 | `branch` | mapping | `types`, `pattern`, `commit_pattern`; the grammar, not a copy of one branch. Optional `display_order` is a permutation of `types`, the order a project CLI lists them in. kontord checks it at startup and in the bundle reader, then ignores it: `types` keeps its authored order and stays the grammar. kontord refuses any other key, and a daemon older than ASMA-9561 refuses `display_order` too. |
 | `forge` | mapping | `kind`, `organization`, `repositories`, `base_branch`. |
 | `runtime` | mapping | `matrix` of `{name, harness, provider}` launch combinations. |
-| `cli` | mapping | `command` and `verbs` for text and checks that must not hard-code one tool; `host.project_cli.<command>` binds the executable. Optional `operations` delegates `git-task-integrate` to `kontor`; it may also name `git-status` to hand `git status` to `kontor git status`. Optional `alias` names one shell alias for `kontor`: it must match `^[a-z][a-z0-9-]{0,31}$` and must not be `kontor`; without it `kontor shell-init` emits no alias. The alias exists only in interactive shells; scripts and non-interactive shells leave any program of that name alone, and the alias runs `kontor` from `PATH`. A name already defined as a function, alias, shell builtin, global alias or reserved word is left unchanged with a warning. `shell-init` reads only `alias` and ignores other `cli` keys; an older daemon ignores the setting, and an older `kontor` has no `shell-init`. See [Shell completion and alias](SETUP-A-PROJECT.md#shell-completion-and-alias). |
+| `cli` | mapping | `command` and `verbs` for text and checks that must not hard-code one tool; `host.project_cli.<command>` binds the executable. Optional `operations` delegates `git-task-integrate` to `kontor`; it may also name `git-status` to hand `git status` to `kontor git status`, or `git-checkout` to hand `git checkout` to `kontor git checkout`. Optional `alias` names one shell alias for `kontor`: it must match `^[a-z][a-z0-9-]{0,31}$` and must not be `kontor`; without it `kontor shell-init` emits no alias. The alias exists only in interactive shells; scripts and non-interactive shells leave any program of that name alone, and the alias runs `kontor` from `PATH`. A name already defined as a function, alias, shell builtin, global alias or reserved word is left unchanged with a warning. `shell-init` reads only `alias` and ignores other `cli` keys; an older daemon ignores the setting, and an older `kontor` has no `shell-init`. See [Shell completion and alias](SETUP-A-PROJECT.md#shell-completion-and-alias). |
 | `team_pack` | path | Folder-relative YAML manifest selecting profile/team, operational-domain and committee candidates; see the selected-pack contract below. |
 | `fleet` | path | Folder-relative fleet policy; must agree with the bundle selector. |
 | `supervision` | path | Folder-relative `autonomous_tpm_v1` cadence profile. The separate watchdog policy is `paseo-supervision.yml` in the selected folder. |
@@ -942,6 +943,33 @@ the contract its consumer enforces.
 | Takeover binding context and prepared procedural brief | They are generated per takeover from verified records. |
 | Built-in daemon prompts | The binary versions its built-ins. Check the selected domain for projected role prompts as described above. |
 | `config/prompts/same-seat-recovery.md` and `config/prompts/seat-watchdog.md` | They are already files that their own consumers read. |
+
+### The review desk inside kontord
+
+`orchestration/review-desk.yml` selects the
+[review desk](decisions/2026-12-24-03-50-decision-pr-review-desk.md) that
+`kontord` runs itself. The file is optional and read again every minute. The
+desk names its settings and what is wrong with them in the daemon log.
+
+| Key | Meaning |
+| --- | --- |
+| `checkers`, `specialists` | Model routes in the order they are tried: `company`, `provider`, `model` and an optional `effort`. Only `claude` and `opencode` routes can be limited to reading. |
+| `max_specialists`, `timeout_minutes` | The most specialists for one commit, and the time one session gets. |
+| `rules` | What needs a `specialist` (`security`, `database` or `contracts`): a `path` or a changed line of `code`, as patterns, with the `reason`. |
+| `rules_skip`, `no_text` | Paths the rules skip, and files that need no reader. |
+| `live` | Where the desk works by itself. Without it the desk starts nothing. |
+
+`live` holds the Paseo `server` id, the `paseo` and `gh` commands, the Paseo
+`project` that shows the rooms, the desk's `folder`, the `repositories`,
+`sessions_per_day`, `at_once`, and `replaces`: the scheduled job of an older
+desk, or an empty text when there is none. The desk does nothing while that job
+is loaded. A file named `STOP` in `folder` stops new reviews. The overview in
+Paseo reads `<data home>/kontor/review-desk`, so use that as `folder`. After
+going back to an older desk, remove `state.json` there.
+
+Before its first review, after a change of Paseo or of the models and once a day,
+the desk tries to break out of a session with every model. It works only when no
+limit gives way. `kontor-review-desk probe` does the same by hand.
 
 ### The PR desk contract
 
@@ -2873,8 +2901,31 @@ changes its fleet or project settings in two steps. Edit
 `orchestration/fleet-metadata.yml` or `host.yml` in that folder, then run:
 
 ```sh
-python3 -m kontor_fleet --config-dir "$CONFIG" apply
+kontor fleet apply
 ```
+
+`kontor` starts the workflow pack's own program, `kontor-fleet`, and hands the
+terminal over. The project's Python package installs that program with the
+entry point `kontor_fleet.__main__:main`; without it, `kontor` names what is
+missing and changes nothing. `python3 -m kontor_fleet --config-dir "$CONFIG"
+apply` runs the same code directly.
+
+The folder comes from `--config-dir`, then `KONTOR_CONFIG_DIR`, then the one
+private folder registered on this computer, which the command prints. With two or
+more registered folders it asks for `--config-dir`.
+
+To see how many approved roles the watcher still covers after the change, name
+the watcher in `orchestration/tooling.yml`. `label` is its launchd label and
+`schema` is needed only when its record uses another one:
+
+```yaml
+direct_delivery:
+  watcher:
+    label: com.example.kontor-watcher
+```
+
+This only counts, after the change is active. It grants nothing, and a watcher
+that cannot be read is named without failing the change.
 
 The command reads the service from the launchd label in
 `launchd.labels.daemon`. It previews the fleet in Kontor, checks that each
@@ -2882,7 +2933,9 @@ changed chain has a usable model now, and lists every role with its models
 before and after. Project settings in `orchestration/orchestration.yml` are
 shown by key as added, changed or removed, with the old and new value. A change
 of comments or layout only is named as such and still applied. Nothing changes
-until the answer is yes. Without a terminal it returns an `approval` digest;
+until the answer is yes. A person in a terminal reads plain text. When the input
+or the output is not a terminal, the last line is one JSON result, and a refusal
+has a `reason`. Without a terminal to answer in it returns an `approval` digest;
 repeat the command with `--yes DIGEST` to approve exactly those files. Fleet,
 account and project edits are one change with one digest, which covers this file
 and every other setting in the folder because the selected snapshot contains

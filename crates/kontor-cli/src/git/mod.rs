@@ -7,6 +7,7 @@
 //! concurrency and optional index locks disabled.
 
 mod catalog;
+mod checkout;
 mod config;
 mod gitcmd;
 mod publication;
@@ -27,11 +28,22 @@ use status::{CollectContext, CollectFailure, RepoStatus};
 
 const CLEAR_SCREEN: &str = "\x1b[2J\x1b[H";
 
+pub(crate) fn capture_completion_context() {
+    checkout::capture_completion_context();
+}
+
+pub(crate) fn checkout_completion_candidates() -> Vec<clap_complete::engine::CompletionCandidate> {
+    checkout::completion_candidates()
+}
+
 pub(crate) fn run(git_matches: &ArgMatches) -> ExitClass {
     let Some((name, status_matches)) = git_matches.subcommand() else {
         output::note("git needs a command, such as status");
         return ExitClass::Local;
     };
+    if name == "checkout" {
+        return checkout::run(git_matches, status_matches);
+    }
     if name != "status" {
         output::note(format!("unknown git command: {name}"));
         return ExitClass::Local;

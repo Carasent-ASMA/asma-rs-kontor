@@ -50,6 +50,8 @@ pub(crate) enum ExitClass {
     Unavailable,
     /// The thing addressed does not exist, or the runtime cannot do it.
     Absent,
+    /// An exact exit status from a local helper process.
+    Code(u8),
 }
 
 impl ExitClass {
@@ -64,6 +66,7 @@ impl ExitClass {
             Self::Conflict => 4,
             Self::Unavailable => 5,
             Self::Absent => 6,
+            Self::Code(code) => code,
         }
     }
 

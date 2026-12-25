@@ -25,7 +25,7 @@ use clap_complete::engine::{ArgValueCandidates, CompletionCandidate};
 use kontor_mcp::{ArgType, CallerTier, REGISTRY, ToolSpec};
 
 /// Command groups declared directly in the CLI beside the registry commands.
-pub(crate) const EXPLICIT_GROUPS: &[&str] = &["git"];
+pub(crate) const EXPLICIT_GROUPS: &[&str] = &["fleet", "git"];
 
 /// The only spellings `str::parse::<bool>` accepts.
 const BOOL_VALUES: &[&str] = &["true", "false"];
@@ -123,9 +123,39 @@ pub(crate) fn build() -> Command {
 /// match are the one list the collision test checks against the registry.
 fn explicit_command(name: &str) -> Command {
     match name {
+        "fleet" => fleet_group(),
         "git" => git_group(),
         other => panic!("explicit command group {other} is not declared"),
     }
+}
+
+/// The `fleet` group: it starts the workflow pack's own program.
+fn fleet_group() -> Command {
+    Command::new("fleet")
+        .about("Change which model each role uses.")
+        .subcommand_required(true)
+        .arg_required_else_help(true)
+        .subcommand(
+            Command::new("apply")
+                .about("Apply your edited private fleet: check, show, ask, then switch or undo.")
+                .arg(
+                    Arg::new("yes")
+                        .long("yes")
+                        .value_name("DIGEST")
+                        .action(ArgAction::Set)
+                        .help("Approve exactly the change that an earlier run showed"),
+                )
+                .arg(
+                    Arg::new("config_dir")
+                        .long("config-dir")
+                        .value_name("PATH")
+                        .action(ArgAction::Set)
+                        .help(
+                            "Private config folder; overrides KONTOR_CONFIG_DIR (default: the \
+                             folder registered on this computer)",
+                        ),
+                ),
+        )
 }
 
 /// The `git` group: local Git inspection with no route or credential.
@@ -141,6 +171,81 @@ fn git_group() -> Command {
                 .global(true)
                 .action(ArgAction::Set)
                 .help("Target repository, path or workspace root alias"),
+        )
+        .subcommand(
+            Command::new("checkout")
+                .about("Switch branches in the selected workspace's repositories.")
+                .arg(
+                    Arg::new("branch")
+                        .value_name("BRANCH")
+                        .required(true)
+                        .add(ArgValueCandidates::new(crate::git::checkout_completion_candidates)),
+                )
+                .arg(
+                    Arg::new("fallback_branch")
+                        .long("fallback-branch")
+                        .value_name("BRANCH")
+                        .action(ArgAction::Set)
+                        .help("Fallback branch when the target does not exist (default: configured base branch)"),
+                )
+                .arg(
+                    Arg::new("jobs")
+                        .long("jobs")
+                        .value_name("N")
+                        .value_parser(clap::value_parser!(u64).range(1..))
+                        .action(ArgAction::Set)
+                        .help("Repositories to switch in parallel (at most 8 run at once)"),
+                )
+                .arg(
+                    Arg::new("latest")
+                        .long("latest")
+                        .action(ArgAction::SetTrue)
+                        .help("After switching, fetch origin and fast-forward each repository"),
+                )
+                .arg(
+                    Arg::new("no_latest")
+                        .long("no-latest")
+                        .action(ArgAction::SetTrue)
+                        .help("Disable automatic latest sync on the configured base branch"),
+                )
+                .arg(
+                    Arg::new("force_drop")
+                        .long("force-drop")
+                        .action(ArgAction::SetTrue)
+                        .help("Discard local blockers in the chosen repositories only"),
+                )
+                .arg(
+                    Arg::new("safe_carry")
+                        .long("safe-carry")
+                        .action(ArgAction::SetTrue)
+                        .help("Safely carry uncommitted changes across the switch"),
+                )
+                .arg(
+                    Arg::new("dry_run")
+                        .long("dry-run")
+                        .action(ArgAction::SetTrue)
+                        .help("Show the branch switch plan without changing anything"),
+                )
+                .arg(
+                    Arg::new("verbose")
+                        .long("verbose")
+                        .action(ArgAction::SetTrue)
+                        .help("Show the underlying Git commands and output"),
+                )
+                .arg(
+                    Arg::new("config_dir")
+                        .long("config-dir")
+                        .value_name("PATH")
+                        .action(ArgAction::Set)
+                        .help("Selected project config folder; overrides KONTOR_CONFIG_DIR"),
+                )
+                .arg(
+                    Arg::new("project_root")
+                        .long("project-root")
+                        .value_name("PATH")
+                        .action(ArgAction::Set)
+                        .help("Workspace root; defaults to walking up to the repository catalog"),
+                ),
         )
         .subcommand(
             Command::new("status")
