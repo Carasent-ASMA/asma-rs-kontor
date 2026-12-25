@@ -4,6 +4,8 @@ use std::collections::HashSet;
 
 use serde_json::Value;
 
+use super::client::casefold;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct JiraTransition {
     pub id: String,
@@ -68,12 +70,14 @@ pub(crate) fn select_transition(
     if exact.len() == 1 {
         return Some(exact[0].clone());
     }
-    let lowered = term.to_lowercase();
+    if !exact.is_empty() {
+        return None;
+    }
+    let lowered = casefold(term);
     let partial: Vec<&JiraTransition> = transitions
         .iter()
         .filter(|item| {
-            item.name.to_lowercase().contains(&lowered)
-                || item.to_status.to_lowercase().contains(&lowered)
+            casefold(&item.name).contains(&lowered) || casefold(&item.to_status).contains(&lowered)
         })
         .collect();
     if partial.len() == 1 {
@@ -83,8 +87,7 @@ pub(crate) fn select_transition(
 }
 
 fn normalize_transition_value(value: &str) -> String {
-    value
-        .to_lowercase()
+    casefold(value)
         .chars()
         .filter(|character| character.is_ascii_lowercase() || character.is_ascii_digit())
         .collect()
@@ -96,7 +99,7 @@ pub(crate) fn completion_candidates(
     transitions: &[JiraTransition],
     incomplete: &str,
 ) -> Vec<(String, String)> {
-    let lowered = incomplete.trim().to_lowercase();
+    let lowered = casefold(incomplete.trim());
     let mut seen = HashSet::new();
     let mut values = Vec::new();
     for item in transitions {
@@ -107,7 +110,7 @@ pub(crate) fn completion_candidates(
         if !lowered.is_empty()
             && !searchable
                 .iter()
-                .any(|value| value.to_lowercase().contains(&lowered))
+                .any(|value| casefold(value).contains(&lowered))
         {
             continue;
         }
@@ -160,5 +163,25 @@ mod tests {
         ];
         assert!(select_transition(&partials, "start").is_some());
         assert!(select_transition(&partials, "sta").is_none());
+    }
+
+    #[test]
+    fn an_exact_tie_stops_before_partial_matching() {
+        let items = vec![
+            transition("1", "In Dev", "Alpha"),
+            transition("2", "InDevExtra", "In Dev"),
+        ];
+        assert!(select_transition(&items, "indev").is_none());
+    }
+
+    #[test]
+    fn sharp_s_matches_double_s_in_target_names() {
+        let items = vec![transition("1", "Große Straße", "Fertig")];
+        assert_eq!(select_transition(&items, "grosse strasse").unwrap().id, "1");
+        assert_eq!(select_transition(&items, "GROSSE STRASSE").unwrap().id, "1");
+        assert_eq!(select_transition(&items, "strass").unwrap().id, "1");
+        let candidates = completion_candidates(&items, "strass");
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].0, "1");
     }
 }

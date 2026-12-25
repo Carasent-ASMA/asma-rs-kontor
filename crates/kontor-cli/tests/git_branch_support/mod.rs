@@ -610,6 +610,7 @@ pub struct JiraState {
     pub apply_changes: Arc<Mutex<bool>>,
     pub apply_status: Arc<Mutex<Option<u16>>>,
     pub apply_status_after_change: Arc<Mutex<Option<u16>>>,
+    pub readback_status: Arc<Mutex<Option<Value>>>,
 }
 
 pub struct JiraServer {
@@ -638,6 +639,7 @@ impl JiraServer {
             apply_changes: Arc::new(Mutex::new(true)),
             apply_status: Arc::new(Mutex::new(None)),
             apply_status_after_change: Arc::new(Mutex::new(None)),
+            readback_status: Arc::new(Mutex::new(None)),
         };
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -719,6 +721,10 @@ impl JiraServer {
 
     pub fn set_post_status_after_change(&self, status: u16) {
         *self.state.apply_status_after_change.lock().unwrap() = Some(status);
+    }
+
+    pub fn set_readback_status(&self, status: Value) {
+        *self.state.readback_status.lock().unwrap() = Some(status);
     }
 
     pub fn changes(&self) -> Vec<RecordedRequest> {
@@ -922,7 +928,12 @@ async fn handle_issue(
         })
         .cloned();
     match found {
-        Some(issue) => Json(issue).into_response(),
+        Some(mut issue) => {
+            if let Some(status) = state.readback_status.lock().unwrap().clone() {
+                issue["fields"]["status"] = status;
+            }
+            Json(issue).into_response()
+        }
         None => (
             StatusCode::NOT_FOUND,
             Json(json!({"errorMessages": ["not found"]})),

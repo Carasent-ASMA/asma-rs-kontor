@@ -90,6 +90,20 @@ pub(crate) fn normalize_issue_key(raw: &str) -> String {
     raw.trim().to_uppercase()
 }
 
+/// Case-insensitive comparison key matching Python's `str.casefold()` for
+/// sharp-s and final sigma.
+pub(crate) fn casefold(text: &str) -> String {
+    let mut folded = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character {
+            'ß' | 'ẞ' => folded.push_str("ss"),
+            'ς' => folded.push('σ'),
+            _ => folded.extend(character.to_lowercase()),
+        }
+    }
+    folded
+}
+
 pub(crate) fn looks_like_issue_key(value: &str) -> bool {
     let Some((project, number)) = value.split_once('-') else {
         return false;
