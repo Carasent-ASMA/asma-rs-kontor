@@ -161,6 +161,8 @@ pub(super) fn execute_push(
                 options.without_attestation,
                 "Push blocked by policy",
                 options.verbose,
+                None,
+                None,
             )
         {
             for line in problem.lines() {

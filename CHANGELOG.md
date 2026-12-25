@@ -84,6 +84,31 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and interrupted pushes keep the commit and check the remote before
   reporting. It is a local command group with no daemon, and
   `project.cli.operations` may name `git-commit` to delegate to it.
+- `kontor git commit` can now open or reuse a GitHub pull request after the
+  push with `--create-pr`, `--draft`, `--pr-title`, `--pr-body`, `--force` and
+  `--transition`. It refuses flag, branch, title, unreadable-status and Done
+  issue problems before committing, derives the PR title and body from the
+  branch's real commits, reuses an open PR only with its branch's canonical
+  title, stops without a PR or status change when the work is already merged
+  (deepening shallow history on a real run), re-reads the true state after a
+  lost or empty GitHub create answer while Ctrl+C reports the state as unknown
+  without re-reading, fails when `--create-pr` leaves no confirmed pull
+  request (including a non-GitHub remote), applies a Jira transition only when
+  the PR is open, and sends GitHub text through a timeout and terminal-safe
+  output. GitHub calls time out after 120 seconds, a re-read after a lost
+  answer or `gh auth status` after 30 seconds, and the merged-work fetch uses
+  the 10-minute network Git limit. `--force`
+  pushes and opens the PR without creating a commit, and `--dry-run` changes
+  nothing locally, on GitHub or in Jira while still reading what it needs.
+- `kontor git merge-pr [--pr <number>] [--match-head <sha>] [--delete-branch]
+  [--without-attestation] [--dry-run]` squash-merges one pull request bound to
+  its attested head commit. It refuses closed, draft, held (WIP title, DO NOT
+  MERGE or REVIEW ONLY), wrong-base, malformed-branch, malformed-title and
+  head-mismatched pull requests before attestation, re-reads the true state
+  after a lost merge answer without retrying the merge (Ctrl+C reports the
+  state as unknown without re-reading), and supports `--repo`,
+  `--config-dir` and `--project-root`. `project.cli.operations` may name
+  `git-merge-pr` to delegate to it.
 - `kontor jira search` and `kontor jira transition` are local Jira commands with
   no daemon, credential file or MCP tool. `search` takes `--query/-q`,
   `--class epic|non-epic|eligible`, `--all`, `--limit` (1 to 50, default 50) and
