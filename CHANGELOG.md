@@ -76,6 +76,26 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `project.repository_catalog` key, and `project.cli.operations` may name
   `git-status` to delegate to it; an older `kontor` has none of the command, the
   key or the operation.
+- `kontor git checkout` switches branches in the selected workspace's
+  repositories with `--fallback-branch`, `--jobs`, `--latest`, `--no-latest`,
+  `--safe-carry`, `--force-drop`, `--dry-run`, `--verbose`, `--config-dir`,
+  `--project-root` and `--repo`. It uses `project.forge.base_branch` as the
+  default fallback, auto-syncs the base branch unless `--no-latest`, selects
+  one repository plus its `package.json` link dependencies or `all`/`*`, and
+  has no branch-creation options; a branch that exists only on the remote gets
+  its local tracking copy. Dirty or unpushed work blocks a single-repository
+  switch and is skipped and named with `all`; an unfinished merge, rebase,
+  cherry-pick or revert and a detached commit not contained in any branch,
+  remote branch or tag are blockers too. `--safe-carry` restores changes from a
+  uniquely named stash by object id and retains a recovery copy, while
+  `--force-drop` discards blockers only in the chosen repositories and prints
+  the kept and dropped commit ids. Local file-changing steps finish even after
+  an interrupt, while the network fetch is stopped after a two-second grace;
+  interrupted restores still put every change back or print the exact recovery
+  command. At most eight Git writers run at once, writing commands keep the
+  person's Git settings, and branch completion offers local and remote names in
+  zsh and fish. `project.cli.operations` may name `git-checkout` to delegate to
+  it; an older `kontor` has none of the command or the operation.
 - `kontor shell-init --shell zsh|fish` prints plain shell setup for dynamic
   completion driven by the installed binary, plus a guarded alias function and
   completion when the selected configuration sets `project.cli.alias`. The alias

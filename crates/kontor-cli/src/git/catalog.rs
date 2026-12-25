@@ -102,7 +102,7 @@ fn valid_branch(value: &Yaml) -> bool {
     value.as_str().is_some_and(branch_name_ok)
 }
 
-fn branch_name_ok(value: &str) -> bool {
+pub(crate) fn branch_name_ok(value: &str) -> bool {
     if value.is_empty()
         || value == "HEAD"
         || value.starts_with('-')
