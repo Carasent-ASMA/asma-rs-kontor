@@ -246,9 +246,11 @@ impl Forge {
             .map_err(|e| format!("gh could not run: {e}"))?;
         if !answer.status.success() {
             let detail = String::from_utf8_lossy(&answer.stderr);
+            // What GitHub said comes first. `gh` may add a link for logging in.
+            let said = detail.lines().find(|line| line.starts_with("gh: "));
             return Err(format!(
-                "GitHub refused {path}: {}",
-                detail.lines().last().unwrap_or("no reason")
+                "the GitHub call {path} failed: {}",
+                said.or(detail.lines().last()).unwrap_or("no reason")
             ));
         }
         serde_json::from_slice(&answer.stdout).map_err(|e| e.to_string())
@@ -350,9 +352,11 @@ impl Forge {
     }
 }
 
-/// Whether GitHub itself said no. Asking again would not help.
+/// Whether GitHub gave a clear no, so that asking again would not help. In doubt
+/// it did not: asking once too often costs minutes, giving up costs a review.
 fn refused(reason: &str) -> bool {
-    reason.contains("(HTTP 4")
+    let busy = reason.contains("rate limit") || reason.contains("(HTTP 429)");
+    !busy && (reason.contains("(HTTP 4") || reason.contains("Could not resolve to"))
 }
 
 /// Text from a model, made harmless: one line that mentions nobody, loads no
@@ -507,11 +511,31 @@ mod tests {
         forge.mark(&pr, "success", "Passed").await.unwrap();
         assert_eq!(calls(home.path(), "statuses"), 4);
 
-        // A clear no is not asked again.
-        let home = tempfile::tempdir().unwrap();
-        let forge = gh(home.path(), "echo 'gh: Not Found (HTTP 404)' >&2; exit 1");
-        assert!(forge.mark(&pr, "success", "Passed").await.is_err());
-        assert_eq!(calls(home.path(), "statuses"), 1);
+        // The words of `gh` 2.86. Only a clear no is not asked again.
+        let all = PAUSES.len() + 1;
+        for (words, asked) in [
+            ("gh: Not Found (HTTP 404)", 1),
+            (
+                "gh: Could not resolve to a PullRequest with the number of 7.",
+                1,
+            ),
+            (
+                "gh: Resource protected by organization SAML enforcement. (HTTP 403)\nAuthorize in your web browser: https://example.com/sso?request=secret",
+                1,
+            ),
+            (
+                "gh: You have exceeded a secondary rate limit. (HTTP 403)",
+                all,
+            ),
+            ("gh: Something went wrong while executing your query.", all),
+            ("gh: Bad Gateway (HTTP 502)", all),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let forge = gh(home.path(), &format!("echo '{words}' >&2; exit 1"));
+            let reason = forge.mark(&pr, "success", "Passed").await.unwrap_err();
+            assert!(!reason.contains("secret"), "{reason}");
+            assert_eq!(calls(home.path(), "statuses"), asked, "{words}");
+        }
 
         // GitHub took the first post without saying so, or never got it.
         let own = json!([{"body": "<!-- kontor-pr-desk h passed -->", "createdAt": NOW, "authorAssociation": "MEMBER", "viewerDidAuthor": true, "author": {"login": "desk"}}]);
