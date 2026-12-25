@@ -346,3 +346,148 @@ if cmd == "fetch":
         "old record was not left alone"
     );
 }
+
+fn interrupt_during_worktree_list(
+    fixture: &Fixture,
+    cwd: &Path,
+    label: &str,
+    args: &[&str],
+    expected: &str,
+) {
+    let marker = fixture.temp.path().join(format!("{label}-list-started"));
+    let wrapper = install_wrapper(
+        fixture,
+        r#"
+if cmd == "worktree" and "list" in args:
+    open(os.environ["KONTOR_TEST_MARK"], "w").write("list")
+    time.sleep(10)
+"#,
+    );
+    let stdout = fixture.temp.path().join(format!("{label}-list.out"));
+    let stderr = fixture.temp.path().join(format!("{label}-list.err"));
+    let mut command = fixture.command(cwd);
+    fixture.with_jira(&mut command, fixture.site.as_deref().unwrap());
+    command
+        .env("PATH", path_with_wrapper(&wrapper))
+        .env("KONTOR_TEST_MARK", &marker)
+        .arg("worktree")
+        .args(args)
+        .arg("--config-dir")
+        .arg(&fixture.config)
+        .arg("--project-root")
+        .arg(&fixture.root);
+    let mut child = spawn_with_files(command, &stdout, &stderr);
+    wait_for_marker(&marker);
+    send_int(child.id());
+    let started = std::time::Instant::now();
+    let status_code = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status.code();
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "{label}: process did not stop"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let err = fs::read_to_string(&stderr).unwrap();
+    assert_eq!(status_code, Some(130), "{label}: {err}");
+    assert_eq!(
+        err.trim_end(),
+        format!("kontor: {expected}"),
+        "{label}: {err}"
+    );
+}
+
+fn assert_worktree_kept(module: &Path, target: &Path, branch_name: &str) {
+    assert!(target.is_dir());
+    assert_eq!(
+        fs::read_to_string(target.join("kept.txt")).unwrap(),
+        "kept\n"
+    );
+    assert!(
+        git_try(
+            module,
+            &[
+                "show-ref",
+                "--verify",
+                "--quiet",
+                &format!("refs/heads/{branch_name}"),
+            ],
+        )
+        .status
+        .success(),
+        "branch {branch_name} was removed"
+    );
+}
+
+#[test]
+fn interrupt_during_early_worktree_list_exits_130_for_add_list_and_remove() {
+    let server = server_with_101();
+    let add_fixture = layout_fixture(ModuleLayout::InFolder, &["shared/25"], &server.url);
+    let add_module = add_fixture.module("shared/25");
+    interrupt_during_worktree_list(
+        &add_fixture,
+        &add_module,
+        "add",
+        &["add", "EXM-101", "--mod", "shared/25"],
+        "Worktree creation interrupted",
+    );
+    assert!(!add_fixture.root.join(".worktrees").exists());
+    assert_eq!(branch(&add_module), "master");
+    assert!(
+        !git_try(
+            &add_module,
+            &[
+                "show-ref",
+                "--verify",
+                "--quiet",
+                "refs/heads/fix/EXM-101-fix-the-login-crash",
+            ],
+        )
+        .status
+        .success()
+    );
+
+    let fixture = layout_fixture(ModuleLayout::InFolder, &["shared/25"], &server.url);
+    let module = fixture.module("shared/25");
+    let target = fixture
+        .root
+        .canonicalize()
+        .unwrap()
+        .join(".worktrees/exm-101/25");
+    fs::create_dir_all(target.parent().unwrap()).unwrap();
+    git(
+        &module,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            target.to_str().unwrap(),
+            "-b",
+            "case/keep",
+            "HEAD",
+        ],
+    );
+    fs::write(target.join("kept.txt"), "kept\n").unwrap();
+    git(&target, &["add", "kept.txt"]);
+    git(&target, &["commit", "-qm", "keep"]);
+
+    interrupt_during_worktree_list(
+        &fixture,
+        &module,
+        "list",
+        &["list", "--mod", "shared/25"],
+        "Worktree listing interrupted",
+    );
+    assert_worktree_kept(&module, &target, "case/keep");
+
+    interrupt_during_worktree_list(
+        &fixture,
+        &module,
+        "remove",
+        &["remove", "EXM-101", "--mod", "shared/25"],
+        "Worktree removal interrupted",
+    );
+    assert_worktree_kept(&module, &target, "case/keep");
+}

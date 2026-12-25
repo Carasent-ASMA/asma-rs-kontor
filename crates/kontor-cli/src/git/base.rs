@@ -29,6 +29,7 @@ pub(crate) fn fetch_base_commit(
     base_branch: &str,
     dry_run: bool,
     verbose: bool,
+    request: &str,
 ) -> Result<String, FetchFailure> {
     let tracking_ref = format!("refs/remotes/{DEFAULT_REMOTE}/{base_branch}");
     let refspec = format!("refs/heads/{base_branch}:{tracking_ref}");
@@ -83,7 +84,7 @@ pub(crate) fn fetch_base_commit(
         .map(|result| bounded_fetch_error(&result.stderr))
         .unwrap_or_default();
     let mut message =
-        format!("Cannot create task branch: failed to refresh {DEFAULT_REMOTE}/{base_branch}");
+        format!("Cannot create {request}: failed to refresh {DEFAULT_REMOTE}/{base_branch}");
     if !detail.is_empty() {
         message.push_str(&format!(". git fetch failed:\n{detail}"));
         message.push_str("\nResolve the git error above, then retry.");

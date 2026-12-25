@@ -388,18 +388,23 @@ fn run_create_with(
         error("project.forge.base_branch is missing");
         return ExitClass::Local;
     };
-    let source =
-        match base::fetch_base_commit(&repo_path, &base_branch, options.dry_run, options.verbose) {
-            Ok(commit) => commit,
-            Err(FetchFailure::Interrupted) => {
-                error("Branch creation interrupted");
-                return ExitClass::Code(130);
-            }
-            Err(FetchFailure::Message(problem)) => {
-                error(problem);
-                return ExitClass::Unexpected;
-            }
-        };
+    let source = match base::fetch_base_commit(
+        &repo_path,
+        &base_branch,
+        options.dry_run,
+        options.verbose,
+        "task branch",
+    ) {
+        Ok(commit) => commit,
+        Err(FetchFailure::Interrupted) => {
+            error("Branch creation interrupted");
+            return ExitClass::Code(130);
+        }
+        Err(FetchFailure::Message(problem)) => {
+            error(problem);
+            return ExitClass::Unexpected;
+        }
+    };
     if process::interrupted() {
         error("Branch creation interrupted");
         return ExitClass::Code(130);

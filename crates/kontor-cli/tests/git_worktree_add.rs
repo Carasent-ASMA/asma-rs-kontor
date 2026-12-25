@@ -454,6 +454,8 @@ if cmd == "fetch":
     );
     let text = combined(&output);
     assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(text.contains("Cannot create worktree:"), "{text}");
+    assert!(!text.contains("Cannot create task branch:"), "{text}");
     assert!(text.contains("failed to refresh origin/master"), "{text}");
     assert_eq!(
         (
@@ -464,4 +466,75 @@ if cmd == "fetch":
         ),
         before_fail
     );
+}
+
+#[test]
+fn add_refuses_existing_branch_with_and_without_dry_run() {
+    let server = server_with_101();
+    let fixture = layout_fixture(ModuleLayout::InFolder, &["shared/25"], &server.url);
+    let module = fixture.module("shared/25");
+    let branch_name = "fix/EXM-101-fix-the-login-crash";
+    git(&module, &["branch", branch_name]);
+    let marker = fixture.temp.path().join("branch-exists-fetch");
+    let wrapper = install_wrapper(
+        &fixture,
+        r#"
+if cmd == "fetch":
+    open(os.environ["KONTOR_TEST_MARK"], "w").write("fetch")
+    sys.exit(42)
+"#,
+    );
+    let before = (
+        branch(&module),
+        head(&module),
+        status(&module),
+        index_state(&module),
+        refs_snapshot(&module),
+        files_snapshot(&fixture.root),
+        git(&module, &["worktree", "list", "--porcelain"]),
+    );
+    for extra in [Some("--dry-run"), None] {
+        let mut command = fixture.command(&module);
+        fixture.with_jira(&mut command, &server.url);
+        command
+            .env("PATH", path_with_wrapper(&wrapper))
+            .env("KONTOR_TEST_MARK", &marker)
+            .arg("worktree")
+            .args(["add", "EXM-101", "--mod", "shared/25"]);
+        if let Some(extra) = extra {
+            command.arg(extra);
+        }
+        let output = command
+            .arg("--config-dir")
+            .arg(&fixture.config)
+            .arg("--project-root")
+            .arg(&fixture.root)
+            .output()
+            .unwrap();
+        let text = combined(&output);
+        assert_eq!(output.status.code(), Some(128), "{extra:?}: {text}");
+        assert!(text.contains("already exists"), "{extra:?}: {text}");
+        assert!(text.contains(branch_name), "{extra:?}: {text}");
+        assert!(
+            !marker.exists(),
+            "{extra:?}: existing branch reached fetch: {text}"
+        );
+        assert!(
+            !fixture.root.join(".worktrees").exists(),
+            "{extra:?}: existing branch created a folder: {text}"
+        );
+        assert_eq!(
+            (
+                branch(&module),
+                head(&module),
+                status(&module),
+                index_state(&module),
+                refs_snapshot(&module),
+                files_snapshot(&fixture.root),
+                git(&module, &["worktree", "list", "--porcelain"]),
+            ),
+            before,
+            "{extra:?}: existing branch attempt changed state"
+        );
+    }
 }

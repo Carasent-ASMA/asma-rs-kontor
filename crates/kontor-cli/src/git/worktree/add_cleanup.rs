@@ -31,6 +31,10 @@ pub(super) fn refuse_existing_record(
     verbose: bool,
 ) -> Result<(), ExitClass> {
     let Some(records) = list_records(canonical, verbose) else {
+        if process::interrupted() {
+            error("Worktree creation interrupted");
+            return Err(ExitClass::Code(130));
+        }
         error(format!(
             "Refusing to create worktree at {}: cannot read Git worktree list.",
             target.display()
