@@ -1281,7 +1281,10 @@ try {
   // OpenCode can end one turn twice: failed, then succeeded without any work.
   // Paseo reads the second end and shows no error. Only this exact pair counts.
   let cut;
-  const inputTime=accepted ? Date.parse(accepted.timestamp) : NaN;
+  const turnId=accepted?.turnId;
+  const turnStart=typeof turnId==="string" && turnId.trim()
+    ? history.find(e=>e.turnId===turnId) : undefined;
+  const turnStartTime=turnStart ? Date.parse(turnStart.timestamp) : NaN;
   if (operation?.step!=="reply" && agent?.provider==="opencode" && agent.status==="idle" &&
       !agent.lastError && (tail===accepted ||
         (tail?.item.type==="tool_call" && ["completed","failed"].includes(tail.item.status))) &&
@@ -1291,9 +1294,9 @@ try {
     if (end?.type==="idle" && end.outcome==="succeeded" && !end.error &&
         failed?.type==="idle" && failed.outcome==="failed" &&
         failed.error?.message==="The operation timed out." &&
-        Number.isFinite(inputTime) &&
+        Number.isFinite(turnStartTime) &&
         Number.isFinite(failed.time?.created) && Number.isFinite(end.time?.created) &&
-        failed.time.created>inputTime && end.time.created>inputTime)
+        failed.time.created>turnStartTime && end.time.created>turnStartTime)
       cut={type:"assistant_message",text:"[System Error] The operation timed out."};
   }
   const last = cut ?? reply?.item;

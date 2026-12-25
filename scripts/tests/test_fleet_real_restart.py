@@ -266,17 +266,26 @@ def write_bridge_page(
     cli, entries, *, status="error", last_error="The operation timed out.",
     timestamp="2024-12-24T05:00:00.000Z", parent=None, session_id="session",
 ):
-    rows = [
-        dict(
-            seqStart=n,
-            seqEnd=n,
-            provider="opencode",
-            timestamp=timestamp if i == len(entries) - 1 else "2024-12-24T05:00:00.000Z",
-            turnId=turn,
-            item=item,
+    rows = []
+    for i, entry in enumerate(entries, 1):
+        n, turn, item = entry[:3]
+        row_timestamp = (
+            entry[3]
+            if len(entry) > 3
+            else timestamp
+            if i == len(entries) - 1
+            else "2024-12-24T05:00:00.000Z"
         )
-        for i, (n, turn, item) in enumerate(entries, 1)
-    ]
+        rows.append(
+            dict(
+                seqStart=n,
+                seqEnd=n,
+                provider="opencode",
+                timestamp=row_timestamp,
+                turnId=turn,
+                item=item,
+            )
+        )
     agent = dict(
         id="agent",
         title="Task",
@@ -1132,21 +1141,92 @@ class SilentEndTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             continuation._native(self.attempt)
 
-    def test_old_open_code_pair_before_last_input_is_not_cut(self):
-        work = dict(type="user_message", messageId="work", text="Do the task")
-        old = int(
-            datetime(2024, 12, 24, 4, 59, tzinfo=timezone.utc).timestamp() * 1000
-        )
+    def test_lead_row_saved_after_open_code_pair_restarts(self):
+        start = datetime.now(timezone.utc) - timedelta(minutes=10)
+
+        def stamp(milliseconds: int) -> str:
+            moment = start + timedelta(milliseconds=milliseconds)
+            return moment.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+        order = dict(type="user_message", messageId="order", text="Do the task")
+        lead = dict(type="user_message", messageId="lead", text="Lead message.")
         self.page(
             [
-                (1, "work-turn", work),
-                (2, "work-turn", done("silent-tool")),
+                (1, "turn-d5", order, stamp(0)),
+                (2, "turn-d5", reasoning(), stamp(120000)),
+                (3, "turn-d5", done("d5-tool-1"), stamp(180000)),
+                (4, "turn-d5", lead, stamp(218362)),
+                (5, "turn-d5", done("d5-tool-2"), stamp(218363)),
             ]
+        )
+        failed = int(
+            (start + timedelta(milliseconds=199628)).timestamp() * 1000
         )
         self.set_opencode(
             [
-                dict(IDLE_OK, time=dict(created=old + 1)),
-                dict(IDLE_TIMEOUT, time=dict(created=old)),
+                dict(IDLE_OK, time=dict(created=failed + 3)),
+                dict(IDLE_TIMEOUT, time=dict(created=failed)),
+            ]
+        )
+        evidence = continuation._native(self.attempt)
+        self.assertEqual(
+            evidence["last"],
+            hashlib.sha256(continuation.CUT_OFF["text"].encode()).hexdigest(),
+        )
+        self.assertEqual(evidence["seq"], 5)
+        session, seq = continuation.session(
+            self.place, self.attempt, "idle", continuation.CUT_OFF, "lead"
+        )
+        self.assertRegex(session, r"^[0-9a-f]{64}$")
+        self.assertEqual(seq, 5)
+
+    def test_old_open_code_pair_before_new_turn_is_not_cut(self):
+        start = datetime.now(timezone.utc) - timedelta(minutes=10)
+
+        def stamp(milliseconds: int) -> str:
+            moment = start + timedelta(milliseconds=milliseconds)
+            return moment.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+        old_work = dict(type="user_message", messageId="old", text="Old task")
+        new_work = dict(type="user_message", messageId="work", text="Do the task")
+        self.page(
+            [
+                (1, "old-turn", old_work, stamp(0)),
+                (2, "old-turn", done("old-tool"), stamp(10000)),
+                (3, "new-turn", new_work, stamp(30000)),
+                (4, "new-turn", done("silent-tool"), stamp(40000)),
+            ]
+        )
+        failed = int((start + timedelta(seconds=20)).timestamp() * 1000)
+        self.set_opencode(
+            [
+                dict(IDLE_OK, time=dict(created=failed + 3)),
+                dict(IDLE_TIMEOUT, time=dict(created=failed)),
+            ]
+        )
+        with self.assertRaises(ValueError):
+            continuation._native(self.attempt)
+
+    def test_accepted_input_without_turn_id_is_not_cut(self):
+        start = datetime.now(timezone.utc) - timedelta(minutes=10)
+
+        def stamp(milliseconds: int) -> str:
+            moment = start + timedelta(milliseconds=milliseconds)
+            return moment.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+        work = dict(type="user_message", messageId="work", text="Do the task")
+        self.page(
+            [
+                (1, None, work, stamp(0)),
+                (2, None, reasoning(), stamp(2000)),
+                (3, None, done("silent-tool"), stamp(5000)),
+            ]
+        )
+        failed = int((start + timedelta(seconds=3)).timestamp() * 1000)
+        self.set_opencode(
+            [
+                dict(IDLE_OK, time=dict(created=failed + 3)),
+                dict(IDLE_TIMEOUT, time=dict(created=failed)),
             ]
         )
         with self.assertRaises(ValueError):
@@ -1216,6 +1296,7 @@ class SilentDispatch(CommitRecovery):
 
     def world(self, rows, *, lead=False, newest=None, commit=True, unreadable=False):
         self.overlap = False
+        self.entry_overrides = {}
         self.start_world("opencode", lead=lead)
         if commit:
             self.commit_file()
@@ -1234,6 +1315,8 @@ class SilentDispatch(CommitRecovery):
             # d5da7848: the lead message row spans the last tool row.
             out[-2]["seqEnd"] = len(out) + 1
             out[-1]["seqStart"] = out[-1]["seqEnd"] = len(out)
+        for index, values in getattr(self, "entry_overrides", {}).items():
+            out[index].update(values)
         return out
 
     def go(self):
@@ -1273,6 +1356,34 @@ class SilentDispatch(CommitRecovery):
         result, restarts = self.go()
         self.assertEqual(restarts, 0)
         self.assertEqual(result["status"], "accepted")
+
+    def test_d5_lead_row_saved_after_pair_with_flush_lag_restarts_once(self):
+        self.world(self.d5_lead_rows(), lead=True)
+        start = datetime.now(timezone.utc) - timedelta(minutes=10)
+
+        def stamp(milliseconds: int) -> str:
+            moment = start + timedelta(milliseconds=milliseconds)
+            return moment.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+        self.entry_overrides = {
+            2: dict(turnId="turn-d5", timestamp=stamp(0)),
+            3: dict(turnId="turn-d5", timestamp=stamp(180000)),
+            4: dict(turnId="turn-d5", timestamp=stamp(218362)),
+            5: dict(turnId="turn-d5", timestamp=stamp(218363)),
+        }
+        failed = int(
+            (start + timedelta(milliseconds=199628)).timestamp() * 1000
+        )
+        self.set_opencode(
+            [
+                dict(IDLE_OK, time=dict(created=failed + 3)),
+                dict(IDLE_TIMEOUT, time=dict(created=failed)),
+            ]
+        )
+        self.overlap = True
+        result, restarts = self.go()
+        self.assertEqual(restarts, 1)
+        self.assertEqual(result["status"], "resume_unconfirmed")
 
     def test_d5_lead_row_spanning_last_tool_restarts_once(self):
         self.world(self.d5_lead_rows(), lead=True)
