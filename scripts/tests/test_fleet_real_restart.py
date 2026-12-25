@@ -16,6 +16,10 @@ sys.path.insert(
 )
 from kontor_fleet import dispatch as d, continuation  # noqa: E402
 
+REAL_SESSION = continuation.session
+
+from test_fleet_native_handoff import CommitRecovery, fake_cli  # noqa: E402
+
 TIMEOUT = "[System Error] The operation timed out.\n\ncode: unknown"
 ERROR = dict(type="assistant_message", text=TIMEOUT)
 FIELDS = dict(goal_id="goal", brief="Task")
@@ -258,11 +262,63 @@ class RestartMessages(unittest.TestCase):
         )
 
 
+def write_bridge_page(
+    cli, entries, *, status="error", last_error="The operation timed out.",
+    timestamp="2024-12-24T05:00:00.000Z", parent=None, session_id="session",
+):
+    rows = [
+        dict(
+            seqStart=n,
+            seqEnd=n,
+            provider="opencode",
+            timestamp=timestamp if i == len(entries) - 1 else "2024-12-24T05:00:00.000Z",
+            turnId=turn,
+            item=item,
+        )
+        for i, (n, turn, item) in enumerate(entries, 1)
+    ]
+    agent = dict(
+        id="agent",
+        title="Task",
+        provider="opencode",
+        model="source",
+        currentModeId="build",
+        effectiveThinkingOptionId="max",
+        status=status,
+        lastError=last_error,
+        workspaceId="workspace",
+        cwd="/work",
+        pendingPermissions=[],
+        waitingOn=0,
+        runtimeInfo=dict(sessionId=session_id, provider="opencode", model="source"),
+        persistence=dict(sessionId=session_id, provider="opencode"),
+    )
+    if parent is not None:
+        agent["labels"] = {"paseo.parent-agent-id": parent}
+        agent["parentAgentId"] = parent
+    page = dict(
+        agentId="agent",
+        epoch="generation",
+        activeSegmentStartSeq=0,
+        entries=rows,
+        agent=agent,
+        error=None,
+        reset=False,
+        staleCursor=False,
+        gap=False,
+        hasOlder=False,
+        hasNewer=False,
+        window=dict(minSeq=1, maxSeq=len(rows), nextSeq=len(rows) + 1),
+    )
+    (cli / "page.json").write_text(
+        json.dumps(dict(agent=agent, agents={"agent": agent}, page=page, queue=[]))
+    )
+    return rows
+
+
 @unittest.skipUnless(__import__("shutil").which("node"), "needs Node for the bridge")
 class BridgeLateRows(unittest.TestCase):
     def setUp(self):
-        from test_fleet_native_handoff import fake_cli
-
         self.cli = fake_cli(self)
         self.place = dict(cwd="/work", workspace_id="workspace")
         self.attempt = dict(
@@ -275,56 +331,17 @@ class BridgeLateRows(unittest.TestCase):
 
     def write_page(
         self, entries, *, status="error", last_error="The operation timed out.",
-        timestamp="2024-12-24T05:00:00.000Z", parent=None
+        timestamp="2024-12-24T05:00:00.000Z", parent=None, session_id="session"
     ):
-        rows = [
-            dict(
-                seqStart=n,
-                seqEnd=n,
-                provider="opencode",
-                timestamp=timestamp if i == len(entries) - 1 else "2024-12-24T05:00:00.000Z",
-                turnId=turn,
-                item=item,
-            )
-            for i, (n, turn, item) in enumerate(entries, 1)
-        ]
-        agent = dict(
-            id="agent",
-            title="Task",
-            provider="opencode",
-            model="source",
-            currentModeId="build",
-            effectiveThinkingOptionId="max",
+        return write_bridge_page(
+            self.cli,
+            entries,
             status=status,
-            lastError=last_error,
-            workspaceId="workspace",
-            cwd="/work",
-            pendingPermissions=[],
-            waitingOn=0,
-            runtimeInfo=dict(sessionId="session", provider="opencode", model="source"),
-            persistence=dict(sessionId="session", provider="opencode"),
+            last_error=last_error,
+            timestamp=timestamp,
+            parent=parent,
+            session_id=session_id,
         )
-        if parent is not None:
-            agent["labels"] = {"paseo.parent-agent-id": parent}
-            agent["parentAgentId"] = parent
-        page = dict(
-            agentId="agent",
-            epoch="generation",
-            activeSegmentStartSeq=0,
-            entries=rows,
-            agent=agent,
-            error=None,
-            reset=False,
-            staleCursor=False,
-            gap=False,
-            hasOlder=False,
-            hasNewer=False,
-            window=dict(minSeq=1, maxSeq=len(rows), nextSeq=len(rows) + 1),
-        )
-        (self.cli / "page.json").write_text(
-            json.dumps(dict(agent=agent, agents={"agent": agent}, page=page, queue=[]))
-        )
-        return rows
 
     def test_bridge_accepts_late_finished_rows_without_turn(self):
         work = dict(type="user_message", messageId="input", text="Finish the task")
@@ -807,3 +824,426 @@ class FailedStartTests(unittest.TestCase):
         self.case.agents[:] = [other]
         with self.assertRaisesRegex(d.DispatchError, "reuse or reconciliation"):
             d._vacant(self.case.placement, "DEV", set(), project=project)
+
+
+IDLE_OK = dict(type="idle", outcome="succeeded")
+IDLE_TIMEOUT = dict(
+    type="idle",
+    outcome="failed",
+    error=dict(type="unknown", message="The operation timed out."),
+)
+SILENT_SESSION = "ses_00000000000000000000000"
+
+
+def silent_c4_rows():
+    """Shortened from chat c4cdada2's silent turn; texts and IDs removed."""
+    return [
+        reasoning(),
+        done("silent-c4-1"),
+        reasoning(),
+        done("silent-c4-2"),
+        done("silent-c4-3"),
+    ]
+
+
+@unittest.skipUnless(__import__("shutil").which("node"), "needs Node for the bridge")
+class SilentEndTests(unittest.TestCase):
+    def setUp(self):
+        self.cli = fake_cli(self)
+        self.place = dict(cwd="/work", workspace_id="workspace")
+        self.attempt = dict(
+            agent_id="agent",
+            provider="opencode",
+            model="source",
+            mode="build",
+            effort="max",
+        )
+        env = patch.dict(
+            os.environ, PATH=str(self.cli) + os.pathsep + os.environ.get("PATH", "")
+        )
+        env.start()
+        self.addCleanup(env.stop)
+        self.calls = self.cli / "oc-calls"
+
+    def set_opencode(self, newest, *, unreadable=False):
+        tool = self.cli / "opencode"
+        body = json.dumps({"data": newest})
+        tool.write_text(
+            "#!" + sys.executable + "\n"
+            + "import json, sys\n"
+            + f"open({str(self.calls)!r}, 'a').write(sys.argv[-1] + '\\n')\n"
+            + "if sys.argv[1:] == ['api', 'server.info']:\n"
+            + "    print(json.dumps({'version': '2.0.0'}))\n"
+            + ("elif False:\n" if unreadable else "elif sys.argv[1:3] == ['api', 'GET']:\n")
+            + f"    print({body!r})\n"
+            + "else:\n"
+            + "    sys.exit(1)\n"
+        )
+        tool.chmod(0o700)
+
+    def page(self, entries, **options):
+        options.setdefault("status", "idle")
+        options.setdefault("last_error", None)
+        options.setdefault("session_id", SILENT_SESSION)
+        return write_bridge_page(self.cli, entries, **options)
+
+    def test_closing_needs_idle_opencode_after_order_and_finished_end(self):
+        probe = dict(type="parent_input", messageId="probe", text="Check")
+        work = dict(type="parent_input", messageId="work", text="Do the task")
+        lead = dict(type="parent_input", messageId="lead", text="Lead message.")
+        base = [probe, answer("READY"), work]
+        self.assertIs(continuation.closing("idle", [*base, done("a")], "opencode"), continuation.CUT_OFF)
+        self.assertIs(
+            continuation.closing("idle", [*base, done("a"), lead], "opencode"),
+            continuation.CUT_OFF,
+        )
+        self.assertIsNot(continuation.closing("idle", base, "opencode"), continuation.CUT_OFF)
+        self.assertIsNot(
+            continuation.closing("idle", [*base, done("a")], "codex"), continuation.CUT_OFF
+        )
+        self.assertIsNot(
+            continuation.closing("running", [*base, done("a")], "opencode"),
+            continuation.CUT_OFF,
+        )
+        self.assertIsNot(
+            continuation.closing("error", [*base, done("a")], "opencode"),
+            continuation.CUT_OFF,
+        )
+        self.assertIsNot(
+            continuation.closing("idle", [*base, answer("Finished.")], "opencode"),
+            continuation.CUT_OFF,
+        )
+        running = dict(type="tool_call", name="shell", callId="r", status="running", error=None)
+        self.assertIsNot(
+            continuation.closing("idle", [*base, running], "opencode"),
+            continuation.CUT_OFF,
+        )
+        self.assertIsNot(
+            continuation.closing("idle", [*base, ERROR], "opencode"),
+            continuation.CUT_OFF,
+        )
+
+    def test_real_c4_and_d5_rows_reach_interrupted_and_transport(self):
+        probe = dict(type="user_message", messageId="probe", text="Check")
+        work = dict(type="user_message", messageId="work", text="Do the task")
+        state = dict(
+            attempts=[
+                dict(
+                    agent_id="agent",
+                    provider="opencode",
+                    model="source",
+                    mode="build",
+                    effort="max",
+                    account="one",
+                    accepted_id="work",
+                    ready_id="probe",
+                    prompt_hash=hashlib.sha256(work["text"].encode()).hexdigest(),
+                )
+            ],
+            recovery=dict(attempts=[]),
+            phase="accepted",
+        )
+        place = dict(cwd="/work", workspace_id="workspace")
+        for number, tail in enumerate((silent_c4_rows(),)):
+            with self.subTest(rows=number):
+                rows = [
+                    probe, answer("READY"), work,
+                    *[row for row in tail if row.get("type") != "reasoning"],
+                ]
+                receipt = d._observe(
+                    state,
+                    dict(Status="idle", placement_unchanged=True),
+                    rows,
+                    "Check",
+                    place,
+                    "Task",
+                    lambda: None,
+                )
+                self.assertEqual(receipt["status"], "interrupted")
+                offset = next(
+                    i for i in reversed(range(len(rows)))
+                    if rows[i]["type"] in d.reply.INPUT_TYPES
+                )
+                self.assertEqual(
+                    continuation.trigger(
+                        FIELDS,
+                        "error",
+                        rows[offset + 1 :] + [continuation.CUT_OFF],
+                        cwd="/work",
+                        provider="opencode",
+                    ),
+                    "transport",
+                )
+        # d5da7848: the lead's row is inside the turn; the last row can be the
+        # lead message itself. Texts and identifiers are synthetic.
+        lead_probe = dict(type="parent_input", messageId="probe", text="Check")
+        lead_work = dict(type="parent_input", messageId="work", text="Do the task")
+        lead = dict(type="parent_input", messageId="lead", text="Lead message.")
+        lead_state = dict(
+            attempts=[
+                dict(
+                    **state["attempts"][0],
+                    parent_input=dict(owner="lead", id="work"),
+                )
+            ],
+            recovery=dict(attempts=[]),
+            phase="accepted",
+        )
+        for rows in (
+            [lead_probe, answer("READY"), lead_work, done("d5-a"), lead, done("d5-b")],
+            [lead_probe, answer("READY"), lead_work, done("d5-a"), lead],
+        ):
+            receipt = d._observe(
+                lead_state,
+                dict(Status="idle", placement_unchanged=True),
+                rows,
+                "Check",
+                place,
+                "Task",
+                lambda: None,
+            )
+            self.assertEqual(receipt["status"], "interrupted")
+
+    def test_bridge_requires_exact_open_coded_double_end(self):
+        work = dict(type="user_message", messageId="work", text="Do the task")
+        entries = [
+            (1, "work-turn", work),
+            (2, "work-turn", reasoning()),
+            (3, "work-turn", done("silent-tool")),
+        ]
+        self.page(entries)
+        self.set_opencode([IDLE_OK, IDLE_TIMEOUT])
+        evidence = continuation._native(self.attempt)
+        self.assertEqual(
+            evidence["last"], hashlib.sha256(continuation.CUT_OFF["text"].encode()).hexdigest()
+        )
+        self.assertEqual(evidence["seq"], 3)
+        self.assertGreater(evidence["quiet"], continuation.QUIET)
+        session, seq = continuation.session(
+            self.place, self.attempt, "idle", continuation.CUT_OFF, "work"
+        )
+        self.assertRegex(session, r"^[0-9a-f]{64}$")
+        self.assertEqual(seq, 3)
+        self.assertIn("limit=2&order=desc", self.calls.read_text())
+        for newest in (
+            [IDLE_OK],
+            [IDLE_TIMEOUT],
+            [IDLE_TIMEOUT, IDLE_OK],
+            [IDLE_OK, dict(IDLE_TIMEOUT, error=dict(message="Insufficient balance"))],
+            [dict(IDLE_OK, error=dict(message="not empty")), IDLE_TIMEOUT],
+            [dict(type="idle", outcome="interrupted"), IDLE_TIMEOUT],
+            [IDLE_OK, dict(type="assistant", finish="tool-calls")],
+        ):
+            with self.subTest(newest=newest):
+                self.page(entries)
+                self.set_opencode(newest)
+                with self.assertRaises(ValueError):
+                    continuation._native(self.attempt)
+                with self.assertRaises(ValueError):
+                    continuation.session(
+                        self.place, self.attempt, "idle", continuation.CUT_OFF, "work"
+                    )
+        self.page(entries)
+        self.set_opencode([IDLE_OK, IDLE_TIMEOUT], unreadable=True)
+        with self.assertRaises(ValueError):
+            continuation._native(self.attempt)
+
+    def test_silent_end_needs_sixty_seconds_quiet(self):
+        work = dict(type="user_message", messageId="work", text="Do the task")
+        entries = [
+            (1, "work-turn", work),
+            (2, "work-turn", done("silent-tool")),
+        ]
+        self.set_opencode([IDLE_OK, IDLE_TIMEOUT])
+        for seconds, held in ((5, True), (30, True), (90, False)):
+            with self.subTest(seconds=seconds):
+                recent = (datetime.now(timezone.utc) - timedelta(seconds=seconds)).isoformat().replace(
+                    "+00:00", "Z"
+                )
+                self.page(entries, timestamp=recent)
+                if held:
+                    with self.assertRaisesRegex(ValueError, "Late rows can still arrive"):
+                        continuation.session(
+                            self.place, self.attempt, "idle", continuation.CUT_OFF, "work"
+                        )
+                else:
+                    session, seq = continuation.session(
+                        self.place, self.attempt, "idle", continuation.CUT_OFF, "work"
+                    )
+                    self.assertRegex(session, r"^[0-9a-f]{64}$")
+                    self.assertEqual(seq, 2)
+
+
+@unittest.skipUnless(
+    __import__("shutil").which("node") and os.environ.get("PASEO_HANDOFF_FORMATTER"),
+    "needs Node and the qualified formatter",
+)
+class SilentDispatch(CommitRecovery):
+    """A real dispatch against sanitized silent-end rows from c4cdada2 and d5da7848."""
+
+    SESSION_ID = SILENT_SESSION
+
+    def set_opencode(self, newest=None, *, unreadable=False):
+        tool = self.cli / "opencode"
+        calls = self.cli / "oc-calls"
+        body = json.dumps({"data": newest or []})
+        tool.write_text(
+            "#!" + sys.executable + "\n"
+            + "import json, sys\n"
+            + f"open({str(calls)!r}, 'a').write(sys.argv[-1] + '\\n')\n"
+            + "if sys.argv[1:] == ['api', 'server.info']:\n"
+            + "    print(json.dumps({'version': '2.0.0'}))\n"
+            + ("elif False:\n" if unreadable else "elif sys.argv[1:3] == ['api', 'GET']:\n")
+            + f"    print({body!r})\n"
+            + "else:\n"
+            + "    sys.exit(1)\n"
+        )
+        tool.chmod(0o700)
+        return calls
+
+    def world(self, rows, *, lead=False, newest=None, commit=True, unreadable=False):
+        self.overlap = False
+        self.start_world("opencode", lead=lead)
+        if commit:
+            self.commit_file()
+        patch.object(d.continuation, "session", REAL_SESSION).start()
+        self.addCleanup(patch.stopall)
+        self.calls = self.set_opencode(
+            [IDLE_OK, IDLE_TIMEOUT] if newest is None else newest, unreadable=unreadable
+        )
+        self.a["rows"] += rows
+        self.seq = len(self.a["rows"])
+        self.a["info"]["Status"] = self.a["seat"]["status"] = "idle"
+
+    def entries(self):
+        out = super().entries()
+        if getattr(self, "overlap", False):
+            # d5da7848: the lead message row spans the last tool row.
+            out[-2]["seqEnd"] = len(out) + 1
+            out[-1]["seqStart"] = out[-1]["seqEnd"] = len(out)
+        return out
+
+    def go(self):
+        result = self.advance()
+        requests = self.cli / "requests"
+        sent = (
+            [json.loads(line)["text"] for line in requests.read_text().splitlines()]
+            if requests.exists()
+            else []
+        )
+        restarts = sum(text.startswith("Continue unfinished") for text in sent)
+        return result, restarts
+
+    def d5_lead_rows(self, *, last=False):
+        lead = self.delivery(self.PARENT, "Lead message.", self.LATER)
+        if last:
+            return [done("silent-d5-1"), lead]
+        return [done("silent-d5-1"), lead, done("silent-d5-2")]
+
+    def test_c4_silent_end_restarts_once(self):
+        self.world(silent_c4_rows())
+        result, restarts = self.go()
+        self.assertEqual(restarts, 1)
+        self.assertEqual(result["status"], "resume_unconfirmed")
+
+    def test_d5_lead_row_spanning_last_tool_restarts_once(self):
+        self.world(self.d5_lead_rows(), lead=True)
+        self.overlap = True
+        result, restarts = self.go()
+        self.assertEqual(restarts, 1)
+        self.assertEqual(result["status"], "resume_unconfirmed")
+
+    def test_d5_lead_message_as_last_row_restarts_once(self):
+        self.world(self.d5_lead_rows(last=True), lead=True)
+        result, restarts = self.go()
+        self.assertEqual(restarts, 1)
+        self.assertEqual(result["status"], "resume_unconfirmed")
+
+    def test_second_silent_end_needs_new_file(self):
+        self.world(silent_c4_rows())
+        _, restarts = self.go()
+        self.assertEqual(restarts, 1)
+        requests = self.cli / "requests"
+        sent = json.loads(requests.read_text().splitlines()[-1])
+        self.a["rows"].append(
+            dict(
+                type="user_message",
+                messageId=sent["options"]["messageId"],
+                text=sent["text"],
+                clientMessageId=sent["options"]["messageId"],
+            )
+        )
+        self.a["rows"].append(done("silent-c4-2"))
+        self.seq = len(self.a["rows"])
+        result, restarts = self.go()
+        self.assertEqual(restarts, 1)
+        self.assertEqual(result["status"], "no_progress")
+        self.commit_file("two.txt")
+        result, restarts = self.go()
+        self.assertEqual(restarts, 2)
+
+    def test_stopped_by_person_does_not_restart(self):
+        self.world(
+            [done("silent-1")],
+            newest=[
+                dict(type="idle", outcome="interrupted"),
+                dict(type="assistant", finish="error"),
+            ],
+        )
+        result, restarts = self.go()
+        self.assertEqual(restarts, 0)
+        self.assertEqual(result["status"], "accepted")
+
+    def test_waiting_for_background_has_no_failed_entry(self):
+        for newest in ([IDLE_OK], [IDLE_OK, dict(type="assistant", finish="tool-calls")]):
+            with self.subTest(newest=newest):
+                self.world([done("silent-1")], newest=newest)
+                result, restarts = self.go()
+                self.assertEqual(restarts, 0)
+                self.assertEqual(result["status"], "accepted")
+                self.doCleanups()
+
+    def test_normal_answer_does_not_restart(self):
+        self.world([done("silent-1"), answer("Finished.")])
+        result, restarts = self.go()
+        self.assertEqual(restarts, 0)
+        self.assertNotEqual(result["status"], "interrupted")
+        if self.calls.exists():
+            self.assertNotIn("message?limit=2&order=desc", self.calls.read_text())
+
+    def test_another_error_does_not_restart(self):
+        self.world(
+            [done("silent-1")],
+            newest=[IDLE_OK, dict(IDLE_TIMEOUT, error=dict(message="Insufficient balance"))],
+        )
+        result, restarts = self.go()
+        self.assertEqual(restarts, 0)
+        self.assertEqual(result["status"], "accepted")
+
+    def test_person_message_stops_as_later_input(self):
+        self.world(
+            [done("silent-1"), dict(type="user_message", messageId="person", text="Wait.")]
+        )
+        result, restarts = self.go()
+        self.assertEqual(restarts, 0)
+        self.assertEqual(result["status"], "later_input")
+
+    def test_running_tool_does_not_restart_or_ask_opencode(self):
+        self.world(
+            [dict(type="tool_call", name="shell", callId="r", status="running", error=None)]
+        )
+        result, restarts = self.go()
+        self.assertEqual(restarts, 0)
+        self.assertEqual(result["status"], "accepted")
+        self.assertFalse(self.calls.exists())
+
+    def test_unreadable_opencode_sends_nothing(self):
+        self.world([done("silent-1")], unreadable=True)
+        result, restarts = self.go()
+        self.assertEqual(restarts, 0)
+        self.assertEqual(result["status"], "accepted")
+
+
+for _name in list(vars(CommitRecovery)):
+    if _name.startswith("test_"):
+        setattr(SilentDispatch, _name, None)

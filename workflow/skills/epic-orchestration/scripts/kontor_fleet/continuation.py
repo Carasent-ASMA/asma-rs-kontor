@@ -1265,7 +1265,6 @@ try {
   const interval = boundary ? history.slice(0,history.indexOf(boundary)) : history;
   const tail = interval.at(-1);
   const reply = inspectPool ? history.at(-2) : cause(interval);
-  const last = reply?.item;
   const accepted = interval.findLast(isInput);
   const input = accepted?.item;
   const agent = (await client.fetchAgent({agentId:id,timeout:5000}))?.agent;
@@ -1273,6 +1272,21 @@ try {
   const queue = await client.listAgentQueue(id,{timeout:5000});
   const now = await readDaemonInstance(home);
   const sid = agent?.runtimeInfo?.sessionId;
+  // OpenCode can end one turn twice: failed, then succeeded without any work.
+  // Paseo reads the second end and shows no error. Only this exact pair counts.
+  let cut;
+  if (operation?.step!=="reply" && agent?.provider==="opencode" && agent.status==="idle" &&
+      !agent.lastError && (tail===accepted ||
+        (tail?.item.type==="tool_call" && ["completed","failed"].includes(tail.item.status))) &&
+      /^ses_[A-Za-z0-9]{10,64}$/.test(sid)) {
+    const newest=(await openCodeRead("GET","/api/session/"+sid+"/message?limit=2&order=desc")).data;
+    const [end,failed]=Array.isArray(newest)?newest:[];
+    if (end?.type==="idle" && end.outcome==="succeeded" && !end.error &&
+        failed?.type==="idle" && failed.outcome==="failed" &&
+        failed.error?.message==="The operation timed out.")
+      cut={type:"assistant_message",text:"[System Error] The operation timed out."};
+  }
+  const last = cut ?? reply?.item;
   if (!now || !isSameDaemonInstance(instance,now) || page.error || page.reset || page.gap ||
       page.staleCursor || page.agentId!==id ||
       (operation?.step==="reply" ? page.hasNewer!==(prefix || later) : page.hasNewer) ||
@@ -1510,14 +1524,16 @@ try {
         evidence.model!==source.model || evidence.mode!==source.mode ||
         evidence.effort!==source.effort || !Number.isSafeInteger(seq)) throw Error();
     const entries=page.entries, prior=entries.findIndex(e=>e.seqEnd===seq);
-    const earlier=entries.slice(0,prior+1).findLast(isInput), ended=cause(entries.slice(0,prior+1));
+    const earlier=entries.slice(0,prior+1).findLast(isInput),
+      ended=operation.silent ? entries[prior] : cause(entries.slice(0,prior+1));
     // A projected tool can span a concurrent tool's start. Only the
     // causal input and reply boundaries must be strictly ordered.
     const valid=e=>e && !e.rejected && Number.isSafeInteger(e.seqStart) &&
       Number.isSafeInteger(e.seqEnd) && e.seqStart<=e.seqEnd;
     if (![earlier,entries[prior],ended,accepted,tail].every(valid) ||
-        earlier.seqEnd>=ended.seqStart || ended.item.type!=="assistant_message" ||
-        hash(ended.item.text)!==operation.last || typeof earlier?.turnId!=="string" ||
+        (operation.silent ? ended!==earlier && ended.item.type!=="tool_call" :
+          earlier.seqEnd>=ended.seqStart || ended.item.type!=="assistant_message" ||
+          hash(ended.item.text)!==operation.last) || typeof earlier?.turnId!=="string" ||
         !earlier.turnId.trim() || ended.provider!==agent.provider ||
         (ended.turnId!==earlier.turnId && (ended.turnId!=null || operation.error===null)) ||
         tail.provider!==agent.provider ||
@@ -1545,6 +1561,7 @@ try {
       evidence.admission={first:resumed.seqStart,turn:hash(resumed.turnId),session:evidence.session};
     } else {
       if (earlier!==accepted || entries[prior]!==tail || evidence.error!==operation.error ||
+          !!operation.silent!==!!cut || evidence.last!==operation.last ||
           evidence.status!==(operation.error===null?"idle":"error") ||
           !Number.isFinite(operation.expiry) || Date.now()>=operation.expiry ||
           typeof client.sendAgentMessage!=="function") throw Error();
@@ -1829,6 +1846,22 @@ def _strip_code(text: str) -> str:
     return re.sub(r"\n\ncode: [^\n]+$", "", text)
 
 
+# The error OpenCode recorded for a cut-off turn that Paseo shows as finished.
+CUT_OFF = dict(type="assistant_message", text="[System Error] The operation timed out.")
+
+
+def closing(status: str, rows: list[dict], provider: str | None) -> dict:
+    """The last row, or the hidden timeout. Only the bridge can prove the timeout."""
+    last = rows[-1]
+    # Rows 0 to 2 are the readiness check, its answer and the order itself.
+    if provider == "opencode" and status == "idle" and len(rows) > 3 and (
+        last.get("type") in ("user_message", "parent_input")
+        or last.get("type") == "tool_call" and last.get("status") in ("completed", "failed")
+    ):
+        return CUT_OFF
+    return last
+
+
 def _is_error(row: dict) -> bool:
     text = row.get("text")
     return (row.get("type") == "assistant_message" and isinstance(text, str)
@@ -1952,7 +1985,7 @@ def session(
         or not set(own) <= set(reported)
     ):
         raise ValueError("Native turn evidence changed.")
-    if status == "error":
+    if status == "error" or last is CUT_OFF:
         quiet = evidence.get("quiet")
         if type(quiet) not in (int, float) or quiet < QUIET:
             raise ValueError("Late rows can still arrive.")
@@ -2360,11 +2393,13 @@ def native_resume(attempt, place, title, record, *, reserve=None):
         {"message_id": attempt["accepted_id"]}, record["nonce"], lead_follow=lead_follow
     )
     message_id = resume["id"]
+    silent = resume.get("silent") is True
     if (
         not isinstance(message_id, str)
         or str(uuid.UUID(message_id, version=4)) != message_id
         or hashlib.sha256(message.encode()).hexdigest() != record["prompt_hash"]
-        or (resume["error"] is None) != (record["reason"] == "checkpoint")
+        or (silent and record["reason"] != "transport")
+        or (resume["error"] is None) != (record["reason"] == "checkpoint" or silent)
     ):
         raise ValueError("Changed continuation intent.")
     operation = dict(
@@ -2382,6 +2417,7 @@ def native_resume(attempt, place, title, record, *, reserve=None):
         last=guidance._sha(resume["last"]),
         expiry=resume["expiry"],
         paseo=resume_prompt(),
+        silent=silent,
     )
     if reserve:
         return _native(attempt, operation, reserve=reserve)

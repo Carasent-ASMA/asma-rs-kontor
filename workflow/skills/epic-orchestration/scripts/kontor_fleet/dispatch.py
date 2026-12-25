@@ -1054,6 +1054,9 @@ def _lead_follow_limit(state, info, rows):
     resumed = recovery.get("attempts") or []
     if resumed and isinstance(resumed[-1], dict) and resumed[-1].get("reason") == "transport":
         return True
+    last = continuation.closing(info.get("Status"), rows, _effective(state).get("provider"))
+    if last is continuation.CUT_OFF:
+        return True
     if info.get("Status") != "error" or rows[-1].get("type") != "assistant_message":
         return False
     text = rows[-1].get("text")
@@ -1319,8 +1322,9 @@ def _guard_work(place, attempt, info, rows, recovery, pool=None, *, allow_descen
             place, attempt, info["Status"], rows[-2], last_input, pool, **extra
         )
     else:
+        last = continuation.closing(info["Status"], rows, attempt["provider"])
         session, seq = continuation.session(
-            place, attempt, info["Status"], rows[-1], last_input, **extra
+            place, attempt, info["Status"], last, last_input, **extra
         )
     require(
         session == recovery["session"] and seq > (recovery["attempts"] or [recovery])[-1]["seq"],
@@ -1733,10 +1737,12 @@ def _supervise(
         ):
             return receipt
         offset = next(i for i in reversed(range(len(rows))) if rows[i]["type"] in reply.INPUT_TYPES)
+        last = rows[-2] if pool else continuation.closing(info["Status"], rows, attempt["provider"])
+        silent = last is continuation.CUT_OFF
         reason = continuation.trigger(
             fields,
-            info["Status"],
-            rows[offset + 1 :],
+            "error" if silent else info["Status"],
+            rows[offset + 1 :] + ([last] if silent else []),
             cwd=place["cwd"],
             pool=attempt["provider"] if pool else None,
             provider=attempt["provider"],
@@ -1802,7 +1808,7 @@ def _supervise(
                 authorize()
             # A confirmed capacity failure can change provider only under the
             # original binding. Re-read ownership and history after resolution.
-            failure_text = rows[-2 if pool else -1]["text"]
+            failure_text = last["text"]
             failed = {a["agent_id"] for a in state["attempts"][:-1]}
 
             def recheck():
@@ -1868,7 +1874,7 @@ def _supervise(
                 deadline = datetime.strptime(until, "%Y-%m-%dT%H:%M:%SZ").replace(
                     tzinfo=timezone.utc
                 )
-                error = rows[-2 if pool else -1]["text"]
+                error = last["text"]
                 transport = dict(
                     id=str(uuid.uuid4()),
                     prior_input=rows[offset]["messageId"],
@@ -1880,6 +1886,8 @@ def _supervise(
                     expiry=int(deadline.timestamp() * 1000),
                 )
                 if not switching:
+                    if silent:
+                        transport["silent"] = True
                     if lead_follow:
                         record["lead_follow"] = True
                     record["resume"] = transport
@@ -1931,6 +1939,8 @@ def _supervise(
                     return {**receipt, "status": "held", "reason": "native_switch_preflight"}
                 break
         except (ValueError, OSError):
+            if silent:  # Not proven: nothing changes for this job.
+                return {**receipt, "status": "accepted"}
             return {**receipt, "status": "held", "reason": "continuation_preflight"}
         if restart:
             continue
@@ -2083,7 +2093,9 @@ def _observe(state, info, rows, check, place, title, accept) -> dict:
             and not guidance._text(rows[-1].get("text")).startswith("[System Error] ")
         ):
             receipt.update(status="reply_candidate")
-        elif info.get("Status") == "error":
+        elif info.get("Status") == "error" or continuation.closing(
+            info.get("Status"), rows, _effective(state).get("provider")
+        ) is continuation.CUT_OFF:
             receipt.update(status="interrupted")
     elif "accepted_id" in attempt:
         receipt.update(status="history_unconfirmed", message_id=attempt["accepted_id"])
