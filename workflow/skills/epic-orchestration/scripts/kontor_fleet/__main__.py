@@ -19,8 +19,8 @@ if __name__ == "__main__" and not __package__:
     raise SystemExit(entry())
 
 from . import direct, dispatch, guidance, watcher  # noqa: E402
-from .apply import ApplyError, command  # noqa: E402
-from .project import Project, _identity  # noqa: E402
+from .apply import _reason, command  # noqa: E402
+from .project import Project, _identity, enrolled  # noqa: E402
 
 
 class _Once(argparse.Action):
@@ -32,7 +32,7 @@ class _Once(argparse.Action):
 
 def _commands() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m kontor_fleet", description=__doc__, allow_abbrev=False)
-    parser.add_argument("--config-dir", required=True, type=Path, action=_Once)
+    parser.add_argument("--config-dir", type=Path, action=_Once, help="Required, except for apply.")
     commands = parser.add_subparsers(dest="action", required=True)
     checkpoint = commands.add_parser("checkpoint", allow_abbrev=False, help="Manage one Direct owner checkpoint.")
     checkpoint.add_argument("--epic", required=True, action=_Once)
@@ -99,6 +99,9 @@ def run(args: argparse.Namespace):
             raise ValueError(
                 "Recording a guarded receipt is a separate local operation."
             )
+    guessed = args.config_dir is None
+    if guessed:
+        args.config_dir = enrolled()
     project = Project(
         args.config_dir,
         create_state=(
@@ -107,6 +110,8 @@ def run(args: argparse.Namespace):
             and args.action not in ("tick", "authorize-recovery", "apply")
         ),
     )
+    if guessed:
+        print(f"Folder: {project.config}", file=sys.stderr)
     if args.action == "bind":
         if args.branch != "master" and not args.repository:
             raise ValueError("Branch requires a repository.")
@@ -230,7 +235,12 @@ def run(args: argparse.Namespace):
 
 
 def main() -> int:
-    args = _commands().parse_args()
+    parser = _commands()
+    args = parser.parse_args()
+    # Only a person who can answer reads plain text. Anything else gets the result.
+    person = args.action == "apply" and sys.stdin.isatty() and sys.stdout.isatty()
+    if args.config_dir is None and args.action != "apply":
+        parser.error("the following arguments are required: --config-dir")
     try:
         if args.action == "checkpoint":
             from . import tpm_supervision
@@ -238,12 +248,19 @@ def main() -> int:
 
             return tpm_supervision.main(args.options, scope=Scope(args.config_dir, args.epic))
         result = run(args)
-    except ApplyError as reason:
-        print(json.dumps({"status": "held", "operation": args.action, "reason": str(reason)}))
+    except (ValueError, KeyError, OSError, sqlite3.Error, direct.yaml.YAMLError) as error:
+        held = {"status": "held", "operation": args.action}
+        if args.action == "apply":
+            held["reason"] = _reason(error)
+        if person:
+            print(held["reason"], file=sys.stderr)
+            return 1
+        print(json.dumps(held))
         return 1
-    except (ValueError, KeyError, OSError, sqlite3.Error, direct.yaml.YAMLError):
-        print(json.dumps({"status": "held", "operation": args.action}))
-        return 1
+    if person:
+        if result["status"] == "cancelled":
+            print("Nothing was changed.", file=sys.stderr)
+        return 0
     print(json.dumps(result, sort_keys=True))
     rows = result if isinstance(result, list) else [result]
     return int(any(isinstance(row, dict) and row.get("status") == "held" for row in rows))

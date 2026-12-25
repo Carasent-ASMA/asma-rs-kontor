@@ -137,6 +137,14 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   no restart); any other or unknown setting restarts it once. Undo restores the
   service's pinned orchestration source, checked by hash, rather than a service
   folder copy that an interrupted update may have left stale (ASMA-9782).
+- `kontor fleet apply` starts that same command, with optional `--config-dir`
+  and `--yes DIGEST`. It hands the terminal to a program named `kontor-fleet`,
+  which the project's Python package installs from the workflow pack, and names
+  that program when it is missing. Without a folder, `apply` now uses the one
+  private folder registered on the computer and prints it, a person reads plain
+  text instead of JSON, and every refusal has a reason. The optional
+  `direct_delivery.watcher` setting names the watcher whose covered roles are
+  counted after the change (ASMA-9785).
 - Tokenomics opens on a new **Overview** of real usage. It counts every request
   once, from the collector's optional private `_stats/usage.json`, for today, 7,
   14, 30 or 90 days, a calendar month or all time. It ranks workstreams, epics,
