@@ -433,6 +433,41 @@ class BridgeLateRows(unittest.TestCase):
         self.assertRegex(session, r"^[0-9a-f]{64}$")
 
 
+    def test_limit_error_five_seconds_old_moves_but_connection_error_waits(self):
+        recent = (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat().replace(
+            "+00:00", "Z"
+        )
+        work = dict(type="user_message", messageId="input", text="Finish the task")
+        limit = dict(
+            type="assistant_message",
+            text="[System Error] Quota exceeded\n\ncode: quota",
+        )
+        self.write_page(
+            [
+                (1, "work-turn", work),
+                (2, None, limit),
+                (3, None, done("late")),
+            ],
+            status="error",
+            last_error="Quota exceeded",
+            timestamp=recent,
+        )
+        session, seq = continuation.session(
+            self.place, self.attempt, "error", limit, "input"
+        )
+        self.assertRegex(session, r"^[0-9a-f]{64}$")
+        self.assertEqual(seq, 3)
+        self.write_page(
+            [
+                (1, "work-turn", work),
+                (2, None, ERROR),
+                (3, None, done("late")),
+            ],
+            timestamp=recent,
+        )
+        with self.assertRaisesRegex(ValueError, "Late rows can still arrive"):
+            continuation.session(self.place, self.attempt, "error", ERROR, "input")
+
     def test_own_message_needs_no_client_message_id_in_bridge(self):
         work = dict(type="user_message", messageId="paseo-1", text="Resume working.")
         late = done("late")
@@ -826,11 +861,60 @@ class FailedStartTests(unittest.TestCase):
             d._vacant(self.case.placement, "DEV", set(), project=project)
 
 
-IDLE_OK = dict(type="idle", outcome="succeeded")
+    def _stopped_case(self):
+        self.case.fail_starts = 1
+        self.assertEqual(self.deliver()["status"], "accepted")
+        project = d.guidance._config(self.case.root)[0]
+        return project, self.case.agents[0], self.case.agents[1]
+
+    def test_allow_correction_ignores_only_stopped_chat(self):
+        project, stopped, _ = self._stopped_case()
+        self.case.agents[:] = [stopped]
+        self.assertIsNone(
+            d._vacant(
+                self.case.placement,
+                "DEV",
+                set(),
+                allow_correction=True,
+                project=project,
+            )
+        )
+
+    def test_allow_correction_ignores_stopped_chat_beside_living_worker(self):
+        project, stopped, living = self._stopped_case()
+        self.case.agents[:] = [stopped, living]
+        seat = d._vacant(
+            self.case.placement,
+            "DEV",
+            set(),
+            allow_correction=True,
+            project=project,
+        )
+        self.assertEqual(seat["id"], living["seat"]["id"])
+
+    def test_allow_correction_ignores_stopped_chat_beside_closed_worker(self):
+        project, stopped, living = self._stopped_case()
+        closed = deepcopy(living)
+        closed["seat"].update(id="closed-worker", status="closed", waitingOn=0)
+        closed["info"].update(Id="closed-worker", Status="closed")
+        self.case.agents[:] = [stopped, closed]
+        seat = d._vacant(
+            self.case.placement,
+            "DEV",
+            set(),
+            allow_correction=True,
+            project=project,
+        )
+        self.assertEqual(seat["id"], "closed-worker")
+
+
+PAIR_TIME = int(datetime(2024, 12, 24, 5, 1, tzinfo=timezone.utc).timestamp() * 1000)
+IDLE_OK = dict(type="idle", outcome="succeeded", time=dict(created=PAIR_TIME))
 IDLE_TIMEOUT = dict(
     type="idle",
     outcome="failed",
     error=dict(type="unknown", message="The operation timed out."),
+    time=dict(created=PAIR_TIME),
 )
 SILENT_SESSION = "ses_00000000000000000000000"
 
@@ -1048,17 +1132,46 @@ class SilentEndTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             continuation._native(self.attempt)
 
+    def test_old_open_code_pair_before_last_input_is_not_cut(self):
+        work = dict(type="user_message", messageId="work", text="Do the task")
+        old = int(
+            datetime(2024, 12, 24, 4, 59, tzinfo=timezone.utc).timestamp() * 1000
+        )
+        self.page(
+            [
+                (1, "work-turn", work),
+                (2, "work-turn", done("silent-tool")),
+            ]
+        )
+        self.set_opencode(
+            [
+                dict(IDLE_OK, time=dict(created=old + 1)),
+                dict(IDLE_TIMEOUT, time=dict(created=old)),
+            ]
+        )
+        with self.assertRaises(ValueError):
+            continuation._native(self.attempt)
+
     def test_silent_end_needs_sixty_seconds_quiet(self):
         work = dict(type="user_message", messageId="work", text="Do the task")
         entries = [
             (1, "work-turn", work),
             (2, "work-turn", done("silent-tool")),
         ]
-        self.set_opencode([IDLE_OK, IDLE_TIMEOUT])
         for seconds, held in ((5, True), (30, True), (90, False)):
             with self.subTest(seconds=seconds):
                 recent = (datetime.now(timezone.utc) - timedelta(seconds=seconds)).isoformat().replace(
                     "+00:00", "Z"
+                )
+                created = int(
+                    datetime.fromisoformat(recent.replace("Z", "+00:00")).timestamp()
+                    * 1000
+                ) + 1000
+                self.set_opencode(
+                    [
+                        dict(IDLE_OK, time=dict(created=created + 1)),
+                        dict(IDLE_TIMEOUT, time=dict(created=created)),
+                    ]
                 )
                 self.page(entries, timestamp=recent)
                 if held:
@@ -1145,6 +1258,21 @@ class SilentDispatch(CommitRecovery):
         result, restarts = self.go()
         self.assertEqual(restarts, 1)
         self.assertEqual(result["status"], "resume_unconfirmed")
+
+    def test_old_silent_pair_before_newest_input_does_not_restart(self):
+        old = int(
+            datetime(2024, 12, 24, 5, 0, 1, tzinfo=timezone.utc).timestamp() * 1000
+        )
+        self.world(
+            [done("silent-1")],
+            newest=[
+                dict(IDLE_OK, time=dict(created=old + 1000)),
+                dict(IDLE_TIMEOUT, time=dict(created=old)),
+            ],
+        )
+        result, restarts = self.go()
+        self.assertEqual(restarts, 0)
+        self.assertEqual(result["status"], "accepted")
 
     def test_d5_lead_row_spanning_last_tool_restarts_once(self):
         self.world(self.d5_lead_rows(), lead=True)

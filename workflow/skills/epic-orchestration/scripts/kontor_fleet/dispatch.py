@@ -789,14 +789,14 @@ def _vacant(
             continue
         labels = direct._mapping(seat.get("labels"))
         status = seat.get("status")
+        if status == "error" and seat.get("id") in stopped:
+            continue
         if allow_correction and labels.get("role") == role:
             correction.append(seat)
             continue
         if ready and seat.get("id") == ready and status == expected:
             continue
         if status == "closed":
-            continue
-        if status == "error" and seat.get("id") in stopped:
             continue
         if seat.get("id") in failed and status in {"failed", "error"}:
             continue

@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import closing, contextmanager
+from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -2100,7 +2101,12 @@ class ContinuationEvidence(unittest.TestCase):
         place = dict(workspace_id="w", cwd="/tmp/repo")
         attempt = dict(provider="codex", model="m", mode="auto", effort="xhigh")
         crash = "Codex app-server exited with code 17 and signal null\nprovider crashed"
-        row = dict(type="assistant_message", text="[System Error] " + crash)
+        crashed_at = datetime.now(timezone.utc)
+        row = dict(
+            type="assistant_message",
+            text="[System Error] " + crash,
+            timestamp=crashed_at.isoformat().replace("+00:00", "Z"),
+        )
         self.assertEqual(d.continuation.trigger({}, "error", [row]), "provider_exit")
         evidence = dict(
             **place,
@@ -2112,7 +2118,9 @@ class ContinuationEvidence(unittest.TestCase):
             seq=12,
             error=d._sha(crash),
             last=d._sha(row["text"]),
-            quiet=d.continuation.QUIET,
+            quiet=int(
+                (datetime.now(timezone.utc) - crashed_at).total_seconds() * 1000
+            ),
         )
         with patch.dict(os.environ, PASEO_HOST=""), patch.object(subprocess, "run") as run:
 

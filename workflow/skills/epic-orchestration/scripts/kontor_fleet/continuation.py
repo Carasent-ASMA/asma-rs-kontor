@@ -1281,6 +1281,7 @@ try {
   // OpenCode can end one turn twice: failed, then succeeded without any work.
   // Paseo reads the second end and shows no error. Only this exact pair counts.
   let cut;
+  const inputTime=accepted ? Date.parse(accepted.timestamp) : NaN;
   if (operation?.step!=="reply" && agent?.provider==="opencode" && agent.status==="idle" &&
       !agent.lastError && (tail===accepted ||
         (tail?.item.type==="tool_call" && ["completed","failed"].includes(tail.item.status))) &&
@@ -1289,7 +1290,10 @@ try {
     const [end,failed]=Array.isArray(newest)?newest:[];
     if (end?.type==="idle" && end.outcome==="succeeded" && !end.error &&
         failed?.type==="idle" && failed.outcome==="failed" &&
-        failed.error?.message==="The operation timed out.")
+        failed.error?.message==="The operation timed out." &&
+        Number.isFinite(inputTime) &&
+        Number.isFinite(failed.time?.created) && Number.isFinite(end.time?.created) &&
+        failed.time.created>inputTime && end.time.created>inputTime)
       cut={type:"assistant_message",text:"[System Error] The operation timed out."};
   }
   const last = cut ?? reply?.item;
@@ -1972,9 +1976,11 @@ def session(
         evidence = _native(attempt, dict(step="pool", pool=pool, priorInput=input_id))
         guidance._sha(evidence.get("pool"))
     expected_error = None
+    connection_error = False
     if status == "error":
         error = error_text(guidance._text(last.get("text")))
         expected_error = hashlib.sha256(error.encode()).hexdigest()
+        connection_error = transport_error(error, attempt.get("provider"))
     if (
         evidence.get("status") != status
         or evidence.get("last")
@@ -1995,7 +2001,7 @@ def session(
         or not set(own) <= set(reported)
     ):
         raise ValueError("Native turn evidence changed.")
-    if status == "error" or last is CUT_OFF:
+    if connection_error or last is CUT_OFF:
         quiet = evidence.get("quiet")
         if type(quiet) not in (int, float) or quiet < QUIET:
             raise ValueError("Late rows can still arrive.")
