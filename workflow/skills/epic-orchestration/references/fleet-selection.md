@@ -259,7 +259,8 @@ an existing occupant. No message or process status proves completion.
 
 When a lead dispatches a worker, the receipt reports `lead_subscribed`. If it is
 false, the lead calls Paseo's `subscribe_agent` for the worker itself, then
-checks the worker once.
+checks the worker once. Kontor restarts this worker in the same chat after a
+short connection error, normally within 2 minutes; wait that long.
 
 A notice that a worker hit a usage limit usually means ZeroSub moved it. Look
 for the agent labelled `zerosub.continued-from=<worker id>`, subscribe to it and
