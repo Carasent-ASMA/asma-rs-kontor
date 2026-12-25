@@ -136,9 +136,7 @@ impl Shift {
         let forge = Forge {
             gh: live.gh.clone(),
         };
-        let lists = join_all(live.repositories.iter().map(|name| forge.open(name))).await;
-        let (lists, missing): (Vec<_>, Vec<_>) = lists.into_iter().partition(Result::is_ok);
-        let all: Vec<Open> = lists.into_iter().flatten().flatten().collect();
+        let all = forge.open(&live.repositories).await?;
 
         let job = Arc::new(Job {
             settings,
@@ -155,9 +153,6 @@ impl Shift {
                 let task = self.jobs.spawn(Arc::clone(&job).run(open.clone()));
                 self.active.insert(task.id(), open.clone());
             }
-        }
-        if let Some(Err(reason)) = missing.into_iter().next() {
-            return Err(reason);
         }
         let active: Vec<&Open> = self.active.values().collect();
         replace(

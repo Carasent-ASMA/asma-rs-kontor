@@ -2901,8 +2901,31 @@ changes its fleet or project settings in two steps. Edit
 `orchestration/fleet-metadata.yml` or `host.yml` in that folder, then run:
 
 ```sh
-python3 -m kontor_fleet --config-dir "$CONFIG" apply
+kontor fleet apply
 ```
+
+`kontor` starts the workflow pack's own program, `kontor-fleet`, and hands the
+terminal over. The project's Python package installs that program with the
+entry point `kontor_fleet.__main__:main`; without it, `kontor` names what is
+missing and changes nothing. `python3 -m kontor_fleet --config-dir "$CONFIG"
+apply` runs the same code directly.
+
+The folder comes from `--config-dir`, then `KONTOR_CONFIG_DIR`, then the one
+private folder registered on this computer, which the command prints. With two or
+more registered folders it asks for `--config-dir`.
+
+To see how many approved roles the watcher still covers after the change, name
+the watcher in `orchestration/tooling.yml`. `label` is its launchd label and
+`schema` is needed only when its record uses another one:
+
+```yaml
+direct_delivery:
+  watcher:
+    label: com.example.kontor-watcher
+```
+
+This only counts, after the change is active. It grants nothing, and a watcher
+that cannot be read is named without failing the change.
 
 The command reads the service from the launchd label in
 `launchd.labels.daemon`. It previews the fleet in Kontor, checks that each
@@ -2910,7 +2933,9 @@ changed chain has a usable model now, and lists every role with its models
 before and after. Project settings in `orchestration/orchestration.yml` are
 shown by key as added, changed or removed, with the old and new value. A change
 of comments or layout only is named as such and still applied. Nothing changes
-until the answer is yes. Without a terminal it returns an `approval` digest;
+until the answer is yes. A person in a terminal reads plain text. When the input
+or the output is not a terminal, the last line is one JSON result, and a refusal
+has a `reason`. Without a terminal to answer in it returns an `approval` digest;
 repeat the command with `--yes DIGEST` to approve exactly those files. Fleet,
 account and project edits are one change with one digest, which covers this file
 and every other setting in the folder because the selected snapshot contains

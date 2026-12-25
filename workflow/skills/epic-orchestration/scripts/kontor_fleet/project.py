@@ -86,15 +86,41 @@ def _private(path: Path) -> None:
         raise SelectionError("Expected private project state.")
 
 
+def _state_root() -> Path:
+    root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+    if not root.is_absolute():
+        raise SelectionError("Invalid state root.")
+    return root
+
+
+def enrolled() -> Path:
+    """The one private folder registered on this computer, for a person who names none."""
+    found = set()
+    for record in (_state_root() / "kontor/projects").glob("*/source.json"):
+        try:
+            value, _ = guidance._json(record)
+            folder = Path(guidance._text(value.get("config_dir")))
+        except ValueError:
+            raise SelectionError(
+                "A project record on this computer is unreadable. Choose the folder with --config-dir."
+            ) from None
+        if value.get("source") == "local" and folder.is_dir():
+            found.add(folder)
+    if len(found) != 1:
+        raise SelectionError(
+            f"This computer has {len(found) or 'no'} registered private folders. "
+            "Choose one with --config-dir."
+        )
+    return found.pop()
+
+
 class Project:
     """One private selector per established identity. Never infer from cwd."""
 
     def __init__(self, config_dir: Path, *, create_state: bool = True):
         self.config = _folder(config_dir)
         self.identity = _identity(self.config)
-        root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
-        if not root.is_absolute():
-            raise SelectionError("Invalid state root.")
+        root = _state_root()
         # A machine may mount its existing XDG state via a home-directory alias.
         # Resolve that root once. Never create the mount or follow a project link.
         if create_state and not root.exists() and not os.environ.get("XDG_STATE_HOME"):
