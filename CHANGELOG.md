@@ -145,6 +145,10 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   text instead of JSON, and every refusal has a reason. The optional
   `direct_delivery.watcher` setting names the watcher whose covered roles are
   counted after the change (ASMA-9785).
+- The Tokenomics **Overview** shows **agent hours**: as a total with its change,
+  on every row and bar, and as a third measure beside tokens and cost. They come
+  from the ledger's optional `active` list; without it the page shows tokens and cost
+  (ASMA-8353).
 - Tokenomics opens on a new **Overview** of real usage. It counts every request
   once, from the collector's optional private `_stats/usage.json`, for today, 7,
   14, 30 or 90 days, a calendar month or all time. It ranks workstreams, epics,

@@ -44,6 +44,7 @@ process.on("beforeExit", () => { if (!completed) { console.error("Browser run en
       await t.navigate("tokenomics");
       await t.ready();
       assert.equal(await t.evaluate("document.querySelector('[data-testid=\"usage-total-Tokens\"]').children[1].textContent"), "2.0K");
+      assert.equal(await t.evaluate("document.querySelector('[data-testid=\"usage-total-Agent hours\"]').children[1].textContent"), "3.7 h");
       await t.page(1);
       assert.equal(await t.evaluate("document.querySelector('[data-testid=\"report-kpi-Tokens processed\"]').children[1].textContent"), "1.4K");
       for (let index = 0; index < pages.length; index++) {

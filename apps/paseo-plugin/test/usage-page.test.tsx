@@ -55,6 +55,14 @@ function open({ compact = false, online = true, answer = (query: TokenomicsQuery
 afterEach(async () => { roots.splice(0).forEach((root) => root.unmount()); await new Promise((resolve) => setTimeout(resolve, 0)); document.body.replaceChildren(); runtime.settled.clear(); runtime.held.on = runtime.held.fail = false; });
 
 describe("Tokenomics Overview page", () => {
+  it("offers agent hours beside tokens and cost, unless the host has not recorded them", async () => {
+    open(); await until(() => text().includes("Review desk")); expect(text()).toContain("Agent hours3.7 h"); expect(text()).toContain("$10.00 · 3 h · 75%");
+    tap("Hours"); await until(() => text().includes("Agent hours per day")); expect(text()).toContain("SWE2 h"); expect(text()).toContain("1.5K · $10.00 · 82%");
+  });
+  it("falls back to tokens when the host has no agent hours", async () => {
+    open({ answer: (query) => usageView({ ...usageLedgerFixture(), active: undefined }, { ...query, usage: { ...query.usage, measure: "act" } }, "fixture", undefined, now) }); await until(() => text().includes("Review desk"));
+    expect(button("Hours")).toBeUndefined(); expect(text()).not.toContain("Agent hours"); expect(text()).toContain("Tokens per day"); expect(text()).toContain("SWE1.0K");
+  });
   it("opens a row once, however fast it is tapped", async () => {
     open(); await until(() => text().includes("Review desk"));
     runtime.held.on = true; tap("Build"); await until(() => latest.usage.path.length); tap("Build"); await new Promise((resolve) => setTimeout(resolve, 5));

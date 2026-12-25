@@ -5,11 +5,12 @@ import { outlineFrame, primaryInk } from "./session-status-ink";
 import { CONTROL_HEIGHT, type Colors } from "./page-controls";
 import { TokenomicsChoice } from "./tokenomics-choice";
 import { chartColors } from "./tokenomics-charts";
-import { reportMoney, reportNumber } from "./tokenomics-format";
+import { reportHours, reportMoney, reportNumber } from "./tokenomics-format";
 import type { TokenomicsQuery } from "../shared/tokenomics";
-import { nextGroup, splitName, SPLIT_ORDER, USAGE_GROUPS, USAGE_SPLITS, type UsageGroup, type UsageTotals, type UsageView } from "../shared/usage-ledger";
+import { nextGroup, splitName, SPLIT_ORDER, USAGE_GROUPS, USAGE_MEASURES, USAGE_SPLITS, type UsageGroup, type UsageTotals, type UsageView } from "../shared/usage-ledger";
 
 type Usage = TokenomicsQuery["usage"];
+const MEASURES = [{ id: "tok", label: "Tokens", show: reportNumber }, { id: "cost", label: "Cost", show: reportMoney }, { id: "act", label: "Hours", show: reportHours }] as const;
 const percent = (part: number, whole: number) => !whole ? "0%" : part / whole > 0 && part / whole < 0.01 ? "<1%" : `${Math.round((100 * part) / whole)}%`;
 /** Direction only: more usage is neither good nor bad, so change never takes a status colour. */
 export function usageChange(now: number, before: number | null | undefined): string {
@@ -44,15 +45,15 @@ export function UsagePath({ view, usage, colors, onUsage, onLink }: { view: Usag
 
 /** `usage` is the selection `view` answers. */
 export function UsageOverview({ view, usage, colors, compact, busy, onUsage }: { view: UsageView; usage: Usage; colors: Colors; compact: boolean; busy: boolean; onUsage: (usage: Partial<Usage>) => void }) {
-  const { by, split, measure, path } = usage, { fontScale } = useWindowDimensions(), cp = chartColors(colors);
+  const { by, split, path } = usage, measures = MEASURES.filter((m) => m.id !== "act" || view.timed), measure = measures.find((m) => m.id === usage.measure) ?? MEASURES[0], { fontScale } = useWindowDimensions(), cp = chartColors(colors);
   const [picked, setPicked] = useState<string | null>(null), [covered, setCovered] = useState(false);
-  const money = measure === "cost", size = (t: { tokens: number; cost: number }) => money ? t.cost : t.tokens, show = money ? reportMoney : reportNumber;
+  const { show } = measure, size = (t: Pick<UsageTotals, "tokens" | "cost" | "hours">) => t[USAGE_MEASURES[measure.id]];
   const colorOf = (key: string) => { const i = (SPLIT_ORDER[split] as readonly string[]).indexOf(key); return i < 0 ? cp.other : cp.series[i]!; };
   const totals = view.totals, whole = size(totals), top = Math.max(1e-9, ...view.rows.map((r) => size(r.totals)));
-  const txt = (children: ReactNode, o: { muted?: boolean; size?: number; bold?: boolean; lines?: number; right?: boolean; grow?: boolean } = {}) => <Text numberOfLines={o.lines} style={{ color: o.muted ? colors.foregroundMuted : colors.foreground, fontSize: o.size ?? 14, lineHeight: Math.round((o.size ?? 14) * 1.4), fontWeight: o.bold ? "600" : "400", textAlign: o.right ? "right" : "left", fontVariant: ["tabular-nums"], ...(o.grow ? { flex: 1, minWidth: 0 } : { flexShrink: 1 }) }}>{children}</Text>;
+  const txt = (children: ReactNode, o: { muted?: boolean; size?: number; bold?: boolean; lines?: number; right?: boolean; center?: boolean; grow?: boolean } = {}) => <Text numberOfLines={o.lines} style={{ color: o.muted ? colors.foregroundMuted : colors.foreground, fontSize: o.size ?? 14, lineHeight: Math.round((o.size ?? 14) * 1.4), fontWeight: o.bold ? "600" : "400", textAlign: o.right ? "right" : o.center ? "center" : "left", fontVariant: ["tabular-nums"], ...(o.grow ? { flex: 1, minWidth: 0 } : { flexShrink: 1 }) }}>{children}</Text>;
   const card = (testID: string, children: ReactNode, style: object = {}) => <View testID={testID} style={{ borderWidth: 1, borderColor: colors.border, borderRadius: 12, backgroundColor: colors.surface1, padding: compact ? 12 : 16, gap: 12, ...style }}>{children}</View>;
-  const chip = (label: string, selected: boolean, onPress: () => void, joined?: "left" | "right") => <Pressable key={label} accessibilityRole="button" accessibilityLabel={label} accessibilityState={{ selected }} aria-pressed={selected} onPress={onPress} hitSlop={2}
-    style={{ minHeight: CONTROL_HEIGHT, justifyContent: "center", ...outlineFrame(colors, selected, 12, 4), borderRadius: 8, backgroundColor: selected ? colors.surface2 : colors.surface1, ...(joined === "left" ? { borderTopRightRadius: 0, borderBottomRightRadius: 0 } : joined === "right" ? { borderTopLeftRadius: 0, borderBottomLeftRadius: 0, marginLeft: -1 } : {}) }}>
+  const chip = (label: string, selected: boolean, onPress: () => void, joined?: "left" | "middle" | "right") => <Pressable key={label} accessibilityRole="button" accessibilityLabel={label} accessibilityState={{ selected }} aria-pressed={selected} onPress={onPress} hitSlop={2}
+    style={{ minHeight: CONTROL_HEIGHT, justifyContent: "center", ...outlineFrame(colors, selected, 12, 4), borderRadius: 8, backgroundColor: selected ? colors.surface2 : colors.surface1, ...(joined && joined !== "right" ? { borderTopRightRadius: 0, borderBottomRightRadius: 0 } : {}), ...(joined && joined !== "left" ? { borderTopLeftRadius: 0, borderBottomLeftRadius: 0, marginLeft: -1 } : {}) }}>
     <Text style={{ color: selected ? primaryInk(colors) : colors.foreground, fontSize: 14, lineHeight: 20, fontWeight: selected ? "600" : "400" }}>{label}</Text></Pressable>;
 
   const where = view.path.at(-1);
@@ -63,34 +64,35 @@ export function UsageOverview({ view, usage, colors, compact, busy, onUsage }: {
   const stats: { label: string; value: string; change: string }[] = [
     { label: "Tokens", value: reportNumber(totals.tokens), change: change("tokens") },
     { label: "API-equivalent cost", value: `${reportMoney(totals.cost)}${totals.unpriced ? "+" : ""}`, change: change("cost") },
+    ...(view.timed ? [{ label: "Agent hours", value: reportHours(totals.hours), change: change("hours") }] : []),
     { label: "Requests", value: reportNumber(totals.requests), change: change("requests") },
     { label: "Cache hit", value: `${(100 * input(totals)).toFixed(1)}%`, change: points === null ? "" : Math.abs(points) < 0.05 ? "±0 pp" : `${points > 0 ? "▲" : "▼"} ${Math.abs(points).toFixed(1)} pp` },
   ];
-  const pulse = <View testID="usage-totals" style={{ flexDirection: "row", flexWrap: "wrap", rowGap: compact ? 6 : 12 }}>{stats.map((s) => <View key={s.label} testID={`usage-total-${s.label}`} style={{ width: compact ? "50%" : "25%", paddingRight: 8, justifyContent: "space-between" }}>
-    {txt([s.label, s.change].filter(Boolean).join("  "), { muted: true, size: 12 })}{txt(s.value, { size: compact ? 22 : 28, bold: true })}</View>)}</View>;
+  const pulse = <View testID="usage-totals" style={{ flexDirection: "row", flexWrap: "wrap", ...(compact ? { rowGap: 6 } : { rowGap: 12, columnGap: 16, justifyContent: "space-between" }) }}>{stats.map((s, i) => <View key={s.label} testID={`usage-total-${s.label}`} style={{ ...(compact ? { width: i < 2 || !view.timed ? "50%" : `${100 / 3}%`, paddingRight: 8 } : {}), justifyContent: "space-between" }}>
+    {txt([s.label, s.change.replace(" ", "\u00a0")].filter(Boolean).join(compact && view.timed && i > 1 ? "\n" : "  "), { muted: true, size: 12 })}{txt(s.value, { size: compact ? 22 : 28, bold: true })}</View>)}</View>;
 
   // Trend: one stacked column per hour, day or week. A tap names the column; the steppers reach every column with a thumb.
   const peak = Math.max(...view.series.map(size), 0), power = 10 ** Math.floor(Math.log10(peak || 1)), axis = ([1, 1.5, 2, 3, 4, 6, 8, 10].find((m) => m * power >= peak) ?? 10) * power;
-  const at = view.series.findIndex((s) => s.at === picked), column = view.series[at], plot = compact ? 96 : 180, tick = (n: number) => money ? `$${n >= 1000 ? `${+(n / 1000).toFixed(1)}K` : +n.toFixed(2)}` : reportNumber(n).replace(/\.0+(?=\D|$)/, "").replace(/(\.\d*?)0+(?=\D|$)/, "$1");
+  const at = view.series.findIndex((s) => s.at === picked), column = view.series[at], plot = compact ? 96 : 180, tick = (n: number) => measure.id === "cost" ? `$${n >= 1000 ? `${+(n / 1000).toFixed(1)}K` : +n.toFixed(2)}` : measure.id === "act" ? `${+n.toFixed(2)} h` : reportNumber(n).replace(/\.0+(?=\D|$)/, "").replace(/(\.\d*?)0+(?=\D|$)/, "$1");
   const step = (delta: number, icon: string, label: string) => <Pressable accessibilityRole="button" accessibilityLabel={label} disabled={!view.series[at + delta]} onPress={() => setPicked(view.series[at + delta]!.at)} style={{ minWidth: CONTROL_HEIGHT, minHeight: CONTROL_HEIGHT, alignItems: "center", justifyContent: "center", opacity: view.series[at + delta] ? 1 : 0.35 }}><Icon name={icon} size={18} color={colors.foreground} /></Pressable>;
   const shownParts = (SPLIT_ORDER[split] as readonly string[]).concat("Other").flatMap((key) => { const sum = (column ? [column] : view.series).reduce((a, s) => a + (s.parts.find((p) => p[0] === key)?.[1] ?? 0), 0); return view.series.some((s) => s.parts.some((p) => p[0] === key)) ? [{ key, sum }] : []; });
   const incomplete = view.series.some((s) => s.incomplete);
   const trend = <View testID="usage-trend" style={{ gap: 8 }}>
     <View style={{ minHeight: CONTROL_HEIGHT, flexDirection: "row", alignItems: "center" }}>
-      {column ? <>{step(-1, "ChevronLeft", "Previous column")}<Pressable accessibilityRole="button" accessibilityLabel="Show the whole period" onPress={() => setPicked(null)} style={{ flex: 1, minHeight: CONTROL_HEIGHT, justifyContent: "center", alignItems: "center" }}>{txt(<><Text style={{ fontWeight: "600" }}>{column.label}</Text>{` · ${reportNumber(column.tokens)} · ${reportMoney(column.cost)}`}</>, { lines: 1 })}</Pressable>{step(1, "ChevronRight", "Next column")}</>
-        : <>{txt(`${money ? "Cost" : "Tokens"} per ${view.step}`, { bold: true, grow: true })}{txt("Select a bar for details", { muted: true, size: 12 })}</>}
+      {column ? <>{step(-1, "ChevronLeft", "Previous column")}<Pressable accessibilityRole="button" accessibilityLabel="Show the whole period" onPress={() => setPicked(null)} style={{ flex: 1, minHeight: CONTROL_HEIGHT, justifyContent: "center", alignItems: "center" }}>{txt(<><Text style={{ fontWeight: "600" }}>{column.label}</Text>{` · ${measures.map((m) => m.show(column[USAGE_MEASURES[m.id]]).replace(" ", "\u00a0")).join(" · ")}`}</>, { lines: 2, center: true })}</Pressable>{step(1, "ChevronRight", "Next column")}</>
+        : <>{txt(`${measure.id === "act" ? "Agent hours" : measure.label} per ${view.step}`, { bold: true, grow: true })}{txt("Select a bar for details", { muted: true, size: 12 })}</>}
     </View>
     <View style={{ flexDirection: "row", gap: 6 }}>
       <View style={{ flex: 1, height: plot }}>
         {[0, 0.5].map((y) => <View key={y} style={{ position: "absolute", left: 0, right: 0, top: plot * y, height: 1, backgroundColor: colors.border }} />)}
-        <View style={{ flex: 1, flexDirection: "row", borderBottomWidth: 1, borderColor: colors.foregroundMuted }}>{view.series.map((s) => { const height = (size(s) / axis) * (plot - 1); return <Pressable key={s.at} accessibilityRole="button" accessibilityLabel={`${s.label}: ${reportNumber(s.tokens)} tokens, ${reportMoney(s.cost)}${s.incomplete ? ", a check was missed" : ""}`} accessibilityState={{ selected: picked === s.at }} onPress={() => setPicked(picked === s.at ? null : s.at)}
+        <View style={{ flex: 1, flexDirection: "row", borderBottomWidth: 1, borderColor: colors.foregroundMuted }}>{view.series.map((s) => { const height = (size(s) / axis) * (plot - 1); return <Pressable key={s.at} accessibilityRole="button" accessibilityLabel={`${s.label}: ${reportNumber(s.tokens)} tokens, ${reportMoney(s.cost)}${view.timed ? `, ${reportHours(s.hours)} of agent work` : ""}${s.incomplete ? ", a check was missed" : ""}`} accessibilityState={{ selected: picked === s.at }} onPress={() => setPicked(picked === s.at ? null : s.at)}
           style={{ flex: 1, justifyContent: "flex-end", alignItems: "center", paddingHorizontal: 1, opacity: column && picked !== s.at ? 0.4 : 1 }}>
           <View style={{ width: "100%", maxWidth: 24, height, borderTopLeftRadius: 3, borderTopRightRadius: 3, overflow: "hidden", flexDirection: "column-reverse", gap: height > 24 ? 1 : 0 }}>{s.parts.map(([key, value]) => <View key={key} style={{ flex: value, backgroundColor: colorOf(key) }} />)}</View></Pressable>; })}</View>
         {incomplete ? <View style={{ flexDirection: "row", height: 3, marginBottom: -4, marginTop: 1 }}>{view.series.map((s) => <View key={s.at} style={{ flex: 1, backgroundColor: s.incomplete ? colors.statusWarning : "transparent" }} />)}</View> : null}
       </View>
-      <View style={{ width: money ? 42 : 34, height: plot }}>{[1, 0.5].map((y) => <Text key={y} style={{ position: "absolute", top: plot * (1 - y) - (y === 1 ? 0 : 8), right: 0, color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{tick(axis * y)}</Text>)}</View>
+      <View style={{ width: measure.id === "tok" ? 34 : 42, height: plot }}>{[1, 0.5].map((y) => <Text key={y} style={{ position: "absolute", top: plot * (1 - y) - (y === 1 ? 0 : 8), right: 0, color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{tick(axis * y)}</Text>)}</View>
     </View>
-    {view.series.length > 1 ? <View style={{ flexDirection: "row", justifyContent: "space-between", paddingRight: money ? 48 : 40 }}>{[0, Math.floor((view.series.length - 1) / 2), view.series.length - 1].filter((v, i, a) => a.indexOf(v) === i).map((i) => <View key={i}>{txt(view.series[i]!.label, { muted: true, size: 12 })}</View>)}</View> : null}
+    {view.series.length > 1 ? <View style={{ flexDirection: "row", justifyContent: "space-between", paddingRight: measure.id === "tok" ? 40 : 48 }}>{[0, Math.floor((view.series.length - 1) / 2), view.series.length - 1].filter((v, i, a) => a.indexOf(v) === i).map((i) => <View key={i}>{txt(view.series[i]!.label, { muted: true, size: 12 })}</View>)}</View> : null}
     <View testID="usage-legend" style={{ flexDirection: "row", flexWrap: "wrap", columnGap: 12, rowGap: 4 }}>
       {shownParts.map(({ key, sum }) => <View key={key} style={{ flexDirection: "row", alignItems: "center", gap: 5, width: compact && fontScale < 1.3 ? "47%" : undefined }}><View style={{ width: 10, height: 10, borderRadius: 3, backgroundColor: colorOf(key) }} />{txt(splitName(split, key), { size: 12, muted: true, grow: compact, lines: 1 })}{txt(show(sum), { size: 12 })}</View>)}
       {incomplete ? <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}><View style={{ width: 10, height: 3, backgroundColor: colors.statusWarning }} />{txt("Check missed", { size: 12, muted: true })}</View> : null}
@@ -102,12 +104,12 @@ export function UsageOverview({ view, usage, colors, compact, busy, onUsage }: {
   const bar = (r: UsageView["rows"][number]) => <View style={{ height: 10, flexDirection: "row" }}><View style={{ width: `${(100 * size(r.totals)) / top}%`, minWidth: 4, flexDirection: "row", gap: size(r.totals) > 0.08 * top ? 1 : 0, borderTopRightRadius: 4, borderBottomRightRadius: 4, overflow: "hidden" }}>{r.parts.map(([key, value]) => <View key={key} style={{ flex: value, backgroundColor: colorOf(key) }} />)}</View></View>;
   const chips = groups.map((g) => chip(USAGE_GROUPS[g], g === by, () => onUsage({ by: g, rows: 10 })));
   const rows = <>{compact ? <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 6 }} testID="usage-groups">{chips}</ScrollView> : <View testID="usage-groups" style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>{chips}</View>}
-    <View testID="usage-rows">{view.rows.map((r) => { const other = money ? reportNumber(r.totals.tokens) : `${reportMoney(r.totals.cost)}${r.totals.unpriced ? "+" : ""}`, value = money && r.totals.unpriced ? `${show(size(r.totals))}+` : show(size(r.totals)), change = by === "session" ? "" : usageChange(size(r.totals), r.prior), end = (by === "model" || by === "session") && path.some((p) => p.by === "session");
+    <View testID="usage-rows">{view.rows.map((r) => { const amount = (m: (typeof MEASURES)[number]) => `${m.show(r.totals[USAGE_MEASURES[m.id]])}${m.id === "cost" && r.totals.unpriced ? "+" : ""}`, value = amount(measure), change = by === "session" ? "" : usageChange(size(r.totals), r.prior), end = (by === "model" || by === "session") && path.some((p) => p.by === "session");
       return <Pressable key={r.key || "none"} testID="usage-row" accessibilityRole="button" disabled={end} accessibilityLabel={`${r.label}${r.title ? ` ${r.title}` : ""}: ${value}, ${percent(size(r.totals), whole)}. ${r.parts.map(([k, v]) => `${splitName(split, k)} ${show(v)}`).join(", ")}`} accessibilityHint={end ? undefined : `Shows its ${USAGE_GROUPS[nextGroup(by, r.key, path)].toLowerCase()}`} onPress={() => open(r)}
         style={({ pressed }) => ({ paddingVertical: 10, borderTopWidth: 1, borderColor: colors.border, gap: 6, backgroundColor: pressed ? colors.surface2 : "transparent" })}>
         <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>{txt(<><Text style={{ fontWeight: "600" }}>{r.label}</Text>{r.title ? <Text style={{ color: colors.foregroundMuted }}>{`  ${r.title}`}</Text> : null}</>, { grow: true, lines: 2 })}{txt(value, { bold: true, right: true })}{end ? null : <View style={{ height: 20, justifyContent: "center" }}><Icon name="ChevronRight" size={14} color={colors.foregroundMuted} /></View>}</View>
         {bar(r)}
-        <View style={{ flexDirection: "row", gap: 8 }}>{txt(r.note, { muted: true, size: 12, grow: true, lines: 1 })}{txt([other, percent(size(r.totals), whole), change].filter(Boolean).join(" · "), { muted: true, size: 12, right: true })}</View>
+        <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "space-between", columnGap: 8 }}>{txt(r.note, { muted: true, size: 12, lines: 1 })}{txt([...measures.filter((m) => m !== measure).map(amount), percent(size(r.totals), whole), change].filter(Boolean).join(" · "), { muted: true, size: 12, right: true })}</View>
       </Pressable>; })}</View>
     {!view.rows.length ? txt("No recorded usage in this period.", { muted: true }) : null}
     {view.rowCount > view.rows.length ? <Pressable accessibilityRole="button" onPress={() => onUsage({ rows: usage.rows < 50 ? 50 : Math.min(usage.rows * 4, 100_000) })} style={{ minHeight: CONTROL_HEIGHT, justifyContent: "center", alignItems: "center", borderTopWidth: 1, borderColor: colors.border }}>{txt(<Text style={{ color: colors.accent }}>{`Show more · ${(view.rowCount - view.rows.length).toLocaleString("en-US")} left, ${show(view.rest)}`}</Text>)}</Pressable> : null}</>;
@@ -121,13 +123,13 @@ export function UsageOverview({ view, usage, colors, compact, busy, onUsage }: {
     {fact("Daily checks since", c.since)}
     {fact("Missed checks", c.gaps.map(([a, b]) => `${a} – ${b}`).join(", ") || "none")}
     <Pressable accessibilityRole="button" accessibilityState={{ expanded: covered }} aria-expanded={covered} onPress={() => setCovered(!covered)} style={{ minHeight: CONTROL_HEIGHT, justifyContent: "center" }}>{txt(<Text style={{ color: colors.accent }}>{covered ? "Hide how this is counted" : "How this is counted"}</Text>)}</Pressable>
-    {covered ? txt("Each request is counted once, from the daily copy of the tools' own records, so usage stays after a tool deletes its files. Work is linked through the session's ticket, epic and parent seat. Cost uses public list prices, not the invoice; a + means some tokens have no price.", { muted: true, size: 13 }) : null}</>;
+    {covered ? txt(`Each request is counted once, from the daily copy of the tools' own records, so usage stays after a tool deletes its files. Work is linked through the session's ticket, epic and parent seat. Cost uses public list prices, not the invoice; a + means some tokens have no price.${view.timed ? " Agent hours add up the working time of every session, so ten agents working for one hour count as ten hours. OpenCode records how long each answer took; for the other tools the time since the session's previous request counts, at most five minutes." : ""}`, { muted: true, size: 13 }) : null}</>;
 
   const warning = usageWarning(view);
   return <View testID="usage-overview" style={{ gap: compact ? 10 : 16, opacity: busy ? 0.6 : 1 }}>
     {where?.title ? txt(where.title, { size: 16, bold: true }) : null}
     <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-      <View style={{ flexDirection: "row" }}>{chip("Tokens", !money, () => onUsage({ measure: "tok" }), "left")}{chip("Cost", money, () => onUsage({ measure: "cost" }), "right")}</View>
+      <View style={{ flexDirection: "row" }}>{measures.map((m, i) => chip(m.label, m === measure, () => onUsage({ measure: m.id }), !i ? "left" : i < measures.length - 1 ? "middle" : "right"))}</View>
       <TokenomicsChoice joined compact={compact} label="Colour by" options={Object.entries(USAGE_SPLITS).map(([value, label]) => ({ value, label }))} value={[split]} onChange={(v) => onUsage({ split: v[0] as Usage["split"] })} colors={colors} />
     </View>
     {card("usage-pulse", <>{pulse}{warning ? <View accessibilityRole="alert" style={{ flexDirection: "row", gap: 6 }}><Icon name="TriangleAlert" size={14} color={colors.foreground} />{txt(warning, { size: 12, grow: true })}</View> : null}{trend}</>)}

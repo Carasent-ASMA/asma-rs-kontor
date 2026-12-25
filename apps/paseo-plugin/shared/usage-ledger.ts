@@ -13,8 +13,11 @@ export const usageLedgerSchema = z.object({
   workstreams: z.array(z.tuple([text, text, text])).max(4096), issues: z.record(text, z.tuple([text, text])),
   roles: z.array(z.tuple([text, text])).max(64), models: z.array(z.tuple([text, text])).max(4096),
   sessions: z.array(sessionSchema).max(500_000), facts: z.array(usageFactSchema).max(2_000_000),
+  /** Seconds the agent worked, one per fact; a ledger written before hours were recorded has none. */
+  active: z.array(count).optional(),
 }).superRefine((d, context) => {
   if (d.facts.some((f) => f[1] >= d.sessions.length || f[2] >= d.models.length)) context.addIssue({ code: "custom", message: "A usage row names an unknown session or model" });
+  if (d.active && d.active.length !== d.facts.length) context.addIssue({ code: "custom", message: "Working time and usage rows differ in number" });
 });
 export type UsageLedger = z.infer<typeof usageLedgerSchema>;
 type Session = UsageLedger["sessions"][number];
@@ -37,13 +40,15 @@ export function nextGroup(by: UsageGroup, value: string, path: readonly { by: Us
   return value === "" ? "session" : chain[by].find((g) => g !== by && !path.some((p) => p.by === g)) ?? "session";
 }
 
-const totalsSchema = z.object({ tokens: count, cost: count, requests: count, sessions: count, fresh: count, read: count, write: count, output: count, unpriced: count });
+const totalsSchema = z.object({ tokens: count, cost: count, hours: count, requests: count, sessions: count, fresh: count, read: count, write: count, output: count, unpriced: count });
 export type UsageTotals = z.infer<typeof totalsSchema>;
+/** The total each measure ranks and draws. */
+export const USAGE_MEASURES = { tok: "tokens", cost: "cost", act: "hours" } as const satisfies Record<TokenomicsQuery["usage"]["measure"], keyof UsageTotals>;
 const partsSchema = z.array(z.tuple([text, count]));
 export const usageViewSchema = z.object({
   status: z.enum(["ready", "unavailable"]), message: text, revision: text.nullable(), generated: text, newest: text, jiraBase: text,
-  period: z.object({ from: text, to: text, label: text, prior: text.nullable() }), totals: totalsSchema, prior: totalsSchema.nullable(),
-  step: z.enum(["hour", "day", "week"]), series: z.array(z.object({ at: text, label: text, tokens: count, cost: count, requests: count, parts: partsSchema, incomplete: z.boolean() })).max(4096),
+  period: z.object({ from: text, to: text, label: text, prior: text.nullable() }), totals: totalsSchema, prior: totalsSchema.nullable(), timed: z.boolean(),
+  step: z.enum(["hour", "day", "week"]), series: z.array(z.object({ at: text, label: text, tokens: count, cost: count, hours: count, requests: count, parts: partsSchema, incomplete: z.boolean() })).max(4096),
   rows: z.array(z.object({ key: text, label: text, title: text, note: text, totals: totalsSchema, prior: count.nullable(), parts: partsSchema })).max(100_000), rowCount: count, rest: count,
   path: z.array(z.object({ by: text, value: text, label: text, title: text })),
   coverage: z.object({ epic: count, workstream: count, unpricedModels: z.array(text), gaps: z.array(z.tuple([text, text])), priorGaps: z.array(z.tuple([text, text])), since: text, partialBefore: z.boolean(), tools: z.array(z.object({ name: text, tokens: count, last: text })) }),
@@ -52,22 +57,23 @@ export const usageViewSchema = z.object({
 export type UsageView = z.infer<typeof usageViewSchema>;
 export const readUsage = defineRpc({ name: "tokenomics.usage", input: tokenomicsQuerySchema, output: usageViewSchema });
 
-const blank = (): UsageTotals & { ids: Set<number> } => ({ tokens: 0, cost: 0, requests: 0, sessions: 0, fresh: 0, read: 0, write: 0, output: 0, unpriced: 0, ids: new Set() });
+const blank = (): UsageTotals & { ids: Set<number> } => ({ tokens: 0, cost: 0, hours: 0, requests: 0, sessions: 0, fresh: 0, read: 0, write: 0, output: 0, unpriced: 0, ids: new Set() });
 type Sum = ReturnType<typeof blank>;
 const tokensOf = (f: Fact) => f[3] + f[4] + f[5] + f[6];
-function add(a: Sum, f: Fact): void {
+function add(a: Sum, f: Fact, hours: number): void {
+  a.hours += hours;
   a.tokens += tokensOf(f); a.fresh += f[3]; a.read += f[4]; a.write += f[5]; a.output += f[6]; a.requests += f[7]; a.cost += f[8]; a.unpriced += f[9]; a.ids.add(f[1]);
 }
 const done = ({ ids, ...a }: Sum): UsageTotals => ({ ...a, sessions: ids.size });
 const day = (iso: string) => new Date(`${iso}T12:00:00Z`).toLocaleDateString("en-GB", { day: "numeric", month: "short", timeZone: "UTC" });
 const periods = (last: string, months: string[] = []) => [{ value: "1", label: last }, ...[7, 14, 30, 90].map((n) => ({ value: String(n), label: `${n} days` })),
   ...months.map((m) => ({ value: `m:${m}`, label: new Date(`${m}-15T12:00:00Z`).toLocaleDateString("en-GB", { month: "long", year: "numeric", timeZone: "UTC" }) })), { value: "all", label: "All time" }];
-export const emptyUsage = (message: string): UsageView => ({ status: "unavailable", message, revision: null, generated: "", newest: "", jiraBase: "", period: { from: "", to: "", label: "", prior: null }, totals: done(blank()), prior: null, step: "day", series: [], rows: [], rowCount: 0, rest: 0, path: [], coverage: { epic: 0, workstream: 0, unpricedModels: [], gaps: [], priorGaps: [], since: "", partialBefore: false, tools: [] }, options: { period: periods("Today") } });
+export const emptyUsage = (message: string): UsageView => ({ status: "unavailable", message, revision: null, generated: "", newest: "", jiraBase: "", period: { from: "", to: "", label: "", prior: null }, totals: done(blank()), prior: null, timed: false, step: "day", series: [], rows: [], rowCount: 0, rest: 0, path: [], coverage: { epic: 0, workstream: 0, unpricedModels: [], gaps: [], priorGaps: [], since: "", partialBefore: false, tools: [] }, options: { period: periods("Today") } });
 
 /** Checks run once a day; after a day and a half one was missed, as in the collector's own list of gaps. */
 const CHECK_LATE_MS = 36 * 3600_000;
 export function usageView(d: UsageLedger, q: TokenomicsQuery, revision: string, limit = q.usage.rows, now = Date.now()): UsageView {
-  const { by, split, measure, path } = q.usage, generated = Date.parse(d.generated), today = dayOf(generated);
+  const { by, split, path } = q.usage, measure = q.usage.measure === "act" && !d.active ? "tok" : q.usage.measure, generated = Date.parse(d.generated), today = dayOf(generated);
   const first = d.facts.length ? dayOf(d.facts[0]![0] * 3600000) : today;
   const chosen = periodDays({ period: q.usage.period }, today), from = chosen?.[0] ?? first, to = chosen && chosen[1] < today ? chosen[1] : today;
   if (from > to) return { ...emptyUsage("The period starts after it ends."), revision };
@@ -82,7 +88,7 @@ export function usageView(d: UsageLedger, q: TokenomicsQuery, revision: string, 
   const valueOf = (group: UsageGroup, s: Session, f: Fact): string => group === "ws" ? s[5] ?? "" : group === "epic" ? s[6] ?? "" : group === "ticket" ? s[7] ?? ""
     : group === "role" ? s[8] : group === "model" ? d.models[f[2]]![0] : group === "tool" ? s[3] : s[0];
   const partOf = (s: Session, f: Fact) => { const key = split === "role" ? s[8] : split === "tool" ? s[3] : d.models[f[2]]![1]; return (SPLIT_ORDER[split] as readonly string[]).includes(key) ? key : "Other"; };
-  const size = (f: Fact) => measure === "cost" ? f[8] : tokensOf(f), sizeOf = (a: UsageTotals) => measure === "cost" ? a.cost : a.tokens;
+  const size = (f: Fact, hours: number) => measure === "cost" ? f[8] : measure === "act" ? hours : tokensOf(f), sizeOf = (a: UsageTotals) => a[USAGE_MEASURES[measure]];
   const inPath = (s: Session, f: Fact) => path.every((p) => valueOf(p.by, s, f) === p.value);
   const naming = (group: UsageGroup, value: string, s?: Session): { label: string; title: string } =>
     value === "" ? { label: NONE[group] ?? "Unknown", title: "" }
@@ -99,21 +105,21 @@ export function usageView(d: UsageLedger, q: TokenomicsQuery, revision: string, 
   const bucketOf = (hour: number) => { let i = Math.min(starts.length - 1, Math.floor((hour - lo) / (step === "hour" ? 1 : step === "day" ? 24 : 168))); while (starts[i]!.from > hour) i--; while (i < starts.length - 1 && starts[i]!.to <= hour) i++; return i; };
   const gaps = [...d.gaps.map(([a, b]) => [Date.parse(a), Date.parse(b)] as const), ...(now - generated > CHECK_LATE_MS ? [[generated, now] as const] : [])].map(([a, b]) => [a / 3600000, b / 3600000] as const);
   const missed = gaps.filter(([a, b]) => b > lo && a < hi), days = (list: typeof gaps) => list.map(([a, b]): [string, string] => [day(dayOf(a * 3600000)), day(dayOf(b * 3600000))]);
-  const series = starts.map((s) => ({ ...s, tokens: 0, cost: 0, requests: 0, parts: new Map<string, number>() }));
+  const series = starts.map((s) => ({ ...s, tokens: 0, cost: 0, hours: 0, requests: 0, parts: new Map<string, number>() }));
 
   const total = blank(), prior = blank(), rows = new Map<string, { sum: Sum; prior: number; parts: Map<string, number>; session: Session; last: number }>();
   const tools = new Map<string, { tokens: number; last: number }>(), unpriced = new Map<string, number>();
   let epic = 0, workstream = 0;
-  for (const f of d.facts) {
-    const s = d.sessions[f[1]]!;
+  for (const [i, f] of d.facts.entries()) {
+    const s = d.sessions[f[1]]!, hours = (d.active?.[i] ?? 0) / 3600;
     if (f[0] >= hi || f[0] < (priorLo ?? lo) || (f[0] < lo && f[0] >= lo - ahead) || !inPath(s, f)) continue;
     const key = valueOf(by, s, f);
     let r = rows.get(key); if (!r) rows.set(key, r = { sum: blank(), prior: 0, parts: new Map(), session: s, last: 0 });
-    if (f[0] < lo) { add(prior, f); r.prior += size(f); continue; }
-    const part = partOf(s, f), value = size(f), tokens = tokensOf(f);
-    add(total, f); add(r.sum, f); r.last = Math.max(r.last, f[0]); r.parts.set(part, (r.parts.get(part) ?? 0) + value);
+    if (f[0] < lo) { add(prior, f, hours); r.prior += size(f, hours); continue; }
+    const part = partOf(s, f), value = size(f, hours), tokens = tokensOf(f);
+    add(total, f, hours); add(r.sum, f, hours); r.last = Math.max(r.last, f[0]); r.parts.set(part, (r.parts.get(part) ?? 0) + value);
     const b = series[bucketOf(f[0])]!;
-    b.tokens += tokens; b.cost += f[8]; b.requests += f[7]; b.parts.set(part, (b.parts.get(part) ?? 0) + value);
+    b.tokens += tokens; b.cost += f[8]; b.hours += hours; b.requests += f[7]; b.parts.set(part, (b.parts.get(part) ?? 0) + value);
     if (s[6]) epic += tokens; if (s[5]) workstream += tokens;
     if (f[9]) unpriced.set(d.models[f[2]]![0], (unpriced.get(d.models[f[2]]![0]) ?? 0) + f[9]);
     const t = tools.get(s[3]) ?? { tokens: 0, last: 0 }; t.tokens += tokens; t.last = Math.max(t.last, f[0]); tools.set(s[3], t);
@@ -126,8 +132,8 @@ export function usageView(d: UsageLedger, q: TokenomicsQuery, revision: string, 
   return {
     status: "ready", message: "", revision, generated: d.generated, newest: d.newest, jiraBase: d.jiraBase.startsWith("https://") ? d.jiraBase : "",
     period: { from, to, label: from === to ? day(from) : `${day(from)} – ${day(to)}`, prior: priorLo === null ? null : length > 1 ? `the ${length} days before` : ahead > 0 ? "the day before, up to the same hour" : "the day before" },
-    totals: done(total), prior: priorLo === null ? null : done(prior), step,
-    series: series.map((b) => ({ at: b.at, label: b.label, tokens: b.tokens, cost: b.cost, requests: b.requests, parts: partsOf(b.parts), incomplete: missed.some(([a, z]) => z > b.from && a < b.to) })),
+    totals: done(total), prior: priorLo === null ? null : done(prior), timed: !!d.active, step,
+    series: series.map((b) => ({ at: b.at, label: b.label, tokens: b.tokens, cost: b.cost, hours: b.hours, requests: b.requests, parts: partsOf(b.parts), incomplete: missed.some(([a, z]) => z > b.from && a < b.to) })),
     rows: ranked.slice(0, limit).map(([key, r]) => ({ key, ...naming(by, key, r.session), note: noteOf(key, r),
       totals: done(r.sum), prior: priorLo === null ? null : r.prior, parts: partsOf(r.parts) })),
     rowCount: ranked.length, rest: ranked.slice(limit).reduce((a, [, r]) => a + sizeOf(done(r.sum)), 0),
@@ -142,8 +148,8 @@ export function usageView(d: UsageLedger, q: TokenomicsQuery, revision: string, 
 export function usageCsv(d: UsageLedger, q: TokenomicsQuery, revision: string): string {
   const v = usageView(d, q, revision, Infinity), group = USAGE_GROUPS[q.usage.by];
   return tokenomicsCsv({ tiles: [], notes: [], tables: [{ id: "usage", title: `Usage by ${group.toLowerCase()}`, note: "", chart: false,
-    columns: ["Key", "Name", "Tokens", "Uncached input", "Cache read", "Cache write", "Output", "Requests", "Sessions", "API-equivalent cost ($)", "Tokens without a price", ...(v.prior ? [`${q.usage.measure === "cost" ? "Cost" : "Tokens"} in the previous period`] : [])],
-    rows: v.rows.map((r) => ({ key: r.key, cells: [r.key, r.key === r.label ? r.title : r.label, r.totals.tokens, r.totals.fresh, r.totals.read, r.totals.write, r.totals.output, r.totals.requests, r.totals.sessions, r.totals.cost, r.totals.unpriced, ...(v.prior ? [r.prior] : [])], detail: [] })) }] },
+    columns: ["Key", "Name", "Tokens", "Uncached input", "Cache read", "Cache write", "Output", "Requests", "Sessions", "API-equivalent cost ($)", "Tokens without a price", ...(v.timed ? ["Agent hours"] : []), ...(v.prior ? [`${{ tok: "Tokens", cost: "Cost", act: "Agent hours" }[q.usage.measure]} in the previous period`] : [])],
+    rows: v.rows.map((r) => ({ key: r.key, cells: [r.key, r.key === r.label ? r.title : r.label, r.totals.tokens, r.totals.fresh, r.totals.read, r.totals.write, r.totals.output, r.totals.requests, r.totals.sessions, r.totals.cost, r.totals.unpriced, ...(v.timed ? [r.totals.hours] : []), ...(v.prior ? [r.prior] : [])], detail: [] })) }] },
     [["Usage export", group], ["Period", `${v.period.from} to ${v.period.to}`], ["Opened", v.path.map((p) => p.label).join(" > ") || "all work"], ["Generated", v.generated], ["Source revision", revision],
       ["Cost interpretation", "List prices, not the invoice. Tokens without a price add nothing to cost."], ["Daily checks since", `${v.coverage.since}; earlier usage is incomplete`], ...v.coverage.gaps.map(([a, b]) => ["Checks missed", `${a} to ${b}; totals may be too low`]), ...(v.prior ? v.coverage.priorGaps : []).map(([a, b]) => ["Checks missed in the previous period", `${a} to ${b}; the comparison is approximate`])]);
 }

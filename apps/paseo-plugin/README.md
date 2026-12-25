@@ -478,7 +478,7 @@ The source stays outside this repository. Use synthetic data for public fixtures
 
 **Overview** is the first page and answers who used what. It reads only
 `_stats/usage.json`, in which the collector records every request once and links it
-to its session, role, model, tool, ticket, epic and workstream. Tokens or cost are
+to its session, role, model, tool, ticket, epic and workstream. Tokens, cost or agent hours are
 shown as a trend by hour, day or week, coloured by role, provider or tool, above
 one ranked list. Opening a row filters the whole page and shows the next level:
 workstream, epic, ticket, session, model. The path above the page leads back, and
@@ -493,6 +493,12 @@ measure; the period, revision and filters of the other pages do not change it. W
 an answer loads or fails, the last one stays with the selection it belongs to. A
 host without the file says so, and the other pages keep working. CSV export holds
 every row of the current grouping.
+
+**Agent hours** add up the working time of every session, also when sessions run at
+the same time. The collector writes the seconds as `active`, one value per usage
+row: the recorded answer time where the tool keeps one, otherwise the time since the
+session's previous request, at most five minutes. The list is optional. Without it
+the page shows tokens and cost only.
 
 Progress uses each captured check's aggregates; other Tokenomics pages re-cut the
 current extract at the selected cut. All usage ignores the main filters and
