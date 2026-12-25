@@ -51,6 +51,9 @@ _ENROLLMENT_FAILED = (
     "same seat."
 )
 _WORKER_FRESH = "Archive this worker and run the command again. A fresh worker starts then."
+_WORKER_BUSY = (
+    "This worker is still working. Wait until it finishes and run the command again."
+)
 _WORKER_LIMIT = (
     "This worker reached a usage limit. Archive this worker and run the command again. "
     "A fresh worker starts then."
@@ -544,51 +547,122 @@ def _reuse(project, state, seat, pin):
     )
 
 
+def _working(seat: dict) -> bool:
+    """A running turn or background work may not be archived or replaced."""
+    if seat.get("status") == "running":
+        return True
+    work = seat.get("backgroundWork")
+    if isinstance(work, dict):
+        return any(
+            type(work.get(key)) is int and work[key] > 0
+            for key in ("runningCount", "count")
+        )
+    return isinstance(work, list) and bool(work)
+
+
+def _seat(seat_id: str, *, archived: bool = False) -> dict | None:
+    args = ["ls", "-g", "--background"]
+    if archived:
+        args.insert(1, "-a")
+    matches = [seat for seat in _rows(*args) if seat.get("id") == seat_id]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _seat_archived(seat_id: str) -> bool:
+    seat = _seat(seat_id, archived=True)
+    return bool(seat and seat.get("archivedAt"))
+
+
+def _seat_busy(seat_id: str) -> bool:
+    seat = _seat(seat_id)
+    return bool(seat and _working(seat))
+
+
+def _seat_unusable(seat_id: str) -> bool:
+    seat = _seat(seat_id)
+    if seat is None:
+        return True
+    finished = (
+        seat.get("status") == "closed"
+        and seat.get("attentionReason") == "finished"
+        and seat.get("waitingOn") == 0
+    )
+    return bool(
+        seat.get("archivedAt")
+        or seat.get("lastError")
+        or seat.get("providerUnavailable")
+        or (seat.get("status") != "idle" and not finished)
+    )
+
+
+def _never_sent(state: dict) -> bool:
+    """An order was never issued while this placement stayed before sending."""
+    return (
+        state.get("phase") in ("placing", "capacity")
+        and not any(
+            isinstance(attempt, dict) and "accepted_id" in attempt
+            for attempt in state.get("attempts", [])
+        )
+    )
+
+
 def _settled(project, state, seat, pin, owner):
     """The worker's newest job is settled and matches this lead and route."""
     with guidance._history(project, wait=False) as db:
-        newest = db.execute(
+        rows = db.execute(
             """SELECT goal, body FROM dispatch
                WHERE json_extract(body,'$.slot')=?
                  AND json_extract(body,'$.attempts[#-1].agent_id')=?
-               ORDER BY rowid DESC LIMIT 1""",
+               ORDER BY rowid DESC""",
             (state["slot"], seat["id"]),
-        ).fetchone()
-        if newest is None:
+        ).fetchall()
+        if not rows:
             raise DispatchError(_WORKER_FRESH)
-        previous_goal, body = newest
-        result = db.execute(
-            """SELECT p.assignment_id, p.prompt_hash, r.outcome
-               FROM dispatch d JOIN pins p ON d.goal=p.goal_id
-               JOIN results r USING(assignment_id)
-               WHERE d.goal=? ORDER BY r.sequence DESC LIMIT 1""",
-            (previous_goal,),
-        ).fetchone()
-    if result is None:
-        raise DispatchError(f"Record the result of job {previous_goal} first.")
-    require(result[2] in ("verified", "failed"), _WORKER_FRESH)
-    previous = direct._mapping(json.loads(body, object_pairs_hook=direct._unique))
-    prior = _effective(previous)
-    parent = prior.get("parent_input")
-    require(
-        previous.get("phase") == "accepted"
-        and previous.get("parent_delivery") is True
-        and result[0] == prior.get("assignment_id")
-        and result[1] == prior.get("prompt_hash")
-        and not any(
-            key in previous
-            for key in ("review_required", "review_binding", "review_supersession")
-        )
-        and isinstance(parent, dict)
-        and parent.get("owner") == owner
-        and prior.get("agent_id") == seat["id"]
-        and all(
-            prior.get(k) == pin[k]
-            for k in ("account", "provider", "model", "effort", "mode")
-        ),
-        _WORKER_FRESH,
-    )
-    return previous_goal
+        for previous_goal, body in rows:
+            previous = direct._mapping(json.loads(body, object_pairs_hook=direct._unique))
+            result = db.execute(
+                """SELECT p.assignment_id, p.prompt_hash, r.outcome
+                   FROM dispatch d JOIN pins p ON d.goal=p.goal_id
+                   JOIN results r USING(assignment_id)
+                   WHERE d.goal=? ORDER BY r.sequence DESC LIMIT 1""",
+                (previous_goal,),
+            ).fetchone()
+            if _never_sent(previous):
+                if result is None:
+                    raise DispatchError(
+                        f"Job {previous_goal} was never sent. The lead must run the "
+                        "command of that job again, or record it as failed."
+                    )
+                if result[2] == "failed":
+                    # A recorded failure for an order that was never issued does
+                    # not displace the worker's previous settled job.
+                    continue
+                raise DispatchError(_WORKER_FRESH)
+            if result is None:
+                raise DispatchError(f"Record the result of job {previous_goal} first.")
+            require(result[2] in ("verified", "failed"), _WORKER_FRESH)
+            prior = _effective(previous)
+            parent = prior.get("parent_input")
+            require(
+                previous.get("phase") == "accepted"
+                and previous.get("parent_delivery") is True
+                and result[0] == prior.get("assignment_id")
+                and result[1] == prior.get("prompt_hash")
+                and not any(
+                    key in previous
+                    for key in ("review_required", "review_binding", "review_supersession")
+                )
+                and isinstance(parent, dict)
+                and parent.get("owner") == owner
+                and prior.get("agent_id") == seat["id"]
+                and all(
+                    prior.get(k) == pin[k]
+                    for k in ("account", "provider", "model", "effort", "mode")
+                ),
+                _WORKER_FRESH,
+            )
+            return previous_goal
+        raise DispatchError(_WORKER_FRESH)
 
 
 def _same_checkout(place, reuse):
@@ -693,6 +767,7 @@ def _vacant(
         if allow_correction and labels.get("role") == role:
             require(candidate is None, _WORKER_FRESH)
             candidate = seat
+            require(not _working(seat), _WORKER_BUSY)
             if ready and seat.get("id") == ready and status == expected:
                 continue
             finished = status == "closed" and (
@@ -743,7 +818,13 @@ def _parent_input(row, owner):
 
 
 def _inspect(
-    place: dict, attempt: dict, labels: dict, title: str, owner: str | None
+    place: dict,
+    attempt: dict,
+    labels: dict,
+    title: str,
+    owner: str | None,
+    *,
+    allow_missing_ready: bool = False,
 ) -> tuple[dict, list[dict]]:
     """Check full native identity, session labels and the timeline independently."""
     _workspace(place)
@@ -821,6 +902,10 @@ def _inspect(
             ),
             None,
         )
+        if start is None and allow_missing_ready:
+            # A retry before READY must be able to send the saved readiness
+            # message again. Nothing before it can belong to this correction.
+            return info, []
         require(start is not None, "Readiness message missing.")
         rows = rows[start:]
     # Only a prospective watched placement can reserve a parent delivery.
@@ -855,7 +940,7 @@ def _inspect(
     return info, rows
 
 
-def _probe(info: dict, rows: list[dict], check: str) -> str:
+def _probe(info: dict, rows: list[dict], check: str, provider: str | None = None) -> str:
     """Only an exact failed, work-free readiness exchange may exclude an account."""
     require(
         len(rows) == 2
@@ -866,13 +951,18 @@ def _probe(info: dict, rows: list[dict], check: str) -> str:
         "Placement is not settled.",
     )
     answer = guidance._text(rows[1].get("text")).strip()
-    if info.get("Status") == "idle" and answer == "READY":
+    status = info.get("Status")
+    if status == "idle" and answer == "READY":
         return "ready"
-    if info.get("Status") == "error" and re.fullmatch(
-        r"\[System Error\] (Insufficient Balance|Quota exceeded|Rate limit exceeded)"
+    if status == "error" and re.fullmatch(
+        r"(?:Insufficient Balance|Quota exceeded|Rate limit exceeded)"
         r"(?: \(request_id: [A-Za-z0-9_-]+\))?",
-        answer,
+        continuation.error_text(answer).strip(),
         re.IGNORECASE,
+    ):
+        return "capacity"
+    if status in ("idle", "error") and continuation.quota_notice(
+        provider or info.get("Provider"), status, rows[1]
     ):
         return "capacity"
     raise DispatchError("No verified capacity refusal. Reconcile this seat.")
@@ -2684,9 +2774,96 @@ def _dispatch(
             target["mode"] = mode
         return check_route, target, route["receipt"]["body"]["selected_validity"]["valid_until"]
 
+    def correction_ready(attempt_value, route_value):
+        def ready_release():
+            check_handoff(path, host, route_value)
+            guard()
+            check_inputs()
+            _deadline(place)
+            _checkout(place)
+            candidate = _vacant(
+                place,
+                role,
+                {a["agent_id"] for a in attempts if a is not attempt_value},
+                allow_correction=True,
+            )
+            require(
+                candidate is not None and candidate.get("id") == attempt_value["agent_id"],
+                _WORKER_FRESH,
+            )
+
+        def ready_present():
+            try:
+                _, present = _inspect(
+                    place, attempt_value, labels, title, owner, allow_missing_ready=True
+                )
+            except (ValueError, OSError):
+                return False
+            return bool(present)
+
+        def classify(error=None):
+            if _seat_archived(attempt_value["agent_id"]):
+                raise DispatchError(_WORKER_FRESH) from None
+            if ready_present():
+                return True
+            if _seat_busy(attempt_value["agent_id"]):
+                raise DispatchError(_WORKER_BUSY) from None
+            if isinstance(error, DispatchError):
+                if _seat_unusable(attempt_value["agent_id"]) and str(error) not in (
+                    _WORKER_FRESH,
+                    _WORKER_BUSY,
+                    _WORKER_LIMIT,
+                ):
+                    raise DispatchError(_WORKER_FRESH) from None
+                raise error
+            if isinstance(error, ValueError) and str(error) not in (
+                "Native queue or provider session unavailable.",
+                "Native continuation unavailable.",
+            ):
+                raise error
+            if _seat_unusable(attempt_value["agent_id"]):
+                raise DispatchError(_WORKER_FRESH) from None
+            if error is not None:
+                raise error
+            raise DispatchError(
+                "The worker changed before the readiness message; nothing was sent. "
+                + _WORKER_FRESH
+            )
+
+        try:
+            result = _send_ready(place, attempt_value, check, owner, ready_release)
+        except (ValueError, OSError) as error:
+            if classify(error):
+                return
+        if result == {"withheld": True}:
+            if classify():
+                return
+        try:
+            _paseo("wait", attempt_value["agent_id"], "--timeout", "12")
+        except direct.DirectRouteError:
+            pass
+
     while True:
         failed = tuple(a["account"] for a in attempts if a.get("refusal_id"))
         placing = state.get("phase") in (None, "capacity")
+        ready_missing = False
+        resuming_correction = bool(
+            not placing
+            and state.get("phase") == "placing"
+            and attempts
+            and "correction" in _effective(state)
+        )
+        if resuming_correction and not observe:
+            prior = _effective(state)
+            if _seat_archived(prior.get("agent_id")):
+                # The lead followed the archive instruction. No order was sent
+                # from this placement, so the same goal may start fresh.
+                attempts.clear()
+                for key in ("recovery", "reply_proof", "checkpoint_proof"):
+                    state.pop(key, None)
+                state["phase"] = None
+                placing = True
+                resuming_correction = False
         allow_correction = False
         if observe and state.get("phase") == "capacity":
             return {**state, "status": "capacity"}
@@ -2720,7 +2897,41 @@ def _dispatch(
         else:
             attempt = _effective(state)
             labels.update(attempt=attempt["nonce"], guidance=attempt["level"])
-            info, rows = _inspect(place, attempt, labels, title, owner)
+            if resuming_correction:
+                try:
+                    info, rows = _inspect(
+                        place, attempt, labels, title, owner, allow_missing_ready=True
+                    )
+                except DispatchError as error:
+                    if _seat_busy(attempt["agent_id"]):
+                        raise DispatchError(_WORKER_BUSY) from None
+                    if _seat_archived(attempt["agent_id"]):
+                        raise DispatchError(_WORKER_FRESH) from None
+                    if str(error) in (
+                        "Project identity changed.",
+                        "Workspace identity changed.",
+                        "A dedicated worktree is required.",
+                    ):
+                        raise
+                    raise DispatchError(_WORKER_FRESH) from None
+                if not rows:
+                    if info.get("Status") == "running" or _seat_busy(attempt["agent_id"]):
+                        raise DispatchError(_WORKER_BUSY)
+                    require(not _seat_unusable(attempt["agent_id"]), _WORKER_FRESH)
+                    require(not observe, "Readiness message missing.")
+                    ready_missing = True
+                elif len(rows) < 2 or rows[1].get("type") != "assistant_message":
+                    # The readiness message is already in the chat. Wait for
+                    # its answer once instead of sending a second message.
+                    try:
+                        _paseo("wait", attempt["agent_id"], "--timeout", "12")
+                    except direct.DirectRouteError:
+                        pass
+                    info, rows = _inspect(
+                        place, attempt, labels, title, owner, allow_missing_ready=True
+                    )
+            else:
+                info, rows = _inspect(place, attempt, labels, title, owner)
             if sealed_review is not None:
                 require(
                     state["phase"] == "accepted"
@@ -2777,23 +2988,25 @@ def _dispatch(
                     terminal=terminal,
                     parent_watched=watched_by_parent(),
                 )
-            while (
-                supervise and info.get("Status") == "running" and _wait_turn(info, place, attempt)
-            ):
-                if initiator is not None:
-                    authorize()
-                info, rows = _inspect(place, attempt, labels, title, owner)
-            status = (_reuse_ready(info, rows, attempt) if "reuse" in attempt
-                      else _probe(info, rows, check))
-            if observe:
-                return {**state, "status": status}
-            if status == "capacity":
-                if "correction" in attempt:
-                    raise DispatchError(_WORKER_LIMIT)
-                check_refusal(attempt)
-                attempt.update(agent_id=info["Id"], refusal_id=rows[0]["messageId"])
-                _save(project, goal, state, "capacity")
-                continue
+            if not ready_missing:
+                while (
+                    supervise and info.get("Status") == "running"
+                    and _wait_turn(info, place, attempt)
+                ):
+                    if initiator is not None:
+                        authorize()
+                    info, rows = _inspect(place, attempt, labels, title, owner)
+                status = (_reuse_ready(info, rows, attempt) if "reuse" in attempt
+                          else _probe(info, rows, check, attempt.get("provider")))
+                if observe:
+                    return {**state, "status": status}
+                if status == "capacity":
+                    if "correction" in attempt:
+                        raise DispatchError(_WORKER_LIMIT)
+                    check_refusal(attempt)
+                    attempt.update(agent_id=info["Id"], refusal_id=rows[0]["messageId"])
+                    _save(project, goal, state, "capacity")
+                    continue
         _deadline(place)
         route = direct.resolve_direct(
             path,
@@ -2903,43 +3116,18 @@ def _dispatch(
                 _deadline({"expires_at": route_window["valid_until"]})
             if "reuse" not in attempt:
                 if "correction" in attempt:
-                    def ready_release():
-                        check_handoff(path, host, route)
-                        guard()
-                        check_inputs()
-                        _deadline(place)
-                        _checkout(place)
-                        candidate = _vacant(
-                            place,
-                            role,
-                            {a["agent_id"] for a in attempts if a is not attempt},
-                            allow_correction=True,
-                        )
-                        require(
-                            candidate is not None
-                            and candidate.get("id") == attempt["agent_id"],
-                            _WORKER_FRESH,
-                        )
-
-                    result = _send_ready(place, attempt, check, owner, ready_release)
-                    if result == {"withheld": True}:
-                        raise DispatchError(
-                            "The worker changed before the readiness message; nothing was "
-                            "sent. " + _WORKER_FRESH
-                        )
-                    try:
-                        _paseo("wait", attempt["agent_id"], "--timeout", "12")
-                    except direct.DirectRouteError:
-                        pass
+                    correction_ready(attempt, route)
                 else:
                     _start(path, place, attempt, labels, title, check)
+        if ready_missing:
+            correction_ready(attempt, route)
         info, rows = _inspect(place, attempt, labels, title, owner)
         while supervise and info.get("Status") == "running" and _wait_turn(info, place, attempt):
             if initiator is not None:
                 authorize()
             info, rows = _inspect(place, attempt, labels, title, owner)
         outcome = (_reuse_ready(info, rows, attempt) if "reuse" in attempt
-                   else _probe(info, rows, check))
+                   else _probe(info, rows, check, attempt.get("provider")))
         attempt["agent_id"] = info["Id"]
         if outcome == "capacity":
             if "correction" in attempt:
@@ -3057,7 +3245,7 @@ def _dispatch(
             require(
                 latest["placement_unchanged"]
                 and (_reuse_ready(latest, events, attempt) if "reuse" in attempt
-                     else _probe(latest, events, check)) == "ready"
+                     else _probe(latest, events, check, attempt.get("provider"))) == "ready"
                 and events[0]["messageId"] == readiness["ready_id"]
                 and guidance._hash(events) == readiness["history"],
                 "Readiness or placement changed before work input.",

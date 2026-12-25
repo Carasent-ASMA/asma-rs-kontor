@@ -99,6 +99,7 @@ TOOLING = """direct_delivery:
 LIMIT_TEXT = "You've hit your usage limit"
 LIMIT_ROW = "[System Error] " + LIMIT_TEXT + "\n\ncode: rate_limit"
 LIMIT_EXPIRY = "2099-12-31T23:59:59.000Z"
+WORKER_BUSY = "This worker is still working. Wait until it finishes and run the command again."
 SELECTOR = """schema_version: 1
 fleet: orchestration/fleet.yml
 project: {key: SYN, fleet: orchestration/fleet.yml, resource_roots: {a: example/a}}
@@ -118,6 +119,22 @@ export function createHostClient(){
   }}),
   fetchAgentTimeline:async(id,options)=>{
     const doc=load();
+    const hook=doc.mutateReadyRead;
+    if (hook && hook.id===id) {
+      const countFile="mutate-reads";
+      const count=fs.existsSync(countFile)?Number(fs.readFileSync(countFile,"utf8")):0;
+      fs.writeFileSync(countFile,String(count+1));
+      if (count+1===2) {
+        const page=doc.pages?.[id] ?? doc.page;
+        const change=hook.change;
+        if (page.agent) Object.assign(page.agent,change);
+        if (doc.agents?.[id]) Object.assign(doc.agents[id],change);
+        if (hook.apply) {
+          fs.appendFileSync("mutations",JSON.stringify({id,change})+"\n");
+        }
+        fs.writeFileSync("page.json",JSON.stringify(doc));
+      }
+    }
     return doc.pages?.[id] ?? doc.page;
   },
   fetchAgent:async(options)=>{
@@ -221,6 +238,12 @@ class World:
         self.lose_ready_ack = False
         self.lose_order_ack = False
         self.overflow_after_ready = 0
+        self.ready_answer = "READY"
+        self.ready_status = "idle"
+        self.ready_last_error = None
+        self.mutate_ready_read = None
+        self.mutation_processed = 0
+        self.answer_on_wait = False
         self.real_run = subprocess.run
         self.write()
 
@@ -398,6 +421,7 @@ class World:
             "loseAck": self.lose_ack,
             "loseReadyAck": self.lose_ready_ack,
             "loseOrderAck": self.lose_order_ack,
+            "mutateReadyRead": deepcopy(self.mutate_ready_read),
         }
         (self.cli / "page.json").write_text(json.dumps(doc))
 
@@ -423,6 +447,7 @@ class World:
             labels=deepcopy(agent["labels"]),
             status=agent["status"],
             waitingOn=agent["waitingOn"],
+            backgroundWork=deepcopy(agent["backgroundWork"]),
         )
         for key in (
             "attentionReason",
@@ -494,7 +519,10 @@ class World:
                     key, value = args[index + 1].split("=", 1)
                     labels.append((key, value))
             rows = []
+            show_archived = "-a" in args or "--all" in args
             for agent in self.agents.values():
+                if not show_archived and agent.get("archivedAt"):
+                    continue
                 if any(agent["labels"].get(k) != v for k, v in labels):
                     continue
                 rows.append(self.seat(agent))
@@ -523,6 +551,9 @@ class World:
             )
         if args[0] == "wait":
             self.process_requests()
+            agent = self.agents.get(args[1])
+            if self.answer_on_wait and agent and agent.get("pending_ready_turn"):
+                self.say_ready(args[1])
             return done({})
         if args[0] == "run":
             return done(self.start_worker(args[1:]))
@@ -700,6 +731,15 @@ class World:
                 request = json.loads(lines[self.switch_processed])
                 self.switch_processed += 1
                 self.react_switch(request)
+        mutations = self.cli / "mutations"
+        if mutations.exists():
+            lines = mutations.read_text().splitlines()
+            while self.mutation_processed < len(lines):
+                change = json.loads(lines[self.mutation_processed])
+                self.mutation_processed += 1
+                agent = self.agents.get(change["id"])
+                if agent is not None:
+                    agent.update(deepcopy(change["change"]))
         self.write()
 
     def react(self, request: dict) -> None:
@@ -725,7 +765,9 @@ class World:
             if not self.answer_ready:
                 agent["pending_ready_turn"] = turn
                 return
-            self.add_entry(agent, dict(type="assistant_message", text="READY"), turn)
+            self.add_entry(
+                agent, dict(type="assistant_message", text=self.ready_answer), turn
+            )
             if self.overflow_after_ready:
                 for _ in range(self.overflow_after_ready):
                     self.add_entry(
@@ -733,10 +775,10 @@ class World:
                         dict(type="assistant_message", text="Filler row"),
                         None,
                     )
-            agent["status"] = "idle"
+            agent["status"] = self.ready_status
             agent["attentionReason"] = None
             agent["archivedAt"] = None
-            agent["lastError"] = None
+            agent["lastError"] = self.ready_last_error
             agent["pending_ready_turn"] = None
         elif kind == "order":
             if self.drop_order:
@@ -990,14 +1032,19 @@ class World:
             )
         self.write()
 
-    def say_ready(self, identity: str) -> None:
+    def say_ready(self, identity: str, text: str = "READY") -> None:
         agent = self.agents[identity]
         turn = agent["pending_ready_turn"]
-        self.add_entry(agent, dict(type="assistant_message", text="READY"), turn)
+        self.add_entry(agent, dict(type="assistant_message", text=text), turn)
         agent["status"] = "idle"
         agent["attentionReason"] = None
         agent["archivedAt"] = None
         agent["pending_ready_turn"] = None
+        self.write()
+
+    def archive_worker(self, identity: str) -> None:
+        agent = self.agents[identity]
+        agent["archivedAt"] = "2026-01-01T00:00:00.000Z"
         self.write()
 
     def finish_turn(self, identity: str, text: str) -> None:
@@ -1499,6 +1546,346 @@ class LeadCorrections(unittest.TestCase):
     def test_correction_opencode_usage_limit_moves_worker_once_in_same_chat(self):
         self.chain_correction("chain-opencode", "opencode", "claude")
 
+    def arm_ready_mutation(self, worker: str, change: dict, *, apply: bool = True):
+        count = self.cli / "mutate-reads"
+        if count.exists():
+            count.unlink()
+        self.world.mutate_ready_read = dict(id=worker, change=change, apply=apply)
+        self.world.write()
+
+    def finish_correction(self, goal: str, worker: str) -> None:
+        self.world.finish_turn(worker, "Corrected after recovery.")
+        self.assertTrue(self.record(goal)["recorded"])
+
+    def test_correction_retries_readiness_after_crash_before_send(self):
+        worker = self.prepare_build("build-crash")
+        self.define_goal("fix-crash", "DEV", BINDING_BUILD, FIX_BRIEF)
+        before = len(self.world.requests())
+        with patch.object(d, "_send_ready", side_effect=RuntimeError("process died")):
+            with self.assertRaisesRegex(RuntimeError, "process died"):
+                self.deliver("fix-crash")
+        state = self.state("fix-crash")
+        self.assertEqual(state["phase"], "placing")
+        saved = state["attempts"][-1]["correction"]["message_id"]
+        self.assertEqual(len(self.world.requests()), before)
+        self.assertEqual(
+            [message["kind"] for message in self.world.agents[worker]["messages"]],
+            ["ready", "order"],
+        )
+        self.assertEqual(self.deliver("fix-crash")["status"], "accepted")
+        messages = self.world.agents[worker]["messages"]
+        self.assertEqual(
+            [message["kind"] for message in messages],
+            ["ready", "order", "ready", "order"],
+        )
+        self.assertEqual(messages[2]["message_id"], saved)
+        self.assertEqual(len(self.world.agents), 1)
+        self.finish_correction("fix-crash", worker)
+
+    def test_correction_waits_then_retries_after_worker_changes_between_reads(self):
+        worker = self.prepare_build("build-change")
+        self.arm_ready_mutation(
+            worker,
+            dict(status="running", activeTurn=dict(turnId="changed")),
+        )
+        self.define_goal("fix-change", "DEV", BINDING_BUILD, FIX_BRIEF)
+        before = len(self.world.requests())
+        with self.assertRaisesRegex(ValueError, "^" + WORKER_BUSY.replace(".", r"\.") + "$"):
+            self.deliver("fix-change")
+        self.assertEqual(len(self.world.requests()), before)
+        self.assertEqual(self.state("fix-change")["phase"], "placing")
+        self.assertEqual(
+            [message["kind"] for message in self.world.agents[worker]["messages"]],
+            ["ready", "order"],
+        )
+        # The same command while the worker still works sends nothing.
+        self.world.mutate_ready_read = None
+        self.world.write()
+        with self.assertRaisesRegex(ValueError, "^" + WORKER_BUSY.replace(".", r"\.") + "$"):
+            self.deliver("fix-change")
+        self.assertEqual(len(self.world.requests()), before)
+        self.world.agents[worker]["status"] = "idle"
+        self.world.agents[worker]["activeTurn"] = None
+        self.world.write()
+        self.assertEqual(self.deliver("fix-change")["status"], "accepted")
+        messages = self.world.agents[worker]["messages"]
+        self.assertEqual(
+            [message["kind"] for message in messages],
+            ["ready", "order", "ready", "order"],
+        )
+        self.assertEqual(len(self.world.agents), 1)
+        self.finish_correction("fix-change", worker)
+
+    def test_correction_waits_then_retries_after_background_work_between_reads(self):
+        worker = self.prepare_build("build-background")
+        self.arm_ready_mutation(
+            worker,
+            dict(backgroundWork=dict(count=1, runningCount=1)),
+        )
+        self.define_goal("fix-background", "DEV", BINDING_BUILD, FIX_BRIEF)
+        before = len(self.world.requests())
+        with self.assertRaisesRegex(ValueError, "^" + WORKER_BUSY.replace(".", r"\.") + "$"):
+            self.deliver("fix-background")
+        self.assertEqual(len(self.world.requests()), before)
+        self.assertEqual(self.state("fix-background")["phase"], "placing")
+        self.assertEqual(
+            [message["kind"] for message in self.world.agents[worker]["messages"]],
+            ["ready", "order"],
+        )
+        self.world.mutate_ready_read = None
+        self.world.write()
+        with self.assertRaisesRegex(ValueError, "^" + WORKER_BUSY.replace(".", r"\.") + "$"):
+            self.deliver("fix-background")
+        self.assertEqual(len(self.world.requests()), before)
+        self.world.agents[worker]["backgroundWork"] = dict(runningCount=0)
+        self.world.write()
+        self.assertEqual(self.deliver("fix-background")["status"], "accepted")
+        messages = self.world.agents[worker]["messages"]
+        self.assertEqual(
+            [message["kind"] for message in messages],
+            ["ready", "order", "ready", "order"],
+        )
+        self.assertEqual(len(self.world.agents), 1)
+        self.finish_correction("fix-background", worker)
+
+    def test_correction_continues_after_crash_before_readiness_answer(self):
+        worker = self.prepare_build("build-answer")
+        self.world.answer_ready = False
+        self.world.write()
+        self.define_goal("fix-answer", "DEV", BINDING_BUILD, FIX_BRIEF)
+        before = len(self.world.requests())
+        real = d._send_ready
+
+        def send_then_die(*args, **kwargs):
+            result = real(*args, **kwargs)
+            self.world.process_requests()
+            raise RuntimeError("process died before answer")
+
+        with patch.object(d, "_send_ready", side_effect=send_then_die):
+            with self.assertRaisesRegex(RuntimeError, "process died before answer"):
+                self.deliver("fix-answer")
+        state = self.state("fix-answer")
+        self.assertEqual(state["phase"], "placing")
+        self.assertEqual(
+            [message["kind"] for message in self.world.agents[worker]["messages"]],
+            ["ready", "order", "ready"],
+        )
+        self.assertIsNotNone(self.world.agents[worker]["pending_ready_turn"])
+        self.assertEqual(len(self.world.requests()), before + 1)
+        self.world.answer_ready = True
+        self.world.answer_on_wait = True
+        self.world.write()
+        self.assertEqual(self.deliver("fix-answer")["status"], "accepted")
+        messages = self.world.agents[worker]["messages"]
+        self.assertEqual(
+            [message["kind"] for message in messages],
+            ["ready", "order", "ready", "order"],
+        )
+        self.assertEqual(len([m for m in messages if m["kind"] == "ready"]), 2)
+        self.assertEqual(len([m for m in messages if m["kind"] == "order"]), 2)
+        self.assertEqual(len(self.world.requests()), before + 2)
+        self.assertEqual(len(self.world.agents), 1)
+        self.finish_correction("fix-answer", worker)
+
+    def test_archived_worker_after_readiness_limit_starts_fresh_worker(self):
+        worker = self.prepare_build("build-limit")
+        self.world.ready_answer = "[System Error] Quota exceeded"
+        self.world.ready_status = "error"
+        self.world.ready_last_error = "Quota exceeded"
+        self.world.write()
+        self.define_goal("fix-limit", "DEV", BINDING_BUILD, FIX_BRIEF)
+        before = len(self.world.requests())
+        with self.assertRaisesRegex(ValueError, "^" + d._WORKER_LIMIT.replace(".", r"\.") + "$"):
+            self.deliver("fix-limit")
+        state = self.state("fix-limit")
+        self.assertEqual(state["phase"], "placing")
+        self.assertEqual(state["attempts"][-1]["agent_id"], worker)
+        self.assertEqual(
+            [message["kind"] for message in self.world.agents[worker]["messages"]],
+            ["ready", "order", "ready"],
+        )
+        self.assertEqual(len(self.world.requests()), before + 1)
+        self.world.ready_answer = "READY"
+        self.world.ready_status = "idle"
+        self.world.ready_last_error = None
+        self.world.archive_worker(worker)
+        self.assertEqual(self.deliver("fix-limit")["status"], "accepted")
+        self.assertEqual(len(self.world.agents), 2)
+        fresh = next(identity for identity in self.world.agents if identity != worker)
+        self.assertTrue(self.world.agents[worker]["archivedAt"])
+        self.assertEqual(
+            [message["kind"] for message in self.world.agents[worker]["messages"]],
+            ["ready", "order", "ready"],
+        )
+        self.assertEqual(
+            [message["kind"] for message in self.world.agents[fresh]["messages"]],
+            ["ready", "order"],
+        )
+        self.assertEqual(self.state("fix-limit")["attempts"][-1]["agent_id"], fresh)
+        fix_orders = [
+            message
+            for message in self.world.agents[worker]["messages"]
+            if message["kind"] == "order" and message["text"].startswith(FIX_BRIEF)
+        ]
+        self.assertEqual(fix_orders, [])
+        self.finish_correction("fix-limit", fresh)
+
+    def test_correction_works_after_never_sent_job_recorded_failed(self):
+        worker = self.prepare_build("build-send")
+        self.define_goal("fix-unsent", "DEV", BINDING_BUILD, FIX_BRIEF)
+        before = len(self.world.requests())
+        with patch.object(d, "_send_ready", side_effect=RuntimeError("stopped before send")):
+            with self.assertRaisesRegex(RuntimeError, "stopped before send"):
+                self.deliver("fix-unsent")
+        self.assertEqual(self.state("fix-unsent")["phase"], "placing")
+        self.assertEqual(len(self.world.requests()), before)
+        self.define_goal("fix-after", "DEV", BINDING_BUILD, FIX_BRIEF)
+        error = self.refused("fix-after")
+        self.assertIn("fix-unsent", str(error))
+        self.assertIn(
+            "run the command of that job again, or record it as failed.", str(error)
+        )
+        self.assertTrue(self.record("fix-unsent", outcome="failed")["recorded"])
+        before_messages = len(self.world.agents[worker]["messages"])
+        self.assertEqual(self.deliver("fix-after")["status"], "accepted")
+        self.assertEqual(len(self.world.agents), 1)
+        self.assertEqual(self.state("fix-after")["attempts"][-1]["agent_id"], worker)
+        messages = self.world.agents[worker]["messages"][before_messages:]
+        self.assertEqual([message["kind"] for message in messages], ["ready", "order"])
+        self.assertIn(FIX_BRIEF.splitlines()[0], messages[0]["text"])
+        self.assertTrue(messages[1]["text"].startswith(FIX_BRIEF))
+        self.finish_correction("fix-after", worker)
+
+    def test_probe_recognises_quota_with_code_line_and_claude_usage_limit(self):
+        check = FIX_BRIEF.splitlines()[0] + PROBE_SUFFIX
+        ready_row = dict(
+            type="parent_input", messageId="m1", text=check
+        )
+        for provider, status, answer in (
+            ("opencode", "error", "[System Error] Quota exceeded\n\ncode: quota"),
+            ("claude", "idle", "You've hit your usage limit"),
+            ("claude", "error", "[System Error] You've hit your usage limit\n\ncode: rate_limit"),
+        ):
+            with self.subTest(provider=provider, answer=answer):
+                rows = [
+                    ready_row,
+                    dict(type="assistant_message", text=answer),
+                ]
+                self.assertEqual(
+                    d._probe(dict(Status=status, Provider=provider), rows, check, provider),
+                    "capacity",
+                )
+
+    def test_correction_recognises_quota_with_code_line_at_readiness(self):
+        worker = self.prepare_build("build-code-limit")
+        self.world.ready_answer = "[System Error] Quota exceeded\n\ncode: quota"
+        self.world.ready_status = "error"
+        self.world.ready_last_error = "Quota exceeded"
+        self.world.write()
+        self.define_goal("fix-code-limit", "DEV", BINDING_BUILD, FIX_BRIEF)
+        before = len(self.world.requests())
+        with self.assertRaisesRegex(ValueError, "^" + d._WORKER_LIMIT.replace(".", r"\.") + "$"):
+            self.deliver("fix-code-limit")
+        self.assertEqual(
+            [m["kind"] for m in self.world.agents[worker]["messages"]],
+            ["ready", "order", "ready"],
+        )
+        self.assertEqual(len(self.world.requests()), before + 1)
+        self.assertEqual(self.state("fix-code-limit")["phase"], "placing")
+
+    @unittest.skipUnless(
+        HAS_FORMATTER and shutil.which("node"),
+        "needs the qualified Paseo formatter and Node",
+    )
+    def test_correction_recognises_claude_usage_limit_at_readiness(self):
+        self.define_goal("build-claude-ready", "DEV", BINDING_CHAIN, BUILD_BRIEF)
+        self.assertEqual(self.deliver("build-claude-ready")["status"], "accepted")
+        worker = next(iter(self.world.agents))
+        self.assertEqual(self.world.agents[worker]["provider"], "claude")
+        self.world.commit_file("build-claude-ready.txt", "built\n")
+        self.world.finish_turn(worker, "Built one change.")
+        self.assertTrue(self.record("build-claude-ready")["recorded"])
+        self.world.ready_answer = "You've hit your usage limit"
+        self.world.ready_status = "idle"
+        self.world.write()
+        self.define_goal("fix-claude-ready", "DEV", BINDING_CHAIN, FIX_BRIEF)
+        before = len(self.world.requests())
+        with self.assertRaisesRegex(ValueError, "^" + d._WORKER_LIMIT.replace(".", r"\.") + "$"):
+            self.deliver("fix-claude-ready")
+        self.assertEqual(len(self.world.agents), 1)
+        self.assertEqual(len(self.world.requests()), before + 1)
+        self.assertEqual(
+            [m["kind"] for m in self.world.agents[worker]["messages"]],
+            ["ready", "order", "ready"],
+        )
+
+    def test_refuses_correction_from_another_lead_when_worker_parent_matches(self):
+        worker = self.prepare_build("build-parent")
+        self.world.agents[worker]["parentAgentId"] = LEAD_OTHER
+        self.world.agents[worker]["labels"]["paseo.parent-agent-id"] = LEAD_OTHER
+        self.world.write()
+        self.define_goal("fix-parent", "DEV", BINDING_BUILD, FIX_BRIEF)
+        with patch.dict(os.environ, {"PASEO_AGENT_ID": LEAD_OTHER}):
+            error = self.refused("fix-parent")
+        self.assertIn("Archive this worker", str(error))
+        self.assertEqual(self.world.agents[worker]["parentAgentId"], LEAD_OTHER)
+
+    def test_refuses_correction_after_non_settling_outcome(self):
+        worker = self.prepare_build("build-outcome", record=False)
+        self.assertTrue(self.record("build-outcome", outcome="inconclusive")["recorded"])
+        self.define_goal("fix-outcome", "DEV", BINDING_BUILD, FIX_BRIEF)
+        error = self.refused("fix-outcome")
+        self.assertIn("Archive this worker", str(error))
+        self.assertEqual(self.state("build-outcome")["attempts"][-1]["agent_id"], worker)
+
+    def test_withholds_correction_when_worker_changes_between_bridge_reads(self):
+        worker = self.prepare_build("build-bridge")
+        self.arm_ready_mutation(worker, dict(status="running"), apply=False)
+        self.define_goal("fix-bridge", "DEV", BINDING_BUILD, FIX_BRIEF)
+        before = len(self.world.requests())
+        with self.assertRaisesRegex(ValueError, "changed before the readiness message"):
+            self.deliver("fix-bridge")
+        self.assertEqual(len(self.world.requests()), before)
+        self.assertEqual(
+            [m["kind"] for m in self.world.agents[worker]["messages"]],
+            ["ready", "order"],
+        )
+        self.assertEqual(self.state("fix-bridge")["phase"], "placing")
+        self.world.mutate_ready_read = None
+        self.world.write()
+
+    def test_refuses_correction_when_the_worker_is_busy(self):
+        worker = self.prepare_build()
+        self.world.agents[worker]["status"] = "running"
+        self.world.write()
+        self.define_goal("fix-busy", "DEV", BINDING_BUILD, FIX_BRIEF)
+        error = self.refused("fix-busy")
+        self.assertEqual(str(error), WORKER_BUSY)
+        self.world.agents[worker]["status"] = "idle"
+        self.world.write()
+        self.assertEqual(self.deliver("fix-busy")["status"], "accepted")
+        self.assertEqual(
+            [m["kind"] for m in self.world.agents[worker]["messages"]],
+            ["ready", "order", "ready", "order"],
+        )
+        self.assertEqual(len(self.world.agents), 1)
+
+    def test_refuses_correction_when_the_worker_has_background_work(self):
+        worker = self.prepare_build("build-bg")
+        self.world.agents[worker]["backgroundWork"] = dict(count=1, runningCount=1)
+        self.world.write()
+        self.define_goal("fix-bg", "DEV", BINDING_BUILD, FIX_BRIEF)
+        error = self.refused("fix-bg")
+        self.assertEqual(str(error), WORKER_BUSY)
+        self.world.agents[worker]["backgroundWork"] = dict(runningCount=0)
+        self.world.write()
+        self.assertEqual(self.deliver("fix-bg")["status"], "accepted")
+        self.assertEqual(
+            [m["kind"] for m in self.world.agents[worker]["messages"]],
+            ["ready", "order", "ready", "order"],
+        )
+        self.assertEqual(len(self.world.agents), 1)
+
     def refused(self, goal: str) -> ValueError:
         before_requests = len(self.world.requests())
         before_messages = {
@@ -1521,14 +1908,6 @@ class LeadCorrections(unittest.TestCase):
         self.assertIn("Record the result of job build-open first.", str(error))
         self.assertEqual(self.state("build-open")["attempts"][-1]["agent_id"], worker)
         self.assertFalse(self.world.agents[worker]["status"] == "running")
-
-    def test_refuses_correction_when_the_worker_is_busy(self):
-        worker = self.prepare_build()
-        self.world.agents[worker]["status"] = "running"
-        self.world.write()
-        self.define_goal("fix-busy", "DEV", BINDING_BUILD, FIX_BRIEF)
-        error = self.refused("fix-busy")
-        self.assertIn("Archive this worker", str(error))
 
     def test_refuses_correction_from_another_lead(self):
         worker = self.prepare_build()
