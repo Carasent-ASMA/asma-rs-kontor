@@ -926,14 +926,19 @@ session while the view stays in place at desktop width. On a phone the drawer
 closes for the session, and reopening it shows Kontor again.
 
 **Chats without tabs.** **More → Settings → Chats without tabs** is saved per
-device and off by default. When on, a row opens the native chat on Kontor's own
-page, which has no workspace tab row. It needs Paseo 0.20 or newer; an older app
-keeps opening the workspace. The page shows no task or subagent lists and no
-composer pills, so also no **← Kontor** pill. **Open in workspace** in its corner
-opens the same chat with its tabs, files and terminals. Other ways to open a
-session, such as the Kontor screen and the composer popover, still use the
-workspace. After the app reloads, the page's header says **Chat** until the chat
-is chosen again; the sidebar still marks it.
+device and off by default. The card shows when the setting cannot be read, and
+an invalid saved value can be reset. When on, a chat chosen in the Kontor
+sidebar view opens Paseo's native chat on Kontor's own page, which has no
+workspace tab row. It needs Paseo 0.20 or newer; an older app keeps opening the
+workspace and the card says so. The page shows no task or subagent lists and no
+composer pills, so also no **← Kontor** pill; a chat that no longer exists shows
+**Agent not found**. **Open in workspace** in its corner opens the same chat
+with its tabs, files and terminals; on web it loads that chat's workspace
+address, so **Back** returns to the chat page. Other ways to open a session,
+such as the Kontor screen and the composer popover, still use the workspace. The
+page's header shows the chat's title when chosen from the sidebar; after a
+reload it says **Chat** until the chat is chosen again, and the sidebar still
+marks it.
 
 **If the sidebar fails.** Kontor shows **Kontor’s sidebar stopped working** with
 the error, where it happened and **Try again**, instead of Paseo’s “Sidebar view

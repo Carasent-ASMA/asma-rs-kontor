@@ -74,7 +74,6 @@ export function demandedSourceIdsFor(route: Pick<KontorRoute, "tab" | "sourceId"
   return [];
 }
 export function KontorScreen(props: PluginScreenProps) {
-  useTopPage();
   // Remount all host-local hooks on a host switch; routes remain host-scoped.
   return <HostScreen key={props.host.id} {...props} />;
 }
@@ -83,6 +82,7 @@ const NO_SESSION_ENTRIES: readonly DirectoryEntry[] = [];
 const NO_SESSION_DIRECTORY = emptyDirectoryState();
 
 function HostScreen(props: PluginScreenProps) {
+  useTopPage();
   const { host, layout } = props;
   const hosts = useHosts();
   const selectedServer = useSessionServer();
