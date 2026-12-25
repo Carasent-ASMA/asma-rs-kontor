@@ -8,6 +8,7 @@ use clap::ArgMatches;
 use crate::output::ExitClass;
 
 use super::super::checkout::process::{self, error, say};
+use super::super::gitcmd;
 use super::{load_workspace, option, resolve_list_entries, verbose, worktrees_root};
 
 pub(super) struct WorktreeRecord {
@@ -87,6 +88,14 @@ pub(super) fn list_records(canonical: &Path, verbose: bool) -> Option<Vec<Worktr
     result
         .success()
         .then(|| parse_worktree_porcelain(&result.stdout))
+}
+
+/// List worktrees while recovering from a failed or interrupted add. This
+/// read must finish after Ctrl+C so an own worktree is not mistaken for a
+/// foreign one.
+pub(super) fn list_records_for_recovery(canonical: &Path) -> Option<Vec<WorktreeRecord>> {
+    let output = gitcmd::worktree_stdout(canonical, &["worktree", "list", "--porcelain"])?;
+    Some(parse_worktree_porcelain(&output))
 }
 
 pub(super) fn run_list(matches: &ArgMatches) -> ExitClass {

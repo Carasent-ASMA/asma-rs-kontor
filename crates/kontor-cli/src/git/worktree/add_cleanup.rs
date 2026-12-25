@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use crate::output::ExitClass;
 
 use super::super::checkout::process::{self, error};
-use super::list::list_records;
+use super::list::{list_records, list_records_for_recovery};
 use super::{check_plain_directory, worktrees_root};
 
 #[derive(Default)]
@@ -53,9 +53,29 @@ pub(super) fn refuse_existing_record(
     Ok(())
 }
 
-pub(super) fn target_registered(canonical: &Path, target: &Path) -> bool {
-    list_records(canonical, false)
-        .is_some_and(|records| records.iter().any(|record| same_path(&record.path, target)))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TargetOwner {
+    Absent,
+    Ours,
+    Foreign,
+    Unknown,
+}
+
+pub(super) fn target_owner(canonical: &Path, target: &Path, branch: &str) -> TargetOwner {
+    let Some(records) = list_records_for_recovery(canonical) else {
+        return TargetOwner::Unknown;
+    };
+    let Some(record) = records
+        .iter()
+        .find(|record| same_path(&record.path, target))
+    else {
+        return TargetOwner::Absent;
+    };
+    if record.branch.as_deref() == Some(branch) {
+        TargetOwner::Ours
+    } else {
+        TargetOwner::Foreign
+    }
 }
 
 fn ensure_plain_directory(path: &Path, label: &str) -> Result<bool, ExitClass> {
@@ -151,18 +171,20 @@ pub(super) fn rollback(
     verbose: bool,
 ) {
     let target_text = target.to_string_lossy().into_owned();
+    let owner = target_owner(canonical, target, branch);
+    let own_worktree = created.worktree && owner == TargetOwner::Ours;
+    let foreign_target = matches!(owner, TargetOwner::Foreign | TargetOwner::Unknown);
     let mut admin_dir = None;
-    if created.worktree {
+    if own_worktree {
         admin_dir = created_worktree_admin(canonical, target);
-        if target_registered(canonical, target) {
-            let _ = process::write_git(
-                canonical,
-                &["worktree", "remove", target_text.as_str()],
-                verbose,
-            );
-        }
+        let _ = process::write_git(
+            canonical,
+            &["worktree", "remove", target_text.as_str()],
+            verbose,
+        );
     }
     if created.folder
+        && !foreign_target
         && let Ok(meta) = fs::symlink_metadata(target)
         && !meta.file_type().is_symlink()
     {

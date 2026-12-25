@@ -11,7 +11,7 @@ use super::super::checkout::process::{self, RunResult, display_command, error, s
 use super::super::checkout::{self, selection};
 use super::super::{config, jira, name};
 use super::add_cleanup::{
-    Created, claim_target, refuse_existing_record, rollback, target_registered,
+    Created, TargetOwner, claim_target, refuse_existing_record, rollback, target_owner,
 };
 use super::{
     check_plain_directory, module_root, option, parse_issue, refuse_if_existing_path,
@@ -257,7 +257,15 @@ pub(super) fn run(matches: &ArgMatches) -> ExitClass {
         ));
         return ExitClass::Success;
     }
-    created.worktree = result.success() || target_registered(&canonical, &target);
+    if result.success() {
+        created.worktree = true;
+    } else {
+        match target_owner(&canonical, &target, &branch_name) {
+            TargetOwner::Ours => created.worktree = true,
+            TargetOwner::Foreign | TargetOwner::Unknown => created.folder = false,
+            TargetOwner::Absent => {}
+        }
+    }
     rollback(
         &canonical,
         &target,
