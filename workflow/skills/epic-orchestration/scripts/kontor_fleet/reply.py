@@ -55,9 +55,10 @@ def wait(state, attempt, labels, rows, seconds, place=None, title=None, *, reche
         window = 20 if switching else 10
         if switching and place and title:
             window = continuation.SWITCH_WAIT
+        retained = attempt.get("reuse") or attempt.get("correction") or {}
         operation = dict(
             step="terminal",
-            labels=attempt.get("reuse", {}).get("labels", labels),
+            labels=retained.get("labels", labels),
             input=expected,
             prompt=active["prompt_hash"],
             switching=switching,
@@ -285,6 +286,8 @@ def proof(
             raise ValueError("Retained assignment requires its exact live interval.")
         operation.update(labels=reuse["labels"], predecessor=reuse["anchor"],
                          nextInput=reuse["message_id"])
+    elif correction := attempt.get("correction"):
+        operation["labels"] = correction["labels"]
     guarded = (
         guarded_final and terminal and "initiator" in state and not saved and not recovery.get("watch")
         and not state.get("review_required") and not state.get("review_binding")
