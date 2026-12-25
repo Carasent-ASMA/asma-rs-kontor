@@ -137,6 +137,23 @@ reconciliation. Never create a replacement to evade that check. Existing
 assignments without a recorded seat scope and separately bound formal
 reviews retain their original procedures.
 
+Send a correction with `fleet dispatch` to the same worker: new goal ID,
+current commit, the findings in the brief. First record the result of the
+job that holds the workspace. Use a chat message only for a hint while the
+job is open. A new goal does not reset a rejection counter. A closed worker
+that cannot take the correction (another lead, another route or no usable
+job record) does not block a new goal: a fresh worker starts.
+
+After a stop before the order is sent, run the same command again. The
+correction starts over with a new readiness message, so the worker may
+answer READY twice. A worker that is still working or has background work
+is never archived: wait until it finishes and run the command again. When
+a message says to archive this worker, archive it and run the same command
+again to start a fresh worker. If the worker was deleted, record the job as
+failed and dispatch a new goal instead. If the worker's newest job was never
+sent, run that job's command again or record it as failed; that recorded
+failure does not block a later correction.
+
 ```sh
 {{ project.cli.command }} fleet dispatch --binding-key KEY --host-file HOST \
   --assignment assignment.json --placement placement.json
