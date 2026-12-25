@@ -9,13 +9,15 @@
 mod base;
 mod branch;
 mod catalog;
-mod checkout;
+pub(crate) mod checkout;
+mod commit;
 mod config;
 mod gitcmd;
 mod jira;
 mod name;
 mod publication;
 mod render;
+mod repo;
 mod scope;
 mod status;
 mod worktree;
@@ -105,6 +107,9 @@ pub(crate) fn run(git_matches: &ArgMatches) -> ExitClass {
                 ExitClass::Local
             }
         };
+    }
+    if name == "commit" {
+        return commit::run(git_matches, status_matches);
     }
     if name != "status" {
         output::note(format!("unknown git command: {name}"));
@@ -300,36 +305,4 @@ pub(crate) fn resolve_workspace_root(
         "no folder with {repository_catalog} found from {}",
         cwd.display()
     ))
-}
-
-pub(crate) fn run_future<F: std::future::Future>(future: F) -> F::Output {
-    match tokio::runtime::Handle::try_current() {
-        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-            tokio::task::block_in_place(|| handle.block_on(future))
-        }
-        _ => {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("a current-thread Tokio runtime");
-            runtime.block_on(future)
-        }
-    }
-}
-
-pub(crate) async fn run_future_interruptible<F: std::future::Future>(
-    future: F,
-) -> Result<F::Output, Interrupted> {
-    tokio::select! {
-        result = future => Ok(result),
-        _ = wait_interrupted() => Err(Interrupted),
-    }
-}
-
-pub(crate) struct Interrupted;
-
-async fn wait_interrupted() {
-    while !checkout::process::interrupted() {
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
 }

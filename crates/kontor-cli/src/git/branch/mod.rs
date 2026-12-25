@@ -8,8 +8,7 @@
 mod completion;
 mod hotpatch;
 
-use std::ffi::OsStr;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use clap::ArgMatches;
 
@@ -20,6 +19,7 @@ use super::checkout;
 use super::checkout::process::{self, RunResult, display_command, error, say};
 use super::checkout::selection;
 use super::config;
+use super::repo::{current_dir, infer_branch_scope, resolve_current_folder_repo, resolve_target};
 use super::{jira, name};
 
 pub(crate) use completion::{branch_type_candidates, hotpatch_version_candidates};
@@ -361,9 +361,9 @@ fn run_create_with(
     say(format!("Branch name: {branch_name}"));
     say(format!(
         "Jira: {} · {} · {}",
-        jira::sanitize(&issue.key),
-        jira::sanitize(&issue.issue_type),
-        jira::sanitize(&issue.summary)
+        jira::safe_text(&issue.key),
+        jira::safe_text(&issue.issue_type),
+        jira::safe_text(&issue.summary)
     ));
 
     if checkout::branch_local_exists(&repo_path, &branch_name, options.verbose) {
@@ -461,220 +461,6 @@ fn run_hotpatch_create(
         say(format!("Branch ready: {branch_name}"));
     }
     class
-}
-
-fn current_dir() -> Result<PathBuf, &'static str> {
-    std::env::current_dir()
-        .and_then(|path| path.canonicalize())
-        .map_err(|_| "the current folder cannot be read")
-}
-
-fn resolve_target(
-    scope: &str,
-    root: &Path,
-    entries: &[super::catalog::RepoEntry],
-    root_alias: &str,
-    settings: &super::config::Settings,
-) -> Result<(String, PathBuf, Option<super::catalog::RepoEntry>), String> {
-    if selection::is_root_scope(scope, root_alias) {
-        return Ok((root_alias.to_owned(), root.to_path_buf(), None));
-    }
-    let Some(entry) =
-        selection::resolve_single_entry(scope, entries, root, &settings.worktree_root)
-    else {
-        return Err(format!("Submodule not found (or ambiguous): {scope}"));
-    };
-    let label = entry.path.clone();
-    let expected = if entry.path == "." {
-        root.to_path_buf()
-    } else {
-        root.join(&entry.path)
-    };
-    Ok((label, expected, Some(entry)))
-}
-
-fn resolve_current_folder_repo(
-    cwd: &Path,
-    expected: PathBuf,
-    entry: Option<&super::catalog::RepoEntry>,
-) -> PathBuf {
-    let expected = expected.canonicalize().unwrap_or(expected);
-    let Some(current_root) = git_toplevel(cwd) else {
-        return expected;
-    };
-    if current_root == expected || same_repo(&current_root, &expected, entry) {
-        return current_root;
-    }
-    expected
-}
-
-fn git_toplevel(path: &Path) -> Option<PathBuf> {
-    let output = super::gitcmd::worktree_stdout(path, &["rev-parse", "--show-toplevel"])?;
-    let value = output.trim();
-    if value.is_empty() {
-        return None;
-    }
-    Some(
-        Path::new(value)
-            .canonicalize()
-            .unwrap_or_else(|_| PathBuf::from(value)),
-    )
-}
-
-fn git_common_dir(path: &Path) -> Option<PathBuf> {
-    let output = super::gitcmd::worktree_stdout(path, &["rev-parse", "--git-common-dir"])?;
-    let value = output.trim();
-    if value.is_empty() {
-        return None;
-    }
-    let relative = Path::new(value);
-    let resolved = if relative.is_absolute() {
-        relative.to_path_buf()
-    } else {
-        path.join(relative)
-    };
-    Some(resolved.canonicalize().unwrap_or(resolved))
-}
-
-fn same_repo(current: &Path, expected: &Path, entry: Option<&super::catalog::RepoEntry>) -> bool {
-    if let (Some(left), Some(right)) = (git_common_dir(current), git_common_dir(expected))
-        && left == right
-    {
-        return true;
-    }
-    let current_urls = remote_urls(current);
-    if current_urls.is_empty() {
-        return false;
-    }
-    let expected_urls = remote_urls(expected);
-    let entry_url = entry
-        .map(|entry| normalize_git_url(&entry.url))
-        .filter(|value| !value.is_empty());
-    current_urls.iter().any(|url| {
-        expected_urls.contains(url)
-            || entry_url
-                .as_deref()
-                .is_some_and(|configured| configured == url.as_str())
-    })
-}
-
-fn remote_urls(path: &Path) -> std::collections::BTreeSet<String> {
-    let mut urls = std::collections::BTreeSet::new();
-    let Some(output) = super::gitcmd::worktree_stdout(path, &["remote", "-v"]) else {
-        return urls;
-    };
-    for line in output.lines() {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() >= 2 {
-            let normalized = normalize_git_url(parts[1]);
-            if !normalized.is_empty() {
-                urls.insert(normalized);
-            }
-        }
-    }
-    urls
-}
-
-fn normalize_git_url(url: &str) -> String {
-    let mut value = url.trim().to_lowercase();
-    value = value.strip_suffix(".git").unwrap_or(&value).to_owned();
-    if let Some(rest) = value.strip_prefix("git@") {
-        value = rest.replacen(':', "/", 1);
-    } else if let Some(rest) = value.strip_prefix("https://") {
-        value = strip_url_user(rest);
-    } else if let Some(rest) = value.strip_prefix("http://") {
-        value = strip_url_user(rest);
-    }
-    value.trim_matches('/').to_owned()
-}
-
-fn strip_url_user(value: &str) -> String {
-    match value.split_once('@') {
-        Some((_, rest)) => rest.to_owned(),
-        None => value.to_owned(),
-    }
-}
-
-fn infer_branch_scope(
-    root: &Path,
-    entries: &[super::catalog::RepoEntry],
-    root_alias: &str,
-    cwd: &Path,
-) -> Option<String> {
-    if let Some(scope) = super::scope::infer_from_cwd(root, entries, root_alias) {
-        return Some(scope);
-    }
-    let detected = git_toplevel(cwd)?;
-    let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    let mut candidate_entries: Vec<(String, PathBuf)> =
-        vec![(".".to_owned(), canonical_root.clone())];
-    for entry in entries {
-        let path = if entry.path == "." {
-            canonical_root.clone()
-        } else {
-            root.join(&entry.path)
-                .canonicalize()
-                .unwrap_or_else(|_| root.join(&entry.path))
-        };
-        candidate_entries.push((entry.path.clone(), path));
-    }
-    for (path_key, path) in &candidate_entries {
-        if *path == detected {
-            return Some(if path_key == "." {
-                root_alias.to_owned()
-            } else {
-                path_key.clone()
-            });
-        }
-    }
-    if let Some(common) = git_common_dir(&detected) {
-        for (path_key, path) in &candidate_entries {
-            if git_common_dir(path).as_ref() == Some(&common) {
-                return Some(if path_key == "." {
-                    root_alias.to_owned()
-                } else {
-                    path_key.clone()
-                });
-            }
-        }
-    }
-    let current_urls = remote_urls(&detected);
-    if !current_urls.is_empty() {
-        for entry in entries {
-            let configured = normalize_git_url(&entry.url);
-            if !configured.is_empty() && current_urls.contains(&configured) {
-                return Some(if entry.path == "." {
-                    root_alias.to_owned()
-                } else {
-                    entry.path.clone()
-                });
-            }
-        }
-    }
-    let repo_name = detected
-        .file_name()
-        .and_then(OsStr::to_str)
-        .map(str::trim)
-        .map(str::to_lowercase)?;
-    let mut matches = std::collections::BTreeSet::new();
-    for entry in entries {
-        let candidates = [
-            entry.path.to_lowercase(),
-            entry.repo_name().to_lowercase(),
-            Path::new(&entry.path)
-                .file_name()
-                .and_then(OsStr::to_str)
-                .unwrap_or("")
-                .to_lowercase(),
-        ];
-        if candidates.contains(&repo_name) {
-            matches.insert(entry.path.clone());
-        }
-    }
-    if matches.len() == 1 {
-        return matches.into_iter().next();
-    }
-    None
 }
 
 fn check_worktree_owner(

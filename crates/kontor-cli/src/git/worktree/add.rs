@@ -1,25 +1,22 @@
 //! `kontor worktree add <issue> --mod <module>`.
 
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use clap::ArgMatches;
 
 use crate::output::ExitClass;
 
 use super::super::base::{self, FetchFailure};
-use super::super::checkout::process::{self, display_command, error, say};
+use super::super::checkout::process::{self, RunResult, display_command, error, say};
 use super::super::checkout::{self, selection};
 use super::super::{config, jira, name};
+use super::add_cleanup::{
+    Created, claim_target, refuse_existing_record, rollback, target_registered,
+};
 use super::{
-    check_plain_directory, current_dir, module_root, option, parse_issue, refuse_if_existing_path,
+    check_plain_directory, module_root, option, parse_issue, refuse_if_existing_path,
     refuse_superproject, resolve_single_module, verbose, worktrees_root,
 };
-
-struct TargetState {
-    worktrees_existed: bool,
-    parent_existed: bool,
-}
 
 pub(super) fn run(matches: &ArgMatches) -> ExitClass {
     process::install_interrupt_handler();
@@ -30,7 +27,7 @@ pub(super) fn run(matches: &ArgMatches) -> ExitClass {
     let config_dir = option(matches, "config_dir");
     let project_root = option(matches, "project_root");
 
-    let cwd = match current_dir() {
+    let cwd = match super::super::repo::current_dir() {
         Ok(path) => path,
         Err(problem) => {
             error(problem);
@@ -75,11 +72,11 @@ pub(super) fn run(matches: &ArgMatches) -> ExitClass {
     if !(canonical.join(".git").exists()) {
         error(format!(
             "Module {} is not on disk (no Git checkout found); refusing to create a worktree from it.",
-            jira::sanitize(&entry.path)
+            jira::safe_text(&entry.path)
         ));
         return ExitClass::Unexpected;
     }
-    let project_key = match jira::tracker_project_key(&branch_config) {
+    let project_key = match jira::tracker_project_key_for_branch(&branch_config) {
         Ok(key) => key,
         Err(problem) => {
             error(problem);
@@ -89,7 +86,7 @@ pub(super) fn run(matches: &ArgMatches) -> ExitClass {
     let Some((normalized_key, slug)) = parse_issue(&raw_issue, &project_key) else {
         error(format!(
             "Worktree branch blocked by policy: '{}' is not a Jira key (branch_key_missing)",
-            jira::sanitize(&raw_issue)
+            jira::safe_text(&raw_issue)
         ));
         say(format!(
             "Use: kontor worktree add {project_key}-<number> --mod <module>"
@@ -102,10 +99,12 @@ pub(super) fn run(matches: &ArgMatches) -> ExitClass {
 
     let root_worktrees = worktrees_root(&root);
     let target = root_worktrees.join(&slug).join(entry.repo_name());
-    let state = match prepare_target(&root, &target) {
-        Ok(state) => state,
-        Err(class) => return class,
-    };
+    if let Err(class) = prepare_target(&root, &target) {
+        return class;
+    }
+    if let Err(class) = refuse_existing_record(&canonical, &target, verbose) {
+        return class;
+    }
     if branch_config.branch_types.is_none() {
         error("project.branch.types is missing");
         return ExitClass::Local;
@@ -145,9 +144,9 @@ pub(super) fn run(matches: &ArgMatches) -> ExitClass {
     say(format!("Branch name: {branch_name}"));
     say(format!(
         "Jira: {} · {} · {}",
-        jira::sanitize(&issue.key),
-        jira::sanitize(&issue.issue_type),
-        jira::sanitize(&issue.summary)
+        jira::safe_text(&issue.key),
+        jira::safe_text(&issue.issue_type),
+        jira::safe_text(&issue.summary)
     ));
     if branch_exists(&canonical, &branch_name, verbose) {
         error(format!("Failed to create worktree for {}", entry.path));
@@ -176,16 +175,21 @@ pub(super) fn run(matches: &ArgMatches) -> ExitClass {
         return ExitClass::Code(130);
     }
     let target_text = target.to_string_lossy().into_owned();
-    let args = [
-        "worktree",
-        "add",
-        target_text.as_str(),
-        "-b",
+    let branch_args = [
+        "branch",
+        "--no-track",
         branch_name.as_str(),
         source.as_str(),
     ];
+    let add_args = [
+        "worktree",
+        "add",
+        target_text.as_str(),
+        branch_name.as_str(),
+    ];
     if dry_run {
-        say(display_command(&canonical, &args));
+        say(display_command(&canonical, &branch_args));
+        say(display_command(&canonical, &add_args));
         say(format!(
             "Dry run: would create worktree {} ({})",
             target.display(),
@@ -193,7 +197,56 @@ pub(super) fn run(matches: &ArgMatches) -> ExitClass {
         ));
         return ExitClass::Success;
     }
-    let result = process::write_git(&canonical, &args, verbose);
+
+    let mut created = Created::default();
+    let branch_result = process::write_git(&canonical, &branch_args, verbose);
+    created.branch = branch_result.success();
+    if !created.branch {
+        if process::interrupted() {
+            error("Worktree creation interrupted");
+            return ExitClass::Code(130);
+        }
+        return creation_failure(&entry.path, &branch_result);
+    }
+    if process::interrupted() {
+        rollback(
+            &canonical,
+            &target,
+            &root_worktrees,
+            &branch_name,
+            &source,
+            &created,
+            verbose,
+        );
+        error("Worktree creation interrupted");
+        return ExitClass::Code(130);
+    }
+    if let Err(class) = claim_target(&root, &target, &mut created) {
+        rollback(
+            &canonical,
+            &target,
+            &root_worktrees,
+            &branch_name,
+            &source,
+            &created,
+            verbose,
+        );
+        return class;
+    }
+    if process::interrupted() {
+        rollback(
+            &canonical,
+            &target,
+            &root_worktrees,
+            &branch_name,
+            &source,
+            &created,
+            verbose,
+        );
+        error("Worktree creation interrupted");
+        return ExitClass::Code(130);
+    }
+    let result = process::write_git(&canonical, &add_args, verbose);
     let interrupted = process::interrupted();
     let success = result.success() && !interrupted && target.is_dir();
     if success {
@@ -204,20 +257,25 @@ pub(super) fn run(matches: &ArgMatches) -> ExitClass {
         ));
         return ExitClass::Success;
     }
+    created.worktree = result.success() || target_registered(&canonical, &target);
     rollback(
         &canonical,
         &target,
         &root_worktrees,
         &branch_name,
         &source,
-        &state,
+        &created,
         verbose,
     );
     if interrupted || result.interrupted {
         error("Worktree creation interrupted");
         return ExitClass::Code(130);
     }
-    error(format!("Failed to create worktree for {}", entry.path));
+    creation_failure(&entry.path, &result)
+}
+
+fn creation_failure(entry_path: &str, result: &RunResult) -> ExitClass {
+    error(format!("Failed to create worktree for {entry_path}"));
     let detail = result.detail();
     if !detail.is_empty() {
         say(detail);
@@ -236,7 +294,7 @@ fn branch_exists(canonical: &Path, branch: &str, verbose: bool) -> bool {
     .success()
 }
 
-fn prepare_target(root: &Path, target: &Path) -> Result<TargetState, ExitClass> {
+fn prepare_target(root: &Path, target: &Path) -> Result<(), ExitClass> {
     let root_worktrees = worktrees_root(root);
     if !target.starts_with(&root_worktrees) || target == root_worktrees {
         error(format!(
@@ -268,89 +326,5 @@ fn prepare_target(root: &Path, target: &Path) -> Result<TargetState, ExitClass> 
         }
     }
     refuse_if_existing_path(target)?;
-    Ok(TargetState {
-        worktrees_existed,
-        parent_existed,
-    })
-}
-
-fn rollback(
-    canonical: &Path,
-    target: &Path,
-    root_worktrees: &Path,
-    branch: &str,
-    source_sha: &str,
-    state: &TargetState,
-    verbose: bool,
-) {
-    let target_text = target.to_string_lossy().into_owned();
-    let listed =
-        super::super::gitcmd::worktree_stdout(canonical, &["worktree", "list", "--porcelain"])
-            .unwrap_or_default();
-    let registered = listed.lines().any(|line| {
-        line.strip_prefix("worktree ")
-            .is_some_and(|value| Path::new(value.trim()) == target)
-    });
-    let admin_dir = registered
-        .then(|| created_worktree_admin(canonical, target))
-        .flatten();
-    if registered {
-        let _ = process::write_git(
-            canonical,
-            &["worktree", "remove", target_text.as_str()],
-            verbose,
-        );
-    }
-    if let Ok(meta) = fs::symlink_metadata(target)
-        && !meta.file_type().is_symlink()
-    {
-        if meta.is_dir() {
-            let _ = fs::remove_dir_all(target);
-        } else {
-            let _ = fs::remove_file(target);
-        }
-    }
-    if let Some(admin) = admin_dir
-        && admin.is_dir()
-    {
-        let _ = fs::remove_dir_all(admin);
-    }
-    let branch_ref = format!("refs/heads/{branch}");
-    if let Some(oid) = super::super::gitcmd::worktree_stdout(
-        canonical,
-        &["rev-parse", "--verify", branch_ref.as_str()],
-    )
-    .map(|value| value.trim().to_owned())
-        && oid == source_sha
-    {
-        let _ = process::write_git(
-            canonical,
-            &["update-ref", "-d", branch_ref.as_str(), source_sha],
-            verbose,
-        );
-    }
-    if !state.parent_existed
-        && let Some(parent) = target.parent()
-        && fs::symlink_metadata(parent)
-            .is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
-    {
-        let _ = fs::remove_dir(parent);
-    }
-    if !state.worktrees_existed
-        && fs::symlink_metadata(root_worktrees)
-            .is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
-    {
-        let _ = fs::remove_dir(root_worktrees);
-    }
-}
-
-fn created_worktree_admin(canonical: &Path, target: &Path) -> Option<PathBuf> {
-    let common =
-        super::super::gitcmd::worktree_stdout(canonical, &["rev-parse", "--git-common-dir"])?;
-    let common = super::super::gitcmd::resolve_git_path(canonical, &common);
-    let admin =
-        super::super::gitcmd::worktree_stdout(target, &["rev-parse", "--absolute-git-dir"])?;
-    let admin = PathBuf::from(admin.trim()).canonicalize().ok()?;
-    let allowed = common.canonicalize().ok()?.join("worktrees");
-    (admin.starts_with(&allowed) && admin != allowed).then_some(admin)
+    Ok(())
 }

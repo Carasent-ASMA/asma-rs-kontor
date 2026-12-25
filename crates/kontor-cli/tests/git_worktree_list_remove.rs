@@ -377,3 +377,41 @@ fn remove_accepts_existing_free_form_worktree_slug() {
         "remove must keep the free-form worktree branch"
     );
 }
+
+#[test]
+fn remove_sees_untracked_files_when_status_config_hides_them() {
+    let fixture = Fixture::new(&["shared/one"]);
+    let module = fixture.module("shared/one");
+    let target = worktree_path(&fixture, "exm-450", "one");
+    fs::create_dir_all(target.parent().unwrap()).unwrap();
+    git(
+        &module,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            target.to_str().unwrap(),
+            "-b",
+            "case/hidden",
+            "HEAD",
+        ],
+    );
+    git(&module, &["config", "status.showUntrackedFiles", "no"]);
+    fs::write(target.join("new.txt"), "new\n").unwrap();
+    assert_eq!(
+        git(&target, &["status", "--porcelain"]),
+        "",
+        "configuration should hide the untracked file from plain git status"
+    );
+
+    let output = wt(
+        &fixture,
+        &module,
+        &["remove", "EXM-450", "--mod", "shared/one", "--force"],
+    );
+    let text = combined(&output);
+    assert_ne!(output.status.code(), Some(0), "{text}");
+    assert!(text.contains("modified or untracked"), "{text}");
+    assert_eq!(fs::read_to_string(target.join("new.txt")).unwrap(), "new\n");
+    assert!(target.is_dir());
+}

@@ -65,7 +65,7 @@ pub(super) fn run_remove(matches: &ArgMatches) -> ExitClass {
     if !(canonical.join(".git").exists()) {
         error(format!(
             "Module {} is not on disk (no Git checkout found); cannot remove a worktree of it.",
-            super::jira::sanitize(&entry.path)
+            super::jira::safe_text(&entry.path)
         ));
         return ExitClass::Unexpected;
     }
@@ -79,7 +79,7 @@ pub(super) fn run_remove(matches: &ArgMatches) -> ExitClass {
     let Some(slug) = parse_removal_slug(&raw_issue, &project_key) else {
         error(format!(
             "Refusing to remove worktree: '{}' is not a Jira key or worktree slug (project {project_key})",
-            super::jira::sanitize(&raw_issue)
+            super::jira::safe_text(&raw_issue)
         ));
         return ExitClass::Unexpected;
     };
@@ -141,7 +141,7 @@ pub(super) fn run_remove(matches: &ArgMatches) -> ExitClass {
     if let Some(reason) = &record.locked {
         let suffix = reason
             .as_deref()
-            .map(|value| format!(" (lock reason: {})", super::jira::sanitize(value)))
+            .map(|value| format!(" (lock reason: {})", super::jira::safe_text(value)))
             .unwrap_or_default();
         error(format!(
             "Refusing to remove {}: worktree is locked{}",
@@ -369,7 +369,11 @@ fn worktree_removal_blocker(target: &Path, verbose: bool) -> Result<(), (String,
             128,
         ));
     }
-    let status = process::read_git(target, &["status", "--porcelain"], verbose);
+    let status = process::read_git(
+        target,
+        &["status", "--porcelain", "--untracked-files=all"],
+        verbose,
+    );
     if !status.success() {
         return Err((
             format!(

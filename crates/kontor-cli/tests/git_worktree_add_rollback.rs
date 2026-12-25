@@ -264,3 +264,85 @@ fn add_interrupt_during_worktree_creation_rolls_back_folder_and_branch() {
     assert_eq!(refs_snapshot(&module), before.5);
     assert_eq!(git(&module, &["worktree", "list", "--porcelain"]), before.6);
 }
+
+#[test]
+fn add_refuses_old_worktree_record_without_touching_it() {
+    let server = server_with_101();
+    let fixture = layout_fixture(ModuleLayout::InFolder, &["shared/25"], &server.url);
+    let module = fixture.module("shared/25");
+    let target = fixture.root.join(".worktrees/exm-101/25");
+    fs::create_dir_all(target.parent().unwrap()).unwrap();
+    git(
+        &module,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            target.to_str().unwrap(),
+            "-b",
+            "case/old",
+            "HEAD",
+        ],
+    );
+    let old_head = head(&target);
+    let recorded_target = target.canonicalize().unwrap();
+    fs::remove_dir_all(&target).unwrap();
+    let before_list = git(&module, &["worktree", "list", "--porcelain"]);
+    let before_refs = refs_snapshot(&module);
+    let marker = fixture.temp.path().join("fetch-marker");
+    let wrapper = install_wrapper(
+        &fixture,
+        r#"
+if cmd == "fetch":
+    open(os.environ["KONTOR_TEST_MARK"], "w").write("fetch")
+"#,
+    );
+    let mut command = fixture.command(&module);
+    fixture.with_jira(&mut command, &server.url);
+    let output = command
+        .env("PATH", path_with_wrapper(&wrapper))
+        .env("KONTOR_TEST_MARK", &marker)
+        .arg("worktree")
+        .args(["add", "EXM-101", "--mod", "shared/25"])
+        .arg("--config-dir")
+        .arg(&fixture.config)
+        .arg("--project-root")
+        .arg(&fixture.root)
+        .output()
+        .unwrap();
+    let text = combined(&output);
+    assert_ne!(output.status.code(), Some(0), "{text}");
+    assert!(text.contains(&target.display().to_string()), "{text}");
+    assert!(text.contains("case/old"), "{text}");
+    assert!(text.contains("old record"), "{text}");
+    assert!(text.contains(&old_head[..12]), "{text}");
+    assert!(!marker.exists(), "old record refusal fetched: {text}");
+    assert_eq!(
+        git(&module, &["worktree", "list", "--porcelain"]),
+        before_list,
+        "old record changed"
+    );
+    assert_eq!(refs_snapshot(&module), before_refs, "refs changed");
+    assert!(!target.exists(), "target folder created");
+    assert!(
+        !git_try(
+            &module,
+            &[
+                "show-ref",
+                "--verify",
+                "--quiet",
+                "refs/heads/fix/EXM-101-fix-the-login-crash"
+            ]
+        )
+        .status
+        .success(),
+        "new branch created"
+    );
+    assert_eq!(
+        git(&module, &["worktree", "list", "--porcelain",])
+            .matches(&format!("worktree {}", recorded_target.display()))
+            .count(),
+        1,
+        "old record was not left alone"
+    );
+}

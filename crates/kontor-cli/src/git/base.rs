@@ -137,3 +137,14 @@ fn redact_url_credentials(text: &str) -> String {
     result.push_str(rest);
     result
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timeout_detail_is_preserved_in_fetch_error() {
+        let detail = bounded_fetch_error("network command timed out after 100 ms");
+        assert!(detail.contains("timed out after 100 ms"), "{detail}");
+    }
+}

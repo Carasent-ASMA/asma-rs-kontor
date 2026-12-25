@@ -9,19 +9,22 @@
 //!
 //! Hand-written command groups live beside the generated commands in the same
 //! clap tree when a human-facing command has no tool, route, realm or credential.
-//! `git`, `worktree` and `fleet` are declared and dispatched locally without a
+//! `git`, `jira`, `worktree` and `fleet` are declared and dispatched locally without a
 //! second command or completion list.
 //!
 //! The process holds exactly one credential tier, defaulting to `observer`: a
 //! command that mutates has to be asked for with `--tier operator` or
 //! `--tier admin`, so a careless invocation reads rather than writes.
 
+mod async_run;
 mod commands;
 mod fleet;
 mod git;
+mod jira;
 mod local;
 mod output;
 mod selection;
+mod surface;
 
 pub(crate) const KONTOR_COMPLETE: &str = "KONTOR_COMPLETE";
 
@@ -36,6 +39,7 @@ fn main() -> std::process::ExitCode {
     // another program's COMPLETE variable cannot replace a normal command.
     if std::env::var_os(KONTOR_COMPLETE).is_some() {
         git::capture_completion_context();
+        jira::capture_completion_context();
     }
     CompleteEnv::with_factory(commands::build)
         .var(KONTOR_COMPLETE)
@@ -57,7 +61,9 @@ fn main() -> std::process::ExitCode {
 /// Parse, connect, dispatch one tool and print exactly one document.
 async fn run() -> ExitClass {
     let matches = commands::build().get_matches();
-    if let Some((group @ ("fleet" | "git" | "worktree"), group_matches)) = matches.subcommand() {
+    if let Some((group @ ("fleet" | "git" | "jira" | "worktree"), group_matches)) =
+        matches.subcommand()
+    {
         if matches.get_one::<String>("base_url").is_some() {
             output::note("a local command calls no daemon, so it takes no --base-url");
             return ExitClass::Local;
@@ -70,6 +76,7 @@ async fn run() -> ExitClass {
                 ExitClass::Local
             }
             "fleet" => fleet::run(group_matches),
+            "jira" => jira::run(group_matches),
             "worktree" => git::run_worktree(group_matches),
             _ => git::run(group_matches),
         };

@@ -6,6 +6,7 @@
 //! `super`.
 
 mod add;
+mod add_cleanup;
 mod completion;
 mod list;
 mod remove;
@@ -63,22 +64,18 @@ pub(super) struct Workspace {
     pub entries: Vec<RepoEntry>,
 }
 
-pub(super) fn current_dir() -> Result<PathBuf, String> {
-    std::env::current_dir()
-        .and_then(|path| path.canonicalize())
-        .map_err(|_| "the current folder cannot be read".to_owned())
-}
-
 pub(super) fn load_settings(
     config_dir: Option<&str>,
     project_root: Option<&str>,
 ) -> Result<(Settings, PathBuf, String), String> {
-    current_dir().and_then(|cwd| {
-        let settings = config::load(config_dir)?;
-        let root = resolve_workspace_root(&cwd, project_root, &settings.repository_catalog)?;
-        let root_alias = selection::root_alias(&root, &settings);
-        Ok((settings, root, root_alias))
-    })
+    super::repo::current_dir()
+        .map_err(str::to_owned)
+        .and_then(|cwd| {
+            let settings = config::load(config_dir)?;
+            let root = resolve_workspace_root(&cwd, project_root, &settings.repository_catalog)?;
+            let root_alias = selection::root_alias(&root, &settings);
+            Ok((settings, root, root_alias))
+        })
 }
 
 pub(super) fn load_workspace(
@@ -109,7 +106,7 @@ pub(super) fn refuse_superproject(raw_mod: &str, root_alias: &str) -> Result<(),
     error(format!(
         "Refusing the {} superproject as --mod ({}). A linked superproject worktree gets its own submodule object store, which hides commits from the canonical clone. Pass a module path from modules.yml, e.g. --mod <module>.",
         root_alias,
-        jira::sanitize(token)
+        jira::safe_text(token)
     ));
     Err(ExitClass::Unexpected)
 }
@@ -126,7 +123,7 @@ pub(super) fn validate_module_token(raw: &str) -> Result<String, ExitClass> {
             .split('/')
             .any(|part| part.is_empty() || matches!(part, "." | ".."));
     if bad {
-        error(format!("Invalid --mod value: '{}'", jira::sanitize(token)));
+        error(format!("Invalid --mod value: '{}'", jira::safe_text(token)));
         return Err(ExitClass::Unexpected);
     }
     Ok(token.to_owned())
@@ -155,7 +152,7 @@ pub(super) fn module_root(entry: &RepoEntry, root: &Path) -> Result<PathBuf, Exi
     if entry.path == "." || !safe_module_path(&entry.path) || !safe_repo_name(entry.repo_name()) {
         error(format!(
             "Unsafe module path in catalog: {}",
-            jira::sanitize(&entry.path)
+            jira::safe_text(&entry.path)
         ));
         return Err(ExitClass::Unexpected);
     }
@@ -164,7 +161,7 @@ pub(super) fn module_root(entry: &RepoEntry, root: &Path) -> Result<PathBuf, Exi
         let real = module_path.canonicalize().map_err(|_| {
             error(format!(
                 "Module {} cannot be read from disk",
-                jira::sanitize(&entry.path)
+                jira::safe_text(&entry.path)
             ));
             ExitClass::Unexpected
         })?;
@@ -172,7 +169,7 @@ pub(super) fn module_root(entry: &RepoEntry, root: &Path) -> Result<PathBuf, Exi
         if real == root_real || !real.starts_with(&root_real) {
             error(format!(
                 "Refusing module {} outside the workspace root",
-                jira::sanitize(&entry.path)
+                jira::safe_text(&entry.path)
             ));
             return Err(ExitClass::Unexpected);
         }
@@ -188,13 +185,13 @@ pub(super) fn resolve_single_module(
     let token = validate_module_token(raw_mod)?;
     let selected = super::scope::resolve(&token, entries);
     if selected.is_empty() {
-        error(format!("Scope not found: {}", jira::sanitize(&token)));
+        error(format!("Scope not found: {}", jira::safe_text(&token)));
         return Err(ExitClass::Unexpected);
     }
     if selected.len() != 1 {
         error(format!(
             "--mod must name exactly one module; {} selects {}. Pass a single catalog path, e.g. --mod <module>.",
-            jira::sanitize(&token),
+            jira::safe_text(&token),
             selected.len()
         ));
         return Err(ExitClass::Unexpected);
@@ -217,7 +214,7 @@ pub(super) fn resolve_list_entries(
     let token = validate_module_token(token)?;
     let selected = super::scope::resolve(&token, entries);
     if selected.is_empty() {
-        error(format!("Scope not found: {}", jira::sanitize(&token)));
+        error(format!("Scope not found: {}", jira::safe_text(&token)));
         return Err(ExitClass::Unexpected);
     }
     Ok(selected)

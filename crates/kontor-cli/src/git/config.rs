@@ -11,13 +11,13 @@ use std::path::Path;
 use kontor_core::branch::{BranchType, ProjectBranchRules};
 use serde_yaml_ng::Value as Yaml;
 
-const ENTRY: &str = "orchestration/orchestration.yml";
+use crate::jira::config::{read_project, tracker_settings};
 
 #[derive(Debug, Clone)]
 pub(crate) struct Settings {
     /// Workspace-root-relative repository list file.
     pub repository_catalog: String,
-    /// Configured project key from `project.key` when present.
+    /// Confirmed tracker project key from `project.key` when present.
     pub project_key: Option<String>,
     /// Display/scope alias derived from `project.resource_roots.modules` when set.
     pub root_alias: Option<String>,
@@ -56,35 +56,6 @@ pub(crate) fn load_branch(config_dir: Option<&str>) -> Result<(Settings, BranchS
     Ok((settings, branch))
 }
 
-fn read_project(config_dir: Option<&str>) -> Result<serde_yaml_ng::Mapping, String> {
-    let root = crate::selection::selected_config_dir(config_dir.map(Path::new))
-        .map_err(str::to_owned)?
-        .ok_or_else(|| {
-            "config folder selection missing: pass --config-dir or set KONTOR_CONFIG_DIR".to_owned()
-        })?;
-    let entry = root.join(ENTRY).canonicalize().map_err(|_| {
-        "selected config folder has no readable orchestration/orchestration.yml".to_owned()
-    })?;
-    if !entry.starts_with(&root) || !entry.is_file() {
-        return Err(
-            "orchestration/orchestration.yml must be a file inside the selected config folder"
-                .to_owned(),
-        );
-    }
-    let text = std::fs::read_to_string(&entry)
-        .map_err(|_| "orchestration/orchestration.yml cannot be read".to_owned())?;
-    let value: Yaml = serde_yaml_ng::from_str(&text)
-        .map_err(|_| "invalid orchestration configuration YAML".to_owned())?;
-    if value["schema_version"].as_u64() != Some(1) {
-        return Err("unsupported orchestration schema_version".to_owned());
-    }
-    value
-        .get("project")
-        .and_then(Yaml::as_mapping)
-        .cloned()
-        .ok_or_else(|| "orchestration.yml project must be a mapping".to_owned())
-}
-
 fn base_settings(project: &serde_yaml_ng::Mapping) -> Result<Settings, String> {
     let repository_catalog = match project.get("repository_catalog") {
         None | Some(Yaml::Null) => {
@@ -96,6 +67,13 @@ fn base_settings(project: &serde_yaml_ng::Mapping) -> Result<Settings, String> {
             .ok_or_else(|| "invalid project.repository_catalog".to_owned())?
             .to_owned(),
     };
+
+    let project_key = project
+        .get("key")
+        .and_then(Yaml::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
 
     let base_branch = match project.get("forge") {
         None | Some(Yaml::Null) => None,
@@ -115,7 +93,6 @@ fn base_settings(project: &serde_yaml_ng::Mapping) -> Result<Settings, String> {
             }
         }
     };
-
     let root_alias = match project.get("resource_roots") {
         None | Some(Yaml::Null) => None,
         Some(roots) => {
@@ -155,13 +132,6 @@ fn base_settings(project: &serde_yaml_ng::Mapping) -> Result<Settings, String> {
     };
     let worktree_root = kontor_core::placement::managed_root(layout).map_err(str::to_owned)?;
 
-    let project_key = project
-        .get("key")
-        .and_then(Yaml::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(ToOwned::to_owned);
-
     Ok(Settings {
         repository_catalog,
         project_key,
@@ -172,27 +142,9 @@ fn base_settings(project: &serde_yaml_ng::Mapping) -> Result<Settings, String> {
 }
 
 fn branch_settings(project: &serde_yaml_ng::Mapping) -> Result<BranchSettings, String> {
-    let (tracker_site, tracker_project_key) = match project.get("tracker") {
-        None | Some(Yaml::Null) => (None, None),
-        Some(tracker) => {
-            let tracker = tracker
-                .as_mapping()
-                .ok_or_else(|| "invalid project.tracker".to_owned())?;
-            let site = tracker
-                .get("site")
-                .and_then(Yaml::as_str)
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_owned);
-            let project_key = tracker
-                .get("project_key")
-                .and_then(Yaml::as_str)
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_owned);
-            (site, project_key)
-        }
-    };
+    let tracker = tracker_settings(project)?;
+    let tracker_site = tracker.site;
+    let tracker_project_key = tracker.project_key;
     let project_key = project
         .get("key")
         .and_then(Yaml::as_str)
