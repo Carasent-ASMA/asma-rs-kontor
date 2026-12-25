@@ -609,6 +609,7 @@ pub struct JiraState {
     pub apply_delay: Arc<Mutex<Option<Duration>>>,
     pub apply_changes: Arc<Mutex<bool>>,
     pub apply_status: Arc<Mutex<Option<u16>>>,
+    pub apply_status_after_change: Arc<Mutex<Option<u16>>>,
 }
 
 pub struct JiraServer {
@@ -636,6 +637,7 @@ impl JiraServer {
             apply_delay: Arc::new(Mutex::new(None)),
             apply_changes: Arc::new(Mutex::new(true)),
             apply_status: Arc::new(Mutex::new(None)),
+            apply_status_after_change: Arc::new(Mutex::new(None)),
         };
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -713,6 +715,10 @@ impl JiraServer {
 
     pub fn set_post_status(&self, status: u16) {
         *self.state.apply_status.lock().unwrap() = Some(status);
+    }
+
+    pub fn set_post_status_after_change(&self, status: u16) {
+        *self.state.apply_status_after_change.lock().unwrap() = Some(status);
     }
 
     pub fn changes(&self) -> Vec<RecordedRequest> {
@@ -1051,6 +1057,17 @@ async fn handle_apply_transition(
         }) {
             issue["fields"]["status"] = transition["to"].clone();
         }
+    }
+    if let Some(status) = *state.apply_status_after_change.lock().unwrap()
+        && let Ok(code) = StatusCode::from_u16(status)
+    {
+        return (
+            code,
+            Json(json!({"errorMessages": [
+                format!("forced post after change {}", headers.get("authorization").and_then(|value| value.to_str().ok()).unwrap_or(""))
+            ]})),
+        )
+            .into_response();
     }
     let apply_delay = *state.apply_delay.lock().unwrap();
     if let Some(delay) = apply_delay {

@@ -4,6 +4,9 @@
 /// Parse Jira's timestamp into microseconds since the epoch. `None` is an
 /// invalid value, `Some(None)` a valid timestamp without a timezone.
 pub(crate) fn parse_jira_datetime(raw: &str) -> Option<Option<i64>> {
+    if !raw.is_ascii() {
+        return None;
+    }
     let mut text = raw.trim().to_owned();
     if text.ends_with('Z') || text.ends_with('z') {
         text.pop();
@@ -167,6 +170,7 @@ mod tests {
             "a date without a timezone is parsed but naive"
         );
         assert_eq!(parse_jira_datetime("ZZZ"), None);
+        assert_eq!(parse_jira_datetime("２０26-10-25T10:30:00Z"), None);
         assert_eq!(parse_jira_datetime("2026-10-25 garbage"), None);
         assert!(
             parse_jira_datetime("2026-10-25T10:30:00Z")

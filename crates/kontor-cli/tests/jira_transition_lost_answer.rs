@@ -5,15 +5,15 @@ mod support;
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use serde_json::json;
+use serde_json::{Value, json};
 use support::*;
 
-fn transition(id: &str, name: &str, to_status: &str) -> serde_json::Value {
+fn transition(id: &str, name: &str, to_status: &str) -> Value {
     json!({
         "id": id,
         "name": name,
@@ -174,6 +174,97 @@ fn run_against_raw(fixture: &Fixture, module: &Path, url: &str, args: &[&str]) -
     command.arg(&fixture.config);
     command.args(args);
     command.output().unwrap()
+}
+
+fn open_issue() -> Value {
+    let mut issue = jira_issue(
+        500,
+        "EXM-31",
+        "Bug",
+        "Transition me",
+        "2026-01-01T00:00:00.000Z",
+        &[],
+    );
+    issue["fields"]["status"] = json!({
+        "name": "Open",
+        "statusCategory": {"key": "new", "name": "To Do"}
+    });
+    issue
+}
+
+fn fixture_for(server: &JiraServer) -> (Fixture, PathBuf) {
+    let fixture = Fixture::new_with_site(&["shared/one"], Some(&server.url));
+    let module = fixture.module("shared/one");
+    (fixture, module)
+}
+
+fn run_transition(fixture: &Fixture, module: &Path, server: &JiraServer, args: &[&str]) -> Output {
+    let mut command = fixture.command(module);
+    fixture.with_jira(&mut command, &server.url);
+    command.arg("jira").arg("transition");
+    command.arg("--config-dir").arg(&fixture.config);
+    command.args(args);
+    command.output().unwrap()
+}
+
+#[test]
+fn transition_server_error_without_change_reads_status_and_reports_unknown() {
+    let server = JiraServer::start(vec![open_issue()]);
+    server.set_transitions("EXM-31", vec![transition("31", "Start", "In Progress")]);
+    server.set_post_status(500);
+    let (fixture, module) = fixture_for(&server);
+    let output = run_transition(&fixture, &module, &server, &["EXM-31", "--to", "Start"]);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let combined = combined(&output);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        stderr
+            .contains("Jira transition answer was lost; the issue status is Open, not In Progress"),
+        "{stderr}"
+    );
+    assert!(stdout.contains("result is unknown"), "{stdout}");
+    assert!(
+        stdout.contains("kontor jira search --query EXM-31"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("Jira issue transitioned"));
+    assert!(!combined.contains(JIRA_EMAIL), "{combined:?}");
+    assert!(!combined.contains(JIRA_TOKEN), "{combined:?}");
+    assert_eq!(server.changes().len(), 1);
+    assert_eq!(server.requests().len(), 3);
+    assert!(
+        server.requests()[2]
+            .path
+            .ends_with("/rest/api/3/issue/EXM-31")
+    );
+    assert!(server.requests()[2].query.contains("fields=status"));
+}
+
+#[test]
+fn transition_gateway_error_after_change_reads_status_and_reports_success() {
+    let server = JiraServer::start(vec![open_issue()]);
+    server.set_transitions("EXM-31", vec![transition("31", "Start", "In Progress")]);
+    server.set_post_status_after_change(502);
+    let (fixture, module) = fixture_for(&server);
+    let output = run_transition(&fixture, &module, &server, &["EXM-31", "--to", "Start"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(output.stderr.is_empty(), "{:?}", output.stderr);
+    let combined = combined(&output);
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "ℹ Jira issue transitioned: EXM-31 -> In Progress (Start)\n"
+    );
+    assert!(!combined.contains(JIRA_EMAIL), "{combined:?}");
+    assert!(!combined.contains(JIRA_TOKEN), "{combined:?}");
+    assert_eq!(server.changes().len(), 1);
+    assert_eq!(server.requests().len(), 3);
+    assert!(
+        server.requests()[2]
+            .path
+            .ends_with("/rest/api/3/issue/EXM-31")
+    );
+    assert!(server.requests()[2].query.contains("fields=status"));
 }
 
 #[test]

@@ -264,13 +264,13 @@ fn transition_never_claims_success_when_readback_disagrees() {
 fn transition_http_failure_is_safe_and_posts_once() {
     let server = JiraServer::start(vec![open_issue()]);
     server.set_transitions("EXM-31", vec![transition("31", "Start", "In Progress")]);
-    server.set_post_status(500);
+    server.set_post_status(400);
     let (fixture, module) = fixture_for(&server);
     let output = run_transition(&fixture, &module, &server, &["EXM-31", "--to", "Start"]);
     assert_eq!(output.status.code(), Some(1));
     let combined = combined(&output);
     assert!(
-        combined.contains("Jira transition failed: http 500"),
+        combined.contains("Jira transition failed: http 400"),
         "{combined:?}"
     );
     assert!(!combined.contains(JIRA_EMAIL), "{combined:?}");

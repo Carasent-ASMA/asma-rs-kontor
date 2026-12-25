@@ -127,7 +127,7 @@ pub(crate) fn run(options: TransitionOptions) -> ExitClass {
             if matches!(
                 failure.failure,
                 JiraReadFailure::Timeout | JiraReadFailure::Transport
-            ) =>
+            ) || failure.status.is_some_and(|status| status >= 500) =>
         {
             readback_after_lost_answer(&client, &key, &selected)
         }
