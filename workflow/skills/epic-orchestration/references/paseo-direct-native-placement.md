@@ -103,9 +103,16 @@ to every handoff, takeover brief or prompt. For the naming source:
 ### Provisional seat naming
 
 While an epic runs outside `kontord`, a seat's session title is
-`<role code or slot label> • <tracker key> • <short description>`, with the same
-separator.
+`<role code or slot label> • <key> • <topic>`, with the same separator
+(amendment 2026-12-25, decided by the platform owner).
 
+- One chat has one key: the epic's key, or the ticket's key when the ticket
+  has no epic.
+- A lead chat is named `LSA • ADHOC • <topic>` until real work starts. Kontor
+  then sets the key in the visible name and in the label `jira.issue`.
+  `title.auto` keeps the `ADHOC` title.
+- Several lead chats may show the same key with different topics. The `epic`
+  label says who leads, not the name.
 - TSW delivery seat: the confirmed task key and a short task summary.
 - ECP leadership seat: the confirmed epic key and a short epic description.
 - Advisor seat: the ASW's own scope key and topic.

@@ -521,8 +521,8 @@ describe("set_chat_key tool", () => {
     expect(result).toEqual({ text: "Chat key set to EXM-12." });
     expect(execute).toHaveBeenCalledTimes(1);
     expect(execute.mock.calls[0]?.[0]).toBe("/opt/asma");
-    expect(execute.mock.calls[0]?.[1]).toEqual(["session", "key", "EXM-12"]);
-    expect(execute.mock.calls[0]?.[2]).toMatchObject({ timeout: 15_000, maxBuffer: 64 * 1024, encoding: "utf8" });
+    expect(execute.mock.calls[0]?.[1]).toEqual(["session", "key", "--", "EXM-12"]);
+    expect(execute.mock.calls[0]?.[2]).toMatchObject({ timeout: 60_000, maxBuffer: 64 * 1024, encoding: "utf8" });
     expect(execute.mock.calls[0]?.[2]?.env.PASEO_AGENT_ID).toBe(id);
   });
 
@@ -531,14 +531,24 @@ describe("set_chat_key tool", () => {
     const s = await setup(undefined, "codex", { execute, command: async () => "/opt/asma" });
     await s.setKey({ key: "EXM-12" });
     await s.setKey({ key: "EXM-12", correct: true });
-    expect(execute.mock.calls[0]?.[1]).toEqual(["session", "key", "EXM-12"]);
-    expect(execute.mock.calls[1]?.[1]).toEqual(["session", "key", "EXM-12", "--correct"]);
+    expect(execute.mock.calls[0]?.[1]).toEqual(["session", "key", "--", "EXM-12"]);
+    expect(execute.mock.calls[1]?.[1]).toEqual(["session", "key", "--correct", "--", "EXM-12"]);
+  });
+
+  it("returns the last stdout line after a notice in front", async () => {
+    const execute = vi.fn(async () => ({
+      stdout: "asma: using selected config\n\nChat key set to EXM-12.\n",
+      stderr: "",
+    }));
+    const s = await setup(undefined, "codex", { execute, command: async () => "/opt/asma" });
+    const result = await s.setKey({ key: "EXM-12" });
+    expect(result).toEqual({ text: "Chat key set to EXM-12." });
   });
 
   it("returns the command's own refusal line as text", async () => {
     const line = "kontor: Jira issue EXM-12 is closed; the chat key was not changed.";
     const execute = vi.fn(async () => {
-      throw Object.assign(new Error("Command failed"), { code: 1, killed: false, stdout: "", stderr: line + "\n" });
+      throw Object.assign(new Error("Command failed"), { code: 1, killed: false, stdout: "", stderr: "asma: notice\n" + line + "\n" });
     });
     const s = await setup(undefined, "codex", { execute, command: async () => "/opt/asma" });
     const result = await s.setKey({ key: "EXM-12" });

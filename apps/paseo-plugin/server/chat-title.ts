@@ -16,7 +16,7 @@ import type { CreateRecord, createSessionCreateService } from "./session-create"
 
 const JIRA_ISSUE_LABEL = "jira.issue";
 const ADHOC_PREFIX = "LSA • ADHOC • ";
-const SESSION_KEY_TIMEOUT = 15_000;
+const SESSION_KEY_TIMEOUT = 60_000;
 const SESSION_KEY_MAX_BYTES = 64 * 1024;
 
 const naming = [
@@ -47,10 +47,10 @@ const executeSessionKey: SessionKeyExecute = (file, args, options) => new Promis
   });
 });
 
-function firstLine(...values: unknown[]): string {
+function lastLine(...values: unknown[]): string {
   for (const value of values) {
     if (typeof value !== "string") continue;
-    const line = value.split(/\r?\n/).map(part => part.trim()).find(Boolean);
+    const line = value.split(/\r?\n/).map(part => part.trim()).filter(Boolean).pop();
     if (line) return line;
   }
   return "";
@@ -67,7 +67,7 @@ function commandFailure(error: unknown): { text: string; isError: boolean } {
       || /timed?\s*out/i.test(String(detail.message ?? ""))) {
       return { text: "The chat key command timed out.", isError: true };
     }
-    const own = firstLine(detail.stdout, detail.stderr);
+    const own = lastLine(detail.stdout, detail.stderr);
     if (own) return { text: own, isError: false };
     if (detail.code === "ENOENT") return { text: "The ASMA CLI could not be started.", isError: true };
     if (typeof detail.message === "string" && detail.message) return { text: detail.message, isError: true };
@@ -88,13 +88,13 @@ export async function runSetChatKey(
     let file: string;
     try { file = await command(); }
     catch (error) { return { text: errorText(error), isError: true }; }
-    const args = ["session", "key", input.key, ...(input.correct ? ["--correct"] : [])];
+    const args = ["session", "key", ...(input.correct ? ["--correct"] : []), "--", input.key];
     try {
       const { stdout, stderr } = await execute(file, args, {
         timeout: SESSION_KEY_TIMEOUT, maxBuffer: SESSION_KEY_MAX_BYTES, encoding: "utf8",
         env: asmaEnvironment(file, process.env, { PASEO_AGENT_ID: agentId }),
       });
-      const line = firstLine(stdout, stderr);
+      const line = lastLine(stdout, stderr);
       return line ? { text: line } : { text: "The chat key command printed no result.", isError: true };
     } catch (error) {
       const failed = commandFailure(error);
