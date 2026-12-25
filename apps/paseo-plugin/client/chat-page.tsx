@@ -64,7 +64,7 @@ export function ChatPage({ theme: { colors }, host, params, navigation }: Plugin
   const AgentChat = agentChat();
   if (!top) return <View style={{ flex: 1, backgroundColor: colors.surface0 }} />;
   return <View testID="kontor-chat-page" style={{ flex: 1, minHeight: 0, backgroundColor: colors.surface0 }}>
-    {agentId && AgentChat ? <AgentChat key={`${hostId}:${agentId}`} agentId={agentId} hostId={hostId} />
+    {agentId && AgentChat ? <AgentChat agentId={agentId} hostId={hostId} />
       : <View style={{ padding: 12, paddingRight: 64 }}><Copy colors={colors}>{agentId ? "This Paseo app cannot show a chat here. Open it in the workspace." : "Choose a chat in the Kontor sidebar."}</Copy></View>}
     {/* Over the chat instead of in a row of its own: the page exists to give that height back. */}
     {agentId && navigation ? <View style={{ position: "absolute", top: 8, right: 16, borderRadius: 7, backgroundColor: colors.surface0 }}>
