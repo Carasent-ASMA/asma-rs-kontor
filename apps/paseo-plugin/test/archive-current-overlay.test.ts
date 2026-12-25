@@ -5,7 +5,7 @@ import { QUICK_FILTER_MEANINGS } from "../client/mobile-quick-filter-options";
 import { sessionEntry } from "./session-fixtures";
 describe("Current overlay and the Recent default", () => {
   beforeEach(() => clearSessionViews({ work: "all", status: "current" }));
-  it("shows one plain list by default and keeps Current and All in the native tree with Tree view; Clear widens Current to All", () => {
+  it("shows one plain list by default and keeps Current and All in the native tree with Grouped view; Clear widens Current to All", () => {
     const view=readSessionView("current-overlay"), tree={...view,layout:"grouped" as const};
     for(const status of ["current","all"] as const){expect(isResultMode({...view,status})).toBe(true);expect(isResultMode({...tree,status})).toBe(false);expect(sessionFilterCount({...view,status})).toBe(status === "current" ? 1 : 0);}
     const result={...tree,status:"attention" as const};expect(isResultMode(result)).toBe(false);expect(clearSessionFilterPatch(result).status).toBe("all");

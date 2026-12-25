@@ -1214,7 +1214,7 @@ describe("Start or switch sheet", () => {
     });
   });
 
-  it("lists every state plainly until Tree view is turned on, and saves each press", () => {
+  it("lists every state plainly until Grouped view is turned on, and saves each press", () => {
     const s = sheet({ directory: complete(RUNNING) });
     choose(s, "kontor-switch-state-running");
     const control = () => s.tree.find((node) => node.type === SessionLayoutControl)!.props as unknown as Parameters<typeof SessionLayoutControl>[0];
@@ -1227,6 +1227,40 @@ describe("Start or switch sheet", () => {
     expect(s.tree.some((node) => node.type === OrganizationRowView)).toBe(true);
     control().onChange("flat");
     expect(model.settings.save).toHaveBeenLastCalledWith(expect.objectContaining({ layout: "flat" }), "rev-1");
+  });
+
+  it("groups Last visited and Last activity too, each group in that state's own order, held in Last activity", () => {
+    vi.useFakeTimers(); vi.setSystemTime(NOW);
+    try {
+      model.settings.values = { ...DEFAULT_ORGANIZATION_SETTINGS, layout: "grouped" };
+      const place = (desk: string) => ({ projectKey: `prj_${desk}`, projectName: `DESK • ${desk}`, workspaceId: `wks_${desk}` });
+      const seats = (asked: number) => [prompted("a-old", asked, place("ADAM")), prompted("q-new", NOW - 60_000, place("QA")), prompted("a-new", NOW - 120_000, place("ADAM")), prompted("q-old", NOW - 240_000, place("QA"))];
+      recordVisit("host-a", "a-new", NOW - 3000); recordVisit("host-a", "q-old", NOW - 2000); recordVisit("host-a", "a-old", NOW - 1000);
+      const s = sheet({ directory: complete(seats(NOW - 180_000)) });
+      const control = () => s.tree.find((node) => node.type === SessionLayoutControl)!.props;
+      const inDesk = (desk: string) => rowIds(s.tree).filter((id) => id.startsWith(desk));
+      expect([control().value, control().disabled]).toEqual(["grouped", undefined]);
+      expect(topGroups(s.tree)).toHaveLength(2);
+      expect([inDesk("a"), inDesk("q")]).toEqual([["a-old", "a-new"], ["q-old"]]);
+      choose(s, "kontor-switch-state-activity");
+      expect([control().value, control().disabled]).toEqual(["grouped", undefined]);
+      expect([inDesk("a"), inDesk("q")]).toEqual([["a-new", "a-old"], ["q-new", "q-old"]]);
+      s.props.directory = complete(seats(NOW)); s.render();
+      expect(inDesk("a")).toEqual(["a-new", "a-old"]);
+      vi.advanceTimersByTime(61_000); s.render();
+      expect(inDesk("a")).toEqual(["a-old", "a-new"]);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("draws one line between sessions: none under the last, nor over a top-level group's own line", () => {
+    const place = (desk: string) => ({ status: "idle" as const, projectKey: `prj_${desk}`, projectName: `DESK • ${desk}`, workspaceId: `wks_${desk}` });
+    const s = sheet({ directory: complete([sessionEntry("a1", place("ADAM")), sessionEntry("a2", place("ADAM")), sessionEntry("q1", place("QA")), sessionEntry("q2", place("QA"))]) });
+    choose(s, "kontor-switch-more"); choose(s, "kontor-switch-more-all");
+    const lines = () => s.tree.filter((node) => node.type === DenseSessionRow).map((node) => node.props.separated);
+    expect(lines()).toEqual([true, true, true, false]);
+    model.settings.values = { ...DEFAULT_ORGANIZATION_SETTINGS, layout: "grouped" }; s.render();
+    expect(rowIds(s.tree)).toHaveLength(4);
+    expect(lines()).toEqual([true, false, true, false]);
   });
 
   it("opens every group of a short grouped state until it is collapsed here, with no favorite stars", () => {
@@ -1509,7 +1543,7 @@ describe("Start or switch sheet", () => {
     it("keeps the original server's layout setting read-only", async () => {
       const s = await other(RUNNING);
       choose(s, "kontor-switch-state-running");
-      expect(s.tree.find((node) => node.type === SessionLayoutControl)?.props.disabled).toBe("Tree view can only be changed on the original server.");
+      expect(s.tree.find((node) => node.type === SessionLayoutControl)?.props.disabled).toBe("Grouped view can only be changed on the original server.");
     });
 
     it("says why a session cannot open when it is unlisted or its server is offline", async () => {
