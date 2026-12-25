@@ -69,6 +69,9 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- The Kontor Paseo plugin's **More → Settings → Hide chat tabs** device setting
+  hides Paseo's workspace tab row while a chat is open and the Kontor sidebar
+  view is shown; the row stays for a file or terminal (ASMA-9792).
 - `kontor fleet show`, `resolve`, `dispatch`, `result`, `recover` and
   `authorize-recovery` hand over to the workflow pack's `kontor-fleet` program
   with explicit options, help, Tab completion, and the program's exit code.

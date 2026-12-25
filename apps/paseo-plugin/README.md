@@ -925,6 +925,12 @@ server's chats, whichever server draws the sidebar. A row opens its native
 session while the view stays in place at desktop width. On a phone the drawer
 closes for the session, and reopening it shows Kontor again.
 
+**Hide chat tabs.** **More → Settings → Hide chat tabs** is saved per device
+and off by default. When on, Paseo's workspace page hides its tab row while a
+chat is open and the Kontor sidebar view is shown; the row returns for a file or
+terminal, and when the sidebar is collapsed or another view is chosen. This
+works in the desktop and web app.
+
 **If the sidebar fails.** Kontor shows **Kontor’s sidebar stopped working** with
 the error, where it happened and **Try again**, instead of Paseo’s “Sidebar view
 failed to load”, which names no reason. Opening another session also draws the

@@ -22,7 +22,7 @@ vi.mock("react", () => ({
   useEffect: (effect: () => (() => void) | void, deps: unknown[]) => harness.current.react.useEffect(effect, deps),
 }));
 vi.mock("react-native", () => ({ Text: "Text", View: "View", Pressable: "Pressable", ScrollView: "ScrollView" }));
-vi.mock("@getpaseo/plugin/client", () => ({ useHosts: () => model.hosts, useAgents: () => model.agents, useWorkspaces: () => [] }));
+vi.mock("@getpaseo/plugin/client", () => ({ useHosts: () => model.hosts, useAgents: () => model.agents, useWorkspaces: () => [], useSettings: () => ({ status: "loading" }) }));
 vi.mock("@getpaseo/plugin/client/react-native", () => ({ Icon: "Icon", useToast: () => ({ error: () => {}, show: () => {} }) }));
 vi.mock("../client/anchored-menu", () => ({ AnchoredMenu: "AnchoredMenu", MenuItem: "MenuItem" }));
 vi.mock("../client/sidebar-failure", () => ({ SidebarFailureBoundary: "SidebarFailureBoundary" }));
