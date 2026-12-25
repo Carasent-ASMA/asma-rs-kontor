@@ -1,6 +1,7 @@
 """Standalone operation, independent project roots and immutable recovery inputs."""
 
 from pathlib import Path
+import hashlib
 import json
 import shutil
 import subprocess
@@ -251,8 +252,11 @@ def test_observe_reads_recorded_selector_without_sync_or_bootstrap(projects, mon
         "--binding-key", "team/a/b", "--assignment", "task", "--placement", "place",
     ]
     monkeypatch.setattr(sys, "argv", flags)
-    assert main() == 1 and not project.state.exists()
-    assert json.loads(capsys.readouterr().out)["status"] == "held"
+    assert main() == 0 and not project.state.exists()
+    override = json.loads(capsys.readouterr().out)
+    assert override["config_dir"] == str(config) and override["snapshot"] == config.name
+    assert observed == [config]
+    observed.clear()
     pin = project.bind()
     _fleet(config).write_bytes(_fleet(config).read_bytes() + b"# not yet selected\n")
     assert main() == 0 and json.loads(capsys.readouterr().out)["snapshot"] == pin.name
@@ -324,10 +328,8 @@ def test_historical_snapshot_is_for_observation_only(projects, monkeypatch, caps
 
 
 @pytest.fixture
-def labeled(monkeypatch):
+def labeled(monkeypatch, tmp_path):
     """Use the standalone entry point and real ledger with a simulated native seat."""
-    from types import SimpleNamespace
-
     import test_fleet_dispatch as delivery
     from kontor_fleet import __main__ as cli
 
@@ -339,17 +341,30 @@ def labeled(monkeypatch):
         client.config.write_text(
             client.config.read_text() + f"  watch_bindings: [{delivery.BINDING}]\n"
         )
-        client.grant = delivery.DIGEST
-        client.project = cli.guidance._config(client.root)[0]
-        selected = SimpleNamespace(
-            current=lambda **_: client.root,
-            selected=lambda: client.root,
-            _profile=lambda: {"source": "tracked"},
-            tracker=lambda: None,
-            identity=client.project,
+        (client.root / "orchestration/fleet.yml").write_text(
+            "schema_version: 2\n"
+            "domains: {local: {provider: example, accounts: [one]}}\n"
+            "models: {m: {domain: local, id: a/b, vendor: example, efforts: [high]}}\n"
+            "chains: {c: [[m@high]]}\n"
+            "bindings: {team/example/make: c}\n"
         )
-        monkeypatch.setattr(cli, "Project", lambda _, **kw: selected)
-        monkeypatch.setattr(cli, "_identity", lambda _: client.project)
+        state = tmp_path / "state"
+        state.mkdir(mode=0o700)
+        monkeypatch.setenv("XDG_STATE_HOME", str(state))
+        project = Project(client.root)
+        project.bind()
+        client.grant = delivery.DIGEST
+        client.project = project.identity
+        original_resolve = client.resolve
+
+        def resolve(path, host, binding, **kwargs):
+            result = original_resolve(path, host, binding, **kwargs)
+            result["policy_hash"] = hashlib.sha256(
+                (Path(path) / "orchestration/fleet.yml").read_bytes()
+            ).hexdigest()
+            return result
+
+        monkeypatch.setattr(delivery.d.direct, "resolve_direct", resolve)
         monkeypatch.setattr(cli.watcher, "check_handoff", lambda *_: None)
         def register(worker, pin, binding, host):
             assert host == client.host

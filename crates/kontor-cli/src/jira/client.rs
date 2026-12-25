@@ -24,6 +24,8 @@ pub(crate) struct JiraIssue {
     pub key: String,
     pub summary: String,
     pub issue_type: String,
+    /// The complete read answer, kept so a branch hook never reads the issue again.
+    pub read: Option<JiraReadIssue>,
 }
 
 /// Strip terminal/control characters from text that came from Jira (or a
@@ -47,13 +49,14 @@ pub(crate) fn sanitize(text: &str) -> String {
 pub(crate) fn redact_secrets(text: &str) -> String {
     let email = env_nonempty("JIRA_EMAIL").unwrap_or_default();
     let token = env_nonempty("JIRA_API_TOKEN").unwrap_or_default();
+    let bearer = env_nonempty("JIRA_TOKEN").unwrap_or_default();
     let encoded = if !email.is_empty() && !token.is_empty() {
         base64(format!("{email}:{token}").as_bytes())
     } else {
         String::new()
     };
     let mut result = text.to_owned();
-    for secret in [&encoded, &token, &email] {
+    for secret in [&encoded, &token, &bearer, &email] {
         if !secret.is_empty() {
             result = result.replace(secret.as_str(), "[redacted]");
         }
@@ -309,10 +312,14 @@ pub(crate) fn build_search_jql(project_key: &str, query: &SearchQuery) -> String
 }
 
 pub(crate) fn convert_issue(issue: JiraReadIssue) -> JiraIssue {
+    let key = issue.key.clone();
+    let summary = safe_text(&issue.summary);
+    let issue_type = safe_text(&issue.issue_type);
     JiraIssue {
-        key: issue.key,
-        summary: safe_text(&issue.summary),
-        issue_type: safe_text(&issue.issue_type),
+        key,
+        summary,
+        issue_type,
+        read: Some(issue),
     }
 }
 

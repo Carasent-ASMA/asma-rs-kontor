@@ -25,6 +25,8 @@ mod scope;
 mod status;
 mod worktree;
 
+pub(crate) use config::BranchSettings;
+
 use std::io::IsTerminal as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -40,6 +42,10 @@ const CLEAR_SCREEN: &str = "\x1b[2J\x1b[H";
 
 pub(crate) fn capture_completion_context() {
     checkout::capture_completion_context();
+}
+
+pub(crate) fn completion_config_dir() -> Option<String> {
+    checkout::completion_config_dir()
 }
 
 pub(crate) fn checkout_completion_candidates() -> Vec<clap_complete::engine::CompletionCandidate> {
