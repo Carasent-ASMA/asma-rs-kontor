@@ -217,6 +217,7 @@ pub(super) fn parse_facts(stdout: &str) -> Option<PullRequestFacts> {
             .unwrap_or("")
             .to_owned()
     };
+    let is_draft = object.get("isDraft").and_then(Value::as_bool)?;
     Some(PullRequestFacts {
         number: object.get("number").and_then(Value::as_i64).unwrap_or(0),
         url: text("url"),
@@ -225,10 +226,7 @@ pub(super) fn parse_facts(stdout: &str) -> Option<PullRequestFacts> {
         head_sha: text("headRefOid"),
         base_ref: text("baseRefName"),
         state: text("state"),
-        is_draft: object
-            .get("isDraft")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
+        is_draft,
         body: text("body"),
     })
 }

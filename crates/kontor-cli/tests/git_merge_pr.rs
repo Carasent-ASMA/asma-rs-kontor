@@ -483,4 +483,37 @@ fn missing_slug_selector_and_unreadable_pr_refuse_before_merge() {
         "{text}"
     );
     assert!(merge_calls(&gh).is_empty());
+
+    let base = facts(
+        80,
+        "EXM-60 Unclear draft flag",
+        BRANCH,
+        &head(&module),
+        "master",
+        "OPEN",
+        false,
+        "",
+    );
+    let missing_draft = {
+        let mut value = base.clone();
+        value.as_object_mut().unwrap().remove("isDraft");
+        value
+    };
+    let invalid_draft = {
+        let mut value = base;
+        value["isDraft"] = json!("false");
+        value
+    };
+    for unclear in [missing_draft, invalid_draft] {
+        gh.reset_log();
+        gh.set_command("pr view", json!([view_response(unclear)]));
+        let output = gh.merge_pr(&fixture, &module, &["--pr", "80"]);
+        let text = combined(&output);
+        assert_eq!(output.status.code(), Some(1), "{text}");
+        assert!(
+            text.contains("GitHub returned an unreadable pull request"),
+            "{text}"
+        );
+        assert!(merge_calls(&gh).is_empty(), "{:?}", merge_calls(&gh));
+    }
 }

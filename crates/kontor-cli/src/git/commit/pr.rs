@@ -137,7 +137,7 @@ fn recovered_outcome(
     ctx: &PrContext<'_>,
     repo_slug: &str,
     pushed: bool,
-    output: &gh::GhOutput,
+    output: Option<&gh::GhOutput>,
     state: RecoveredState,
 ) -> PrStep {
     match state {
@@ -156,13 +156,17 @@ fn recovered_outcome(
             PrStep::Stop { code, merged: true }
         }
         RecoveredState::Unknown => {
-            report_create_failure(ctx.target, repo_slug, output);
+            if let Some(output) = output {
+                report_create_failure(ctx.target, repo_slug, output);
+            } else {
+                warn("No PRs were created after push");
+            }
             report_unknown_state(repo_slug, ctx.branch, ctx.base_branch);
-            if output.timed_out {
+            if output.is_some_and(|output| output.timed_out) {
                 PrStep::TimedOut
             } else {
                 PrStep::Stop {
-                    code: clamp_code(output.code),
+                    code: output.map_or(1, |output| clamp_code(output.code)),
                     merged: false,
                 }
             }
@@ -182,7 +186,7 @@ fn create_failure(
         return PrStep::Interrupted;
     }
     let state = pr_lookup::recover_state(&ctx.target.path, repo_slug, ctx.branch, ctx.base_branch);
-    recovered_outcome(ctx, repo_slug, pushed, output, state)
+    recovered_outcome(ctx, repo_slug, pushed, Some(output), state)
 }
 
 fn create_pr(
@@ -232,11 +236,9 @@ fn create_pr(
             if output.success() {
                 let url = output.stdout.trim();
                 if url.is_empty() {
-                    warn("No PRs were created after push");
-                    return PrStep::Stop {
-                        code: 0,
-                        merged: false,
-                    };
+                    let state =
+                        pr_lookup::recover_state(&ctx.target.path, repo_slug, branch, base_branch);
+                    return recovered_outcome(ctx, repo_slug, pushed, None, state);
                 }
                 say(format!("Created GitHub PR: {}", gh::safe_text(url)));
                 return PrStep::Open;
@@ -263,7 +265,7 @@ pub(super) fn create_or_reuse(
                 warn("No PRs were created after push");
             }
             return PrStep::Stop {
-                code: 0,
+                code: 1,
                 merged: false,
             };
         }
@@ -416,7 +418,7 @@ mod tests {
             &context,
             "example/one",
             true,
-            &output,
+            Some(&output),
             RecoveredState::Open("https://github.com/example/one/pull/100".to_owned()),
         );
         assert_eq!(step, PrStep::Open);

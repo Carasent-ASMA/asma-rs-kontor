@@ -218,9 +218,12 @@ pub(super) fn after_push(
                         "{}; no pull request was confirmed open",
                         done_line(flow, kind)
                     ));
+                    say("No pull request was created and no status change was applied");
                 }
             } else if code == 0 {
                 success_line(flow, kind);
+            } else {
+                say("Dry run: no pull request was confirmed and no status change was applied");
             }
             if !(code == 0 && flow.options.dry_run) {
                 report_not_applied(flow);
