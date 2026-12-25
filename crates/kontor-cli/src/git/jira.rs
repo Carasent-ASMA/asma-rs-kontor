@@ -5,6 +5,7 @@
 //! `JIRA_EMAIL` and `JIRA_API_TOKEN`. Values are never printed, passed to Git
 //! or written to any file.
 
+use std::ffi::OsStr;
 use std::time::Duration;
 
 use kontor_core::branch::TrackerKey;
@@ -12,10 +13,13 @@ use kontor_jira::{
     JiraReadError, JiraReadFailure, JiraReadIssue, JiraReadLimits, JiraReadOnly, JiraRetryPolicy,
 };
 
+use clap_complete::engine::CompletionCandidate;
+
 use crate::output::ExitClass;
 
-use super::super::checkout::process::{error, say};
-use super::super::config::BranchSettings;
+use super::checkout::process::{error, say};
+use super::checkout::selection;
+use super::config::{self, BranchSettings};
 use super::{Interrupted, run_future, run_future_interruptible};
 
 const COMMAND_REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
@@ -85,7 +89,7 @@ fn env_nonempty(name: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-fn tracker_project_key(settings: &BranchSettings) -> Result<String, String> {
+pub(crate) fn tracker_project_key(settings: &BranchSettings) -> Result<String, String> {
     let Some(project_key) = settings
         .tracker_project_key
         .as_deref()
@@ -447,4 +451,27 @@ pub(crate) fn completion_issues(
     let jql = build_search_jql(project_key, &query);
     let page = run_future(client.search_page(&jql, None)).ok()?;
     Some(filter_issues(page.issues, project_key, &query))
+}
+
+/// `--from` / `worktree add` argument completion: matching Jira issues, with
+/// `type: summary` help text. Missing inputs and Jira failures stay silent.
+pub(crate) fn issue_candidates(current: &OsStr) -> Vec<CompletionCandidate> {
+    let Some(current) = current.to_str() else {
+        return Vec::new();
+    };
+    let context = selection::completion_context();
+    let Ok((_, settings)) = config::load_branch(context.config_dir.as_deref()) else {
+        return Vec::new();
+    };
+    let Some(issues) = completion_issues(&settings, current) else {
+        return Vec::new();
+    };
+    issues
+        .into_iter()
+        .map(|issue| {
+            let summary: String = issue.summary.chars().take(80).collect();
+            let help = format!("{}: {}", sanitize(&issue.issue_type), sanitize(&summary));
+            CompletionCandidate::new(issue.key).help(Some(help.into()))
+        })
+        .collect()
 }

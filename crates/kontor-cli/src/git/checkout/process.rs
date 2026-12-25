@@ -20,6 +20,7 @@ static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 static INSTALL: Once = Once::new();
 
 const NETWORK_GRACE: Duration = Duration::from_secs(2);
+const NETWORK_TIMEOUT: Duration = Duration::from_secs(30);
 
 const NOISE_PREFIXES: &[&str] = &[
     "** WARNING: connection is not using a post-quantum key exchange algorithm.",
@@ -270,7 +271,10 @@ fn execute_with_input(
     let stdout_thread = std::thread::spawn(move || read_all(stdout_pipe));
     let stderr_thread = std::thread::spawn(move || read_all(stderr_pipe));
     let mut interrupted_run = false;
+    let mut timed_out = false;
     let mut kill_deadline: Option<Instant> = None;
+    let network_deadline =
+        matches!(policy, InterruptPolicy::Network).then(|| Instant::now() + NETWORK_TIMEOUT);
     let code = loop {
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -298,13 +302,22 @@ fn execute_with_input(
                             }
                             kill_deadline = Some(Instant::now() + NETWORK_GRACE);
                         }
+                        if kill_deadline.is_none()
+                            && network_deadline.is_some_and(|deadline| Instant::now() >= deadline)
+                        {
+                            timed_out = true;
+                            if !interrupt_group(child.id()) {
+                                let _ = child.kill();
+                            }
+                            kill_deadline = Some(Instant::now() + NETWORK_GRACE);
+                        }
                         if let Some(deadline) = kill_deadline
                             && Instant::now() >= deadline
                         {
                             kill_group(child.id());
                             let _ = child.kill();
                             let _ = child.wait();
-                            break 130;
+                            break if interrupted_run { 130 } else { 124 };
                         }
                     }
                 }
@@ -349,8 +362,24 @@ fn execute_with_input(
         InterruptPolicy::Read => interrupted_run || interrupted(),
         InterruptPolicy::Network => interrupted_run,
     };
+    let stderr = if timed_out {
+        let mut text = stderr;
+        if !text.trim().is_empty() {
+            text.push('\n');
+        }
+        text.push_str("network command timed out");
+        text
+    } else {
+        stderr
+    };
     RunResult {
-        code: if interrupted { 130 } else { code },
+        code: if interrupted {
+            130
+        } else if timed_out {
+            124
+        } else {
+            code
+        },
         stdout,
         stderr,
         interrupted,
@@ -433,7 +462,7 @@ pub(crate) fn network_git(cwd: &Path, args: &[&str], verbose: bool) -> RunResult
 }
 
 /// A read used while recovering, which must finish even after Ctrl+C arrived.
-pub(super) fn cleanup_read_git(cwd: &Path, args: &[&str], verbose: bool) -> RunResult {
+pub(crate) fn cleanup_read_git(cwd: &Path, args: &[&str], verbose: bool) -> RunResult {
     let mut command = gitcmd::read_only(cwd);
     command.args(args);
     execute(
@@ -445,7 +474,7 @@ pub(super) fn cleanup_read_git(cwd: &Path, args: &[&str], verbose: bool) -> RunR
 }
 
 /// A cleanup command that must finish even after Ctrl+C arrived.
-pub(super) fn cleanup_git(cwd: &Path, args: &[&str], verbose: bool) -> RunResult {
+pub(crate) fn cleanup_git(cwd: &Path, args: &[&str], verbose: bool) -> RunResult {
     let mut command = gitcmd::write(cwd);
     command.args(args);
     execute(
