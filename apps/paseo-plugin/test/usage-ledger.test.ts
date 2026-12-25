@@ -54,6 +54,8 @@ describe("Tokenomics usage overview", () => {
     const csv = (data: UsageLedger) => usageCsv(data, tokenomicsQuerySchema.parse({ usage: { measure: "act", period: "14" } }), "rev"), old = { ...usageLedgerFixture(), active: undefined };
     expect(csv(usageLedgerFixture())).toContain('"Agent hours","Agent hours in the previous period"'); expect(csv(usageLedgerFixture())).toMatch(/^"build".*"1","2"$/m); expect(over(old)).toMatchObject({ timed: false, totals: { tokens: 2000, hours: 0 } }); expect(csv(old)).not.toContain("Agent hours"); expect(csv(old)).toContain("Tokens in the previous period");
     expect(usageLedgerSchema.safeParse({ ...old, active: [1] }).success).toBe(false);
+    // A host with an older plugin answers without either field.
+    const { timed: _, totals: { hours: __, ...totals }, ...older } = view(); expect(usageViewSchema.parse({ ...older, totals })).toMatchObject({ timed: false, totals: { tokens: 2000, hours: 0 } });
     expect([0, 0.004, 0.75, 0.995, 1, 9.96, 1455.4].map(reportHours)).toEqual(["0 h", "1 min", "45 min", "1 h", "1 h", "10 h", "1,455 h"]);
   });
   it("counts a day by Oslo time and marks days with a missed check", () => {

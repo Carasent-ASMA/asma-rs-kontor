@@ -60,6 +60,10 @@ describe("Tokenomics Overview page", () => {
     tap("Hours"); await until(() => text().includes("Agent hours per day")); expect(text()).toContain("SWE2 h"); expect(text()).toContain("1.5K · $10.00 · 82%");
     expect(button("20 Nov: ")!.getAttribute("aria-label")).toBe("20 Nov: 750 tokens, $6.00, 1.5 h of agent work"); tap("20 Nov: "); await until(() => text().includes("20 Nov · 750 · $6.00 · 1.5\u00a0h"));
   });
+  it("shows a dash for work without a measured time, never zero hours", async () => {
+    open({ answer: (query) => usageView({ ...usageLedgerFixture(), active: [0, 0, 0, 0, 0] }, query, "fixture", undefined, now) }); await until(() => text().includes("Review desk"));
+    expect(text()).toContain("Agent hours—"); expect(text()).toContain("$10.00 · — · 75%"); expect(text()).not.toContain("0 h");
+  });
   it("falls back to tokens when the host has no agent hours", async () => {
     open({ answer: (query) => usageView({ ...usageLedgerFixture(), active: undefined }, { ...query, usage: { ...query.usage, measure: "act" } }, "fixture", undefined, now) }); await until(() => text().includes("Review desk"));
     expect(button("Hours")).toBeUndefined(); expect(text()).not.toContain("Agent hours"); expect(text()).toContain("Tokens per day"); expect(text()).toContain("SWE1.0K");
