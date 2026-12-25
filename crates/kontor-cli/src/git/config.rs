@@ -93,7 +93,6 @@ fn base_settings(project: &serde_yaml_ng::Mapping) -> Result<Settings, String> {
             }
         }
     };
-
     let root_alias = match project.get("resource_roots") {
         None | Some(Yaml::Null) => None,
         Some(roots) => {

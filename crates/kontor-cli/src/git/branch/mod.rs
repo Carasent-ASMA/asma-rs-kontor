@@ -7,28 +7,22 @@
 
 mod completion;
 mod hotpatch;
-mod jira;
-mod name;
 
 use std::path::Path;
-use std::time::Duration;
 
 use clap::ArgMatches;
-use kontor_core::branch::BranchType;
 
 use crate::output::ExitClass;
 
+use super::base::{self, DEFAULT_REMOTE, FetchFailure};
 use super::checkout;
 use super::checkout::process::{self, RunResult, display_command, error, say};
 use super::checkout::selection;
 use super::config;
 use super::repo::{current_dir, infer_branch_scope, resolve_current_folder_repo, resolve_target};
+use super::{jira, name};
 
-const DEFAULT_REMOTE: &str = "origin";
-
-pub(crate) use completion::{
-    branch_type_candidates, hotpatch_version_candidates, issue_candidates,
-};
+pub(crate) use completion::{branch_type_candidates, hotpatch_version_candidates};
 
 /// True when `git checkout` carries branch-create options without `-b`.
 pub(crate) fn checkout_uses_branch_options(matches: &ArgMatches) -> bool {
@@ -343,7 +337,7 @@ fn run_create_with(
         error("Branch creation interrupted");
         return ExitClass::Code(130);
     }
-    let effective_type = resolve_branch_type(
+    let effective_type = name::resolve_branch_type(
         &options.branch_type,
         &issue,
         branch_config.branch_types.as_deref().unwrap_or(&[]),
@@ -367,9 +361,9 @@ fn run_create_with(
     say(format!("Branch name: {branch_name}"));
     say(format!(
         "Jira: {} · {} · {}",
-        jira::sanitize(&issue.key),
-        jira::sanitize(&issue.issue_type),
-        jira::sanitize(&issue.summary)
+        jira::safe_text(&issue.key),
+        jira::safe_text(&issue.issue_type),
+        jira::safe_text(&issue.summary)
     ));
 
     if checkout::branch_local_exists(&repo_path, &branch_name, options.verbose) {
@@ -394,18 +388,18 @@ fn run_create_with(
         error("project.forge.base_branch is missing");
         return ExitClass::Local;
     };
-    let source = match fetch_base_commit(&repo_path, &base_branch, options.dry_run, options.verbose)
-    {
-        Ok(commit) => commit,
-        Err(FetchFailure::Interrupted) => {
-            error("Branch creation interrupted");
-            return ExitClass::Code(130);
-        }
-        Err(FetchFailure::Message(problem)) => {
-            error(problem);
-            return ExitClass::Unexpected;
-        }
-    };
+    let source =
+        match base::fetch_base_commit(&repo_path, &base_branch, options.dry_run, options.verbose) {
+            Ok(commit) => commit,
+            Err(FetchFailure::Interrupted) => {
+                error("Branch creation interrupted");
+                return ExitClass::Code(130);
+            }
+            Err(FetchFailure::Message(problem)) => {
+                error(problem);
+                return ExitClass::Unexpected;
+            }
+        };
     if process::interrupted() {
         error("Branch creation interrupted");
         return ExitClass::Code(130);
@@ -632,164 +626,4 @@ fn collision_message(label: &str, branch: &str, collisions: &[String]) -> String
     }
     message.push_str("; move or commit them before creating the branch");
     message
-}
-
-fn resolve_branch_type(
-    branch_type: &str,
-    issue: &jira::JiraIssue,
-    allowed: &[BranchType],
-) -> String {
-    if branch_type != "auto" {
-        return branch_type.to_owned();
-    }
-    let fallback = allowed
-        .first()
-        .map(|kind| kind.as_str().to_owned())
-        .unwrap_or_else(|| "feat".to_owned());
-    let lowered = issue.issue_type.to_lowercase();
-    if lowered.contains("bug") {
-        return if allowed.contains(&BranchType::Fix) {
-            "fix".to_owned()
-        } else {
-            fallback
-        };
-    }
-    if lowered.contains("release") {
-        return "releases".to_owned();
-    }
-    if lowered.contains("task") || lowered.contains("chore") {
-        return if allowed.contains(&BranchType::Chore) {
-            "chore".to_owned()
-        } else {
-            fallback
-        };
-    }
-    if allowed.contains(&BranchType::Feat) {
-        "feat".to_owned()
-    } else {
-        fallback
-    }
-}
-
-enum FetchFailure {
-    Interrupted,
-    Message(String),
-}
-
-const MAX_FETCH_ATTEMPTS: u32 = 4;
-const RETRY_DELAY_MS: u64 = 100;
-const RETRYABLE_FETCH_MARKERS: &[&str] = &["cannot lock ref", "unable to update local ref"];
-
-fn fetch_base_commit(
-    repo_path: &Path,
-    base_branch: &str,
-    dry_run: bool,
-    verbose: bool,
-) -> Result<String, FetchFailure> {
-    let tracking_ref = format!("refs/remotes/{DEFAULT_REMOTE}/{base_branch}");
-    let refspec = format!("refs/heads/{base_branch}:{tracking_ref}");
-    let args = [
-        "fetch",
-        "--no-tags",
-        "--no-recurse-submodules",
-        DEFAULT_REMOTE,
-        refspec.as_str(),
-    ];
-    if dry_run {
-        say(display_command(repo_path, &args));
-        return Ok(tracking_ref);
-    }
-    let mut last: Option<RunResult> = None;
-    for attempt in 1..=MAX_FETCH_ATTEMPTS {
-        if process::interrupted() {
-            return Err(FetchFailure::Interrupted);
-        }
-        let result = process::network_git(repo_path, &args, verbose);
-        if result.interrupted || process::interrupted() {
-            return Err(FetchFailure::Interrupted);
-        }
-        if result.success() {
-            let revision = format!("{tracking_ref}^{{commit}}");
-            let resolved =
-                process::read_git(repo_path, &["rev-parse", "--verify", &revision], false);
-            let commit = resolved.stdout.trim().to_owned();
-            if !resolved.success()
-                || commit.len() != 40
-                || !commit
-                    .bytes()
-                    .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-            {
-                return Err(FetchFailure::Message(format!(
-                    "Cannot resolve the freshly fetched {base_branch} commit"
-                )));
-            }
-            return Ok(commit);
-        }
-        let retryable = RETRYABLE_FETCH_MARKERS
-            .iter()
-            .any(|marker| result.stderr.to_lowercase().contains(marker));
-        last = Some(result);
-        if !retryable || attempt == MAX_FETCH_ATTEMPTS {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(RETRY_DELAY_MS * u64::from(attempt)));
-    }
-    let detail = last
-        .as_ref()
-        .map(|result| bounded_fetch_error(&result.stderr))
-        .unwrap_or_default();
-    let mut message =
-        format!("Cannot create task branch: failed to refresh {DEFAULT_REMOTE}/{base_branch}");
-    if !detail.is_empty() {
-        message.push_str(&format!(". git fetch failed:\n{detail}"));
-        message.push_str("\nResolve the git error above, then retry.");
-    } else {
-        message.push_str("\nCheck origin and network access, then retry.");
-    }
-    Err(FetchFailure::Message(message))
-}
-
-fn bounded_fetch_error(stderr: &str) -> String {
-    let lines: Vec<&str> = stderr
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect();
-    if lines.is_empty() {
-        return String::new();
-    }
-    let tail = lines[lines.len().saturating_sub(8)..].join("\n");
-    let bounded: String = if tail.chars().count() > 1200 {
-        let tail_chars: Vec<char> = tail.chars().collect();
-        format!(
-            "...{}",
-            tail_chars[tail_chars.len() - 1200..]
-                .iter()
-                .collect::<String>()
-        )
-    } else {
-        tail
-    };
-    redact_url_credentials(&bounded)
-}
-
-fn redact_url_credentials(text: &str) -> String {
-    let mut result = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(index) = rest.find("://") {
-        result.push_str(&rest[..index + 3]);
-        rest = &rest[index + 3..];
-        let credential_len = rest.find(|character: char| {
-            character == '@' || character == '/' || character.is_whitespace()
-        });
-        if let Some(at) = credential_len
-            && rest.as_bytes().get(at) == Some(&b'@')
-            && at > 0
-        {
-            result.push_str("***@");
-            rest = &rest[at + 1..];
-        }
-    }
-    result.push_str(rest);
-    result
 }

@@ -6,6 +6,7 @@
 //! the same workspace truth as the present project CLI with bounded Git
 //! concurrency and optional index locks disabled.
 
+mod base;
 mod branch;
 mod catalog;
 pub(crate) mod checkout;
@@ -13,13 +14,16 @@ mod commit;
 mod config;
 mod gh;
 mod gitcmd;
+mod jira;
 mod merge_facts;
 mod merge_pr;
+mod name;
 mod publication;
 mod render;
 mod repo;
 mod scope;
 mod status;
+mod worktree;
 
 use std::io::IsTerminal as _;
 use std::path::{Path, PathBuf};
@@ -45,7 +49,7 @@ pub(crate) fn checkout_completion_candidates() -> Vec<clap_complete::engine::Com
 pub(crate) fn branch_issue_completion(
     current: &std::ffi::OsStr,
 ) -> Vec<clap_complete::engine::CompletionCandidate> {
-    branch::issue_candidates(current)
+    jira::issue_candidates(current)
 }
 
 pub(crate) fn branch_type_completion() -> Vec<clap_complete::engine::CompletionCandidate> {
@@ -94,6 +98,27 @@ pub(crate) fn commit_transition_completion(
         return Vec::new();
     };
     crate::jira::transition_candidates_for(context.config_dir.as_deref(), &key, current)
+}
+
+pub(crate) fn worktree_issue_completion(
+    current: &std::ffi::OsStr,
+) -> Vec<clap_complete::engine::CompletionCandidate> {
+    jira::issue_candidates(current)
+}
+
+pub(crate) fn worktree_remove_completion(
+    current: &std::ffi::OsStr,
+) -> Vec<clap_complete::engine::CompletionCandidate> {
+    worktree::remove_candidates(current)
+}
+
+pub(crate) fn worktree_module_completion() -> Vec<clap_complete::engine::CompletionCandidate> {
+    worktree::module_candidates()
+}
+
+pub(crate) fn run_worktree(worktree_matches: &ArgMatches) -> ExitClass {
+    worktree::run(worktree_matches)
+
 }
 
 pub(crate) fn run(git_matches: &ArgMatches) -> ExitClass {
@@ -290,7 +315,7 @@ fn watch_loop(
     }
 }
 
-fn resolve_workspace_root(
+pub(crate) fn resolve_workspace_root(
     cwd: &Path,
     project_root: Option<&str>,
     repository_catalog: &str,
