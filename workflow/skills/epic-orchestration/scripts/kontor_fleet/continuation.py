@@ -563,7 +563,7 @@ try {
     if (probe?.item.type!=="parent_input" || probe.item.messageId!==parent.probe ||
         (work && (work.item.type!=="parent_input" || work.item.messageId!==parent.id))) throw Error();
     return {...page,entries,hasOlder:false,
-      window:{...page.window,minSeq:entries[0].seqStart}};
+      window:{...page.window,minSeq:entries[0].seqStart} };
   }
 
   function sameSeat(a,agent,sid,settled) {
