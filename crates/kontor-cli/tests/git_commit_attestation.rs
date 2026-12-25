@@ -6,6 +6,8 @@ mod support;
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use support::*;
@@ -430,7 +432,7 @@ fn protected_push_skips_attestation_and_records_policy_notice() {
     assert_eq!(output.status.code(), Some(0), "{text}");
     assert_eq!(server.attest_requests().len(), 0);
     assert_eq!(server.project_requests(), 0);
-    assert!(commit_message(&module).contains("[ASMA-POLICY] --allow-protected-push"));
+    assert!(commit_message(&module).contains("[EXM-POLICY] --allow-protected-push"));
     assert_eq!(
         git(
             &fixture.origin("shared/one"),
@@ -535,7 +537,7 @@ fn project_id_and_state_root_environment_overrides() {
         project_entry(OTHER_PROJECT_ID, &fixture.temp.path().join("other-root")),
         project_entry(PROJECT_ID, &fixture.root),
     ]));
-    // State root from the project-derived variable, with a project id override
+    // State root from KONTOR_STATE_ROOT, with the project-keyed id override
     // that differs from the root-matched project.
     let realm_dir = fixture.temp.path().join("custom-realm");
     write_realm_state(&realm_dir, &server.url);
@@ -547,8 +549,8 @@ fn project_id_and_state_root_environment_overrides() {
         &fixture,
         &module,
         &[
-            ("EXM_STATE_ROOT", realm_dir.to_str().unwrap()),
-            ("KONTOR_PROJECT_ID", OTHER_PROJECT_ID),
+            ("KONTOR_STATE_ROOT", realm_dir.to_str().unwrap()),
+            ("EXM_KONTOR_PROJECT_ID", OTHER_PROJECT_ID),
         ],
         &["-m", "feat: Env override", "--push"],
     );
@@ -560,5 +562,72 @@ fn project_id_and_state_root_environment_overrides() {
     assert_eq!(
         requests[0].path,
         format!("/v1/projects/{OTHER_PROJECT_ID}/publication:attest")
+    );
+}
+
+#[test]
+fn ctrl_c_between_attestation_and_push_keeps_the_commit_unpublished() {
+    let fixture = Fixture::new(&["shared/one"]);
+    let server = RealmServer::start(projects_for(&fixture));
+    write_default_realm(&fixture, &server);
+    server.set_attest_delay(Duration::from_millis(1500));
+    let module = fixture.module("shared/one");
+    feature(&module);
+    github_origin(&fixture, &module, "example/one");
+    staged(&module, "interrupted attestation\n");
+    let stdout_path = fixture.temp.path().join("attest-interrupt-out");
+    let stderr_path = fixture.temp.path().join("attest-interrupt-err");
+    let mut command = commit_command(
+        &fixture,
+        &module,
+        &["-m", "feat: Interrupted attestation", "--push"],
+    );
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(fs::File::create(&stdout_path).unwrap()))
+        .stderr(Stdio::from(fs::File::create(&stderr_path).unwrap()))
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while server.attest_requests().is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(server.attest_requests().len(), 1);
+    send_int(child.id());
+    let status = wait_for_child(&mut child, Duration::from_secs(15));
+    if status.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    let status = status.expect("commit did not exit after Ctrl+C");
+    let text = format!(
+        "{}{}",
+        fs::read_to_string(&stdout_path).unwrap_or_default(),
+        fs::read_to_string(&stderr_path).unwrap_or_default()
+    );
+    let local = head(&module);
+    assert_eq!(status.code(), Some(130), "{text}");
+    assert!(text.contains("Commit: "), "{text}");
+    assert!(
+        text.contains(&format!("Commit {local} is kept locally")),
+        "{text}"
+    );
+    assert!(text.contains("Next: retry the push when ready"), "{text}");
+    assert!(!text.contains("Pushed:"), "{text}");
+    assert_eq!(commit_message(&module), "feat: Interrupted attestation");
+    assert!(
+        git_try(
+            &fixture.origin("shared/one"),
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "refs/heads/feat/EXM-30-attest"
+            ]
+        )
+        .status
+        .code()
+            != Some(0),
+        "interrupted push must not reach the remote"
     );
 }

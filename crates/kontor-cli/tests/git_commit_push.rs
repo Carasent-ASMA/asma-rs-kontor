@@ -189,11 +189,12 @@ fn push_only_publishes_unpublished_commit_and_clean_pending_nothing_exits_zero()
     let output = commit(&fixture, &module, &["--push"]);
     let text = combined(&output);
     assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(text.contains("Everything up-to-date"), "{text}");
     assert!(
-        text.contains("No new changes to commit and nothing pending push"),
+        text.contains("Pushed: origin -> refs/heads/feat/EXM-20-push"),
         "{text}"
     );
-    assert!(!text.contains("Pushed:"), "{text}");
+    assert!(!text.contains("nothing pending push"), "{text}");
     assert_eq!(refs_snapshot(&module), refs_before);
     assert_eq!(
         git(
@@ -289,7 +290,7 @@ fn protected_branch_is_refused_until_allowed_and_notice_is_in_message() {
         ),
         head(&module)
     );
-    assert!(commit_message(&module).contains("[ASMA-POLICY] --allow-protected-push"));
+    assert!(commit_message(&module).contains("[EXM-POLICY] --allow-protected-push"));
 }
 
 #[test]
@@ -332,11 +333,11 @@ fn invalid_branch_names_refuse_push_before_commit_and_release_branch_is_allowed(
 }
 
 #[test]
-fn unreadable_upstream_refuses_before_commit() {
+fn corrupt_tracking_ref_does_not_block_commit_or_push() {
     let fixture = Fixture::new(&["shared/one"]);
     let module = fixture.module("shared/one");
     feature(&module);
-    staged(&module, "unreadable\n");
+    staged(&module, "tracking ref\n");
     git(
         &module,
         &["config", "branch.feat/EXM-20-push.remote", "origin"],
@@ -352,15 +353,17 @@ fn unreadable_upstream_refuses_before_commit() {
     let ref_path = git_path(&module, "refs/remotes/origin/feat/EXM-20-push");
     fs::create_dir_all(ref_path.parent().unwrap()).unwrap();
     fs::write(&ref_path, "not-a-sha\n").unwrap();
-    let head_before = head(&module);
-    let index_before = index_bytes(&module);
-    let output = commit(&fixture, &module, &["-m", "feat: Unreadable", "--push"]);
+    let output = commit(&fixture, &module, &["-m", "feat: Corrupt ref", "--push"]);
     let text = combined(&output);
-    assert_ne!(output.status.code(), Some(0), "{text}");
-    assert!(text.contains("Cannot establish the push state"), "{text}");
-    assert!(text.contains("unreadable upstream"), "{text}");
-    assert_eq!(head(&module), head_before);
-    assert_eq!(index_bytes(&module), index_before);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert_eq!(
+        git(
+            &fixture.origin("shared/one"),
+            &["rev-parse", "refs/heads/feat/EXM-20-push"]
+        ),
+        head(&module)
+    );
+    assert_eq!(commit_message(&module), "feat: Corrupt ref");
 }
 
 #[test]
@@ -481,9 +484,9 @@ fn run_push_with_env_log(
 
 #[test]
 fn ssh_keepalive_defaults_and_respects_user_ssh_choice() {
-    let keepalive = "ssh -o ServerAliveInterval=20 -o ServerAliveCountMax=30 -o TCPKeepAlive=yes";
+    let keepalive = "ssh -o BatchMode=yes -o ServerAliveInterval=20 -o ServerAliveCountMax=30 -o TCPKeepAlive=yes";
 
-    // Default: no user SSH setting, no terminal -> keepalive and prompt disabled.
+    // Default: no user SSH setting, no terminal -> keepalive, BatchMode and prompt disabled.
     let fixture = Fixture::new(&["shared/one"]);
     let module = fixture.module("shared/one");
     feature(&module);
@@ -642,89 +645,38 @@ fn push_remotes_follow_remote_configuration_and_dedupe_push_urls() {
 }
 
 #[test]
-fn credentials_in_remote_url_and_git_output_are_redacted() {
-    // Dry run with verbose must not print the remote URL password from config.
+fn push_password_in_remote_address_is_not_printed() {
     let fixture = Fixture::new(&["shared/one"]);
     let module = fixture.module("shared/one");
     feature(&module);
-    staged(&module, "dry redact\n");
+    staged(&module, "secret address\n");
     git(
         &module,
         &[
             "remote",
             "set-url",
             "origin",
-            "https://user:supersecret@example.invalid/org/one.git",
+            "https://person:supersecret@127.0.0.1:1/x/one.git",
         ],
     );
+    let dry = commit(
+        &fixture,
+        &module,
+        &["-m", "feat: Secret dry", "--push", "--dry-run", "--verbose"],
+    );
+    assert_eq!(dry.status.code(), Some(0), "{}", combined(&dry));
+    let dry_text = combined(&dry);
+    assert!(!dry_text.contains("supersecret"), "{dry_text}");
     let output = commit(
         &fixture,
         &module,
-        &["-m", "feat: Redact dry", "--push", "--dry-run", "--verbose"],
+        &["-m", "feat: Secret address", "--push", "--verbose"],
     );
-    let text = combined(&output);
-    assert_eq!(output.status.code(), Some(0), "{text}");
-    assert!(!text.contains("supersecret"), "{text}");
-    assert!(!text.contains("user:supersecret"), "{text}");
-
-    // Captured push error (non-terminal, non-verbose) is redacted.
-    let fixture = Fixture::new(&["shared/one"]);
-    let module = fixture.module("shared/one");
-    feature(&module);
-    staged(&module, "error redact\n");
-    let wrapper = install_wrapper(
-        &fixture,
-        r#"
-if cmd == "push":
-    sys.stderr.write("fatal: unable to access 'https://user:supersecret@example.invalid/org/one.git': rejected\n")
-    sys.exit(128)
-"#,
-    );
-    let mut command = commit_command_with_path(
-        &fixture,
-        &module,
-        &wrapper,
-        &["-m", "feat: Redact error", "--push"],
-    );
-    command.env("PATH", path_with_wrapper(&wrapper));
-    let output = command.output().unwrap();
     let text = combined(&output);
     assert_ne!(output.status.code(), Some(0), "{text}");
-    assert!(!text.contains("supersecret"), "{text}");
-    assert!(
-        text.contains("https://***@example.invalid/org/one.git"),
-        "{text}"
-    );
     assert!(text.contains("Commit:"), "{text}");
-
-    // Streamed verbose push output is also redacted incrementally.
-    let fixture = Fixture::new(&["shared/one"]);
-    let module = fixture.module("shared/one");
-    feature(&module);
-    staged(&module, "-stream redact\n");
-    let wrapper = install_wrapper(
-        &fixture,
-        r#"
-if cmd == "push":
-    sys.stderr.write("fatal: unable to access 'https://user:anothersecret@example.invalid/org/one.git': rejected\n")
-    sys.exit(128)
-"#,
-    );
-    let output = commit_command_with_path(
-        &fixture,
-        &module,
-        &wrapper,
-        &["-m", "feat: Redact stream", "--push", "--verbose"],
-    )
-    .output()
-    .unwrap();
-    let text = combined(&output);
-    assert_ne!(output.status.code(), Some(0), "{text}");
-    assert!(!text.contains("anothersecret"), "{text}");
-    assert!(
-        text.contains("https://***@example.invalid/org/one.git"),
-        "{text}"
-    );
+    assert!(!text.contains("supersecret"), "{text}");
+    assert!(!text.contains("person:supersecret"), "{text}");
 }
 
 #[test]

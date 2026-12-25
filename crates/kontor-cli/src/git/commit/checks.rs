@@ -1,12 +1,11 @@
-//! Read-only preflight checks, NUL-safe status parsing and index backup for
-//! `kontor git commit`.
+//! Read-only preflight checks and NUL-safe status parsing for `kontor git
+//! commit`.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use super::super::checkout::process::{self, display_command, say};
 use super::super::gitcmd;
-use super::process as git_process;
 
 pub(super) fn display_path(bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(bytes);
@@ -21,6 +20,15 @@ pub(super) fn display_path(bytes: &[u8]) -> String {
     display
 }
 
+pub(super) fn nul_paths(paths: &[Vec<u8>]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for path in paths {
+        bytes.extend_from_slice(path);
+        bytes.push(0);
+    }
+    bytes
+}
+
 fn raw_capture(repo: &Path, args: &[&str], verbose: bool) -> Result<Vec<u8>, String> {
     if verbose {
         say(display_command(repo, args));
@@ -30,8 +38,7 @@ fn raw_capture(repo: &Path, args: &[&str], verbose: bool) -> Result<Vec<u8>, Str
         .output()
         .map_err(|error| format!("could not run git: {error}"))?;
     if !output.status.success() {
-        let detail =
-            git_process::redact_url_credentials(String::from_utf8_lossy(&output.stderr).trim());
+        let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
         return Err(if detail.is_empty() {
             format!("git {} failed", args.join(" "))
         } else {
@@ -164,14 +171,6 @@ pub(super) fn preflight_repository(
             operations.join(", ")
         ));
     }
-
-    let branch = process::read_git(repo_path, &["symbolic-ref", "--quiet", "HEAD"], verbose);
-    if !branch.success() || branch.stdout.trim().is_empty() {
-        return Err(format!(
-            "{label}: detached HEAD; check out a branch before committing"
-        ));
-    }
-
     let lock = git_path(repo_path, "index.lock", verbose)?;
     if exists(&lock) {
         return Err(format!("{label}: index.lock exists: {}", lock.display()));
@@ -198,9 +197,9 @@ fn status_entries(repo_path: &Path, verbose: bool) -> Result<Vec<StatusEntry>, S
         ],
         verbose,
     )?;
-    let mut fields = raw.split(|byte| *byte == 0);
+    let fields = raw.split(|byte| *byte == 0);
     let mut entries = Vec::new();
-    while let Some(field) = fields.next() {
+    for field in fields {
         if field.is_empty() {
             continue;
         }
@@ -210,11 +209,6 @@ fn status_entries(repo_path: &Path, verbose: bool) -> Result<Vec<StatusEntry>, S
         let x = field[0];
         let y = field[1];
         let path = field[3..].to_vec();
-        // --no-renames makes this unreachable, but consume the second path if
-        // a configured status format ever supplies one.
-        if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
-            let _ = fields.next();
-        }
         entries.push(StatusEntry { x, y, path });
     }
     Ok(entries)
@@ -223,8 +217,7 @@ fn status_entries(repo_path: &Path, verbose: bool) -> Result<Vec<StatusEntry>, S
 #[derive(Debug)]
 pub(super) struct Selection {
     pub chosen: Vec<Vec<u8>>,
-    pub tracked_to_stage: Vec<Vec<u8>>,
-    pub untracked_to_stage: Vec<Vec<u8>>,
+    pub untracked: Vec<Vec<u8>>,
     pub any_status: bool,
 }
 
@@ -237,10 +230,7 @@ pub(super) fn selected_changes(
     let entries = status_entries(repo_path, verbose)?;
     let mut chosen = Vec::new();
     let mut chosen_seen = BTreeSet::new();
-    let mut tracked = Vec::new();
-    let mut tracked_seen = BTreeSet::new();
     let mut untracked = Vec::new();
-    let mut untracked_seen = BTreeSet::new();
     let mut any_status = false;
     for entry in entries {
         if entry.x == b'!' && entry.y == b'!' {
@@ -252,9 +242,7 @@ pub(super) fn selected_changes(
                 if chosen_seen.insert(entry.path.clone()) {
                     chosen.push(entry.path.clone());
                 }
-                if untracked_seen.insert(entry.path.clone()) {
-                    untracked.push(entry.path);
-                }
+                untracked.push(entry.path);
             }
             continue;
         }
@@ -263,22 +251,15 @@ pub(super) fn selected_changes(
         }
         let index_changed = entry.x != b' ';
         let worktree_changed = entry.y != b' ';
-        if index_changed && chosen_seen.insert(entry.path.clone()) {
-            chosen.push(entry.path.clone());
-        }
-        if include_unstaged && worktree_changed {
-            if tracked_seen.insert(entry.path.clone()) {
-                tracked.push(entry.path.clone());
-            }
-            if chosen_seen.insert(entry.path.clone()) {
-                chosen.push(entry.path);
-            }
+        if (index_changed || (include_unstaged && worktree_changed))
+            && chosen_seen.insert(entry.path.clone())
+        {
+            chosen.push(entry.path);
         }
     }
     Ok(Selection {
         chosen,
-        tracked_to_stage: tracked,
-        untracked_to_stage: untracked,
+        untracked,
         any_status,
     })
 }
@@ -317,61 +298,39 @@ pub(super) fn commit_subject(repo_path: &Path, verbose: bool) -> Option<String> 
     (!value.is_empty()).then(|| value.to_owned())
 }
 
-/// Remaining working tree changes as Git leaves them, for reporting after
-/// hooks run.
-pub(super) fn remaining_status(repo_path: &Path, verbose: bool) -> Result<Vec<String>, String> {
-    let entries = status_entries(repo_path, verbose)?;
-    Ok(entries
+/// Number of changed or untracked paths Git leaves in the working tree.
+pub(super) fn remaining_count(repo_path: &Path, verbose: bool) -> Result<usize, String> {
+    Ok(status_entries(repo_path, verbose)?
         .into_iter()
         .filter(|entry| !(entry.x == b'!' && entry.y == b'!'))
-        .map(|entry| {
-            format!(
-                "{}{} {}",
-                char::from(entry.x),
-                char::from(entry.y),
-                display_path(&entry.path)
-            )
-        })
+        .count())
+}
+
+/// Paths changed between two commits, or introduced by a root commit.
+pub(super) fn committed_paths(
+    repo_path: &Path,
+    old_head: Option<&str>,
+    new_head: &str,
+    verbose: bool,
+) -> Result<Vec<Vec<u8>>, String> {
+    let mut args = vec![
+        "diff-tree",
+        "--no-commit-id",
+        "--name-only",
+        "-r",
+        "-z",
+        "--no-renames",
+    ];
+    if let Some(old) = old_head {
+        args.push(old);
+    } else {
+        args.push("--root");
+    }
+    args.push(new_head);
+    let raw = raw_capture(repo_path, &args, verbose)?;
+    Ok(raw
+        .split(|byte| *byte == 0)
+        .filter(|field| !field.is_empty())
+        .map(<[u8]>::to_vec)
         .collect())
-}
-
-pub(super) struct IndexBackup {
-    path: PathBuf,
-    original: Option<Vec<u8>>,
-}
-
-impl IndexBackup {
-    pub(super) fn capture(repo_path: &Path, verbose: bool) -> Result<Self, String> {
-        let path = git_path(repo_path, "index", verbose)?;
-        let original = match std::fs::read(&path) {
-            Ok(bytes) => Some(bytes),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => {
-                return Err(format!(
-                    "cannot back up the Git index {}: {error}",
-                    path.display()
-                ));
-            }
-        };
-        Ok(Self { path, original })
-    }
-
-    pub(super) fn restore(&self) -> Result<(), String> {
-        match &self.original {
-            Some(bytes) => std::fs::write(&self.path, bytes).map_err(|error| {
-                format!(
-                    "could not restore the Git index {}: {error}",
-                    self.path.display()
-                )
-            }),
-            None => match std::fs::remove_file(&self.path) {
-                Ok(()) => Ok(()),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(error) => Err(format!(
-                    "could not restore the Git index {}: {error}",
-                    self.path.display()
-                )),
-            },
-        }
-    }
 }

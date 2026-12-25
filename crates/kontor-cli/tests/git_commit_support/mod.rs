@@ -25,14 +25,8 @@ pub fn commit_command(fixture: &Fixture, cwd: &Path, args: &[&str]) -> Command {
         "KONTOR_CONFIG_DIR",
         "GIT_SSH_COMMAND",
         "GIT_SSH",
-        "ASMA_ORCHESTRATION_SURFACE",
-        "ASMA_KONTOR_PROJECT_ID",
-        "ASMA_STATE_ROOT",
-        "ASMA_COMMIT_SUBJECT_MAX_LEN",
         "EXM_ORCHESTRATION_SURFACE",
         "EXM_KONTOR_PROJECT_ID",
-        "EXM_PROJECT_ID",
-        "EXM_STATE_ROOT",
     ] {
         command.env_remove(name);
     }

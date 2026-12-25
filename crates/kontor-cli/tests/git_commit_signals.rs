@@ -146,11 +146,8 @@ fn remove_commit_envs(command: &mut Command) {
         "KONTOR_CONFIG_DIR",
         "GIT_SSH_COMMAND",
         "GIT_SSH",
-        "ASMA_KONTOR_PROJECT_ID",
         "EXM_ORCHESTRATION_SURFACE",
         "EXM_KONTOR_PROJECT_ID",
-        "EXM_PROJECT_ID",
-        "EXM_STATE_ROOT",
     ] {
         command.env_remove(name);
     }
@@ -299,7 +296,7 @@ fn without_a_terminal_a_hook_reading_stdin_gets_eof_and_does_not_hang() {
         "if read -r answer; then echo \"answer:$answer\" >&2; else echo 'no terminal input' >&2; exit 1; fi\n",
     );
     let head_before = head(&module);
-    let index_before = index_bytes(&module);
+    let index_before = index_state(&module);
     let stdout_path = fixture.temp.path().join("no-terminal-out");
     let stderr_path = fixture.temp.path().join("no-terminal-err");
     let mut command = commit_command(&fixture, &module, &["-m", "feat: No terminal"]);
@@ -315,14 +312,16 @@ fn without_a_terminal_a_hook_reading_stdin_gets_eof_and_does_not_hang() {
     assert!(elapsed < Duration::from_secs(8), "took {elapsed:?}");
     assert_ne!(code, Some(0), "{text}");
     assert!(text.contains("no terminal input"), "{text}");
-    assert!(text.contains("Index restored"), "{text}");
+    assert!(text.contains("Commit failed in shared/one"), "{text}");
+    assert!(!text.contains("Index restored"), "{text}");
+    assert!(!text.contains("unchanged"), "{text}");
     assert!(!text.contains("Commit: "), "{text}");
     assert_eq!(head(&module), head_before);
-    assert_eq!(index_bytes(&module), index_before);
+    assert_eq!(index_state(&module), index_before);
 }
 
 #[test]
-fn ctrl_c_before_the_commit_stages_changes_restores_index_and_creates_nothing() {
+fn ctrl_c_before_the_commit_creates_nothing_and_keeps_the_index() {
     let fixture = Fixture::new(&["shared/one"]);
     let module = fixture.module("shared/one");
     feature(&module);
@@ -378,7 +377,8 @@ if cmd == "commit":
         fs::read_to_string(&stderr_path).unwrap_or_default()
     );
     assert_eq!(exit_status.code(), Some(130), "{text}");
-    assert!(text.contains("Index restored"), "{text}");
+    assert!(!text.contains("Index restored"), "{text}");
+    assert!(!text.contains("unchanged"), "{text}");
     assert!(text.contains("no commit was created"), "{text}");
     assert!(!text.contains("Commit: "), "{text}");
     assert_eq!(head(&module), head_before);

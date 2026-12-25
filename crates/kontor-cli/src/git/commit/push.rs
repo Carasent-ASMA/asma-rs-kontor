@@ -1,14 +1,13 @@
-//! Push target selection, upstream inspection and push execution for one
-//! repository.
+//! Push target selection, branch policy and push execution for one repository.
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::time::Duration;
+
+use kontor_core::branch::BranchName;
 
 use super::super::checkout::process;
-use super::process::{self as git_process, Outcome};
-
-const VERIFY_TIMEOUT: Duration = Duration::from_secs(15);
+use super::super::config::BranchSettings;
+use super::process as git_process;
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct RemoteConfig {
@@ -26,8 +25,6 @@ impl RemoteConfig {
 }
 
 fn read_remote_config(repo_path: &Path, verbose: bool) -> RemoteConfig {
-    // Verbose output would print `remote.<name>.url`, which can carry a
-    // password; show the command only and keep the value private.
     if verbose {
         super::say(process::display_command(
             repo_path,
@@ -182,22 +179,16 @@ pub(super) fn current_branch(repo_path: &Path, verbose: bool) -> Option<String> 
     )
 }
 
-fn config_get(repo_path: &Path, key: &str, verbose: bool) -> Result<String, ()> {
+fn config_value(repo_path: &Path, key: &str, verbose: bool) -> String {
     let result = process::read_git(repo_path, &["config", "--get", key], verbose);
     if result.success() {
-        return Ok(result.stdout.trim().to_owned());
+        result.stdout.trim().to_owned()
+    } else {
+        String::new()
     }
-    if result.code == 1 {
-        return Ok(String::new());
-    }
-    Err(())
 }
 
-fn config_value(repo_path: &Path, key: &str, verbose: bool) -> String {
-    config_get(repo_path, key, verbose).unwrap_or_default()
-}
-
-fn branch_has_upstream(repo_path: &Path, branch: &str, verbose: bool) -> bool {
+fn tracking_ref_exists(repo_path: &Path, branch: &str, verbose: bool) -> bool {
     let remote = config_value(repo_path, &format!("branch.{branch}.remote"), verbose);
     let merge_ref = config_value(repo_path, &format!("branch.{branch}.merge"), verbose);
     if remote.is_empty() || remote == "." || merge_ref.is_empty() {
@@ -219,205 +210,92 @@ fn branch_has_upstream(repo_path: &Path, branch: &str, verbose: bool) -> bool {
     result.success() && !result.stdout.trim().is_empty()
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum UpstreamState {
-    Detached,
-    NoUpstream,
-    TrackingRefMissing,
-    Resolved { ahead: usize, behind: usize },
-    Unreadable,
+pub(super) fn is_protected_branch(branch: &str, base_branch: Option<&str>) -> bool {
+    matches!(branch, "main" | "master") || base_branch == Some(branch)
 }
 
-#[derive(Debug, Clone)]
-pub(super) struct BranchUpstream {
-    pub state: UpstreamState,
-    pub detail: String,
-}
-
-impl BranchUpstream {
-    fn new(state: UpstreamState, detail: String) -> Self {
-        Self { state, detail }
-    }
-
-    pub(super) fn is_unreadable(&self) -> bool {
-        self.state == UpstreamState::Unreadable
-    }
-
-    pub(super) fn publication_push_pending(&self) -> bool {
-        match self.state {
-            UpstreamState::Unreadable => false,
-            UpstreamState::TrackingRefMissing => true,
-            UpstreamState::NoUpstream => true,
-            UpstreamState::Resolved { ahead, .. } => ahead > 0,
-            UpstreamState::Detached => false,
-        }
-    }
-}
-
-fn resolve_upstream_ref(repo_path: &Path, branch: &str, verbose: bool) -> (Option<String>, String) {
-    let spec = format!("{branch}@{{u}}");
-    let result = process::read_git(
-        repo_path,
-        &["rev-parse", "--symbolic-full-name", &spec],
-        verbose,
-    );
-    if result.success() {
-        let reference = result.stdout.trim();
-        if !reference.is_empty() {
-            return (Some(reference.to_owned()), String::new());
-        }
-    }
-    let detail = result
-        .stderr
-        .lines()
-        .chain(result.stdout.lines())
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or("git cannot name the upstream branch")
-        .to_owned();
-    (None, detail)
-}
-
-fn mapped_upstream_ref(repo_path: &Path, branch: &str, verbose: bool) -> Option<Option<String>> {
-    let reference = format!("refs/heads/{branch}");
-    let result = process::read_git(
-        repo_path,
-        &[
-            "for-each-ref",
-            "--format=%(refname)%09%(upstream)",
-            &reference,
-        ],
-        verbose,
-    );
-    if !result.success() {
-        return None;
-    }
-    for line in result.stdout.lines() {
-        let (refname, upstream) = line.split_once('\t').unwrap_or((line, ""));
-        if refname == reference {
-            return Some(Some(upstream.trim().to_owned()));
-        }
-    }
-    None
-}
-
-fn tracking_counts(repo_path: &Path, tracking_ref: &str, verbose: bool) -> Option<(usize, usize)> {
-    let range = format!("{tracking_ref}...HEAD");
-    let result = process::read_git(
-        repo_path,
-        &["rev-list", "--left-right", "--count", &range],
-        verbose,
-    );
-    if !result.success() {
-        return None;
-    }
-    let mut parts = result.stdout.split_whitespace();
-    let behind = parts.next()?.parse::<usize>().ok()?;
-    let ahead = parts.next()?.parse::<usize>().ok()?;
-    if parts.next().is_some() {
-        return None;
-    }
-    Some((behind, ahead))
-}
-
-fn ref_store_holds_unresolvable_ref(repo_path: &Path, reference: &str, verbose: bool) -> bool {
-    let verify = process::read_git(
-        repo_path,
-        &["show-ref", "--verify", "--quiet", reference],
-        verbose,
-    );
-    if verify.code != 1 {
-        return true;
-    }
-    let path_result =
-        process::read_git(repo_path, &["rev-parse", "--git-path", reference], verbose);
-    if !path_result.success() {
-        return true;
-    }
-    let raw = path_result.stdout.trim();
-    if raw.is_empty() {
-        return true;
-    }
-    let path = super::super::gitcmd::resolve_git_path(repo_path, raw);
-    match std::fs::symlink_metadata(&path) {
-        Err(error)
-            if matches!(
-                error.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            ) =>
-        {
-            false
-        }
-        Err(_) => true,
-        Ok(metadata) => !metadata.is_dir(),
-    }
-}
-
-pub(super) fn inspect_upstream(repo_path: &Path, branch: &str, verbose: bool) -> BranchUpstream {
-    if branch.is_empty() {
-        return BranchUpstream::new(UpstreamState::Detached, "detached HEAD".to_owned());
-    }
-    let remote = match config_get(repo_path, &format!("branch.{branch}.remote"), verbose) {
-        Ok(value) => value,
-        Err(()) => {
-            return BranchUpstream::new(
-                UpstreamState::Unreadable,
-                "the branch tracking configuration is unreadable".to_owned(),
-            );
-        }
+fn is_release_branch(branch: &str) -> bool {
+    let Some(rest) = branch.strip_prefix("releases/v") else {
+        return false;
     };
-    let merge = match config_get(repo_path, &format!("branch.{branch}.merge"), verbose) {
-        Ok(value) => value,
-        Err(()) => {
-            return BranchUpstream::new(
-                UpstreamState::Unreadable,
-                "the branch tracking configuration is unreadable".to_owned(),
-            );
-        }
-    };
-    if remote.is_empty() && merge.is_empty() {
-        return BranchUpstream::new(UpstreamState::NoUpstream, String::new());
+    let parts: Vec<&str> = rest.split('.').collect();
+    parts.len() == 3
+        && parts
+            .iter()
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+pub(super) fn validate_publication_branch(
+    branch: &str,
+    branch_settings: &BranchSettings,
+    project_key: Option<&str>,
+) -> Result<(), String> {
+    if is_release_branch(branch) {
+        return Ok(());
     }
-    if remote.is_empty() || merge.is_empty() {
-        return BranchUpstream::new(
-            UpstreamState::TrackingRefMissing,
-            "the branch tracking configuration is incomplete".to_owned(),
+    let name = BranchName::parse(branch).map_err(|refusal| refusal.rule().to_owned())?;
+    let types = branch_settings
+        .branch_rules
+        .as_ref()
+        .map(|rules| rules.types.as_slice())
+        .or(branch_settings.branch_types.as_deref());
+    if let Some(types) = types
+        && !types.contains(&name.branch_type())
+    {
+        return Err(
+            "branch_type_unknown: the branch type must be one selected by project.branch.types"
+                .to_owned(),
         );
     }
-    let (tracking_ref, detail) = resolve_upstream_ref(repo_path, branch, verbose);
-    if let Some(tracking_ref) = tracking_ref {
-        return match tracking_counts(repo_path, &tracking_ref, verbose) {
-            Some((behind, ahead)) => {
-                BranchUpstream::new(UpstreamState::Resolved { ahead, behind }, String::new())
+    if let Some(key) = name.key() {
+        let expected = branch_settings
+            .tracker_project_key
+            .as_deref()
+            .or(project_key);
+        if let Some(expected) = expected {
+            let prefix = key
+                .as_str()
+                .split_once('-')
+                .map(|(prefix, _)| prefix)
+                .unwrap_or("");
+            if prefix != expected {
+                return Err(
+                    "branch_binding_mismatch: the branch key is not a key of the configured tracker project"
+                        .to_owned(),
+                );
             }
-            None => BranchUpstream::new(
-                UpstreamState::Unreadable,
-                format!("cannot compare {tracking_ref} with HEAD"),
-            ),
-        };
+        }
     }
-    let Some(Some(mapped)) = mapped_upstream_ref(repo_path, branch, verbose) else {
-        return BranchUpstream::new(UpstreamState::Unreadable, detail);
-    };
-    if mapped.is_empty() {
-        return BranchUpstream::new(UpstreamState::TrackingRefMissing, detail);
-    }
-    if ref_store_holds_unresolvable_ref(repo_path, &mapped, verbose) {
-        let reason = format!("the upstream ref {mapped} cannot be read");
-        return BranchUpstream::new(UpstreamState::Unreadable, format!("{reason} ({detail})"));
-    }
-    BranchUpstream::new(UpstreamState::TrackingRefMissing, detail)
+    Ok(())
 }
 
-pub(super) fn readable_upstream_message(
-    label: &str,
-    branch: &str,
-    upstream: &BranchUpstream,
-) -> String {
-    format!(
-        "Cannot establish the push state of {label} branch '{branch}'\nReason: {}\nRefusing to continue: an unreadable upstream is not evidence that nothing is pending.\nRepair the tracking, for example `git branch --set-upstream-to=<remote>/{branch} {branch}`, or push the branch explicitly, then retry.",
-        upstream.detail
-    )
+pub(super) fn branch_policy_hints(
+    branch_settings: &BranchSettings,
+    project_key: Option<&str>,
+) -> Vec<String> {
+    let project = branch_settings
+        .tracker_project_key
+        .as_deref()
+        .or(project_key)
+        .unwrap_or("KEY");
+    let types = branch_settings
+        .branch_rules
+        .as_ref()
+        .map(|rules| rules.types.as_slice())
+        .or(branch_settings.branch_types.as_deref())
+        .unwrap_or(&[]);
+    let shown = types
+        .iter()
+        .map(|kind| kind.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    vec![
+        format!("Expected: <type>/{project}-<number>-<slug> (types: {shown})"),
+        format!(
+            "Create it deterministically: kontor git --repo <context> checkout -b --from {project}-<number>"
+        ),
+        "Hotpatch lines are the only keyless form: releases/v<major>.<minor>.<patch>".to_owned(),
+    ]
 }
 
 pub(super) struct PushTarget {
@@ -432,7 +310,7 @@ impl PushTarget {
     }
 }
 
-pub(super) fn read_remotes(repo_path: &Path, verbose: bool) -> Vec<String> {
+fn read_remotes(repo_path: &Path, verbose: bool) -> Vec<String> {
     let result = process::read_git(repo_path, &["remote"], verbose);
     if !result.success() {
         return Vec::new();
@@ -459,7 +337,7 @@ pub(super) fn build_push_targets(
         ));
     }
     let refspec = format!("HEAD:refs/heads/{branch}");
-    let track = !branch_has_upstream(repo_path, branch, verbose);
+    let track = !tracking_ref_exists(repo_path, branch, verbose);
     let config = read_remote_config(repo_path, verbose);
     let selected = select_push_remotes(&config, &remotes, branch);
     let mut targets = Vec::new();
@@ -485,20 +363,9 @@ pub(super) fn build_push_targets(
     Ok(targets)
 }
 
-pub(super) fn run_push_target(repo_path: &Path, target: &PushTarget, stream: bool) -> Outcome {
+pub(super) fn run_push_target(repo_path: &Path, target: &PushTarget) -> git_process::Outcome {
     let args: Vec<&str> = target.args.iter().map(String::as_str).collect();
-    let ssh = git_process::push_ssh_env(repo_path);
-    let envs: Vec<(&str, &str)> = ssh.into_iter().collect();
-    git_process::run_str(repo_path, &args, &envs, true, stream, None)
-}
-
-/// Whether a failed push output says the remote branch moved on.
-pub(super) fn failed_because_remote_moved(outcome: &Outcome) -> bool {
-    let combined = outcome.combined().to_ascii_lowercase();
-    combined.contains("non-fast-forward")
-        || combined.contains("fetch first")
-        || combined.contains("[rejected]")
-        || combined.contains("updates were rejected")
+    git_process::run(repo_path, &args, &[], true)
 }
 
 pub(super) fn remote_branch_sha(
@@ -507,25 +374,17 @@ pub(super) fn remote_branch_sha(
     branch: &str,
 ) -> Result<Option<String>, String> {
     let reference = format!("refs/heads/{branch}");
-    let outcome = git_process::verify_remote(
+    let outcome = git_process::remote_check(
         repo_path,
         &["ls-remote", "--heads", "--", remote, reference.as_str()],
-        VERIFY_TIMEOUT,
     );
     if outcome.timed_out {
         return Err("remote check timed out".to_owned());
     }
     if outcome.code != 0 {
-        let detail = outcome
-            .stderr
-            .lines()
-            .chain(outcome.stdout.lines())
-            .map(str::trim)
-            .find(|line| !line.is_empty())
-            .unwrap_or("git ls-remote failed");
-        return Err(git_process::redact_url_credentials(detail));
+        return Err("remote check failed".to_owned());
     }
-    for line in outcome.stdout.lines() {
+    for line in outcome.output.lines() {
         let (sha, name) = line.split_once('\t').unwrap_or((line, ""));
         if name.trim() == reference {
             let sha = sha.trim();
@@ -537,15 +396,32 @@ pub(super) fn remote_branch_sha(
     Ok(None)
 }
 
-pub(super) fn upstream_for_label(
+/// The remote branch commit when it is not contained in the local commit.
+pub(super) fn remote_moved_on(
     repo_path: &Path,
-    label: &str,
+    remote: &str,
     branch: &str,
-    verbose: bool,
-) -> Result<BranchUpstream, String> {
-    let upstream = inspect_upstream(repo_path, branch, verbose);
-    if upstream.is_unreadable() {
-        return Err(readable_upstream_message(label, branch, &upstream));
+    local_sha: &str,
+) -> Option<String> {
+    let remote_sha = remote_branch_sha(repo_path, remote, branch)
+        .ok()
+        .flatten()?;
+    if remote_sha == local_sha {
+        return None;
     }
-    Ok(upstream)
+    let object = format!("{remote_sha}^{{commit}}");
+    let exists = process::read_git(repo_path, &["cat-file", "-e", &object], false);
+    if !exists.success() {
+        return Some(remote_sha);
+    }
+    let ancestor = process::read_git(
+        repo_path,
+        &["merge-base", "--is-ancestor", &remote_sha, local_sha],
+        false,
+    );
+    if ancestor.code == 1 {
+        Some(remote_sha)
+    } else {
+        None
+    }
 }

@@ -170,7 +170,6 @@ fn git_group() -> Command {
                 .value_name("NAME")
                 .global(true)
                 .action(ArgAction::Set)
-                .allow_hyphen_values(true)
                 .help("Target repository, path or workspace root alias"),
         )
         .subcommand(
@@ -401,7 +400,6 @@ fn git_group() -> Command {
                         .long("config-dir")
                         .value_name("PATH")
                         .action(ArgAction::Set)
-                        .allow_hyphen_values(true)
                         .help("Selected project config folder; overrides KONTOR_CONFIG_DIR"),
                 )
                 .arg(
@@ -409,7 +407,6 @@ fn git_group() -> Command {
                         .long("project-root")
                         .value_name("PATH")
                         .action(ArgAction::Set)
-                        .allow_hyphen_values(true)
                         .help("Workspace root; defaults to walking up to the repository catalog"),
                 ),
         )

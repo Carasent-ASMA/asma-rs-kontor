@@ -17,9 +17,8 @@ use super::{say, warn};
 use crate::surface::{kontor_governs, surface_variable};
 
 const ATTEST_TIMEOUT: Duration = Duration::from_secs(60);
-const NEUTRAL_STATE_ROOT_ENV: &str = "KONTOR_STATE_ROOT";
-const NEUTRAL_PROJECT_ID_ENV: &str = "KONTOR_PROJECT_ID";
-const LEGACY_PROJECT_ID_ENV: &str = "ASMA_KONTOR_PROJECT_ID";
+const STATE_ROOT_ENV: &str = "KONTOR_STATE_ROOT";
+const PROJECT_ID_ENV: &str = "KONTOR_PROJECT_ID";
 
 #[derive(Debug)]
 enum Decision {
@@ -70,11 +69,7 @@ fn first_env(candidates: Vec<String>) -> Option<(String, String)> {
 }
 
 fn state_root(project_key: Option<&str>) -> PathBuf {
-    let mut candidates = vec![NEUTRAL_STATE_ROOT_ENV.to_owned()];
-    if let Some(name) = project_env_name(project_key, "STATE_ROOT") {
-        candidates.push(name);
-    }
-    if let Some((_, value)) = first_env(candidates) {
+    if let Some(value) = env_nonempty(STATE_ROOT_ENV) {
         return PathBuf::from(value);
     }
     let home = std::env::var_os("HOME")
@@ -93,14 +88,12 @@ fn realm_configured(root: &Path) -> bool {
 }
 
 fn project_id_env(project_key: Option<&str>) -> Option<String> {
-    let mut candidates = vec![NEUTRAL_PROJECT_ID_ENV.to_owned()];
-    if let Some(name) = project_env_name(project_key, "KONTOR_PROJECT_ID") {
+    let mut candidates = vec![PROJECT_ID_ENV.to_owned()];
+    if let Some(name) = project_env_name(project_key, "KONTOR_PROJECT_ID")
+        && name != PROJECT_ID_ENV
+    {
         candidates.push(name);
     }
-    if let Some(name) = project_env_name(project_key, "PROJECT_ID") {
-        candidates.push(name);
-    }
-    candidates.push(LEGACY_PROJECT_ID_ENV.to_owned());
     first_env(candidates).map(|(_, value)| value)
 }
 
@@ -268,10 +261,10 @@ async fn realm_attest(
             {
                 id.to_owned()
             } else {
-                let name = project_env_name(project_key.as_deref(), "PROJECT_ID")
-                    .unwrap_or_else(|| NEUTRAL_PROJECT_ID_ENV.to_owned());
+                let name = project_env_name(project_key.as_deref(), "KONTOR_PROJECT_ID")
+                    .unwrap_or_else(|| PROJECT_ID_ENV.to_owned());
                 return Err(AttestError::Unavailable(format!(
-                    "several Kontor projects exist; set {NEUTRAL_PROJECT_ID_ENV} or {name} to the governing one"
+                    "several Kontor projects exist; set {PROJECT_ID_ENV} or {name} to the governing one"
                 )));
             }
         }

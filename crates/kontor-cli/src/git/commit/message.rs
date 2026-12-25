@@ -20,7 +20,6 @@ const DEFAULT_SUBJECT_MAX_LENGTH: usize = 72;
 const SKIP_JIRA_KEY_MARKER: &str = "--skip-jira-key";
 const FORCE_RELEASE_MARKER: &str = "--force-release";
 const SKIP_BUILD_MARKER: &str = "[skip build]";
-const PROTECTED_PUSH_MARKER: &str = "[ASMA-POLICY]";
 
 #[derive(Debug, Clone)]
 pub(super) struct Rules {
@@ -218,13 +217,23 @@ fn git_user_label(repo_path: &Path) -> String {
     "unknown-user".to_owned()
 }
 
-fn protected_push_notice(message: &str, repo_path: &Path) -> String {
-    if message.contains(PROTECTED_PUSH_MARKER) {
+fn protected_push_marker(project_key: Option<&str>) -> String {
+    let key = project_key
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+        .unwrap_or("KONTOR")
+        .to_ascii_uppercase();
+    format!("[{key}-POLICY]")
+}
+
+fn protected_push_notice(message: &str, repo_path: &Path, project_key: Option<&str>) -> String {
+    let marker = protected_push_marker(project_key);
+    if message.contains(&marker) {
         return message.to_owned();
     }
     let label = git_user_label(repo_path);
     format!(
-        "{message}\n\n{PROTECTED_PUSH_MARKER} --allow-protected-push was used for this commit flow by {label}.\nPushing to protected branches may fail or violate team policy if you are not authorized."
+        "{message}\n\n{marker} --allow-protected-push was used for this commit flow by {label}.\nPushing to protected branches may fail or violate team policy if you are not authorized."
     )
 }
 
@@ -235,12 +244,17 @@ pub(super) struct Markers {
     pub allow_protected_push: bool,
 }
 
-pub(super) fn build_message(message: &str, markers: &Markers, repo_path: &Path) -> String {
+pub(super) fn build_message(
+    message: &str,
+    markers: &Markers,
+    repo_path: &Path,
+    project_key: Option<&str>,
+) -> String {
     let mut built = append_body_marker(message, markers.skip_jira_key, SKIP_JIRA_KEY_MARKER);
     built = append_body_marker(&built, markers.force_release, FORCE_RELEASE_MARKER);
     built = append_body_marker(&built, markers.skip_build, SKIP_BUILD_MARKER);
     if markers.allow_protected_push {
-        built = protected_push_notice(&built, repo_path);
+        built = protected_push_notice(&built, repo_path, project_key);
     }
     built
 }

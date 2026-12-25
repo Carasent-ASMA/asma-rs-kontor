@@ -4,6 +4,7 @@ use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::extract::{Path as AxumPath, State};
 use axum::http::{HeaderMap, Method, StatusCode};
@@ -29,6 +30,7 @@ struct RealmState {
     attest_responses: Arc<Mutex<VecDeque<(u16, Value)>>>,
     attest_requests: Arc<Mutex<Vec<RealmRequest>>>,
     project_requests: Arc<Mutex<usize>>,
+    attest_delay: Arc<Mutex<Option<Duration>>>,
 }
 
 pub struct RealmServer {
@@ -43,6 +45,7 @@ impl RealmServer {
             attest_responses: Arc::new(Mutex::new(VecDeque::new())),
             attest_requests: Arc::new(Mutex::new(Vec::new())),
             project_requests: Arc::new(Mutex::new(0)),
+            attest_delay: Arc::new(Mutex::new(None)),
         };
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -76,6 +79,10 @@ impl RealmServer {
             .lock()
             .unwrap()
             .push_back((status, body));
+    }
+
+    pub fn set_attest_delay(&self, delay: Duration) {
+        *self.state.attest_delay.lock().unwrap() = Some(delay);
     }
 
     pub fn attest_requests(&self) -> Vec<RealmRequest> {
@@ -114,6 +121,10 @@ async fn realm_attest(
         authorization,
         body: Some(body),
     });
+    let delay = *state.attest_delay.lock().unwrap();
+    if let Some(delay) = delay {
+        tokio::time::sleep(delay).await;
+    }
     let response = state
         .attest_responses
         .lock()

@@ -115,11 +115,8 @@ pub(crate) fn write(cwd: &Path) -> Command {
 /// credential variable, and does not close stdin or create a background
 /// process group when the person has a terminal. Without a terminal a network
 /// command disables terminal prompts so nothing waits forever.
-pub(crate) fn interactive(cwd: &Path, terminal: bool, network: bool) -> Command {
+pub(crate) fn interactive(cwd: &Path, terminal: bool) -> Command {
     let mut command = base_command(false);
-    // Plain Git does not add these to a hook environment. A terminal command
-    // inherits the person's stdin directly; a network command without a
-    // terminal cannot prompt for a password or passphrase.
     command.env_remove("GIT_TERMINAL_PROMPT");
     let jira_names: Vec<OsString> = std::env::vars_os()
         .filter_map(|(name, _)| {
@@ -131,7 +128,7 @@ pub(crate) fn interactive(cwd: &Path, terminal: bool, network: bool) -> Command 
     for name in jira_names {
         command.env_remove(name);
     }
-    if network && !terminal {
+    if !terminal {
         command.env("GIT_TERMINAL_PROMPT", "0");
     }
     command

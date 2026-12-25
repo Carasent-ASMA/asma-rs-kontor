@@ -332,7 +332,7 @@ fn message_rules_markers_and_protected_notice() {
     let text = combined(&output);
     assert_eq!(output.status.code(), Some(0), "{text}");
     let message = commit_message(&module);
-    let expected = "docs!(api): Short change\n\nBody line\n- bullet item\n\n--skip-jira-key\n\n--force-release\n\n[skip build]\n\n[ASMA-POLICY] --allow-protected-push was used for this commit flow by Test.\nPushing to protected branches may fail or violate team policy if you are not authorized.";
+    let expected = "docs!(api): Short change\n\nBody line\n- bullet item\n\n--skip-jira-key\n\n--force-release\n\n[skip build]\n\n[EXM-POLICY] --allow-protected-push was used for this commit flow by Test.\nPushing to protected branches may fail or violate team policy if you are not authorized.";
     assert_eq!(message, expected);
 }
 
@@ -496,8 +496,8 @@ fn dry_run_plans_without_touching_index_refs_hooks_or_remote() {
     assert_eq!(output.status.code(), Some(0), "{text}");
     assert!(text.contains("Selected files (2):"), "{text}");
     assert!(text.contains("Commit message:"), "{text}");
-    assert!(text.contains("add --update -- unstaged.txt"), "{text}");
-    assert!(text.contains("commit -m 'feat: Plan only'"), "{text}");
+    assert!(text.contains("commit -a -m 'feat: Plan only'"), "{text}");
+    assert!(!text.contains("add --update"), "{text}");
     assert!(
         text.contains("push --set-upstream origin HEAD:refs/heads/feat/EXM-7-dry"),
         "{text}"
@@ -648,7 +648,7 @@ fn refuses_detached_head_and_index_lock() {
 }
 
 #[test]
-fn hook_failure_restores_index_in_all_layouts_and_reports_leftovers() {
+fn hook_failure_keeps_index_without_restore_in_all_layouts() {
     for (name, layout) in [
         ("in-folder", ModuleLayout::InFolder),
         ("external-git-dir", ModuleLayout::ExternalGitDir),
@@ -684,13 +684,17 @@ fn hook_failure_restores_index_in_all_layouts_and_reports_leftovers() {
             after_status.contains("hook-left.txt"),
             "{name}: {after_status}"
         );
-        assert!(text.contains("Index restored"), "{name}: {text}");
+        assert!(!text.contains("Index restored"), "{name}: {text}");
+        assert!(!text.contains("unchanged"), "{name}: {text}");
         assert!(
-            text.contains("--include-* staging was rolled back"),
+            text.contains("Uncommitted files remaining in shared/one: 3"),
             "{name}: {text}"
         );
-        assert!(text.contains("hook-left.txt"), "{name}: {text}");
-        assert!(text.contains("Files as left by Git"), "{name}: {text}");
+        assert!(!text.contains("hook-left.txt"), "{name}: {text}");
+        assert!(
+            text.contains("Commit failed in shared/one"),
+            "{name}: {text}"
+        );
         assert!(!text.contains("Commit: "), "{name}: {text}");
         assert_eq!(
             fs::read_to_string(module.join("hook-left.txt")).unwrap(),
@@ -751,13 +755,15 @@ fn hooks_run_once_in_plain_git_env_without_jira_and_leave_changes_reported() {
         "JIRA variables leaked into hook env:\n{env}"
     );
     assert!(
-        !env.lines()
-            .any(|line| line.starts_with("GIT_TERMINAL_PROMPT=")),
-        "plain-Git hook env must not carry GIT_TERMINAL_PROMPT:\n{env}"
+        env.lines().any(|line| line == "GIT_TERMINAL_PROMPT=0"),
+        "without a terminal Git must disable terminal prompts:\n{env}"
     );
     assert!(env.contains("KONTOR_TEST_HOOK_ENV=kept"), "{env}");
-    assert!(text.contains("Working tree after commit"), "{text}");
-    assert!(text.contains("after-hook.txt"), "{text}");
+    assert!(
+        text.contains("Uncommitted files remaining in shared/one: 1"),
+        "{text}"
+    );
+    assert!(!text.contains("after-hook.txt"), "{text}");
     assert_eq!(
         fs::read_to_string(module.join("after-hook.txt")).unwrap(),
         "after hook\n"
