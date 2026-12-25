@@ -25,7 +25,7 @@ use clap_complete::engine::{ArgValueCandidates, ArgValueCompleter, CompletionCan
 use kontor_mcp::{ArgType, CallerTier, REGISTRY, ToolSpec};
 
 /// Command groups declared directly in the CLI beside the registry commands.
-pub(crate) const EXPLICIT_GROUPS: &[&str] = &["fleet", "git"];
+pub(crate) const EXPLICIT_GROUPS: &[&str] = &["fleet", "git", "session"];
 
 /// The only spellings `str::parse::<bool>` accepts.
 const BOOL_VALUES: &[&str] = &["true", "false"];
@@ -125,8 +125,41 @@ fn explicit_command(name: &str) -> Command {
     match name {
         "fleet" => fleet_group(),
         "git" => git_group(),
+        "session" => session_group(),
         other => panic!("explicit command group {other} is not declared"),
     }
+}
+
+/// The `session` group: local chat identity changes with no route or credential.
+fn session_group() -> Command {
+    Command::new("session")
+        .about("Change how this chat identifies its work.")
+        .subcommand_required(true)
+        .arg_required_else_help(true)
+        .subcommand(
+            Command::new("key")
+                .about("Set this ad hoc lead chat's visible Jira key and jira.issue label.")
+                .arg(
+                    Arg::new("key")
+                        .value_name("KEY")
+                        .required(true)
+                        .action(ArgAction::Set)
+                        .help("Jira issue key whose epic or own key names the chat"),
+                )
+                .arg(
+                    Arg::new("correct")
+                        .long("correct")
+                        .action(ArgAction::SetTrue)
+                        .help("Replace an already set Jira key on this lead chat"),
+                )
+                .arg(
+                    Arg::new("config_dir")
+                        .long("config-dir")
+                        .value_name("PATH")
+                        .action(ArgAction::Set)
+                        .help("Selected project config folder; overrides KONTOR_CONFIG_DIR"),
+                ),
+        )
 }
 
 /// The `fleet` group: it starts the workflow pack's own program.

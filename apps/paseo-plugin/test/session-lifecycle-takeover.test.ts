@@ -3029,6 +3029,38 @@ it("keeps an exact confirmed opening title while reconciling the operator title 
   expect(await h.fence()).toEqual([]);
 });
 
+it("takes over a renamed lead chat whose visible title carries its jira.issue key while title.auto stays ADHOC", async () => {
+  const requestId = randomUUID(), autoTitle = "LSA • ADHOC • CHECK THE PARSER", visibleTitle = "LSA • ASMA-123 • CHECK THE PARSER";
+  const original = "LSA • ADHOC • NEW CONVERSATION ABCDEF12";
+  const creationLabels = { role: "LSA", "create.request": requestId, "title.auto": original, persona: personaVersion("lsa-chat", true) };
+  const predecessor = agent("chat-keyed", { title: visibleTitle,
+    labels: { ...creationLabels, "title.auto": autoTitle, "jira.issue": "ASMA-123" } });
+  const h = await host({ predecessor, workspace: { ...WORKSPACE, name: "ADHOC" }, targetProvider: "claude" });
+  const record = { request: { requestId, title: original, openingChat: true, autoTopic: true, projectId: WORKSPACE.projectId,
+    cwd: predecessor.cwd, workspaceId: predecessor.workspaceId!, labels: creationLabels,
+    provider: predecessor.provider, model: predecessor.model!, effort: "high", modeId: "default", at: "2026-10-25T08:00:00Z" },
+    outcome: { requestId, state: "verified" as const, title: original, agentId: predecessor.id, workspaceId: predecessor.workspaceId!,
+      message: "Created and verified", differences: [], persona: "supported" as const, checkedAt: "2026-10-25T08:00:00Z" } };
+  h.deps.create = { ...h.deps.create, record: async () => record };
+  const review = () => h.service.review({ agentId: predecessor.id, bindingKey: null, route: { provider: "claude", model: "claude-opus-5", effort: "xhigh" } });
+  const dir = join(h.createRoot, "topics");
+  await makeDirectory(dir, { recursive: true });
+  await writeFile(join(dir, requestId + ".named"), predecessor.id);
+  await writeFile(join(dir, requestId + ".confirmed"), JSON.stringify({ requestId, agentId: predecessor.id, title: autoTitle, creation: hash(JSON.stringify(record)) }));
+  const accepted = await review();
+  expect(accepted.state, accepted.message).toBe("ready");
+  expect(accepted.successor?.title).toBe(visibleTitle);
+  await writeFile(join(dir, requestId + ".confirmed"), JSON.stringify({ requestId, agentId: predecessor.id, title: visibleTitle, creation: hash(JSON.stringify(record)) }));
+  expect((await review()).state).toBe("ready");
+  expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([0, 0, 0]);
+  expect(await h.fence()).toEqual([]);
+  const applied = await h.apply(await review());
+  expect(applied, applied.message).toMatchObject({ state: "succeeded", phase: "done" });
+  const successor = [...h.agents.values()].find((entry) => entry.id !== predecessor.id)!;
+  expect(successor.title).toBe(visibleTitle);
+  expect(successor.labels).toMatchObject({ "title.auto": autoTitle, "jira.issue": "ASMA-123" });
+});
+
 describe("created and promoted lead refresh under supported takeover", () => {
   const originalTitle = "LSA • ADHOC • Route review";
   const epicSearch: JiraSearch = async ({ query }) => ({

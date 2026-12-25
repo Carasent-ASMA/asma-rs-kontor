@@ -37,6 +37,21 @@ describe("bounded public Paseo CLI stop", () => {
     expect(calls).toHaveLength(1);
   });
 
+  it("writes the ADHOC title.auto for a visible keyed lead title and validates matching topics", async () => {
+    const calls: string[][] = [];
+    const cli = createPaseoPublicCli(config, async (_command, args) => { calls.push(args); return "{}"; });
+    await cli.nameChat(SOURCE, "LSA • ASMA-123 • ROUTE REVIEW");
+    expect(calls).toEqual([["agent", "update", SOURCE, "--name", "LSA • ASMA-123 • ROUTE REVIEW",
+      "--label", "title.auto=LSA • ADHOC • ROUTE REVIEW", "--json", "--home", config.paseoHome]]);
+    await cli.nameChat(SOURCE, "LSA • ADHOC • ROUTE REVIEW");
+    expect(calls[1]).toEqual(["agent", "update", SOURCE, "--name", "LSA • ADHOC • ROUTE REVIEW",
+      "--label", "title.auto=LSA • ADHOC • ROUTE REVIEW", "--json", "--home", config.paseoHome]);
+    await expect(cli.nameChat(SOURCE, "LSA • ASMA-123 • ROUTE REVIEW", "LSA • ADHOC • ANOTHER TOPIC")).rejects.toThrow("Invalid chat title");
+    await expect(cli.nameChat(SOURCE, "LSA • ASMA-123 • route review")).rejects.toThrow("Invalid chat title");
+    await expect(cli.nameChat(SOURCE, "LSA • ASMA-0 • ROUTE REVIEW")).rejects.toThrow("Invalid chat title");
+    expect(calls).toHaveLength(2);
+  });
+
   it.each([
     ["home only", { paseoHome: "/srv/paseo", paseoHost: null }, ["--home", "/srv/paseo"]],
     ["host only", { paseoHome: null, paseoHost: "127.0.0.1:6767" }, ["--host", "127.0.0.1:6767"]],

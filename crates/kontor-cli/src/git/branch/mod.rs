@@ -10,6 +10,8 @@ mod hotpatch;
 mod jira;
 mod name;
 
+pub(crate) use jira::session_jira;
+
 use std::ffi::OsStr;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -421,6 +423,11 @@ fn run_create_with(
     );
     if class == ExitClass::Success {
         say(format!("Branch ready in 1 repo(s): {branch_name}"));
+        if !options.dry_run
+            && let Some(read) = issue.read.as_ref()
+        {
+            crate::session::hook_after_branch(&branch_config, read);
+        }
     }
     class
 }

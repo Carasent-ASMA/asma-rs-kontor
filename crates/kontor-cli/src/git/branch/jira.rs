@@ -15,7 +15,7 @@ use kontor_jira::{
 use crate::output::ExitClass;
 
 use super::super::checkout::process::{error, say};
-use super::super::config::BranchSettings;
+use super::super::config::{BranchSettings, TrackerSettings};
 use super::{Interrupted, run_future, run_future_interruptible};
 
 const COMMAND_REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
@@ -29,6 +29,8 @@ pub(crate) struct JiraIssue {
     pub key: String,
     pub summary: String,
     pub issue_type: String,
+    /// The complete read answer, kept so a branch hook never reads the issue again.
+    pub read: Option<JiraReadIssue>,
 }
 
 /// Strip terminal/control characters from text that came from Jira (or a
@@ -85,7 +87,7 @@ fn env_nonempty(name: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-fn tracker_project_key(settings: &BranchSettings) -> Result<String, String> {
+fn tracker_project_key(settings: &TrackerSettings) -> Result<String, String> {
     let Some(project_key) = settings
         .tracker_project_key
         .as_deref()
@@ -106,7 +108,10 @@ struct ClientSettings {
     request_timeout: Duration,
 }
 
-fn build_client(settings: &BranchSettings, limits: ClientSettings) -> Result<JiraReadOnly, String> {
+fn build_client(
+    settings: &TrackerSettings,
+    limits: ClientSettings,
+) -> Result<JiraReadOnly, String> {
     let project_key = tracker_project_key(settings)?;
     let site = settings
         .tracker_site
@@ -233,10 +238,14 @@ pub(crate) fn build_search_jql(project_key: &str, query: &SearchQuery) -> String
 }
 
 fn convert_issue(issue: JiraReadIssue) -> JiraIssue {
+    let key = issue.key.clone();
+    let summary = sanitize(&issue.summary);
+    let issue_type = sanitize(&issue.issue_type);
     JiraIssue {
-        key: issue.key,
-        summary: sanitize(&issue.summary),
-        issue_type: sanitize(&issue.issue_type),
+        key,
+        summary,
+        issue_type,
+        read: Some(issue),
     }
 }
 
@@ -329,7 +338,7 @@ pub(crate) fn resolve_issue(
 ) -> Result<JiraIssue, ExitClass> {
     let normalized = normalize_issue_key(source);
     if manual {
-        if let Err(problem) = tracker_project_key(settings) {
+        if let Err(problem) = tracker_project_key(&settings.tracker()) {
             error(problem);
             return Err(ExitClass::Unexpected);
         }
@@ -347,11 +356,12 @@ pub(crate) fn resolve_issue(
             key: normalized,
             summary: title.to_owned(),
             issue_type: "manual".to_owned(),
+            read: None,
         });
     }
 
     let client = match build_client(
-        settings,
+        &settings.tracker(),
         ClientSettings {
             attempts: COMMAND_ATTEMPTS,
             connect_timeout: COMMAND_REQUEST_TIMEOUT,
@@ -434,7 +444,7 @@ pub(crate) fn completion_issues(
     current: &str,
 ) -> Option<Vec<JiraIssue>> {
     let client = build_client(
-        settings,
+        &settings.tracker(),
         ClientSettings {
             attempts: 1,
             connect_timeout: COMPLETION_CONNECT_TIMEOUT,
@@ -447,4 +457,63 @@ pub(crate) fn completion_issues(
     let jql = build_search_jql(project_key, &query);
     let page = run_future(client.search_page(&jql, None)).ok()?;
     Some(filter_issues(page.issues, project_key, &query))
+}
+
+/// The read-only Jira lookup used by `kontor session key`.
+pub(crate) struct SessionJira {
+    client: JiraReadOnly,
+    project_key: String,
+}
+
+impl SessionJira {
+    /// Validate a caller-supplied key and require it to belong to the selected project.
+    pub(crate) fn normalize_key(&self, raw: &str) -> Result<String, String> {
+        let normalized = normalize_issue_key(raw);
+        if TrackerKey::parse(&normalized).is_err() {
+            return Err(format!("Invalid Jira issue key: {}", sanitize(raw)));
+        }
+        let prefix = format!("{}-", self.project_key);
+        if !normalized.starts_with(&prefix) {
+            return Err(format!(
+                "{} is not in the selected project {}",
+                sanitize(&normalized),
+                self.project_key
+            ));
+        }
+        Ok(normalized)
+    }
+
+    /// Read one issue through the existing read-only Jira client.
+    pub(crate) fn issue(&self, raw: &str) -> Result<JiraReadIssue, String> {
+        let normalized = self.normalize_key(raw)?;
+        let outcome = run_future(self.client.issue(&normalized));
+        match outcome {
+            Ok(answer) => answer
+                .issue
+                .ok_or_else(|| format!("Jira issue {normalized} was not found.")),
+            Err(failure) => {
+                let (reason, details) = describe_failure(&failure, false);
+                Err(format!(
+                    "Jira could not read {normalized}: {reason}: {details}"
+                ))
+            }
+        }
+    }
+}
+
+/// Build the session-key Jira client from the selected project's tracker block.
+pub(crate) fn session_jira(settings: &TrackerSettings) -> Result<SessionJira, String> {
+    let client = build_client(
+        settings,
+        ClientSettings {
+            attempts: COMMAND_ATTEMPTS,
+            connect_timeout: COMMAND_REQUEST_TIMEOUT,
+            request_timeout: COMMAND_REQUEST_TIMEOUT,
+        },
+    )?;
+    let project_key = client.project_key().to_owned();
+    Ok(SessionJira {
+        client,
+        project_key,
+    })
 }

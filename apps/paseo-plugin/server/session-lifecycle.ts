@@ -33,6 +33,7 @@ import { verifiedVendorRoute } from "./vendor-usage";
 import { createPaseoPublicCli, type PaseoPublicCli } from "./paseo-cli";
 import { createCompleteScheduleReader, type CompleteScheduleReader } from "./paseo-host";
 import { CREATE_REQUEST_LABEL, CREATE_SCOPE, PROMPTS_REVISION_LABEL, TITLE_AUTO_LABEL, TITLE_SEPARATOR, deskName, type CreateOutcome } from "../shared/session-create";
+import { ISSUE_KEY } from "../shared/tracker-key";
 import { teamsSourceBindings } from "../shared/teams-source-bindings";
 import {
   TAKEOVER_LIMIT, RESUME_REMOVED, ARCHIVE_BATCH_LIMIT, KEEP_CHILDREN_UNAVAILABLE, LIFECYCLE_BUDGET_MS, LIFECYCLE_EXECUTE_BUDGET_MS, LIFECYCLE_READ_CONCURRENCY, archiveOrder, lifecycleReviewSchema, lifecycleRowSchema, unresolvedArchive,
@@ -1438,6 +1439,8 @@ export function createTakeoverService(client: TakeoverClient, root: string, deps
     // copied. A session without creation provenance keeps the existing plain carry list unchanged.
     const carried = reconciledLabels ? protectedLabels(reconciledLabels)
       : Object.fromEntries(CARRIED_LABELS.flatMap((key) => labels[key] === undefined ? [] : [[key, labels[key]!]]));
+    const issueKey = labels["jira.issue"] ?? first.labels?.["jira.issue"];
+    if (issueKey && ISSUE_KEY.test(issueKey)) carried["jira.issue"] = issueKey;
     const recovered = promotion.state === "settled" ? promotion.record.epic : null;
     const bindingContext = recovered ? `\n\nKontor recovered canonical epic binding: ${recovered}. Treat this successor as the epic's canonical LSA; the promoted native origin is retained.` : "";
     const summaryPin: SummaryPin | null = saved ? { summaryId: saved.summaryId, revision: saved.revision } : null;

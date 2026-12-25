@@ -37,8 +37,8 @@ afterEach(async () => {
 async function setup(title = placeholder, provider = "codex") {
   const root = await mkdtemp(join(tmpdir(), "kontor-topic-"));
   dirs.push(root);
-  const agent = { id, title, workspaceId: "desk", cwd: "/fixture", provider, background: false, archivedAt: null,
-    labels: { role: "LSA", "title.auto": title, "create.request": requestId } };
+  const labels: Record<string, string> = { role: "LSA", "title.auto": title, "create.request": requestId };
+  const agent = { id, title, workspaceId: "desk", cwd: "/fixture", provider, background: false, archivedAt: null, labels };
   const record = { request: { requestId, title, labels: { ...agent.labels }, provider, cwd: "/fixture", workspaceId: "desk",
     at: new Date(Date.now() - 600000).toISOString(), openingChat: true, autoTopic: title === placeholder, bootstrapPrompt: "Bootstrap" },
     outcome: { requestId, agentId: id, state: "verified" } };
@@ -61,7 +61,13 @@ async function setup(title = placeholder, provider = "codex") {
   }
   const refetch = vi.fn().mockImplementation(async ({ limit }) => page(limit)), append = vi.fn();
   const ctx = { paseo: { agents: { ref: () => ({ refresh, timeline: { refetch, append } }) } }, signal: new AbortController().signal };
-  const update = vi.fn(async (_command: string, args: string[]) => { agent.title = args[4]!; agent.labels["title.auto"] = agent.title; return "{}"; });
+  const update = vi.fn(async (_command: string, args: string[]) => {
+    const nameAt = args.indexOf("--name"), labelAt = args.indexOf("--label");
+    if (nameAt >= 0) agent.title = args[nameAt + 1]!;
+    const label = labelAt >= 0 ? args[labelAt + 1]! : "";
+    if (label.startsWith("title.auto=")) agent.labels["title.auto"] = label.slice("title.auto=".length);
+    return "{}";
+  });
   const cleanup = vi.fn(), addHook = vi.fn((_name: string, _fn: Function) => cleanup), handle = vi.fn();
   function install() {
     addHook.mockClear();
@@ -97,6 +103,8 @@ describe("chat topic naming", () => {
     const open = await s.open();
     expect(open.appendSystemPrompt[0]).toBe("Earlier");
     expect(open.appendSystemPrompt[1]).toContain("propose_chat_topic");
+    expect(open.appendSystemPrompt.join("\n")).toContain("kontor session key <KEY>");
+    expect(open.appendSystemPrompt.join("\n")).toContain("A ticket that is only mentioned, related, or for side work does not set this chat's key.");
     expect(open.appendSystemPrompt.join("\n")).not.toContain("first three meaningful exchanges");
     expect(open.appendSystemPrompt.join("\n")).not.toContain("Later rename requires");
     await s.propose();
@@ -125,6 +133,33 @@ describe("chat topic naming", () => {
     expect(reply.text).toContain("Title confirmed");
     expect(s.update).toHaveBeenCalledOnce();
     expect(s.agent.title).toBe(next);
+  });
+
+  it("keeps a jira.issue key in the visible title on topic changes while title.auto stays ADHOC", async () => {
+    const s = await setup();
+    await s.propose();
+    const key = "ASMA-123", keyed = "LSA • ASMA-123 • TEST ONE-CLICK CHAT";
+    s.agent.title = keyed;
+    s.agent.labels["jira.issue"] = key;
+    expect(await confirmedTitleRequest(s.root, s.record as never, s.agent as never))
+      .toMatchObject({ title: keyed, labels: { "title.auto": next, "jira.issue": key } });
+    expect(await reconciledTitleRequest(s.root, s.record as never, s.agent as never))
+      .toMatchObject({ title: keyed, labels: { "title.auto": next, "jira.issue": key } });
+    await s.propose({ topic: "second proposed topic" });
+    const auto = "LSA • ADHOC • SECOND PROPOSED TOPIC", visible = "LSA • ASMA-123 • SECOND PROPOSED TOPIC";
+    expect(s.update).toHaveBeenLastCalledWith("paseo", ["agent", "update", id, "--name", visible, "--label", "title.auto=" + auto, "--json", "--home", "/fixture"]);
+    expect(s.agent.title).toBe(visible);
+    expect(s.agent.labels["title.auto"]).toBe(auto);
+    expect(s.agent.labels["jira.issue"]).toBe(key);
+    expect(await confirmedTitleRequest(s.root, s.record as never, s.agent as never))
+      .toMatchObject({ title: visible, labels: { "title.auto": auto, "jira.issue": key } });
+    expect(await reconciledTitleRequest(s.root, s.record as never, s.agent as never))
+      .toMatchObject({ title: visible, labels: { "title.auto": auto, "jira.issue": key } });
+    s.agent.labels["jira.issue"] = "ASMA-999";
+    expect(await confirmedTitleRequest(s.root, s.record as never, s.agent as never)).toBeNull();
+    s.agent.labels["jira.issue"] = key;
+    s.agent.title = auto;
+    expect(await confirmedTitleRequest(s.root, s.record as never, s.agent as never)).toBeNull();
   });
 
   it("renames over a later manual title and over an earlier rename", async () => {
@@ -454,5 +489,11 @@ it("reconciles a confirmed chat title after a provider switch while refusing new
   for (const extra of [{ epic: "ASMA-999" }, { ticket: "ASMA-77" }, { task: "ASMA-55" }]) {
     expect(await reconciledTitleRequest(s.root, s.record as never, { ...changed, labels: { ...changed.labels, ...extra } } as never)).toBeNull();
   }
+  const keyed = "LSA • ASMA-123 • TEST ONE-CLICK CHAT";
+  const switched = { ...changed, title: keyed, labels: { ...changed.labels, "jira.issue": "ASMA-123" } };
+  expect(await reconciledTitleRequest(s.root, s.record as never, switched as never))
+    .toMatchObject({ title: keyed, labels: { "title.auto": next, "jira.issue": "ASMA-123" } });
+  expect(await confirmedTitleRequest(s.root, s.record as never, switched as never))
+    .toMatchObject({ title: keyed, labels: { "title.auto": next, "jira.issue": "ASMA-123" } });
   expect("background" in s.record.request).toBe(false);
 });

@@ -10,6 +10,9 @@ mod branch;
 mod catalog;
 mod checkout;
 mod config;
+
+pub(crate) use branch::session_jira;
+pub(crate) use config::{BranchSettings, load_tracker};
 mod gitcmd;
 mod publication;
 mod render;

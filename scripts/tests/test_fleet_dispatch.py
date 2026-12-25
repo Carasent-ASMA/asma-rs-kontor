@@ -76,6 +76,7 @@ class Dispatch(unittest.TestCase):
         self.place.write_text(json.dumps(self.placement))
         self.agents = []
         self.sends = []
+        self.session_keys = []
         self.reject = True
         self.lose = None
         self.hide_reads = 0
@@ -87,6 +88,7 @@ class Dispatch(unittest.TestCase):
             (d.direct, "resolve_direct", self.resolve),
             (d.guidance, "prepare", self.guide),
             (d, "_paseo", self.paseo),
+            (d, "_session_key", self.session_keys.append),
             (
                 subprocess,
                 "check_output",
@@ -314,6 +316,24 @@ class Dispatch(unittest.TestCase):
         self.assertNotIn("owner_required", receipt)
         self.assertNotIn("recovery", receipt)
         self.assertEqual(self.sends, [PROMPT])
+
+    def test_new_assignment_acceptance_sets_the_caller_chat_key_once(self):
+        self.reject = False
+        self.assertEqual(self.deliver()["status"], "accepted")
+        self.assertEqual(self.session_keys, ["TEST-1"])
+        self.assertEqual(self.deliver()["phase"], "accepted")
+        self.assertEqual(self.session_keys, ["TEST-1"])
+
+    def test_observe_acceptance_does_not_set_the_chat_key(self):
+        self.reject = False
+        self.lose = "before"
+        self.assertEqual(self.deliver()["status"], "uncertain")
+        self.agents[0]["rows"].append(dict(type="user_message", text=PROMPT, messageId="task"))
+        project = d.guidance._config(self.root)[0]
+        with d.supervision.owner(project, GOAL) as locked:
+            self.assertTrue(locked)
+            self.assertEqual(self.deliver(observe=True)["status"], "accepted")
+        self.assertEqual(self.session_keys, [])
 
     def test_passive_initial_acceptance_leaves_reservation_for_owner(self):
         self.reject = False
@@ -1650,6 +1670,15 @@ class Supervised(unittest.TestCase):
         self.assertNotIn(PROMPT, self.sent[0])
         self.assertEqual(self.sends, [PROMPT])
         self.assertEqual(len(self.agents), 1)
+
+    def test_recovery_acceptance_does_not_set_the_chat_key_again(self):
+        self.start()
+        self.assertEqual(self.session_keys, ["TEST-1"])
+        self.assertEqual(self.deliver(observe=True)["status"], "interrupted")
+        self.drop = "after"
+        result = self.deliver(supervise=True)
+        self.assertEqual(result["status"], "reply_observed")
+        self.assertEqual(self.session_keys, ["TEST-1"])
 
     def test_new_evidence_after_reservation_holds_before_same_session_send(self):
         self.start()
@@ -4229,3 +4258,42 @@ class InstructionCheckoutTests(unittest.TestCase):
             self.checkout()
         with self.assertRaises(ValueError):
             d.continuation.instruction_paths(dict(self.place, instruction_digest="bad"))
+
+
+class SessionKeyTransport(unittest.TestCase):
+    def script(self, body: str) -> Path:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        directory = Path(temp.name)
+        path = directory / "kontor"
+        path.write_text("#!/bin/sh\n" + body)
+        os.chmod(path, 0o755)
+        return directory
+
+    def run_with_path(self, path: Path, agent_id: str = "caller-chat") -> None:
+        with patch.dict(os.environ, PATH=str(path), PASEO_AGENT_ID=agent_id):
+            d._session_key("TEST-1")
+
+    def test_runs_kontor_session_key_with_the_callers_own_chat_environment(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        directory = Path(temp.name)
+        calls = directory / "calls"
+        bin_dir = self.script(
+            'printf "%s\\n" "$PASEO_AGENT_ID" >> "' + str(calls) + '"\n'
+            'printf "%s\\n" "$@" >> "' + str(calls) + '"\n'
+        )
+        self.run_with_path(bin_dir)
+        self.assertEqual(calls.read_text().splitlines(), ["caller-chat", "session", "key", "TEST-1"])
+
+    def test_missing_old_failing_and_timed_out_kontor_never_raise(self):
+        empty = tempfile.TemporaryDirectory()
+        self.addCleanup(empty.cleanup)
+        self.run_with_path(Path(empty.name))
+        old = self.script("exit 2\n")
+        self.run_with_path(old)
+        failing = self.script("exit 1\n")
+        self.run_with_path(failing)
+        hanging = self.script("exec sleep 5\n")
+        with patch.object(d, "_SESSION_KEY_TIMEOUT", 0.05):
+            self.run_with_path(hanging)

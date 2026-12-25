@@ -22,6 +22,7 @@ mod git;
 mod local;
 mod output;
 mod selection;
+mod session;
 
 pub(crate) const KONTOR_COMPLETE: &str = "KONTOR_COMPLETE";
 
@@ -57,7 +58,7 @@ fn main() -> std::process::ExitCode {
 /// Parse, connect, dispatch one tool and print exactly one document.
 async fn run() -> ExitClass {
     let matches = commands::build().get_matches();
-    if let Some((group @ ("fleet" | "git"), group_matches)) = matches.subcommand() {
+    if let Some((group @ ("fleet" | "git" | "session"), group_matches)) = matches.subcommand() {
         if matches.get_one::<String>("base_url").is_some() {
             output::note("a local command calls no daemon, so it takes no --base-url");
             return ExitClass::Local;
@@ -69,7 +70,12 @@ async fn run() -> ExitClass {
                 );
                 ExitClass::Local
             }
+            "session" if matches.get_one::<String>("state_root").is_some() => {
+                output::note("session is a local command, so it takes no --state-root");
+                ExitClass::Local
+            }
             "fleet" => fleet::run(group_matches),
+            "session" => session::run(group_matches),
             _ => git::run(group_matches),
         };
     }

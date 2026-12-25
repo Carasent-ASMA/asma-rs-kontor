@@ -25,6 +25,15 @@ pub(crate) struct Settings {
     pub base_branch: Option<String>,
 }
 
+/// Tracker-only values from `project.tracker`.
+#[derive(Debug, Clone)]
+pub(crate) struct TrackerSettings {
+    /// Configured Jira site from `project.tracker.site` when present.
+    pub tracker_site: Option<String>,
+    /// Configured tracker project key from `project.tracker.project_key`.
+    pub tracker_project_key: Option<String>,
+}
+
 /// Branch-creation-only values from `project.tracker` and `project.branch`.
 #[derive(Debug, Clone)]
 pub(crate) struct BranchSettings {
@@ -40,9 +49,24 @@ pub(crate) struct BranchSettings {
     pub branch_rules: Option<ProjectBranchRules>,
 }
 
+impl BranchSettings {
+    pub(crate) fn tracker(&self) -> TrackerSettings {
+        TrackerSettings {
+            tracker_site: self.tracker_site.clone(),
+            tracker_project_key: self.tracker_project_key.clone(),
+        }
+    }
+}
+
 pub(crate) fn load(config_dir: Option<&str>) -> Result<Settings, String> {
     let project = read_project(config_dir)?;
     base_settings(&project)
+}
+
+/// Read only the tracker values `session key` needs from the selected project.
+pub(crate) fn load_tracker(config_dir: Option<&str>) -> Result<TrackerSettings, String> {
+    let project = read_project(config_dir)?;
+    tracker_settings(&project)
 }
 
 /// Read the base configuration plus the tracker and branch policy only branch
@@ -161,7 +185,7 @@ fn base_settings(project: &serde_yaml_ng::Mapping) -> Result<Settings, String> {
     })
 }
 
-fn branch_settings(project: &serde_yaml_ng::Mapping) -> Result<BranchSettings, String> {
+fn tracker_settings(project: &serde_yaml_ng::Mapping) -> Result<TrackerSettings, String> {
     let (tracker_site, tracker_project_key) = match project.get("tracker") {
         None | Some(Yaml::Null) => (None, None),
         Some(tracker) => {
@@ -183,6 +207,16 @@ fn branch_settings(project: &serde_yaml_ng::Mapping) -> Result<BranchSettings, S
             (site, project_key)
         }
     };
+    Ok(TrackerSettings {
+        tracker_site,
+        tracker_project_key,
+    })
+}
+
+fn branch_settings(project: &serde_yaml_ng::Mapping) -> Result<BranchSettings, String> {
+    let tracker = tracker_settings(project)?;
+    let tracker_site = tracker.tracker_site;
+    let tracker_project_key = tracker.tracker_project_key;
     let project_key = project
         .get("key")
         .and_then(Yaml::as_str)
