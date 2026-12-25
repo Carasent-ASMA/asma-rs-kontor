@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+from copy import deepcopy
 import sys
 import tempfile
 import unittest
@@ -272,8 +273,10 @@ class BridgeLateRows(unittest.TestCase):
             effort="max",
         )
 
-    def write_page(self, entries, *, status="error", last_error="The operation timed out.",
-                   timestamp="2024-12-24T05:00:00.000Z"):
+    def write_page(
+        self, entries, *, status="error", last_error="The operation timed out.",
+        timestamp="2024-12-24T05:00:00.000Z", parent=None
+    ):
         rows = [
             dict(
                 seqStart=n,
@@ -301,6 +304,9 @@ class BridgeLateRows(unittest.TestCase):
             runtimeInfo=dict(sessionId="session", provider="opencode", model="source"),
             persistence=dict(sessionId="session", provider="opencode"),
         )
+        if parent is not None:
+            agent["labels"] = {"paseo.parent-agent-id": parent}
+            agent["parentAgentId"] = parent
         page = dict(
             agentId="agent",
             epoch="generation",
@@ -532,3 +538,272 @@ class BridgeLateRows(unittest.TestCase):
             json.dumps({"agents": {"resumePrompt": text}})
         )
         return str(home)
+
+
+    def test_ab54527b_bridge_read_timeline_filters_duplicates(self):
+        parent = "lead-id"
+        probe = "00000000-0000-4000-8000-000000000302"
+        work = "00000000-0000-4000-8000-000000000303"
+        lead = dict(
+            type="tool_call",
+            name="agent_message",
+            callId="paseo-agent-message:" + probe,
+            status="completed",
+            error=None,
+            agentMessage=dict(
+                event="message", sender=dict(id=parent), text="Placement check."
+            ),
+        )
+        self.write_page(
+            [
+                (1, "probe-turn", lead),
+                (2, None, ERROR),
+                (3, "probe-turn", deepcopy(lead)),
+                (4, None, ERROR),
+            ],
+            parent=parent,
+        )
+        attempt = dict(
+            self.attempt,
+            accepted_id=probe,
+            ready_id=probe,
+            parent_input=dict(owner=parent, id=work),
+        )
+        evidence = continuation._native(attempt)
+        self.assertEqual(evidence["seq"], 2)
+        self.assertEqual(evidence["input"], probe)
+        self.assertEqual(
+            evidence["last"], hashlib.sha256(TIMEOUT.encode()).hexdigest()
+        )
+
+    def test_same_call_id_with_other_content_is_not_dropped_in_bridge(self):
+        parent = "lead-id"
+        probe = "00000000-0000-4000-8000-000000000304"
+        work = "00000000-0000-4000-8000-000000000305"
+        lead = dict(
+            type="tool_call",
+            name="agent_message",
+            callId="paseo-agent-message:" + probe,
+            status="completed",
+            error=None,
+            agentMessage=dict(
+                event="message", sender=dict(id=parent), text="Placement check."
+            ),
+        )
+        other = deepcopy(lead)
+        other["agentMessage"]["text"] = "A different message."
+        self.write_page(
+            [
+                (1, "probe-turn", lead),
+                (2, None, ERROR),
+                (3, "probe-turn", other),
+                (4, None, ERROR),
+            ],
+            parent=parent,
+        )
+        attempt = dict(
+            self.attempt,
+            accepted_id=probe,
+            ready_id=probe,
+            parent_input=dict(owner=parent, id=work),
+        )
+        with self.assertRaises(ValueError):
+            continuation._native(attempt)
+
+
+
+LEAD_CALL = "paseo-agent-message:00000000-0000-4000-8000-000000000301"
+CHECK = "Task\nPlacement check only. No tools or task effects. Reply READY and end this turn."
+PROBE_ROW = dict(type="user_message", messageId="probe", text=CHECK)
+
+
+class DuplicateRows(unittest.TestCase):
+    def lead(self, text="Placement check."):
+        return dict(
+            type="tool_call",
+            name="agent_message",
+            callId=LEAD_CALL,
+            status="completed",
+            error=None,
+            agentMessage=dict(
+                event="message", sender=dict(id="lead"), text=text
+            ),
+        )
+
+    def test_ab54527b_repeated_lead_message_and_error_are_dropped(self):
+        rows = [self.lead(), ERROR, self.lead(), ERROR]
+        self.assertEqual(continuation.settle(rows), rows[:2])
+
+    def test_same_call_id_with_other_content_stops(self):
+        other = self.lead("A different message.")
+        rows = [self.lead(), ERROR, other, ERROR]
+        settled = continuation.settle(rows)
+        self.assertEqual(len(settled), 4)
+        self.assertIs(settled[2], other)
+        rows = [PROBE_ROW, ERROR]
+        with self.assertRaisesRegex(d.DispatchError, "not settled"):
+            d._probe(dict(Status="error"), rows + [other], CHECK, "opencode")
+
+    def test_probe_stops_only_for_readiness_connection_error(self):
+        rows = [PROBE_ROW, ERROR]
+        self.assertEqual(
+            d._probe(dict(Status="error", Provider="opencode"), rows, CHECK, "opencode"),
+            "stopped",
+        )
+        self.assertEqual(
+            d._probe(dict(Status="idle"), [PROBE_ROW, answer("READY")], CHECK, "opencode"),
+            "ready",
+        )
+        for info, check, provider, text in (
+            (dict(Status="idle"), CHECK, "opencode", TIMEOUT),
+            (dict(Status="error"), CHECK, "codex", TIMEOUT),
+            (dict(Status="error"), CHECK, "opencode", "[System Error] Another failure."),
+        ):
+            with self.subTest(info=info, check=check, provider=provider, text=text):
+                with self.assertRaises(d.DispatchError):
+                    d._probe(
+                        info,
+                        [dict(PROBE_ROW, text=check), dict(type="assistant_message", text=text)],
+                        check,
+                        provider,
+                    )
+        with self.assertRaises(d.DispatchError):
+            d._probe(dict(Status="error"), [PROBE_ROW, ERROR], "Other probe", "opencode")
+
+
+class FailedStartTests(unittest.TestCase):
+    def setUp(self):
+        import test_fleet_dispatch as fixture
+
+        self.fixture = fixture
+
+        class Case(fixture.Dispatch):
+            def resolve(case, path, host, binding, *, unavailable_accounts, excluded_vendors):
+                route = fixture.Dispatch.resolve(
+                    case, path, host, binding,
+                    unavailable_accounts=unavailable_accounts,
+                    excluded_vendors=excluded_vendors,
+                )
+                route["provider"] = "opencode"
+                return route
+
+            def paseo(case, *args):
+                if args[0] == "run" and len(case.agents) < case.fail_starts:
+                    identity = "12345678-0000-0000-0000-" + str(len(case.agents)).zfill(12)
+                    labels = dict(
+                        args[i + 1].split("=", 1)
+                        for i, x in enumerate(args) if x == "--label"
+                    )
+                    session = dict(
+                        Id=identity,
+                        Cwd=str(case.cwd),
+                        Name=fixture.TITLE,
+                        Archived=False,
+                        ParentAgentId=os.environ.get("PASEO_AGENT_ID"),
+                        PendingPermissions=[],
+                        Status="error",
+                        Mode=args[args.index("--mode") + 1],
+                        Thinking="high",
+                        Model="a/b",
+                        Provider=args[args.index("--provider") + 1].split("/")[0],
+                    )
+                    seat = dict(
+                        id=identity, labels=labels, status="error", workspaceId="w"
+                    )
+                    rows = [
+                        dict(type="user_message", text=args[-1], messageId="probe-" + identity),
+                        dict(type="assistant_message", text=TIMEOUT),
+                    ]
+                    case.agents.append(dict(seat=seat, info=session, rows=rows))
+                    return {"agentId": identity}
+                return fixture.Dispatch.paseo(case, *args)
+
+        self.case = Case()
+        self.case.setUp()
+        self.addCleanup(self.case.doCleanups)
+        config = self.case.root / "orchestration/tooling.yml"
+        config.write_text(
+            config.read_text().replace(
+                "modes: {local: default, other: auto}",
+                "modes: {opencode: build, local: default, other: auto}",
+            )
+        )
+        self.case.fail_starts = 0
+        self.case.late_ready = False
+        self.sleeps = []
+
+    def deliver(self):
+        case = self.case
+
+        def sleep(seconds):
+            self.sleeps.append(seconds)
+            if case.late_ready:
+                a = case.agents[-1]
+                a["rows"] = [
+                    a["rows"][0],
+                    dict(type="assistant_message", text="READY"),
+                ]
+                a["info"]["Status"] = a["seat"]["status"] = "idle"
+                case.late_ready = False
+
+        with patch.object(d.time, "sleep", side_effect=sleep):
+            return case.deliver()
+
+    def test_one_failed_start_opens_two_chats_and_sends_one_work_order(self):
+        self.case.fail_starts = 1
+        result = self.deliver()
+        self.assertEqual(result["status"], "accepted")
+        self.assertEqual(len(self.case.agents), 2)
+        self.assertEqual(self.case.sends, [self.fixture.PROMPT])
+        self.assertEqual(self.sleeps, [60.0])
+        old, new = self.case.agents
+        self.assertFalse(any(r.get("text") == self.fixture.PROMPT for r in old["rows"]))
+        self.assertTrue(any(r.get("text") == self.fixture.PROMPT for r in new["rows"]))
+        project = d.guidance._config(self.case.root)[0]
+        state = d._read_state(project, self.fixture.GOAL)
+        self.assertEqual(len(state["attempts"]), 2)
+        self.assertTrue(state["attempts"][0].get("stopped_id"))
+        self.assertEqual(state["attempts"][0]["account"], state["attempts"][1]["account"])
+
+    def test_two_failed_starts_send_nothing_and_same_command_works_later(self):
+        self.case.fail_starts = 2
+        with self.assertRaisesRegex(
+            d.DispatchError,
+            "connection failed before any work was sent. Run the same command again",
+        ):
+            self.deliver()
+        self.assertEqual(self.case.sends, [])
+        self.assertEqual(len(self.case.agents), 2)
+        self.assertEqual(self.sleeps, [60.0, 60.0])
+        project = d.guidance._config(self.case.root)[0]
+        state = d._read_state(project, self.fixture.GOAL)
+        self.assertEqual(len(state["attempts"]), 2)
+        self.assertTrue(all(a.get("stopped_id") for a in state["attempts"]))
+        result = self.deliver()
+        self.assertEqual(result["status"], "accepted")
+        self.assertEqual(len(self.case.agents), 3)
+        self.assertEqual(self.case.sends, [self.fixture.PROMPT])
+
+    def test_ready_arriving_late_stops_without_new_chat(self):
+        self.case.fail_starts = 1
+        self.case.late_ready = True
+        with self.assertRaisesRegex(d.DispatchError, "Placement is not settled"):
+            self.deliver()
+        self.assertEqual(len(self.case.agents), 1)
+        self.assertEqual(self.case.sends, [])
+        self.assertEqual(self.sleeps, [60.0])
+
+    def test_next_order_skips_error_chat_with_recorded_stopped_id(self):
+        self.case.fail_starts = 1
+        self.assertEqual(self.deliver()["status"], "accepted")
+        project = d.guidance._config(self.case.root)[0]
+        old = self.case.agents[0]
+        self.case.agents[:] = [old]
+        self.assertIsNone(
+            d._vacant(self.case.placement, "DEV", set(), project=project)
+        )
+        other = deepcopy(old)
+        other["seat"]["id"] = "other-error"
+        self.case.agents[:] = [other]
+        with self.assertRaisesRegex(d.DispatchError, "reuse or reconciliation"):
+            d._vacant(self.case.placement, "DEV", set(), project=project)

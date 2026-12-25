@@ -550,6 +550,21 @@ try {
     checkParent(page.agent);
     if (reuse || operation.step==="review" || operation.reviewId!==undefined) throw Error();
     let raw=page.entries;
+    const seen=new Map(), kept=[];
+    const isErrorItem=i=>i.type==="assistant_message" && typeof i.text==="string" &&
+      i.text.startsWith("[System Error] ");
+    for (const e of raw) {
+      const i=e.item, call=typeof i.callId==="string"?i.callId:"";
+      if (call.startsWith("paseo-agent-message:")) {
+        const content=pluginHash([i.agentMessage??null,i.text??null,i.name??null]);
+        if (seen.has(call) && seen.get(call)===content) continue;
+        seen.set(call,content);
+      }
+      if (kept.length && isErrorItem(i) && isErrorItem(kept.at(-1).item) &&
+          i.text===kept.at(-1).item.text) continue;
+      kept.push(e);
+    }
+    raw=kept;
     const start=raw.findIndex(e=>
       e.item?.callId==="paseo-agent-message:"+parent.probe ||
       (isInput(e) && e.item?.messageId===parent.probe));
@@ -1838,16 +1853,27 @@ def _input(row: dict) -> bool:
 
 def settle(rows: list[dict]) -> list[dict]:
     """Paseo can save rows that finished before a failure after its error row."""
+    kept, seen = [], {}
+    for row in rows:
+        call = str(row.get("callId", ""))
+        if call.startswith("paseo-agent-message:"):
+            content = (row.get("agentMessage"), row.get("text"), row.get("name"))
+            if call in seen and seen[call] == content:
+                continue
+            seen[call] = content
+        if kept and _is_error(row) and _is_error(kept[-1]) and row.get("text") == kept[-1].get("text"):
+            continue
+        kept.append(row)
     result = []
     index = 0
-    while index < len(rows):
-        row = rows[index]
+    while index < len(kept):
+        row = kept[index]
         if _is_error(row):
             end = index + 1
-            while end < len(rows) and not _input(rows[end]) and _finished(rows[end]):
+            while end < len(kept) and not _input(kept[end]) and _finished(kept[end]):
                 end += 1
-            if end > index + 1 and (end == len(rows) or _input(rows[end])):
-                result.extend(rows[index + 1:end])
+            if end > index + 1 and (end == len(kept) or _input(kept[end])):
+                result.extend(kept[index + 1:end])
                 result.append(row)
                 index = end
                 continue

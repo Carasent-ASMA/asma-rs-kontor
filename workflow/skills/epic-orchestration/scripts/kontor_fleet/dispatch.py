@@ -729,6 +729,34 @@ def _newest_closed(project, place: dict, seats: list[dict]) -> dict:
     return seats[0]
 
 
+def _stopped_agents(project: str | None) -> set[str]:
+    if not project:
+        return set()
+    try:
+        path = guidance._state_file(project, create=False)
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+            rows = db.execute("SELECT body FROM dispatch").fetchall()
+    except (OSError, sqlite3.Error, ValueError):
+        return set()
+    stopped = set()
+    for (body,) in rows:
+        if not isinstance(body, str):
+            continue
+        try:
+            state = json.loads(body)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(state, dict):
+            continue
+        for attempt in state.get("attempts") or []:
+            if (isinstance(attempt, dict)
+                    and isinstance(attempt.get("stopped_id"), str)
+                    and attempt["stopped_id"]
+                    and isinstance(attempt.get("agent_id"), str)):
+                stopped.add(attempt["agent_id"])
+    return stopped
+
+
 def _vacant(
     place: dict,
     role: str,
@@ -748,6 +776,7 @@ def _vacant(
     candidate = None
     correction = []
     seats = _rows("ls", "-g", "--background")
+    stopped = _stopped_agents(project)
     if known:
         matches = [seat for seat in seats if seat.get("id") == known]
         require(
@@ -766,6 +795,8 @@ def _vacant(
         if ready and seat.get("id") == ready and status == expected:
             continue
         if status == "closed":
+            continue
+        if status == "error" and seat.get("id") in stopped:
             continue
         if seat.get("id") in failed and status in {"failed", "error"}:
             continue
@@ -960,6 +991,10 @@ def _probe(info: dict, rows: list[dict], check: str, provider: str | None = None
         provider or info.get("Provider"), status, rows[1]
     ):
         return "capacity"
+    if status == "error" and answer.startswith("[System Error] ") and continuation.transport_error(
+        continuation.error_text(answer), provider or info.get("Provider")
+    ):
+        return "stopped"
     raise DispatchError("No verified capacity refusal. Reconcile this seat.")
 
 
@@ -2839,6 +2874,30 @@ def _dispatch(
     correction_worker = None
     correction_retry = False
     skip_correction = False
+    restarted = False
+
+    def start_again(attempt, info, rows):
+        nonlocal restarted
+        require(
+            "reuse" not in attempt and "correction" not in attempt,
+            "The connection failed before any work was sent. Run the same command again.",
+        )
+        attempt.update(agent_id=info["Id"])
+        _save(project, goal, state, "placing")
+        time.sleep(continuation.QUIET / 1000)
+        latest, events = _inspect(place, attempt, labels, title, owner)
+        require(
+            latest.get("Status") == "error" and events == rows,
+            "Placement is not settled.",
+        )
+        attempt["stopped_id"] = rows[0]["messageId"]
+        _save(project, goal, state, "capacity")
+        if restarted:
+            raise DispatchError(
+                "The connection failed before any work was sent. Run the same command again."
+            )
+        restarted = True
+
     while True:
         failed = tuple(a["account"] for a in attempts if a.get("refusal_id"))
         placing = state.get("phase") in (None, "capacity")
@@ -2970,6 +3029,9 @@ def _dispatch(
                 check_refusal(attempt)
                 attempt.update(agent_id=info["Id"], refusal_id=rows[0]["messageId"])
                 _save(project, goal, state, "capacity")
+                continue
+            if status == "stopped":
+                start_again(attempt, info, rows)
                 continue
         _deadline(place)
         route = direct.resolve_direct(
@@ -3113,6 +3175,9 @@ def _dispatch(
         outcome = (_reuse_ready(info, rows, attempt) if "reuse" in attempt
                    else _probe(info, rows, check, attempt.get("provider")))
         attempt["agent_id"] = info["Id"]
+        if outcome == "stopped":
+            start_again(attempt, info, rows)
+            continue
         if outcome == "capacity":
             if "correction" in attempt:
                 raise DispatchError(_WORKER_LIMIT)
