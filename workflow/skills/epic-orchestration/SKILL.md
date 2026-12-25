@@ -32,8 +32,16 @@ governance marker.
 
 ## Paseo-direct procedure (default surface)
 
-The baton is the tracker epic with its plan. The coordinator (Adam on new work,
-the TPM seat on existing work):
+The baton is the tracker epic with its plan. Agreed work goes to a Kontor team
+by default: a builder makes the change and an independent tester checks it.
+The lead designs, gives the orders, checks the results and reports, and does
+the work personally only under the
+[direct LSA delivery](../../../_docs/WORKFLOW.md#direct-lsa-delivery)
+exceptions, naming the reason. A plan or a question is not a go-ahead. Send a
+correction to the same worker with `fleet dispatch` and a new goal ID; use a
+chat message only for a hint while the job is open.
+
+The coordinator (Adam on new work, the TPM seat on existing work):
 
 1. Passes the [entry gate](#entry-gate).
 2. Reconciles the tracker task graph against the plan's waves.

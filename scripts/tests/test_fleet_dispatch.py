@@ -489,6 +489,15 @@ class Dispatch(unittest.TestCase):
         self.assertEqual(self.deliver()["status"], "uncertain")
         self.assertEqual(self.sends, [PROMPT])
 
+    def test_lead_dispatch_receipt_hints_how_to_send_a_correction(self):
+        self.reject = False
+        with self.from_parent():
+            receipt = self.deliver(supervise=True, watch_grant=lambda *_: DIGEST)
+        self.assertEqual(receipt["status"], "accepted")
+        self.assertIn(d._LEAD_CORRECTION_NOTE, receipt["note"])
+        self.assertIn("fleet dispatch", receipt["note"])
+        self.assertIn("new goal ID", receipt["note"])
+
     def test_parent_uncertain_after_send_reads_until_accepted_once(self):
         self.reject = False
         self.hide_reads = 1

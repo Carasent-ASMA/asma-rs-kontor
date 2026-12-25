@@ -127,6 +127,26 @@ class GuidanceTests(unittest.TestCase):
             },
         )
 
+    def test_lead_result_receipt_hints_how_to_send_a_correction(self):
+        lead = self.prepare("lead")
+        plain = self.prepare("plain")
+        with guidance._history(guidance._config(self.root)[0]) as db:
+            db.execute(
+                "CREATE TABLE dispatch (goal TEXT PRIMARY KEY, revision INTEGER NOT NULL, "
+                "body TEXT NOT NULL)"
+            )
+            db.execute(
+                "INSERT INTO dispatch VALUES (?,?,?)",
+                ("lead", 1, json.dumps(dict(revision=1, attempts=[{}], parent_delivery=True))),
+            )
+        result = self.record(lead)
+        self.assertTrue(result["recorded"])
+        self.assertEqual(result["note"], guidance._LEAD_CORRECTION_NOTE)
+        self.assertIn("fleet dispatch", result["note"])
+        amended = guidance.record(self.root, self.adverse(lead, result))
+        self.assertEqual(amended["note"], guidance._LEAD_CORRECTION_NOTE)
+        self.assertNotIn("note", self.record(plain))
+
     def test_adverse_reassessment_preserves_settlement_and_both_pin_cutoffs(self):
         one = self.prepare("one")
         original = self.receipt(one)

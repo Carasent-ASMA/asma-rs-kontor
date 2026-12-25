@@ -30,13 +30,14 @@ _SWITCH_REASONS = {"capacity", "handoff", "pool_exhausted"}
 _SWITCH_READBACK_SECONDS = 15
 _SEND_READBACK_SECONDS = 20
 _SEND_READBACK_INTERVAL = 1.0
+_LEAD_CORRECTION_NOTE = guidance._LEAD_CORRECTION_NOTE
 _SEND_READBACK_NOTE = (
     "The work was handed to Paseo, is not confirmed yet, Kontor keeps checking, "
-    "do not send it again."
+    "do not send it again. " + _LEAD_CORRECTION_NOTE
 )
 _LEAD_RESTART_NOTE = (
     "Kontor restarts this worker in the same chat after a short connection error, "
-    "normally within 2 minutes; wait that long."
+    "normally within 2 minutes; wait that long. " + _LEAD_CORRECTION_NOTE
 )
 _ZERO_SUB_CONTINUE = (
     "You were interrupted by a usage limit; that has been sorted out. "

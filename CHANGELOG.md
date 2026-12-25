@@ -9,6 +9,13 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Upgrade notes
 
+- Agreed work goes to a Kontor team by default in the lead prompts, the
+  workflow guide and the seat cards; the lead works personally only for the
+  named exceptions and sends corrections with `fleet dispatch` and a new goal
+  ID. Lead dispatch and guidance-result receipts carry the correction hint.
+  Existing sessions keep their prompt until a supported successor; rerun
+  `install.mjs`, `project-governed` and the bundle publish path for the new
+  default (ASMA-9804).
 - The `project.cli` block accepts an optional `alias` for `kontor shell-init`.
   The alias must match `^[a-z][a-z0-9-]{0,31}$` and must not be `kontor`, and it
   exists only in interactive shells; scripts and non-interactive shells leave
@@ -31,7 +38,9 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Every LSA role card (desk chat, ad hoc, ticket, epic and the governed LSA)
   now treats the operator's own explicit request in that session as sufficient
   task authority to implement, merge, release and install it, with no
-  delivery-seat handoff or PR review desk. The TPM cards, the project chat and
+  delivery-seat handoff or PR review desk (ASMA-9804 later makes a Kontor team
+  the default and keeps personal delivery for its named exceptions). The TPM
+  cards, the project chat and
   the governed TPM prompt are byte-identical. A session pinned to the ASMA-9561
   default is recognised only with the exact template that default issued for
   its kind, and takeover reissues it as the current default. Existing sessions
