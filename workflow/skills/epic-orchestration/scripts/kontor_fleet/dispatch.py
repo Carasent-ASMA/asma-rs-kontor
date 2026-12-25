@@ -50,7 +50,10 @@ _ENROLLMENT_FAILED = (
     "seat, no work was sent, and running the same command again continues with the "
     "same seat."
 )
-_WORKER_FRESH = "Archive this worker and run the command again. A fresh worker starts then."
+_WORKER_FRESH = (
+    "Archive this worker if it is yours and run the command again. A fresh worker "
+    "starts then. If it belongs to another lead, use another workspace."
+)
 _WORKER_BUSY = (
     "This worker is still working. Wait until it finishes and run the command again."
 )
@@ -709,7 +712,7 @@ def _newest_closed(project, place: dict, seats: list[dict]) -> dict:
     """Return the closed seat holding the newest job in this workspace."""
     slot = guidance._hash([place["project_id"], place["workspace_id"]])
     path = guidance._state_file(project, create=False)
-    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
         rows = db.execute(
             "SELECT json_extract(body,'$.attempts[#-1].agent_id') FROM dispatch "
             "WHERE json_extract(body,'$.slot')=? ORDER BY rowid DESC",
