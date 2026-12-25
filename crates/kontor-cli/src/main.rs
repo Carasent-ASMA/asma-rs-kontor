@@ -9,14 +9,15 @@
 //!
 //! Hand-written command groups live beside the generated commands in the same
 //! clap tree when a human-facing command has no tool, route, realm or credential.
-//! The first is `git`, declared and dispatched locally without a second command
-//! or completion list.
+//! `git` and `fleet` are declared and dispatched locally without a second
+//! command or completion list.
 //!
 //! The process holds exactly one credential tier, defaulting to `observer`: a
 //! command that mutates has to be asked for with `--tier operator` or
 //! `--tier admin`, so a careless invocation reads rather than writes.
 
 mod commands;
+mod fleet;
 mod git;
 mod local;
 mod output;
@@ -56,12 +57,15 @@ fn main() -> std::process::ExitCode {
 /// Parse, connect, dispatch one tool and print exactly one document.
 async fn run() -> ExitClass {
     let matches = commands::build().get_matches();
-    if let Some(("git", git_matches)) = matches.subcommand() {
+    if let Some((group @ ("fleet" | "git"), group_matches)) = matches.subcommand() {
         if matches.get_one::<String>("base_url").is_some() {
             output::note("a local command calls no daemon, so it takes no --base-url");
             return ExitClass::Local;
         }
-        return git::run(git_matches);
+        return match group {
+            "fleet" => fleet::run(group_matches),
+            _ => git::run(group_matches),
+        };
     }
     let Some((tool, sub)) = commands::resolve(&matches) else {
         output::note("no command was named");

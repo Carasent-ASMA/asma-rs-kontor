@@ -616,11 +616,28 @@ def execute(plan: Plan, approval: str) -> dict:
 
 def _reason(error: BaseException) -> str:
     """Only this package's own messages are known to hold no private text."""
-    if isinstance(error, (ApplyError, direct.DirectRouteError)):
+    if isinstance(error, (ApplyError, direct.DirectRouteError, tracking.SelectionError,
+                          guidance.GuidanceError)):
         return str(error)
     if isinstance(error, KeyboardInterrupt):
         return "Stopped."
     return f"Unexpected {type(error).__name__}."
+
+
+def observer(project: Project) -> watcher.Watcher | None:
+    """The watcher that the project names, only to count what it still covers."""
+    settings = project.config / "orchestration/tooling.yml"
+    if not settings.exists():
+        return None
+    named = direct._mapping(_yaml(_regular(settings)).get("direct_delivery", {})).get("watcher")
+    if named is None:
+        return None
+    named = direct._mapping(named)
+    return watcher.Watcher(
+        project,
+        watcher.LaunchAgent(guidance._text(named.get("label")), config=project.config),
+        schema=guidance._text(named.get("schema", watcher._SCHEMA)),
+    )
 
 
 def watched(owner: watcher.Watcher, pin: Path) -> tuple[int, int]:

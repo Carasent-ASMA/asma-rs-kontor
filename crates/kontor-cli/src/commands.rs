@@ -25,7 +25,7 @@ use clap_complete::engine::{ArgValueCandidates, CompletionCandidate};
 use kontor_mcp::{ArgType, CallerTier, REGISTRY, ToolSpec};
 
 /// Command groups declared directly in the CLI beside the registry commands.
-pub(crate) const EXPLICIT_GROUPS: &[&str] = &["git"];
+pub(crate) const EXPLICIT_GROUPS: &[&str] = &["fleet", "git"];
 
 /// The only spellings `str::parse::<bool>` accepts.
 const BOOL_VALUES: &[&str] = &["true", "false"];
@@ -123,9 +123,39 @@ pub(crate) fn build() -> Command {
 /// match are the one list the collision test checks against the registry.
 fn explicit_command(name: &str) -> Command {
     match name {
+        "fleet" => fleet_group(),
         "git" => git_group(),
         other => panic!("explicit command group {other} is not declared"),
     }
+}
+
+/// The `fleet` group: it starts the workflow pack's own program.
+fn fleet_group() -> Command {
+    Command::new("fleet")
+        .about("Change which model each role uses.")
+        .subcommand_required(true)
+        .arg_required_else_help(true)
+        .subcommand(
+            Command::new("apply")
+                .about("Apply your edited private fleet: check, show, ask, then switch or undo.")
+                .arg(
+                    Arg::new("yes")
+                        .long("yes")
+                        .value_name("DIGEST")
+                        .action(ArgAction::Set)
+                        .help("Approve exactly the change that an earlier run showed"),
+                )
+                .arg(
+                    Arg::new("config_dir")
+                        .long("config-dir")
+                        .value_name("PATH")
+                        .action(ArgAction::Set)
+                        .help(
+                            "Private config folder; overrides KONTOR_CONFIG_DIR (default: the \
+                             folder registered on this computer)",
+                        ),
+                ),
+        )
 }
 
 /// The `git` group: local Git inspection with no route or credential.
