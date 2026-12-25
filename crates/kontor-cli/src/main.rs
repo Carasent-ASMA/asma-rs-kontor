@@ -9,8 +9,8 @@
 //!
 //! Hand-written command groups live beside the generated commands in the same
 //! clap tree when a human-facing command has no tool, route, realm or credential.
-//! `git`, `jira` and `fleet` are declared and dispatched locally without a
-//! second command or completion list.
+//! `git`, `jira`, `session` and `fleet` are declared and dispatched locally
+//! without a second command or completion list.
 //!
 //! The process holds exactly one credential tier, defaulting to `observer`: a
 //! command that mutates has to be asked for with `--tier operator` or

@@ -308,7 +308,7 @@ describe("project chat routing", () => {
     const context = { paseo: s.client, signal: new AbortController().signal };
     const hook = (name: string) => addHook.mock.calls.find(([key]) => key === name)![1];
     const open = await hook("agent.open.before")({ request: { ...agent, agentId: agent.id, purpose: "interactive", tools: [] } }, context);
-    expect(open.tools.map((tool: { name: string }) => tool.name)).toEqual(["propose_chat_topic"]);
+    expect(open.tools.map((tool: { name: string }) => tool.name)).toEqual(["propose_chat_topic", "set_chat_key"]);
     const turn = () => hook("agent.turn.after")({ agent, turnId: "turn", outcome: { kind: "completed" } }, context);
     await turn();
     expect(update).not.toHaveBeenCalled();

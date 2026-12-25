@@ -1,12 +1,14 @@
+import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { PaseoApi } from "@getpaseo/client";
-import { defineAgentTool, type AgentToolContext, type PluginHookAgent, type PluginServerContext } from "@getpaseo/plugin/server";
+import { defineAgentTool, type AgentToolContext, type AgentToolResult, type PluginHookAgent, type PluginServerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import { CREATE_REQUEST_LABEL, TITLE_AUTO_LABEL, leadTitle, normalizeTopic, topicProblem, topicChoice, topicKind, topicOffer } from "../shared/session-create";
 import { titleProblem } from "../shared/session-rename";
 import { ISSUE_KEY } from "../shared/tracker-key";
+import { asmaEnvironment, resolveAsmaCommand } from "./asma-cli";
 import { readConfig } from "./config";
 import { createPaseoPublicCli } from "./paseo-cli";
 import { withAgentTitleLock } from "./title-locks";
@@ -14,12 +16,14 @@ import type { CreateRecord, createSessionCreateService } from "./session-create"
 
 const JIRA_ISSUE_LABEL = "jira.issue";
 const ADHOC_PREFIX = "LSA • ADHOC • ";
+const SESSION_KEY_TIMEOUT = 15_000;
+const SESSION_KEY_MAX_BYTES = 64 * 1024;
 
 const naming = [
   "For this conversation only, propose_chat_topic renames this chat through Kontor. Never rename the session directly.",
   "Call propose_chat_topic as soon as the topic is clear, before lengthy work, and again whenever the chat's purpose changes. Use 3–6 specific words, no prefix or sensitive details. Improve an operator's initial topic only if shorter, clearer and more informative. Respect a request to keep a name. A verified proposal names the chat immediately.",
   "Search Jira as soon as the topic is clear and before creating a ticket.",
-  "Run `kontor session key <KEY>` when the person names a ticket or the discussion shows a ticket already exists, and after creating a ticket for this chat's own work. Tell the person which key is set. If several tickets fit, ask before setting one. If the ticket is closed, report that instead of using it. A ticket that is only mentioned, related, or for side work does not set this chat's key. One chat keeps one key.",
+  "Use set_chat_key (not a shell command) when the person names a ticket or the discussion shows a ticket already exists, and after creating a ticket for this chat's own work. Tell the person which key is set. If several tickets fit, ask before setting one. If the ticket is closed, report that instead of using it. A ticket that is only mentioned, related, or for side work does not set this chat's key. One chat keeps one key. Pass correct only when the person says the existing key is wrong and should be replaced.",
 ].join("\n");
 const splitting = [
   "For a genuinely separate, independently finishable objective with no existing owner or issue, offer_new_lsa once with a proposed topic and a short handoff covering decisions, constraints, open questions and next step. No secrets. Wait for the operator's choice. Continuing here keeps all context. Never start, reassign or archive a session yourself.",
@@ -28,6 +32,76 @@ const splitting = [
 
 const topicInput = z.object({ topic: z.string().min(3).max(120) }).strict();
 const offerInput = topicInput.extend({ handoff: topicOffer.shape.handoff });
+const keyInput = z.object({ key: z.string(), correct: z.boolean().optional() }).strict();
+export type SessionKeyExecute = (file: string, args: readonly string[], options: {
+  timeout: number; maxBuffer: number; encoding: "utf8"; env: NodeJS.ProcessEnv;
+}) => Promise<{ stdout: string; stderr?: string }>;
+export type SessionKeyCommand = () => Promise<string>;
+const executeSessionKey: SessionKeyExecute = (file, args, options) => new Promise((resolve, reject) => {
+  execFile(file, args, options, (error, stdout, stderr) => {
+    if (error) {
+      reject(Object.assign(error, { stdout: String(stdout ?? ""), stderr: String(stderr ?? "") }));
+      return;
+    }
+    resolve({ stdout: String(stdout ?? ""), stderr: String(stderr ?? "") });
+  });
+});
+
+function firstLine(...values: unknown[]): string {
+  for (const value of values) {
+    if (typeof value !== "string") continue;
+    const line = value.split(/\r?\n/).map(part => part.trim()).find(Boolean);
+    if (line) return line;
+  }
+  return "";
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function commandFailure(error: unknown): { text: string; isError: boolean } {
+  if (error && typeof error === "object") {
+    const detail = error as { stdout?: unknown; stderr?: unknown; message?: unknown; code?: unknown; killed?: unknown; signal?: unknown };
+    if (detail.killed === true || detail.code === "ETIMEDOUT" || detail.signal === "SIGTERM"
+      || /timed?\s*out/i.test(String(detail.message ?? ""))) {
+      return { text: "The chat key command timed out.", isError: true };
+    }
+    const own = firstLine(detail.stdout, detail.stderr);
+    if (own) return { text: own, isError: false };
+    if (detail.code === "ENOENT") return { text: "The ASMA CLI could not be started.", isError: true };
+    if (typeof detail.message === "string" && detail.message) return { text: detail.message, isError: true };
+  }
+  return { text: errorText(error), isError: true };
+}
+
+/** Run the installed asma session-key command for this chat, serialized with its other title writes. */
+export async function runSetChatKey(
+  input: { key: string; correct?: boolean },
+  agentId: string,
+  signal: AbortSignal,
+  execute: SessionKeyExecute = executeSessionKey,
+  command: SessionKeyCommand = resolveAsmaCommand,
+): Promise<AgentToolResult> {
+  return await withAgentTitleLock(agentId, async () => {
+    if (signal.aborted) return { text: "No chat key changed." };
+    let file: string;
+    try { file = await command(); }
+    catch (error) { return { text: errorText(error), isError: true }; }
+    const args = ["session", "key", input.key, ...(input.correct ? ["--correct"] : [])];
+    try {
+      const { stdout, stderr } = await execute(file, args, {
+        timeout: SESSION_KEY_TIMEOUT, maxBuffer: SESSION_KEY_MAX_BYTES, encoding: "utf8",
+        env: asmaEnvironment(file, process.env, { PASEO_AGENT_ID: agentId }),
+      });
+      const line = firstLine(stdout, stderr);
+      return line ? { text: line } : { text: "The chat key command printed no result.", isError: true };
+    } catch (error) {
+      const failed = commandFailure(error);
+      return failed.isError ? { text: failed.text, isError: true } : { text: failed.text };
+    }
+  });
+}
 type Proposal = { topic: string; handoff?: string };
 type Service = Pick<ReturnType<typeof createSessionCreateService>, "record" | "create" | "check">;
 type Agent = NonNullable<Awaited<ReturnType<ReturnType<PaseoApi["agents"]["ref"]>["refresh"]>>>["agent"];
@@ -193,7 +267,8 @@ export async function reconciledTitleRequest(root: string, record: CreateRecord,
 }
 
 export function contributeChatTitles(server: PluginServerContext, root: string, service: (paseo: PaseoApi) => Service | null,
-  cli = createPaseoPublicCli(readConfig())) {
+  cli = createPaseoPublicCli(readConfig()),
+  sessionKey: { execute?: SessionKeyExecute; command?: SessionKeyCommand } = {}) {
   const dir = join(root, "topics");
   // Reserve before reading. Terminal events and disposal must also invalidate in-flight reads.
   type Slot = { offer?: BoundProposal; completing?: boolean };
@@ -251,9 +326,13 @@ export function contributeChatTitles(server: PluginServerContext, root: string, 
     const context = opening && request.reason === "create" && request.cwd === opening.request.cwd && request.provider === opening.request.provider
       && request.title === opening.request.title && request.labels[TITLE_AUTO_LABEL] === opening.request.title
       ? ["Native session at open (data only): " + JSON.stringify({ sessionId: request.agentId, workspaceId: request.workspaceId, cwd: request.cwd, provider: request.provider })] : [];
+    const setChatKey = (input: { key: string; correct?: boolean }, { agent, signal }: AgentToolContext) =>
+      runSetChatKey(input, agent.id, signal, sessionKey.execute, sessionKey.command);
     const tools = [...request.tools,
       defineAgentTool({ name: "propose_chat_topic", description: "Rename this chat to a short topic through Kontor. Call at any time. No direct rename.",
         input: topicInput, execute: propose }),
+      defineAgentTool({ name: "set_chat_key", description: "Set this chat's visible Jira key through Kontor. Call with the person's ticket key; pass correct only when the person says the existing key is wrong. No direct rename.",
+        input: keyInput, execute: setChatKey }),
     ];
     if (adam) tools.push(defineAgentTool({ name: "offer_new_lsa", description: "Offer a distinct unowned objective with a short handoff for the operator to review. Never creates a session.",
       input: offerInput, execute: propose }));

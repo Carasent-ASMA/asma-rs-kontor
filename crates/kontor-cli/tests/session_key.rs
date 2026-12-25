@@ -661,6 +661,12 @@ fn branch_creation_sets_the_chat_key_from_the_already_read_issue() {
         "{text}"
     );
     assert!(text.contains("Chat key set to EXM-1."), "{text}");
+    assert_eq!(
+        text.lines()
+            .filter(|line| line.contains("Chat key set"))
+            .count(),
+        1
+    );
     let after: Value = serde_json::from_str(&fs::read_to_string(&state).unwrap()).unwrap();
     assert_eq!(after["rows"][0]["name"], "LSA • EXM-1 • Fix café login");
     assert_eq!(after["rows"][0]["labels"]["jira.issue"], "EXM-1");
@@ -789,6 +795,262 @@ fn branch_creation_succeeds_when_paseo_is_missing() {
     assert_eq!(output.status.code(), Some(0), "{text}");
     assert!(text.contains("Branch ready"), "{text}");
     assert!(text.contains("Chat key not changed"), "{text}");
+    assert_eq!(
+        text.lines()
+            .filter(|line| line.contains("Chat key not changed"))
+            .count(),
+        1
+    );
     let after: Value = serde_json::from_str(&fs::read_to_string(&state).unwrap()).unwrap();
     assert_eq!(after["rows"][0]["name"], ADHOC_NAME);
+}
+
+#[test]
+fn as_given_uses_the_given_key_without_config_login_or_jira() {
+    let server = JiraServer::start(vec![
+        issue(12, "EXM-12", "Task", 0, Some("EXM-10"), "done"),
+        issue(10, "EXM-10", "Epic", 1, None, "done"),
+    ]);
+    let fixture = SessionFixture::new(
+        &server.url,
+        vec![row(CHAT_ID, ADHOC_NAME, lead_labels(AUTO_LABEL))],
+    );
+    let path = fixture.fake_path();
+    let mut command = fixture.command(Some(CHAT_ID), Some(&path));
+    command.env_remove("JIRA_EMAIL");
+    command.env_remove("JIRA_API_TOKEN");
+    command.env(
+        "KONTOR_CONFIG_DIR",
+        fixture.temp.path().join("missing-config"),
+    );
+    command
+        .arg("session")
+        .arg("key")
+        .arg("EXM-12")
+        .arg("--as-given");
+    let output = command.output().unwrap();
+    let text = combined(&output);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(text.contains("Chat key set to EXM-12."), "{text}");
+    let after = fixture.row(CHAT_ID);
+    assert_eq!(after["name"], "LSA • EXM-12 • Fix café login");
+    assert_eq!(after["labels"]["jira.issue"], "EXM-12");
+    assert!(server.requests().is_empty(), "{:?}", server.requests());
+}
+
+#[test]
+fn as_given_still_checks_the_key_format() {
+    let server = JiraServer::start(vec![issue(12, "EXM-12", "Task", 0, None, "new")]);
+    let fixture = SessionFixture::new(
+        &server.url,
+        vec![row(CHAT_ID, ADHOC_NAME, lead_labels(AUTO_LABEL))],
+    );
+    let path = fixture.fake_path();
+    let mut command = fixture.command(Some(CHAT_ID), Some(&path));
+    command.env_remove("JIRA_EMAIL");
+    command.env_remove("JIRA_API_TOKEN");
+    command.env(
+        "KONTOR_CONFIG_DIR",
+        fixture.temp.path().join("missing-config"),
+    );
+    command
+        .arg("session")
+        .arg("key")
+        .arg("not-a-key")
+        .arg("--as-given");
+    let output = command.output().unwrap();
+    let text = combined(&output);
+    assert!(!output.status.success(), "{text}");
+    assert!(text.contains("Invalid Jira issue key"), "{text}");
+    assert!(fixture.update_calls().is_empty());
+    assert!(server.requests().is_empty());
+}
+
+#[test]
+fn as_given_still_honours_correct() {
+    let fixture = SessionFixture::new(
+        "http://127.0.0.1:9",
+        vec![row(CHAT_ID, "LSA • EXM-10 • Fix café login", {
+            let mut labels = lead_labels(AUTO_LABEL);
+            labels["jira.issue"] = json!("EXM-10");
+            labels
+        })],
+    );
+    let path = fixture.fake_path();
+    let mut command = fixture.command(Some(CHAT_ID), Some(&path));
+    command.env_remove("JIRA_EMAIL");
+    command.env_remove("JIRA_API_TOKEN");
+    command.env(
+        "KONTOR_CONFIG_DIR",
+        fixture.temp.path().join("missing-config"),
+    );
+    command
+        .arg("session")
+        .arg("key")
+        .arg("EXM-12")
+        .arg("--correct")
+        .arg("--as-given");
+    let output = command.output().unwrap();
+    let text = combined(&output);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert_eq!(
+        fixture.row(CHAT_ID)["name"],
+        "LSA • EXM-12 • Fix café login"
+    );
+    assert_eq!(fixture.row(CHAT_ID)["labels"]["jira.issue"], "EXM-12");
+}
+
+#[test]
+fn closed_epic_above_an_open_ticket_does_not_refuse() {
+    let server = JiraServer::start(vec![
+        issue(12, "EXM-12", "Task", 0, Some("EXM-10"), "new"),
+        issue(10, "EXM-10", "Epic", 1, None, "done"),
+    ]);
+    let fixture = SessionFixture::new(
+        &server.url,
+        vec![row(CHAT_ID, ADHOC_NAME, lead_labels(AUTO_LABEL))],
+    );
+    let output = fixture.key("EXM-12", &[], Some(CHAT_ID));
+    let text = combined(&output);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(text.contains("Chat key set to EXM-10."), "{text}");
+    assert_eq!(
+        fixture.row(CHAT_ID)["name"],
+        "LSA • EXM-10 • Fix café login"
+    );
+    assert_eq!(fixture.row(CHAT_ID)["labels"]["jira.issue"], "EXM-10");
+}
+
+#[test]
+fn branch_creation_sets_the_key_even_when_the_issue_is_closed() {
+    let mut closed = support::jira_issue(
+        1,
+        "EXM-1",
+        "Bug",
+        "Fix the crash",
+        "2026-01-01T00:00:00.000Z",
+        &[],
+    );
+    closed["fields"]["status"] =
+        json!({"name": "Done", "statusCategory": {"key": "done", "name": "Done"}});
+    let server = JiraServer::start(vec![closed]);
+    let fixture = Fixture::new_with_site(&["shared/one"], Some(&server.url));
+    let module = fixture.module("shared/one");
+    let (bin, state, log) = branch_fake(&fixture, vec![row_for_branch()]);
+    let output = branch_command(
+        &fixture,
+        &module,
+        &server,
+        &["--from", "EXM-1"],
+        Some(CHAT_ID),
+        &fake_path(&bin),
+        (&state, &log),
+    );
+    let text = combined(&output);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(text.contains("Chat key set to EXM-1."), "{text}");
+    let after: Value = serde_json::from_str(&fs::read_to_string(&state).unwrap()).unwrap();
+    assert_eq!(after["rows"][0]["name"], "LSA • EXM-1 • Fix café login");
+    assert_eq!(after["rows"][0]["labels"]["jira.issue"], "EXM-1");
+    assert_eq!(update_args(&log).len(), 1);
+}
+
+#[test]
+fn the_visible_name_decides_the_existing_key_not_the_label() {
+    let server = JiraServer::start(vec![issue(12, "EXM-12", "Task", 0, None, "new")]);
+    let mut labels = lead_labels(AUTO_LABEL);
+    labels["jira.issue"] = json!("EXM-10");
+    let fixture = SessionFixture::new(&server.url, vec![row(CHAT_ID, ADHOC_NAME, labels)]);
+    let output = fixture.key("EXM-12", &[], Some(CHAT_ID));
+    let text = combined(&output);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(text.contains("Chat key set to EXM-12."), "{text}");
+    assert_eq!(
+        fixture.row(CHAT_ID)["name"],
+        "LSA • EXM-12 • Fix café login"
+    );
+    assert_eq!(fixture.row(CHAT_ID)["labels"]["jira.issue"], "EXM-12");
+
+    let keyed = "LSA • EXM-10 • Fix café login";
+    let fixture = SessionFixture::new(
+        &server.url,
+        vec![row(CHAT_ID, keyed, lead_labels(AUTO_LABEL))],
+    );
+    let requests_before = server.requests().len();
+    let output = fixture.key("EXM-12", &[], Some(CHAT_ID));
+    let text = combined(&output);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(text.contains("EXM-10"), "{text}");
+    assert!(text.contains("already"), "{text}");
+    assert!(fixture.update_calls().is_empty());
+    assert_eq!(server.requests().len(), requests_before);
+    assert_eq!(fixture.row(CHAT_ID)["name"], keyed);
+
+    let output = fixture.key("EXM-12", &["--correct"], Some(CHAT_ID));
+    let text = combined(&output);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert_eq!(
+        fixture.row(CHAT_ID)["name"],
+        "LSA • EXM-12 • Fix café login"
+    );
+    assert_eq!(fixture.row(CHAT_ID)["labels"]["jira.issue"], "EXM-12");
+}
+
+#[test]
+fn branch_hook_is_silent_when_the_chat_is_not_concerned() {
+    let server = JiraServer::start(vec![support::jira_issue(
+        1,
+        "EXM-1",
+        "Bug",
+        "Fix the crash",
+        "2026-01-01T00:00:00.000Z",
+        &[],
+    )]);
+    let cases = [
+        (None, row_for_branch()),
+        (
+            Some(CHAT_ID),
+            row(
+                CHAT_ID,
+                ADHOC_NAME,
+                json!({"role": "DEV", "title.auto": AUTO_LABEL}),
+            ),
+        ),
+        (
+            Some(CHAT_ID),
+            row(
+                CHAT_ID,
+                ADHOC_NAME,
+                json!({"role": "LSA", "title.auto": AUTO_LABEL, "epic": "EXM-9"}),
+            ),
+        ),
+        (
+            Some(CHAT_ID),
+            row(
+                CHAT_ID,
+                "LSA • EXM-9 • Fix café login",
+                lead_labels(AUTO_LABEL),
+            ),
+        ),
+    ];
+    for (chat_id, chat_row) in cases {
+        let fixture = Fixture::new_with_site(&["shared/one"], Some(&server.url));
+        let module = fixture.module("shared/one");
+        let (bin, state, log) = branch_fake(&fixture, vec![chat_row]);
+        let output = branch_command(
+            &fixture,
+            &module,
+            &server,
+            &["--from", "EXM-1"],
+            chat_id,
+            &fake_path(&bin),
+            (&state, &log),
+        );
+        let text = combined(&output);
+        assert_eq!(output.status.code(), Some(0), "{text}");
+        assert!(text.contains("Branch ready"), "{text}");
+        assert!(!text.contains("Chat key"), "{text}");
+        assert!(!text.contains("PASEO_AGENT_ID"), "{text}");
+        assert!(update_args(&log).is_empty());
+    }
 }

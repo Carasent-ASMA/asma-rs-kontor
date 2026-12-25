@@ -1,10 +1,10 @@
-import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { chmod, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import type { AgentTimelineItem } from "@getpaseo/protocol/agent-types";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { confirmedTitleRequest, cleanTopic, contributeChatTitles, reconciledTitleRequest } from "../server/chat-title";
+import { confirmedTitleRequest, cleanTopic, contributeChatTitles, reconciledTitleRequest, runSetChatKey, type SessionKeyCommand, type SessionKeyExecute } from "../server/chat-title";
 import { withAgentTitleLock } from "../server/title-locks";
 import { createPaseoPublicCli } from "../server/paseo-cli";
 import { leadTitle, openingTopic, topicChoice, topicKind } from "../shared/session-create";
@@ -34,7 +34,7 @@ afterEach(async () => {
   for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true });
 });
 
-async function setup(title = placeholder, provider = "codex") {
+async function setup(title = placeholder, provider = "codex", sessionKey: { execute?: SessionKeyExecute; command?: SessionKeyCommand } = {}) {
   const root = await mkdtemp(join(tmpdir(), "kontor-topic-"));
   dirs.push(root);
   const labels: Record<string, string> = { role: "LSA", "title.auto": title, "create.request": requestId };
@@ -73,7 +73,7 @@ async function setup(title = placeholder, provider = "codex") {
     addHook.mockClear();
     handle.mockClear();
     return contributeChatTitles({ addHook, handle } as unknown as PluginServerContext, root, () => ({ record: read, create, check }),
-      createPaseoPublicCli({ paseoCommand: "paseo", paseoHome: "/fixture", paseoHost: null }, update));
+      createPaseoPublicCli({ paseoCommand: "paseo", paseoHome: "/fixture", paseoHost: null }, update), sessionKey);
   }
   const dispose = install();
   const hook = (name: string) => addHook.mock.calls.find(([key]) => key === name)![1];
@@ -82,9 +82,22 @@ async function setup(title = placeholder, provider = "codex") {
   const hookAgent = () => ({ id, provider, title: agent.title, background: false, cwd: "/fixture", workspaceId: "desk", parentAgentId: null, metadata: {} });
   const propose = async (input = { topic } as { topic: string; handoff?: string }, changes = {}) => {
     const result = await open();
-    const tool = result.tools[input.handoff ? 1 : 0];
-    expect(tool.name).toBe(input.handoff ? "offer_new_lsa" : "propose_chat_topic");
+    const name = input.handoff ? "offer_new_lsa" : "propose_chat_topic";
+    const tool = result.tools.find((candidate: { name: string }) => candidate.name === name);
+    expect(tool?.name).toBe(name);
     return tool.execute(tool.input.parse(input), { agent: hookAgent(), ...ctx, ...changes });
+  };
+  const setKey = async (input: Record<string, unknown>, changes = {}) => {
+    const result = await open();
+    const tool = result.tools.find((candidate: { name: string }) => candidate.name === "set_chat_key");
+    expect(tool?.name).toBe("set_chat_key");
+    return tool.execute(tool.input.parse({ key: input.key, ...(input.correct === undefined ? {} : { correct: input.correct }) }), { agent: hookAgent(), ...ctx, ...changes });
+  };
+  const executeTool = async (input: Record<string, unknown>, changes = {}) => {
+    const result = await open();
+    const tool = result.tools.find((candidate: { name: string }) => candidate.name === "set_chat_key");
+    expect(tool?.name).toBe("set_chat_key");
+    return tool.execute(input, { agent: hookAgent(), ...ctx, ...changes });
   };
   const terminalHook = () => hook("agent.turn.after");
   const fire = (kind = "completed", turnId: string | null = "turn", changes = {}, after = terminalHook()) => {
@@ -94,7 +107,7 @@ async function setup(title = placeholder, provider = "codex") {
   const choose = (action: string, changes = {}) => handle.mock.calls[0]![1](topicChoice.input.parse({
     agentId: id, offer: append.mock.calls[0]![0].data, action, ...(action === "start" ? { selection } : {}), ...changes,
   }), ctx);
-  return { root, agent, native, page, open, propose, fire, terminalHook, choose, record, read, refresh, refetch, entries, append, update, create, check, dispose, install, cleanup, ctx, hookAgent };
+  return { root, agent, native, page, open, propose, setKey, executeTool, fire, terminalHook, choose, record, read, refresh, refetch, entries, append, update, create, check, dispose, install, cleanup, ctx, hookAgent };
 }
 
 describe("chat topic naming", () => {
@@ -103,7 +116,9 @@ describe("chat topic naming", () => {
     const open = await s.open();
     expect(open.appendSystemPrompt[0]).toBe("Earlier");
     expect(open.appendSystemPrompt[1]).toContain("propose_chat_topic");
-    expect(open.appendSystemPrompt.join("\n")).toContain("kontor session key <KEY>");
+    expect(open.appendSystemPrompt.join("\n")).toContain("set_chat_key");
+    expect(open.appendSystemPrompt.join("\n")).not.toContain("kontor session key");
+    expect(open.appendSystemPrompt.join("\n")).toContain("Pass correct only when the person says the existing key is wrong and should be replaced.");
     expect(open.appendSystemPrompt.join("\n")).toContain("A ticket that is only mentioned, related, or for side work does not set this chat's key.");
     expect(open.appendSystemPrompt.join("\n")).not.toContain("first three meaningful exchanges");
     expect(open.appendSystemPrompt.join("\n")).not.toContain("Later rename requires");
@@ -177,7 +192,7 @@ describe("chat topic naming", () => {
     const s = await setup();
     s.record.request.openingChat = false;
     s.record.request.autoTopic = false;
-    expect((await s.open()).tools.map((t: { name: string }) => t.name)).toEqual(["propose_chat_topic"]);
+    expect((await s.open()).tools.map((t: { name: string }) => t.name)).toEqual(["propose_chat_topic", "set_chat_key"]);
     s.record.outcome.state = "unknown";
     await s.propose();
     expect(s.update).toHaveBeenCalledOnce();
@@ -185,7 +200,7 @@ describe("chat topic naming", () => {
     const noRecord = await setup();
     noRecord.read.mockResolvedValue(null);
     const open = await noRecord.open();
-    expect(open.tools.map((t: { name: string }) => t.name)).toEqual(["propose_chat_topic"]);
+    expect(open.tools.map((t: { name: string }) => t.name)).toEqual(["propose_chat_topic", "set_chat_key"]);
     await noRecord.propose();
     expect(noRecord.update).toHaveBeenCalledOnce();
     expect(noRecord.agent.title).toBe(next);
@@ -496,4 +511,87 @@ it("reconciles a confirmed chat title after a provider switch while refusing new
   expect(await confirmedTitleRequest(s.root, s.record as never, switched as never))
     .toMatchObject({ title: keyed, labels: { "title.auto": next, "jira.issue": "ASMA-123" } });
   expect("background" in s.record.request).toBe(false);
+});
+
+describe("set_chat_key tool", () => {
+  it("runs session key through the resolved executable with context agent and time limit", async () => {
+    const execute = vi.fn(async (_file: string, _args: readonly string[], _options: { timeout: number; maxBuffer: number; encoding: "utf8"; env: NodeJS.ProcessEnv }) => ({ stdout: "Chat key set to EXM-12.\n" }));
+    const s = await setup(undefined, "codex", { execute, command: async () => "/opt/asma" });
+    const result = await s.setKey({ key: "EXM-12" });
+    expect(result).toEqual({ text: "Chat key set to EXM-12." });
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(execute.mock.calls[0]?.[0]).toBe("/opt/asma");
+    expect(execute.mock.calls[0]?.[1]).toEqual(["session", "key", "EXM-12"]);
+    expect(execute.mock.calls[0]?.[2]).toMatchObject({ timeout: 15_000, maxBuffer: 64 * 1024, encoding: "utf8" });
+    expect(execute.mock.calls[0]?.[2]?.env.PASEO_AGENT_ID).toBe(id);
+  });
+
+  it("passes --correct only when requested", async () => {
+    const execute = vi.fn(async (_file: string, _args: readonly string[], _options: { timeout: number; maxBuffer: number; encoding: "utf8"; env: NodeJS.ProcessEnv }) => ({ stdout: "Chat key set to EXM-12.\n" }));
+    const s = await setup(undefined, "codex", { execute, command: async () => "/opt/asma" });
+    await s.setKey({ key: "EXM-12" });
+    await s.setKey({ key: "EXM-12", correct: true });
+    expect(execute.mock.calls[0]?.[1]).toEqual(["session", "key", "EXM-12"]);
+    expect(execute.mock.calls[1]?.[1]).toEqual(["session", "key", "EXM-12", "--correct"]);
+  });
+
+  it("returns the command's own refusal line as text", async () => {
+    const line = "kontor: Jira issue EXM-12 is closed; the chat key was not changed.";
+    const execute = vi.fn(async () => {
+      throw Object.assign(new Error("Command failed"), { code: 1, killed: false, stdout: "", stderr: line + "\n" });
+    });
+    const s = await setup(undefined, "codex", { execute, command: async () => "/opt/asma" });
+    const result = await s.setKey({ key: "EXM-12" });
+    expect(result).toEqual({ text: line });
+  });
+
+  it("reports a missing asma executable without spawning", async () => {
+    const execute = vi.fn(async () => ({ stdout: "" }));
+    const s = await setup(undefined, "codex", {
+      execute, command: async () => { throw new Error("The ASMA CLI could not be found at a trusted absolute path."); },
+    });
+    const result = await s.setKey({ key: "EXM-12" });
+    expect(result.isError).toBe(true);
+    expect(result.text).toContain("trusted absolute path");
+    expect(execute).not.toHaveBeenCalled();
+  });
+
+  it("reports when the command runs out of time", async () => {
+    const execute = vi.fn(async () => {
+      throw Object.assign(new Error("Command failed"), { code: null, killed: true, signal: "SIGTERM", stdout: "", stderr: "" });
+    });
+    const s = await setup(undefined, "codex", { execute, command: async () => "/opt/asma" });
+    const result = await s.setKey({ key: "EXM-12" });
+    expect(result.isError).toBe(true);
+    expect(result.text).toContain("timed out");
+  });
+
+  it("takes the agent id from the tool context instead of its input", async () => {
+    const execute = vi.fn(async (_file: string, _args: readonly string[], _options: { timeout: number; maxBuffer: number; encoding: "utf8"; env: NodeJS.ProcessEnv }) => ({ stdout: "Chat key set to EXM-12.\n" }));
+    const s = await setup(undefined, "codex", { execute, command: async () => "/opt/asma" });
+    const previous = process.env.PASEO_AGENT_ID;
+    process.env.PASEO_AGENT_ID = "process-agent";
+    try {
+      await s.executeTool({ key: "EXM-12", agentId: "forged-agent" }, { agent: { ...s.hookAgent(), id: "context-agent" } });
+    } finally {
+      if (previous === undefined) delete process.env.PASEO_AGENT_ID; else process.env.PASEO_AGENT_ID = previous;
+    }
+    expect(execute.mock.calls[0]?.[2]?.env.PASEO_AGENT_ID).toBe("context-agent");
+  });
+
+  it("starts a real child with the executable folder first even on a minimal server PATH", async () => {
+    const root = await mkdtemp(join(tmpdir(), "kontor-chat-key-"));
+    dirs.push(root);
+    const script = join(root, "asma");
+    await writeFile(script, '#!/bin/sh\nprintf "%s\\n" "$PATH"\n');
+    await chmod(script, 0o755);
+    const previous = process.env.PATH;
+    process.env.PATH = "/usr/bin:/bin";
+    try {
+      const result = await runSetChatKey({ key: "EXM-12" }, id, new AbortController().signal, undefined, async () => script);
+      expect(result).toEqual({ text: `${dirname(script)}:/usr/bin:/bin` });
+    } finally {
+      if (previous === undefined) delete process.env.PATH; else process.env.PATH = previous;
+    }
+  });
 });

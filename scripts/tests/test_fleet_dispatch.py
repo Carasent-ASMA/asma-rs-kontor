@@ -1,6 +1,7 @@
 """New placement, interrupted acknowledgement and duplicate delivery coverage."""
 
 import hashlib
+import io
 import json
 import os
 import sqlite3
@@ -8,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -320,9 +321,9 @@ class Dispatch(unittest.TestCase):
     def test_new_assignment_acceptance_sets_the_caller_chat_key_once(self):
         self.reject = False
         self.assertEqual(self.deliver()["status"], "accepted")
-        self.assertEqual(self.session_keys, ["TEST-1"])
+        self.assertEqual(self.session_keys, ["TEST-2"])
         self.assertEqual(self.deliver()["phase"], "accepted")
-        self.assertEqual(self.session_keys, ["TEST-1"])
+        self.assertEqual(self.session_keys, ["TEST-2"])
 
     def test_observe_acceptance_does_not_set_the_chat_key(self):
         self.reject = False
@@ -372,6 +373,7 @@ class Dispatch(unittest.TestCase):
         self.assertNotIn("epic", labels)
         self.assertEqual(self.deliver()["phase"], "accepted")
         self.assertEqual(self.sends, [PROMPT])
+        self.assertEqual(self.session_keys, ["TEST-1"])
 
     def test_standalone_ticket_requires_a_nonempty_topic(self):
         del self.placement["epic"]
@@ -457,6 +459,7 @@ class Dispatch(unittest.TestCase):
         file.write_text(original + "  paseo_project: {id: p, name: Local engineering}\n")
         self.assertEqual(self.deliver()["status"], "accepted")
         self.assertEqual(self.sends, [PROMPT])
+        self.assertEqual(self.session_keys, ["TEST-2"])
         file.write_text(original + "  paseo_project: {id: p, name: Moved}\n")
         with self.assertRaises(ValueError):
             self.deliver()
@@ -1673,12 +1676,12 @@ class Supervised(unittest.TestCase):
 
     def test_recovery_acceptance_does_not_set_the_chat_key_again(self):
         self.start()
-        self.assertEqual(self.session_keys, ["TEST-1"])
+        self.assertEqual(self.session_keys, ["TEST-2"])
         self.assertEqual(self.deliver(observe=True)["status"], "interrupted")
         self.drop = "after"
         result = self.deliver(supervise=True)
         self.assertEqual(result["status"], "reply_observed")
-        self.assertEqual(self.session_keys, ["TEST-1"])
+        self.assertEqual(self.session_keys, ["TEST-2"])
 
     def test_new_evidence_after_reservation_holds_before_same_session_send(self):
         self.start()
@@ -4284,7 +4287,24 @@ class SessionKeyTransport(unittest.TestCase):
             'printf "%s\\n" "$@" >> "' + str(calls) + '"\n'
         )
         self.run_with_path(bin_dir)
-        self.assertEqual(calls.read_text().splitlines(), ["caller-chat", "session", "key", "TEST-1"])
+        self.assertEqual(calls.read_text().splitlines(), ["caller-chat", "session", "key", "TEST-1", "--as-given"])
+
+    def test_timeout_is_sixty_seconds(self):
+        self.assertEqual(d._SESSION_KEY_TIMEOUT, 60)
+
+    def test_prints_the_command_line_to_stderr_only(self):
+        success = self.script('printf "Chat key set to TEST-1.\\n"\n')
+        out, err = io.StringIO(), io.StringIO()
+        with patch.dict(os.environ, PATH=str(success), PASEO_AGENT_ID="caller-chat"), redirect_stdout(out), redirect_stderr(err):
+            d._session_key("TEST-1")
+        self.assertEqual(out.getvalue(), "")
+        self.assertEqual(err.getvalue(), "Chat key set to TEST-1.\n")
+        refused = self.script('printf "kontor: Jira issue TEST-1 is closed.\\n" >&2\nexit 1\n')
+        out, err = io.StringIO(), io.StringIO()
+        with patch.dict(os.environ, PATH=str(refused), PASEO_AGENT_ID="caller-chat"), redirect_stdout(out), redirect_stderr(err):
+            d._session_key("TEST-1")
+        self.assertEqual(out.getvalue(), "")
+        self.assertEqual(err.getvalue(), "kontor: Jira issue TEST-1 is closed.\n")
 
     def test_missing_old_failing_and_timed_out_kontor_never_raise(self):
         empty = tempfile.TemporaryDirectory()

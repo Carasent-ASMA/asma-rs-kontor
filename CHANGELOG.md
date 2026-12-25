@@ -121,6 +121,15 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `--config-dir` and `--project-root`; zsh and fish complete Jira issues, branch
   types and hotpatch versions. `project.cli.operations` may name `git-branch` to
   delegate to it; an older `kontor` has none of these commands or the operation.
+- `kontor session key <KEY>` sets the calling ad hoc lead chat's visible Jira
+  key and `jira.issue` label through Paseo. Jira resolves a ticket to its epic;
+  `--as-given` uses KEY directly without Jira, config folder or login, and
+  `--correct` replaces an existing key. Branch creation and accepted dispatch
+  set the key too. The Paseo plugin exposes `set_chat_key` with `key` and
+  optional `correct` beside `propose_chat_topic`, running the installed `asma`
+  executable with the chat's `PASEO_AGENT_ID`. Existing keys follow the visible
+  name, and an `LSA • ADHOC • <topic>` name stays settable regardless of the
+  label.
 - `kontor shell-init --shell zsh|fish` prints plain shell setup for dynamic
   completion driven by the installed binary, plus a guarded alias function and
   completion when the selected configuration sets `project.cli.alias`. The alias

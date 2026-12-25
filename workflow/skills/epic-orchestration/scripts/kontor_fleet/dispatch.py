@@ -14,6 +14,7 @@ import re
 import sqlite3
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
@@ -45,7 +46,7 @@ _CHECKOUT_TIMEOUT = (
     "The Git check took too long; the checkout was not judged; "
     "running the same command again is safe"
 )
-_SESSION_KEY_TIMEOUT = 10
+_SESSION_KEY_TIMEOUT = 60
 _ENROLLMENT_FAILED = (
     "Cannot enroll this seat for recovery: supervision could not be set up for this "
     "seat, no work was sent, and running the same command again continues with the "
@@ -91,16 +92,23 @@ def _rows(*args: str) -> list[dict]:
     return [direct._mapping(row) for row in rows]
 
 
-def _session_key(task: str) -> None:
+def _session_key(key: str) -> None:
     """Give the caller's own lead chat its key; never change the dispatch result."""
     try:
-        subprocess.run(
-            ["kontor", "session", "key", task],
+        completed = subprocess.run(
+            ["kontor", "session", "key", key, "--as-given"],
             timeout=_SESSION_KEY_TIMEOUT,
             check=False,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
         )
+        for stream in (completed.stdout, completed.stderr):
+            line = next((part.strip() for part in stream.splitlines() if part.strip()), "")
+            if line:
+                print(line, file=sys.stderr)
+                break
     except Exception:
         pass
 
@@ -1238,7 +1246,7 @@ def _supervise(
             _save(project, goal, state, "accepted")
         if new_assignment:
             try:
-                _session_key(place["task"])
+                _session_key(place["epic"] if "epic" in place else place["task"])
             except Exception:
                 pass
 

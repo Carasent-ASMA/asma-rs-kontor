@@ -145,6 +145,7 @@ fn session_group() -> Command {
                         .value_name("KEY")
                         .required(true)
                         .action(ArgAction::Set)
+                        .allow_hyphen_values(true)
                         .help("Jira issue key whose epic or own key names the chat"),
                 )
                 .arg(
@@ -152,6 +153,12 @@ fn session_group() -> Command {
                         .long("correct")
                         .action(ArgAction::SetTrue)
                         .help("Replace an already set Jira key on this lead chat"),
+                )
+                .arg(
+                    Arg::new("as_given")
+                        .long("as-given")
+                        .action(ArgAction::SetTrue)
+                        .help("Use KEY as the chat key without reading Jira or configuration"),
                 )
                 .arg(
                     Arg::new("config_dir")

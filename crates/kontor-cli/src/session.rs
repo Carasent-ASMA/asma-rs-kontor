@@ -26,12 +26,33 @@ const JIRA_ISSUE_LABEL: &str = "jira.issue";
 const LEAD_PREFIX: &str = "LSA • ADHOC • ";
 const KEYED_PREFIX: &str = "LSA • ";
 const SEPARATOR: &str = " • ";
-const PASEO_TIMEOUT: Duration = Duration::from_secs(5);
+const PASEO_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_PARENT_DEPTH: usize = 16;
 
 enum KeyError {
     Refused(String),
     Failed(String),
+}
+
+struct Applied {
+    changed: bool,
+    message: String,
+}
+
+impl Applied {
+    fn unchanged(message: String) -> Self {
+        Self {
+            changed: false,
+            message,
+        }
+    }
+
+    fn changed(message: String) -> Self {
+        Self {
+            changed: true,
+            message,
+        }
+    }
 }
 
 /// Dispatch `kontor session key <KEY>`.
@@ -49,9 +70,10 @@ pub(crate) fn run(matches: &ArgMatches) -> ExitClass {
         .map(String::as_str)
         .unwrap_or_default();
     let correct = sub.get_flag("correct");
+    let as_given = sub.get_flag("as_given");
     let config_dir = sub.get_one::<String>("config_dir").map(String::as_str);
-    match apply_for_current_chat(raw_key, correct, config_dir) {
-        Ok(message) => output::emit_plain(&format!("{message}\n")),
+    match apply_for_current_chat(raw_key, correct, config_dir, as_given) {
+        Ok(applied) => output::emit_plain(&format!("{}\n", applied.message)),
         Err(KeyError::Refused(message)) => {
             output::note(message);
             ExitClass::Refused
@@ -67,14 +89,14 @@ pub(crate) fn run(matches: &ArgMatches) -> ExitClass {
 /// already read. Every error is contained here: the branch result never changes.
 pub(crate) fn hook_after_branch(settings: &BranchSettings, issue: &JiraReadIssue) {
     let Some(chat_id) = chat_id_from_env() else {
-        let _ = output::emit_plain("PASEO_AGENT_ID is not set; no chat key changed.\n");
         return;
     };
     let result = apply_key(&chat_id, false, || branch_shown_key(settings, issue));
     match result {
-        Ok(message) => {
-            let _ = output::emit_plain(&format!("{}\n", one_line(&message)));
+        Ok(applied) if applied.changed => {
+            let _ = output::emit_plain(&format!("{}\n", one_line(&applied.message)));
         }
+        Ok(_) => {}
         Err(KeyError::Refused(message) | KeyError::Failed(message)) => {
             let _ = output::emit_plain(&format!("Chat key not changed: {}\n", one_line(&message)));
         }
@@ -96,16 +118,42 @@ fn apply_for_current_chat(
     raw_key: &str,
     correct: bool,
     config_dir: Option<&str>,
-) -> Result<String, KeyError> {
+    as_given: bool,
+) -> Result<Applied, KeyError> {
     let Some(chat_id) = chat_id_from_env() else {
-        return Ok("PASEO_AGENT_ID is not set; no chat key changed.".to_owned());
+        return Ok(Applied::unchanged(
+            "PASEO_AGENT_ID is not set; no chat key changed.".to_owned(),
+        ));
     };
     let raw_key = raw_key.trim().to_owned();
     let config_dir = config_dir.map(str::to_owned);
     apply_key(&chat_id, correct, move || {
+        let normalized = normalize_issue_key(&raw_key);
+        if TrackerKey::parse(&normalized).is_err() {
+            return Err(KeyError::Failed(format!(
+                "Invalid Jira issue key: {}",
+                sanitize(&raw_key)
+            )));
+        }
+        if as_given {
+            return Ok(normalized);
+        }
         let settings = load_tracker(config_dir.as_deref()).map_err(KeyError::Failed)?;
         let (client, project_key) = session_client(&settings)?;
-        let issue = read_issue(&client, &project_key, &raw_key)?;
+        let prefix = format!("{project_key}-");
+        if !normalized.starts_with(&prefix) {
+            return Err(KeyError::Failed(format!(
+                "{} is not in the selected project {project_key}",
+                sanitize(&normalized)
+            )));
+        }
+        let issue = read_issue(&client, &project_key, &normalized)?;
+        if is_done(&issue) {
+            return Err(KeyError::Refused(format!(
+                "Jira issue {} is closed; the chat key was not changed.",
+                issue.key
+            )));
+        }
         resolve_issue_key(issue, |parent_key| {
             read_issue(&client, &project_key, parent_key)
         })
@@ -172,12 +220,6 @@ fn resolve_issue_key<F>(start: JiraReadIssue, mut read_parent: F) -> Result<Stri
 where
     F: FnMut(&str) -> Result<JiraReadIssue, KeyError>,
 {
-    if is_done(&start) {
-        return Err(KeyError::Refused(format!(
-            "Jira issue {} is closed; the chat key was not changed.",
-            start.key
-        )));
-    }
     let own_key = start.key.clone();
     let mut current = start;
     let mut seen = HashSet::new();
@@ -185,12 +227,6 @@ where
         if !seen.insert(current.key.clone()) {
             return Err(KeyError::Failed(format!(
                 "Jira parent cycle at {}.",
-                current.key
-            )));
-        }
-        if is_done(&current) {
-            return Err(KeyError::Refused(format!(
-                "Jira issue {} is closed; the chat key was not changed.",
                 current.key
             )));
         }
@@ -207,42 +243,42 @@ where
     )))
 }
 
-fn apply_key<F>(chat_id: &str, correct: bool, resolve_new: F) -> Result<String, KeyError>
+fn apply_key<F>(chat_id: &str, correct: bool, resolve_new: F) -> Result<Applied, KeyError>
 where
     F: FnOnce() -> Result<String, KeyError>,
 {
     let Some(row) = find_chat(chat_id).map_err(KeyError::Failed)? else {
-        return Ok(format!(
+        return Ok(Applied::unchanged(format!(
             "No active LSA lead chat with id {chat_id}; no chat key changed."
-        ));
+        )));
     };
     if !row.is_active() {
-        return Ok(format!(
+        return Ok(Applied::unchanged(format!(
             "No active LSA lead chat with id {chat_id}; no chat key changed."
-        ));
+        )));
     }
     let labels = row.labels.clone().unwrap_or_default();
     if labels.get("role").map(String::as_str) != Some("LSA") {
-        return Ok(format!(
+        return Ok(Applied::unchanged(format!(
             "Chat {chat_id} is not an LSA lead chat; no chat key changed."
-        ));
+        )));
     }
     if ["epic", "ticket", "task"].iter().any(|key| {
         labels
             .get(*key)
             .is_some_and(|value| !value.trim().is_empty())
     }) {
-        return Ok(format!(
+        return Ok(Applied::unchanged(format!(
             "Chat {chat_id} is not an ad hoc lead chat; no chat key changed."
-        ));
+        )));
     }
     if labels
         .get("title.auto")
         .is_some_and(|value| !value.starts_with(LEAD_PREFIX))
     {
-        return Ok(format!(
+        return Ok(Applied::unchanged(format!(
             "Chat {chat_id} is not an ad hoc lead chat; no chat key changed."
-        ));
+        )));
     }
     let name = row.name.clone().unwrap_or_default();
     let adhoc_topic = name
@@ -254,20 +290,18 @@ where
         .get(JIRA_ISSUE_LABEL)
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty());
-    let existing_key = label_key
-        .clone()
-        .or_else(|| keyed.as_ref().map(|(key, _)| key.clone()));
+    let existing_key = keyed.as_ref().map(|(key, _)| key.clone());
     if let Some(existing) = existing_key.as_deref()
         && !correct
     {
-        return Ok(format!(
+        return Ok(Applied::unchanged(format!(
             "Chat already has Jira key {existing}; no chat key changed."
-        ));
+        )));
     }
     let Some(topic) = adhoc_topic.or_else(|| keyed.map(|(_, topic)| topic)) else {
-        return Ok(format!(
+        return Ok(Applied::unchanged(format!(
             "Chat {chat_id} is not an ad hoc lead chat; no chat key changed."
-        ));
+        )));
     };
     let shown_key = resolve_new()?;
     if TrackerKey::parse(&shown_key).is_err() {
@@ -280,9 +314,9 @@ where
         && row.name.as_deref() == Some(new_name.as_str())
         && label_key.as_deref() == Some(shown_key.as_str())
     {
-        return Ok(format!(
+        return Ok(Applied::unchanged(format!(
             "Chat already has Jira key {shown_key}; no chat key changed."
-        ));
+        )));
     }
     let label_arg = format!("{JIRA_ISSUE_LABEL}={shown_key}");
     run_paseo(&[
@@ -304,7 +338,7 @@ where
             "Paseo did not confirm the new chat key {shown_key}."
         )));
     }
-    Ok(format!("Chat key set to {shown_key}."))
+    Ok(Applied::changed(format!("Chat key set to {shown_key}.")))
 }
 
 fn parse_keyed_lead_name(name: &str) -> Option<(String, String)> {
