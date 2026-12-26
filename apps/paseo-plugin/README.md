@@ -1505,7 +1505,9 @@ use synthetic data; session-specific readback evidence stays outside the tree.
   topic, rechecks the same interactive LSA session with no `epic`, `ticket` or
   `task` label and its workspace and checkout, serializes the write with
   manual renames, then sends the name and label together and confirms by exact
-  title and label readback. A visible Jira key stays when the title changes.
+  title and label readback. A visible Jira key stays when the title changes; a
+  title that differs from `title.auto` only in the Jira key is not an operator
+  rename.
   Each confirmed rename atomically replaces the confirmation receipt bound to
   the exact creation, so creation reconciliation and takeover read the latest
   confirmed title. A failed or unconfirmed write leaves the previous title and
@@ -3030,6 +3032,8 @@ paseo plugin ls --json
 
 Rerun the same command after every upgrade. It keeps custom files, the active
 revision and existing bindings.
+
+When an update changes the text of a chat tool, OpenCode lead chats that are already loaded keep the old text and block new ones with 'Conflicting Paseo tool definition'. Reload the idle OpenCode lead chats after the update.
 
 - **State.** The prompts state lives under
   `<Paseo home>/plugin-state/kontor/session-prompts-v1/`. The Paseo home is
