@@ -8,6 +8,7 @@ service and folder, and keeps the edits aside. It never changes a watch permissi
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -525,7 +526,7 @@ def _copy(plan: Plan, files: dict[Path, bytes]) -> None:
             _put(plan.service.folder / name, data)
 
 
-def _undo(plan: Plan, *, restarted: bool) -> str:
+def _undo(plan: Plan, *, restarted: bool, locked: bool = False) -> str:
     """Return the service, the folder and the selection to what they were before.
 
     New work follows the folder, so a failed edit must not stay there. Keep it
@@ -552,7 +553,7 @@ def _undo(plan: Plan, *, restarted: bool) -> str:
             later.append(str(name))
     broken = False
     try:
-        plan.project.current(force=True)
+        plan.project.current(force=True, _locked=locked)
         now = _read_local(plan.project.config, None)
         later += [str(name) for name in sorted(now.keys() | plan.folder.keys())
                   if name not in before and now.get(name) != plan.folder.get(name)]
@@ -570,12 +571,13 @@ def _undo(plan: Plan, *, restarted: bool) -> str:
     return " ".join([*text, f"Your edits are in {aside}"])
 
 
-def execute(plan: Plan, approval: str) -> dict:
+def execute(plan: Plan, approval: str, *, locked: bool = False) -> dict:
     """Move the service to exactly the approved files, or back to the previous ones."""
     _require(approval == plan.approval, "The approval belongs to another change.")
     lock = plan.project.state / "enrollment"
     lock.mkdir(mode=0o700, exist_ok=True)
-    with tracking.selection_lock(lock / "lock"):
+    outer = contextlib.nullcontext() if locked else tracking.selection_lock(lock / "lock")
+    with outer:
         _require(
             plan.current() and _load(plan.service.folder) == plan.copies,
             "The files changed after the check. Run it again.",
@@ -599,11 +601,11 @@ def execute(plan: Plan, approval: str) -> dict:
                 if role.startswith("leadership/") and change["after"] != "none":
                     _route(plan.project.config, role)
             _require(plan.current(), "The files changed during the update.")
-            pin = plan.project.current(force=True)
+            pin = plan.project.current(force=True, _locked=locked)
             _require(pin.name == plan.snapshot, "The files changed during the update.")
         except BaseException as reason:
             try:
-                outcome = _undo(plan, restarted=restarted)
+                outcome = _undo(plan, restarted=restarted, locked=locked)
             except BaseException as failure:
                 raise ApplyError(
                     f"{_reason(reason)} The previous fleet could NOT be restored: "
