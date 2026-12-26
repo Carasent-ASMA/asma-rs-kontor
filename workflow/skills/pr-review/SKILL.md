@@ -315,6 +315,57 @@ identity, reuse of a verified delta, comparison of Git changes and repair
 history. Invoke the installed copy from the trusted workflow. The host owns
 checkout selection, effect reconciliation, authorization, dispatch and storage.
 
+### Resuming useful drafts
+
+Under the host's exclusive poll lock, read the installed
+[draft recovery rules](scripts/draft_recovery.py). Run `reconcile_writers` for
+`outstanding` before normal admission, including work missing from search or marked ready.
+For each candidate, `advance` requires a fresh item, current controls and
+dependency evidence. Rebuild discovery from that item. A cached poll, a
+comment and a missing assignee cannot establish permission to take over.
+
+Run `reconcile_assessments` under the same lock before new assessments.
+Read the original assignment even if a draft closed, became ready or dropped
+out of search. Save each verified result before processing the next one.
+On a failed save, stop the poll and reload durable state. A missing reply
+keeps its reservation. Continue checking unrelated assessments.
+
+For a due assessment, bind the ticket, diff, remaining need and dependencies
+to the current draft. Call `assess` without a route for inspection. With an
+authorized read-only route, save the reservation before sending once.
+Build `assessment_brief` from the same shareable material. Scope each hold
+to the named action and revision. Continue independent checks.
+Use `record_assessment` to match verified results to the original request.
+Reconcile a missing result before sending again. Mark a reply `rejected`
+only after verifying delivery and recording a failed independent check.
+Correct the underlying evidence before reassessing. The reader can report
+useful, waiting, not useful or unsure. Only a useful result can proceed to
+ownership checks. A changed subject needs fresh evidence. The host callback
+for `advance` only reads verified results and never sends a request.
+
+For a Direct reader use goal `draft-<operation>`. Put the independent
+guidance result's evidence file at `<evidence_dir>/<operation>.json`.
+Its evidence object binds `operation`, `route` and `subject` to the original
+`agent_id`, `input_id`, `turn_id` and exact native reply text in `result`.
+The verifier checks the evidence, findings and limits before recording
+the result. The host can then use `direct_assessment` for readback.
+It joins the selected project's recorded outcome and sealed turn.
+A file alone cannot settle a reader. A reader cannot release a writer.
+
+The host verifies the current grant, writer vacancy and isolated workspace.
+Save the reservation before handing off work. Recheck the same authority,
+branch and stop controls at the point of action. A missing acknowledgement
+requires readback. Only a confirmed absence that prevents a late delivery
+allows another eligible route. Preserve the author’s work and independently
+verify the useful result on the original branch. Include all verified
+`writer_vendors` in a terminal writer receipt so independent review excludes
+every contributor. A missing attribution needs reconciliation before review.
+
+On every restart, join `review_handoffs` to current review records by
+operation and verified head, even if the draft clock reset. Reconcile a
+changed head, prior review, stop or hold before proceeding. This record
+grants no permission to promote, publish, repeat a review or merge.
+
 ## Author PR comments after the review
 
 - Each new human comment, review or inline comment on the author PR, also after
