@@ -523,7 +523,12 @@ pub(crate) fn run(matches: &ArgMatches) -> ExitClass {
         return ExitClass::Local;
     };
     let flag = command.get_one::<String>("config_dir").map(Path::new);
-    let folder = match crate::selection::selected_config_dir(flag) {
+    let selected = if spec.name == "bind" {
+        crate::selection::selected_bind_config_dir(flag)
+    } else {
+        crate::selection::selected_config_dir(flag)
+    };
+    let folder = match selected {
         Ok(folder) => folder,
         Err(problem) => {
             output::note(problem);

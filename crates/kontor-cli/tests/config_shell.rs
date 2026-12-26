@@ -200,3 +200,18 @@ fn fleet_bind_starts_the_workflow_program_with_the_explicit_folder() {
     assert!(stdout.contains("[--branch=master]"), "{stdout}");
     let _ = &ctx.temp;
 }
+
+#[test]
+fn fleet_bind_without_a_selected_folder_names_bind_config_dir() {
+    let ctx = Ctx::new();
+    let output = ctx.run(&ctx.base, &["fleet", "bind"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    let error = text(&output.stderr);
+    assert_eq!(error.lines().count(), 1, "{error}");
+    assert!(
+        error.contains("kontor fleet bind --config-dir <path>"),
+        "{error}"
+    );
+    assert!(!error.contains("register one with"), "{error}");
+}

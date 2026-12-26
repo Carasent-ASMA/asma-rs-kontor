@@ -129,6 +129,10 @@ pub fn git_stdout(cwd: &Path, args: &[&str]) -> String {
 }
 
 pub fn write_workspace_config(folder: &Path, alias: Option<&str>) {
+    write_workspace_config_with_catalog(folder, alias, "modules.yml");
+}
+
+pub fn write_workspace_config_with_catalog(folder: &Path, alias: Option<&str>, catalog: &str) {
     fs::create_dir_all(folder.join("orchestration")).unwrap();
     let cli = alias.map_or_else(String::new, |name| {
         format!("  cli:\n    command: example\n    verbs: [git]\n    alias: {name}\n")
@@ -136,7 +140,7 @@ pub fn write_workspace_config(folder: &Path, alias: Option<&str>) {
     fs::write(
         folder.join("orchestration/orchestration.yml"),
         format!(
-            "schema_version: 1\nproject:\n  key: EXM\n  repository_catalog: modules.yml\n  resource_roots:\n    modules: 'example-org/example-root'\n  worktree_layout: '.worktrees/<key-slug>/<module>'\n  tracker:\n    kind: jira\n    project_key: EXM\n  branch:\n    types: [feat, fix, docs, chore, refactor, test, perf, build, ci, releases]\n    pattern: '^(feat|fix|docs|chore|refactor|test|perf|build|ci|releases)/EXM-<number>-<slug>$'\n    commit_pattern: '^EXM-<number> <summary>$'\n  forge:\n    base_branch: 'master'\n{cli}"
+            "schema_version: 1\nproject:\n  key: EXM\n  repository_catalog: {catalog}\n  resource_roots:\n    modules: 'example-org/example-root'\n  worktree_layout: '.worktrees/<key-slug>/<module>'\n  tracker:\n    kind: jira\n    project_key: EXM\n  branch:\n    types: [feat, fix, docs, chore, refactor, test, perf, build, ci, releases]\n    pattern: '^(feat|fix|docs|chore|refactor|test|perf|build|ci|releases)/EXM-<number>-<slug>$'\n    commit_pattern: '^EXM-<number> <summary>$'\n  forge:\n    base_branch: 'master'\n{cli}"
         ),
     )
     .unwrap();

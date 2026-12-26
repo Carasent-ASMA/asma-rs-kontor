@@ -98,6 +98,17 @@ pub(crate) fn all_help() -> String {
     command.render_long_help().to_string()
 }
 
+/// Render the help that `kontor help [TOPIC...]` asks for, as clap would
+/// render `--help` on the root or on the named command path.
+pub(crate) fn help(arguments: &[String]) -> Option<clap::Error> {
+    let mut argv = vec!["kontor".to_owned()];
+    let short = arguments.is_empty();
+    argv.extend(arguments.iter().cloned());
+    argv.push("--help".to_owned());
+    let mut command = build_tree(short);
+    command.try_get_matches_from_mut(argv).err()
+}
+
 fn build_tree(short: bool) -> Command {
     let mut root = Command::new("kontor")
         .version(env!("CARGO_PKG_VERSION"))

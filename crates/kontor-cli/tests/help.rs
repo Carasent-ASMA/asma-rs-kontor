@@ -38,6 +38,7 @@ fn short_help_lists_only_human_commands_and_names_the_full_list() {
     for command in [
         "acp",
         "acpupr",
+        "confluence",
         "fleet",
         "git",
         "jira",
@@ -58,8 +59,57 @@ fn short_help_lists_only_human_commands_and_names_the_full_list() {
     assert_eq!(all.status.code(), Some(0));
     let all = String::from_utf8_lossy(&all.stdout);
     assert!(all.lines().count() > help.lines().count());
-    for command in ["realm-get", "epic-apply", "gate-rejection-recover", "git"] {
+    for command in [
+        "realm-get",
+        "epic-apply",
+        "gate-rejection-recover",
+        "git",
+        "confluence",
+    ] {
         assert!(all.contains(command), "all help missing {command}");
+    }
+}
+
+#[test]
+fn help_prints_short_help_topics_and_accepts_a_global_flag_before_all() {
+    let root = kontor(&["--help"]);
+    assert_eq!(root.status.code(), Some(0));
+    let root_help = String::from_utf8_lossy(&root.stdout).into_owned();
+
+    let bare = kontor(&["help"]);
+    assert_eq!(bare.status.code(), Some(0));
+    assert!(bare.stderr.is_empty());
+    assert_eq!(String::from_utf8_lossy(&bare.stdout), root_help);
+
+    let git = kontor(&["help", "git"]);
+    assert_eq!(git.status.code(), Some(0));
+    assert!(git.stderr.is_empty());
+    let git_help = String::from_utf8_lossy(&git.stdout);
+    assert!(git_help.contains("kontor git"), "{git_help}");
+    assert!(git_help.contains("status"), "{git_help}");
+
+    let hidden = kontor(&["help", "epic-apply"]);
+    assert_eq!(hidden.status.code(), Some(0));
+    assert!(hidden.stderr.is_empty());
+    let hidden_help = String::from_utf8_lossy(&hidden.stdout);
+    assert!(hidden_help.contains("kontor epic-apply"), "{hidden_help}");
+
+    let all = kontor(&["help", "--all"]);
+    assert_eq!(all.status.code(), Some(0));
+    let all_help = String::from_utf8_lossy(&all.stdout).into_owned();
+    for arguments in [
+        vec!["--tier", "operator", "help", "--all"],
+        vec![
+            "--state-root",
+            "/private/tmp/kontor-help-state-root",
+            "help",
+            "--all",
+        ],
+    ] {
+        let output = kontor(&arguments);
+        assert_eq!(output.status.code(), Some(0), "{arguments:?}");
+        assert!(output.stderr.is_empty(), "{arguments:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), all_help);
     }
 }
 

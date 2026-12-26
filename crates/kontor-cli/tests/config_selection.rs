@@ -95,18 +95,18 @@ fn several_registered_folders_use_the_deepest_workspace_or_refuse_with_choices()
         "{second_text}"
     );
 
-    let nested = ws_one.join("nested");
+    let nested = ws_one.join("nested-other");
     fs::create_dir_all(&nested).unwrap();
     init_repo(&nested, Some("/config/\n"));
     fs::write(
-        nested.join("modules.yml"),
+        nested.join("other.yml"),
         "version: 1\ndefaults:\n  branch: master\nmodules:\n  - path: deep/three\n    url: git@example.invalid:example/three.git\n",
     )
     .unwrap();
-    git(&nested, &["add", "modules.yml"]);
+    git(&nested, &["add", "other.yml"]);
     git(&nested, &["commit", "-qm", "nested catalog"]);
     let nested_config = nested.join("config");
-    write_workspace_config(&nested_config, None);
+    write_workspace_config_with_catalog(&nested_config, None, "other.yml");
     ctx.register("nested", &nested_config);
     let deep_output = ctx.run(&nested, &["git", "status", "--json", "--all"]);
     assert_eq!(

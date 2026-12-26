@@ -767,9 +767,11 @@ for a program with the alias's name (for example
 suggestions. An older daemon ignores the setting, and an older `kontor` has no
 `shell-init`.
 
-`kontor --help` lists only the commands people type; `kontor help --all` lists
-every command. A hidden command still runs and accepts `--help`, and Tab
-completion offers hidden commands when the typed letters match nothing visible.
+`kontor --help` lists only the commands people type; `kontor help` prints the
+same list, `kontor help <command>` prints that command's help (including hidden
+commands), and `kontor help --all` lists every command. A hidden command still
+runs and accepts `--help`, and Tab completion offers hidden commands when the
+typed letters match nothing visible.
 
 ## Pack source
 

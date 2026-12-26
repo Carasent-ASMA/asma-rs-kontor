@@ -59,14 +59,16 @@ Kontor YAML; a harness-owned file is a generated projection instead.
 - Local `kontor` commands, completion and `kontor shell-init` use a third step
   when neither names a folder: the private project folders registered on this
   computer under `<state>/kontor/projects/*/source.json` (state root
-  `XDG_STATE_HOME` or `~/.local/state`). Only records with `source: local` and
-  an absolute existing folder count. A record must be a regular file owned by
-  the user and not writable by group or others; otherwise it is refused naming
-  the record path. One registered folder is taken. With several, the command
-  takes the registered folder whose workspace contains the current folder
-  (longest match), and otherwise refuses and names the choices. With none it
-  says so in one line and names `kontor fleet bind`, which starts the workflow
-  program's existing `bind`; no other command registers a folder.
+  `XDG_STATE_HOME` or `~/.local/state`). A record whose folder is missing or
+  whose `source` is not `local` (for example `tracked`) is skipped when another
+  good record exists; if none remains, the command behaves as if no folder were
+  registered. A relative-path, malformed, unreadable, symlinked, foreign-owned
+  or group/other-writable record refuses the selection by name, even when
+  another good record exists. One registered folder is taken. With several, the
+  command takes the registered folder whose workspace contains the current
+  folder (longest match), and otherwise refuses and names the choices. With
+  none it says so in one line and names `kontor fleet bind`, which starts the
+  workflow program's existing `bind`; no other command registers a folder.
 - Never take a settings folder from the current folder or from a repository
   that is not registered. `kontord`, realm commands, `git-policy` and
   `git-task-integrate` keep their own explicit selection rules, and a saved

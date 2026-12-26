@@ -47,6 +47,22 @@ pub(crate) fn selected_config_dir(flag: Option<&Path>) -> Result<PathBuf, String
     Ok(selected_config(flag)?.root)
 }
 
+/// The selected folder for `fleet bind`, which must explain how to name one
+/// when no folder is selected yet.
+///
+/// # Errors
+/// Returns one short diagnostic naming the problem and only the path that helps.
+pub(crate) fn selected_bind_config_dir(flag: Option<&Path>) -> Result<PathBuf, String> {
+    selected_config_dir(flag).map_err(|problem| {
+        if problem == UNREGISTERED {
+            "no project config folder to bind: run `kontor fleet bind --config-dir <path>`"
+                .to_owned()
+        } else {
+            problem
+        }
+    })
+}
+
 fn explicit_root(selected: &Path) -> Result<PathBuf, String> {
     let root = selected
         .canonicalize()

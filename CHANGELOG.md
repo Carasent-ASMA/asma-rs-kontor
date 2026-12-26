@@ -79,9 +79,10 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   upward from the selected folder; changing commands then require `--repo` or a
   scope, while `sync` and reading commands remain usable. Registered records
   must be regular files owned by the user and not writable by group or others.
-  `kontor --help` lists the commands people type (and `kontor help --all` lists
-  every command), hidden commands still run and complete, and `shell-init`
-  stays safe when no folder or drive is available.
+  `kontor --help` lists the commands people type, `kontor help <command>` prints
+  one command's help, and `kontor help --all` lists every command; hidden
+  commands still run and complete, and `shell-init` stays safe when no folder or
+  drive is available.
 - The Kontor Paseo plugin's **More → Settings → Hide chat tabs** device setting
   hides Paseo's workspace tab row while a chat is open and the Kontor sidebar
   view is shown; the row stays for a file or terminal (ASMA-9792).
