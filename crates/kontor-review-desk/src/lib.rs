@@ -11,6 +11,7 @@
 //! command line, no network tool. See [`room`] for why the reviewed code sits
 //! one folder below the session's own directory.
 
+pub mod attempt;
 pub mod check;
 pub mod forge;
 pub mod live;

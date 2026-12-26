@@ -187,6 +187,16 @@ impl Open {
                 })
     }
 
+    /// Whether this commit already has a desk post, even when a later order
+    /// asked for another review.
+    #[must_use]
+    pub fn has_own_post(&self, head: &str) -> bool {
+        let start = format!("<!-- {NAME} {head} ");
+        self.posts
+            .iter()
+            .any(|post| post.by_desk() && post.body.contains(&start))
+    }
+
     /// The result the desk already posted for this commit, when nobody asked for
     /// another review since. Then only its mark is missing.
     #[must_use]

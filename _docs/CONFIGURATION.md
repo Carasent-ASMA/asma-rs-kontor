@@ -1169,7 +1169,7 @@ file alone.
 | Key | Meaning |
 | --- | --- |
 | `reviewer` | The fleet binding key of the reviewer, normally `team/pr-review-desk/reviewer`. |
-| `advisors`, `max_advisors` | The advisor names the reviewer may call, in calling order, and the most advisors for one commit. Each names `advisor/<name>` in the fleet and an entry in `packs/advisors.yml`. |
+| `advisors`, `max_advisors` | The advisor names the reviewer may call, in calling order, and the most advisor sessions running at once for one commit. `0` starts no advisor. Every advisor a fixed rule or a grave question requires is queued and run in order as slots free; no required advisor is skipped because of this limit. Each names `advisor/<name>` in the fleet and an entry in `packs/advisors.yml`. |
 | `companies` | The companies that may receive code: the model maker in the fleet and, for a model name of the form `service/...`, the service too. An advisor always runs on another company than the reviewer. |
 | `skills_folder` | Optional folder of skill files named by a role. A relative path resolves from the config folder. |
 | `timeout_minutes` | The total time one session gets for all its answers, waits and corrections together. |
@@ -1186,7 +1186,27 @@ model in its chain is used in the same review; the failed model is named in the
 review record and rests for an hour. A review that fails for that reason is
 tried again in the next round without waiting an hour while a working reviewer
 and a working advisor of another company for every listed advisor remain; the
-third try is not retried by itself.
+third try is not retried by itself. The daily session allowance is shared by
+all pull requests the desk works on at once and covers the checker and every
+advisor session. A required advisor that cannot start within the remaining
+allowance stays outstanding and the review is not green.
+
+Each pull request has one authoritative attempt record under
+`<folder>/attempts/`. The checker request and every advisor request are written
+before its session starts and settled when its answer arrives. A completed
+answer is kept for the same pull request inputs and a retry resumes only
+missing work; a session whose outcome is unknown is not started again and the
+pull request gets a visible hold instead. An interrupted attempt with a proven
+blocker keeps the blocker visible. Unfamiliar attempt records, records for
+other inputs, and old draft desk evidence (with `key` = `owner__name-<number>`:
+`records/record-<key>.json`,
+`owners/owner-<key>.json`, `orders/orders-<key>.json`,
+`results/pending-<key>-*.json`, `review-guards/pending-<key>-*.json` and
+`publication/publish-<key>-*.json` for the pull request key) are preserved in
+place and hold only that pull request; normal legacy `results/` files are not a
+blanket hold. Before posting or marking, the desk checks again that the frozen
+base, head, title and description still match the pull request; a changed pull
+request is reviewed again instead of receiving a stale result.
 
 `live` holds the Paseo `server` id, the `paseo` and `gh` commands, the Paseo
 `project` that shows the rooms, the desk's `folder`, the `repositories`,
