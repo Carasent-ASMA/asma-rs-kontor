@@ -117,9 +117,18 @@ describe("separate-work card", () => {
     const h = mount(async () => verified(), offer, null);
     const view = await h.settle();
     expect(view.texts).toContain("Opened: LSA • EXA-42 • REVIEW STALE PRS");
+    expect(view.texts).not.toContain("Opened by itself.");
     expect(view.buttons.map(button => button.label)).toEqual(["Open chat", "Bring back here"]);
     const openChat = view.buttons[0]!;
     await openChat.press();
+  });
+
+  it("reports an automatic opening separately from a click", async () => {
+    const h = mount(async () => ({ ...verified(), trigger: "auto" }), offer, null);
+    const view = await h.settle();
+    expect(view.texts).toContain("Opened: LSA • EXA-42 • REVIEW STALE PRS");
+    expect(view.texts).toContain("Opened by itself.");
+    expect(view.buttons.map(button => button.label)).toEqual(["Open chat", "Bring back here"]);
   });
 
   it("reports a key failure on an ADHOC lead and keeps the created lead usable", async () => {

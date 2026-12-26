@@ -410,6 +410,7 @@ export const topicOfferSettingsSchema = z.object({
   /** Minutes before a separate-work card opens a new lead by itself; 0 means only by click. */
   waitMinutes: z.number().int().min(0).max(24 * 60).default(10),
 }).strict();
+export type TopicOfferSettings = z.infer<typeof topicOfferSettingsSchema>;
 export const topicOfferSettings = defineSettings({ id: "topic-offer", scope: "host", version: 1, schema: topicOfferSettingsSchema });
 export const topicKind = "kontor-new-topic";
 export const topicChoice = defineRpc({
@@ -419,6 +420,7 @@ export const topicChoice = defineRpc({
   }).strict(),
   output: z.object({
     state: z.enum(["offered", "stayed", "started", "sent", "ambiguous", "refused"]),
+    trigger: z.enum(["click", "auto"]).optional(),
     outcome: createOutcomeSchema.optional(),
     message: z.string().optional(),
     dueAt: z.iso.datetime().nullable().optional(),

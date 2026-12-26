@@ -83,7 +83,7 @@ def _check_lease(fd, lease, inputs):
     )
 
 
-def _deliver(fd, project, arguments, lease, inputs, key, *, parent=None, observed=None):
+def _deliver(fd, project, arguments, lease, inputs, key, *, parent=None, observed=None, side_work=False):
     def check_owner():
         _check_lease(fd, lease, inputs)
         _check_stop(project)
@@ -110,6 +110,7 @@ def _deliver(fd, project, arguments, lease, inputs, key, *, parent=None, observe
         initiator=key,
         reconcile_only=parent is None,
         witnessed=observed,
+        side_work=side_work,
     )
 
 
@@ -210,7 +211,7 @@ def _observe_turn(child, channel, stream, request, fd, project, arguments, lease
     return ((state, terminal) if terminal else None), veto
 
 
-def _worker(channel, *args):
+def _worker(channel, *args, side_work=False):
     """Receive a duplicate of the held lock only through the private socket."""
     parent = multiprocessing.parent_process()
     with channel:
@@ -232,7 +233,7 @@ def _worker(channel, *args):
                     lambda operation, recheck: _listen(channel, operation, recheck)
                 )
                 try:
-                    result = _deliver(fd, *args, parent=parent)
+                    result = _deliver(fd, *args, parent=parent, **({"side_work": True} if side_work else {}))
                 finally:
                     continuation._caller_listener.reset(token)
             except (
@@ -251,13 +252,17 @@ def _worker(channel, *args):
             os.close(fd)
 
 
-def _protect(fd, *args):
+def _protect(fd, *args, side_work=False):
     # Spawn a fresh interpreter, including on platforms where forking with
     # loaded native libraries is unsafe. No CLI flag or stored restart token
     # gives a replacement process authority to keep working.
     context = multiprocessing.get_context("spawn")
     control, remote = socket.socketpair()
-    child = context.Process(target=_worker, args=(remote, *args))
+    child = context.Process(
+        target=_worker,
+        args=(remote, *args),
+        **({"kwargs": {"side_work": True}} if side_work else {}),
+    )
     with control, remote, closing(child):
         child.start()
         try:
@@ -296,6 +301,8 @@ def _protect(fd, *args):
             "Dispatcher stopped without a recoverable crash.",
         )
         options = {"observed": observed} if observed else {}
+        if side_work:
+            options["side_work"] = True
         return dict(_deliver(fd, *args, **options), dispatcher_exit=child.exitcode)
 
 
@@ -365,7 +372,7 @@ def record_acceptance(
         return dict(status="accepted", message_id=message, snapshot=pin.name)
 
 
-def run(project, pin, host, binding, assignment, placement, unavailable, excluded):
+def run(project, pin, host, binding, assignment, placement, unavailable, excluded, *, side_work=False):
     """Hold the assignment lease through definitive exit and one reconciliation."""
     fields = guidance._fields(assignment, guidance._ASSIGNMENT)
     lease = project.identity, fields["goal_id"]
@@ -373,4 +380,5 @@ def run(project, pin, host, binding, assignment, placement, unavailable, exclude
     with supervision.lease(*lease) as fd:
         require(fd is not None, "This assignment already has a supervisor.")
         inputs = _inputs(project, arguments)
-        return _protect(fd, project, arguments, lease, inputs, os.urandom(32))
+        options = {"side_work": True} if side_work else {}
+        return _protect(fd, project, arguments, lease, inputs, os.urandom(32), **options)

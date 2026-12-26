@@ -9,6 +9,12 @@ The entry imports `../paseo-plugin/index.client.tsx` directly. There is no copie
 plugin client. [Source-sync audit](SOURCE-SYNC.md) pins the source and records
 the reference delta, retained files and remaining boundaries.
 
+## Separate-work card preview
+
+Use `?scenario=separate-work` for a synthetic LSA lead chat carrying the real
+`client/topic-offer.tsx` card and the real Separate-work time setting; the state
+buttons change page memory only and reach no Paseo host. Run `pnpm --filter @carasent/kontor-paseo-plugin-prototype dev` and open `http://127.0.0.1:58141/?embed=1&scenario=separate-work`.
+
 ## AI capacity preview
 
 Use `?scenario=integrated-review` for synthetic host-wide reports in Overview

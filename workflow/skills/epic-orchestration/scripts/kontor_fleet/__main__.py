@@ -490,6 +490,7 @@ def run(args: argparse.Namespace):
             args.placement,
             unavailable,
             excluded,
+            **({"side_work": True} if args.side_work else {}),
         )
         return dict(result, snapshot=pin.name)
 

@@ -1,5 +1,6 @@
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { setTimeout as realDelay } from "node:timers/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
@@ -24,11 +25,15 @@ const assistant = (text: string, timestamp = iso(Date.parse(START) + 1000)): Ent
 });
 
 const dirs: string[] = [];
+const activeFixtures: Array<() => void> = [];
 afterEach(async () => {
+  for (const dispose of activeFixtures.splice(0)) dispose();
   vi.useRealTimers();
-  for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true });
+  await flush();
+  for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
 });
 async function flush() {
+  await realDelay(20);
   for (let i = 0; i < 120; i++) {
     for (let j = 0; j < 8; j++) await Promise.resolve();
     await readFile(SELF);
@@ -71,6 +76,7 @@ async function fixture(options: { waitMinutes?: number; existingRoot?: string; l
   const timelines = new Map<string, EntrySeed[]>([[SOURCE, sourceEntries]]);
   const workspaces = new Map<string, { id: string; title: string; name: string; archivedAt: null; archivingAt: null; workspaceDirectory: string; projectId: string }>();
   const appended: unknown[] = [], sends: Array<{ id: string; text: string; options: unknown }> = [], archives: string[] = [];
+  const delivered = new Set<string>();
   const records = new Map<string, { request: Record<string, unknown>; outcome: Outcome | null }>();
   const creates: Array<{ input: Record<string, unknown>; handoff: string; leadId: string }> = [];
   const keyCalls: Array<{ id: string; key: string; correct?: boolean }> = [];
@@ -108,7 +114,16 @@ async function fixture(options: { waitMinutes?: number; existingRoot?: string; l
       }),
       append: vi.fn(async (item: any) => { appended.push(item); }),
     },
-    send: vi.fn(async (text: string, sendOptions: unknown) => { sends.push({ id, text, options: sendOptions }); }),
+    send: vi.fn(async (text: string, sendOptions: unknown) => {
+      // Paseo treats the caller's messageId as the idempotency key: a repeated id is accepted once.
+      const messageId = (sendOptions as { messageId?: string } | undefined)?.messageId;
+      if (messageId) {
+        const key = `${id}:${messageId}`;
+        if (delivered.has(key)) return;
+        delivered.add(key);
+      }
+      sends.push({ id, text, options: sendOptions });
+    }),
     archive: vi.fn(async () => { const agent = agents.get(id); if (agent) agent.archivedAt = iso(Date.now()); archives.push(id); return { archivedAt: iso(Date.now()) }; }),
   });
   const paseo: Record<string, any> = {
@@ -199,10 +214,12 @@ async function fixture(options: { waitMinutes?: number; existingRoot?: string; l
   const due = async (millis: number) => { await vi.advanceTimersByTimeAsync(millis); await flush(); };
 
   installAndDispose();
+  activeFixtures.push(disposeAll);
   return {
     root, source, sourceEntries, agents, timelines, workspaces, paseo, service, set, disposeAll, install,
     open, propose, complete, offer, nextTurn, rpc, due, records, creates, value: () => ({ creates, sends, archives, keyCalls, appended }),
     stored: async (offerData: { id: string }) => JSON.parse(await readFile(join(root, "topics", offerData.id), "utf8")),
+    result: async (offerData: { id: string }) => JSON.parse(await readFile(join(root, "topics", offerData.id + ".result"), "utf8")),
     setSettings: (minutes: number) => { settings = { status: "ready" as const, values: topicOfferSettingsSchema.parse({ waitMinutes: minutes }) }; },
     createNext: (fn: (input: Record<string, unknown>, handoff: string) => Promise<Record<string, unknown>> | Record<string, unknown>) => createsBehaviour.push(fn),
     onCheck: (fn: (record: { request: Record<string, unknown>; outcome: Outcome | null }) => Promise<Outcome> | Outcome) => { checkBehaviour = fn; },
@@ -227,6 +244,13 @@ describe("separate work offers", () => {
     expect(prompt).toContain("Small work that grows becomes big");
     expect(prompt).toContain("Work this chat cannot continue without is done here");
     expect(prompt).toContain("After offering, keep working");
+    expect(prompt).toContain("Do not wait for the choice");
+    expect(prompt).not.toContain("Wait for the operator's choice");
+    expect(prompt).toContain("pass now: true");
+    expect(prompt).toContain("If the ticket belongs to an epic, pass the epic's key");
+    expect(result.tools[0].description).toContain("A timer can open a new chat after the host wait time");
+    expect(result.tools[0].description).toContain("pass now: true only when the person told this chat to work on its own");
+    expect(result.tools[0].description).not.toContain("Never creates a session");
     expect(prompt).not.toMatch(/Kontor|ADAM|ASMA|DESK •/i);
   });
 
@@ -352,7 +376,7 @@ describe("separate work offers", () => {
     expect(Date.parse(offer.dueAt)).toBeLessThanOrEqual(Date.now());
     await f.due(0);
     expect(f.value().creates).toHaveLength(1);
-    expect(await f.rpc(offer, "read")).toMatchObject({ state: "started", title: "LSA • ADHOC • REVIEW STALE PRS" });
+    expect(await f.rpc(offer, "read")).toMatchObject({ state: "started", trigger: "auto", title: "LSA • ADHOC • REVIEW STALE PRS" });
   });
 
   it("inherits provider, model, effort and permission mode from the source at action time, never wider", async () => {
@@ -385,6 +409,20 @@ describe("separate work offers", () => {
     await f.rpc(offer, "start");
     expect(f.value().creates).toHaveLength(2);
     expect(f.value().creates[1]!.input).toMatchObject({ provider: "claude", model: "opus", effort: "high", modeId: "plan" });
+  });
+
+  it("waits for a click when the host has no Adam ad hoc workspace", async () => {
+    const f = await fixture();
+    const offer = await f.offer();
+    f.service.options.mockResolvedValueOnce({ enabled: true, disabledReason: null, desks: [{ projectId: "adam", kind: "adam", lead: { ADHOC: null, LSA: null, TPM: null } }], providers: [] } as never);
+    await f.due(10 * 60_000);
+    const afterTimer = await f.rpc(offer, "read");
+    expect(afterTimer).toMatchObject({ state: "refused", message: "The Adam ad hoc workspace is unavailable." });
+    expect((await f.result(offer)).retryAt).toBeUndefined();
+    await f.due(10 * 60_000);
+    expect(f.value().creates).toHaveLength(0);
+    expect(await f.rpc(offer, "start")).toMatchObject({ state: "started", outcome: { state: "verified" } });
+    expect(f.value().creates).toHaveLength(1);
   });
 
   it("click and timer at the same moment create one lead with one fixed creation id", async () => {
@@ -534,7 +572,7 @@ describe("separate work offers", () => {
     f.agents.set(existing.id, existing); f.timelines.set(existing.id, []);
     const offer = await f.offer({ key: "EXA-123" });
     const result = await f.rpc(offer, "start");
-    expect(result).toEqual({ state: "sent", title: existing.title, message: "Sent to LSA • EXA-123 • Existing work, which already works on this." });
+    expect(result).toEqual({ state: "sent", trigger: "click", title: existing.title, message: "Sent to LSA • EXA-123 • Existing work, which already works on this." });
     expect(f.value().creates).toHaveLength(0);
     expect(f.value().sends).toHaveLength(1);
     expect(f.value().sends[0]).toMatchObject({ id: existing.id, options: { activeTurnBehavior: "queue" } });
@@ -573,6 +611,8 @@ describe("separate work offers", () => {
     expect(after.message).toContain("LSA • EXA-123 • Second");
     expect(f.value().creates).toHaveLength(0);
     expect(f.value().sends).toHaveLength(0);
+    f.nextTurn("turn-2");
+    expect((await f.propose()).text).toContain("No new proposal recorded");
   });
 
   it("uses the canonical epic discovery for an epic key", async () => {
@@ -619,7 +659,8 @@ describe("separate work offers", () => {
     const result = await pending;
     expect(result).toMatchObject({ state: "started", broughtBack: true });
     expect(f.value().sends).toHaveLength(1);
-    expect(f.value().sends[0]).toMatchObject({ id: SOURCE, text: "The findings are ready.", options: { activeTurnBehavior: "queue" } });
+    expect(f.value().sends[0]).toMatchObject({ id: SOURCE, text: "The findings are ready.",
+      options: { activeTurnBehavior: "queue", messageId: `kontor-topic-bringback-${offer.id}` } });
     expect(f.value().archives).toEqual(["lead-1"]);
     expect(lead.archivedAt).not.toBeNull();
   });
@@ -739,5 +780,260 @@ describe("separate work offers", () => {
     expect((await f.rpc(offer, "read")).state).toBe("refused");
     expect(await f.rpc(offer, "start")).toMatchObject({ state: "started", outcome: { state: "verified" } });
     expect(f.value().creates).toHaveLength(1);
+  });
+
+  it("settles a lead whose key was set before the result file after a restart instead of summarizing to itself", async () => {
+    const f = await fixture();
+    const offer = await f.offer({ key: "EXA-42" });
+    expect(await f.rpc(offer, "start")).toMatchObject({ state: "started", trigger: "click" });
+    expect(f.value().keyCalls).toHaveLength(1);
+    await rm(join(f.root, "topics", offer.id + ".result"));
+    f.disposeAll();
+    f.install();
+    await f.open();
+    await flush();
+    expect(await f.rpc(offer, "read")).toMatchObject({ state: "started", trigger: "click", title: expect.stringContaining("EXA-42") });
+    expect(f.value().creates).toHaveLength(1);
+    expect(f.value().sends).toHaveLength(0);
+    expect((await f.result(offer)).kind).toBe("opened");
+    expect(f.value().keyCalls.every(call => call.id === "lead-1" && call.key === "EXA-42")).toBe(true);
+  });
+
+  it("treats the source chat itself as the existing lead when its own key matches", async () => {
+    const f = await fixture({ labels: { ticket: "EXA-77" } });
+    const offer = await f.offer({ key: "EXA-77" });
+    const result = await f.rpc(offer, "start");
+    expect(result).toMatchObject({ state: "sent", trigger: "click", title: f.source.title });
+    expect(f.value().creates).toHaveLength(0);
+    expect(f.value().sends).toHaveLength(1);
+    expect(f.value().sends[0]).toMatchObject({ id: SOURCE, options: { activeTurnBehavior: "queue" } });
+  });
+
+  it("refuses a new lead when an archived canonical epic lead exists", async () => {
+    const f = await fixture();
+    const archived = { id: "archived-epic", title: "LSA • EXA-900 • Old", workspaceId: "w", cwd: "/fixture",
+      provider: "codex", model: "gpt", background: false, archivedAt: iso(Date.parse(START)), status: "idle",
+      labels: { role: "LSA", epic: "EXA-900" } };
+    f.agents.set(archived.id, archived);
+    f.timelines.set(archived.id, []);
+    const offer = await f.offer({ key: "EXA-900" });
+    const result = await f.rpc(offer, "start");
+    expect(result.state).toBe("refused");
+    expect(result.message).toContain("archived canonical LSA");
+    expect(f.value().creates).toHaveLength(0);
+    expect(f.value().sends).toHaveLength(0);
+  });
+
+  it("delivers to an existing lead even after three automatic opens, because no new lead opens", async () => {
+    const f = await fixture();
+    await mkdir(join(f.root, "topics"), { recursive: true });
+    for (let i = 0; i < 3; i++) {
+      const id = `55555555-5555-4555-8555-55555555555${i}`;
+      await writeFile(join(f.root, "topics", id), JSON.stringify({ id, topic: CLEAN_TOPIC, handoff: HANDOFF, agentId: SOURCE, createId: id, dueAt: null }));
+      await writeFile(join(f.root, "topics", id + ".choice"), "start:auto");
+      await writeFile(join(f.root, "topics", id + ".result"), JSON.stringify({ id, kind: "opened", trigger: "auto", at: iso(Date.parse(START)),
+        agentId: `old-lead-${i}`, title: "LSA • ADHOC • OLD", outcome: { state: "verified", agentId: `old-lead-${i}`, title: "LSA • ADHOC • OLD", requestId: id } }));
+    }
+    const existing = { id: "existing-lead", title: "LSA • EXA-123 • Existing work", workspaceId: "w2", cwd: "/fixture", provider: "codex",
+      model: "gpt", background: false, archivedAt: null, status: "idle", labels: { role: "LSA", "jira.issue": "EXA-123" } };
+    f.agents.set(existing.id, existing); f.timelines.set(existing.id, []);
+    const offer = await f.offer({ key: "EXA-123" });
+    await f.due(10 * 60_000);
+    expect(await f.rpc(offer, "read")).toMatchObject({ state: "sent", trigger: "auto", title: existing.title });
+    expect(f.value().creates).toHaveLength(0);
+    expect(f.value().sends).toHaveLength(1);
+  });
+
+  it("finds a person's message across older pages even after sixty later entries", async () => {
+    const f = await fixture();
+    const parentId = "66666666-6666-4666-8666-666666666666";
+    const parentAt = Date.parse(START);
+    await mkdir(join(f.root, "topics"), { recursive: true });
+    await writeFile(join(f.root, "topics", parentId), JSON.stringify({ id: parentId, topic: CLEAN_TOPIC, handoff: HANDOFF,
+      agentId: "earlier-source", createId: parentId, dueAt: null }));
+    await writeFile(join(f.root, "topics", parentId + ".choice"), "start:auto");
+    await writeFile(join(f.root, "topics", parentId + ".result"), JSON.stringify({ id: parentId, kind: "opened", trigger: "auto",
+      at: iso(parentAt), agentId: SOURCE, title: f.source.title,
+      outcome: { state: "verified", agentId: SOURCE, title: f.source.title, requestId: parentId } }));
+    const offer = await f.offer();
+    const rows = [{
+      timestamp: iso(parentAt + 1000), turnId: "human", provider: "claude", seqStart: 1, seqEnd: 1,
+      sourceSeqRanges: [{ startSeq: 1, endSeq: 1 }], collapsed: [], item: { type: "user_message", text: "Person is here now" },
+    }, ...Array.from({ length: 60 }, (_, index) => ({
+      timestamp: iso(parentAt + 2000 + index * 1000), turnId: "work", provider: "claude", seqStart: index + 2, seqEnd: index + 2,
+      sourceSeqRanges: [{ startSeq: index + 2, endSeq: index + 2 }], collapsed: [], item: { type: "assistant_message", text: `Step ${index}` },
+    }))];
+    const paged = vi.fn(async (options: { direction?: string; limit?: number; cursor?: { seq: number } } = {}) => {
+      const limit = options.limit ?? 50;
+      if (options.direction === "before") {
+        const cursor = options.cursor?.seq ?? Number.MAX_SAFE_INTEGER;
+        const found = rows.findIndex(row => row.seqStart >= cursor);
+        const end = found < 0 ? rows.length : found;
+        const start = Math.max(0, end - limit);
+        return { entries: rows.slice(start, end), hasOlder: start > 0,
+          startCursor: start < rows.length ? { epoch: "epoch", seq: rows[start]!.seqStart } : null, error: null };
+      }
+      const start = Math.max(0, rows.length - limit);
+      return { entries: rows.slice(start), hasOlder: start > 0,
+        startCursor: { epoch: "epoch", seq: rows[start]!.seqStart }, error: null };
+    });
+    f.paseo.agents.ref(SOURCE).timeline.refetch = paged as never;
+    await f.due(10 * 60_000);
+    expect(f.value().creates).toHaveLength(1);
+    expect(await f.rpc(offer, "read")).toMatchObject({ state: "started", outcome: { state: "verified" } });
+    expect(paged.mock.calls.some(call => call[0]?.direction === "before")).toBe(true);
+  });
+
+  it("retries an unknown creation check every minute at most ten times without creating again", async () => {
+    const f = await fixture();
+    const offer = await f.offer();
+    f.createNext(() => outcome({ state: "unknown", agentId: null, requestId: "u", message: "Outcome unknown." }));
+    f.onCheck(record => outcome({ requestId: String(record.request.requestId), state: "unknown", agentId: "lead-1",
+      title: "LSA • ADHOC • REVIEW STALE PRS", message: "Still unknown." }));
+    await f.due(10 * 60_000);
+    expect(f.service.check).not.toHaveBeenCalled();
+    for (let retry = 1; retry <= 10; retry += 1) {
+      await f.due(60_000);
+      expect(f.service.check).toHaveBeenCalledTimes(retry);
+    }
+    expect(f.value().creates).toHaveLength(1);
+    expect(await f.rpc(offer, "read")).toMatchObject({ state: "started", message: "Still unknown." });
+    const raw = await f.result(offer);
+    expect(raw).toMatchObject({ kind: "unknown", retries: 10 });
+    expect(raw.retryAt).toBeUndefined();
+    await f.due(10 * 60_000);
+    expect(f.service.check).toHaveBeenCalledTimes(10);
+    expect(f.value().creates).toHaveLength(1);
+  });
+
+  it("retries a refused lead-list read once a minute and opens a single lead when the list recovers", async () => {
+    const f = await fixture();
+    const offer = await f.offer({ key: "EXA-777" });
+    const original = f.paseo.agents.list.getMockImplementation()!;
+    let failed = false;
+    f.paseo.agents.list.mockImplementation(async (...args: unknown[]) => {
+      if (!failed) { failed = true; throw new Error("host list unavailable"); }
+      return await original(...(args as [never]));
+    });
+    await f.due(10 * 60_000);
+    expect(f.value().creates).toHaveLength(0);
+    const refused = await f.rpc(offer, "read");
+    expect(refused.state).toBe("refused");
+    expect(refused.message).toContain("could not be read");
+    await f.due(60_000);
+    expect(f.value().creates).toHaveLength(1);
+    expect(await f.rpc(offer, "read")).toMatchObject({ state: "started", outcome: { state: "verified" } });
+  });
+
+  it("stops retrying a refused lead-list read after ten checks and leaves the reason on the card", async () => {
+    const f = await fixture();
+    const offer = await f.offer({ key: "EXA-778" });
+    f.paseo.agents.list.mockImplementation(async () => { throw new Error("still unavailable"); });
+    await f.due(10 * 60_000);
+    for (let retry = 1; retry <= 10; retry += 1) await f.due(60_000);
+    const raw = await f.result(offer);
+    expect(raw).toMatchObject({ kind: "refused", retries: 10 });
+    expect(raw.retryAt).toBeUndefined();
+    expect((await f.rpc(offer, "read")).message).toContain("still unavailable");
+    const calls = f.paseo.agents.list.mock.calls.length;
+    await f.due(10 * 60_000);
+    expect(f.paseo.agents.list.mock.calls.length).toBe(calls);
+    expect(f.value().creates).toHaveLength(0);
+  });
+
+  it("retries a refused card when a host call throws", async () => {
+    const f = await fixture();
+    const offer = await f.offer();
+    f.service.options.mockRejectedValueOnce(new Error("Host busy"));
+    await f.due(10 * 60_000);
+    expect(f.value().creates).toHaveLength(0);
+    expect((await f.rpc(offer, "read")).message).toContain("Host busy");
+    await f.due(60_000);
+    expect(f.value().creates).toHaveLength(1);
+    expect(await f.rpc(offer, "read")).toMatchObject({ state: "started", outcome: { state: "verified" } });
+  });
+
+  it("uses one fixed summary message id so a crash before its result is stored does not send it twice", async () => {
+    const f = await fixture();
+    const existing = { id: "existing-lead", title: "LSA • EXA-123 • Existing work", workspaceId: "w2", cwd: "/fixture", provider: "codex",
+      model: "gpt", background: false, archivedAt: null, status: "idle", labels: { role: "LSA", "jira.issue": "EXA-123" } };
+    f.agents.set(existing.id, existing); f.timelines.set(existing.id, []);
+    const offer = await f.offer({ key: "EXA-123" });
+    expect((await f.rpc(offer, "start")).state).toBe("sent");
+    const send = f.paseo.agents.ref(existing.id).send as ReturnType<typeof vi.fn>;
+    const messageId = (send.mock.calls[0]?.[1] as { messageId?: string } | undefined)?.messageId;
+    expect(typeof messageId).toBe("string");
+    await rm(join(f.root, "topics", offer.id + ".result"));
+    expect((await f.rpc(offer, "start")).state).toBe("sent");
+    expect(send).toHaveBeenCalledTimes(2);
+    expect((send.mock.calls[1]?.[1] as { messageId?: string } | undefined)?.messageId).toBe(messageId);
+    expect(f.value().sends).toHaveLength(1);
+    expect(f.value().creates).toHaveLength(0);
+  });
+
+  it("only archives on a second Bring back here click after the answer was already sent", async () => {
+    const f = await fixture();
+    const offer = await f.offer();
+    await f.rpc(offer, "start");
+    const lead = f.agents.get("lead-1")!;
+    f.timelines.set("lead-1", [assistant("The findings are ready.")]);
+    const handle = f.paseo.agents.ref("lead-1");
+    const realArchive = handle.archive;
+    let failures = 1;
+    const archive = vi.fn(async () => {
+      if (failures-- > 0) throw new Error("Archive unavailable");
+      return await realArchive();
+    });
+    handle.archive = archive;
+    const send = f.paseo.agents.ref(SOURCE).send as ReturnType<typeof vi.fn>;
+    const first = await f.rpc(offer, "bringback");
+    expect(first.message).toContain("could not be archived");
+    expect((await f.result(offer)).answerSent).toBe(true);
+    expect(f.value().sends).toHaveLength(1);
+    const second = await f.rpc(offer, "bringback");
+    expect(second).toMatchObject({ state: "started", broughtBack: true });
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(archive).toHaveBeenCalledTimes(2);
+    expect(f.value().sends).toHaveLength(1);
+    expect(lead.archivedAt).not.toBeNull();
+  });
+
+  it("serializes concurrent Bring back here clicks into one send and one archive", async () => {
+    const f = await fixture();
+    const offer = await f.offer();
+    await f.rpc(offer, "start");
+    f.timelines.set("lead-1", [assistant("Ready.")]);
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const original = f.paseo.agents.ref(SOURCE).send;
+    const send = vi.fn(async (...args: unknown[]) => { await gate; return await (original as (...values: unknown[]) => Promise<unknown>)(...args); });
+    f.paseo.agents.ref(SOURCE).send = send as never;
+    const first = f.rpc(offer, "bringback");
+    const second = f.rpc(offer, "bringback");
+    await flush();
+    expect(send).toHaveBeenCalledTimes(1);
+    release();
+    const [a, b] = await Promise.all([first, second]);
+    expect(a).toMatchObject({ state: "started", broughtBack: true });
+    expect(b).toMatchObject({ state: "started", broughtBack: true });
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(f.value().archives).toHaveLength(1);
+  });
+
+  it("reports a key failure when Kontor stops during the key command", async () => {
+    const f = await fixture();
+    const offer = await f.offer({ key: "EXA-42" });
+    let release!: () => void;
+    let started!: () => void;
+    const keyStarted = new Promise<void>(resolve => { started = resolve; });
+    f.onKey(() => new Promise(resolve => { started(); release = () => resolve({ stdout: "Chat key set to EXA-42.\n" }); }));
+    const pending = f.rpc(offer, "start");
+    await keyStarted;
+    f.disposeAll();
+    release();
+    const result = await pending;
+    expect(result).toMatchObject({ state: "started", keyFailed: true });
+    expect(result.keyMessage).toContain("stopped");
+    expect(result.title).toContain("ADHOC");
   });
 });

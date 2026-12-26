@@ -76,6 +76,7 @@ export function TopicOffer({ agentId, item: { data: offer }, theme: { colors }, 
     <Text accessibilityRole="header" style={{ color: colors.foreground, fontWeight: "600" }}>{offer.topic}</Text>
     <Text selectable style={{ color: colors.foreground }}>{offer.handoff}</Text>
     <Text accessibilityLiveRegion="polite" style={{ color: colors.foregroundMuted }}>{status}</Text>
+    {opened && reply?.trigger === "auto" && !reply.broughtBack ? <Text style={{ color: colors.foregroundMuted }}>Opened by itself.</Text> : null}
     <View style={{ flexDirection: "row", gap: 8, flexWrap: "wrap" }}>
       {!reply || reply.state === "offered" || reply.state === "refused" ? <>
         <Action label="Open now" colors={colors} disabled={loading} onPress={() => answer("start")} />

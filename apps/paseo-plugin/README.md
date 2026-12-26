@@ -2720,15 +2720,22 @@ The placement guard and detection are registered whatever the floor, and each
 creation reads `placement.json` (see [Placement switch](#placement-switch-placementjson)).
 While creation is enabled, `agent.open.before` attaches `propose_chat_topic`
 and `set_chat_key` to interactive LSA chats with no `epic`, `ticket` or `task`
-label (including a chat whose visible name already carries a key), and
-`offer_new_lsa` to fresh Adam chats. The topic tool can rename the chat through the configured
-Paseo CLI at any time during the chat. `set_chat_key` runs the installed `asma`
-executable's `session key` command with the tool context's agent id, optionally
-with `correct` when the person says an existing key is wrong, inside the title
-lock and with a time limit; it returns the command's line. Only an offer waits
-for `agent.turn.after` to report a successful turn
-before appearing on the timeline. Neither chat tool creates a session. Only an
-operator choosing **Start new LSA** sends the offer to the creation service.
+label, and `offer_new_lsa` to every active LSA lead chat (keyed or not). The topic
+tool can rename the chat through the configured Paseo CLI at any time during the
+chat. `set_chat_key` runs the installed `asma` executable's `session key` command
+with the tool context's agent id, optionally with `correct` when the person says
+an existing key is wrong, inside the title lock and with a time limit; it returns
+the command's line. After a successful turn, an offer appears on the timeline as a
+card with **Open now** and **Keep it here**; it opens at the host setting
+**Separate-work time** (`topic-offer` `waitMinutes`, default 10, 0 means click
+only) unless the person chooses, or at once when the chat passes `now: true` after
+the person told it to work on its own. Opening uses the source chat's provider,
+model, effort and permission mode, never wider; a keyed offer sets the key on the
+new lead through `asma session key` and reports a key failure on the card. An
+existing lead for the key receives the summary as a queued message instead, and
+**Bring back here** queues the new lead's last answer to the source and archives
+the new lead only after that send is confirmed. The bot does not rename, start or
+archive a native session directly.
 
 The navigator adds the
 Kontor screen, sidebar row, the **Open Kontor** and **Back to Kontor** Command

@@ -77,9 +77,9 @@ def owner(client):
         yield fd, client.project, client.args, client.lease, inputs, os.urandom(32)
 
 
-def initial(*request):
+def initial(*request, **kwargs):
     parent = SimpleNamespace(pid=os.getppid(), is_alive=lambda: True)
-    return foreground._deliver(*request, parent=parent)
+    return foreground._deliver(*request, parent=parent, **kwargs)
 
 
 def interrupt(client, request):
@@ -282,6 +282,43 @@ def test_standalone_cli_guards_new_local_dispatch_only_once(local):
         with pytest.raises(ValueError, match="new assignment"):
             cli.run(args)
     assert len(local.agents) == 1 and local.sends == [delivery.PROMPT]
+
+
+def test_standalone_cli_guarded_side_work_keeps_the_callers_key(local):
+    args = cli._commands().parse_args(
+        [
+            "--config-dir",
+            str(local.project.config),
+            "dispatch",
+            "--binding-key",
+            delivery.BINDING,
+            "--assignment",
+            str(local.assignment),
+            "--placement",
+            str(local.place),
+            "--host-file",
+            str(local.host),
+            "--excluded-vendor",
+            "excluded",
+            "--guard-dispatch",
+            "--side-work",
+        ]
+    )
+    calls = []
+
+    def guarded(*request, **kwargs):
+        calls.append(kwargs)
+        return initial(*request, **kwargs)
+
+    with (
+        patch.object(foreground, "_protect", guarded),
+        patch.object(dispatch.continuation, "enroll", return_value=None),
+    ):
+        result = cli.run(args)
+    assert result["status"] == "accepted" and result["snapshot"] == local.root.name
+    assert calls == [{"side_work": True}]
+    assert local.session_keys == []
+    assert local.sends == [delivery.PROMPT]
 
 
 @pytest.mark.parametrize(

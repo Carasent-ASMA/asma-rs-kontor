@@ -633,6 +633,15 @@ describe("set_chat_key tool", () => {
     expect(execute.mock.calls[0]?.[2]?.env.PASEO_AGENT_ID).toBe("context-agent");
   });
 
+  it("reports a stop before changing the key as an error", async () => {
+    const execute = vi.fn(async () => ({ stdout: "Chat key set to EXM-12.\n" }));
+    const controller = new AbortController();
+    controller.abort();
+    const result = await runSetChatKey({ key: "EXM-12" }, id, controller.signal, execute, async () => "/opt/asma");
+    expect(result).toEqual({ text: "The chat key was not set because Kontor stopped.", isError: true });
+    expect(execute).not.toHaveBeenCalled();
+  });
+
   it("starts a real child with the executable folder first even on a minimal server PATH", async () => {
     const root = await mkdtemp(join(tmpdir(), "kontor-chat-key-"));
     dirs.push(root);
