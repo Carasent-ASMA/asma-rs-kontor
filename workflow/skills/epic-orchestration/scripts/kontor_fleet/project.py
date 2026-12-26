@@ -41,7 +41,7 @@ def _regular(path: Path) -> bytes:
 
 def _yaml(data: bytes) -> dict:
     try:
-        return direct._mapping(direct.yaml.load(data, Loader=direct._UniqueKeyLoader))
+        return direct._mapping(direct.load_settings(data))
     except direct.yaml.YAMLError:
         raise SelectionError("Invalid YAML configuration.") from None
 
