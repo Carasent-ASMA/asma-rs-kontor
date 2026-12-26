@@ -14,6 +14,7 @@
 pub mod attempt;
 pub mod check;
 pub mod forge;
+pub mod keeper;
 pub mod live;
 pub mod plan;
 pub mod probe;
