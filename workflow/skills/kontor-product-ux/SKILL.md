@@ -21,16 +21,16 @@ Apply these product defaults when creating or changing Kontor UI. Reuse existing
 
 ## Prototype first, then production
 
-Kontor has a production prototype: `apps/kontor-prototype` in the Kontor repository. It draws the real plugin source from `apps/paseo-plugin` in a browser with example data. Nothing is installed.
+Kontor has a production prototype: `apps/kontor-prototype` in the Kontor repository. It draws the real plugin source from `apps/paseo-plugin` in a browser with example data. Nothing is installed into Paseo.
 
-**Show a visible plugin change there first. Move it to production after the owner has approved what they saw.**
+**Usually, show a visible plugin change there first. Move it to production after the owner has approved what they saw.**
 
 1. Change the plugin source on the ticket's branch. The prototype draws that source, so there is no second version to keep.
 2. Add or reuse a scenario with fictional data that shows every state the change touches.
 3. Show the owner the running scenario, with pictures at phone and desktop width.
-4. After approval, finish tests and review, merge into the main code, install and check the installed plugin.
+4. After approval, finish tests and review. Merge into the main branch and install only if your task gives you that authority. Then check the installed plugin.
 
-Skip the prototype when nothing visible changes, or when the change only restores a look that was already agreed. The prototype's `README.md` explains how to run it. The prototype imitates the Paseo host, so it does not replace the check in the installed app.
+Skip the prototype when nothing visible changes, when the change only restores a look that was already agreed, or when the owner says so. In the Kontor repository, `apps/kontor-prototype/README.md` explains how to run it. The prototype imitates the Paseo host, so it does not replace the check in the installed app.
 
 ## Copy: short enough to scan
 
