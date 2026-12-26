@@ -19,6 +19,19 @@ Apply these product defaults when creating or changing Kontor UI. Reuse existing
 - **Make the answer easy to scan.** Prefer a labelled bar, trend or status with a value and unit over repeated paragraphs. Keep the critical warning visible and put full lists, accounting detail and explanations one tap away. Never rely on colour or hover alone.
 - **Use the extra width.** Design a deliberate large-screen layout. Add side-by-side comparisons, aligned columns or a persistent detail pane where they help. Preserve the same priorities, filters and actions as on the phone.
 
+## Prototype first, then production
+
+Kontor has a production prototype: `apps/kontor-prototype` in the Kontor repository. It draws the real plugin source from `apps/paseo-plugin` in a browser with example data. Nothing is installed.
+
+**Show a visible plugin change there first. Move it to production after the owner has approved what they saw.**
+
+1. Change the plugin source on the ticket's branch. The prototype draws that source, so there is no second version to keep.
+2. Add or reuse a scenario with fictional data that shows every state the change touches.
+3. Show the owner the running scenario, with pictures at phone and desktop width.
+4. After approval, finish tests and review, merge into the main code, install and check the installed plugin.
+
+Skip the prototype when nothing visible changes, or when the change only restores a look that was already agreed. The prototype's `README.md` explains how to run it. The prototype imitates the Paseo host, so it does not replace the check in the installed app.
+
 ## Copy: short enough to scan
 
 These are **Kontor English drafting targets**, not universal standards or hard limits. Rewrite excess; never truncate essential meaning, invent abbreviations, shrink text, or clamp warnings to hit a count. Allow translation, wrapping and larger text.

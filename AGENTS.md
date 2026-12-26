@@ -18,6 +18,7 @@ plans and evidence under `_docs/`. The pack renders its own subset.
 - When designing, implementing or reviewing Kontor UI, read the
   [Kontor product UX skill](workflow/skills/kontor-product-ux/SKILL.md).
   It covers the console, desktop app, prototypes and native Paseo pages.
+  Show visible plugin changes in `apps/kontor-prototype` before production.
   Skip it for backend work, agent messages and general documentation.
 - For changes to a reusable workflow, use the
   [skill index](workflow/skills/README.md) to find the owning source.
