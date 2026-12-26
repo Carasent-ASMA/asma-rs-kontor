@@ -13,8 +13,10 @@ use kontor_runtime_paseo::client::{PaseoCommand, PaseoLiveTransport, PaseoRpc, P
 use kontor_runtime_paseo::wire::{
     PaseoAgent, PaseoAgentAnswer, PaseoAgentPage, PaseoAgentStatus, PaseoCliAgentStarted,
     PaseoDirection, PaseoMessageAccepted, PaseoProjection, PaseoTimelineCursor, PaseoTimelinePage,
-    PaseoWorkspacePage, covers_window, expand_to_sequences,
+    PaseoWorkspacePage,
 };
+#[cfg(test)]
+use kontor_runtime_paseo::wire::{covers_window, expand_to_sequences};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1570,14 +1572,14 @@ async fn send_queue(paseo: &dyn PaseoTransport, p: &Pending, folder: &Path) -> R
     Ok(SendResult::Refused)
 }
 
-/// Whether one page is a dense, ordered window of proven history.
+/// The sequence window of one page when its anchors and cursors form a dense,
+/// ordered history page, before folded ranges are expanded.
 ///
-/// Mirrors the runtime's `in_native_order`: entries are contiguous within the
-/// page, the page's cursors name its first and last sequence, an older page
-/// joins the newer page's start exactly, and every folded range is resolved.
-/// The projection label is not trusted either way: proven sequence coverage
-/// is the evidence, whatever label the daemon puts on the page. A page that
-/// cannot prove that coverage is not evidence of absence.
+/// Mirrors the runtime's `in_native_order`: entries are anchored at their first
+/// sequence in strictly ascending order, the first anchor starts the page, and
+/// the page's cursors name its window's first anchor and end. The projection
+/// label is not trusted either way; folded ranges still have to be resolved
+/// before the page proves coverage.
 fn timeline_page_structural(
     page: &PaseoTimelinePage,
     before: Option<&PaseoTimelineCursor>,
@@ -1623,6 +1625,7 @@ fn timeline_page_structural(
 /// The projection label is not trusted either way: proven sequence coverage
 /// is the evidence, whatever label the daemon puts on the page. A page that
 /// cannot prove that coverage is not evidence of absence.
+#[cfg(test)]
 fn timeline_page_ordered(page: &PaseoTimelinePage, before: Option<&PaseoTimelineCursor>) -> bool {
     let Some(window) = timeline_page_structural(page, before) else {
         return false;
@@ -3557,7 +3560,6 @@ impl<'a> Keeper<'a> {
             return Ok(());
         }
 
-        let mut follow_work = false;
         let mut uncovered_only: Option<Ask> = None;
         if let Some(ask) = ps.owner_ask.clone() {
             match ask.reason {
@@ -3569,14 +3571,12 @@ impl<'a> Keeper<'a> {
                     }
                     if remaining.iter().any(|a| !ask.covers(&a.id)) {
                         uncovered_only = Some(ask);
-                        follow_work = true;
                     } else {
                         return Ok(());
                     }
                 }
                 AskReason::LookupUnknown => {
                     uncovered_only = Some(ask.clone());
-                    follow_work = true;
                 }
                 AskReason::EndlessTalk
                 | AskReason::SendUnknown
@@ -3623,8 +3623,6 @@ impl<'a> Keeper<'a> {
         }
         let active: Vec<Active> = if let Some(ask) = uncovered_only {
             active.into_iter().filter(|a| !ask.covers(&a.id)).collect()
-        } else if follow_work {
-            active
         } else {
             active
         };
