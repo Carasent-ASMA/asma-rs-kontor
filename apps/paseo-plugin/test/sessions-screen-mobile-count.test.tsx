@@ -223,6 +223,13 @@ describe("matchingCount", () => {
     const reported = ready({ entries: [sessionEntry("idle", { backgroundWork: { count: 0 } })] });
     expect(matchingCount({ count: 0, state: reported, includeArchived: false, freshness: "Live", blocked: null, unavailable: backgroundUnavailable(reported) }).text).toBe("0 matching sessions");
   });
+
+  it("never says 0 waiting from a read that is not complete", () => {
+    const none = (patch: Partial<DirectoryState>) => matchingCount({ count: 0, state: ready(patch), includeArchived: false, freshness: "Live", blocked: null, zeroNeedsWholeRead: true }).text;
+    expect(none({ inventoryComplete: false })).toBe("…");
+    expect(none({ inventoryComplete: undefined })).toBe("…");
+    expect(none({})).toBe("0 matching sessions");
+  });
 });
 
 
@@ -268,6 +275,17 @@ describe("state ratios and applied-filter readback", () => {
     const empty = walk(all().find((element) => element.props.ListEmptyComponent)!.props.ListEmptyComponent)
       .filter((element) => element.type === "Text").map((element) => String(element.props.children));
     expect(empty).toContain("No Waiting shown: no session in this read carries a waiting count, so this host may not report it.");
+  });
+
+  it("neither calls a host silent nor says none wait before the read is complete", () => {
+    fake.state = ready({ inventoryComplete: false });
+    patchSessionView("host-a", { status: "waiting", work: "all" });
+    mount({ projectId: "prj_1" });
+    expect(counts().waiting!.text).toBe("…");
+    expect(summary()!.props.accessibilityLabel).toContain("Reading matching sessions: the session list is not complete");
+    const empty = walk(all().find((element) => element.props.ListEmptyComponent)!.props.ListEmptyComponent)
+      .filter((element) => element.type === "Text").map((element) => String(element.props.children));
+    expect(empty).toContain("No match yet. The session list is not complete.");
   });
 
   it("combines search, person, association, task, desk and epic with one membership/route universe", () => {

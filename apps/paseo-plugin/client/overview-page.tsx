@@ -6,6 +6,7 @@ import { WorkCatalogStatus } from "./catalog-status";
 import type { DirectoryEntry, DirectoryState } from "./session-directory";
 import { confirmedEpic, inboxEntries, recordedDecisions, nativeProjects, nativeSummary, portfolioFilter, portfolioRows, readTime, shortDates, type PortfolioFilter, type PortfolioRow } from "./page-data";
 import { inventoryReadLabel } from "./native-freshness";
+import { isWholeRead, waitingUnavailable } from "./session-state-counts";
 import { SourceDetails } from "./source-details";
 import { Action, CONTROL_HEIGHT, Copy, Disclosure, type Colors } from "./page-controls";
 import { readableInk } from "./session-status-ink";
@@ -32,8 +33,12 @@ function signalLine(sessions: ReturnType<typeof nativeSummary>, directory: Direc
   if (sessionsUnknown) return "Sessions unknown · shared catalog rows carry no labels";
   if (directory.inventoryComplete === false && directory.entries.length === 0) return "Session total unknown · partial inventory";
   if (!sessions.total) return "No sessions";
-  return [count(sessions.total, "session"), sessions.running ? `${sessions.running} running` : null, sessions.attention ? `${sessions.attention} attention` : null,
+  return [count(sessions.total, "session"), sessions.running ? `${sessions.running} running` : null, sessions.waiting ? `${sessions.waiting} waiting` : null, sessions.attention ? `${sessions.attention} attention` : null,
     sessions.needsInput ? `${sessions.needsInput} need input` : null, sessions.errors ? count(sessions.errors, "error") : null].filter(Boolean).join(" · ");
+}
+/** For the lines that print every number: left out while it is unknown, never "0 waiting" for an unknown one. */
+function waitingPart(waiting: number, directory: DirectoryState): string {
+  return waitingUnavailable(directory) === null && (waiting > 0 || isWholeRead(directory)) ? ` · ${waiting} waiting` : "";
 }
 /** The disclosure's short catalog state; a bounded or incomplete read is never called live. */
 export function catalogDisclosureCue(catalog: WorkCatalogRead | null | undefined, directory: DirectoryState): string | null {
@@ -79,7 +84,7 @@ function ProjectSessions({ entries, directory, epicScoped, colors, compact, onPr
     {rows.length ? <View style={{ borderRadius: 10, backgroundColor: colors.surface1, borderWidth: 1, borderColor: colors.border }}>
       {rows.slice(0, limit).map(({ projectId, name, sessions: s, initializing, missingWorkspace, finished }, index) => {
         const attention = s.attention - finished;
-        const detail = [count(s.total, "session"), s.running && `${s.running} running`, initializing && `${initializing} initializing`,
+        const detail = [count(s.total, "session"), s.running && `${s.running} running`, s.waiting && `${s.waiting} waiting`, initializing && `${initializing} initializing`,
           s.needsInput && `${s.needsInput} awaiting input`, attention && `${attention} attention`, s.errors && count(s.errors, "error"),
           s.idle && `${s.idle} idle`, s.closed && `${s.closed} closed`, finished && `${count(finished, "turn")} finished`,
           missingWorkspace && `${missingWorkspace} without workspace ID`].filter(Boolean).join(" · ");
@@ -115,7 +120,7 @@ export function OverviewPage(props: Props) {
   const scopeSessionsUnknown = sessionAttributionUnknown && props.epicScoped === true;
   const tiles: Array<[PortfolioFilter, string, number | string, string, string | null]> = [
     ["all", "Epics", sessionAttributionUnknown ? "Unknown" : rows.length, sessionAttributionUnknown ? "All work; session labels unavailable may omit epics" : "All work", null],
-    ["active", "In progress", sessionAttributionUnknown ? "Unknown" : matching("active"), "Epics with running sessions", null],
+    ["active", "In progress", sessionAttributionUnknown ? "Unknown" : matching("active"), "Epics with running or waiting sessions", null],
     ["review", "Needs attention", sessionAttributionUnknown ? "Unknown" : matching("review"), "Native attention, input or error", null],
     ["decisions", "Needs your decision", undecided === rows.length ? readingDecisions ? "Reading…" : "Not captured" : rows.filter((row) => (row.decisions ?? 0) > 0).length, undecided === rows.length ? readingDecisions ? "Reading recorded decision sources" : "Decision records unavailable" : `Recorded open decisions${undecided ? ` · ${undecided} not captured` : ""}`, undecided && undecided < rows.length ? `${undecided} not captured` : null],
     ["completed", "Completed epics", rows.some((row) => row.lifecycle) ? matching("completed") : "Unknown", "Recorded epic lifecycle", null],
@@ -136,7 +141,7 @@ export function OverviewPage(props: Props) {
   const wide = width >= 760;
   const sessions = scopeSessionsUnknown
     ? "Sessions in this scope: unknown · session labels unavailable."
-    : `${props.scoped ? "Sessions in this scope" : "Host sessions"}: ${count(total.total, "session")} · ${total.running} running · ${total.attention} native attention · ${total.needsInput} needs input · ${total.errors} errors.${!props.scoped && loose && labelsComplete ? ` ${loose} with an unknown epic stay in Sessions.` : ""}`;
+    : `${props.scoped ? "Sessions in this scope" : "Host sessions"}: ${count(total.total, "session")} · ${total.running} running${waitingPart(total.waiting, props.directory)} · ${total.attention} native attention · ${total.needsInput} needs input · ${total.errors} errors.${!props.scoped && loose && labelsComplete ? ` ${loose} with an unknown epic stay in Sessions.` : ""}`;
   const scope = `${props.scoped ? "Project" : "Global"} overview, available without kontord.`;
   const meta = [signalLine(total, props.directory, scopeSessionsUnknown), !props.scoped ? labelsComplete ? loose ? `${loose} epic unknown` : null : "epic attribution unknown" : null, inventoryCue(props.directory)].filter(Boolean).join(" · ");
   const jiraLabel = observed.length ? `Jira captured ${observed.map(shortDates).join(" / ")}` : "Jira not connected";
@@ -170,7 +175,7 @@ export function OverviewPage(props: Props) {
         aria-expanded={!!portfolioOpen} onPress={() => props.setQuery(portfolioOpen ? "" : "all")}
         style={{ borderTopWidth: 1, borderColor: colors.border, paddingVertical: 12, minHeight: 50, gap: 4 }}>
         <Text style={{ color: colors.foreground, fontSize: 16, fontWeight: "600" }}>{portfolioOpen ? "▾" : "▸"} Epic portfolio</Text>
-        <Copy small muted colors={colors}>{labelsComplete ? `${rows.length} epics · ${matching("active")} with running sessions · ${matching("review")} with session alerts` : "Epic attribution incomplete"} · {jiraLabel}</Copy>
+        <Copy small muted colors={colors}>{labelsComplete ? `${rows.length} epics · ${matching("active")} with running or waiting sessions · ${matching("review")} with session alerts` : "Epic attribution incomplete"} · {jiraLabel}</Copy>
       </Pressable> : null}
     {portfolioOpen ? <>
     <View accessibilityLabel="Portfolio filters" style={{ flexDirection: "row", flexWrap: "wrap", gap: 10 }}>
@@ -220,7 +225,7 @@ function PortfolioItem({ row, last, wide, readingDecisions, readingDelivery, col
   const next = planReading ? "Reading plan…" : planProblem ?? (row.plans.length === 1 ? "Captured plan available" : row.plans.length > 1 ? `${row.plans.length} configured plans · choose one in the context picker` : sourceError ? "Plan sources unavailable" : row.tasks ? "Plan not captured · captured tasks remain available" : "No plan linked");
   const nextLine = planReading ? "Reading…" : planProblem ?? (row.plans.length === 1 ? null : row.plans.length > 1 ? `${row.plans.length} configured plans` : sourceError ? "Plan sources unavailable" : row.tasks ? "Plan not captured" : "No plan linked");
   const signals = row.epicKey
-    ? sessionsUnknown ? "Sessions unknown · shared catalog rows carry no labels" : `${count(sessions.total, "session")} · ${sessions.running} running · ${sessions.attention} native attention · ${sessions.needsInput} needs input · ${sessions.errors} errors`
+    ? sessionsUnknown ? "Sessions unknown · shared catalog rows carry no labels" : `${count(sessions.total, "session")} · ${sessions.running} running${waitingPart(sessions.waiting, directory)} · ${sessions.attention} native attention · ${sessions.needsInput} needs input · ${sessions.errors} errors`
     : "No epic linked · sessions are not attributed to this plan";
   const records = `Decisions: ${row.decisions === null ? readingDecisions ? "Reading…" : "Not captured" : `${row.decisions} open recorded`} · Delivery: ${row.delivery === null ? readingDelivery ? "Reading…" : "Not captured" : `${row.delivery} recorded, confirmation Unknown`}`;
   const recordLine = [row.decisions === null ? readingDecisions ? "Reading decisions…" : null : row.decisions ? count(row.decisions, "open decision") : "No open decisions",

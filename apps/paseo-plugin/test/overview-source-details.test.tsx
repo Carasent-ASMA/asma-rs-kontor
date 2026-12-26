@@ -126,15 +126,46 @@ describe("native projects on Overview", () => {
     expect(text(tree)).toContain("0 epics");
   });
 });
+describe("waiting chats on Overview", () => {
+  const labels = { epic: "ASMA-8539" };
+  const rows = [sessionEntry("waits", { waitingOn: 1, labels, projectKey: "A" }), sessionEntry("quiet", { labels, projectKey: "A" })];
+  const read_ = (entries = rows, patch: Partial<Props["directory"]> = {}): Partial<Props> => ({ entries,
+    directory: { entries, status: "ready", live: true, lastUpdatedAt: 1, error: null, staleReason: null, pages: 1, includeArchived: false, inventoryComplete: true, labelsComplete: true, source: "direct", ...patch } });
+  const lines = (extra: Partial<Props>) => {
+    const tree = overview({ plan }, { query: "all", ...extra });
+    return { meta: text(elements(tree).find((node) => node.props.testID === "overview-meta")!), all: text(tree),
+      host: meta(tree), epic: elements(tree).map((node) => String(node.props.accessibilityLabel)).find((label) => label.startsWith("ASMA-8539") && label.includes("native attention"))! };
+  };
+
+  it("says how many wait beside how many run, and calls only the others idle", () => {
+    const shown = lines(read_());
+    expect(shown.meta).toContain("2 sessions · 1 waiting");
+    expect(shown.all).toContain("2 sessions · 1 waiting · 1 idle");
+    expect(shown.host).toContain("2 sessions · 0 running · 1 waiting ·");
+    expect(shown.epic).toContain("2 sessions · 0 running · 1 waiting ·");
+    expect(shown.all).toContain("In progress · 1");
+  });
+
+  it("never says 0 waiting where the number is unknown", () => {
+    const silent = [sessionEntry("quiet", { labels, projectKey: "A" })];
+    for (const extra of [read_(silent), read_(silent, { inventoryComplete: false }), read_(silent, { source: "catalog" })]) {
+      const shown = lines(extra);
+      expect([shown.host, shown.epic, shown.all].join("\n")).not.toContain("waiting ·");
+    }
+    const none = lines(read_([sessionEntry("quiet", { waitingOn: 0, labels, projectKey: "A" })]));
+    expect([none.host, none.epic]).toEqual([expect.stringContaining("0 running · 0 waiting ·"), expect.stringContaining("0 running · 0 waiting ·")]);
+  });
+});
+
 describe("compact Overview source evidence", () => {
   it("presents the six prototype filters, keeps unsupported ones Unknown and stores the choice in the route query", () => {
     const setQuery = vi.fn(); const tree = overview({ plan, jira: read }, { setQuery, scoped: true });
     expect(["Epics", "In progress", "Needs attention", "Needs your decision", "Completed epics", "Delivered"].map((label) => String(tile(tree, label).props.accessibilityLabel)))
-      .toEqual(["Epics: 1. All work", "In progress: 0. Epics with running sessions", "Needs attention: 0. Native attention, input or error", "Needs your decision: Not captured. Decision records unavailable", "Completed epics: 0. Recorded epic lifecycle", "Delivered: Unknown. Delivery confirmation not captured"]);
+      .toEqual(["Epics: 1. All work", "In progress: 0. Epics with running or waiting sessions", "Needs attention: 0. Native attention, input or error", "Needs your decision: Not captured. Decision records unavailable", "Completed epics: 0. Recorded epic lifecycle", "Delivered: Unknown. Delivery confirmation not captured"]);
     (tile(tree, "Needs your decision").props.onPress as () => void)(); expect(setQuery).toHaveBeenCalledWith("decisions");
     (tile(tree, "Epics").props.onPress as () => void)(); expect(setQuery).toHaveBeenLastCalledWith("");
     // Tile meanings stay in their labels; an unfiltered list does not repeat the Epics count.
-    for (const help of ["All work", "Epics with running sessions", "Recorded epic lifecycle", "Delivery confirmation not captured"]) expect(text(tree)).not.toContain(help);
+    for (const help of ["All work", "Epics with running or waiting sessions", "Recorded epic lifecycle", "Delivery confirmation not captured"]) expect(text(tree)).not.toContain(help);
     expect(text(tree)).not.toMatch(/\d+ of \d+ shown/);
     const review = overview({ plan, jira: read }, { query: "review", scoped: true });
     expect(text(review)).toContain("0 of 1 shown"); expect(text(review)).toContain("No epics in this group.");

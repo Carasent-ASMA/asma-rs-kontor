@@ -104,10 +104,25 @@ describe("the Waiting counter", () => {
     expect(count(state("direct", sessionEntry("silent")))).toMatchObject({ text: "—", label: expect.stringContaining("may not report it") });
   });
 
-  it("says reading before the first read, and zero for a complete read without sessions", () => {
+  it("says reading before the first read, and zero for a complete read without sessions from any source", () => {
     expect(count({ ...state("direct"), lastUpdatedAt: null }).text).toBe("…");
-    expect(count(state("direct")).text).toBe("0");
-    expect(waitingUnavailable(state("catalog"))).not.toBeNull();
+    for (const source of ["direct", "catalog", "catalog-snapshot"] as const) expect(count(state(source)).text, source).toBe("0");
+  });
+
+  it("never says zero for an incomplete or unavailable source", () => {
+    expect(count({ ...state("catalog"), inventoryComplete: false }).text).toBe("—");
+    expect(count({ ...state("direct"), inventoryComplete: false }).text).toBe("…");
+    expect(waitingUnavailable({ ...state("direct"), source: "unavailable" })).not.toBeNull();
+  });
+
+  it("calls a host silent only after a complete read", () => {
+    const silent = state("direct", sessionEntry("silent"));
+    // The first page of a walk has rows and no read time; a partial inventory has a read time and more to come.
+    for (const read of [{ ...silent, status: "loading" as const, lastUpdatedAt: null }, { ...silent, inventoryComplete: false }]) {
+      expect(count(read).text).toBe("…");
+      expect(waitingUnavailable(read)).toBeNull();
+    }
+    expect(count(silent).text).toBe("—");
   });
 
   it("holds only the rows that read Waiting, and lets no chat with unfinished work fall into Idle", () => {

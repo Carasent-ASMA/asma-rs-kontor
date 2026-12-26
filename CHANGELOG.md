@@ -75,8 +75,9 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   fallback. Running now means only a native turn in progress. Waiting has its
   own state shortcut after Running, blue dashed circle, row note naming what it
   waits for, and an unavailable counter instead of zero on shared-catalog or
-  silent reads; idle heartbeats say "none running". Model switching and takeover
-  stay blocked while background work runs (ASMA-9812).
+  silent reads; idle heartbeats say "none running". The Overview counts waiting
+  chats beside running ones and no longer calls them idle. Model switching and
+  takeover stay blocked while background work runs (ASMA-9812).
 - The Kontor Paseo plugin's **More → Settings → Hide chat tabs** device setting
   hides Paseo's workspace tab row while a chat is open and the Kontor sidebar
   view is shown; the row stays for a file or terminal (ASMA-9792).

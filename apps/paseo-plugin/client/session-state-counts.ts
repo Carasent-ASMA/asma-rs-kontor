@@ -22,11 +22,19 @@ export function backgroundUnavailable(state: Pick<DirectoryState, "source" | "en
   return null;
 }
 
+/** A whole read of a source that answered. Only such a read makes an empty or a silent list a fact. */
+export function isWholeRead(state: Pick<DirectoryState, "source" | "lastUpdatedAt" | "inventoryComplete">): boolean {
+  return state.source !== "unavailable" && state.lastUpdatedAt !== null && state.inventoryComplete === true;
+}
+
 /** Why Waiting cannot show a count or an empty list as zero, or null when it can: the waiting count is live direct data, or an older host's running background tasks stand in for it. */
-export function waitingUnavailable(state: Pick<DirectoryState, "source" | "entries">): string | null {
+export function waitingUnavailable(state: Pick<DirectoryState, "source" | "entries" | "lastUpdatedAt" | "inventoryComplete">): string | null {
+  const whole = isWholeRead(state);
+  // A whole read without chats holds no waiting one, whatever its source.
+  if (whole && state.entries.length === 0) return null;
   if (state.source !== undefined && state.source !== "direct") return "waiting is reported only by the live direct read, not the shared catalog";
-  // No rows is not a silent host: an unread list shows "reading", and a complete empty one is a true zero.
-  if (state.entries.length > 0 && state.entries.every((entry) => entry.waitingOn === undefined && entry.backgroundWork === undefined)) return "no session in this read carries a waiting count, so this host may not report it";
+  // Only a whole read shows that a host is silent; before it, the count is still being read.
+  if (whole && state.entries.every((entry) => entry.waitingOn === undefined && entry.backgroundWork === undefined)) return "no session in this read carries a waiting count, so this host may not report it";
   return null;
 }
 

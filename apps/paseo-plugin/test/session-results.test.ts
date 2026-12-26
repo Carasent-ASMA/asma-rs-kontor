@@ -1,7 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
 import { buildOrganizationTree } from "../client/session-organization";
 import {
+  CHAIN_STATE_GLYPHS,
   chainLabel,
+  chainState,
   chainSummary,
   labelledRole,
   matchesResultSearch,
@@ -12,6 +14,14 @@ import {
   teamRuns,
 } from "../client/session-results";
 import { sessionEntry } from "./session-fixtures";
+
+describe("Board signs", () => {
+  it("gives every chain state its own sign, so Waiting is not told by colour alone", () => {
+    const signs = Object.values(CHAIN_STATE_GLYPHS);
+    expect(CHAIN_STATE_GLYPHS[chainState(sessionEntry("waits", { waitingOn: 1 }))]).toBe("◐");
+    expect(new Set(signs).size).toBe(signs.length);
+  });
+});
 
 describe("filtered result provenance", () => {
   it("names workstream, epic and workspace from labels and mappings, never from the title", () => {

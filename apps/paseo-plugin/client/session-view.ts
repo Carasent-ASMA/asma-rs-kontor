@@ -273,7 +273,7 @@ export function backgroundWorkDetail(entry: DirectoryEntry): string {
     return "None reported";
   }
   return work.runningCount === undefined
-    ? `${work.count} reported; Paseo counts all as running`
+    ? `${work.count} reported, counted as running`
     : `${work.count} reported, ${work.runningCount} running`;
 }
 

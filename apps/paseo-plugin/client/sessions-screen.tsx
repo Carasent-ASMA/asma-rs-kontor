@@ -645,10 +645,12 @@ function updatedLabel(timestamp: number | null): string {
  * covers the membership in view; an archive-inclusive read covers ordinary membership, while an ordinary
  * read does not cover Archived. A read in progress never shows as an empty 0.
  */
-export function matchingCount({ count, state, includeArchived, freshness, blocked, unavailable = null }: {
+export function matchingCount({ count, state, includeArchived, freshness, blocked, unavailable = null, zeroNeedsWholeRead = false }: {
   count: number; state: DirectoryState; includeArchived: boolean; freshness: string; blocked: string | null;
   /** Why the chosen state cannot assert its count (Background tasks or Waiting on a read that cannot report it). */
   unavailable?: string | null;
+  /** Waiting: a partial read with no match is still being read, not 0. */
+  zeroNeedsWholeRead?: boolean;
 }): { text: string; label: string } {
   if (blocked !== null) return { text: "Not evaluated", label: `Matching sessions not evaluated: ${blocked} is not evaluated` };
   if (!readCoversMembership(state, includeArchived) || state.lastUpdatedAt === null) {
@@ -658,6 +660,7 @@ export function matchingCount({ count, state, includeArchived, freshness, blocke
   }
   if (unavailable !== null) return { text: "—", label: `Matching sessions unavailable: ${unavailable}` };
   const sessions = `${count} matching session${count === 1 ? "" : "s"}`;
+  if (count === 0 && zeroNeedsWholeRead && state.inventoryComplete !== true) return { text: "…", label: "Reading matching sessions: the session list is not complete" };
   if (freshness === "Live") {
     return state.inventoryComplete === true
       ? { text: sessions, label: `${count} matching session${count === 1 ? "" : "s"}` }
@@ -2445,7 +2448,7 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
   // The same final IDs both layouts draw; layout, grouping, sort and disclosure never change it.
   const filterGap = view.status === "background" ? backgroundUnavailable(state) : view.status === "waiting" ? waitingUnavailable(state) : null;
   const filterCount = matchingCount({ count: matchingIds.size, state, includeArchived, blocked: assignmentBlocked ? assignmentPart : null, unavailable: filterGap,
-    freshness: countFreshness });
+    zeroNeedsWholeRead: view.status === "waiting", freshness: countFreshness });
   const setExpansion = (patch: Readonly<Record<string, boolean>>) => {
     const local = patchLocalExpansion(host.id, patch);
     setExpansionRevision((revision) => revision + 1);
@@ -3369,6 +3372,8 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
     ? blockedView.empty
     : filterGap
     ? `${view.status === "waiting" ? "No Waiting shown" : "No Background tasks shown"}: ${filterGap}.`
+    : view.status === "waiting" && state.inventoryComplete !== true
+    ? "No match yet. The session list is not complete."
     : clearable
       ? "No sessions match the current search and filters."
       : state.status === "error" || state.source === "unavailable"

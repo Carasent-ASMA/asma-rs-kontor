@@ -1,5 +1,6 @@
 import { hasSessionAttention, isArchivedSession, knownWhen, type DirectoryEntry, type EpicIdentitySource, type IdentityIssue, type JiraCapture, type Known } from "./session-directory";
 import { sessionEpic } from "./session-organization";
+import { matchesStatus } from "./session-view";
 import type { EpicIdentity, SourceRead } from "../shared/read-sources";
 export function jiraIssueUrl(key: string): string | null {
   return /^ASMA-[1-9]\d*$/.test(key) ? `https://carasent.atlassian.net/browse/${key}` : null;
@@ -84,8 +85,10 @@ export function withJiraCapture(entries: readonly DirectoryEntry[], jira: JiraCa
   });
 }
 export function nativeSummary(entries: readonly DirectoryEntry[]) {
+  // Waiting and idle are the Sessions filters' own rules: a chat that waits is not idle.
   return { total: entries.length, running: entries.filter((entry) => entry.status === "running").length,
-    idle: entries.filter((entry) => entry.status === "idle").length,
+    waiting: entries.filter((entry) => matchesStatus(entry, "waiting")).length,
+    idle: entries.filter((entry) => matchesStatus(entry, "idle")).length,
     closed: entries.filter((entry) => entry.status === "closed").length,
     attention: entries.filter(hasSessionAttention).length,
     needsInput: entries.filter((entry) => entry.needsInput).length,
@@ -166,7 +169,7 @@ export function portfolioRows(entries: readonly DirectoryEntry[], reads: readonl
 }
 /** Decisions and delivery without a captured record stay in their filters as Unknown, as in the prototype. */
 export function portfolioFilter(row: PortfolioRow, filter: PortfolioFilter): boolean {
-  if (filter === "active") return row.sessions.running > 0;
+  if (filter === "active") return row.sessions.running > 0 || row.sessions.waiting > 0;
   if (filter === "review") return row.sessions.attention + row.sessions.needsInput + row.sessions.errors > 0;
   if (filter === "decisions") return row.decisions === null || row.decisions > 0;
   if (filter === "completed") return row.lifecycle?.done === true;
