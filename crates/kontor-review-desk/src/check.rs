@@ -117,16 +117,25 @@ impl Daily {
         self.left() == 0
     }
 
-    /// Apply a lower configured allowance to the live shared budget without
-    /// resetting it. Increases stay ignored until the desk is idle.
-    pub(crate) fn lower_to(&self, left: usize) {
+    /// Count used sessions and apply a lower configured allowance while
+    /// holding the same lock as every spend. No launch can slip between the
+    /// count and the cap change; increases stay ignored until the desk is idle.
+    ///
+    /// # Errors
+    /// Returns the counting closure's error without changing the budget.
+    pub(crate) fn lower_to_with<F>(&self, cap: usize, count: F) -> Result<(), String>
+    where
+        F: FnOnce() -> Result<usize, String>,
+    {
         let mut current = self
             .left
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let used = count()?;
         if *current != usize::MAX {
-            *current = (*current).min(left);
+            *current = (*current).min(cap.saturating_sub(used));
         }
+        Ok(())
     }
 
     /// Consume one session immediately before its model launch and record the
@@ -1203,10 +1212,55 @@ mod tests {
         let daily = Daily::new(None, 5);
         daily.spend("m").unwrap();
         assert_eq!(daily.left(), 4);
-        daily.lower_to(2);
-        assert_eq!(daily.left(), 2);
-        daily.lower_to(9);
-        assert_eq!(daily.left(), 2, "an increase was applied while active");
+        daily.lower_to_with(2, || Ok(1)).unwrap();
+        assert_eq!(daily.left(), 1);
+        daily.lower_to_with(9, || Ok(1)).unwrap();
+        assert_eq!(daily.left(), 1, "an increase was applied while active");
+        assert!(
+            daily
+                .lower_to_with(2, || Err("unreadable".to_owned()))
+                .is_err()
+        );
+        assert_eq!(daily.left(), 1, "a failed count changed the budget");
+    }
+
+    #[test]
+    fn a_launch_cannot_slip_between_the_usage_count_and_the_lowered_cap() {
+        let daily = Daily::new(None, 100);
+        let other = Arc::clone(&daily);
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let helper = std::thread::spawn(move || {
+            started_rx.recv().unwrap();
+            let spent = other.spend("helper").is_ok();
+            done_tx.send(spent).unwrap();
+            spent
+        });
+        daily
+            .lower_to_with(2, || {
+                started_tx.send(()).unwrap();
+                assert!(
+                    done_rx
+                        .recv_timeout(std::time::Duration::from_millis(25))
+                        .is_err(),
+                    "a launch completed while the allowance lock was held"
+                );
+                Ok(1)
+            })
+            .unwrap();
+        assert!(
+            helper.join().unwrap(),
+            "the waiting launch could not use the remaining slot"
+        );
+        assert_eq!(
+            daily.left(),
+            0,
+            "one used plus one waiting launch reaches cap two"
+        );
+        assert!(
+            daily.spend("third").is_err(),
+            "a third launch slipped past the lowered cap"
+        );
     }
 
     #[test]

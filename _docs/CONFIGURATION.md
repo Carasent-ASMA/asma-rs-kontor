@@ -1193,11 +1193,12 @@ recorded durably in `<folder>/spends/` immediately before it starts and counted
 once across restarts; cached answers are not charged again. Old
 `reviews.jsonl` lines remain readable, while new lines are marked as ledger
 lines so restarts do not count them twice. The allowance and folder are not
-reset while jobs are live; a lower configured allowance applies to the shared
-live budget before any new admission, while an increase waits until idle, and a
-folder change waits for active jobs to finish. A required advisor that cannot
-start within the remaining allowance stays outstanding and the review is not
-green.
+reset while jobs are live; a lower configured allowance counts durable spends
+and legacy log entries freshly under the same lock as every launch before it
+lowers the shared live budget, so no launch can slip between the count and the
+cap, while an increase waits until idle and a folder change waits for active
+jobs to finish. A required advisor that cannot start within the remaining
+allowance stays outstanding and the review is not green.
 
 Each pull request has one authoritative attempt record under
 `<folder>/attempts/`. Only one desk works in a folder at a time, protected by a
@@ -1233,16 +1234,27 @@ Before a post or final status has an effect, its full input identity, exact
 status state and text, and the result coverage needed for completion accounting
 are written to the attempt record with a durable publication token. A review
 post carries that token, is sent at most once, and is confirmed by polling for
-the exact token before marking; it is never re-posted blindly, and a delayed
-confirmation stays pending without holding other pull requests. The review post
-body is trimmed by Unicode character count before stamping so the complete
-receipt and final desk marker stay within GitHub's limit. The final status
-carries the same token in its target URL, is dispatched at most once per token,
-and is read back for the intended head, token, state and text before recovery
-retires it. A verified acceptance is finalized without a second status write and
-records its completion accounting once; an unconfirmed effect or transient
-lookup error preserves uncertainty and does not resend. Pending recovery that
-cannot progress from the current read is not admitted on every round. A clearly
+the exact token before marking; even after a positive send response the desk
+requires that exact token on the frozen inputs before dispatching the final
+status. A missing receipt leaves the status unresolved, counts no completion,
+does not post again and shows a local hold reason in the overview. The shallow
+all-pull-request scan reads only the newest ten posts; for an outstanding
+publication that lacks its token there, the desk checks that pull request more
+deeply before deciding the post is absent. A post buried beneath newer reviews
+still settles its publication exactly once. The review post body is trimmed by
+Unicode character count before stamping so the complete receipt and final desk
+marker stay within GitHub's limit. The final status carries the same token in
+its target URL, is dispatched at most once per token, and is read back for the
+intended head, token, state and text before recovery retires it. A verified
+acceptance is finalized without a second status write and records its completion
+accounting once; an unconfirmed effect or transient lookup error preserves
+uncertainty and does not resend. A pending publication takes priority over a
+newer `/desk review` order and over changed pull request inputs or review
+policy: recovery never consumes the newer order, and changed inputs keep the
+publication, evidence and order intact with a visible local hold instead of
+marking a stale result, posting repeated hold comments or taking the working
+slot from other pull requests. Recovery that cannot progress from the current
+read is skipped without a worker and reported in the overview; a clearly
 refused status remains recoverable. Before posting or marking, the desk checks
 again that the frozen base, head, title and description still match the pull
 request, and a changed pull request is reviewed again instead of receiving a
@@ -1254,7 +1266,9 @@ stale result.
 desk, or an empty text when there is none. The desk does nothing while that job
 is loaded. A file named `STOP` in `folder` stops new reviews. The overview in
 Paseo reads `<data home>/kontor/review-desk`, so use that as `folder`. After
-going back to an older desk, remove `state.json` there.
+going back to an older desk, remove `state.json` there. The overview's `held`
+entries, and the matching reason on a queued or seen pull request, show why a
+pending publication is waiting locally without starting a worker.
 
 The mark on a commit is `success` for Passed, `failure` for ChangesNeeded,
 `error` for NotReviewed, and `pending` for a review in progress or a result that
