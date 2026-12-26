@@ -92,6 +92,18 @@ pub const PASEO_CAP_SELECTIVE_AGENT_TIMELINE: &str = "selective_agent_timeline";
 /// unknown client capability and retain their legacy replay behavior.
 pub const PASEO_CAP_TIMELINE_REPLACEMENT_INVALIDATION: &str = "timeline_replacement_invalidation";
 
+/// Ask the daemon to include notification timeline rows in projected history.
+///
+/// Paseo 0.22.4 omits these rows for older clients while keeping their
+/// sequence window, which leaves an invisible hole in a proof read.
+pub const PASEO_CAP_TIMELINE_NOTIFICATIONS: &str = "timeline_notifications";
+
+/// Ask the daemon to include plugin timeline rows in projected history.
+pub const PASEO_CAP_PLUGIN_TIMELINE_ITEMS: &str = "plugin_timeline_items";
+
+/// Ask the daemon to include provider-switch timeline rows in projected history.
+pub const PASEO_CAP_TIMELINE_PROVIDER_SWITCHES: &str = "timeline_provider_switches";
+
 /// Paseo daemon-session permissions used by this adapter.
 pub const PASEO_PERMISSION_WORKSPACE_READ: &str = "workspace.read";
 /// Permission required for agent lifecycle, messaging and permission answers.

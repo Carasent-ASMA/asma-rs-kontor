@@ -24,7 +24,7 @@ use tracing::{info, warn};
 use crate::check::{Review, check_resumed};
 use crate::forge::{self, AGAIN, Forge, Open};
 use crate::launch::{self, Meter, Role};
-use crate::ownership::{self, ReviewOwner};
+use crate::ownership::ReviewOwner;
 use crate::pending;
 use crate::probe;
 use crate::publication;
@@ -32,6 +32,7 @@ use crate::report::{Mark, Outcome, PERSON};
 use crate::room;
 use crate::session::{self, Desk};
 use crate::settings::{Live, Model, Settings};
+use crate::store::{self, Last, PostReceipt, Publication, ReceiptState, Record, StatusDispatch};
 
 const EVERY: Duration = Duration::from_secs(60);
 /// How often one commit is tried in 24 hours.
@@ -567,14 +568,17 @@ enum Prepared {
 }
 
 fn is_no_checker_retry(
-    record: &publication::Record,
+    record: &Record,
     pr: &room::PullRequest,
     policy: &str,
 ) -> Result<bool, String> {
-    let Some(last) = &record.last else {
+    let Some(publication) = &record.publication else {
         return Ok(false);
     };
-    validate_marker_shape(record, pr, policy)?;
+    let Some(last) = &publication.last else {
+        return Ok(false);
+    };
+    validate_marker_shape(record, last, pr, policy)?;
     if last.post_expected || last.state != "error" || !last.text.starts_with("Not reviewed") {
         return Ok(false);
     }
@@ -614,52 +618,10 @@ fn update_pending_held(
     true
 }
 
-fn status_matches_dispatch(
-    status: &forge::StatusRead,
-    dispatch: &publication::StatusDispatch,
-) -> bool {
-    if status.context != forge::NAME
-        || !status.state.eq_ignore_ascii_case(&dispatch.state)
-        || status.text != dispatch.text
-        || dispatch.target_url.is_empty()
-    {
-        return false;
-    }
-    let Some(target_url) = status.target_url.as_deref().filter(|url| !url.is_empty()) else {
-        return false;
-    };
-    target_url == dispatch.target_url
-}
-
-fn orders_book(
-    folder: &Path,
-    pr: &room::PullRequest,
-    open: &Open,
-) -> Result<publication::OrderBook, String> {
-    if let Some(book) = publication::load_orders(folder, pr)? {
-        return Ok(book);
-    }
-    let mut consumed = Vec::new();
-    if let Some(mark) = &open.mark {
-        for post in open.review_orders() {
-            if post.at <= mark.at {
-                consumed.push(post.id.clone());
-            }
-        }
-    }
-    let book = publication::OrderBook {
-        repository: pr.repository.clone(),
-        number: pr.number,
-        consumed,
-    };
-    publication::save_orders(folder, &book)?;
-    Ok(book)
-}
-
-fn pending_order_ids(open: &Open, book: &publication::OrderBook) -> Vec<String> {
+fn pending_order_ids(open: &Open, consumed: &[String]) -> Vec<String> {
     open.review_orders()
         .into_iter()
-        .filter(|post| !book.consumed.iter().any(|id| id == &post.id))
+        .filter(|post| !consumed.iter().any(|id| id == &post.id))
         .map(|post| post.id.clone())
         .collect()
 }
@@ -681,17 +643,34 @@ fn pending_missed(pending: &pending::Pending) -> Vec<String> {
     found
 }
 
+fn pending_marker(
+    scope: &str,
+    attempt: &str,
+    pending: &pending::Pending,
+) -> Result<String, String> {
+    pending.check_integrity()?;
+    let gaps: Vec<&str> = pending.gaps.iter().map(String::as_str).collect();
+    let outcome = crate::report::decide(&pending.checker, &pending.consultations, vec![], &gaps);
+    let missed = pending_missed(pending);
+    let result_key = publication::result_key(&outcome, &missed);
+    Ok(forge::scoped_marker(scope, attempt, &result_key, &outcome))
+}
+
 fn validate_marker_shape(
-    record: &publication::Record,
+    record: &Record,
+    last: &Last,
     pr: &room::PullRequest,
     policy: &str,
 ) -> Result<(), String> {
-    let last = record
-        .last
+    let attempt = record
+        .attempt
         .as_ref()
-        .ok_or_else(|| "the saved publication has no result".to_owned())?;
+        .ok_or_else(|| "the saved publication has no review attempt".to_owned())?;
     let scope = pending::scope(pr, policy);
-    let prefix = format!("<!-- kontor-pr-desk-review {scope} {} ", record.attempt);
+    if attempt.scope != scope || attempt.policy != policy {
+        return Err("the saved marker belongs to another scope or attempt".to_owned());
+    }
+    let prefix = format!("<!-- kontor-pr-desk-review {scope} {} ", attempt.attempt);
     if !last.marker.starts_with(&prefix) || !last.marker.ends_with(" -->") {
         return Err("the saved marker belongs to another scope or attempt".to_owned());
     }
@@ -701,7 +680,7 @@ fn validate_marker_shape(
         .and_then(|text| text.strip_suffix(" -->"))
         .ok_or_else(|| "the saved marker is malformed".to_owned())?;
     let parts: Vec<&str> = inner.split_whitespace().collect();
-    if parts.len() != 4 || parts[0] != scope || parts[1] != record.attempt {
+    if parts.len() != 4 || parts[0] != scope || parts[1] != attempt.attempt {
         return Err("the saved marker is malformed".to_owned());
     }
     let word = parts[3];
@@ -725,30 +704,39 @@ fn validate_marker_shape(
 }
 
 fn validate_saved_record(
-    record: &publication::Record,
-    pending: Option<&pending::Pending>,
+    record: &Record,
+    pending: &pending::Pending,
     pr: &room::PullRequest,
     policy: &str,
     settings: &Settings,
     files: &[room::ChangedFile],
 ) -> Result<(), String> {
-    validate_marker_shape(record, pr, policy)?;
-    let last = record
+    let publication = record
+        .publication
+        .as_ref()
+        .ok_or_else(|| "the saved publication disappeared".to_owned())?;
+    let last = publication
         .last
         .as_ref()
         .ok_or_else(|| "the saved publication has no result".to_owned())?;
-    let scope = pending::scope(pr, policy);
-    let Some(pending) = pending else {
+    validate_marker_shape(record, last, pr, policy)?;
+    let Some(coverage) = &record.coverage else {
         return Err("the saved publication evidence has no retained coverage".to_owned());
     };
-    // Independently verify the current changed files, fixed-rule risks, gaps
-    // and valid independent reports before trusting a restored result.
+    if publication.proof != coverage.proof {
+        return Err("the saved publication is not bound to its retained coverage".to_owned());
+    }
     pending.validate(settings, files)?;
     let gaps: Vec<&str> = pending.gaps.iter().map(String::as_str).collect();
     let outcome = crate::report::decide(&pending.checker, &pending.consultations, vec![], &gaps);
     let missed = pending_missed(pending);
     let result_key = publication::result_key(&outcome, &missed);
-    let marker = forge::scoped_marker(&scope, &record.attempt, &result_key, &outcome);
+    let scope = pending::scope(pr, policy);
+    let attempt = record
+        .attempt
+        .as_ref()
+        .ok_or_else(|| "the saved publication has no review attempt".to_owned())?;
+    let marker = forge::scoped_marker(&scope, &attempt.attempt, &result_key, &outcome);
     if marker != last.marker {
         return Err("the saved marker does not match its retained coverage".to_owned());
     }
@@ -766,7 +754,49 @@ fn validate_saved_record(
     Ok(())
 }
 
-fn restored_from_last(last: &publication::Last) -> (String, String) {
+/// Validate that a terminal proof still matches its exact retained coverage
+/// and the public result marker before proof and cleanup become durable.
+///
+/// # Errors
+/// Names the mismatched evidence.
+pub(crate) fn validate_terminal_result(
+    record: &Record,
+    pr: &room::PullRequest,
+    policy: &str,
+) -> Result<(), String> {
+    let publication = record
+        .publication
+        .as_ref()
+        .ok_or_else(|| "the terminal result has no publication state".to_owned())?;
+    let last = publication
+        .last
+        .as_ref()
+        .ok_or_else(|| "the terminal result has no result".to_owned())?;
+    validate_marker_shape(record, last, pr, policy)?;
+    let Some(attempt) = &record.attempt else {
+        return Err("the terminal result has no review attempt".to_owned());
+    };
+    let Some(coverage) = &record.coverage else {
+        return Err("the terminal result has no retained coverage".to_owned());
+    };
+    if publication.proof != coverage.proof {
+        return Err("the terminal result is not bound to its retained coverage".to_owned());
+    }
+    if coverage.pending.has_missing() {
+        return Err("the terminal result still misses a required consultation".to_owned());
+    }
+    if last.text.ends_with(AGAIN) {
+        return Err("a retryable result is not terminal".to_owned());
+    }
+    let scope = pending::scope(pr, policy);
+    let marker = pending_marker(&scope, &attempt.attempt, &coverage.pending)?;
+    if marker != last.marker {
+        return Err("the terminal marker does not match its retained coverage".to_owned());
+    }
+    Ok(())
+}
+
+fn restored_from_last(last: &Last) -> (String, String) {
     if last.text.ends_with(AGAIN) {
         (last.state.clone(), last.text.clone())
     } else {
@@ -779,6 +809,36 @@ fn restored_from_last(last: &publication::Last) -> (String, String) {
         let (state, text) = restored(mark);
         (state.to_owned(), text)
     }
+}
+
+/// Whether a stored publication still needs a worker to reconcile, resume or
+/// publish evidence. A retryable mark waiting for its hour is not recovery.
+fn publication_needs_recovery(record: &Record) -> bool {
+    let Some(attempt) = &record.attempt else {
+        return false;
+    };
+    let Some(publication) = &record.publication else {
+        return true;
+    };
+    let Some(last) = &publication.last else {
+        return true;
+    };
+    if !publication.mark_set {
+        return true;
+    }
+    if let Some(coverage) = &record.coverage
+        && !coverage.pending.has_missing()
+    {
+        if let Ok(marker) = pending_marker(&attempt.scope, &attempt.attempt, &coverage.pending)
+            && marker != last.marker
+        {
+            return true;
+        }
+        if publication.final_result {
+            return true;
+        }
+    }
+    false
 }
 
 /// Everything one review needs.
@@ -870,192 +930,328 @@ impl Job {
             })
     }
 
-    /// Dispatch one status write, revalidating current inputs and policy before
-    /// every attempt, including each retry after backoff.
-    async fn mark_checked<F>(
-        &self,
-        pr: &room::PullRequest,
-        attempt_id: &str,
-        state: &str,
-        text: &str,
-        stage: &str,
-        mut before_dispatch: F,
-    ) -> Result<MarkDispatch, ReviewError>
-    where
-        F: FnMut(&str) -> Result<(), String>,
-    {
-        let text: String = text.chars().take(140).collect();
-        let text = text.as_str();
-        for attempt in 0..=forge::PAUSES.len() {
-            if attempt > 0 {
-                tokio::time::sleep(Duration::from_secs(forge::PAUSES[attempt - 1])).await;
-            }
-            if !self.inputs_current(pr, stage).await? {
-                return Ok(MarkDispatch::Stale);
-            }
-            if !self.policy_current(pr).map_err(|error| {
-                ReviewError::Hold(format!(
-                    "the review policy could not be checked {stage}: {error}"
-                ))
-            })? {
-                warn!(
-                    repository = %pr.repository,
-                    number = pr.number,
-                    head = %pr.head,
-                    "the effective review policy changed {stage}"
-                );
-                return Ok(MarkDispatch::Stale);
-            }
-            before_dispatch(text).map_err(ReviewError::Hold)?;
-            match self
-                .forge
-                .mark_once_for_attempt(pr, state, text, attempt_id)
-                .await
-            {
-                Ok(()) => return Ok(MarkDispatch::Accepted),
-                Err(reason) if forge::refused(&reason) => {
-                    return Ok(MarkDispatch::Failed(reason));
-                }
-                Err(reason) if attempt == forge::PAUSES.len() => {
-                    return Ok(MarkDispatch::Failed(reason));
-                }
-                Err(_) => {}
-            }
-        }
-        unreachable!("the status retry loop always returns")
-    }
-
-    fn cover_orders(&self, owner: &ReviewOwner) -> Result<ReviewOwner, String> {
-        let Some(mut saved) = ownership::load(&self.live.folder, &owner.repository, owner.number)?
-        else {
-            return Err("the review ownership record disappeared".to_owned());
-        };
-        if saved.attempt != owner.attempt {
-            return Err("the review ownership record belongs to another attempt".to_owned());
-        }
-        if saved.admitted_orders.is_empty() {
-            return Ok(saved);
-        }
-        publication::consume_orders(&self.live.folder, &owner.pr(), &saved.admitted_orders)?;
-        saved.admitted_orders.clear();
-        saved.at = Timestamp::now();
-        ownership::save(&self.live.folder, &saved)?;
-        Ok(saved)
-    }
-
-    fn release_owner(&self, owner: &ReviewOwner) -> Result<(), String> {
-        ownership::remove_attempt(
-            &self.live.folder,
-            &owner.repository,
-            owner.number,
-            &owner.attempt,
-        )
-        .map(drop)
+    fn load_record(&self, pr: &room::PullRequest) -> Result<Record, String> {
+        store::load(&self.live.folder, &pr.repository, pr.number)?.ok_or_else(|| {
+            format!(
+                "the review record for {}#{} is missing",
+                pr.repository, pr.number
+            )
+        })
     }
 
     fn save_held(&self, owner: &ReviewOwner, reason: &str) {
-        if let Ok(Some(mut saved)) =
-            ownership::load(&self.live.folder, &owner.repository, owner.number)
-            && saved.attempt == owner.attempt
+        let _ = store::update(
+            &self.live.folder,
+            &owner.repository,
+            owner.number,
+            |record| {
+                if let Some(attempt) = &mut record.attempt
+                    && attempt.attempt == owner.attempt
+                {
+                    attempt.held = Some(reason.to_owned());
+                    attempt.at = Timestamp::now();
+                }
+                Ok(())
+            },
+        );
+    }
+
+    fn clear_held(&self, owner: &ReviewOwner) -> Result<ReviewOwner, String> {
+        store::update(
+            &self.live.folder,
+            &owner.repository,
+            owner.number,
+            |record| {
+                let Some(attempt) = &mut record.attempt else {
+                    return Err("the review ownership record disappeared".to_owned());
+                };
+                if attempt.attempt != owner.attempt {
+                    return Err("the review ownership record belongs to another attempt".to_owned());
+                }
+                attempt.held = None;
+                attempt.at = Timestamp::now();
+                Ok(attempt.clone())
+            },
+        )
+    }
+
+    fn settle_status(
+        &self,
+        pr: &room::PullRequest,
+        id: &str,
+        receipt: ReceiptState,
+        detail: &str,
+    ) -> Result<(), String> {
+        let detail: String = detail.chars().take(500).collect();
+        store::update(&self.live.folder, &pr.repository, pr.number, |record| {
+            store::settle_dispatch(record, id, receipt, &detail);
+            Ok(())
+        })
+    }
+
+    async fn mark_checked(
+        &self,
+        pr: &room::PullRequest,
+        attempt_id: &str,
+        result: &str,
+        state: &str,
+        text: &str,
+        stage: &str,
+    ) -> Result<MarkDispatch, ReviewError> {
+        let text: String = text.chars().take(140).collect();
+        let folder = &self.live.folder;
+        let mut record = store::load(folder, &pr.repository, pr.number)
+            .map_err(ReviewError::Hold)?
+            .ok_or_else(|| ReviewError::Hold("the review record disappeared".to_owned()))?;
+        if record
+            .attempt
+            .as_ref()
+            .is_none_or(|attempt| attempt.attempt != attempt_id)
         {
-            saved.held = Some(reason.to_owned());
-            saved.at = Timestamp::now();
-            let _ = ownership::save(&self.live.folder, &saved);
+            return Err(ReviewError::Hold(
+                "the review attempt changed before publication".to_owned(),
+            ));
+        }
+        if let Some(reason) = self
+            .reconcile_effects(pr, &mut record)
+            .await
+            .map_err(ReviewError::Hold)?
+        {
+            return Err(ReviewError::Hold(reason));
+        }
+        if !self.inputs_current(pr, stage).await? {
+            return Ok(MarkDispatch::Stale);
+        }
+        if !self.policy_current(pr).map_err(|error| {
+            ReviewError::Hold(format!(
+                "the review policy could not be checked {stage}: {error}"
+            ))
+        })? {
+            warn!(
+                repository = %pr.repository,
+                number = pr.number,
+                head = %pr.head,
+                "the effective review policy changed {stage}"
+            );
+            return Ok(MarkDispatch::Stale);
+        }
+        let id = uuid::Uuid::now_v7().to_string();
+        let target_url = forge::status_target_url_for(pr, attempt_id, &id);
+        let dispatch = store::update(folder, &pr.repository, pr.number, |record| {
+            let Some(attempt) = record.attempt.clone() else {
+                return Err("the review attempt disappeared".to_owned());
+            };
+            if attempt.attempt != attempt_id {
+                return Err("the review attempt changed before publication".to_owned());
+            }
+            let publication = record
+                .publication
+                .get_or_insert_with(|| Publication::new(&attempt));
+            if !publication.matches_attempt(&attempt) {
+                return Err("the publication state belongs to other inputs or attempt".to_owned());
+            }
+            if !publication.pending_statuses().is_empty() {
+                return Err("an earlier result mark is still pending".to_owned());
+            }
+            let dispatch = StatusDispatch {
+                id: id.clone(),
+                result: result.to_owned(),
+                head: pr.head.clone(),
+                state: state.to_owned(),
+                text: text.clone(),
+                attempt: attempt_id.to_owned(),
+                target_url: target_url.clone(),
+                at: Timestamp::now(),
+                receipt: ReceiptState::Attempted,
+                detail: String::new(),
+            };
+            publication.statuses.push(dispatch.clone());
+            Ok(dispatch)
+        })
+        .map_err(ReviewError::Hold)?;
+        match self.forge.mark_once_at(pr, state, &text, &target_url).await {
+            Ok(()) => {
+                self.settle_status(pr, &dispatch.id, ReceiptState::Accepted, "")
+                    .map_err(ReviewError::Hold)?;
+                Ok(MarkDispatch::Accepted)
+            }
+            Err(reason) => {
+                let receipt = if forge::refused(&reason) {
+                    ReceiptState::Refused
+                } else {
+                    ReceiptState::Attempted
+                };
+                let _ = self.settle_status(pr, &dispatch.id, receipt, &reason);
+                Ok(MarkDispatch::Failed(reason))
+            }
         }
     }
 
-    async fn record_effects_pending(
+    /// Reconcile every unresolved post and status dispatch against GitHub's
+    /// exact readback. Settlements are persisted even when another effect
+    /// remains pending. Absence, a time limit or an empty list never settles a
+    /// write; only an exact matching row or a proved refusal does.
+    async fn reconcile_effects(
         &self,
         pr: &room::PullRequest,
-        policy: &str,
-        record: &publication::Record,
+        record: &mut Record,
     ) -> Result<Option<String>, String> {
-        let Some(last) = &record.last else {
+        let Some(attempt) = record.attempt.clone() else {
+            if record.publication.is_some() {
+                return Err("the publication state belongs to no review attempt".to_owned());
+            }
             return Ok(None);
         };
-        validate_marker_shape(record, pr, policy)?;
-        let post_pending = last.post_expected
-            && matches!(
-                record.post_receipt.state,
-                publication::ReceiptState::Attempted | publication::ReceiptState::Accepted
-            );
-        let status_pending = !record.mark_set
-            && matches!(
-                record.status_receipt.state,
-                publication::ReceiptState::Attempted | publication::ReceiptState::Accepted
-            );
-        if !post_pending && !status_pending {
+        let Some(existing) = record.publication.clone() else {
             return Ok(None);
+        };
+        if !existing.matches_attempt(&attempt) {
+            return Err("the publication state belongs to other inputs or attempt".to_owned());
         }
-        if post_pending {
-            let after = self
-                .forge
-                .one(&pr.repository, pr.number)
-                .await
-                .map_err(|error| {
-                    format!("the earlier review effects could not be read back: {error}")
-                })?;
-            if !after.has_desk_marker(&last.marker) && after.marker_at(&last.marker).is_none() {
-                return Ok(Some(format!(
-                    "the review post for attempt {} is still pending",
-                    record.attempt
-                )));
-            }
+        let mut updated = record.clone();
+        let mut changed = false;
+        let mut pending = None;
+        if let Some(publication) = &updated.publication
+            && let Some(last) = &publication.last
+        {
+            validate_marker_shape(&updated, last, pr, &publication.policy)?;
         }
-        if status_pending {
-            let Some(dispatch) = &record.status_receipt.dispatch else {
-                return Ok(Some(format!(
-                    "the result mark for attempt {} is still pending",
-                    record.attempt
-                )));
-            };
-            if dispatch.head != record.head
-                || dispatch.attempt != record.attempt
-                || dispatch.target_url != forge::status_target_url(pr, &record.attempt)
-            {
-                return Err(format!(
-                    "the result mark receipt belongs to another commit or review attempt than {}",
-                    record.attempt
-                ));
+        if let Some(publication) = &mut updated.publication {
+            if let Some(last) = publication.last.clone() {
+                let post_pending = last.post_expected
+                    && matches!(
+                        publication.post.state,
+                        ReceiptState::Attempted | ReceiptState::Accepted
+                    );
+                if post_pending {
+                    match self.forge.one(&pr.repository, pr.number).await {
+                        Ok(after) => {
+                            if after.has_desk_marker(&last.marker)
+                                || after.marker_at(&last.marker).is_some()
+                            {
+                                if publication.post.state != ReceiptState::Accepted {
+                                    publication.post.state = ReceiptState::Accepted;
+                                    publication.post.detail.clear();
+                                    changed = true;
+                                }
+                            } else if pending.is_none() {
+                                pending = Some(format!(
+                                    "the review post for attempt {} is still pending",
+                                    attempt.attempt
+                                ));
+                            }
+                        }
+                        Err(error) => {
+                            if pending.is_none() {
+                                pending = Some(format!(
+                                    "the earlier review post could not be read back: {error}"
+                                ));
+                            }
+                        }
+                    }
+                }
             }
-            let statuses = self
-                .forge
-                .statuses_for(&pr.repository, &record.head)
-                .await
-                .map_err(|error| {
-                    format!(
-                        "the result mark for attempt {} could not be read back from {}: {error}",
-                        record.attempt, record.head
-                    )
-                })?;
-            let observed = statuses
+            let pending_ids: Vec<String> = publication
+                .statuses
                 .iter()
-                .any(|status| status_matches_dispatch(status, dispatch));
-            if !observed {
-                return Ok(Some(format!(
-                    "the result mark for attempt {} is still pending",
-                    record.attempt
-                )));
+                .filter(|dispatch| {
+                    matches!(
+                        dispatch.receipt,
+                        ReceiptState::None | ReceiptState::Attempted
+                    )
+                })
+                .map(|dispatch| dispatch.id.clone())
+                .collect();
+            let mut by_head: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for dispatch in &publication.statuses {
+                if !pending_ids.contains(&dispatch.id) {
+                    continue;
+                }
+                if dispatch.head != attempt.head
+                    || dispatch.attempt != attempt.attempt
+                    || dispatch.target_url.is_empty()
+                {
+                    return Err(
+                        "a saved status dispatch belongs to another commit or attempt".to_owned(),
+                    );
+                }
+                by_head
+                    .entry(dispatch.head.clone())
+                    .or_default()
+                    .push(dispatch.id.clone());
+            }
+            for (head, ids) in by_head {
+                match self.forge.statuses_for(&pr.repository, &head).await {
+                    Ok(statuses) => {
+                        for status in &statuses {
+                            for dispatch in &mut publication.statuses {
+                                if ids.contains(&dispatch.id)
+                                    && dispatch.matches(status)
+                                    && dispatch.receipt != ReceiptState::Accepted
+                                {
+                                    dispatch.receipt = ReceiptState::Accepted;
+                                    dispatch.detail.clear();
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        if pending.is_none() {
+                            pending = Some(format!(
+                                "the result mark for attempt {} could not be read back from {head}: {error}",
+                                attempt.attempt
+                            ));
+                        }
+                    }
+                }
+            }
+            if pending.is_none() {
+                let unresolved = publication.statuses.iter().any(|dispatch| {
+                    matches!(
+                        dispatch.receipt,
+                        ReceiptState::None | ReceiptState::Attempted
+                    )
+                });
+                if unresolved {
+                    pending = Some(format!(
+                        "the result mark for attempt {} is still pending",
+                        attempt.attempt
+                    ));
+                }
             }
         }
-        Ok(None)
+        if changed {
+            store::save(&self.live.folder, &mut updated)?;
+            *record = updated;
+        }
+        Ok(pending)
     }
 
     async fn settle_record(
         &self,
         pr: &room::PullRequest,
-        policy: &str,
-        record: &publication::Record,
+        record: &mut Record,
     ) -> Result<(), String> {
-        match self.record_effects_pending(pr, policy, record).await? {
+        match self.reconcile_effects(pr, record).await? {
             Some(reason) => Err(reason),
             None => Ok(()),
         }
     }
 
-    async fn retire_owner(&self, owner: &ReviewOwner) -> Result<(), String> {
+    async fn retire_owner_effects(
+        &self,
+        record: &mut Record,
+        owner: &ReviewOwner,
+    ) -> Result<(), String> {
         let folder = &self.live.folder;
         let pr = owner.pr();
+        if let Some(publication) = &record.publication {
+            if !publication.matches_attempt(owner) {
+                return Err("the publication record belongs to another review attempt".to_owned());
+            }
+            self.settle_record(&pr, record).await?;
+        }
         let states = launch::states(folder)?;
         for state in states.iter().filter(|state| {
             state.launch.repository == owner.repository
@@ -1070,15 +1266,26 @@ impl Job {
             desk.retire_owned_launch(folder, state, "the review attempt was superseded")
                 .await?;
         }
-        if let Some(record) = publication::load(folder, &pr, &owner.policy)? {
-            if record.attempt != owner.attempt {
-                return Err("the publication record belongs to another review attempt".to_owned());
-            }
-            self.settle_record(&pr, &owner.policy, &record).await?;
-            publication::remove(folder, &pr, &owner.policy)?;
-        }
-        let _ = publication::clear_superseded(folder, &pr, &owner.policy);
         Ok(())
+    }
+
+    fn cover_orders(&self, pr: &room::PullRequest, attempt_id: &str) -> Result<(), String> {
+        store::update(&self.live.folder, &pr.repository, pr.number, |record| {
+            let Some(attempt) = record.attempt.clone() else {
+                return Err("the review ownership record disappeared".to_owned());
+            };
+            if attempt.attempt != attempt_id {
+                return Err("the review ownership record belongs to another attempt".to_owned());
+            }
+            if !attempt.admitted_orders.is_empty() {
+                store::consume_orders(record, &attempt.admitted_orders);
+                if let Some(active) = &mut record.attempt {
+                    active.admitted_orders.clear();
+                    active.at = Timestamp::now();
+                }
+            }
+            Ok(())
+        })
     }
 
     fn same_owner_scope(
@@ -1120,25 +1327,93 @@ impl Job {
         Ok(None)
     }
 
+    fn seed_orders(record: &mut Record, open: &Open) -> bool {
+        if record.orders_seeded {
+            return false;
+        }
+        record.orders_seeded = true;
+        if let Some(mark) = &open.mark {
+            for post in open.review_orders() {
+                if post.at <= mark.at && !record.consumed_orders.contains(&post.id) {
+                    record.consumed_orders.push(post.id.clone());
+                }
+            }
+        }
+        if record.consumed_orders.len() > 1 {
+            let mut sorted = record.consumed_orders.clone();
+            sorted.sort();
+            sorted.dedup();
+            record.consumed_orders = sorted;
+        }
+        true
+    }
+
+    fn release_attempt_record(&self, record: &mut Record) -> Result<(), String> {
+        if record.attempt.is_none()
+            && record.coverage.is_none()
+            && record.publication.is_none()
+            && record.pending_final.is_none()
+        {
+            return Ok(());
+        }
+        if record.coverage.is_some() || record.publication.is_some() {
+            return Err("the review record still retains evidence".to_owned());
+        }
+        if record.revision > 0 {
+            store::archive_record(&self.live.folder, record)?;
+        }
+        let mut next = record.clone();
+        next.attempt = None;
+        next.coverage = None;
+        next.publication = None;
+        next.pending_final = None;
+        if next.revision == 0 {
+            *record = next;
+        } else {
+            store::save(&self.live.folder, &mut next)?;
+            *record = next;
+        }
+        Ok(())
+    }
+
     async fn prepare_open(
         &self,
         open: &Open,
         now: Timestamp,
         checker_unavailable: bool,
     ) -> Prepared {
+        if let Some(reason) = &open.order_read_error {
+            return Prepared::Held(reason.clone());
+        }
         let folder = &self.live.folder;
         let pr = &open.pr;
         let scope = pending::scope(pr, &self.policy);
-        let book = match orders_book(folder, pr, open) {
-            Ok(book) => book,
+        let mut record = match store::load_or_import(
+            folder,
+            &pr.repository,
+            pr.number,
+            Some((pr, &self.policy)),
+        ) {
+            Ok(Some(record)) => record,
+            Ok(None) => Record::new(&pr.repository, pr.number),
             Err(reason) => return Prepared::Held(reason),
         };
-        let github_orders = pending_order_ids(open, &book);
-        let owner = match ownership::load(folder, &pr.repository, pr.number) {
-            Ok(owner) => owner,
-            Err(reason) => return Prepared::Held(reason),
-        };
-        if let Some(current) = owner {
+        if record.pending_final.is_some()
+            && let Err(reason) = store::finish_cleanup(folder, &mut record)
+        {
+            return Prepared::Held(reason);
+        }
+        let seeded = Self::seed_orders(&mut record, open);
+        if record.revision == 0 {
+            record = match store::create(folder, record) {
+                Ok(record) => record,
+                Err(reason) => return Prepared::Held(reason),
+            };
+        } else if seeded && let Err(reason) = store::save(folder, &mut record) {
+            return Prepared::Held(reason);
+        }
+        let github_orders = pending_order_ids(open, &record.consumed_orders);
+        if let Some(current) = record.attempt.clone() {
             let same_scope = Self::same_owner_scope(&current, pr, &self.policy, &scope);
             let newer_order = github_orders
                 .iter()
@@ -1154,23 +1429,24 @@ impl Job {
                         carry_orders.push(id.clone());
                     }
                 }
-                if let Err(reason) = self.retire_owner(&current).await {
+                if let Err(reason) = self.retire_owner_effects(&mut record, &current).await {
                     self.save_held(&current, &reason);
                     return Prepared::Held(reason);
                 }
                 return self
-                    .prepare_new_owner(
+                    .prepare_new_attempt(
                         open,
                         now,
                         checker_unavailable,
-                        github_orders,
-                        carry_orders,
+                        &mut record,
                         Some(&current),
+                        carry_orders,
+                        github_orders,
                     )
                     .await;
             }
             return self
-                .prepare_existing_owner(open, now, checker_unavailable, &current)
+                .prepare_existing_attempt(open, now, checker_unavailable, record, current)
                 .await;
         }
         match self
@@ -1181,83 +1457,80 @@ impl Job {
             Ok(None) => {}
             Err(reason) => return Prepared::Held(reason),
         }
-        self.prepare_new_owner(
+        self.prepare_new_attempt(
             open,
             now,
             checker_unavailable,
-            github_orders,
-            Vec::new(),
+            &mut record,
             None,
+            Vec::new(),
+            github_orders,
         )
         .await
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn prepare_new_owner(
+    async fn prepare_new_attempt(
         &self,
         open: &Open,
         now: Timestamp,
         checker_unavailable: bool,
-        github_orders: Vec<String>,
-        carry_orders: Vec<String>,
+        record: &mut Record,
         previous: Option<&ReviewOwner>,
+        carry_orders: Vec<String>,
+        github_orders: Vec<String>,
     ) -> Prepared {
         let folder = &self.live.folder;
         let pr = &open.pr;
-        let superseded = match publication::superseded(folder, pr, &self.policy) {
-            Ok(value) => value,
-            Err(reason) => return Prepared::Held(reason),
-        };
-        let record = match publication::load(folder, pr, &self.policy) {
-            Ok(value) => value,
-            Err(reason) => return Prepared::Held(reason),
-        };
-        let record_recovery = record
-            .as_ref()
-            .is_some_and(|item| item.last.is_none() || !item.mark_set);
+        let superseded = record.is_superseded(pr, &self.policy);
+        let record_recovery = previous.is_none()
+            && record
+                .publication
+                .as_ref()
+                .is_some_and(|item| item.last.is_none() || !item.mark_set);
         let ordered = !github_orders.is_empty() || !carry_orders.is_empty();
         let waiting =
             open.open && (open.waits_with_orders(now, ordered) || superseded || record_recovery);
         if !waiting {
-            if let Some(old) = previous
-                && let Err(reason) = self.release_owner(old)
+            if (previous.is_none() || (record.coverage.is_none() && record.publication.is_none()))
+                && let Err(reason) = self.release_attempt_record(record)
             {
+                if let Some(old) = previous {
+                    self.save_held(old, &reason);
+                }
                 return Prepared::Held(reason);
             }
             return Prepared::Skip;
         }
-        let pending_existing = match pending::load(folder, pr, &self.policy, "") {
-            Ok(value) => value,
-            Err(reason) => return Prepared::Held(reason),
-        };
-        if checker_unavailable && pending_existing.is_none() && !record_recovery {
+        let pending_existing = record
+            .coverage
+            .as_ref()
+            .is_some_and(|coverage| coverage.pending.matches(pr, &self.policy));
+        if checker_unavailable && !pending_existing && !record_recovery {
             return Prepared::Skip;
         }
-        if checker_unavailable && pending_existing.is_some() {
+        if checker_unavailable && pending_existing {
             let reason = "no checker is left to start a new review attempt".to_owned();
             if let Some(old) = previous {
                 self.save_held(old, &reason);
             }
             return Prepared::Held(reason);
         }
-        if pending_existing.is_some()
-            && let Err(reason) = pending::archive(folder, pr, &self.policy)
+        if (record.attempt.is_some() || record.coverage.is_some() || record.publication.is_some())
+            && let Err(reason) = store::archive_record(folder, record)
         {
+            if let Some(old) = previous {
+                self.save_held(old, &reason);
+            }
             return Prepared::Held(reason);
         }
-        if let Some(record) = record {
-            if let Err(reason) = self.settle_record(pr, &self.policy, &record).await {
-                if let Some(old) = previous {
-                    self.save_held(old, &reason);
-                }
-                return Prepared::Held(reason);
+        if let Some(coverage) = &record.coverage
+            && let Err(reason) = store::archive_coverage(folder, &coverage.pending)
+        {
+            if let Some(old) = previous {
+                self.save_held(old, &reason);
             }
-            if let Err(reason) = publication::remove(folder, pr, &self.policy) {
-                if let Some(old) = previous {
-                    self.save_held(old, &reason);
-                }
-                return Prepared::Held(reason);
-            }
+            return Prepared::Held(reason);
         }
         let mut admitted = carry_orders;
         for id in github_orders {
@@ -1265,12 +1538,20 @@ impl Job {
                 admitted.push(id);
             }
         }
+        admitted.sort();
+        admitted.dedup();
         let attempt = uuid::Uuid::now_v7().to_string();
         let owner = ReviewOwner::new(pr, &self.policy, attempt, admitted, Timestamp::now());
-        let saved = if let Some(old) = previous {
-            ownership::replace(folder, &old.attempt, &owner)
+        let mut next = record.clone();
+        next.attempt = Some(owner.clone());
+        next.coverage = None;
+        next.publication = None;
+        next.pending_final = None;
+        next.clear_superseded(pr, &self.policy);
+        let saved = if next.revision == 0 {
+            store::create(folder, next).map(drop)
         } else {
-            ownership::create(folder, &owner)
+            store::save(folder, &mut next)
         };
         if let Err(reason) = saved {
             if let Some(old) = previous {
@@ -1284,57 +1565,32 @@ impl Job {
         Prepared::Spawn(owner)
     }
 
-    async fn prepare_existing_owner(
+    async fn prepare_existing_attempt(
         &self,
         open: &Open,
         now: Timestamp,
         checker_unavailable: bool,
-        current: &ReviewOwner,
+        mut record: Record,
+        current: ReviewOwner,
     ) -> Prepared {
         let folder = &self.live.folder;
         let pr = &open.pr;
-        let superseded = match publication::superseded(folder, pr, &self.policy) {
-            Ok(value) => value,
-            Err(reason) => {
-                self.save_held(current, &reason);
-                return Prepared::Held(reason);
-            }
-        };
-        let record = match publication::load(folder, pr, &self.policy) {
-            Ok(value) => value,
-            Err(reason) => {
-                self.save_held(current, &reason);
-                return Prepared::Held(reason);
-            }
-        };
-        if record
-            .as_ref()
-            .is_some_and(|item| item.attempt != current.attempt)
+        if let Some(publication) = &record.publication
+            && !publication.matches_attempt(&current)
         {
             let reason = "the publication record belongs to another review attempt".to_owned();
-            self.save_held(current, &reason);
+            self.save_held(&current, &reason);
             return Prepared::Held(reason);
         }
-        let record_recovery = record
+        let superseded = record.is_superseded(pr, &self.policy);
+        let pending_opt = record
+            .coverage
             .as_ref()
-            .is_some_and(|item| item.last.is_none() || !item.mark_set);
-        let pending_opt = match pending::load(folder, pr, &self.policy, &current.attempt) {
-            Ok(Some(pending)) if pending.attempt != current.attempt => {
-                let reason =
-                    "the unfinished review evidence belongs to another review attempt".to_owned();
-                self.save_held(current, &reason);
-                return Prepared::Held(reason);
-            }
-            Ok(value) => value,
-            Err(reason) => {
-                self.save_held(current, &reason);
-                return Prepared::Held(reason);
-            }
-        };
+            .map(|coverage| coverage.pending.clone());
         let states = match launch::states(folder) {
             Ok(states) => states,
             Err(reason) => {
-                self.save_held(current, &reason);
+                self.save_held(&current, &reason);
                 return Prepared::Held(reason);
             }
         };
@@ -1374,7 +1630,7 @@ impl Job {
                                         reason
                                     }
                                 };
-                                self.save_held(current, &reason);
+                                self.save_held(&current, &reason);
                                 return Prepared::Held(reason);
                             }
                         }
@@ -1390,7 +1646,7 @@ impl Job {
                             &[agent],
                             Timestamp::now(),
                         ) {
-                            self.save_held(current, &reason);
+                            self.save_held(&current, &reason);
                             return Prepared::Held(reason);
                         }
                         continue;
@@ -1400,36 +1656,38 @@ impl Job {
             }
             owner_states = remaining;
         }
+        let record_recovery = publication_needs_recovery(&record);
         let waiting = open.open
             && (open.waits(now)
                 || superseded
                 || record_recovery
                 || !current.admitted_orders.is_empty());
         if !waiting {
-            let terminal_record = match &record {
+            let terminal_record = match &record.publication {
                 None => true,
-                Some(record) => {
-                    record.mark_set
-                        && record
+                Some(publication) => {
+                    publication.mark_set
+                        && publication
                             .last
                             .as_ref()
                             .is_some_and(|last| !last.text.ends_with(AGAIN))
                 }
             };
             let terminal = pending_opt.is_none()
+                && record.coverage.is_none()
                 && owner_states.is_empty()
                 && other_states.is_empty()
                 && terminal_record;
             if terminal {
-                if let Err(reason) = self.release_owner(current) {
-                    self.save_held(current, &reason);
+                if let Err(reason) = self.release_attempt_record(&mut record) {
+                    self.save_held(&current, &reason);
                     return Prepared::Held(reason);
                 }
                 return Prepared::Skip;
             }
             if !other_states.is_empty() {
                 let reason = "an earlier review launch is still unresolved".to_owned();
-                self.save_held(current, &reason);
+                self.save_held(&current, &reason);
                 return Prepared::Held(reason);
             }
             if let Some(reason) = &current.held {
@@ -1440,22 +1698,20 @@ impl Job {
         if checker_unavailable && pending_opt.is_none() && !record_recovery {
             return Prepared::Skip;
         }
-        if let Some(record) = &record {
-            match self.record_effects_pending(pr, &self.policy, record).await {
-                Ok(None) => {}
-                Ok(Some(reason)) => {
-                    let resumable = pending_opt
-                        .as_ref()
-                        .is_some_and(pending::Pending::has_missing);
-                    if !resumable {
-                        self.save_held(current, &reason);
-                        return Prepared::Held(reason);
-                    }
-                }
-                Err(reason) => {
-                    self.save_held(current, &reason);
+        match self.reconcile_effects(pr, &mut record).await {
+            Ok(None) => {}
+            Ok(Some(reason)) => {
+                let resumable = pending_opt
+                    .as_ref()
+                    .is_some_and(pending::Pending::has_missing);
+                if !resumable {
+                    self.save_held(&current, &reason);
                     return Prepared::Held(reason);
                 }
+            }
+            Err(reason) => {
+                self.save_held(&current, &reason);
+                return Prepared::Held(reason);
             }
         }
         for state in &other_states {
@@ -1468,7 +1724,7 @@ impl Job {
                 .retire_owned_launch(folder, state, "an earlier review attempt was superseded")
                 .await
             {
-                self.save_held(current, &reason);
+                self.save_held(&current, &reason);
                 return Prepared::Held(reason);
             }
         }
@@ -1481,28 +1737,33 @@ impl Job {
             if let Err(reason) = desk.check_owned_launch(folder, state).await {
                 if let Some(mut saved) = pending_opt.clone()
                     && update_pending_held(&mut saved, &state.launch, &reason)
-                    && let Err(detail) = pending::save(folder, &saved)
                 {
-                    warn!(
-                        detail = %detail,
-                        "the held launch could not be recorded in unfinished evidence"
-                    );
+                    let _ = store::update(folder, &pr.repository, pr.number, |record| {
+                        if record
+                            .attempt
+                            .as_ref()
+                            .is_some_and(|attempt| attempt.attempt == current.attempt)
+                            && let Some(coverage) = &mut record.coverage
+                        {
+                            coverage.pending = saved.clone();
+                        }
+                        Ok(())
+                    });
                 }
-                self.save_held(current, &reason);
+                self.save_held(&current, &reason);
                 return Prepared::Held(reason);
             }
         }
         if current.held.is_some() {
-            let mut cleared = current.clone();
-            cleared.held = None;
-            cleared.at = Timestamp::now();
-            if let Err(reason) = ownership::save(folder, &cleared) {
-                self.save_held(current, &reason);
-                return Prepared::Held(reason);
+            match self.clear_held(&current) {
+                Ok(cleared) => return Prepared::Spawn(cleared),
+                Err(reason) => {
+                    self.save_held(&current, &reason);
+                    return Prepared::Held(reason);
+                }
             }
-            return Prepared::Spawn(cleared);
         }
-        Prepared::Spawn(current.clone())
+        Prepared::Spawn(current)
     }
 
     async fn run(self: Arc<Self>, open: Open, owner: ReviewOwner) -> Refusal {
@@ -1516,14 +1777,14 @@ impl Job {
                         &open.pr,
                         &owner.attempt,
                         "error",
+                        "error",
                         &text,
                         "before marking a failure",
-                        |_| Ok(()),
                     )
                     .await
                 {
                     Ok(MarkDispatch::Accepted) => {
-                        if let Err(detail) = self.cover_orders(&owner) {
+                        if let Err(detail) = self.cover_orders(&open.pr, &owner.attempt) {
                             warn!(
                                 detail = %detail,
                                 "the admitted orders could not be recorded"
@@ -1575,98 +1836,88 @@ impl Job {
         if !Self::same_owner_scope(owner, pr, &self.policy, &scope) {
             return Ok(Refusal::None);
         }
-        let book = orders_book(&self.live.folder, pr, &now)
-            .map_err(|error| ReviewError::Retry(error, true))?;
-        let github_orders = pending_order_ids(&now, &book);
-        if github_orders
-            .iter()
-            .any(|id| !owner.admitted_orders.contains(id))
-        {
-            return Ok(Refusal::None);
-        }
-        let superseded =
-            publication::superseded(&self.live.folder, pr, &self.policy).map_err(|error| {
-                ReviewError::Hold(format!(
-                    "the supersession record could not be read: {error}"
-                ))
-            })?;
-        let mut record =
-            publication::load(&self.live.folder, pr, &self.policy).map_err(|error| {
-                ReviewError::Hold(format!("the publication record could not be read: {error}"))
-            })?;
+        let mut record = self.load_record(pr).map_err(|error| {
+            ReviewError::Hold(format!("the publication record could not be read: {error}"))
+        })?;
         if record
+            .attempt
             .as_ref()
-            .is_some_and(|item| item.attempt != owner.attempt)
+            .is_none_or(|attempt| attempt.attempt != owner.attempt)
         {
             return Err(ReviewError::Hold(
                 "the publication record belongs to another review attempt".to_owned(),
             ));
         }
-        // Load and validate guarded checkpoint evidence before restoring any
-        // mark or admitting fresh reviewer work.
-        let resumed = match pending::load(&self.live.folder, pr, &self.policy, &owner.attempt) {
-            Ok(value) => value,
-            Err(detail) => return Err(ReviewError::Hold(detail)),
-        };
-        let record_recovery = record
+        let github_orders = pending_order_ids(&now, &record.consumed_orders);
+        let owner_now = record
+            .attempt
+            .clone()
+            .ok_or_else(|| ReviewError::Hold("the review attempt disappeared".to_owned()))?;
+        if github_orders
+            .iter()
+            .any(|id| !owner_now.admitted_orders.contains(id))
+        {
+            return Ok(Refusal::None);
+        }
+        let superseded = record.is_superseded(pr, &self.policy);
+        let resumed = record
+            .coverage
             .as_ref()
-            .is_some_and(|item| item.last.is_none() || !item.mark_set);
+            .map(|coverage| coverage.pending.clone());
+        let record_recovery = publication_needs_recovery(&record);
         let waiting = now.open
             && now.pr.head == initial_pr.head
             && (now.waits_with_orders(
                 Timestamp::now(),
-                !github_orders.is_empty() || !owner.admitted_orders.is_empty(),
+                !github_orders.is_empty() || !owner_now.admitted_orders.is_empty(),
             ) || superseded
                 || record_recovery);
         if !waiting {
             return Ok(Refusal::None);
         }
-        // A no-checker retry record carries no coverage to restore. Reconcile
-        // its pending status effect, then admit a fresh checker attempt.
         if resumed.is_none()
-            && let Some(current_record) = &record
-            && !current_record.mark_set
-            && is_no_checker_retry(current_record, pr, &self.policy).map_err(ReviewError::Hold)?
+            && let Some(publication) = &record.publication
+            && !publication.mark_set
+            && is_no_checker_retry(&record, pr, &self.policy).map_err(ReviewError::Hold)?
         {
-            self.settle_record(pr, &self.policy, current_record)
+            self.settle_record(pr, &mut record)
                 .await
                 .map_err(ReviewError::Hold)?;
-            publication::remove(&self.live.folder, pr, &self.policy).map_err(|error| {
+            store::archive_record(&self.live.folder, &record).map_err(ReviewError::Hold)?;
+            let mut cleared = record.clone();
+            cleared.publication = None;
+            store::save(&self.live.folder, &mut cleared).map_err(|error| {
                 ReviewError::Hold(format!(
-                    "the no-checker retry record could not be removed: {error}"
+                    "the no-checker retry record could not be cleared: {error}"
                 ))
             })?;
-            record = None;
+            record = cleared;
         }
-        if let Some(current_record) = record.clone()
-            && let Some(last) = &current_record.last
-            && !current_record.mark_set
+        if let Some(publication) = record.publication.clone()
+            && let Some(last) = publication.last.clone()
+            && !publication.mark_set
         {
             let marker_found = !last.post_expected
                 || now.has_desk_marker(&last.marker)
                 || now.marker_at(&last.marker).is_some();
             if !marker_found {
-                match current_record.post_receipt.state {
-                    publication::ReceiptState::None => {
-                        // An unsent intent is not an uncertain effect. Keep
-                        // the record so work can publish the result again.
+                match publication.post.state {
+                    ReceiptState::None => {}
+                    ReceiptState::Refused => {
+                        store::archive_record(&self.live.folder, &record)
+                            .map_err(ReviewError::Hold)?;
+                        let mut cleared = record.clone();
+                        cleared.publication = None;
+                        store::save(&self.live.folder, &mut cleared).map_err(ReviewError::Hold)?;
+                        record = cleared;
                     }
-                    publication::ReceiptState::Refused => {
-                        if let Err(error) = publication::remove(&self.live.folder, pr, &self.policy)
-                        {
-                            return Err(ReviewError::Hold(error));
-                        }
-                        record = None;
-                    }
-                    publication::ReceiptState::Attempted | publication::ReceiptState::Accepted => {
+                    ReceiptState::Attempted | ReceiptState::Accepted => {
                         if !resumed.as_ref().is_some_and(pending::Pending::has_missing) {
                             return Err(ReviewError::Hold(format!(
                                 "the review post for attempt {} is still pending",
-                                current_record.attempt
+                                owner_now.attempt
                             )));
                         }
-                        // Consultation recovery proceeds independently
-                        // while this ambiguous post remains pending.
                     }
                 }
             } else {
@@ -1677,8 +1928,8 @@ impl Job {
                 };
                 let files = self.current_files(pr).await?;
                 match validate_saved_record(
-                    &current_record,
-                    Some(pending_saved),
+                    &record,
+                    pending_saved,
                     pr,
                     &self.policy,
                     &self.configured,
@@ -1686,130 +1937,69 @@ impl Job {
                 ) {
                     Ok(()) => {
                         if !pending_saved.has_missing() {
-                            let (state, text) = restored_from_last(last);
-                            let mut updated = current_record.clone();
-                            let folder = self.live.folder.clone();
-                            let policy = self.policy.clone();
-                            let dispatch_head = pr.head.clone();
-                            let dispatch_state = state.clone();
-                            let dispatch_attempt = owner.attempt.clone();
-                            let dispatch_url = forge::status_target_url(pr, &dispatch_attempt);
+                            let (state, text) = restored_from_last(&last);
                             let dispatch = self
                                 .mark_checked(
                                     pr,
-                                    &owner.attempt,
+                                    &owner_now.attempt,
+                                    &last.marker,
                                     &state,
                                     &text,
                                     "before restoring the mark",
-                                    |sent| {
-                                        updated.status_receipt = publication::Receipt {
-                                            state: publication::ReceiptState::Attempted,
-                                            detail: String::new(),
-                                            dispatch: Some(publication::StatusDispatch {
-                                                head: dispatch_head.clone(),
-                                                state: dispatch_state.clone(),
-                                                text: sent.to_owned(),
-                                                attempt: dispatch_attempt.clone(),
-                                                target_url: dispatch_url.clone(),
-                                                at: Timestamp::now(),
-                                            }),
-                                        };
-                                        publication::save(&folder, &updated, pr, &policy)
-                                    },
                                 )
                                 .await?;
                             match dispatch {
                                 MarkDispatch::Accepted => {
-                                    updated.mark_set = true;
-                                    updated.status_receipt.state =
-                                        publication::ReceiptState::Accepted;
-                                    updated.status_receipt.detail.clear();
-                                    let pending_now = pending::load(
+                                    record = self.load_record(pr).map_err(ReviewError::Hold)?;
+                                    let pending_now = record
+                                        .coverage
+                                        .as_ref()
+                                        .map(|coverage| coverage.pending.clone())
+                                        .ok_or_else(|| {
+                                            ReviewError::Hold(
+                                                "the saved publication evidence has no retained coverage"
+                                                    .to_owned(),
+                                            )
+                                        })?;
+                                    let terminal = publication.final_result
+                                        || (!last.text.ends_with(AGAIN)
+                                            && !pending_now.has_missing());
+                                    if terminal {
+                                        store::finish_result(
+                                            &self.live.folder,
+                                            &mut record,
+                                            pr,
+                                            &self.policy,
+                                            Timestamp::now(),
+                                        )
+                                        .map_err(|error| {
+                                            ReviewError::Hold(format!(
+                                                "the terminal review proof could not be recorded: {error}"
+                                            ))
+                                        })?;
+                                        return Ok(Refusal::None);
+                                    }
+                                    store::update(
                                         &self.live.folder,
-                                        pr,
-                                        &self.policy,
-                                        &owner.attempt,
+                                        &pr.repository,
+                                        pr.number,
+                                        |record| {
+                                            if let Some(publication) = &mut record.publication {
+                                                publication.mark_set = true;
+                                            }
+                                            Ok(())
+                                        },
                                     )
                                     .map_err(ReviewError::Hold)?;
-                                    let keep = last.text.ends_with(AGAIN)
-                                        || pending_now
-                                            .as_ref()
-                                            .is_some_and(pending::Pending::has_missing);
-                                    if keep {
-                                        publication::save(
-                                            &self.live.folder,
-                                            &updated,
-                                            pr,
-                                            &self.policy,
-                                        )
-                                        .map_err(ReviewError::Hold)?;
-                                        if let Err(detail) = self.cover_orders(owner) {
-                                            return Err(ReviewError::Hold(format!(
-                                                "the admitted review orders could not be recorded: {detail}"
-                                            )));
-                                        }
-                                    } else {
-                                        if pending_now.is_some()
-                                            && let Err(detail) = pending::remove(
-                                                &self.live.folder,
-                                                pr,
-                                                &self.policy,
-                                                &owner.attempt,
-                                            )
-                                        {
-                                            warn!(
-                                                detail = %detail,
-                                                "finished review evidence was kept"
-                                            );
-                                        }
-                                        let _ = publication::remove(
-                                            &self.live.folder,
-                                            pr,
-                                            &self.policy,
-                                        );
-                                        if let Err(detail) = launch::consume_scope(
-                                            &self.live.folder,
-                                            &scope,
-                                            &owner.attempt,
-                                            Timestamp::now(),
-                                        ) {
-                                            warn!(
-                                                detail = %detail,
-                                                "finished launches were not marked consumed"
-                                            );
-                                        }
-                                        let _ = publication::clear_superseded(
-                                            &self.live.folder,
-                                            pr,
-                                            &self.policy,
-                                        );
-                                        if let Err(detail) = self.cover_orders(owner) {
-                                            return Err(ReviewError::Hold(format!(
-                                                "the admitted review orders could not be recorded: {detail}"
-                                            )));
-                                        }
-                                        if let Err(detail) = self.release_owner(owner) {
-                                            return Err(ReviewError::Hold(format!(
-                                                "the finished review ownership could not be released: {detail}"
-                                            )));
-                                        }
+                                    if let Err(detail) = self.cover_orders(pr, &owner_now.attempt) {
+                                        return Err(ReviewError::Hold(format!(
+                                            "the admitted review orders could not be recorded: {detail}"
+                                        )));
                                     }
                                     return Ok(Refusal::None);
                                 }
                                 MarkDispatch::Stale => return Ok(Refusal::None),
                                 MarkDispatch::Failed(error) => {
-                                    updated.status_receipt.state = if forge::refused(&error) {
-                                        publication::ReceiptState::Refused
-                                    } else {
-                                        publication::ReceiptState::Attempted
-                                    };
-                                    updated.status_receipt.detail = error.clone();
-                                    let _ = publication::save(
-                                        &self.live.folder,
-                                        &updated,
-                                        pr,
-                                        &self.policy,
-                                    );
                                     return Err(ReviewError::Hold(format!(
                                         "the saved mark could not be restored: {error}"
                                     )));
@@ -1818,49 +2008,47 @@ impl Job {
                         }
                     }
                     Err(detail) => {
-                        // A prior partial result's post may already be present
-                        // while valid consultation coverage has since grown.
-                        // Only accept that reconciliation when the current
-                        // checkpoint independently validates for these files.
                         let shape_ok =
-                            validate_marker_shape(&current_record, pr, &self.policy).is_ok();
+                            validate_marker_shape(&record, &last, pr, &self.policy).is_ok();
                         let current_ok = pending_saved.validate(&self.configured, &files).is_ok();
                         let reconcilable = shape_ok
                             && last.post_expected
                             && current_ok
                             && matches!(
-                                current_record.post_receipt.state,
-                                publication::ReceiptState::Attempted
-                                    | publication::ReceiptState::Accepted
+                                publication.post.state,
+                                ReceiptState::Attempted | ReceiptState::Accepted
                             );
                         if !reconcilable {
                             return Err(ReviewError::Hold(format!(
                                 "the saved publication evidence is inconsistent: {detail}"
                             )));
                         }
-                        let mut reconciled = current_record.clone();
-                        reconciled.post_receipt = publication::Receipt {
-                            state: publication::ReceiptState::Accepted,
-                            detail: String::new(),
-                            ..publication::Receipt::default()
-                        };
-                        publication::save(&self.live.folder, &reconciled, pr, &self.policy)
-                            .map_err(ReviewError::Hold)?;
-                        record = Some(reconciled);
+                        store::update(&self.live.folder, &pr.repository, pr.number, |record| {
+                            if let Some(publication) = &mut record.publication {
+                                publication.post = PostReceipt {
+                                    state: ReceiptState::Accepted,
+                                    detail: String::new(),
+                                };
+                            }
+                            Ok(())
+                        })
+                        .map_err(ReviewError::Hold)?;
+                        record = self.load_record(pr).map_err(ReviewError::Hold)?;
                     }
                 }
             }
         }
-        // A completed non-green review whose mark was lost restores from its
-        // exact-scope post, never from a head-only lookup or after a newer
-        // /desk review. Green restoration always needs verified retained
-        // reports and current changed-file coverage.
+        let empty_admitted = record
+            .attempt
+            .as_ref()
+            .is_some_and(|attempt| attempt.admitted_orders.is_empty());
         let scope_fallback = resumed.is_none()
             && github_orders.is_empty()
-            && owner.admitted_orders.is_empty()
-            && record.as_ref().is_none_or(|item| {
-                item.admitted_orders.is_empty() && (item.mark_set || item.last.is_none())
-            });
+            && empty_admitted
+            && record
+                .publication
+                .as_ref()
+                .is_none_or(|publication| publication.mark_set || publication.last.is_none());
         if scope_fallback
             && let Some(mark) = now.posted_for_scope(&scope)
             && !matches!(mark, Mark::Passed)
@@ -1869,21 +2057,23 @@ impl Job {
             match self
                 .mark_checked(
                     pr,
-                    &owner.attempt,
+                    &owner_now.attempt,
+                    "scope-mark",
                     state,
                     &text,
                     "before restoring the lost mark",
-                    |_| Ok(()),
                 )
                 .await?
             {
                 MarkDispatch::Accepted => {
-                    let _ = publication::clear_superseded(&self.live.folder, pr, &self.policy);
-                    if let Err(detail) = self.release_owner(owner) {
-                        return Err(ReviewError::Hold(format!(
-                            "the restored review ownership could not be released: {detail}"
-                        )));
-                    }
+                    let mut released = self.load_record(pr).map_err(ReviewError::Hold)?;
+                    store::archive_record(&self.live.folder, &released)
+                        .map_err(ReviewError::Hold)?;
+                    released.attempt = None;
+                    released.coverage = None;
+                    released.publication = None;
+                    released.clear_superseded(pr, &self.policy);
+                    store::save(&self.live.folder, &mut released).map_err(ReviewError::Hold)?;
                     return Ok(Refusal::None);
                 }
                 MarkDispatch::Stale => return Ok(Refusal::None),
@@ -1902,10 +2092,14 @@ impl Job {
         let sessions = launch::used_sessions(&self.live.folder, &log, started)
             .map_err(|error| ReviewError::Retry(error, true))?;
         let (_, tries) = spent(&log, &pr.head, started);
-        let checker_open =
-            launch::has_recoverable(&self.live.folder, &scope, &owner.attempt, &Role::checker())
-                .map_err(|error| ReviewError::Retry(error, true))?
-                .is_some();
+        let checker_open = launch::has_recoverable(
+            &self.live.folder,
+            &scope,
+            &owner_now.attempt,
+            &Role::checker(),
+        )
+        .map_err(|error| ReviewError::Retry(error, true))?
+        .is_some();
         let needs_checker = resumed.is_none() && !checker_open;
         if needs_checker && tries >= MOST_TRIES {
             return Err(ReviewError::Retry(
@@ -1917,7 +2111,7 @@ impl Job {
             launch::states(&self.live.folder).map_err(|error| ReviewError::Retry(error, true))?;
         let recoverable_launch = states.iter().any(|state| {
             state.launch.scope == scope
-                && (state.launch.attempt == owner.attempt || state.launch.attempt.is_empty())
+                && (state.launch.attempt == owner_now.attempt || state.launch.attempt.is_empty())
                 && state.recoverable()
         });
         let pending_complete = resumed.as_ref().is_some_and(|item| !item.has_missing());
@@ -1932,7 +2126,7 @@ impl Job {
         } else {
             true
         };
-        self.work(&now, started, again, resumed, record, scope, owner)
+        self.work(&now, started, again, resumed, scope, &owner_now)
             .await
     }
 
@@ -1943,7 +2137,6 @@ impl Job {
         started: Timestamp,
         again_arg: bool,
         resumed: Option<pending::Pending>,
-        record: Option<publication::Record>,
         scope: String,
         owner: &ReviewOwner,
     ) -> Result<Refusal, ReviewError> {
@@ -1978,15 +2171,28 @@ impl Job {
         let retry_error = resumed_had || again_arg;
         self.note(&json!({"event": "start", "at": started, "repository": pr.repository, "number": pr.number, "base": pr.base, "head": pr.head, "checker": checker_runs, "metered": true}))
             .map_err(|error| ReviewError::Retry(error, true))?;
-        let mut record = record.unwrap_or_else(|| {
-            publication::Record::with_attempt(pr, &self.policy, owner.attempt.clone())
-        });
-        record.admitted_orders = owner.admitted_orders.clone();
-        publication::save(&folder, &record, pr, &self.policy)
+        let current_record = self
+            .load_record(pr)
             .map_err(|error| ReviewError::Retry(error, true))?;
-        if let Err(detail) = publication::clear_superseded(&folder, pr, &self.policy) {
-            warn!(detail = %detail, "the supersession record was kept");
+        if current_record
+            .attempt
+            .as_ref()
+            .is_none_or(|attempt| attempt.attempt != owner.attempt)
+        {
+            return Err(ReviewError::Hold(
+                "the review record belongs to another attempt".to_owned(),
+            ));
         }
+        let _ = store::update(&folder, &pr.repository, pr.number, |record| {
+            if record
+                .attempt
+                .as_ref()
+                .is_some_and(|attempt| attempt.attempt == owner.attempt)
+            {
+                record.clear_superseded(pr, &self.policy);
+            }
+            Ok(())
+        });
         let may_mark_reviewing = open
             .mark
             .as_ref()
@@ -1996,10 +2202,10 @@ impl Job {
                 .mark_checked(
                     pr,
                     &owner.attempt,
+                    "being-reviewed",
                     "pending",
                     "Being reviewed",
                     "before the being-reviewed mark",
-                    |_| Ok(()),
                 )
                 .await
             {
@@ -2062,8 +2268,16 @@ impl Job {
         let checkpoint_folder = self.live.folder.clone();
         let checkpoint_scope = scope.clone();
         let checkpoint_attempt = owner.attempt.clone();
+        let checkpoint_repository = pr.repository.clone();
+        let checkpoint_number = pr.number;
         let mut checkpoint = move |state: &pending::Pending| {
-            pending::save(&checkpoint_folder, state)?;
+            store::save_coverage(
+                &checkpoint_folder,
+                &checkpoint_repository,
+                checkpoint_number,
+                &checkpoint_attempt,
+                state,
+            )?;
             let mut agents = vec![state.checker_seat.agent.clone()];
             agents.extend(state.seats.iter().flatten().map(|seat| seat.agent.clone()));
             launch::consume_agents(
@@ -2169,28 +2383,23 @@ impl Job {
             );
             return Ok(refusal);
         }
-        if let Some(last) = &record.last
-            && !record.mark_set
-            && last.post_expected
-            && matches!(
-                record.post_receipt.state,
-                publication::ReceiptState::Attempted | publication::ReceiptState::Accepted
-            )
-            && !after.has_desk_marker(&last.marker)
-            && after.marker_at(&last.marker).is_none()
+        let mut record = self.load_record(pr).map_err(ReviewError::Hold)?;
+        if let Some(reason) = self
+            .reconcile_effects(pr, &mut record)
+            .await
+            .map_err(ReviewError::Hold)?
         {
-            return Err(ReviewError::Hold(format!(
-                "the earlier review post for attempt {} is still pending reconciliation",
-                record.attempt
-            )));
+            return Err(ReviewError::Hold(reason));
         }
-        // After the merge only a blocking problem is worth a comment. A yellow
-        // result always posts, and a proven blocker stays visible while a
-        // missing role is retried independently.
+        let complete = !missing && checker_some && !retry;
         let person = matches!(outcome.mark, Mark::NeedsPerson(_));
         let missed = not_checked(&self.settings, &review, &files);
         let result_key = publication::result_key(outcome, &missed);
-        let marker = forge::scoped_marker(&scope, &record.attempt, &result_key, outcome);
+        let attempt = record
+            .attempt
+            .clone()
+            .ok_or_else(|| ReviewError::Hold("the review attempt disappeared".to_owned()))?;
+        let marker = forge::scoped_marker(&scope, &attempt.attempt, &result_key, outcome);
         let post_text = forge::post_with_marker(outcome, &pr.head, &missed, &marker);
         let allowed = (!retry || matches!(outcome.mark, Mark::ChangesNeeded))
             && (person || after.open || !outcome.blocking.is_empty());
@@ -2198,187 +2407,184 @@ impl Job {
         let already = post_expected && after.has_desk_marker(&marker);
         let (state, text) = verdict(outcome, retry);
         let text: String = text.chars().take(140).collect();
-        record.last = Some(publication::Last {
-            marker,
-            state: state.to_owned(),
-            text: text.clone(),
-            post_expected,
-        });
-        record.mark_set = false;
-        record.post_receipt = publication::Receipt::default();
-        record.status_receipt = publication::Receipt::default();
-        publication::save(&folder, &record, pr, &self.policy)
-            .map_err(|error| ReviewError::Retry(error, true))?;
+        if let Some(publication) = &mut record.publication {
+            if !publication.matches_attempt(&attempt) {
+                return Err(ReviewError::Hold(
+                    "the publication state belongs to another attempt".to_owned(),
+                ));
+            }
+            publication.proof = record
+                .coverage
+                .as_ref()
+                .map_or_else(String::new, |coverage| coverage.proof.clone());
+            publication.last = Some(Last {
+                marker: marker.clone(),
+                state: state.to_owned(),
+                text: text.clone(),
+                post_expected,
+            });
+            publication.mark_set = false;
+            publication.final_result = complete && record.coverage.is_some();
+            publication.post = PostReceipt::default();
+        } else {
+            let mut publication = Publication::new(&attempt);
+            publication.proof = record
+                .coverage
+                .as_ref()
+                .map_or_else(String::new, |coverage| coverage.proof.clone());
+            publication.last = Some(Last {
+                marker: marker.clone(),
+                state: state.to_owned(),
+                text: text.clone(),
+                post_expected,
+            });
+            publication.final_result = complete && record.coverage.is_some();
+            record.publication = Some(publication);
+        }
+        store::save(&folder, &mut record).map_err(|error| ReviewError::Retry(error, true))?;
         if post_expected
             && !already
             && let Some(post_text) = post_text.as_deref()
         {
-            record.post_receipt = publication::Receipt {
-                state: publication::ReceiptState::Attempted,
-                detail: String::new(),
-                ..publication::Receipt::default()
-            };
-            publication::save(&folder, &record, pr, &self.policy)
-                .map_err(|error| ReviewError::Retry(error, true))?;
+            if let Some(publication) = &mut record.publication {
+                publication.post = PostReceipt {
+                    state: ReceiptState::Attempted,
+                    detail: String::new(),
+                };
+            }
+            store::save(&folder, &mut record).map_err(|error| ReviewError::Retry(error, true))?;
             match self.forge.post_once(pr, post_text).await {
                 Ok(forge::PostOutcome::Accepted) => {
-                    record.post_receipt = publication::Receipt {
-                        state: publication::ReceiptState::Accepted,
-                        detail: String::new(),
-                        ..publication::Receipt::default()
-                    };
+                    if let Some(publication) = &mut record.publication {
+                        publication.post = PostReceipt {
+                            state: ReceiptState::Accepted,
+                            detail: String::new(),
+                        };
+                    }
                 }
                 Ok(forge::PostOutcome::Refused(reason)) => {
-                    record.post_receipt = publication::Receipt {
-                        state: publication::ReceiptState::Refused,
-                        detail: reason.clone(),
-                        ..publication::Receipt::default()
-                    };
-                    let _ = publication::save(&folder, &record, pr, &self.policy);
-                    let _ = publication::remove(&folder, pr, &self.policy);
+                    if let Some(publication) = &mut record.publication {
+                        publication.post = PostReceipt {
+                            state: ReceiptState::Refused,
+                            detail: reason.clone(),
+                        };
+                    }
+                    let _ = store::save(&folder, &mut record);
+                    store::archive_record(&folder, &record)
+                        .map_err(|error| ReviewError::Retry(error, true))?;
+                    record.publication = None;
+                    let _ = store::save(&folder, &mut record);
                     return Err(ReviewError::Retry(
                         format!("the review could not be posted: {reason}"),
                         true,
                     ));
                 }
                 Ok(forge::PostOutcome::Uncertain(reason)) => {
-                    record.post_receipt = publication::Receipt {
-                        state: publication::ReceiptState::Attempted,
-                        detail: reason.clone(),
-                        ..publication::Receipt::default()
-                    };
-                    let _ = publication::save(&folder, &record, pr, &self.policy);
+                    if let Some(publication) = &mut record.publication {
+                        publication.post = PostReceipt {
+                            state: ReceiptState::Attempted,
+                            detail: reason.clone(),
+                        };
+                    }
+                    let _ = store::save(&folder, &mut record);
                     return Err(ReviewError::Hold(format!(
                         "the review post is pending reconciliation: {reason}"
                     )));
                 }
                 Err(reason) => {
-                    record.post_receipt = publication::Receipt {
-                        state: publication::ReceiptState::Attempted,
-                        detail: reason.clone(),
-                        ..publication::Receipt::default()
-                    };
-                    let _ = publication::save(&folder, &record, pr, &self.policy);
+                    if let Some(publication) = &mut record.publication {
+                        publication.post = PostReceipt {
+                            state: ReceiptState::Attempted,
+                            detail: reason.clone(),
+                        };
+                    }
+                    let _ = store::save(&folder, &mut record);
                     return Err(ReviewError::Hold(reason));
                 }
             }
-            publication::save(&folder, &record, pr, &self.policy)
-                .map_err(|error| ReviewError::Retry(error, true))?;
+            store::save(&folder, &mut record).map_err(|error| ReviewError::Retry(error, true))?;
         } else if post_expected && already {
-            record.post_receipt = publication::Receipt {
-                state: publication::ReceiptState::Accepted,
-                detail: String::new(),
-                ..publication::Receipt::default()
-            };
-            publication::save(&folder, &record, pr, &self.policy)
-                .map_err(|error| ReviewError::Retry(error, true))?;
+            if let Some(publication) = &mut record.publication {
+                publication.post = PostReceipt {
+                    state: ReceiptState::Accepted,
+                    detail: String::new(),
+                };
+            }
+            store::save(&folder, &mut record).map_err(|error| ReviewError::Retry(error, true))?;
         }
-        let policy = self.policy.clone();
-        let dispatch_head = pr.head.clone();
-        let dispatch_attempt = owner.attempt.clone();
-        let dispatch_url = forge::status_target_url(pr, &dispatch_attempt);
         let dispatch = self
             .mark_checked(
                 pr,
                 &owner.attempt,
+                &marker,
                 state,
                 &text,
                 "before the result mark",
-                |sent| {
-                    record.status_receipt = publication::Receipt {
-                        state: publication::ReceiptState::Attempted,
-                        detail: String::new(),
-                        dispatch: Some(publication::StatusDispatch {
-                            head: dispatch_head.clone(),
-                            state: state.to_owned(),
-                            text: sent.to_owned(),
-                            attempt: dispatch_attempt.clone(),
-                            target_url: dispatch_url.clone(),
-                            at: Timestamp::now(),
-                        }),
-                    };
-                    publication::save(&folder, &record, pr, &policy)
-                },
             )
             .await?;
         match dispatch {
-            MarkDispatch::Accepted => {}
+            MarkDispatch::Accepted => {
+                record = self.load_record(pr).map_err(ReviewError::Hold)?;
+                if complete {
+                    if let Some(coverage) = &record.coverage {
+                        coverage
+                            .pending
+                            .validate(&self.configured, &files)
+                            .map_err(ReviewError::Hold)?;
+                    }
+                    store::finish_result(&folder, &mut record, pr, &self.policy, Timestamp::now())
+                        .map_err(|error| {
+                            ReviewError::Hold(format!(
+                                "the terminal review proof could not be recorded: {error}"
+                            ))
+                        })?;
+                } else {
+                    store::update(&folder, &pr.repository, pr.number, |record| {
+                        let Some(attempt) = record.attempt.clone() else {
+                            return Err("the review attempt disappeared".to_owned());
+                        };
+                        if attempt.attempt != owner.attempt {
+                            return Err("the review attempt changed before publication".to_owned());
+                        }
+                        let Some(publication) = &mut record.publication else {
+                            return Err("the review publication disappeared".to_owned());
+                        };
+                        publication.mark_set = true;
+                        store::consume_orders(record, &attempt.admitted_orders);
+                        if let Some(active) = &mut record.attempt {
+                            active.admitted_orders.clear();
+                            active.at = Timestamp::now();
+                        }
+                        record.clear_superseded(pr, &self.policy);
+                        Ok(())
+                    })
+                    .map_err(|error| ReviewError::Retry(error, true))?;
+                    let mut consumed = Vec::new();
+                    if let Some((checker, _)) = &review.checker {
+                        consumed.push(checker.agent.clone());
+                    }
+                    consumed.extend(
+                        review
+                            .specialist_seats
+                            .iter()
+                            .map(|seat| seat.agent.clone()),
+                    );
+                    launch::consume_agents(
+                        &folder,
+                        &scope,
+                        &owner.attempt,
+                        &consumed,
+                        Timestamp::now(),
+                    )
+                    .map_err(|error| ReviewError::Retry(error, true))?;
+                }
+            }
             MarkDispatch::Stale => return Ok(refusal),
             MarkDispatch::Failed(error) => {
-                record.status_receipt.state = if forge::refused(&error) {
-                    publication::ReceiptState::Refused
-                } else {
-                    publication::ReceiptState::Attempted
-                };
-                record.status_receipt.detail = error.clone();
-                let _ = publication::save(&folder, &record, pr, &self.policy);
                 return Err(ReviewError::Hold(format!(
                     "the result mark could not be written: {error}"
                 )));
             }
-        }
-        record.mark_set = true;
-        record.status_receipt.state = publication::ReceiptState::Accepted;
-        record.status_receipt.detail.clear();
-        let mut evidence_removed = !missing && checker_some;
-        if !missing && checker_some {
-            match pending::remove(&folder, pr, &self.policy, &owner.attempt) {
-                Ok(()) => {}
-                Err(detail) => {
-                    evidence_removed = false;
-                    warn!(detail = %detail, "finished review evidence was kept");
-                }
-            }
-        }
-        let complete = !missing && checker_some && !retry && evidence_removed;
-        if complete {
-            publication::save(&folder, &record, pr, &self.policy)
-                .map_err(|error| ReviewError::Retry(error, true))?;
-        } else if !missing && checker_some && evidence_removed {
-            if let Err(detail) = publication::remove(&folder, pr, &self.policy) {
-                warn!(detail = %detail, "finished publication record was kept");
-            }
-        } else if retry || missing {
-            record.mark_set = true;
-            if let Err(detail) = publication::save(&folder, &record, pr, &self.policy) {
-                warn!(detail = %detail, "the publication record could not be updated");
-            }
-        } else {
-            let _ = publication::remove(&folder, pr, &self.policy);
-        }
-        let mut consumed = Vec::new();
-        if let Some((checker, _)) = &review.checker {
-            consumed.push(checker.agent.clone());
-        }
-        consumed.extend(
-            review
-                .specialist_seats
-                .iter()
-                .map(|seat| seat.agent.clone()),
-        );
-        launch::consume_agents(&folder, &scope, &owner.attempt, &consumed, Timestamp::now())
-            .map_err(|error| ReviewError::Retry(error, true))?;
-        let covered = match self.cover_orders(owner) {
-            Ok(saved) => Some(saved),
-            Err(detail) => {
-                warn!(detail = %detail, "the admitted orders could not be recorded");
-                None
-            }
-        };
-        if complete {
-            if let Err(detail) = publication::remove(&folder, pr, &self.policy) {
-                warn!(detail = %detail, "finished publication record was kept");
-            }
-            if let Err(detail) = publication::clear_superseded(&folder, pr, &self.policy) {
-                warn!(detail = %detail, "the supersession record was kept");
-            }
-            if let Some(saved) = &covered
-                && let Err(detail) = self.release_owner(saved)
-            {
-                warn!(detail = %detail, "the finished review ownership could not be released");
-            }
-        } else if let Err(detail) = publication::clear_superseded(&folder, pr, &self.policy) {
-            warn!(detail = %detail, "the supersession record was kept");
         }
         self.note(&json!({"event": "end", "at": Timestamp::now(), "started": started, "committed": open.committed,
             "repository": pr.repository, "number": pr.number, "base": pr.base, "head": pr.head, "mark": text, "open": after.open,
@@ -2390,7 +2596,8 @@ impl Job {
 
     /// Close the rooms nobody needs any more and delete their copies.
     async fn close_rooms(&self, all: &[Open], active: &[&Open]) -> Result<(), String> {
-        let folder = self.live.folder.join("rooms");
+        let root = self.live.folder.clone();
+        let folder = root.join("rooms");
         let Ok(entries) = fs::read_dir(&folder) else {
             return Ok(());
         };
@@ -2399,7 +2606,30 @@ impl Job {
             .filter(|entry| entry.path().is_dir())
             .filter_map(|entry| entry.file_name().into_string().ok())
             .collect();
-        for name in old_rooms(rooms, all, active) {
+        let mut candidates = old_rooms(rooms, all, active);
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        // A held or recoverable launch still needs its room and workspace.
+        let states = match launch::states(&root) {
+            Ok(states) => states,
+            Err(error) => {
+                warn!(detail = %error, "rooms were kept because the launch journal could not be read");
+                return Ok(());
+            }
+        };
+        candidates.retain(|name| {
+            let expected = folder.join(name);
+            let expected = fs::canonicalize(&expected).unwrap_or(expected);
+            !states.iter().any(|state| {
+                if !state.recoverable() || state.launch.room.is_empty() {
+                    return false;
+                }
+                let room = Path::new(&state.launch.room);
+                fs::canonicalize(room).is_ok_and(|room| room == expected) || room == expected
+            })
+        });
+        for name in candidates {
             let room = folder.join(name);
             // Without this note the room was never shown in Paseo.
             if let Ok(workspace) = fs::read_to_string(workspace_of(&room)) {
@@ -2457,6 +2687,9 @@ mod tests {
                 at: now(),
             }),
             posts: vec![],
+            older_comments: None,
+            older_reviews: None,
+            order_read_error: None,
         }
     }
 
@@ -2692,6 +2925,7 @@ rules: []
 
 #[cfg(test)]
 mod rounds {
+    use crate::ownership;
     use std::collections::BTreeSet;
     use std::fs::OpenOptions;
     use std::io::Read;
@@ -3390,7 +3624,7 @@ mod rounds {
             let gh = dir.join("gh");
             let exe = std::env::current_exe().unwrap();
             let script = format!(
-                "#!/bin/sh\ntmp=\"${{TMPDIR:-/tmp}}/desk-gh-$$\"\nDESK_GH_STATE={} DESK_GH_PATH=\"$2\" DESK_GH_OUT=\"$tmp\" {} --exact live::rounds::gh_stand_in --ignored --nocapture >/dev/null\ncode=$?\ncat \"$tmp\" 2>/dev/null\nrm -f \"$tmp\"\nexit $code\n",
+                "#!/bin/sh\ntmp=\"${{TMPDIR:-/tmp}}/desk-gh-$$\"\nDESK_GH_STATE={} DESK_GH_PATH=\"$2\" DESK_GH_ARGS=\"$*\" DESK_GH_OUT=\"$tmp\" {} --exact live::rounds::gh_stand_in --ignored --nocapture >/dev/null\ncode=$?\ncat \"$tmp\" 2>/dev/null\nrm -f \"$tmp\"\nexit $code\n",
                 shell_quote(&dir.join("gh-state")),
                 shell_quote(&exe)
             );
@@ -3582,8 +3816,8 @@ mod rounds {
             }
         }
 
-        fn pending_files(&self) -> Vec<PathBuf> {
-            let folder = self.dir.join("desk/results");
+        fn record_files(&self) -> Vec<PathBuf> {
+            let folder = self.dir.join("desk/records");
             let Ok(entries) = std::fs::read_dir(folder) else {
                 return Vec::new();
             };
@@ -3593,11 +3827,64 @@ mod rounds {
                 .filter(|path| {
                     path.file_name()
                         .and_then(|name| name.to_str())
-                        .is_some_and(|name| name.starts_with("pending-"))
+                        .is_some_and(|name| name.starts_with("record-") && name.ends_with(".json"))
                 })
                 .collect();
             files.sort();
             files
+        }
+
+        fn record_path(&self, number: u64) -> PathBuf {
+            self.dir.join("desk/records").join(format!(
+                "record-{}-{number}.json",
+                self.repo.replace('/', "__")
+            ))
+        }
+
+        fn record(&self, number: u64) -> Value {
+            serde_json::from_slice(&std::fs::read(self.record_path(number)).unwrap()).unwrap()
+        }
+
+        fn edit_record(&self, number: u64, change: impl FnOnce(&mut Value)) {
+            let path = self.record_path(number);
+            let mut value: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            change(&mut value);
+            std::fs::write(&path, value.to_string()).unwrap();
+        }
+
+        fn history(&self) -> Vec<Value> {
+            let Ok(entries) = std::fs::read_dir(self.dir.join("desk/review-history")) else {
+                return Vec::new();
+            };
+            entries
+                .flatten()
+                .filter_map(|entry| {
+                    serde_json::from_slice::<Value>(&std::fs::read(entry.path()).ok()?).ok()
+                })
+                .collect()
+        }
+
+        fn pending_files(&self) -> Vec<PathBuf> {
+            self.record_files()
+                .into_iter()
+                .filter(|path| {
+                    std::fs::read(path)
+                        .ok()
+                        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                        .is_some_and(|record| record["coverage"].is_object())
+                })
+                .collect()
+        }
+
+        fn pending_value(&self, path: &Path) -> Value {
+            let record: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            record["coverage"]["pending"].clone()
+        }
+
+        fn edit_pending(&self, path: &Path, change: impl FnOnce(&mut Value)) {
+            let mut record: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            change(&mut record["coverage"]["pending"]);
+            std::fs::write(path, record.to_string()).unwrap();
         }
 
         fn sessions_log(&self) -> Vec<Value> {
@@ -4304,13 +4591,7 @@ mod rounds {
         assert_eq!(h.reviews().len(), 4);
         let pending = h.pending_files();
         assert_eq!(pending.len(), 1);
-        assert!(
-            pending[0]
-                .file_name()
-                .unwrap()
-                .to_string_lossy()
-                .contains(&head)
-        );
+        assert_eq!(h.pending_value(&pending[0])["head"], json!(head));
 
         h.age_mark(1, 2);
         h.says(
@@ -4474,14 +4755,13 @@ mod rounds {
             ),
             (2, 2, 2, 2)
         );
-        let pending = h.pending_files();
-        assert_eq!(pending.len(), 1);
+        assert!(h.pending_files().is_empty());
         assert!(
-            pending[0]
-                .file_name()
-                .unwrap()
-                .to_string_lossy()
-                .contains(&old_head)
+            h.history().iter().any(|item| {
+                item["head"] == json!(old_head)
+                    || item["coverage"]["pending"]["head"] == json!(old_head)
+            }),
+            "old unfinished evidence is preserved in history"
         );
     }
 
@@ -4493,7 +4773,9 @@ mod rounds {
         let mut shift = h.shift();
         h.round(&mut shift).await.unwrap();
         assert_eq!(h.reviews().len(), 4);
-        assert_eq!(h.pending_files().len(), 1);
+        let old_pending = h.pending_files();
+        assert_eq!(old_pending.len(), 1);
+        let old_policy = h.pending_value(&old_pending[0])["policy"].clone();
 
         h.age_mark(1, 2);
         h.says(
@@ -4512,7 +4794,13 @@ mod rounds {
         h.round(&mut restarted).await.unwrap();
         assert_eq!(h.mark(1).0, "SUCCESS");
         assert_eq!(h.reviews().len(), 8);
-        assert_eq!(h.pending_files().len(), 1);
+        assert!(h.pending_files().is_empty());
+        assert!(
+            h.history().iter().any(|item| {
+                item["policy"] == old_policy || item["coverage"]["pending"]["policy"] == old_policy
+            }),
+            "old policy evidence is preserved in history"
+        );
     }
 
     #[tokio::test]
@@ -4593,12 +4881,11 @@ mod rounds {
         h.round(&mut shift).await.unwrap();
         let pending = h.pending_files();
         assert_eq!(pending.len(), 1);
-        let mut saved: Value =
-            serde_json::from_str(&std::fs::read_to_string(&pending[0]).unwrap()).unwrap();
+        let mut saved = h.pending_value(&pending[0]);
         // The completed Security seat used company b; a same-company
         // substitution for checker company a is not acceptable evidence.
         saved["seats"][0]["model"]["company"] = json!("a");
-        std::fs::write(&pending[0], saved.to_string()).unwrap();
+        h.edit_pending(&pending[0], |pending| *pending = saved);
         let bad = std::fs::read(&pending[0]).unwrap();
 
         h.age_mark(1, 2);
@@ -4662,8 +4949,7 @@ mod rounds {
         assert!(h.posts(1).is_empty());
         let pending = h.pending_files();
         assert_eq!(pending.len(), 1);
-        let saved: Value =
-            serde_json::from_str(&std::fs::read_to_string(&pending[0]).unwrap()).unwrap();
+        let saved = h.pending_value(&pending[0]);
         let states: Vec<&str> = saved["consultations"]
             .as_array()
             .unwrap()
@@ -5270,7 +5556,11 @@ mod rounds {
         assert_eq!(h.reviews().len(), 3);
         let saved = h.pending_files();
         assert_eq!(saved.len(), 1);
-        std::fs::rename(&saved[0], h.dir.join("removed-checkpoint.json")).unwrap();
+        let proof_files = std::fs::read_dir(h.dir.join("desk/evidence"))
+            .unwrap()
+            .count();
+        assert!(proof_files > 0);
+        h.edit_record(1, |record| record["coverage"] = Value::Null);
         h.age_mark(1, 2);
         h.says(
             "spec-b",
@@ -5289,7 +5579,13 @@ mod rounds {
         assert_eq!(h.reviews().len(), 3);
         assert_ne!(h.mark(1).0, "SUCCESS");
         assert!(h.pending_files().is_empty());
-        assert!(std::fs::read_dir(h.dir.join("desk/review-guards")).is_ok());
+        assert_eq!(
+            std::fs::read_dir(h.dir.join("desk/evidence"))
+                .unwrap()
+                .count(),
+            proof_files,
+            "the immutable proof is retained"
+        );
     }
 
     #[tokio::test]
@@ -5326,12 +5622,11 @@ mod rounds {
         h.round(&mut shift).await.unwrap();
         let pending = h.pending_files();
         assert_eq!(pending.len(), 1);
-        let mut saved: Value =
-            serde_json::from_str(&std::fs::read_to_string(&pending[0]).unwrap()).unwrap();
+        let mut saved = h.pending_value(&pending[0]);
         saved["consultations"][2] = saved["consultations"][0].clone();
         saved["seats"][2] = saved["seats"][0].clone();
         saved["receipts"][2] = saved["receipts"][0].clone();
-        std::fs::write(&pending[0], saved.to_string()).unwrap();
+        h.edit_pending(&pending[0], |pending| *pending = saved);
         let bad = std::fs::read(&pending[0]).unwrap();
         h.age_mark(1, 2);
         h.says(
@@ -5389,18 +5684,12 @@ mod rounds {
         assert_eq!(h.mark(1).0, "PENDING");
         assert_eq!(h.posts(1).len(), 0);
         assert_eq!(h.reviews().len(), 4);
-        let records = h.dir.join("desk/publication");
-        let path = std::fs::read_dir(&records)
-            .unwrap()
-            .next()
-            .unwrap()
-            .unwrap()
-            .path();
-        let mut record: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(record["mark_set"], false);
-        assert_eq!(record["last"]["state"], "error");
-        record["last"]["state"] = json!("success");
-        std::fs::write(&path, record.to_string()).unwrap();
+        let record = h.record(1);
+        assert_eq!(record["publication"]["mark_set"], false);
+        assert_eq!(record["publication"]["last"]["state"], "error");
+        h.edit_record(1, |record| {
+            record["publication"]["last"]["state"] = json!("success");
+        });
         h.edit(|state| state["fail_status"] = json!([]));
 
         h.round(&mut h.shift()).await.unwrap();
@@ -5548,14 +5837,11 @@ mod rounds {
         assert_eq!(h.posts(1).len(), 0);
         assert_eq!(h.reviews().len(), 2);
 
-        let record_path = std::fs::read_dir(h.dir.join("desk/publication"))
+        let record = h.record(1);
+        let marker = record["publication"]["last"]["marker"]
+            .as_str()
             .unwrap()
-            .next()
-            .unwrap()
-            .unwrap()
-            .path();
-        let record: Value = serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
-        let marker = record["last"]["marker"].as_str().unwrap().to_owned();
+            .to_owned();
         let body = format!("delayed post\n\n{marker}\n\n<!-- kontor-pr-desk {head} changes -->");
         h.edit(|state| {
             state["fail_post"] = json!(false);
@@ -5591,15 +5877,12 @@ mod rounds {
         h.round(&mut h.shift()).await.unwrap();
         assert_eq!(h.posts(1).len(), 0);
         assert_eq!(h.reviews().len(), 4);
-        let record_path = std::fs::read_dir(h.dir.join("desk/publication"))
+        let record = h.record(1);
+        let marker = record["publication"]["last"]["marker"]
+            .as_str()
             .unwrap()
-            .next()
-            .unwrap()
-            .unwrap()
-            .path();
-        let record: Value = serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
-        let marker = record["last"]["marker"].as_str().unwrap().to_owned();
-        let head = record["head"].as_str().unwrap().to_owned();
+            .to_owned();
+        let head = record["publication"]["head"].as_str().unwrap().to_owned();
 
         h.says(
             "spec-b",
@@ -5657,13 +5940,12 @@ mod rounds {
         assert_eq!(h.mark(1).0, "PENDING");
         let pending = h.pending_files();
         assert_eq!(pending.len(), 1);
-        let mut saved: Value =
-            serde_json::from_str(&std::fs::read_to_string(&pending[0]).unwrap()).unwrap();
+        let mut saved = h.pending_value(&pending[0]);
         saved["risks"] = json!([]);
         saved["consultations"] = json!([]);
         saved["seats"] = json!([]);
         saved["receipts"] = json!([]);
-        std::fs::write(&pending[0], saved.to_string()).unwrap();
+        h.edit_pending(&pending[0], |pending| *pending = saved);
 
         h.edit(|state| state["fail_status"] = json!([]));
         let reviews = h.reviews().len();
@@ -5682,19 +5964,12 @@ mod rounds {
         let reviews = h.reviews().len();
         assert_eq!(reviews, 3);
         assert_eq!(h.pending_files().len(), 1);
-        let owners = h.dir.join("desk/owners");
-        assert!(
-            std::fs::read_dir(&owners)
-                .unwrap()
-                .flatten()
-                .any(|entry| entry.file_name().to_string_lossy().starts_with("owner-"))
-        );
+        assert!(h.record_path(1).exists());
 
-        std::fs::remove_dir_all(&owners).unwrap();
+        std::fs::remove_file(h.record_path(1)).unwrap();
         h.age_mark(1, 2);
         h.round(&mut h.shift()).await.unwrap();
         assert_eq!(h.reviews().len(), reviews);
-        assert_eq!(h.pending_files().len(), 1);
         assert_ne!(h.mark(1).0, "SUCCESS");
         let held = h.overview()["held"]["name#1"]["reason"]
             .as_str()
@@ -5740,17 +6015,17 @@ mod rounds {
         h.round(&mut shift).await.unwrap();
         assert_eq!(h.reviews().len(), 1);
         assert_eq!(h.mark(1).0, "PENDING");
-        let publication_dir = h.dir.join("desk/publication");
-        let record_path = std::fs::read_dir(&publication_dir)
-            .unwrap()
-            .next()
-            .unwrap()
-            .unwrap()
-            .path();
-        let record: Value = serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
-        assert_eq!(record["mark_set"], json!(false));
-        assert_eq!(record["last"]["state"], json!("error"));
-        assert_eq!(record["status_receipt"]["state"], json!("refused"));
+        let record = h.record(1);
+        assert_eq!(record["publication"]["mark_set"], json!(false));
+        assert_eq!(record["publication"]["last"]["state"], json!("error"));
+        assert_eq!(
+            record["publication"]["statuses"]
+                .as_array()
+                .unwrap()
+                .last()
+                .unwrap()["receipt"],
+            json!("refused")
+        );
 
         h.edit(|state| state["fail_status"] = json!([]));
         h.world()
@@ -5766,12 +6041,8 @@ mod rounds {
             "one fresh checker runs after recovery"
         );
         assert!(h.pending_files().is_empty());
-        assert!(
-            std::fs::read_dir(&publication_dir)
-                .unwrap()
-                .next()
-                .is_none()
-        );
+        assert!(h.record(1)["publication"].is_null());
+        assert!(h.record(1)["last_terminal"].is_object());
     }
 
     #[tokio::test]
@@ -5800,7 +6071,8 @@ mod rounds {
         assert_eq!(h.mark(1).0, "SUCCESS");
         assert_eq!(h.reviews().len(), 2);
         let old_evidence = h.pending_files();
-        assert_eq!(old_evidence.len(), 1, "stale evidence stays in results/");
+        assert_eq!(old_evidence.len(), 1, "stale evidence stays retained");
+        let old_pending = h.pending_value(&old_evidence[0]);
 
         h.world().slow.remove("chk-a");
         let mut third = h.shift();
@@ -5811,7 +6083,15 @@ mod rounds {
             3,
             "the admitted order moved to the new review inputs"
         );
-        assert_eq!(h.pending_files(), old_evidence);
+        assert!(h.pending_files().is_empty());
+        assert!(
+            h.history().iter().any(|item| {
+                item["head"] == old_pending["head"]
+                    && item["body"] == old_pending["body"]
+                    && item["attempt"] == old_pending["attempt"]
+            }),
+            "stale evidence is preserved in history"
+        );
         let mut fourth = h.shift();
         h.round(&mut fourth).await.unwrap();
         assert_eq!(h.reviews().len(), 3, "the covered order does not run again");
@@ -5939,7 +6219,7 @@ mod rounds {
         std::fs::write(&ledger, &interrupted).unwrap();
         let pending_path = h.pending_files()[0].clone();
         let original = std::fs::read_to_string(&pending_path).unwrap();
-        let mut tampered: Value = serde_json::from_str(&original).unwrap();
+        let mut tampered = h.pending_value(&pending_path);
         tampered["receipts"]
             .as_array_mut()
             .unwrap()
@@ -5947,8 +6227,8 @@ mod rounds {
             .find(|receipt| receipt.is_string())
             .unwrap()
             .clone_from(&json!("tampered"));
-        let tampered_bytes = tampered.to_string();
-        std::fs::write(&pending_path, &tampered_bytes).unwrap();
+        h.edit_pending(&pending_path, |pending| *pending = tampered);
+        let tampered_bytes = std::fs::read_to_string(&pending_path).unwrap();
         h.world()
             .agents
             .iter_mut()
@@ -5987,10 +6267,20 @@ mod rounds {
         h.age_mark(1, 2);
         h.round(&mut restarted).await.unwrap();
         assert_eq!(h.reviews().len(), reviews);
+        let saved: Value =
+            serde_json::from_str(&std::fs::read_to_string(&pending_path).unwrap()).unwrap();
+        let original_value: Value = serde_json::from_str(&original).unwrap();
         assert_eq!(
-            std::fs::read_to_string(&pending_path).unwrap(),
-            original,
+            saved["coverage"], original_value["coverage"],
             "unmatched launch identity erased the completed answer"
+        );
+        assert_eq!(
+            saved["attempt"]["attempt"], original_value["attempt"]["attempt"],
+            "the attempt identity is preserved"
+        );
+        assert_eq!(
+            saved["publication"], original_value["publication"],
+            "the publication evidence is preserved"
         );
         assert_eq!(
             launch::state(&folder, &sec_id)
@@ -6046,16 +6336,16 @@ mod rounds {
         }));
         assert!(entries.iter().any(|entry| entry["state"] == "success"));
         let folder = h.dir.join("desk");
-        let record_path = std::fs::read_dir(folder.join("publication"))
+        let record = h.record(1);
+        let last_dispatch = record["publication"]["statuses"]
+            .as_array()
             .unwrap()
-            .next()
+            .last()
             .unwrap()
-            .unwrap()
-            .path();
-        let record: Value = serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
-        assert_eq!(record["status_receipt"]["state"], "attempted");
+            .clone();
+        assert_eq!(last_dispatch["receipt"], "attempted");
         assert!(
-            record["status_receipt"]["dispatch"]["target_url"]
+            last_dispatch["target_url"]
                 .as_str()
                 .is_some_and(|url| url.contains("#kontor-review-attempt-"))
         );
@@ -6127,21 +6417,19 @@ mod rounds {
         h.round(&mut restarted).await.unwrap();
         assert_eq!(h.reviews().len(), 2);
         assert_eq!(h.mark(1), ("SUCCESS".to_owned(), "Passed".to_owned()));
-        let folder = h.dir.join("desk");
-        let record_path = std::fs::read_dir(folder.join("publication"))
+        let record = h.record(1);
+        assert_eq!(record["publication"]["mark_set"], false);
+        let dispatch = record["publication"]["statuses"]
+            .as_array()
             .unwrap()
-            .next()
+            .last()
             .unwrap()
-            .unwrap()
-            .path();
-        let record: Value = serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
-        assert_eq!(record["mark_set"], false);
-        assert_eq!(record["status_receipt"]["state"], "attempted");
-        let dispatch = record["status_receipt"]["dispatch"].clone();
+            .clone();
+        assert_eq!(dispatch["receipt"], "attempted");
         let target_url = dispatch["target_url"].as_str().unwrap().to_owned();
         assert_eq!(dispatch["state"], "success");
         assert_eq!(dispatch["text"], "Passed");
-        assert_eq!(dispatch["attempt"], record["attempt"]);
+        assert_eq!(dispatch["attempt"], record["attempt"]["attempt"]);
         h.edit(|state| state["fail_status_write"] = json!(false));
         h.round(&mut restarted).await.unwrap();
         assert_eq!(h.reviews().len(), 2);
@@ -6187,17 +6475,20 @@ mod rounds {
         });
         h.round(&mut restarted).await.unwrap();
         assert_eq!(h.reviews().len(), 2);
-        let record: Value = serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
-        assert_eq!(record["mark_set"], false);
-        assert_eq!(record["last"]["text"], "Passed");
+        let record = h.record(1);
+        assert_eq!(record["publication"]["mark_set"], false);
+        assert_eq!(record["publication"]["last"]["text"], "Passed");
+        let restored = record["publication"]["statuses"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()
+            .clone();
         assert_eq!(
-            record["status_receipt"]["dispatch"]["text"], "No blocking problem, see the review",
+            restored["text"], "No blocking problem, see the review",
             "the receipt must carry the exact restored text that was dispatched"
         );
-        assert_ne!(
-            record["status_receipt"]["dispatch"]["text"],
-            record["last"]["text"]
-        );
+        assert_ne!(restored["text"], record["publication"]["last"]["text"]);
         h.edit(|state| state["lose_success_ack"] = json!(false));
         for _ in 0..2 {
             h.round(&mut restarted).await.unwrap();
@@ -6291,7 +6582,7 @@ mod rounds {
             .find(|agent| agent.id == id)
             .unwrap()
             .archived = true;
-        std::fs::remove_dir_all(h.dir.join("desk/owners")).unwrap();
+        std::fs::remove_file(h.record_path(1)).unwrap();
         h.order_review(1);
         let mut restarted = h.shift();
         for _ in 0..3 {
@@ -6347,7 +6638,7 @@ mod rounds {
             })
             .collect();
         std::fs::write(&ledger, format!("{}\n", legacy.join("\n"))).unwrap();
-        std::fs::remove_dir_all(h.dir.join("desk/owners")).unwrap();
+        std::fs::remove_file(h.record_path(1)).unwrap();
         h.age_mark(1, 2);
         h.round(&mut h.shift()).await.unwrap();
         assert_eq!(h.reviews().len(), reviews);
@@ -6462,6 +6753,585 @@ mod rounds {
         assert!(h.posts(1)[0].contains("Anybody reads it"));
     }
 
+    #[tokio::test]
+    async fn terminal_proof_survives_cleanup_failure_and_restart_finishes_cleanup() {
+        let h = Harness::new(&Plan { max: 2, ..PLAN });
+        h.pr(1, &[("README", b"ready\n")]);
+        h.order_review(1);
+        // Make the cleanup snapshot fail after the atomic proof revision.
+        let history = h.dir.join("desk/review-history");
+        std::fs::write(&history, "blocked").unwrap();
+        let mut shift = h.shift();
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(h.mark(1).0, "SUCCESS");
+        assert_eq!(h.reviews().len(), 1);
+        let record = h.record(1);
+        assert!(record["pending_final"].is_object(), "{record}");
+        assert!(record["coverage"].is_object(), "{record}");
+        assert_eq!(record["consumed_orders"], json!(["comment-1-0"]));
+        assert_eq!(
+            record["pending_final"]["orders"],
+            json!(["comment-1-0"]),
+            "terminal proof carries consumed orders"
+        );
+
+        std::fs::remove_file(&history).unwrap();
+        let reviews = h.reviews().len();
+        let mut restarted = h.shift();
+        h.round(&mut restarted).await.unwrap();
+        let record = h.record(1);
+        assert!(record["attempt"].is_null(), "{record}");
+        assert!(record["coverage"].is_null(), "{record}");
+        assert!(record["publication"].is_null(), "{record}");
+        assert!(record["pending_final"].is_null(), "{record}");
+        assert!(record["last_terminal"].is_object(), "{record}");
+        assert_eq!(
+            record["last_terminal"]["orders"],
+            json!(["comment-1-0"]),
+            "terminal proof preserves consumed orders"
+        );
+        assert_eq!(record["consumed_orders"], json!(["comment-1-0"]));
+        assert_eq!(h.reviews().len(), reviews, "cleanup repeats no sessions");
+        assert_eq!(h.mark(1).0, "SUCCESS");
+        h.round(&mut restarted).await.unwrap();
+        assert_eq!(h.reviews().len(), reviews);
+        assert!(h.pending_files().is_empty());
+        let states = launch::states(&h.dir.join("desk")).unwrap();
+        assert!(
+            states.iter().all(|state| !state.recoverable()),
+            "terminal cleanup consumes every launch"
+        );
+    }
+
+    #[tokio::test]
+    async fn accepted_terminal_status_before_proof_finishes_without_repeating_sessions() {
+        let h = Harness::new(&Plan { max: 2, ..PLAN });
+        h.pr(1, &[("README", b"ready\n")]);
+        h.order_review(1);
+        h.edit(|state| state["lose_status_ack"] = json!(["Passed"]));
+        let mut shift = h.shift();
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(h.reviews().len(), 1);
+        let record = h.record(1);
+        assert!(record["pending_final"].is_null(), "{record}");
+        assert_eq!(record["consumed_orders"], json!([]));
+        let dispatch = record["publication"]["statuses"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()
+            .clone();
+        assert_eq!(dispatch["receipt"], "attempted");
+        assert_eq!(dispatch["state"], "success");
+        assert_eq!(dispatch["text"], "Passed");
+        assert_eq!(record["publication"]["final_result"], true);
+
+        h.edit(|state| state["lose_status_ack"] = json!([]));
+        h.age_mark(1, 2);
+        let reviews = h.reviews().len();
+        let mut restarted = h.shift();
+        h.round(&mut restarted).await.unwrap();
+        assert_eq!(h.reviews().len(), reviews, "no session is repeated");
+        assert_eq!(h.mark(1).0, "SUCCESS");
+        let record = h.record(1);
+        assert!(record["pending_final"].is_null(), "{record}");
+        assert!(record["last_terminal"].is_object(), "{record}");
+        assert_eq!(
+            record["last_terminal"]["orders"],
+            json!(["comment-1-0"]),
+            "orders are consumed with the terminal proof"
+        );
+        assert!(h.pending_files().is_empty());
+    }
+
+    #[tokio::test]
+    async fn identical_status_writes_in_one_attempt_have_unique_identities_and_block_handoff() {
+        let h = Harness::new(&Plan { max: 2, ..PLAN });
+        let blocker = format!(
+            "{{\"blocking\":[{LEAK_FINDING}],\"questions\":[],\"suggestions\":[],\"answers\":[],\"unread\":[]}}"
+        );
+        h.says("spec-b", "REV SEC", Says::Report(blocker));
+        h.says("spec-b", "REV DB", Says::Lost);
+        h.says("spec-b", "REV API", Says::Lost);
+        h.pr(1, &three_roles());
+        let mut shift = h.shift();
+        h.round(&mut shift).await.unwrap();
+        let first = h.record(1);
+        assert_eq!(h.mark(1).0, "FAILURE");
+        let first_dispatch = first["publication"]["statuses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|dispatch| dispatch["state"] == "failure")
+            .cloned()
+            .unwrap();
+        let text = first_dispatch["text"].as_str().unwrap().to_owned();
+        assert!(text.starts_with("Changes needed"), "{text}");
+
+        h.age_mark(1, 2);
+        h.says(
+            "spec-b",
+            "REV DB",
+            Says::Report(specialist(0, "no_problem")),
+        );
+        h.edit(|state| state["lose_status_ack"] = json!([text.clone()]));
+        h.round(&mut shift).await.unwrap();
+        let second = h.record(1);
+        assert_eq!(
+            second["attempt"]["attempt"], first["attempt"]["attempt"],
+            "both writes belong to one attempt"
+        );
+        let statuses = second["publication"]["statuses"].as_array().unwrap();
+        let same_text: Vec<&Value> = statuses
+            .iter()
+            .filter(|dispatch| dispatch["text"] == json!(text))
+            .collect();
+        assert_eq!(
+            same_text.len(),
+            2,
+            "two identical status texts in one attempt"
+        );
+        assert_ne!(same_text[0]["id"], same_text[1]["id"]);
+        assert_ne!(same_text[0]["target_url"], same_text[1]["target_url"]);
+        assert_eq!(same_text[0]["receipt"], "accepted");
+        assert_eq!(same_text[1]["receipt"], "attempted");
+        let head = second["attempt"]["head"].as_str().unwrap().to_owned();
+        let second_url = same_text[1]["target_url"].as_str().unwrap().to_owned();
+
+        // Hold the second accepted row back to model a delayed landing. The
+        // earlier identical row must not settle this exact dispatch.
+        let mut delayed = Value::Null;
+        h.edit(|state| {
+            let rows = state["statuses_by_head"][head.as_str()]
+                .as_array_mut()
+                .unwrap();
+            let at = rows
+                .iter()
+                .rposition(|row| row["target_url"] == json!(second_url))
+                .unwrap();
+            delayed = rows.remove(at);
+            state["lose_status_ack"] = json!([]);
+        });
+        assert!(delayed.is_object());
+        let reviews = h.reviews().len();
+        h.order_review(1);
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(
+            h.reviews().len(),
+            reviews,
+            "an unresolved older status write blocks handoff"
+        );
+        assert!(h.overview()["held"]["name#1"].is_object());
+        let held = h.record(1);
+        assert_eq!(
+            held["attempt"]["attempt"], first["attempt"]["attempt"],
+            "no successor attempt starts while the older write is pending"
+        );
+        assert_eq!(
+            held["publication"]["statuses"]
+                .as_array()
+                .unwrap()
+                .last()
+                .unwrap()["receipt"],
+            "attempted"
+        );
+
+        h.world().says.insert(
+            ("spec-b".to_owned(), "REV SEC".to_owned()),
+            Says::Report(specialist(0, "no_problem")),
+        );
+        h.world().says.insert(
+            ("spec-b".to_owned(), "REV API".to_owned()),
+            Says::Report(specialist(0, "no_problem")),
+        );
+        h.edit(|state| {
+            state["statuses_by_head"][head.as_str()]
+                .as_array_mut()
+                .unwrap()
+                .push(delayed);
+        });
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(h.mark(1).0, "SUCCESS");
+        let final_record = h.record(1);
+        assert!(final_record["last_terminal"].is_object(), "{final_record}");
+        assert_eq!(final_record["consumed_orders"], json!(["comment-1-0"]));
+        let final_attempt = final_record["last_terminal"]["attempt"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_ne!(
+            final_attempt,
+            first["attempt"]["attempt"].as_str().unwrap(),
+            "the admitted order starts a successor attempt"
+        );
+        assert!(
+            final_record["last_terminal"]["statuses"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|dispatch| {
+                    dispatch["state"] == "success"
+                        && dispatch["target_url"].as_str().is_some_and(|url| {
+                            url.contains(&format!(
+                                "#kontor-review-attempt-{final_attempt}-dispatch-"
+                            ))
+                        })
+                }),
+            "the successor writes its own exact status identity"
+        );
+        assert!(
+            h.reviews().len() > reviews,
+            "the admitted order runs once after exact settlement"
+        );
+    }
+
+    #[tokio::test]
+    async fn status_read_outage_still_finishes_and_checkpoints_missing_consultation() {
+        let h = Harness::new(&Plan { max: 2, ..PLAN });
+        let blocker = format!(
+            "{{\"blocking\":[{LEAK_FINDING}],\"questions\":[],\"suggestions\":[],\"answers\":[],\"unread\":[]}}"
+        );
+        h.says("spec-b", "REV SEC", Says::Report(blocker));
+        h.says("spec-b", "REV DB", Says::Refuse);
+        h.pr(1, &three_roles());
+        h.edit(|state| state["lose_status_ack"] = json!(["Changes needed"]));
+        let mut shift = h.shift();
+        h.round(&mut shift).await.unwrap();
+        let after_first = h.record(1);
+        let first_dispatch = after_first["publication"]["statuses"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()
+            .clone();
+        assert_eq!(first_dispatch["receipt"], "attempted");
+        assert!(h.pending_files().len() == 1);
+
+        h.age_mark(1, 2);
+        h.says(
+            "spec-b",
+            "REV DB",
+            Says::Report(specialist(0, "no_problem")),
+        );
+        h.edit(|state| {
+            state["fail_status_read"] = json!(true);
+            state["lose_status_ack"] = json!([]);
+        });
+        let reviews = h.reviews().len();
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(
+            h.reviews().len(),
+            reviews + 1,
+            "the missing consultation finishes during the status outage"
+        );
+        let record = h.record(1);
+        let pending = record["coverage"]["pending"].clone();
+        assert!(
+            pending["consultations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|consultation| consultation["report"].get("Ok").is_some()),
+            "the completed consultation is checkpointed: {pending}"
+        );
+        assert_eq!(
+            record["publication"]["statuses"]
+                .as_array()
+                .unwrap()
+                .last()
+                .unwrap()["receipt"],
+            "attempted",
+            "the pending publication receipt is preserved"
+        );
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(
+            h.reviews().len(),
+            reviews + 1,
+            "a later poll during the outage starts no work"
+        );
+        assert!(h.overview()["held"]["name#1"].is_object());
+
+        h.edit(|state| state["fail_status_read"] = json!(false));
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(h.mark(1).0, "FAILURE");
+        assert_eq!(h.reviews().len(), reviews + 1, "no work is replayed");
+        assert!(h.pending_files().is_empty());
+        assert!(h.record(1)["last_terminal"].is_object());
+    }
+
+    #[tokio::test]
+    async fn archived_exact_native_answer_recovers_across_journal_error() {
+        let h = Harness::new(&Plan { max: 2, ..PLAN });
+        h.says(
+            "spec-b",
+            "REV SEC",
+            Says::Report(specialist(0, "no_problem")),
+        );
+        h.world().lose_create_ack = vec!["REV SEC".to_owned()];
+        h.world().creation_journal_unavailable = true;
+        h.pr(1, &[("auth.rs", b"let x = 1;\n")]);
+        let mut shift = h.shift();
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(h.reviews().len(), 2);
+        assert_ne!(h.mark(1).0, "SUCCESS");
+        let id = h
+            .world()
+            .agents
+            .iter()
+            .find(|agent| agent.seat == "REV SEC" && !agent.cwd.contains("/probe/"))
+            .unwrap()
+            .id
+            .clone();
+        h.world()
+            .agents
+            .iter_mut()
+            .find(|agent| agent.id == id)
+            .unwrap()
+            .archived = true;
+        h.age_mark(1, 2);
+        let mut restarted = h.shift();
+        h.round(&mut restarted).await.unwrap();
+        assert_eq!(h.mark(1).0, "SUCCESS");
+        assert_eq!(
+            h.reviews().len(),
+            2,
+            "the archived answer is recovered without a fresh session"
+        );
+        assert_eq!(
+            h.reviews()
+                .iter()
+                .filter(|(seat, _)| seat == "REV SEC")
+                .count(),
+            1
+        );
+        assert!(h.pending_files().is_empty());
+        assert_eq!(
+            h.world()
+                .agents
+                .iter()
+                .filter(|agent| agent.id == id)
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_same_input_checkpoint_resumes_without_a_fresh_attempt() {
+        let h = Harness::new(&Plan { max: 2, ..PLAN });
+        h.says("spec-b", "REV DB", Says::Refuse);
+        h.pr(1, &three_roles());
+        let mut shift = h.shift();
+        h.round(&mut shift).await.unwrap();
+        let pending_files = h.pending_files();
+        assert_eq!(pending_files.len(), 1);
+        let old_pending = h.pending_value(&pending_files[0]);
+        let policy = old_pending["policy"].as_str().unwrap().to_owned();
+        let hash = pending::stable_hash(&format!(
+            "{}\u{1f}{}\u{1f}{}",
+            policy,
+            old_pending["title"].as_str().unwrap(),
+            old_pending["body"].as_str().unwrap()
+        ));
+        let legacy_path = h.dir.join("desk/results").join(format!(
+            "pending-{}-1-{}-{}-{:016x}.json",
+            h.repo.replace('/', "__"),
+            old_pending["head"].as_str().unwrap(),
+            old_pending["base"].as_str().unwrap(),
+            hash
+        ));
+        std::fs::create_dir_all(legacy_path.parent().unwrap()).unwrap();
+        let legacy_bytes = serde_json::to_vec(&old_pending).unwrap();
+        std::fs::write(&legacy_path, &legacy_bytes).unwrap();
+        std::fs::remove_file(h.record_path(1)).unwrap();
+        let old_attempt = old_pending["attempt"].as_str().unwrap().to_owned();
+        let reviews = h.reviews().len();
+
+        h.age_mark(1, 2);
+        h.says(
+            "spec-b",
+            "REV DB",
+            Says::Report(specialist(0, "no_problem")),
+        );
+        let mut restarted = h.shift();
+        h.round(&mut restarted).await.unwrap();
+        assert_eq!(h.mark(1).0, "SUCCESS");
+        assert_eq!(
+            h.reviews().len(),
+            reviews + 1,
+            "only the missing consultation runs"
+        );
+        assert_eq!(std::fs::read(&legacy_path).unwrap(), legacy_bytes);
+        let record = h.record(1);
+        assert_eq!(
+            record["last_terminal"]["attempt"], old_attempt,
+            "the same attempt resumed instead of starting a fresh one"
+        );
+    }
+
+    #[tokio::test]
+    async fn held_launch_room_is_retained_across_merge_and_cleanup() {
+        let h = Harness::new(&Plan { max: 2, ..PLAN });
+        h.world().creation_journal_unavailable = true;
+        h.world().lose_create_ack = vec!["REV SEC".to_owned()];
+        h.pr(1, &[("auth.rs", b"let x = 1;\n")]);
+        let mut shift = h.shift();
+        h.round(&mut shift).await.unwrap();
+        let rooms = h.dir.join("desk/rooms");
+        let before: Vec<PathBuf> = std::fs::read_dir(&rooms)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.is_dir())
+            .collect();
+        assert!(!before.is_empty());
+        h.edit(|state| state["prs"][0]["state"] = json!("MERGED"));
+        h.round(&mut shift).await.unwrap();
+        for room in &before {
+            assert!(
+                room.exists(),
+                "a held launch still needs its room {}",
+                room.display()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn order_hidden_behind_ten_newer_comments_runs_after_terminal_mark() {
+        let h = Harness::new(&Plan { max: 2, ..PLAN });
+        h.world().slow.insert("chk-a".to_owned(), 100);
+        h.pr(1, &[("README", b"old\n")]);
+        let mut shift = h.shift();
+        h.start(&mut shift).await.unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while h.reviews().is_empty() {
+            assert!(std::time::Instant::now() < deadline, "review did not start");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        h.order_review(1);
+        let at = Timestamp::now();
+        h.edit(|state| {
+            let comments = state["prs"][0]["comments"].as_array_mut().unwrap();
+            for index in 1..=10i64 {
+                comments.push(json!({
+                    "body": format!("ordinary comment {index}"),
+                    "createdAt": (at + index.seconds()).to_string(),
+                    "authorAssociation": "MEMBER",
+                    "viewerDidAuthor": false,
+                    "author": {"login": "someone"},
+                }));
+            }
+        });
+        Harness::drain(&mut shift).await;
+        assert_eq!(h.mark(1).0, "SUCCESS");
+        assert_eq!(h.reviews().len(), 1);
+        h.world().slow.remove("chk-a");
+        let mut restarted = h.shift();
+        h.round(&mut restarted).await.unwrap();
+        assert_eq!(
+            h.reviews().len(),
+            2,
+            "the older explicit order was discovered before admission"
+        );
+        assert_eq!(h.mark(1).0, "SUCCESS");
+        let pr = room::PullRequest {
+            repository: h.repo.clone(),
+            number: 1,
+            title: "A change".to_owned(),
+            body: "B".to_owned(),
+            base: h.base.clone(),
+            head: h.record(1)["last_terminal"]["head"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        };
+        assert!(
+            publication::load_orders(&h.dir.join("desk"), &pr)
+                .unwrap()
+                .unwrap()
+                .consumed
+                .contains(&"comment-1-0".to_owned())
+        );
+        h.round(&mut restarted).await.unwrap();
+        assert_eq!(h.reviews().len(), 2, "the covered order does not run again");
+    }
+
+    #[tokio::test]
+    async fn exact_status_on_a_later_page_releases_old_head_and_unrelated_pr() {
+        let h = Harness::new(&Plan { max: 2, ..PLAN });
+        let settings = h.dir.join("settings.yml");
+        let text = std::fs::read_to_string(&settings).unwrap();
+        std::fs::write(&settings, text.replace("at_once: 2", "at_once: 1")).unwrap();
+        let old_head = h.pr(1, &[("README", b"old\n")]);
+        h.edit(|state| state["lose_success_ack"] = json!(true));
+        h.round(&mut h.shift()).await.unwrap();
+        assert_eq!(h.reviews().len(), 1);
+        let record = h.record(1);
+        let dispatch = record["publication"]["statuses"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()
+            .clone();
+        assert_eq!(dispatch["receipt"], "attempted");
+        let exact_url = dispatch["target_url"].as_str().unwrap().to_owned();
+        h.edit(|state| {
+            let rows = state["statuses_by_head"][old_head.as_str()]
+                .as_array()
+                .unwrap()
+                .clone();
+            let exact = rows
+                .iter()
+                .find(|row| row["target_url"] == json!(exact_url))
+                .cloned()
+                .unwrap();
+            let now = Timestamp::now();
+            let mut newer: Vec<Value> = (0..30i64)
+                .map(|index| {
+                    json!({
+                        "state": "success",
+                        "description": "Passed",
+                        "context": format!("another-check-{index}"),
+                        "createdAt": (now + index.seconds()).to_string(),
+                    })
+                })
+                .collect();
+            newer.push(exact);
+            state["statuses_by_head"][old_head.as_str()] = json!(newer);
+            state["lose_success_ack"] = json!(false);
+        });
+        let new_head = h.commit(1, &[("README", b"new\n")]);
+        h.edit(|state| {
+            let pr = state["prs"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|pr| pr["number"] == 1)
+                .unwrap();
+            pr["head"] = json!(new_head);
+            pr["committed"] = json!(Timestamp::now().to_string());
+            pr["status"] = Value::Null;
+        });
+        h.order_review(1);
+        h.pr(2, &[("lib.rs", b"pub fn unrelated() {}\n")]);
+        let mut restarted = h.shift();
+        for _ in 0..3 {
+            h.round(&mut restarted).await.unwrap();
+            if h.mark(1).0 == "SUCCESS" && h.mark(2).0 == "SUCCESS" {
+                break;
+            }
+        }
+        assert_eq!(h.mark(2).0, "SUCCESS", "unrelated PR proceeds");
+        assert_eq!(
+            h.mark(1).0,
+            "SUCCESS",
+            "the old-head status settles on page two"
+        );
+        assert_eq!(h.reviews().len(), 3, "the new head runs once");
+        h.round(&mut restarted).await.unwrap();
+        assert_eq!(h.reviews().len(), 3);
+    }
+
     #[test]
     #[ignore = "stand-in for the gh command in round tests"]
     fn gh_stand_in() {
@@ -6472,6 +7342,7 @@ mod rounds {
         ) else {
             return;
         };
+        let args = std::env::var("DESK_GH_ARGS").unwrap_or_default();
         let code = {
             let state_dir = Path::new(&state);
             let _guard = GhLock::take(state_dir);
@@ -6481,7 +7352,7 @@ mod rounds {
             let state_file = state_dir.join("state.json");
             let mut current: Value =
                 serde_json::from_str(&std::fs::read_to_string(&state_file).unwrap()).unwrap();
-            match gh_answer(&path, &body, &mut current) {
+            match gh_answer(&path, &body, &mut current, &args) {
                 Ok(answer) => {
                     std::fs::write(&state_file, current.to_string()).unwrap();
                     std::fs::write(&out, answer.to_string()).unwrap();
@@ -6521,12 +7392,12 @@ mod rounds {
         }
     }
 
-    fn with_ids(items: Option<&Value>, prefix: &str, number: &Value) -> Value {
+    fn with_ids(items: Option<&Value>, prefix: &str, number: &Value) -> Vec<Value> {
         let Some(items) = items.and_then(Value::as_array) else {
-            return json!([]);
+            return Vec::new();
         };
         let number = number.as_u64().unwrap_or(0);
-        let out: Vec<Value> = items
+        items
             .iter()
             .enumerate()
             .map(|(index, item)| {
@@ -6540,12 +7411,27 @@ mod rounds {
                 }
                 item
             })
-            .collect();
-        Value::Array(out)
+            .collect()
     }
 
-    fn gh_node(pr: &Value) -> Value {
+    fn post_page(all: Vec<Value>, prefix: &str, number: u64, talk: usize) -> (Vec<Value>, Value) {
+        let start = all.len().saturating_sub(talk);
+        let nodes = all[start..].to_vec();
+        let has_previous = start > 0;
+        let start_cursor = has_previous.then(|| format!("cursor-{prefix}-{number}-{start}"));
+        (
+            nodes,
+            json!({"hasPreviousPage": has_previous, "startCursor": start_cursor}),
+        )
+    }
+
+    fn gh_node(pr: &Value, talk: usize) -> Value {
         let status = pr.get("status").filter(|status| !status.is_null());
+        let number = pr["number"].as_u64().unwrap_or(0);
+        let comments = with_ids(pr.get("comments"), "comment", &pr["number"]);
+        let reviews = with_ids(pr.get("reviews"), "review", &pr["number"]);
+        let (comment_nodes, comment_page) = post_page(comments, "comments", number, talk);
+        let (review_nodes, review_page) = post_page(reviews, "reviews", number, talk);
         json!({
             "number": pr["number"], "title": pr["title"],
             "body": pr.get("body").and_then(Value::as_str).unwrap_or("B"),
@@ -6558,21 +7444,22 @@ mod rounds {
                 "committedDate": pr["committed"],
                 "status": status.map(|status| json!({"context": status})),
             }}]},
-            "comments": {"nodes": with_ids(pr.get("comments"), "comment", &pr["number"])},
-            "reviews": {"nodes": with_ids(pr.get("reviews"), "review", &pr["number"])},
+            "comments": {"pageInfo": comment_page, "nodes": comment_nodes},
+            "reviews": {"pageInfo": review_page, "nodes": review_nodes},
         })
     }
 
-    fn gh_answer(path: &str, body: &Value, state: &mut Value) -> Result<Value, String> {
+    fn gh_answer(path: &str, body: &Value, state: &mut Value, args: &str) -> Result<Value, String> {
         if path == "graphql" {
             let query = body["query"].as_str().unwrap_or_default();
             if query.contains("search(") {
+                let talk = body["variables"]["talk"].as_u64().unwrap_or(10) as usize;
                 let nodes: Vec<Value> = state["prs"]
                     .as_array()
                     .unwrap()
                     .iter()
                     .filter(|pr| pr["state"] == "OPEN" && !pr["draft"].as_bool().unwrap_or(false))
-                    .map(gh_node)
+                    .map(|pr| gh_node(pr, talk))
                     .collect();
                 let mut data = json!({"search": {
                     "issueCount": nodes.len(),
@@ -6603,8 +7490,37 @@ mod rounds {
                 .as_array()
                 .unwrap()
                 .iter()
-                .find(|pr| pr["repo"] == repo.as_str() && pr["number"].as_u64() == number)
-                .map(gh_node);
+                .find(|pr| pr["repo"] == repo.as_str() && pr["number"].as_u64() == number);
+            for (kind, prefix) in [("comments", "comment"), ("reviews", "review")] {
+                let marker = format!("{kind}(last:$talk,before:$before)");
+                if query.contains(&marker) {
+                    let Some(pr) = found else {
+                        return Ok(json!({"data": {"repository": {"pullRequest": null}}}));
+                    };
+                    let number = pr["number"].as_u64().unwrap_or(0);
+                    let talk = body["variables"]["talk"].as_u64().unwrap_or(100) as usize;
+                    let all = with_ids(pr.get(kind), prefix, &pr["number"]);
+                    let before = body["variables"]["before"].as_str().unwrap_or_default();
+                    let cursor_prefix = format!("cursor-{kind}-{number}-");
+                    let end = before
+                        .strip_prefix(&cursor_prefix)
+                        .and_then(|rest| rest.parse::<usize>().ok())
+                        .unwrap_or(all.len())
+                        .min(all.len());
+                    let start = end.saturating_sub(talk);
+                    let nodes = all[start..end].to_vec();
+                    let has_previous = start > 0;
+                    let start_cursor = format!("cursor-{kind}-{number}-{start}");
+                    return Ok(json!({"data": {"repository": {"pullRequest": {
+                        kind: {
+                            "pageInfo": {"hasPreviousPage": has_previous, "startCursor": start_cursor},
+                            "nodes": nodes,
+                        }
+                    }}}}));
+                }
+            }
+            let talk = body["variables"]["talk"].as_u64().unwrap_or(100) as usize;
+            let found = found.map(|pr| gh_node(pr, talk));
             return Ok(json!({"data": {"repository": {"pullRequest": found}}}));
         }
         if path.contains("/statuses/") {
@@ -6646,8 +7562,18 @@ mod rounds {
                 .unwrap_or_default();
             entries.push(status);
             history[head] = Value::Array(entries);
-            if state.get("lose_success_ack").and_then(Value::as_bool) == Some(true)
-                && state_word == "SUCCESS"
+            let lose_listed_ack = state
+                .get("lose_status_ack")
+                .and_then(Value::as_array)
+                .is_some_and(|prefixes| {
+                    prefixes
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .any(|prefix| text.starts_with(prefix))
+                });
+            if lose_listed_ack
+                || (state.get("lose_success_ack").and_then(Value::as_bool) == Some(true)
+                    && state_word == "SUCCESS")
             {
                 return Err("Bad Gateway (HTTP 502)".to_owned());
             }
@@ -6672,15 +7598,25 @@ mod rounds {
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default();
-            return Ok(if suffix == "statuses" {
-                Value::Array(entries)
-            } else {
-                let state_word = entries
-                    .last()
-                    .and_then(|entry| entry["state"].as_str())
-                    .unwrap_or("pending");
-                json!({"sha": commit, "state": state_word, "statuses": entries})
-            });
+            if suffix == "statuses" {
+                if args.contains("--paginate") && args.contains("--slurp") {
+                    let size = state
+                        .get("status_page_size")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(30) as usize;
+                    let pages: Vec<Value> = entries
+                        .chunks(size.max(1))
+                        .map(|page| Value::Array(page.to_vec()))
+                        .collect();
+                    return Ok(Value::Array(pages));
+                }
+                return Ok(Value::Array(entries));
+            }
+            let state_word = entries
+                .last()
+                .and_then(|entry| entry["state"].as_str())
+                .unwrap_or("pending");
+            return Ok(json!({"sha": commit, "state": state_word, "statuses": entries}));
         }
         if path.ends_with("/reviews") {
             if state.get("fail_post").and_then(Value::as_bool) == Some(true) {

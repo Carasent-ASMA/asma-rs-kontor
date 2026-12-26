@@ -1163,27 +1163,42 @@ are not dead-ended by that limit while the rolling session budget allows them.
 required specialist, including the role asked about a grave data-loss question,
 runs in deterministic batches of at most that many sessions at once. When a
 specialist cannot answer, the unfinished review keeps its completed
-consultations under `<folder>/results/pending-*.json`, keyed by repository,
-pull request, base, head, pull request text and review settings, with a
-separate durable record under `<folder>/review-guards`. A checkpoint whose
-durable record remains after the checkpoint is missing is held with no replay;
-unreadable, invalid or inconsistent evidence is never treated as absent or
-overwritten. Each completed consultation carries a receipt binding its report
-and session to that exact role and questions, and resume validation requires
-unique native session IDs and an independent configured model company.
+consultations in one authoritative, versioned and atomically updated record per
+pull request under `<folder>/records/record-<repository>-<number>.json`, keyed
+by repository, pull request, base, head, pull request text and review settings.
+An immutable content-addressed proof under `<folder>/evidence` retains the
+checker report and exact required consultation set outside the mutable
+checkpoint, so editing a checkpoint cannot drop a required consultation or
+question. Unreadable, invalid, missing or inconsistent evidence is held with no
+replay and is never treated as absent or overwritten. Each completed
+consultation carries a receipt binding its report and session to that exact
+role and questions, and resume validation requires unique native session IDs
+and an independent configured model company. A changed input or policy keeps
+the previous record and checkpoint under `<folder>/review-history` before a
+successor attempt starts. Unambiguous split checkpoint, guard, ownership,
+publication and order files from older desk versions are imported
+conservatively into that record without deleting or overwriting the legacy
+files; ambiguous or incomplete legacy evidence holds the pull request.
 After a quota pause, a failed seat, an uncertain launch, or a restart, a later
 attempt reconciles the durable launch identity in `<folder>/launches.jsonl`
 before trying again, recovers any report the original session produced, and
-runs only the missing consultations. A valid unfinished checkpoint is admitted
-even when no paired checker is currently usable: the saved checker report is
-validated against the configured settings, and only currently available
-independent specialist routes are launched for missing roles. A failed
-`Being reviewed` or result status write does not block consultation recovery;
-publication is retried separately and retains a confirmed blocker. Once a
-report is durably checkpointed its launch is consumed, so a later explicit
-`/desk review` starts fresh sessions instead of replaying old answers. It does
-not repeat completed ones, drop their confirmed blockers or turn incomplete
-coverage green, and it never reuses evidence after those inputs change.
+runs only the missing consultations. An unavailable creation journal still
+reconciles an exact reserved native session with matching terminal proof,
+including a recoverable answer from an archived session; unknowns hold only
+that pull request while unrelated pull requests continue. A valid unfinished
+checkpoint is admitted even when no paired checker is currently usable: the
+saved checker report is validated against the configured settings, and only
+currently available independent specialist routes are launched for missing
+roles. A failed `Being reviewed` or result status write, or a status readback
+outage, does not block same-attempt consultation recovery and checkpointing;
+publication alone remains held until its exact receipt settles and retains a
+confirmed blocker. Once a report is durably checkpointed its launch is consumed,
+so a later explicit `/desk review` starts fresh sessions instead of replaying
+old answers. It does not repeat completed ones, drop their confirmed blockers
+or turn incomplete coverage green, and it never reuses evidence after those
+inputs change. Terminal proof, retained coverage and consumed orders are
+persisted together in one atomic record revision before cleanup; a restart
+finishes cleanup from that proof without repeating sessions or orders.
 
 Every native Paseo launch is charged atomically before it can spend, across
 jobs and every model fallback, including launches later discarded. The clock is
@@ -1197,8 +1212,12 @@ recorded as such and releases its charge. On a connection that advertises the
 Paseo creation lifecycle, a review launch uses the keyed create with the
 durable launch identity as `idempotencyKey` and `agentId`, reconciles an
 unconfirmed result through the creation journal and exact agent, workspace,
-route, posture and first-turn readback, and never resends the create. Older
-connections remain lookup-only. A launch or cleanup keeps its charge and slot
+route, posture and first-turn readback, and never resends the create. The
+shared client hello advertises the timeline notification, plugin row and
+provider-switch capabilities needed by installed Paseo servers for complete
+projected proof reads; session, epoch and page-sequence continuity remain
+checked and any filtered or missing sequence hole is held. Older connections
+remain lookup-only. A launch or cleanup keeps its charge and slot
 until exact terminal or settled evidence; a zero CLI stop exit is not enough
 because Paseo may treat a stop before `running` as a successful no-op, and an
 unverified identity is never cancelled.
@@ -1214,26 +1233,38 @@ a verified supersession marker admits the current policy scope even when an
 older terminal mark would otherwise suppress it. A changed title, body, base
 or head is rechecked immediately before posting, marking and restoring a lost
 mark, aborting the stale result instead of marking the current commit. Posts
-and marks have separate receipts, and admitted `/desk review` orders are
-recorded by GitHub id in `<folder>/orders`, independent of status timestamps.
+and marks have separate receipts in the durable record, and admitted
+`/desk review` orders are recorded by GitHub id there, independent of status
+timestamps. Every GitHub status write has its own durable intent and exact
+dispatch identity in its attempt-and-dispatch target URL before the request is
+sent; settlement reads the original commit's full paginated status list and
+requires context, state, exact sent text and that unique URL. An empty page, a
+timestamp or an identical status from an earlier dispatch never settles a
+write, and an unresolved write blocks a successor attempt or newer result mark.
 A post and readback carry an exact scope/attempt/result hidden marker, so a
 restart restores only the accepted post's mark when the saved state and text
 still match its guarded retained coverage; inconsistent or missing coverage
 holds instead of restoring green. An ambiguous post stays pending until its
 exact authored marker is found or GitHub clearly refused it, without resending;
 a newer explicit order survives restoring an older mark and runs once.
+Explicit orders are read from the complete paginated discussion before
+admission, so an older order cannot hide behind ten newer comments or a
+terminal mark, and a discussion read failure holds only that pull request.
 
-A pull request has at most one active review attempt. Its ownership, exact
-inputs and policy are stored under `<folder>/owners`, and a successor attempt
-starts only after the earlier attempt's launches and pending publication
-effects are proved retired. The replacement is one expected-attempt swap that
-carries unconsumed admitted `/desk review` orders across the change, including
-when the pull request text or base changes. If the ownership record is missing
-while recoverable launch ledger entries for that pull request remain, including
-legacy entries without an attempt identity, the desk holds the pull request
-instead of starting another attempt. A held pull request keeps its obligations
-and is reported as held in `state.json`, but it does not occupy an `at_once`
-review slot, so other pull requests continue to be processed.
+A pull request has at most one active review attempt, stored in its single
+durable record together with its exact inputs and policy. A successor attempt
+starts only after the earlier attempt's launches and pending publication effects
+are proved retired. The replacement carries unconsumed admitted `/desk review`
+orders across the change, including when the pull request text or base changes.
+If the record is missing while recoverable launch ledger entries for that pull
+request remain, including legacy entries without an attempt identity, the desk
+holds that pull request instead of starting another attempt. A mutually
+consistent legacy owner or checkpoint is imported and resumed as the same
+attempt. A held pull request keeps its obligations and is reported as held in
+`state.json`, but it does not occupy an `at_once` review slot, so other pull
+requests continue to be processed. Rooms referenced by a held recoverable launch
+are retained until that launch is proved settled; only old unreferenced rooms
+are archived and removed.
 
 Remaining limits are narrower. `max_specialists` is a per-pull-request
 concurrency ceiling that counts unresolved specialist sessions from both the

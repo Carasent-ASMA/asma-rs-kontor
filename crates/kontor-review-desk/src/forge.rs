@@ -3,6 +3,7 @@
 //! GitHub holds the desk's memory: the mark on a commit says what was decided,
 //! and the desk's own post says why. Nothing else is needed after a restart.
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -34,8 +35,10 @@ const MOST_TALK: usize = 30_000;
 
 const FIELDS: &str = r#"number title body state isDraft baseRefOid headRefOid author{__typename}
  commits(last:1){nodes{commit{committedDate status{context(name:"kontor-pr-desk"){state description createdAt}}}}}
- comments(last:$talk){nodes{id body createdAt authorAssociation viewerDidAuthor author{login}}}
- reviews(last:$talk){nodes{id body createdAt authorAssociation viewerDidAuthor author{login}}}"#;
+ comments(last:$talk){pageInfo{hasPreviousPage startCursor} nodes{id body createdAt authorAssociation viewerDidAuthor author{login}}}
+ reviews(last:$talk){pageInfo{hasPreviousPage startCursor} nodes{id body createdAt authorAssociation viewerDidAuthor author{login}}}"#;
+
+const POST_NODE: &str = "id body createdAt authorAssociation viewerDidAuthor author{login}";
 
 /// One comment or review with text.
 #[derive(Debug, Clone)]
@@ -98,6 +101,51 @@ pub struct Open {
     pub mark: Option<Marked>,
     /// Comments and reviews, oldest first.
     pub posts: Vec<Post>,
+    /// Older-comment cursor when GitHub returned only the newest page.
+    pub(crate) older_comments: Option<String>,
+    /// Older-review cursor when GitHub returned only the newest page.
+    pub(crate) older_reviews: Option<String>,
+    /// Why the complete discussion could not be read before admission.
+    pub order_read_error: Option<String>,
+}
+
+fn read_post_nodes(nodes: &Value) -> Option<Vec<Post>> {
+    let list = nodes.as_array()?;
+    let mut posts = Vec::new();
+    for post in list {
+        let by = post["author"]["login"].as_str().unwrap_or("").to_owned();
+        let at = post["createdAt"].as_str()?.parse::<Timestamp>().ok()?;
+        let body = post["body"].as_str().unwrap_or("").to_owned();
+        let raw_id = post["id"].as_str().unwrap_or("").to_owned();
+        let id = if raw_id.is_empty() {
+            format!(
+                "legacy:{by}:{at}:{:016x}",
+                crate::pending::stable_hash(&body)
+            )
+        } else {
+            raw_id
+        };
+        posts.push(Post {
+            id,
+            by,
+            at,
+            body,
+            member: matches!(
+                post["authorAssociation"].as_str(),
+                Some("OWNER" | "MEMBER" | "COLLABORATOR")
+            ),
+            own: post["viewerDidAuthor"] == true,
+        });
+    }
+    Some(posts)
+}
+
+fn older_cursor(node: &Value, kind: &str) -> Option<String> {
+    let page = &node[kind]["pageInfo"];
+    if page["hasPreviousPage"] != true {
+        return None;
+    }
+    Some(page["startCursor"].as_str().unwrap_or_default().to_owned())
 }
 
 impl Open {
@@ -110,31 +158,7 @@ impl Open {
             .filter(|mark| !mark.is_null());
         let mut posts = Vec::new();
         for list in ["/comments/nodes", "/reviews/nodes"] {
-            for post in node.pointer(list)?.as_array()? {
-                let by = text(&post["author"]["login"]);
-                let at = time(&post["createdAt"])?;
-                let body = text(&post["body"]);
-                let id = text(&post["id"]);
-                let id = if id.is_empty() {
-                    format!(
-                        "legacy:{by}:{at}:{:016x}",
-                        crate::pending::stable_hash(&body)
-                    )
-                } else {
-                    id
-                };
-                posts.push(Post {
-                    id,
-                    by,
-                    at,
-                    body,
-                    member: matches!(
-                        post["authorAssociation"].as_str(),
-                        Some("OWNER" | "MEMBER" | "COLLABORATOR")
-                    ),
-                    own: post["viewerDidAuthor"] == true,
-                });
-            }
+            posts.extend(read_post_nodes(node.pointer(list)?)?);
         }
         posts.retain(|post| !post.body.trim().is_empty());
         posts.sort_by_key(|post| post.at);
@@ -159,6 +183,9 @@ impl Open {
                 None => None,
             },
             posts,
+            older_comments: older_cursor(node, "comments"),
+            older_reviews: older_cursor(node, "reviews"),
+            order_read_error: None,
         })
     }
 
@@ -318,6 +345,15 @@ pub(crate) fn status_target_url(pr: &PullRequest, attempt: &str) -> String {
     )
 }
 
+/// Unique target URL for one exact GitHub status write, including two writes
+/// with identical text in one attempt.
+pub(crate) fn status_target_url_for(pr: &PullRequest, attempt: &str, dispatch_id: &str) -> String {
+    format!(
+        "https://github.com/{}/pull/{}#kontor-review-attempt-{attempt}-dispatch-{dispatch_id}",
+        pr.repository, pr.number
+    )
+}
+
 fn split(repository: &str) -> Result<(&str, &str), String> {
     repository
         .split_once('/')
@@ -329,8 +365,9 @@ impl Forge {
         self.api_method(path, body, None).await
     }
 
-    async fn api_get(&self, path: &str, body: &Value) -> Result<Value, String> {
-        self.api_method(path, body, Some("GET")).await
+    async fn api_get_paginated(&self, path: &str, body: &Value) -> Result<Value, String> {
+        self.api_method_flags(path, body, Some("GET"), &["--paginate", "--slurp"])
+            .await
     }
 
     async fn api_method(
@@ -339,12 +376,23 @@ impl Forge {
         body: &Value,
         method: Option<&str>,
     ) -> Result<Value, String> {
+        self.api_method_flags(path, body, method, &[]).await
+    }
+
+    async fn api_method_flags(
+        &self,
+        path: &str,
+        body: &Value,
+        method: Option<&str>,
+        flags: &[&str],
+    ) -> Result<Value, String> {
         let work = async {
             let mut command = tokio::process::Command::new(&self.gh);
             command.args(["api", path]);
             if let Some(method) = method {
                 command.args(["--method", method]);
             }
+            command.args(flags);
             let mut child = command
                 .args(["--input", "-"])
                 .stdin(Stdio::piped())
@@ -449,6 +497,16 @@ impl Forge {
             let (Some(page), Some(count)) = (page, search["issueCount"].as_u64()) else {
                 return Err("GitHub's list is not the one the desk asked for".to_owned());
             };
+            let mut page = page;
+            // A search node carries only the newest comments and reviews. Read
+            // every older page for a pull request whose discussion continues,
+            // so an explicit order can never hide behind newer comments.
+            for open in &mut page {
+                let repository = open.pr.repository.clone();
+                if let Err(reason) = self.complete_posts(&repository, open).await {
+                    open.order_read_error = Some(reason);
+                }
+            }
             // A change between two pages can show one twice and hide another.
             let before = all.len();
             for open in page {
@@ -478,8 +536,88 @@ impl Forge {
         let answer = self
             .insist("graphql", &Self::query(repository, 100, &what)?)
             .await?;
-        Open::read(repository, &answer["data"]["repository"]["pullRequest"])
-            .ok_or_else(|| format!("GitHub's answer for {repository} is incomplete"))
+        let node = &answer["data"]["repository"]["pullRequest"];
+        let mut open = Open::read(repository, node)
+            .ok_or_else(|| format!("GitHub's answer for {repository} is incomplete"))?;
+        self.complete_posts(repository, &mut open).await?;
+        Ok(open)
+    }
+
+    async fn complete_posts(&self, repository: &str, open: &mut Open) -> Result<(), String> {
+        let number_value = open.pr.number;
+        if let Some(cursor) = open.older_comments.take() {
+            self.read_older_posts(
+                repository,
+                number_value,
+                "comments",
+                true,
+                Some(cursor),
+                &mut open.posts,
+            )
+            .await?;
+        }
+        if let Some(cursor) = open.older_reviews.take() {
+            self.read_older_posts(
+                repository,
+                number_value,
+                "reviews",
+                true,
+                Some(cursor),
+                &mut open.posts,
+            )
+            .await?;
+        }
+        let mut seen = BTreeSet::new();
+        open.posts.retain(|post| seen.insert(post.id.clone()));
+        open.posts.retain(|post| !post.body.trim().is_empty());
+        open.posts.sort_by_key(|post| post.at);
+        Ok(())
+    }
+
+    async fn read_older_posts(
+        &self,
+        repository: &str,
+        number: u64,
+        kind: &str,
+        mut has_previous: bool,
+        mut cursor: Option<String>,
+        posts: &mut Vec<Post>,
+    ) -> Result<(), String> {
+        if !has_previous {
+            return Ok(());
+        }
+        let (owner, name) = split(repository)?;
+        let query = format!(
+            "query($owner:String!,$name:String!,$talk:Int!,$before:String){{repository(owner:$owner,name:$name){{pullRequest(number:{number}){{{kind}(last:$talk,before:$before){{pageInfo{{hasPreviousPage startCursor}} nodes{{{POST_NODE}}}}}}}}}}}"
+        );
+        let mut cursors = BTreeSet::new();
+        for _ in 0..128 {
+            if !has_previous {
+                return Ok(());
+            }
+            let Some(before) = cursor.clone().filter(|cursor| !cursor.is_empty()) else {
+                return Err("GitHub's discussion pagination has no cursor".to_owned());
+            };
+            if !cursors.insert(before.clone()) {
+                return Err("GitHub repeated a discussion cursor".to_owned());
+            }
+            let body = json!({
+                "query": query,
+                "variables": {"owner": owner, "name": name, "talk": 100, "before": before},
+            });
+            let answer = self.insist("graphql", &body).await?;
+            let page = &answer["data"]["repository"]["pullRequest"][kind];
+            let Some(nodes) = read_post_nodes(
+                page.pointer("/nodes")
+                    .ok_or_else(|| "GitHub's older discussion page is incomplete".to_owned())?,
+            ) else {
+                return Err("GitHub's older discussion page is incomplete".to_owned());
+            };
+            posts.extend(nodes);
+            has_previous = page["pageInfo"]["hasPreviousPage"] == true;
+            cursor = page["pageInfo"]["startCursor"].as_str().map(str::to_owned);
+        }
+        Err("GitHub's discussion is too long to read completely".to_owned())
     }
 
     /// Read the desk's statuses for one exact commit, not the newest commit of
@@ -493,14 +631,28 @@ impl Forge {
         head: &str,
     ) -> Result<Vec<StatusRead>, String> {
         let path = format!("repos/{repository}/commits/{head}/statuses");
-        let answer = self.api_get(&path, &json!({})).await?;
-        let entries = answer
-            .as_array()
-            .ok_or_else(|| "GitHub's status list is not a list".to_owned())?;
-        Ok(entries
-            .iter()
-            .filter_map(|entry| {
-                let state = entry["state"].as_str()?.to_owned();
+        let answer = self.api_get_paginated(&path, &json!({})).await?;
+        let pages: Vec<&Vec<Value>> = match &answer {
+            Value::Array(entries) if entries.iter().all(Value::is_array) => {
+                let mut pages = Vec::new();
+                for page in entries {
+                    pages.push(
+                        page.as_array()
+                            .ok_or_else(|| "GitHub's status pages are not complete".to_owned())?,
+                    );
+                }
+                pages
+            }
+            Value::Array(entries) => vec![entries],
+            _ => return Err("GitHub's status list is not a list".to_owned()),
+        };
+        let mut found = Vec::new();
+        for entries in pages {
+            for entry in entries {
+                let state = entry["state"]
+                    .as_str()
+                    .ok_or_else(|| "GitHub's status list has an invalid entry".to_owned())?
+                    .to_owned();
                 let context = entry["context"].as_str().unwrap_or_default().to_owned();
                 let text = entry["description"].as_str().unwrap_or_default().to_owned();
                 let target_url = entry
@@ -509,14 +661,15 @@ impl Forge {
                     .and_then(Value::as_str)
                     .filter(|url| !url.is_empty())
                     .map(str::to_owned);
-                Some(StatusRead {
+                found.push(StatusRead {
                     state,
                     context,
                     text,
                     target_url,
-                })
-            })
-            .collect())
+                });
+            }
+        }
+        Ok(found)
     }
 
     /// Put the desk's mark on the reviewed commit once, without retrying.
@@ -546,12 +699,31 @@ impl Forge {
         text: &str,
         attempt: &str,
     ) -> Result<(), String> {
+        let mut target_url = String::new();
+        if !attempt.is_empty() {
+            target_url = status_target_url(pr, attempt);
+        }
+        self.mark_once_at(pr, state, text, &target_url).await
+    }
+
+    /// Put one exact attempt-and-dispatch mark on the reviewed commit, without
+    /// retrying.
+    ///
+    /// # Errors
+    /// Says why GitHub refused it.
+    pub(crate) async fn mark_once_at(
+        &self,
+        pr: &PullRequest,
+        state: &str,
+        text: &str,
+        target_url: &str,
+    ) -> Result<(), String> {
         let path = format!("repos/{}/statuses/{}", pr.repository, pr.head);
         // GitHub refuses a longer text.
         let text: String = text.chars().take(140).collect();
         let mut body = json!({"state": state, "context": NAME, "description": text});
-        if !attempt.is_empty() {
-            body["target_url"] = json!(status_target_url(pr, attempt));
+        if !target_url.is_empty() {
+            body["target_url"] = json!(target_url);
         }
         self.api(&path, &body).await.map(drop)
     }

@@ -381,13 +381,8 @@ impl<'a> Desk<'a> {
             .verify_launch_metadata(&snapshot, &state.launch, &agent)
             .map_err(|reason| format!("launch {} is held: {reason}", state.launch.id))?;
         if parsed.is_archived() {
-            launch::end(
-                folder,
-                &state.launch.id,
-                EndStatus::Failed,
-                "the session was archived",
-                Timestamp::now(),
-            )?;
+            // Leave an archived launch recoverable here so a same-attempt
+            // resume can read any report it already earned before settling it.
             return Ok(());
         }
         self.first_turn_proved(&agent, Some(&state.launch.request), &prompt)
@@ -921,6 +916,25 @@ impl<'a> Desk<'a> {
         check_session(snapshot, &launch.model, room, limits, started).map(drop)
     }
 
+    /// Verify an answer already produced by a terminal native, including one
+    /// that Paseo has archived. No new message is ever sent on this path.
+    fn verify_launch_answer(
+        &self,
+        snapshot: &Value,
+        launch: &Launch,
+        limits: &Value,
+        started: bool,
+        native: &str,
+    ) -> Result<(), String> {
+        self.verify_launch_metadata(snapshot, launch, native)?;
+        let room = if launch.room.is_empty() {
+            self.room.as_path()
+        } else {
+            Path::new(&launch.room)
+        };
+        check_session(snapshot, &launch.model, room, limits, started).map(drop)
+    }
+
     async fn first_turn_proved(
         &self,
         agent: &str,
@@ -1382,9 +1396,6 @@ impl<'a> Desk<'a> {
             Ok(agent) => agent,
             Err(reason) => return Ok(Reconcile::Pending(reason)),
         };
-        if parsed.is_archived() {
-            return Ok(Reconcile::Retired("the session was archived".to_owned()));
-        }
         let (_, limits) = self.create_request(
             &launch.model,
             &launch.title,
@@ -1393,6 +1404,25 @@ impl<'a> Desk<'a> {
             &launch.request,
             Some(launch),
         )?;
+        if parsed.is_archived() {
+            // An archived exact native can still carry the earned terminal
+            // answer. Prove it belongs to this launch before letting resume
+            // read it; without a first turn it is only retired.
+            if let Err(reason) =
+                self.verify_launch_answer(&snapshot, launch, &limits, true, &launch.id)
+            {
+                return Ok(Reconcile::Retired(format!(
+                    "the session was archived: {reason}"
+                )));
+            }
+            return match self
+                .first_turn_proved(&launch.id, Some(&launch.request), prompt)
+                .await
+            {
+                Ok(_epoch) => Ok(Reconcile::Agent(launch.id.clone())),
+                Err(_) => Ok(Reconcile::Retired("the session was archived".to_owned())),
+            };
+        }
         if let Err(reason) = self.verify_launch_agent(&snapshot, launch, &limits, true, &launch.id)
         {
             return Ok(Reconcile::Pending(reason));
@@ -1426,6 +1456,32 @@ impl<'a> Desk<'a> {
         ))
     }
 
+    /// On an unavailable creation journal, only an archived exact reserved
+    /// native is independent terminal proof. A live or unproven native still
+    /// holds rather than letting a new attempt supersede it.
+    async fn reconcile_archived_native(
+        &self,
+        launch: &Launch,
+        prompt: &str,
+    ) -> Result<Option<Reconcile>, String> {
+        let now: Value = match self
+            .call::<Value>(PaseoRpc::agent_fetch(id(), &launch.id), "PaseoAgentAnswer")
+            .await
+        {
+            Ok(now) if !now["agent"].is_null() => now["agent"].clone(),
+            _ => return Ok(None),
+        };
+        let Ok(parsed) = self.verify_launch_metadata(&now, launch, &launch.id) else {
+            return Ok(None);
+        };
+        if !parsed.is_archived() {
+            return Ok(None);
+        }
+        Ok(Some(
+            self.judge_registered_native(now, launch, prompt).await?,
+        ))
+    }
+
     async fn reconcile_launch(&self, launch: &Launch, prompt: &str) -> Result<Reconcile, String> {
         let prompt = launch_prompt(launch, prompt)?;
         if !launch.keyed {
@@ -1437,13 +1493,26 @@ impl<'a> Desk<'a> {
             };
         }
         let request = || PaseoRpc::creation_subscribe(id(), &launch.id);
-        let value: Value = self
-            .read(request, "PaseoCreationSubscription")
-            .await
-            .map_err(|error| format!("Paseo could not read the creation journal: {error}"))?;
+        let value: Value = match self.read(request, "PaseoCreationSubscription").await {
+            Ok(value) => value,
+            Err(error) => {
+                // An archived exact reserved native carries independent
+                // terminal proof before reporting that the journal itself is
+                // unavailable.
+                if let Some(outcome) = self.reconcile_archived_native(launch, &prompt).await? {
+                    return Ok(outcome);
+                }
+                return Err(format!(
+                    "Paseo could not read the creation journal: {error}"
+                ));
+            }
+        };
         let answer: PaseoCreationSubscription =
             serde_json::from_value(value).map_err(|error| error.to_string())?;
         if let Some(error) = answer.error {
+            if let Some(outcome) = self.reconcile_archived_native(launch, &prompt).await? {
+                return Ok(outcome);
+            }
             return Ok(Reconcile::Pending(format!(
                 "the creation journal refused the read: {error}"
             )));
@@ -1590,6 +1659,13 @@ impl<'a> Desk<'a> {
         {
             return Err("the report page end cursor does not match its entries".to_owned());
         }
+        if let (Some(first), Some(last)) = (page.entries.first(), page.entries.last()) {
+            let expanded = expand_to_sequences(&page.entries, first.seq_start, last.seq_end)
+                .map_err(|_| "the report page entries are not complete".to_owned())?;
+            if !covers_window(&expanded, first.seq_start, last.seq_end) {
+                return Err("the report page entries are not complete".to_owned());
+            }
+        }
         Ok(())
     }
 
@@ -1603,11 +1679,11 @@ impl<'a> Desk<'a> {
         started: Instant,
     ) -> Result<Option<(T, Seat)>, String> {
         let snapshot = self.fetch_agent_snapshot(agent).await?;
-        let Ok(owner) = self.verify_launch_ownership(&snapshot, launch, agent) else {
+        let Ok(owner) = self.verify_launch_metadata(&snapshot, launch, agent) else {
             return Ok(None);
         };
         if self
-            .verify_launch_agent(&snapshot, launch, limits, true, agent)
+            .verify_launch_answer(&snapshot, launch, limits, true, agent)
             .is_err()
         {
             return Ok(None);
@@ -1690,6 +1766,18 @@ impl<'a> Desk<'a> {
         } else {
             Path::new(&launch.room)
         };
+        if let Ok(owner) = self.verify_launch_metadata(&snapshot, launch, agent)
+            && owner.is_archived()
+        {
+            return match self
+                .earned_report(launch, &limits, &prompt, read, agent, started)
+                .await
+            {
+                Ok(Some(found)) => Ok(found),
+                Ok(None) => Err(("the session was archived".to_owned(), true)),
+                Err(reason) => Err((reason, false)),
+            };
+        }
         if let Err(reason) = self.verify_launch_agent(&snapshot, launch, &limits, true, agent) {
             if self
                 .verify_launch_ownership(&snapshot, launch, agent)
@@ -2848,6 +2936,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_projected_first_turn_includes_supported_notification_rows_and_rejects_holes() {
+        let prompt = "Inspect the queue and answer.";
+        let complete = timeline_page(
+            "agent-1",
+            "tail",
+            "projected",
+            "epoch-a",
+            vec![
+                timeline_entry(1, "user_message", prompt, Some("msg-1")),
+                timeline_entry(2, "assistant_message", "All checked.", None),
+                timeline_entry(3, "notification", "A Claude notification", None),
+            ],
+            Some(1),
+            Some(3),
+            false,
+            false,
+        );
+        let probe = TimelineProbe::new(vec![complete]);
+        timeline_desk(&probe)
+            .first_turn_proved("agent-1", Some("msg-1"), prompt)
+            .await
+            .unwrap();
+
+        // If the daemon filtered the trailing notification while keeping its
+        // cursor bounds, the proof must still refuse the hole.
+        let filtered = timeline_page(
+            "agent-1",
+            "tail",
+            "projected",
+            "epoch-a",
+            vec![
+                timeline_entry(1, "user_message", prompt, Some("msg-1")),
+                timeline_entry(2, "assistant_message", "All checked.", None),
+            ],
+            Some(1),
+            Some(3),
+            false,
+            false,
+        );
+        let probe = TimelineProbe::new(vec![filtered]);
+        assert!(
+            timeline_desk(&probe)
+                .first_turn_proved("agent-1", Some("msg-1"), prompt)
+                .await
+                .is_err(),
+            "a filtered row must not pass proof"
+        );
+    }
+
+    #[tokio::test]
     async fn a_projected_first_turn_keeps_identity_correlation_and_epoch_checks() {
         let prompt = "Inspect the queue and answer.";
         let one = |agent: &str, epoch: &str, text: &str| {
@@ -2905,6 +3043,53 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error, "the timeline epoch changed while reading");
+    }
+
+    #[test]
+    fn a_report_page_with_a_notification_row_is_complete_but_a_gap_is_refused() {
+        let with_notification: PaseoTimelinePage = serde_json::from_value(timeline_page(
+            "agent-1",
+            "tail",
+            "projected",
+            "epoch-a",
+            vec![
+                timeline_entry(1, "user_message", "prompt", Some("msg-1")),
+                timeline_entry(2, "assistant_message", "{\"ok\":true}", None),
+                timeline_entry(3, "notification", "A Claude notification", None),
+            ],
+            Some(1),
+            Some(3),
+            false,
+            false,
+        ))
+        .unwrap();
+        let probe = TimelineProbe::new(Vec::new());
+        let expected_epoch = "epoch-a".to_owned();
+        timeline_desk(&probe)
+            .verify_report_page(&with_notification, "agent-1", Some(&expected_epoch))
+            .unwrap();
+
+        let gap: PaseoTimelinePage = serde_json::from_value(timeline_page(
+            "agent-1",
+            "tail",
+            "projected",
+            "epoch-a",
+            vec![
+                timeline_entry(1, "user_message", "prompt", Some("msg-1")),
+                timeline_entry(3, "assistant_message", "{\"ok\":true}", None),
+            ],
+            Some(1),
+            Some(3),
+            false,
+            false,
+        ))
+        .unwrap();
+        assert_eq!(
+            timeline_desk(&probe)
+                .verify_report_page(&gap, "agent-1", Some(&expected_epoch))
+                .unwrap_err(),
+            "the report page entries are not complete"
+        );
     }
 
     #[test]

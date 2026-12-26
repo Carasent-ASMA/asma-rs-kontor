@@ -71,9 +71,11 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use crate::wire::{
-    MAX_FRAME_BYTES, MAX_OUTPUT_BYTES, MAX_STREAM_QUEUE, PASEO_CAP_SELECTIVE_AGENT_TIMELINE,
-    PASEO_CAP_TIMELINE_REPLACEMENT_INVALIDATION, PASEO_CLIENT_TYPE, PASEO_WS_PROTOCOL_VERSION,
-    PaseoDirection, PaseoProjection, PaseoServerInfo, PaseoTimelineCursor,
+    MAX_FRAME_BYTES, MAX_OUTPUT_BYTES, MAX_STREAM_QUEUE, PASEO_CAP_PLUGIN_TIMELINE_ITEMS,
+    PASEO_CAP_SELECTIVE_AGENT_TIMELINE, PASEO_CAP_TIMELINE_NOTIFICATIONS,
+    PASEO_CAP_TIMELINE_PROVIDER_SWITCHES, PASEO_CAP_TIMELINE_REPLACEMENT_INVALIDATION,
+    PASEO_CLIENT_TYPE, PASEO_WS_PROTOCOL_VERSION, PaseoDirection, PaseoProjection, PaseoServerInfo,
+    PaseoTimelineCursor,
 };
 
 /// The JSON flag every lifecycle command carries.
@@ -2349,6 +2351,9 @@ impl PaseoLiveTransport {
             "capabilities": {
                 PASEO_CAP_SELECTIVE_AGENT_TIMELINE: true,
                 PASEO_CAP_TIMELINE_REPLACEMENT_INVALIDATION: true,
+                PASEO_CAP_TIMELINE_NOTIFICATIONS: true,
+                PASEO_CAP_PLUGIN_TIMELINE_ITEMS: true,
+                PASEO_CAP_TIMELINE_PROVIDER_SWITCHES: true,
             },
         })
     }
@@ -4005,6 +4010,9 @@ mod tests {
             hello["capabilities"]["timeline_replacement_invalidation"],
             true
         );
+        assert_eq!(hello["capabilities"]["timeline_notifications"], true);
+        assert_eq!(hello["capabilities"]["plugin_timeline_items"], true);
+        assert_eq!(hello["capabilities"]["timeline_provider_switches"], true);
     }
 
     #[test]

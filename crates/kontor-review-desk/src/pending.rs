@@ -1,16 +1,12 @@
-//! Durable evidence of a review that still misses some specialist answers.
+//! Immutable review evidence and exact required specialist coverage.
 //!
-//! One file lives under the desk's own `results` folder for each repository,
-//! pull request, base commit, head commit, PR text and review policy. A changed
-//! input therefore never finds or reuses another review's evidence. Completed
-//! consultations stay complete, and a later attempt recovers only what is
-//! missing.
+//! The checkpoint lives inside the desk's one durable record for a pull
+//! request. A content-addressed proof of the checker report and required
+//! consultation set is written once and never changes, so editing a checkpoint
+//! cannot drop a required specialist or turn missing coverage green.
 //!
 //! Roles are stored through their ordinary serde form, so a role file that
 //! later gives the desk more names needs no new storage format here.
-
-use std::fs;
-use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -79,7 +75,7 @@ impl Pending {
             .any(|consultation| consultation.report.is_err())
     }
 
-    fn consistent(&self) -> bool {
+    pub(crate) fn consistent(&self) -> bool {
         self.seats.len() == self.consultations.len()
             && self.receipts.len() == self.consultations.len()
             && self
@@ -118,7 +114,7 @@ impl Pending {
         format!("{:016x}", stable_hash(&value.to_string()))
     }
 
-    fn bindings_valid(&self) -> bool {
+    pub(crate) fn bindings_valid(&self) -> bool {
         if !self.consistent() {
             return false;
         }
@@ -219,15 +215,71 @@ impl Pending {
             && self.bindings_valid()
     }
 
-    fn same_review(&self, other: &Self) -> bool {
-        self.repository == other.repository
-            && self.number == other.number
-            && self.base == other.base
-            && self.head == other.head
-            && self.title == other.title
-            && self.body == other.body
-            && self.policy == other.policy
-            && self.attempt == other.attempt
+    /// Refuse inconsistent or unbound saved evidence.
+    ///
+    /// # Errors
+    /// Names the inconsistent part.
+    pub(crate) fn check_integrity(&self) -> Result<(), String> {
+        if !self.consistent() {
+            return Err("saved coverage has inconsistent seats or receipts".to_owned());
+        }
+        if !self.bindings_valid() {
+            return Err("saved coverage has a report not bound to its own consultation".to_owned());
+        }
+        Ok(())
+    }
+
+    /// The immutable baseline retained outside the mutable checkpoint.
+    #[must_use]
+    pub(crate) fn frozen(&self) -> Self {
+        let mut copy = self.clone();
+        for consultation in &mut copy.consultations {
+            consultation.report = Err("frozen review requirement".to_owned());
+        }
+        copy.seats = vec![None; copy.consultations.len()];
+        copy.receipts = vec![None; copy.consultations.len()];
+        copy
+    }
+
+    /// Whether this checkpoint still contains the exact checker evidence and
+    /// required consultation set of the retained proof. Extra or removed
+    /// questions and consultations are refused.
+    ///
+    /// # Errors
+    /// Names the changed part.
+    pub(crate) fn matches_proof(&self, proof: &Self) -> Result<(), String> {
+        if self.repository != proof.repository
+            || self.number != proof.number
+            || self.base != proof.base
+            || self.head != proof.head
+            || self.title != proof.title
+            || self.body != proof.body
+            || self.policy != proof.policy
+            || self.attempt != proof.attempt
+        {
+            return Err("saved coverage belongs to other inputs or attempt".to_owned());
+        }
+        if self.risks != proof.risks
+            || self.checker_seat.model != proof.checker_seat.model
+            || self.checker_seat.agent != proof.checker_seat.agent
+            || self.checker != proof.checker
+            || self.no_text != proof.no_text
+            || self.unreadable != proof.unreadable
+            || self.gaps != proof.gaps
+        {
+            return Err("saved coverage does not match its immutable checker evidence".to_owned());
+        }
+        if self.consultations.len() != proof.consultations.len() {
+            return Err("saved coverage dropped or added a required consultation".to_owned());
+        }
+        for (saved, required) in self.consultations.iter().zip(&proof.consultations) {
+            if saved.specialist != required.specialist || saved.questions != required.questions {
+                return Err(
+                    "saved coverage changed the required specialist or its questions".to_owned(),
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Check that the saved coverage is exactly what this change, checker report
@@ -482,10 +534,6 @@ pub(crate) fn stable_hash(text: &str) -> u64 {
     hash
 }
 
-fn key_hash(policy: &str, title: &str, body: &str) -> u64 {
-    stable_hash(&format!("{policy}\u{1f}{title}\u{1f}{body}"))
-}
-
 /// Stable identity of every review input that can shape a result.
 #[must_use]
 pub fn scope(pr: &PullRequest, policy: &str) -> String {
@@ -494,365 +542,6 @@ pub fn scope(pr: &PullRequest, policy: &str) -> String {
         pr.repository, pr.number, pr.base, pr.head, pr.title, pr.body, policy
     );
     format!("{:016x}", stable_hash(&text))
-}
-
-fn file_name(
-    repository: &str,
-    number: u64,
-    base: &str,
-    head: &str,
-    policy: &str,
-    title: &str,
-    body: &str,
-) -> String {
-    format!(
-        "pending-{}-{number}-{head}-{base}-{:016x}.json",
-        repository.replace('/', "__"),
-        key_hash(policy, title, body)
-    )
-}
-
-/// Where the evidence for these exact inputs lives.
-#[must_use]
-pub fn path(folder: &Path, pr: &PullRequest, policy: &str) -> PathBuf {
-    folder.join("results").join(file_name(
-        &pr.repository,
-        pr.number,
-        &pr.base,
-        &pr.head,
-        policy,
-        &pr.title,
-        &pr.body,
-    ))
-}
-
-fn path_of(folder: &Path, pending: &Pending) -> PathBuf {
-    folder.join("results").join(file_name(
-        &pending.repository,
-        pending.number,
-        &pending.base,
-        &pending.head,
-        &pending.policy,
-        &pending.title,
-        &pending.body,
-    ))
-}
-
-/// Durable marker that an unfinished review checkpoint exists, kept apart from
-/// the checkpoint so deleting the checkpoint cannot silently look like a fresh
-/// review.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct Guard {
-    repository: String,
-    number: u64,
-    base: String,
-    head: String,
-    title: String,
-    body: String,
-    policy: String,
-    #[serde(default)]
-    attempt: String,
-}
-
-impl Guard {
-    fn new(pending: &Pending) -> Self {
-        Self {
-            repository: pending.repository.clone(),
-            number: pending.number,
-            base: pending.base.clone(),
-            head: pending.head.clone(),
-            title: pending.title.clone(),
-            body: pending.body.clone(),
-            policy: pending.policy.clone(),
-            attempt: pending.attempt.clone(),
-        }
-    }
-
-    fn matches(&self, pr: &PullRequest, policy: &str, attempt: &str) -> bool {
-        self.repository == pr.repository
-            && self.number == pr.number
-            && self.base == pr.base
-            && self.head == pr.head
-            && self.title == pr.title
-            && self.body == pr.body
-            && self.policy == policy
-            && (attempt.is_empty() || self.attempt == attempt)
-    }
-}
-
-fn guard_path(folder: &Path, pr: &PullRequest, policy: &str) -> PathBuf {
-    folder.join("review-guards").join(file_name(
-        &pr.repository,
-        pr.number,
-        &pr.base,
-        &pr.head,
-        policy,
-        &pr.title,
-        &pr.body,
-    ))
-}
-
-fn guard_path_of(folder: &Path, pending: &Pending) -> PathBuf {
-    folder.join("review-guards").join(file_name(
-        &pending.repository,
-        pending.number,
-        &pending.base,
-        &pending.head,
-        &pending.policy,
-        &pending.title,
-        &pending.body,
-    ))
-}
-
-fn read_guard(
-    file: &Path,
-    pr: &PullRequest,
-    policy: &str,
-    attempt: &str,
-) -> Result<Option<Guard>, String> {
-    let text = match fs::read_to_string(file) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(format!(
-                "the durable review checkpoint record {} could not be read: {error}",
-                file.display()
-            ));
-        }
-    };
-    let guard: Guard = serde_json::from_str(&text).map_err(|error| {
-        format!(
-            "the durable review checkpoint record {} is not valid: {error}",
-            file.display()
-        )
-    })?;
-    if !guard.matches(pr, policy, attempt) {
-        return Err(format!(
-            "the durable review checkpoint record {} belongs to other inputs",
-            file.display()
-        ));
-    }
-    Ok(Some(guard))
-}
-
-fn write_atomic(file: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(parent) = file.parent() {
-        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    }
-    let new = file.with_extension("new");
-    fs::write(&new, bytes)
-        .and_then(|()| fs::rename(new, file))
-        .map_err(|error| error.to_string())
-}
-
-/// Read unfinished evidence only for the same inputs and a consistent record.
-///
-/// A missing checkpoint is `Ok(None)` only when no durable checkpoint record
-/// exists. Unreadable, invalid, inconsistent or missing-beside-a-guard evidence
-/// is an error and is left untouched for a person instead of being treated as
-/// absent or fresh work.
-///
-/// # Errors
-/// Names why the existing evidence cannot be trusted.
-pub fn load(
-    folder: &Path,
-    pr: &PullRequest,
-    policy: &str,
-    attempt: &str,
-) -> Result<Option<Pending>, String> {
-    let file = path(folder, pr, policy);
-    let text = match fs::read_to_string(&file) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            if read_guard(&guard_path(folder, pr, policy), pr, policy, attempt)?.is_some() {
-                return Err(format!(
-                    "the unfinished review evidence {} is missing while its durable checkpoint record exists",
-                    file.display()
-                ));
-            }
-            return Ok(None);
-        }
-        Err(error) => {
-            return Err(format!(
-                "the unfinished review evidence {} could not be read: {error}",
-                file.display()
-            ));
-        }
-    };
-    let pending: Pending = serde_json::from_str(&text).map_err(|error| {
-        format!(
-            "the unfinished review evidence {} is not valid: {error}",
-            file.display()
-        )
-    })?;
-    if !pending.matches(pr, policy) {
-        return Err(format!(
-            "the unfinished review evidence {} belongs to other inputs or is inconsistent",
-            file.display()
-        ));
-    }
-    if !attempt.is_empty() && pending.attempt != attempt {
-        return Err(format!(
-            "the unfinished review evidence {} belongs to another review attempt",
-            file.display()
-        ));
-    }
-    Ok(Some(pending))
-}
-
-/// Write one unfinished review atomically, keeping invalid or other records
-/// untouched. A separate durable record marks the checkpoint as open before
-/// the next role starts.
-///
-/// # Errors
-/// Says why the evidence could not be written or why an existing file was not
-/// safe to replace.
-pub fn save(folder: &Path, pending: &Pending) -> Result<(), String> {
-    if !pending.consistent() || !pending.bindings_valid() {
-        return Err("refusing to write inconsistent unfinished review evidence".to_owned());
-    }
-    let file = path_of(folder, pending);
-    match fs::read_to_string(&file) {
-        Ok(text) => {
-            let existing: Pending = serde_json::from_str(&text).map_err(|error| {
-                format!(
-                    "the existing unfinished review evidence {} could not be read: {error}",
-                    file.display()
-                )
-            })?;
-            if !existing.bindings_valid() || !existing.same_review(pending) {
-                return Err(format!(
-                    "the existing unfinished review evidence {} is inconsistent or belongs to other inputs",
-                    file.display()
-                ));
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(format!(
-                "the existing unfinished review evidence {} could not be read: {error}",
-                file.display()
-            ));
-        }
-    }
-    let guard_file = guard_path_of(folder, pending);
-    let pr = PullRequest {
-        repository: pending.repository.clone(),
-        number: pending.number,
-        title: pending.title.clone(),
-        body: pending.body.clone(),
-        base: pending.base.clone(),
-        head: pending.head.clone(),
-    };
-    let missing_checkpoint = !file.exists();
-    if let Some(guard) = read_guard(&guard_file, &pr, &pending.policy, &pending.attempt)? {
-        if guard != Guard::new(pending) {
-            return Err(format!(
-                "the existing durable review checkpoint record {} belongs to other inputs",
-                guard_file.display()
-            ));
-        }
-        if missing_checkpoint {
-            return Err(format!(
-                "the unfinished review evidence {} is missing while its durable checkpoint record exists",
-                file.display()
-            ));
-        }
-    }
-    let bytes = serde_json::to_vec(pending).map_err(|error| error.to_string())?;
-    write_atomic(&file, &bytes)?;
-    let guard = serde_json::to_vec(&Guard::new(pending)).map_err(|error| error.to_string())?;
-    write_atomic(&guard_file, &guard)
-}
-
-/// Remove finished evidence for these exact inputs.
-///
-/// # Errors
-/// Refuses to remove a file that is unreadable, invalid or belongs to other
-/// inputs.
-pub fn remove(folder: &Path, pr: &PullRequest, policy: &str, attempt: &str) -> Result<(), String> {
-    let file = path(folder, pr, policy);
-    let text = match fs::read_to_string(&file) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            if read_guard(&guard_path(folder, pr, policy), pr, policy, attempt)?.is_some() {
-                return Err(format!(
-                    "the finished review evidence {} is missing while its durable checkpoint record exists",
-                    file.display()
-                ));
-            }
-            return Ok(());
-        }
-        Err(error) => {
-            return Err(format!(
-                "the finished review evidence {} could not be read: {error}",
-                file.display()
-            ));
-        }
-    };
-    let pending: Pending = serde_json::from_str(&text).map_err(|error| {
-        format!(
-            "the finished review evidence {} is not valid: {error}",
-            file.display()
-        )
-    })?;
-    if !pending.matches(pr, policy)
-        || !pending.bindings_valid()
-        || (!attempt.is_empty() && pending.attempt != attempt)
-    {
-        return Err(format!(
-            "the finished review evidence {} belongs to other inputs or is inconsistent",
-            file.display()
-        ));
-    }
-    let guard_file = guard_path(folder, pr, policy);
-    // A checkpoint written before the durable record existed can still be
-    // removed once it is valid.
-    if read_guard(&guard_file, pr, policy, attempt)?.is_some() {
-        fs::remove_file(&guard_file).map_err(|error| error.to_string())?;
-    }
-    fs::remove_file(&file).map_err(|error| error.to_string())
-}
-
-/// Preserve historical evidence under a separate folder before a new attempt
-/// starts for the same review inputs. Invalid or guarded-missing evidence is
-/// never archived as if it were absent.
-///
-/// # Errors
-/// Says why the existing evidence is unsafe or could not be archived.
-pub fn archive(folder: &Path, pr: &PullRequest, policy: &str) -> Result<(), String> {
-    let file = path(folder, pr, policy);
-    let Some(pending) = load(folder, pr, policy, "")? else {
-        return Ok(());
-    };
-    let guard_file = guard_path(folder, pr, policy);
-    if let Some(guard) = read_guard(&guard_file, pr, policy, &pending.attempt)?
-        && guard != Guard::new(&pending)
-    {
-        return Err(format!(
-            "the durable review checkpoint record {} belongs to other evidence",
-            guard_file.display()
-        ));
-    }
-    let history = folder
-        .join("review-history")
-        .join(uuid::Uuid::now_v7().simple().to_string());
-    fs::create_dir_all(&history).map_err(|error| error.to_string())?;
-    if file.exists() {
-        fs::rename(
-            &file,
-            history.join(file.file_name().ok_or("evidence has no file name")?),
-        )
-        .map_err(|error| error.to_string())?;
-    }
-    if guard_file.exists() {
-        fs::rename(
-            &guard_file,
-            history.join(guard_file.file_name().ok_or("record has no file name")?),
-        )
-        .map_err(|error| error.to_string())?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1002,22 +691,61 @@ rules:
         );
     }
 
+    fn persist(folder: &std::path::Path, pending: &Pending) -> std::path::PathBuf {
+        let pr = PullRequest {
+            repository: pending.repository.clone(),
+            number: pending.number,
+            title: pending.title.clone(),
+            body: pending.body.clone(),
+            base: pending.base.clone(),
+            head: pending.head.clone(),
+        };
+        let owner = crate::store::Attempt::new(
+            &pr,
+            &pending.policy,
+            pending.attempt.clone(),
+            Vec::new(),
+            "2026-01-20T12:00:00Z".parse().unwrap(),
+        );
+        let mut record = crate::store::Record::new(&pr.repository, pr.number);
+        record.attempt = Some(owner);
+        crate::store::create(folder, record).unwrap();
+        crate::store::save_coverage(
+            folder,
+            &pending.repository,
+            pending.number,
+            &pending.attempt,
+            pending,
+        )
+        .unwrap();
+        std::fs::read_dir(folder.join("records"))
+            .unwrap()
+            .flatten()
+            .find(|entry| entry.file_name().to_string_lossy().starts_with("record-"))
+            .unwrap()
+            .path()
+    }
+
     #[test]
     fn evidence_belongs_to_one_repository_pr_base_head_text_and_policy() {
         let folder = tempfile::tempdir().unwrap();
         let pr = pr();
-        let policy = "policy";
         let (_, _, pending) = pending_valid();
-        save(folder.path(), &pending).unwrap();
+        let record_path = persist(folder.path(), &pending);
+        let record = crate::store::load(folder.path(), &pending.repository, pending.number)
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.coverage.as_ref().unwrap().pending.head, pending.head);
         assert!(
-            load(folder.path(), &pr, &pending.policy, &pending.attempt)
-                .unwrap()
-                .is_some()
-        );
-        assert!(
-            load(folder.path(), &pr, policy, &pending.attempt)
-                .unwrap()
-                .is_none()
+            crate::store::save_coverage(
+                folder.path(),
+                &pending.repository,
+                pending.number,
+                "attempt-2",
+                &pending,
+            )
+            .unwrap_err()
+            .contains("another review attempt")
         );
         for change in 0..5 {
             let mut other = pr.clone();
@@ -1028,56 +756,158 @@ rules:
                 3 => other.head = "x".repeat(40),
                 _ => other.body = "Changed".to_owned(),
             }
-            assert!(
-                load(folder.path(), &other, &pending.policy, &pending.attempt)
-                    .unwrap()
-                    .is_none(),
-                "{change}"
-            );
+            assert!(!pending.matches(&other, &pending.policy), "{change}");
         }
-        let file = path(folder.path(), &pr, &pending.policy);
-        let mut wrong = pending.clone();
-        wrong.body = "Changed".to_owned();
-        std::fs::write(&file, serde_json::to_vec(&wrong).unwrap()).unwrap();
-        assert!(load(folder.path(), &pr, &pending.policy, &pending.attempt).is_err());
+        assert!(!pending.matches(&pr, "policy"));
+        let original = std::fs::read(&record_path).unwrap();
+        let mut tampered: serde_json::Value = serde_json::from_slice(&original).unwrap();
+        tampered["coverage"]["pending"]["head"] = json!("x".repeat(40));
+        std::fs::write(&record_path, tampered.to_string()).unwrap();
+        assert!(
+            crate::store::load(folder.path(), &pending.repository, pending.number)
+                .unwrap_err()
+                .contains("cannot be trusted")
+        );
+        std::fs::write(&record_path, original).unwrap();
     }
 
     #[test]
-    fn another_attempt_cannot_read_or_remove_saved_evidence() {
+    fn an_altered_checkpoint_cannot_drop_a_required_consultation() {
         let folder = tempfile::tempdir().unwrap();
-        let pr = pr();
         let (_, _, pending) = pending_valid();
-        save(folder.path(), &pending).unwrap();
-        assert!(
-            load(folder.path(), &pr, &pending.policy, "attempt-2")
-                .unwrap_err()
-                .contains("another review attempt")
+        let record_path = persist(folder.path(), &pending);
+        let original = std::fs::read(&record_path).unwrap();
+        let mut tampered: serde_json::Value = serde_json::from_slice(&original).unwrap();
+        let consultations = tampered["coverage"]["pending"]["consultations"]
+            .as_array_mut()
+            .unwrap();
+        consultations.remove(1);
+        tampered["coverage"]["pending"]["seats"]
+            .as_array_mut()
+            .unwrap()
+            .truncate(1);
+        tampered["coverage"]["pending"]["receipts"]
+            .as_array_mut()
+            .unwrap()
+            .truncate(1);
+        std::fs::write(&record_path, tampered.to_string()).unwrap();
+        let error =
+            crate::store::load(folder.path(), &pending.repository, pending.number).unwrap_err();
+        assert!(error.contains("required consultation"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(
+                folder.path().join("evidence").join(
+                    std::fs::read_dir(folder.path().join("evidence"))
+                        .unwrap()
+                        .next()
+                        .unwrap()
+                        .unwrap()
+                        .file_name()
+                )
+            )
+            .unwrap(),
+            serde_json::to_string(&pending.frozen()).unwrap()
         );
-        assert!(remove(folder.path(), &pr, &pending.policy, "attempt-2").is_err());
-        remove(folder.path(), &pr, &pending.policy, &pending.attempt).unwrap();
+    }
+
+    #[test]
+    fn an_altered_checkpoint_cannot_drop_a_required_question() {
+        let folder = tempfile::tempdir().unwrap();
+        let (_, _, mut pending) = pending_valid();
+        let question = crate::report::Question {
+            file: "auth.rs".to_owned(),
+            line: 1,
+            question: "Who may read this?".to_owned(),
+            harm: crate::report::Harm::Leak,
+            ask: crate::settings::Specialist::Security,
+        };
+        pending.consultations[0].report = Err("waiting".to_owned());
+        pending.seats[0] = None;
+        pending.receipts[0] = None;
+        pending.checker.questions.push(question.clone());
+        pending.consultations[0].questions.push(question);
+        pending.complete(0, reports(1, Verdict::NoProblem), seat("a2", "b", "s"));
+        let record_path = persist(folder.path(), &pending);
+        let original = std::fs::read(&record_path).unwrap();
+        let proof_file = std::fs::read_dir(folder.path().join("evidence"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let proof_bytes = std::fs::read(&proof_file).unwrap();
+
+        let mut tampered = pending.clone();
+        tampered.consultations[0].questions.clear();
+        let report = tampered.consultations[0].report.as_ref().unwrap().clone();
+        tampered.receipts[0] = Some(tampered.binding(
+            0,
+            &tampered.consultations[0],
+            &report,
+            tampered.seats[0].as_ref().unwrap(),
+        ));
+        let mut changed = serde_json::from_slice::<serde_json::Value>(&original).unwrap();
+        changed["coverage"]["pending"] = serde_json::to_value(&tampered).unwrap();
+        std::fs::write(&record_path, changed.to_string()).unwrap();
+        let error =
+            crate::store::load(folder.path(), &pending.repository, pending.number).unwrap_err();
         assert!(
-            load(folder.path(), &pr, &pending.policy, &pending.attempt)
-                .unwrap()
-                .is_none()
+            error.contains("required specialist or its questions"),
+            "{error}"
         );
+        std::fs::write(&record_path, &original).unwrap();
+
+        let mut changed = serde_json::from_slice::<serde_json::Value>(&original).unwrap();
+        changed["coverage"]["pending"]["checker"]["questions"] = json!([]);
+        std::fs::write(&record_path, changed.to_string()).unwrap();
+        let error =
+            crate::store::load(folder.path(), &pending.repository, pending.number).unwrap_err();
+        assert!(error.contains("immutable checker evidence"), "{error}");
+        assert_eq!(std::fs::read(&proof_file).unwrap(), proof_bytes);
     }
 
     #[test]
     fn an_invalid_saved_file_is_neither_treated_as_absent_nor_overwritten() {
         let folder = tempfile::tempdir().unwrap();
-        let pr = pr();
-        let policy = policy(&settings());
-        let file = path(folder.path(), &pr, &policy);
-        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-        for bad in [b"not json".to_vec(), b"{}".to_vec()] {
-            std::fs::write(&file, &bad).unwrap();
-            assert!(load(folder.path(), &pr, &policy, "attempt-1").is_err());
-            assert!(remove(folder.path(), &pr, &policy, "attempt-1").is_err());
-        }
-        std::fs::write(&file, b"not json").unwrap();
         let (_, _, pending) = pending_valid();
-        assert!(save(folder.path(), &pending).is_err());
-        assert_eq!(std::fs::read(&file).unwrap(), b"not json");
+        let record_path = persist(folder.path(), &pending);
+        for bad in [b"not json".to_vec(), b"{}".to_vec()] {
+            std::fs::write(&record_path, &bad).unwrap();
+            assert!(
+                crate::store::load(folder.path(), &pending.repository, pending.number).is_err()
+            );
+            assert!(
+                crate::store::save_coverage(
+                    folder.path(),
+                    &pending.repository,
+                    pending.number,
+                    &pending.attempt,
+                    &pending,
+                )
+                .is_err()
+            );
+            assert_eq!(std::fs::read(&record_path).unwrap(), bad);
+        }
+    }
+
+    #[test]
+    fn another_attempt_cannot_clear_saved_evidence() {
+        let folder = tempfile::tempdir().unwrap();
+        let (_, _, pending) = pending_valid();
+        let record_path = persist(folder.path(), &pending);
+        let original = std::fs::read(&record_path).unwrap();
+        let error = crate::store::update(
+            folder.path(),
+            &pending.repository,
+            pending.number,
+            |record| {
+                record.coverage = None;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("retained proof exists"), "{error}");
+        assert_eq!(std::fs::read(&record_path).unwrap(), original);
     }
 
     #[test]
@@ -1189,15 +1019,18 @@ rules:
     #[test]
     fn a_lost_checkpoint_is_not_treated_as_a_fresh_review() {
         let folder = tempfile::tempdir().unwrap();
-        let pr = pr();
         let (_, _, pending) = pending_valid();
-        save(folder.path(), &pending).unwrap();
-        let file = path(folder.path(), &pr, &pending.policy);
-        std::fs::remove_file(&file).unwrap();
-        let error = load(folder.path(), &pr, &pending.policy, &pending.attempt).unwrap_err();
-        assert!(error.contains("missing"), "{error}");
-        assert!(remove(folder.path(), &pr, &pending.policy, &pending.attempt).is_err());
-        // The durable record is separate from the checkpoint file.
-        assert!(folder.path().join("review-guards").exists());
+        let record_path = persist(folder.path(), &pending);
+        let original = std::fs::read(&record_path).unwrap();
+        let mut tampered: serde_json::Value = serde_json::from_slice(&original).unwrap();
+        tampered["coverage"] = serde_json::Value::Null;
+        std::fs::write(&record_path, tampered.to_string()).unwrap();
+        let error =
+            crate::store::load(folder.path(), &pending.repository, pending.number).unwrap_err();
+        assert!(
+            error.contains("missing while its retained proof exists"),
+            "{error}"
+        );
+        assert!(folder.path().join("evidence").exists());
     }
 }
