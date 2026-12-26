@@ -2,7 +2,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import { TextInput } from "@getpaseo/plugin/client/react-native";
 import { useRpc } from "@getpaseo/plugin/client";
-import { applyFleet, changedRoles, checkFleet, draftOf, editSteps, firstOpen, isChanged, parseStep, readFleet, readFleetRoom, sharedWith, stepRoom, stepsOf, vendorLabel,
+import { applyErrorResult, applyFleet, changedRoles, checkFleet, draftOf, editSteps, firstOpen, isChanged, orderedTeams, parseStep, readFleet, readFleetRoom, roomVendors, sharedWith, stepRoom, stepsOf, vendorLabel,
   type FleetApplied, type FleetApplyResult, type FleetCheck, type FleetDraft, type FleetRole, type FleetRoomResult, type FleetView } from "../shared/fleet";
 import { Choices } from "./model-picker";
 import { Action, Card, CONTROL_HEIGHT, Copy, Disclosure, IconButton, pressFeedback, type Colors } from "./page-controls";
@@ -135,7 +135,7 @@ export function FleetPage({ colors, compact, hostId }: { colors: Colors; compact
   useEffect(() => { void load(); }, []);
   useEffect(() => {
     if (!view) return;
-    const vendors = [...new Set(view.models.map((model) => model.vendor))];
+    const vendors = roomVendors(view.models);
     if (!vendors.length) return;
     let active = true, revision = view.revision;
     const loadRoom = async () => {
@@ -169,18 +169,17 @@ export function FleetPage({ colors, compact, hostId }: { colors: Colors; compact
   const commit = async () => {
     if (!review?.approval) return;
     setBusy(true);
-    let result: FleetApplied;
+    let result: FleetApplied, first = true;
     try {
       for (;;) {
         let reply: FleetApplyResult;
         try { reply = await apply({ approval: review.approval }); }
         catch (error) {
           const text = problemOf(error, "Kontor did not answer. Check what is active before you change anything again.");
-          result = text === "Review the change again." ? { state: "restored", message: text }
-            : { state: "uncertain", message: text };
+          result = applyErrorResult(text, first);
           break;
         }
-        if (reply.state === "running") { await new Promise((resolve) => setTimeout(resolve, 1000)); continue; }
+        if (reply.state === "running") { first = false; await new Promise((resolve) => setTimeout(resolve, 1000)); continue; }
         result = reply;
         break;
       }
@@ -192,7 +191,7 @@ export function FleetPage({ colors, compact, hostId }: { colors: Colors; compact
     if (result.state === "applied" || result.state === "uncertain") { setSelected(null); await load(); }
   };
   const silent = view.room.filter((room) => room.state === "unknown");
-  const teams = [...new Set(view.roles.map((item) => item.team))];
+  const teams = orderedTeams(view);
   const detail = role ? <RoleDetail key={selected} view={view} draft={draft} role={role} onDraft={edit} onBack={compact ? () => setSelected(null) : null} colors={colors} /> : null;
   const row = (item: FleetRole) => <RoleRow key={item.ref} view={view} draft={draft} role={item} selected={!compact && selected === item.ref} changed={changed.includes(item)} onPress={() => setSelected(item.ref)} colors={colors} />;
   const list: ReactNode = <View style={{ gap: 10 }}>

@@ -86,7 +86,53 @@ describe("fleet server program and view", () => {
         avoids: "team/01936f5a-0000-7000-8000-000000000001/builder" },
     ]);
     const fallback = rolesFromBindings({ "committee/t/rev-a": "review", "advisor/helper": "lead" }, {}, TEMPLATES);
-    expect(fallback.map((role) => [role.team, role.name])).toEqual([["Committee", "REV A"], ["Advisor", "Helper"]]);
+    expect(fallback.map((role) => [role.team, role.name])).toEqual([["T", "Rev A"], ["Helper", "Helper"]]);
+  });
+
+  it("point8 names roles and groups from headings and readable parts without showing IDs or hashes", () => {
+    const bindings = {
+      "team/01936f5a-0000-7000-8000-000000000101/implement": "build",
+      "team/01936f5a-0000-7000-8000-000000000101/verify": "verify",
+      "team/01936f5a-0000-7000-8000-000000000102/verify": "review",
+      "team/01936f5a-0000-7000-8000-000000000103/browser-verify": "verify",
+      "team/01936f5a-0000-7000-8000-000000000104/pr-check": "review",
+      "team/01936f5a-0000-7000-8000-000000000105/implement": "build",
+      "team/01936f5a-0000-7000-8000-000000000001/builder": "lead",
+      "team/01936f5a-0000-7000-8000-000000000002/researcher-a": "audit",
+      "committee/01991c00-0000-7000-8000-000000000001/reviewer-a": "review",
+      "committee/hard-decision/judge": "audit",
+      "advisor/01a02d00-0000-7000-8000-00000000ad01": "lsa-advisor",
+      "advisor/hard-question": "audit",
+      "leadership/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/lsa": "lead",
+      "leadership/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/tpm": "lead",
+    };
+    const groups = {
+      "team/01936f5a-0000-7000-8000-000000000101": "standard work",
+      "team/01936f5a-0000-7000-8000-000000000103": "UX",
+      "team/01936f5a-0000-7000-8000-000000000104": "PR check",
+      "team/01936f5a-0000-7000-8000-000000000105": "Tickets basic",
+      "team/01936f5a-0000-7000-8000-000000000001": "Plan and build",
+      "committee/01991c00-0000-7000-8000-000000000001": "Independent review Committee",
+      "leadership/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef": "core leadership",
+    };
+    const roles = rolesFromBindings(bindings, {}, [], groups);
+    const visible = Object.fromEntries(roles.map((role) => [role.ref, [role.team, role.name]]));
+    expect(visible["team/01936f5a-0000-7000-8000-000000000101/implement"]).toEqual(["Standard work", "Implement"]);
+    expect(visible["team/01936f5a-0000-7000-8000-000000000102/verify"]).toEqual(["Team 1", "Verify"]);
+    expect(visible["team/01936f5a-0000-7000-8000-000000000002/researcher-a"]).toEqual(["Team 2", "Researcher A"]);
+    expect(visible["team/01936f5a-0000-7000-8000-000000000103/browser-verify"]).toEqual(["UX", "Browser verify"]);
+    expect(visible["team/01936f5a-0000-7000-8000-000000000104/pr-check"]).toEqual(["PR check", "PR check"]);
+    expect(visible["team/01936f5a-0000-7000-8000-000000000105/implement"]).toEqual(["Tickets basic", "Implement"]);
+    expect(visible["team/01936f5a-0000-7000-8000-000000000001/builder"]).toEqual(["Plan and build", "Builder"]);
+    expect(visible["committee/01991c00-0000-7000-8000-000000000001/reviewer-a"]).toEqual(["Independent review Committee", "Reviewer A"]);
+    expect(visible["committee/hard-decision/judge"]).toEqual(["Hard decision", "Judge"]);
+    expect(visible["advisor/01a02d00-0000-7000-8000-00000000ad01"]).toEqual(["Advisor", "LSA advisor"]);
+    expect(visible["advisor/hard-question"]).toEqual(["Hard question", "Hard question"]);
+    expect(visible["leadership/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/lsa"]).toEqual(["Core leadership", "LSA"]);
+    expect(visible["leadership/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/tpm"]).toEqual(["Core leadership", "TPM"]);
+    const text = roles.map((role) => `${role.team} ${role.name}`).join(" ");
+    expect(text).not.toMatch(/[0-9a-f]{8}-[0-9a-f]{4}-|0123456789abcdef|01a02d00/);
+    expect(visible["team/01936f5a-0000-7000-8000-000000000102/verify"]![0]).not.toBe(visible["team/01936f5a-0000-7000-8000-000000000002/researcher-a"]![0]);
   });
 
   it("reads the policy view from the configured program without extra environment", async () => {
@@ -121,6 +167,16 @@ describe("fleet server check and apply", () => {
       changes: [{ ref: "team/01936f5a-0000-7000-8000-000000000001/builder", before: [["opus@high"], ["sol"]], after: [["opus@high"]],
         settings: ["opus@high: other settings"], now: "gpt (high)" }],
     });
+  });
+
+  it("point5 keeps checked role changes in file order instead of sorting them", async () => {
+    const roles = {
+      "team/01936f5a-0000-7000-8000-000000000001/builder": { before: [["opus@high"]], after: [["sol"]], settings: [], now: "gpt (high)" },
+      "leadership/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/lsa": { before: [["sol"]], after: [["opus@high"]], settings: [], now: "claude (high)" },
+    };
+    const { call } = setup({ runEdit: async () => editOutcome({ ...approvalDocument(), roles }) });
+    const result = await call("fleet.check", { revision: REVISION, draft: DRAFT }) as { changes: { ref: string }[] };
+    expect(result.changes.map((change) => change.ref)).toEqual(Object.keys(roles));
   });
 
   it("turns held, unchanged, bad and old-program checks into problems or unchanged", async () => {
@@ -175,6 +231,23 @@ describe("fleet server check and apply", () => {
     const result = await missing.call("fleet.apply", { approval: "digest-1" }) as { state: string; message: string };
     expect(result).toEqual({ state: "uncertain", message: FLEET_MISSING_MESSAGE });
     expect(result.state).not.toBe("applied");
+  });
+
+  it("point11 clears a settled apply job on a new check but never clears a running one", async () => {
+    let settle!: (outcome: ApplyOutcome) => void;
+    const spawnApply = vi.fn()
+      .mockImplementationOnce(() => new Promise<ApplyOutcome>((resolve) => { settle = resolve; }))
+      .mockResolvedValueOnce({ stdout: JSON.stringify({ status: "applied", roles: 1 }), code: 0, failure: null });
+    const { call } = setup({ waitMs: 5, spawnApply, runEdit: async () => editOutcome(approvalDocument("same")) });
+    await call("fleet.check", { revision: REVISION, draft: DRAFT });
+    expect(await call("fleet.apply", { approval: "same" })).toEqual({ state: "running" });
+    await call("fleet.check", { revision: REVISION, draft: DRAFT });
+    expect(spawnApply).toHaveBeenCalledTimes(1);
+    settle({ stdout: JSON.stringify({ status: "applied", roles: 1 }), code: 0, failure: null });
+    expect(await call("fleet.apply", { approval: "same" })).toMatchObject({ state: "applied" });
+    await call("fleet.check", { revision: REVISION, draft: DRAFT });
+    expect(await call("fleet.apply", { approval: "same" })).toMatchObject({ state: "applied" });
+    expect(spawnApply).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -239,5 +312,27 @@ describe("fleet room", () => {
     expect(await failing.call("fleet.room", { hostId: "host-1", vendors: ["anthropic"] })).toEqual({ room: [
       { vendor: "anthropic", label: "Claude", state: "unknown", until: null },
     ] });
+  });
+
+  it("point10 drops a settled room job once it is read, including an unknown answer", async () => {
+    let calls = 0;
+    const invokePluginRpc = vi.fn(async () => {
+      calls += 1;
+      if (calls === 1) throw new Error("no answer");
+      return { version: 1, autoSwitch: true, accounts: [{ family: "claude", status: "ready", auth: "subscription", disabled: false, limitedUntil: null }] };
+    });
+    const client = {
+      connect: vi.fn(async () => {}), getLastServerInfoMessage: () => ({ serverId: "host-1" }),
+      invokePluginRpc, close: vi.fn(async () => {}),
+    };
+    const open = vi.fn(() => client as never);
+    const { call } = setup({ open, waitMs: 50 });
+    const input = { hostId: "host-1", vendors: ["anthropic"] };
+    expect(await call("fleet.room", input)).toEqual({ room: [{ vendor: "anthropic", label: "Claude", state: "unknown", until: null }] });
+    expect(invokePluginRpc).toHaveBeenCalledTimes(1);
+    expect(await call("fleet.room", input)).toEqual({ room: [{ vendor: "anthropic", label: "Claude", state: "ready", until: null }] });
+    expect(invokePluginRpc).toHaveBeenCalledTimes(2);
+    expect(await call("fleet.room", input)).toEqual({ room: [{ vendor: "anthropic", label: "Claude", state: "ready", until: null }] });
+    expect(invokePluginRpc).toHaveBeenCalledTimes(3);
   });
 });

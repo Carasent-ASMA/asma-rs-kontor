@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { changedRoles, draftOf, editSteps, firstOpen, isChanged, stepRoom, stepsOf, type FleetView } from "../shared/fleet";
+import { applyErrorResult, changedRoles, draftOf, editSteps, firstOpen, isChanged, orderedTeams, roomVendors, stepRoom, stepsOf, vendorLabel, type FleetView } from "../shared/fleet";
 
 const role = (ref: string, name: string, chain: string) => ({ ref, team: "Team", name, chain, avoids: null });
 const VIEW: FleetView = {
@@ -40,7 +40,54 @@ describe("fleet draft", () => {
 });
 
 it("names vendors from the shared maps and leaves unknown vendors as written", async () => {
-  const { vendorLabel } = await import("../shared/fleet");
   expect([vendorLabel("anthropic"), vendorLabel("claude"), vendorLabel("openai"), vendorLabel("codex"), vendorLabel("deepseek"), vendorLabel("xai"), vendorLabel("acme")])
     .toEqual(["Claude", "Claude", "ChatGPT", "ChatGPT", "DeepSeek", "xAI", "acme"]);
+});
+
+it("point9 orders the leadership group first and keeps file order for the rest", () => {
+  const view: FleetView = { ...VIEW, roles: [
+    { ref: "team/a/verify", team: "Alpha", name: "Verify", chain: "check", avoids: null },
+    { ref: "leadership/abc/lsa", team: "Core leadership", name: "LSA", chain: "build", avoids: null },
+    { ref: "committee/b/judge", team: "Beta", name: "Judge", chain: "build", avoids: null },
+  ] };
+  expect(orderedTeams(view)).toEqual(["Core leadership", "Alpha", "Beta"]);
+});
+
+it("point12 treats Review the change again as restored only before polling starts", () => {
+  expect(applyErrorResult("Review the change again.", true)).toEqual({ state: "restored", message: "Review the change again." });
+  expect(applyErrorResult("Review the change again.", false)).toEqual({ state: "uncertain", message: "Review the change again." });
+  expect(applyErrorResult("Other failure", true)).toEqual({ state: "uncertain", message: "Other failure" });
+});
+
+it("point13 shortens a generated chain name to a valid unique name of at most 32 bytes", () => {
+  const name = "Reviewer with a very long generated role label";
+  const view: FleetView = { ...VIEW, roles: [
+    { ref: "x/verify", team: "Team", name, chain: "check", avoids: null },
+    { ref: "y/verify", team: "Team", name, chain: "check", avoids: null },
+    { ref: "z/verify", team: "Team", name, chain: "check", avoids: null },
+  ] };
+  let draft = draftOf(view);
+  draft = editSteps(view, draft, view.roles[0]!, [["b"]], true);
+  const first = draft.bindings["x/verify"]!;
+  draft = editSteps(view, draft, view.roles[1]!, [["b"]], true);
+  const second = draft.bindings["y/verify"]!;
+  for (const generated of [first, second]) {
+    expect(generated.length).toBeLessThanOrEqual(32);
+    expect(generated).toMatch(/^[a-z][a-z0-9-]{0,31}$/);
+    expect(generated.endsWith("-")).toBe(false);
+  }
+  expect(second).not.toBe(first);
+  expect(second.endsWith("-2")).toBe(true);
+  expect(draft.chains[second]).toEqual([["b"]]);
+});
+
+it("point15 uses proper vendor names and leaves out a vendor used only through free models", () => {
+  expect(["meta", "cursor", "nvidia", "xai", "deepseek"].map(vendorLabel)).toEqual(["Meta", "Cursor", "NVIDIA", "xAI", "DeepSeek"]);
+  const models = [
+    { alias: "m", id: "m", vendor: "meta", efforts: [], free: false, usable: true },
+    { alias: "c1", id: "c1", vendor: "cursor", efforts: [], free: true, usable: true },
+    { alias: "c2", id: "c2", vendor: "cursor", efforts: [], free: false, usable: true },
+    { alias: "f", id: "f", vendor: "free-only", efforts: [], free: true, usable: true },
+  ];
+  expect(roomVendors(models)).toEqual(["meta", "cursor"]);
 });

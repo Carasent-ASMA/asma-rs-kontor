@@ -2370,11 +2370,20 @@ failure marks retained data/preferences unavailable or stale and disables editin
 `orchestration/fleet.yml` and lets a person change chain steps or a role's chain
 without editing the file by hand. It shows each team and role with its ordered
 steps, free models and the room each vendor reports, and keeps unavailable
-domains (`usable: false`) out of the model choices. The fleet is shown immediately; vendor room arrives later from
+domains (`usable: false`) out of the model choices. Group names prefer the
+template name, then the `groups` heading, then a readable last part, then
+`Team`, `Committee`, `Leadership` or `Advisor`; IDs and hashes are never
+shown, duplicate group names are told apart, and leadership comes first. Role
+names are sentence case with known abbreviations (`LSA`, `TPM`, `PR`, `QA`,
+`UX`) and single letters upper case; an advisor with an ID takes its name from
+its chain. The fleet is shown immediately; vendor room arrives later from
 `fleet.room`, which reads ZeroSub through the same schema and account rule as
-Limit switch. Claude and ChatGPT keep Limit switch's labels; other vendors use
-the shared labels (`DeepSeek`, `xAI`), and an unmanaged vendor, a signed-out or
-disabled account, malformed state or no answer is `unknown`, never `ready`.
+Limit switch. The room line uses proper vendor labels (`Meta`, `Cursor`,
+`NVIDIA`, `xAI`, `DeepSeek`, with Limit switch's Claude and ChatGPT), leaves
+out vendors used only through free models, and treats an unmanaged vendor, a
+signed-out or disabled account, malformed state or no answer as `unknown`,
+never `ready`. A settled room read is dropped once read so the next opening
+asks again.
 
 `fleet.read`, `fleet.check`, `fleet.apply` and `fleet.room` call
 `kontor-fleet` beside the configured `KONTOR_PLUGIN_CLI_COMMAND` (or
@@ -2390,11 +2399,17 @@ model now. Applying sends the same draft and digest; the detached process
 outlives a plugin reload and keeps the exit code's JSON reason. Repeated calls
 with the same approval join that one process; a call that is still busy after
 20 seconds answers `running`, so the page asks again without holding any single
-plugin call past 25 seconds. The program's answer maps to `applied` only for
-`applied` or `unchanged`, `restored` for a refusal or restored fleet, and
-`uncertain` for anything unclear; `reason` is shown as given. After `uncertain`
-the page reads the active fleet again. A restored or refused change keeps the
-edits on the page.
+plugin call past 25 seconds. A new check giving the same approval clears a
+settled apply job, never a running one. A read or check that hangs is stopped
+with `SIGTERM` first and `SIGKILL` a few seconds later so the program can remove
+its private copy. The program's answer maps to `applied` only for `applied` or
+`unchanged`, `restored` for a refusal or restored fleet, and `uncertain` for
+anything unclear; `reason` is shown as given. After `uncertain` the page reads
+the active fleet again; `Review the change again.` is restored only on the
+first apply call and uncertain on a later poll. A restored or refused change
+keeps the edits on the page. The program prints `edit` answers, roles and
+group order in file order, and omits `; before:` when a changed chain had no
+earlier comment.
 
 When the folder's `fleet.yml` differs from the running service, the page shows
 **The file has changes that are not active yet** and allows review and apply

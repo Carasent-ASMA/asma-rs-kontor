@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { roomVendors, vendorLabel, type FleetView } from "../../paseo-plugin/shared/fleet";
 
 afterEach(() => { vi.unstubAllGlobals(); vi.resetModules(); });
 
@@ -59,5 +60,18 @@ describe("Fleet page fixture", () => {
     const check = await fleetRpc("fleet.check", { revision: view.revision, draft }) as { approval: string | null; problems: string[] };
     expect(check.approval).toBeTruthy();
     expect(check.problems).toEqual([]);
+  });
+
+  it("shows the naming and vendor label rules without raw IDs or free-only vendors", async () => {
+    const { fleetRpc } = await fixture("");
+    const view = await fleetRpc("fleet.read", {}) as FleetView;
+    const visible = view.roles.map((role) => `${role.team} · ${role.name}`).join("\n");
+    for (const line of ["Leadership · LSA", "Leadership · TPM", "Standard work · Implement", "Standard work · Verify",
+      "Team 1 · Browser verify", "Team 2 · PR check", "Independent review Committee · Reviewer A", "Hard decision · Judge",
+      "Advisor · LSA advisor", "Hard question · Hard question"]) expect(visible).toContain(line);
+    expect(visible).not.toMatch(/[0-9a-f]{8}-[0-9a-f]{4}-|0123456789abcdef|01a02d00/);
+    const vendors = roomVendors(view.models);
+    expect(vendors).toEqual(["anthropic", "openai", "deepseek", "xai", "meta", "cursor", "nvidia"]);
+    expect(vendors.map(vendorLabel)).toEqual(["Claude", "ChatGPT", "DeepSeek", "xAI", "Meta", "Cursor", "NVIDIA"]);
   });
 });

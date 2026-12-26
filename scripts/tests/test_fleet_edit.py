@@ -83,13 +83,53 @@ rules:
 """
 
 
-def custom_service(tmp_path, monkeypatch):
+RICH_FLEET = FLEET.replace(
+    "  verify:\n    - *free-fallback # shares the anchor\n    - [flash@max]\n",
+    "  verify:\n    - *free-fallback # shares the anchor\n    - [flash@max]\n  lsa-advisor:\n    - [sol]\n",
+).replace(
+    "# Bindings comment stays.\nbindings:\n  team/t/implement: build # builder\n  team/t/verify: verify\n  team/t/audit: audit\n  team/t/review: review\n  team/t/lead: lead\n",
+    """# Bindings comment stays.
+bindings:
+  # standard work
+  team/01936f5a-0000-7000-8000-000000000101/implement: build
+  team/01936f5a-0000-7000-8000-000000000101/verify: verify
+  # This heading is a whole sentence.
+  team/01936f5a-0000-7000-8000-000000000102/verify: review
+  # UX
+  team/01936f5a-0000-7000-8000-000000000103/browser-verify: verify
+  # PR check
+  team/01936f5a-0000-7000-8000-000000000104/pr-check: review
+  # Tickets basic (ABC-123)
+  team/01936f5a-0000-7000-8000-000000000105/implement: build
+  # Plan and build
+  team/01936f5a-0000-7000-8000-000000000001/builder: lead
+  # First heading line
+  # Research spike
+  team/01936f5a-0000-7000-8000-000000000002/researcher-a: audit
+  # Independent review Committee
+  committee/01991c00-0000-7000-8000-000000000001/reviewer-a: review
+  # Rare hard questions and hard committee decisions (ABC-999)
+  committee/hard-decision/judge: audit
+  # Advisors
+  advisor/01a02d00-0000-7000-8000-00000000ad01: lsa-advisor
+  # Hard questions for advisors
+  advisor/hard-question: audit
+  # Core leadership
+  leadership/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/lsa: lead
+""",
+).replace(
+    "  independent_of:\n    team/t/verify: team/t/implement",
+    "  independent_of:\n    team/01936f5a-0000-7000-8000-000000000101/verify: team/01936f5a-0000-7000-8000-000000000101/implement",
+)
+
+
+def custom_service(tmp_path, monkeypatch, raw_text=FLEET):
     home = tmp_path.resolve()
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("XDG_STATE_HOME", str(home / "xdg"))
     (home / "xdg").mkdir()
     service = Kontor(home)
-    raw = FLEET.encode()
+    raw = raw_text.encode()
     service.original = raw
     service.fleet.write_bytes(raw)
     (service.folder / "orchestration/fleet.yml").write_bytes(raw)
@@ -114,8 +154,8 @@ def document(raw=None):
     return yaml.load(FLEET if raw is None else raw, Loader=direct._UniqueKeyLoader)
 
 
-def draft(service, mutate):
-    doc = document()
+def draft(service, mutate, raw=FLEET):
+    doc = document(raw)
     chains = {name: [list(step) for step in steps] for name, steps in doc["chains"].items()}
     bindings = dict(doc["bindings"])
     mutate(chains, bindings)
@@ -141,7 +181,8 @@ def test_read_is_a_policy_view_without_writes_or_selection_move(kontor, monkeypa
     before = state_of(kontor)
     code, view, err = run_cli(monkeypatch, capsys, "--config-dir", str(kontor.config), "edit")
     assert code == 0 and err == ""
-    assert set(view) == {"revision", "active", "folder", "models", "chains", "bindings", "independent_of"}
+    assert set(view) == {"revision", "active", "folder", "models", "chains", "bindings", "independent_of", "groups"}
+    assert view["groups"] == {}
     assert view["revision"] == hashlib.sha256(kontor.fleet.read_bytes()).hexdigest()
     assert view["active"] is True and view["folder"] == str(kontor.config)
     models = {item["alias"]: item for item in view["models"]}
@@ -181,7 +222,7 @@ def test_check_writes_nothing_then_apply_activates_the_rewritten_file(
     assert state_of(kontor) == before and not kontor.events
     # The first approval is the digest of the exact change; another digest is refused.
     held = edit.command(kontor.config, payload, approval="0" * 64)
-    assert held == {"status": "held", "reason": "The approval belongs to another change."}
+    assert held == {"status": "held", "operation": "edit", "reason": "The approval belongs to another change."}
     assert state_of(kontor) == before
     code, applied, err = run_cli(monkeypatch, capsys, "--config-dir", str(kontor.config),
                                  "edit", "--draft", "-", "--yes", check["approval"], payload=payload)
@@ -242,14 +283,15 @@ def test_shared_anchor_moves_to_first_remaining_use_and_preserves_other_chains(k
     assert loaded["chains"]["verify"] == [["free-a", "free-b"], ["flash@max"]]
     assert text.count("&free-fallback") == 1 and text.count("*free-fallback") == 1
     assert "    - &free-fallback [free-a, free-b]\n    - [sol]\n    - [opus@xhigh]\n  verify:\n    - *free-fallback # shares the anchor" in text
-    # Moving the carrier to another changed chain puts the anchor there and its comment travels.
+    # Removing the carrier moves the anchor to the first remaining use; comments add no anchor.
     moved = copy.deepcopy(chains)
     moved["review"] = [chains["review"][2], chains["review"][1]]
     moved["build"] = [["flash@max"], ["free-a", "free-b"], ["sol"]]
     text = edit.rewrite(FLEET, doc, moved, dict(doc["bindings"]), today="2026-12-26")
     assert "  build: # changed in Kontor 2026-12-26; before: builder chain" in text
-    assert "    - &free-fallback [free-a, free-b]\n    - [sol]\n  review: # changed in Kontor" in text
-    assert text.count("&free-fallback") == 1 and text.count("*free-fallback") == 2
+    assert "  review: # changed in Kontor 2026-12-26; before: review chain" in text
+    assert "  audit:\n    - &free-fallback [free-a, free-b]" in text
+    assert text.count("&free-fallback") == 1 and text.count("*free-fallback") == 1
     assert "    - *free-fallback # shares the anchor" in text
     # A new chain is appended after the existing chain steps.
     added = copy.deepcopy(chains)
@@ -274,7 +316,8 @@ def test_step_moves_keep_line_comment_and_binding_edit_keeps_quotes(kontor):
     assert loaded["bindings"]["team/t/lead"] == "build"
     assert 'team/t/lead: "build" # quoted binding' in new
     assert "  build: # changed in Kontor" in new
-    assert "    - [opus@xhigh] # strongest first\n" in new.split("  review:")[0]
+    assert "# strongest first" not in new
+    assert "    - [opus@xhigh]\n" in new.split("  review:")[0]
 
 
 @pytest.mark.parametrize("name,change,match", [
@@ -303,7 +346,7 @@ def test_revision_mismatch_is_the_exact_sentence(kontor):
     payload = draft(kontor, lambda chains, bindings: None)
     payload["revision"] = "0" * 64
     assert edit.command(kontor.config, payload) == {
-        "status": "held", "reason": "The fleet file changed since this page read it."}
+        "status": "held", "operation": "edit", "reason": "The fleet file changed since this page read it."}
 
 
 def test_check_never_writes_config_and_removes_private_temp(kontor, monkeypatch):
@@ -366,7 +409,7 @@ def test_apply_rechecks_the_folder_before_putting_the_draft(kontor):
     later = kontor.fleet.read_bytes() + b"# typed after the check\n"
     kontor.fleet.write_bytes(later)
     result = edit.command(kontor.config, payload, approval=check["approval"])
-    assert result == {"status": "held", "reason": "The fleet file changed since this page read it."}
+    assert result == {"status": "held", "operation": "edit", "reason": "The fleet file changed since this page read it."}
     assert kontor.fleet.read_bytes() == later and not kontor.events
     # A different yaml file changed after the check also holds, without a put.
     kontor.fleet.write_bytes(kontor.original)
@@ -426,7 +469,7 @@ def test_sigterm_during_apply_restores_the_previous_fleet_like_ctrl_c(kontor, mo
 
     monkeypatch.setattr(apply, "prepare", stop_in_prepare)
     result = edit.command(kontor.config, payload, approval=check["approval"])
-    assert result == {"status": "held", "reason": "Stopped."}
+    assert result == {"status": "held", "operation": "edit", "reason": "Stopped."}
     assert kontor.fleet.read_bytes() == kontor.original
     assert kontor.runs(kontor.original)
 
@@ -481,11 +524,129 @@ def test_standalone_cli_guesses_one_folder_and_reports_held(kontor, monkeypatch,
     dirty["revision"] = "0" * 64
     code, held, err = run_cli(monkeypatch, capsys, "edit", "--draft", "-", payload=dirty)
     assert code == 1 and held == {
-        "status": "held", "reason": "The fleet file changed since this page read it."}
+        "status": "held", "operation": "edit", "reason": "The fleet file changed since this page read it."}
     monkeypatch.setattr(sys, "argv", ["kontor-fleet", "edit", "--draft", "-"])
     monkeypatch.setattr(sys, "stdin", io.StringIO("not json"))
     assert main() == 1 and json.loads(capsys.readouterr().out) == {
-        "status": "held", "reason": "Expected a fleet draft."}
+        "status": "held", "operation": "edit", "reason": "Expected a fleet draft."}
     code, held, _ = run_cli(monkeypatch, capsys, "edit", "--draft", "other", payload=payload)
     assert code == 1 and held == {
-        "status": "held", "reason": "Read the draft from standard input with --draft -."}
+        "status": "held", "operation": "edit", "reason": "Read the draft from standard input with --draft -."}
+
+
+def test_point1_stop_during_first_put_restores_the_previous_fleet(tmp_path, monkeypatch):
+    kontor = custom_service(tmp_path, monkeypatch)
+    before = state_of(kontor)
+    payload = draft(kontor, lambda chains, bindings: chains.__setitem__("build", [["sol"]]))
+    check = edit.command(kontor.config, payload)
+    original_put = edit._put
+    fired = []
+
+    def put_then_stop(path, data):
+        original_put(path, data)
+        if not fired:
+            fired.append(True)
+            raise KeyboardInterrupt()
+
+    monkeypatch.setattr(edit, "_put", put_then_stop)
+    result = edit.command(kontor.config, payload, approval=check["approval"])
+    assert result == {"status": "held", "operation": "edit", "reason": "Stopped."}
+    assert kontor.fleet.read_bytes() == kontor.original
+    assert state_of(kontor) == before and not kontor.events
+
+
+def test_point2_sigterm_during_check_and_read_cleans_up_and_stops(kontor, monkeypatch):
+    before = state_of(kontor)
+    payload = draft(kontor, lambda chains, bindings: chains.__setitem__("build", [["sol"]]))
+    roots = []
+    original_copytree = edit.shutil.copytree
+
+    def copy_then_stop(src, dst, *args, **kwargs):
+        original_copytree(src, dst, *args, **kwargs)
+        roots.append(Path(dst).parent)
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    previous = signal.getsignal(signal.SIGTERM)
+
+    def fallback(_signum, _frame):
+        raise KeyboardInterrupt()
+
+    signal.signal(signal.SIGTERM, fallback)
+    try:
+        monkeypatch.setattr(edit.shutil, "copytree", copy_then_stop)
+        result = edit.command(kontor.config, payload)
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+    assert result == {"status": "held", "operation": "edit", "reason": "Stopped."}
+    assert roots and all(not root.exists() for root in roots)
+    assert state_of(kontor) == before
+
+    monkeypatch.setattr(edit.shutil, "copytree", original_copytree)
+    original_yaml = edit._yaml
+
+    def yaml_then_stop(data):
+        os.kill(os.getpid(), signal.SIGTERM)
+        return original_yaml(data)
+
+    signal.signal(signal.SIGTERM, fallback)
+    try:
+        monkeypatch.setattr(edit, "_yaml", yaml_then_stop)
+        stopped = edit.read(kontor.config)
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+    assert stopped == {"status": "held", "operation": "edit", "reason": "Stopped."}
+    assert state_of(kontor) == before
+
+
+def test_point3_chain_without_comment_gets_only_the_changed_date(kontor):
+    doc = document()
+    chains = copy.deepcopy(doc["chains"])
+    chains["audit"] = [["sol"]]
+    text = edit.rewrite(FLEET, doc, chains, dict(doc["bindings"]), today="2026-12-26")
+    audit_line = next(line for line in text.splitlines() if line.strip().startswith("audit:"))
+    assert audit_line == "  audit:  # changed in Kontor 2026-12-26"
+    second_doc = document(text)
+    second_chains = copy.deepcopy(second_doc["chains"])
+    second_chains["audit"] = [["flash@max"]]
+    later = edit.rewrite(text, second_doc, second_chains, dict(second_doc["bindings"]), today="2026-12-27")
+    audit_later = next(line for line in later.splitlines() if line.strip().startswith("audit:"))
+    assert audit_later == "  audit:  # changed in Kontor 2026-12-27"
+
+
+def test_point4_step_comment_does_not_move_to_another_chain(kontor):
+    doc = document()
+    chains = copy.deepcopy(doc["chains"])
+    chains["lead"] = [["flash@max"], ["sol"]]
+    chains["build"] = [["opus@xhigh"], ["sol"]]
+    text = edit.rewrite(FLEET, doc, chains, dict(doc["bindings"]), today="2026-12-26")
+    assert "# strongest first" not in text
+    assert "  build: # changed in Kontor 2026-12-26; before: builder chain" in text
+    assert "    - [opus@xhigh]\n" in text
+
+
+def test_point5_edit_output_keeps_bindings_and_roles_in_file_order(kontor, monkeypatch, capsys):
+    code, view, err = run_cli(monkeypatch, capsys, "--config-dir", str(kontor.config), "edit")
+    assert code == 0 and err == ""
+    assert list(view["bindings"]) == ["team/t/implement", "team/t/verify", "team/t/audit", "team/t/review", "team/t/lead"]
+    payload = draft(kontor, lambda chains, bindings: (
+        bindings.__setitem__("team/t/verify", "review"),
+        bindings.__setitem__("team/t/audit", "review"),
+    ))
+    code, check, err = run_cli(monkeypatch, capsys, "--config-dir", str(kontor.config),
+                               "edit", "--draft", "-", payload=payload)
+    assert code == 0 and err == ""
+    assert list(check["roles"]) == ["team/t/verify", "team/t/audit"]
+
+
+def test_point7_read_returns_only_safe_group_headings(tmp_path, monkeypatch):
+    kontor = custom_service(tmp_path, monkeypatch, RICH_FLEET)
+    view = edit.read(kontor.config)
+    assert view["groups"] == {
+        "team/01936f5a-0000-7000-8000-000000000101": "standard work",
+        "team/01936f5a-0000-7000-8000-000000000103": "UX",
+        "team/01936f5a-0000-7000-8000-000000000104": "PR check",
+        "team/01936f5a-0000-7000-8000-000000000105": "Tickets basic",
+        "team/01936f5a-0000-7000-8000-000000000001": "Plan and build",
+        "committee/01991c00-0000-7000-8000-000000000001": "Independent review Committee",
+        "leadership/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef": "Core leadership",
+    }

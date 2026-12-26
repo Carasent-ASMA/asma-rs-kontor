@@ -341,11 +341,12 @@ def run(args: argparse.Namespace):
             raise ValueError("A draft is required with --yes.")
         if args.draft is not None:
             if args.draft != "-":
-                raise ValueError("Read the draft from standard input with --draft -.")
+                return {"status": "held", "operation": "edit",
+                        "reason": "Read the draft from standard input with --draft -."}
             try:
                 payload = json.load(sys.stdin)
             except (ValueError, OSError):
-                return {"status": "held", "reason": "Expected a fleet draft."}
+                return {"status": "held", "operation": "edit", "reason": "Expected a fleet draft."}
             return edit.command(args.config_dir, payload, approval=args.yes)
         return edit.read(args.config_dir)
     if args.action == "apply":
@@ -633,9 +634,7 @@ def main() -> int:
         result = run(args)
     except (ValueError, KeyError, OSError, sqlite3.Error, direct.yaml.YAMLError) as error:
         reason = _reason(error)
-        held = {"status": "held"}
-        if args.action != "edit":
-            held["operation"] = args.action
+        held = {"status": "held", "operation": args.action}
         if args.action in ("apply", "edit"):
             held["reason"] = reason
         print(reason, file=sys.stderr)
@@ -647,7 +646,7 @@ def main() -> int:
         if result["status"] == "cancelled":
             print("Nothing was changed.", file=sys.stderr)
         return 0
-    print(json.dumps(result, sort_keys=True))
+    print(json.dumps(result, sort_keys=args.action != "edit"))
     rows = result if isinstance(result, list) else [result]
     return int(any(isinstance(row, dict) and row.get("status") == "held" for row in rows))
 

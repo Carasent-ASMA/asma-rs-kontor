@@ -93,8 +93,11 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   **The file has changes that are not active yet** when the folder differs from
   the running service, keeps edits after a restored/refused apply, re-reads the
   active fleet after an uncertain one, and names an older program, no registered
-  folder or two folders instead of guessing. The Fleet page and contract omit
-  the earlier placeholder chats and at-limit fields (ASMA-9809).
+  folder or two folders instead of guessing. Group headings and readable names
+  replace IDs, roles and groups keep file order with leadership first, settled
+  apply and room jobs reset on the next check or opening, and vendor labels use
+  proper names without free-only vendors. The Fleet page and contract omit the
+  earlier placeholder chats and at-limit fields (ASMA-9809).
 - `kontor fleet show`, `resolve`, `dispatch`, `result`, `recover` and
   `authorize-recovery` hand over to the workflow pack's `kontor-fleet` program
   with explicit options, help, Tab completion, and the program's exit code.

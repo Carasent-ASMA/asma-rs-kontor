@@ -2973,9 +2973,12 @@ more registered folders it asks for `--config-dir`.
 `revision` (SHA-256 of its `fleet.yml`), `active` (whether the running service
 holds exactly that file), `folder`, `models` (`alias`, `id`, `vendor`,
 `efforts`, `free`, and `usable: false` when the model's domain is declared
-unavailable), `chains`, `bindings` and `independent_of`. It writes nothing,
-moves no saved selection and never prints accounts, host mappings or other
-private values.
+unavailable), `chains`, `bindings`, `independent_of` and `groups`. `groups`
+maps `team/<id>`, `committee/<id>` and `leadership/<id>` to the single comment
+line directly above the group's first binding, after removing a trailing
+`(ABC-123)` note, when it is at most 40 characters and does not end with a
+period; other groups are omitted. It writes nothing, moves no saved selection
+and never prints accounts, host mappings or other private values.
 
 `kontor-fleet edit --draft -` reads `{revision, chains, bindings}` as complete
 maps from standard input. It validates every role and chain reference and every

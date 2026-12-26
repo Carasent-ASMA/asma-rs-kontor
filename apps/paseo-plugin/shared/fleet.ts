@@ -10,7 +10,9 @@ const roomState = z.enum(["ready", "limited", "unknown"]);
 export const vendorRoomSchema = z.object({ vendor: z.string(), label: z.string(), state: roomState, until: z.string().nullable() });
 export type VendorRoom = z.infer<typeof vendorRoomSchema>;
 /** The prototype's labels for vendors ZeroSub does not manage; Claude and ChatGPT come from limit-switch.ts. */
-export const OTHER_VENDOR_LABELS: Readonly<Record<string, string>> = { deepseek: "DeepSeek", xai: "xAI" };
+export const OTHER_VENDOR_LABELS: Readonly<Record<string, string>> = {
+  meta: "Meta", cursor: "Cursor", nvidia: "NVIDIA", deepseek: "DeepSeek", xai: "xAI",
+};
 export const familyForVendor = (vendor: string): "claude" | "codex" | null =>
   vendor === "anthropic" || vendor === "claude" ? "claude" : vendor === "openai" || vendor === "codex" ? "codex" : null;
 export const vendorLabel = (vendor: string): string => {
@@ -70,14 +72,36 @@ export const changedRoles = (view: FleetView, draft: FleetDraft): FleetRole[] =>
 export const isChanged = (view: FleetView, draft: FleetDraft) => changedRoles(view, draft).length > 0;
 
 /** Replaces the steps of one role. `only` first gives it a chain of its own, so the roles it shared with stay as they are. */
+const chainName = (value: string) => value.slice(0, 32).replace(/-+$/g, "");
 export function editSteps(view: FleetView, draft: FleetDraft, role: FleetRole, steps: string[][], only: boolean): FleetDraft {
   const chain = draft.bindings[role.ref]!;
   if (!only || !sharedWith(view, draft, role.ref).length) return { ...draft, chains: { ...draft.chains, [chain]: steps } };
-  const base = `${chain}-${role.name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`;
+  const slug = role.name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+  const base = chainName(`${chain}-${slug}`);
   let name = base;
-  for (let i = 2; draft.chains[name]; i += 1) name = `${base}-${i}`;
+  for (let i = 2; draft.chains[name]; i += 1) {
+    const suffix = `-${i}`;
+    name = `${chainName(base.slice(0, 32 - suffix.length))}${suffix}`;
+  }
   return { ...draft, chains: { ...draft.chains, [name]: steps }, bindings: { ...draft.bindings, [role.ref]: name } };
 }
+
+/** Group order on the Fleet page: the leadership group first, then file order. */
+export const orderedTeams = (view: FleetView): string[] => {
+  const teams = [...new Set(view.roles.map((role) => role.team))];
+  const leadership = new Set(view.roles.filter((role) => role.ref.startsWith("leadership/")).map((role) => role.team));
+  return [...teams.filter((team) => leadership.has(team)), ...teams.filter((team) => !leadership.has(team))];
+};
+
+/** Vendors the room line reports: proper vendor names, never one used only by free models. */
+export const roomVendors = (models: readonly FleetModel[]): string[] => {
+  const paid = new Set(models.filter((model) => !model.free).map((model) => model.vendor));
+  return [...new Set(models.map((model) => model.vendor))].filter((vendor) => paid.has(vendor));
+};
+
+/** An apply error means restored only before any poll; once work may have started it is uncertain. */
+export const applyErrorResult = (message: string, first: boolean): FleetApplied =>
+  message === "Review the change again." && first ? { state: "restored", message } : { state: "uncertain", message };
 
 /** The room a step has: its best alternative counts. */
 export function stepRoom(view: FleetView, names: readonly string[]): "ready" | "limited" | "unknown" {

@@ -27,7 +27,7 @@ from .project import Project, SelectionError, _fleet, _read_local, _regular, _ya
 _CHAIN = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
 _MODEL = re.compile(r"^[a-z0-9][a-z0-9.-]{0,47}(?:@[a-z0-9-]+)?$")
 _STEP_PREFIX = re.compile(r"^([ \t]*)-[ \t]+$")
-_MARKER = re.compile(r"^(# changed in Kontor )(\d{4}-\d{2}-\d{2})(; before:.*)$")
+_MARKER = re.compile(r"^(# changed in Kontor )(\d{4}-\d{2}-\d{2})(; before:.*)?$")
 
 
 def _today() -> str:
@@ -305,7 +305,7 @@ def _source(text: str, root: _Node, old_doc: dict) -> tuple[dict[str, _Chain], _
 def _verify(old_doc: dict, chains: dict, bindings: dict, new_text: str) -> None:
     """Strict final readback: the new document must equal the old plus the draft."""
     try:
-        document = direct.yaml.load(new_text, Loader=direct._UniqueKeyLoader)
+        document = direct.load_settings(new_text.encode("utf-8"))
     except (direct.yaml.YAMLError, direct.DirectRouteError, ValueError):
         raise ApplyError("The new fleet file is not valid YAML; nothing was changed.") from None
     expected = copy.deepcopy(old_doc)
@@ -318,15 +318,18 @@ def _verify(old_doc: dict, chains: dict, bindings: dict, new_text: str) -> None:
 def _changed_comment(body: str, ending: str, key_end: int, today: str) -> str:
     tail = body[key_end + 1:]
     hash_at = tail.find("#")
+    stamp = f"# changed in Kontor {today}"
     if hash_at >= 0:
         before, comment = tail[:hash_at], tail[hash_at:]
         match = _MARKER.match(comment)
         if match:
-            return body[:key_end + 1] + before + match.group(1) + today + match.group(3) + ending
+            prior = (match.group(3) or "").strip()
+            suffix = "" if not prior or prior == "; before:" else prior
+            return body[:key_end + 1] + before + match.group(1) + today + suffix + ending
         prior = comment[1:].strip()
-        marker = f"# changed in Kontor {today}; before: {prior}" if prior else f"# changed in Kontor {today}; before:"
-        return body[:key_end + 1] + before + marker + ending
-    return body + f"  # changed in Kontor {today}; before:" + ending
+        suffix = f"; before: {prior}" if prior else ""
+        return body[:key_end + 1] + before + stamp + suffix + ending
+    return body + f"  {stamp}" + ending
 
 
 def _bindings_edits(text_lines: list[str], bindings_node: _Node, old_bindings: dict, new_bindings: dict
@@ -378,24 +381,12 @@ def rewrite(old_text: str, old_doc: dict, chains: dict, bindings: dict, today: s
     # Match steps that keep their value to an existing source line.
     placed: dict[tuple[str, int], _Step] = {}
     changed = [name for name in old_chains if chains[name] != old_chains[name]]
-    pool: list[_Step] = []
     for name in changed:
         available = list(sources[name].steps)
         for index, value in enumerate(chains[name]):
             match = next((step for step in available if step.value == value), None)
             if match is not None:
                 available.remove(match)
-                placed[(name, index)] = match
-        pool.extend(available)
-    for name in final_order:
-        for index, value in enumerate(chains[name]):
-            if (name, index) in placed:
-                continue
-            if name in old_chains and name not in changed:
-                continue
-            match = next((step for step in pool if step.value == value), None)
-            if match is not None:
-                pool.remove(match)
                 placed[(name, index)] = match
 
     # Document order of every remaining use decides which one carries an anchor.
@@ -541,11 +532,14 @@ def _checked_plan(config: Path, fleet_relative: Path, new_text: str):
         shutil.rmtree(root, ignore_errors=True)
 
 
-def _roles(plan: apply.Plan) -> dict[str, dict]:
+def _roles(plan: apply.Plan, order: list[str]) -> dict[str, dict]:
     before = apply._chains(_yaml(plan.active))
     after = apply._chains(_yaml(plan.files[_FLEET]))
     result = {}
-    for role, change in sorted(plan.roles.items()):
+    for role in [*order, *plan.roles]:
+        if role in result or role not in plan.roles:
+            continue
+        change = plan.roles[role]
         old = [name.split(" or ") for name in before.get(role, ([], {}))[0]]
         new = [name.split(" or ") for name in after.get(role, ([], {}))[0]]
         result[role] = {"before": old, "after": new, "settings": change["settings"], "now": change["now"]}
@@ -564,7 +558,7 @@ def _check(config: Path, payload: object) -> tuple[dict, dict]:
         raise ApplyError("The fleet file changed since this page read it.")
     old_text = old_bytes.decode("utf-8")
     try:
-        old_doc = direct.yaml.load(old_text, Loader=direct._UniqueKeyLoader)
+        old_doc = direct.load_settings(old_bytes)
     except (direct.yaml.YAMLError, direct.DirectRouteError):
         raise ApplyError("Invalid YAML configuration.") from None
     if not isinstance(old_doc, dict):
@@ -580,7 +574,7 @@ def _check(config: Path, payload: object) -> tuple[dict, dict]:
             result = {
                 "status": "approval_required",
                 "approval": plan.approval,
-                "roles": _roles(plan),
+                "roles": _roles(plan, list(old_doc["bindings"])),
                 "changes": list(plan.changes),
                 "restart": plan.restart,
             }
@@ -590,8 +584,62 @@ def _check(config: Path, payload: object) -> tuple[dict, dict]:
     }
 
 
+def _heading_above(lines: list[str], line_no: int) -> str | None:
+    if line_no <= 0:
+        return None
+    body = lines[line_no - 1].rstrip("\r\n")
+    if not re.match(r"^\s*#", body):
+        return None
+    if line_no >= 2 and re.match(r"^\s*#", lines[line_no - 2].rstrip("\r\n")):
+        return None
+    heading = re.sub(r"^\s*#\s?", "", body).strip()
+    heading = re.sub(r"\s*\([A-Z][A-Z0-9]*-\d+\)\s*$", "", heading).strip()
+    if not heading or len(heading) > 40 or heading.endswith("."):
+        return None
+    return heading
+
+
+def _group_headings(data: bytes) -> dict[str, str]:
+    try:
+        text = data.decode("utf-8")
+        lines, _ = _mark_lines(text)
+        root = _tree(text)
+        node = _lookup(root, "bindings")
+        if node is None or node.kind != "map":
+            return {}
+        result: dict[str, str] = {}
+        seen: set[str] = set()
+        for key, _ in node.items:
+            if key.kind != "scalar" or not isinstance(key.value, str):
+                continue
+            parts = key.value.split("/")
+            if len(parts) < 2 or parts[0] not in ("team", "committee", "leadership"):
+                continue
+            group = f"{parts[0]}/{parts[1]}"
+            if group in seen:
+                continue
+            seen.add(group)
+            try:
+                heading = _heading_above(lines, key.start.line)
+            except Exception:
+                heading = None
+            if heading:
+                result[group] = heading
+        return result
+    except Exception:
+        return {}
+
+
 def read(config: Path) -> dict:
     """Return the page view without writing the folder or moving the selection."""
+    try:
+        with _sigterm():
+            return _read(config)
+    except KeyboardInterrupt:
+        return {"status": "held", "operation": "edit", "reason": "Stopped."}
+
+
+def _read(config: Path) -> dict:
     project = Project(config, create_state=False)
     profile = project._profile()
     _require(profile["source"] == "local" and "shared_fleet" not in profile,
@@ -639,6 +687,7 @@ def read(config: Path) -> dict:
         "chains": copy.deepcopy(policy.get("chains", {})),
         "bindings": copy.deepcopy(policy.get("bindings", {})),
         "independent_of": copy.deepcopy(independent) if isinstance(independent, dict) else {},
+        "groups": _group_headings(data),
     }
 
 
@@ -671,46 +720,49 @@ def _edit_locks(project: Project):
 
 def command(config: Path, payload: object, *, approval: str | None = None) -> dict:
     try:
-        result, info = _check(config, payload)
-    except (ApplyError, SelectionError, OSError) as error:
-        return {"status": "held", "reason": apply._reason(error)}
-    if approval is None or result["status"] == "unchanged":
-        return result
-    if result.get("approval") != approval:
-        return {"status": "held", "reason": "The approval belongs to another change."}
-    project, fleet_path = info["project"], info["fleet_path"]
-    checked_new = info["new_text"].encode("utf-8")
-    try:
         with _sigterm():
-            with _edit_locks(project):
-                current = _regular(fleet_path)
-                if _sha(current) != info["revision"]:
-                    raise ApplyError("The fleet file changed since this page read it.")
-                if (apply._load(project.config) != info["base_files"]
-                        or _read_local(project.config, None) != info["base_local"]):
-                    raise ApplyError("The files changed after the check. Run it again.")
-                _put(fleet_path, checked_new)
-                written = True
-                try:
-                    plan = apply.prepare(project.config)
-                    if plan.approval != approval:
-                        raise ApplyError("The approval belongs to another change.")
-                    result = apply.execute(plan, approval, locked=True)
+            try:
+                result, info = _check(config, payload)
+            except (ApplyError, SelectionError, OSError) as error:
+                return {"status": "held", "operation": "edit", "reason": apply._reason(error)}
+            if approval is None or result["status"] == "unchanged":
+                return result
+            if result.get("approval") != approval:
+                return {"status": "held", "operation": "edit",
+                        "reason": "The approval belongs to another change."}
+            project, fleet_path = info["project"], info["fleet_path"]
+            checked_new = info["new_text"].encode("utf-8")
+            try:
+                with _edit_locks(project):
+                    current = _regular(fleet_path)
+                    if _sha(current) != info["revision"]:
+                        raise ApplyError("The fleet file changed since this page read it.")
+                    if (apply._load(project.config) != info["base_files"]
+                            or _read_local(project.config, None) != info["base_local"]):
+                        raise ApplyError("The files changed after the check. Run it again.")
                     written = False
-                    return result
-                finally:
-                    if written:
-                        try:
-                            if _regular(fleet_path) == checked_new:
-                                _put(fleet_path, current)
-                        except (OSError, ValueError, SelectionError):
-                            pass
-    except (ApplyError, SelectionError, OSError) as error:
-        reason = apply._reason(error)
-        if "previous fleet is back" in reason:
-            return {"status": "restored", "reason": reason}
-        if "could NOT be restored" in reason:
-            return {"status": "uncertain", "reason": reason}
-        return {"status": "held", "reason": reason}
+                    try:
+                        written = True
+                        _put(fleet_path, checked_new)
+                        plan = apply.prepare(project.config)
+                        if plan.approval != approval:
+                            raise ApplyError("The approval belongs to another change.")
+                        result = apply.execute(plan, approval, locked=True)
+                        written = False
+                        return result
+                    finally:
+                        if written:
+                            try:
+                                if _regular(fleet_path) == checked_new:
+                                    _put(fleet_path, current)
+                            except (OSError, ValueError, SelectionError):
+                                pass
+            except (ApplyError, SelectionError, OSError) as error:
+                reason = apply._reason(error)
+                if "previous fleet is back" in reason:
+                    return {"status": "restored", "reason": reason}
+                if "could NOT be restored" in reason:
+                    return {"status": "uncertain", "reason": reason}
+                return {"status": "held", "operation": "edit", "reason": reason}
     except KeyboardInterrupt:
-        return {"status": "held", "reason": "Stopped."}
+        return {"status": "held", "operation": "edit", "reason": "Stopped."}

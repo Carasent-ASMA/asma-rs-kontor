@@ -18,6 +18,7 @@ export const FLEET_OUTPUT_LIMIT = 256 * 1024;
 export const FLEET_CALL_WAIT_MS = 20_000;
 /** The program is local; a read or check that hangs is stopped well inside one plugin call. */
 export const FLEET_COMMAND_BUDGET_MS = 20_000;
+export const FLEET_COMMAND_KILL_MS = 3_000;
 export const FLEET_ROOM_TIMEOUT_MS = 50_000;
 
 export const FLEET_MISSING_MESSAGE = "The kontor-fleet program could not be found. Update Kontor or its plugin configuration.";
@@ -67,14 +68,20 @@ export function editEnvironment(): NodeJS.ProcessEnv {
 export const runEditCommand: RunEdit = (command, args, stdin) => new Promise((resolve) => {
   const child = spawn(command, args, { env: editEnvironment(), stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
   let stdout = "", stderr = "", size = 0, code: number | null = null, failure: EditFailure = null, done = false;
-  let timer: ReturnType<typeof setTimeout> | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined, killTimer: ReturnType<typeof setTimeout> | undefined;
   const finish = () => {
     if (done) return;
     done = true;
     if (timer) clearTimeout(timer);
+    if (killTimer) clearTimeout(killTimer);
     resolve({ stdout, stderr, code, failure });
   };
-  timer = setTimeout(() => { if (done) return; failure = "timeout"; child.kill("SIGKILL"); finish(); }, FLEET_COMMAND_BUDGET_MS);
+  timer = setTimeout(() => {
+    if (done) return;
+    failure = "timeout";
+    child.kill("SIGTERM");
+    killTimer = setTimeout(() => { if (!done) child.kill("SIGKILL"); }, FLEET_COMMAND_KILL_MS);
+  }, FLEET_COMMAND_BUDGET_MS);
   child.stdout?.on("data", (chunk: Buffer) => {
     if (done) return;
     size += chunk.length;
@@ -123,6 +130,7 @@ const policySchema = z.object({
   revision: z.string(), active: z.boolean(), folder: z.string(),
   models: z.array(fileModelSchema), chains: fleetChainsSchema,
   bindings: z.record(z.string(), z.string()), independent_of: z.record(z.string(), z.string()),
+  groups: z.record(z.string(), z.string()).optional(),
 });
 type PolicyView = z.infer<typeof policySchema>;
 
@@ -185,34 +193,78 @@ export async function readTeamTemplates(): Promise<Templates> {
   }
 }
 
-const displayRole = (value: string) => value.split(/[-_\s]+/).filter(Boolean)
-  .map((word) => word.length <= 3 ? word.toUpperCase() : word[0]!.toUpperCase() + word.slice(1)).join(" ");
+const ABBREVIATIONS = new Set(["LSA", "TPM", "PR", "QA", "UX"]);
+const opaqueId = (value: string) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value)
+  || /^[0-9a-f]{16,}$/i.test(value) || /^\d+$/.test(value);
+const capital = (value: string) => value ? value.charAt(0).toUpperCase() + value.slice(1) : value;
+export const displayRole = (value: string) => value.split(/[-_\s]+/).filter(Boolean)
+  .map((word, index) => {
+    const upper = word.toUpperCase();
+    if (ABBREVIATIONS.has(upper) || word.length === 1) return upper;
+    const lower = word.toLowerCase();
+    return index === 0 ? capital(lower) : lower;
+  }).join(" ");
 
-/** Every configured binding becomes one page role; team names join only the already-read templates. */
+type GroupKind = "team" | "committee" | "leadership" | "advisor";
+type GroupRef = { kind: GroupKind; groupId: string; slotId: string | null };
+function groupOf(ref: string): GroupRef | null {
+  const parts = ref.split("/");
+  if ((parts[0] === "team" || parts[0] === "committee") && parts.length === 3)
+    return { kind: parts[0], groupId: parts[1]!, slotId: parts[2]! };
+  if (parts[0] === "leadership" && parts.length === 3)
+    return { kind: "leadership", groupId: parts[1]!, slotId: parts[2]! };
+  if (parts[0] === "advisor" && parts.length === 2)
+    return { kind: "advisor", groupId: parts[1]!, slotId: null };
+  return null;
+}
+
+/** Every configured binding becomes one page role; names prefer templates, file headings and readable words. */
 export function rolesFromBindings(
   bindings: Readonly<Record<string, string>>, independentOf: Readonly<Record<string, string>>, templates: Templates,
+  groups: Readonly<Record<string, string>> = {},
 ): FleetView["roles"] {
   const ordered = [...templates].sort((a, b) => b.version - a.version);
-  return Object.entries(bindings).map(([ref, chain]) => {
-    const parts = ref.split("/");
-    let team: string, name: string;
-    if ((parts[0] === "team" || parts[0] === "committee") && parts.length === 3) {
-      const [, groupId, slotId] = parts as [string, string, string];
-      const template = ordered.find((item) => item.id === groupId);
-      team = template?.name ?? (parts[0] === "committee" ? "Committee" : groupId);
-      name = displayRole(slotId);
-    } else if (parts[0] === "leadership" && parts.length === 3) {
-      const template = ordered.find((item) => item.id === parts[1]);
-      team = template?.name ?? "Leadership";
-      name = displayRole(parts[2]!);
-    } else if (parts[0] === "advisor" && parts.length === 2) {
-      const template = ordered.find((item) => item.id === parts[1]);
-      team = template?.name ?? "Advisor";
-      name = displayRole(parts[1]!);
-    } else {
-      team = "Other";
-      name = ref;
+  const fallback = (kind: GroupKind) => kind === "team" ? "Team" : kind === "committee" ? "Committee" : kind === "leadership" ? "Leadership" : "Advisor";
+  const baseName = (group: GroupRef) => {
+    const template = ordered.find((item) => item.id === group.groupId);
+    if (template?.name.trim()) return template.name.trim();
+    const heading = groups[`${group.kind}/${group.groupId}`];
+    if (group.kind !== "advisor" && typeof heading === "string" && heading.trim()) return capital(heading.trim());
+    if (!opaqueId(group.groupId)) {
+      const readable = displayRole(group.groupId);
+      if (readable) return readable;
     }
+    return fallback(group.kind);
+  };
+  const parsed = Object.entries(bindings).map(([ref, chain]) => ({ ref, chain, group: groupOf(ref) }));
+  const keys: string[] = [];
+  const bases = new Map<string, string>();
+  for (const { group } of parsed) {
+    if (!group) continue;
+    const key = `${group.kind}/${group.groupId}`;
+    if (!bases.has(key)) { keys.push(key); bases.set(key, baseName(group)); }
+  }
+  const counts = new Map<string, number>();
+  for (const key of keys) counts.set(bases.get(key)!, (counts.get(bases.get(key)!) ?? 0) + 1);
+  const seen = new Map<string, number>(), names = new Map<string, string>();
+  for (const key of keys) {
+    const base = bases.get(key)!;
+    if ((counts.get(base) ?? 0) > 1) {
+      const index = (seen.get(base) ?? 0) + 1;
+      seen.set(base, index);
+      names.set(key, `${base} ${index}`);
+    } else names.set(key, base);
+  }
+  return parsed.map(({ ref, chain, group }) => {
+    if (!group) {
+      const last = ref.split("/").at(-1) ?? "";
+      return { ref, team: "Other", name: !opaqueId(last) && displayRole(last) ? displayRole(last) : "Role", chain, avoids: independentOf[ref] ?? null };
+    }
+    const team = names.get(`${group.kind}/${group.groupId}`)!;
+    let name = group.kind === "advisor"
+      ? (opaqueId(group.groupId) ? displayRole(chain) : displayRole(group.groupId))
+      : (group.slotId && !opaqueId(group.slotId) ? displayRole(group.slotId) : displayRole(chain));
+    if (!name || opaqueId(name)) name = group.kind === "advisor" ? "Advisor" : "Role";
     return { ref, team, name, chain, avoids: independentOf[ref] ?? null };
   });
 }
@@ -284,7 +336,7 @@ export function contributeFleet(server: PluginServerContext, deps: FleetDependen
   const waitMs = deps.waitMs ?? FLEET_CALL_WAIT_MS;
   const command = fleetCommand(config);
   const checked = new Map<string, { revision: string; chains: Record<string, string[][]>; bindings: Record<string, string> }>();
-  const jobs = new Map<string, Promise<FleetApplied>>();
+  const jobs = new Map<string, { promise: Promise<FleetApplied>; settled: boolean }>();
   const roomJobs = new Map<string, Promise<Record<string, VendorRoom>>>();
 
   async function readView(): Promise<FleetView> {
@@ -299,7 +351,7 @@ export function contributeFleet(server: PluginServerContext, deps: FleetDependen
     return {
       revision: policy.revision, active: policy.active, activeSince: null, folder: policy.folder,
       models: policy.models, chains: policy.chains,
-      roles: rolesFromBindings(policy.bindings, policy.independent_of, await templates()), room: [],
+      roles: rolesFromBindings(policy.bindings, policy.independent_of, await templates(), policy.groups ?? {}), room: [],
     };
   }
 
@@ -323,9 +375,11 @@ export function contributeFleet(server: PluginServerContext, deps: FleetDependen
       chains: JSON.parse(JSON.stringify(input.draft.chains)),
       bindings: JSON.parse(JSON.stringify(input.draft.bindings)),
     });
+    const previous = jobs.get(approval.approval);
+    if (previous?.settled) jobs.delete(approval.approval);
     return {
       approval: approval.approval,
-      changes: Object.entries(approval.roles).sort(([left], [right]) => left.localeCompare(right)).map(([ref, role]) => ({
+      changes: Object.entries(approval.roles).map(([ref, role]) => ({
         ref, before: role.before, after: role.after, settings: role.settings, now: role.now,
       })),
       restart: approval.restart, problems: [], unchanged: false,
@@ -336,11 +390,13 @@ export function contributeFleet(server: PluginServerContext, deps: FleetDependen
     if (!draft) throw new Error("Review the change again.");
     let job = jobs.get(input.approval);
     if (!job) {
-      job = spawnApply(command, ["edit", "--draft", "-", "--yes", input.approval], JSON.stringify(draft))
+      const promise = spawnApply(command, ["edit", "--draft", "-", "--yes", input.approval], JSON.stringify(draft))
         .then(applyDocument).catch(() => ({ state: "uncertain", message: APPLY_UNCLEAR_MESSAGE } as FleetApplied));
+      job = { promise, settled: false };
+      void promise.then(() => { job!.settled = true; });
       jobs.set(input.approval, job);
     }
-    const result = await waitOrRunning(job, waitMs);
+    const result = await waitOrRunning(job.promise, waitMs);
     return result === RUNNING ? { state: "running" as const } : result;
   });
   server.handle(readFleetRoom, async (input) => {
@@ -354,6 +410,7 @@ export function contributeFleet(server: PluginServerContext, deps: FleetDependen
     }
     const result = await waitOrRunning(job, waitMs);
     if (result === RUNNING) return { state: "running" as const };
+    if (roomJobs.get(key) === job) roomJobs.delete(key);
     return { room: input.vendors.map((vendor) => result[vendor]!) };
   });
   return () => {};
