@@ -127,17 +127,16 @@ impl SecretSet {
         }
         // Default basic Jira login form.
         set.add_pair("JIRA_EMAIL", "JIRA_API_TOKEN");
-        for block in ["work_prompt", "commit_message"] {
-            let Some(mapping) = project.get(block).and_then(Yaml::as_mapping) else {
-                continue;
-            };
-            let Some(user_env) = mapping.get("user_env").and_then(Yaml::as_str) else {
-                continue;
-            };
-            let Some(token_env) = mapping.get("token_env").and_then(Yaml::as_str) else {
-                continue;
-            };
-            set.add_pair(user_env.trim(), token_env.trim());
+        let commit_user = block_env(project, "commit_message", "user_env");
+        let commit_token = block_env(project, "commit_message", "token_env");
+        let prompt_user = block_env(project, "work_prompt", "user_env").or(commit_user);
+        let prompt_token = block_env(project, "work_prompt", "token_env").or(commit_token);
+        let pairs: Vec<(Option<&str>, Option<&str>)> =
+            vec![(commit_user, commit_token), (prompt_user, prompt_token)];
+        for (user, token) in pairs {
+            if let Some(token) = token {
+                set.add_pair(user.unwrap_or("JIRA_EMAIL"), token);
+            }
         }
         set.finish();
         set
@@ -223,7 +222,8 @@ impl SecretSet {
     }
 
     /// Remove every configured login variable, every Jira/AI login family and
-    /// copies of configured login values from one child process.
+    /// any variable whose value is or contains a configured login value or
+    /// credential form from one child process.
     pub(crate) fn scrub_command(&self, command: &mut Command) {
         for (key, value) in std::env::vars_os() {
             let Some(name) = key.to_str() else {
@@ -234,11 +234,26 @@ impl SecretSet {
                 || name.starts_with("ASMA_AI_");
             let value_text = value.to_str();
             let secret_value = value_text.is_some_and(|value| {
-                !value.is_empty() && self.values.iter().any(|secret| secret == value)
+                !value.is_empty()
+                    && (self.values.iter().any(|secret| secret == value)
+                        || self
+                            .redactions
+                            .iter()
+                            .any(|secret| value.contains(secret.as_str())))
             });
             if secret_name || secret_value {
                 command.env_remove(key);
             }
         }
     }
+}
+
+fn block_env<'a>(project: &'a serde_yaml_ng::Mapping, block: &str, key: &str) -> Option<&'a str> {
+    project
+        .get(block)
+        .and_then(Yaml::as_mapping)
+        .and_then(|mapping| mapping.get(key))
+        .and_then(Yaml::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
 }

@@ -8,11 +8,12 @@ use std::sync::OnceLock;
 use clap_complete::engine::CompletionCandidate;
 
 use crate::async_run::run_future;
+use crate::screen::SecretSet;
 
 use super::client::{
     ClientSettings, build_client, completion_issues, normalize_issue_key, safe_text,
 };
-use super::config::load_tracker;
+use super::config::{read_project, tracker_settings};
 use super::transition_select::{completion_candidates, parse_transitions};
 
 #[derive(Default, Clone)]
@@ -72,18 +73,27 @@ pub(crate) fn issue_candidates(current: &OsStr) -> Vec<CompletionCandidate> {
         return Vec::new();
     };
     let context = CONTEXT.get().cloned().unwrap_or_default();
-    let Ok(tracker) = load_tracker(context.config_dir.as_deref()) else {
+    let Ok(project) = read_project(context.config_dir.as_deref()) else {
         return Vec::new();
     };
+    let Ok(tracker) = tracker_settings(&project) else {
+        return Vec::new();
+    };
+    let secrets = SecretSet::for_project(&project);
     let Some(issues) = completion_issues(&tracker, current) else {
         return Vec::new();
     };
     issues
         .into_iter()
         .map(|issue| {
-            let summary: String = safe_text(&issue.summary).chars().take(80).collect();
-            let help = format!("{}: {}", safe_text(&issue.issue_type), summary);
-            CompletionCandidate::new(issue.key).help(Some(safe_text(&help).into()))
+            let summary = secrets.line(&safe_text(&issue.summary));
+            let summary: String = summary.chars().take(80).collect();
+            let help = format!(
+                "{}: {}",
+                secrets.line(&safe_text(&issue.issue_type)),
+                summary
+            );
+            CompletionCandidate::new(issue.key).help(Some(safe_text(&secrets.line(&help)).into()))
         })
         .collect()
 }
@@ -93,9 +103,13 @@ pub(crate) fn transition_candidates(current: &OsStr) -> Vec<CompletionCandidate>
         return Vec::new();
     };
     let context = CONTEXT.get().cloned().unwrap_or_default();
-    let Ok(tracker) = load_tracker(context.config_dir.as_deref()) else {
+    let Ok(project) = read_project(context.config_dir.as_deref()) else {
         return Vec::new();
     };
+    let Ok(tracker) = tracker_settings(&project) else {
+        return Vec::new();
+    };
+    let secrets = SecretSet::for_project(&project);
     let Ok(client) = build_client(&tracker, ClientSettings::completion()) else {
         return Vec::new();
     };
@@ -109,7 +123,9 @@ pub(crate) fn transition_candidates(current: &OsStr) -> Vec<CompletionCandidate>
     let transitions = parse_transitions(&value);
     completion_candidates(&transitions, current)
         .into_iter()
-        .map(|(value, help)| CompletionCandidate::new(value).help(Some(safe_text(&help).into())))
+        .map(|(value, help)| {
+            CompletionCandidate::new(value).help(Some(secrets.line(&safe_text(&help)).into()))
+        })
         .collect()
 }
 
@@ -121,9 +137,13 @@ pub(crate) fn transition_candidates_for(
     let Some(current) = current.to_str() else {
         return Vec::new();
     };
-    let Ok(tracker) = load_tracker(config_dir) else {
+    let Ok(project) = read_project(config_dir) else {
         return Vec::new();
     };
+    let Ok(tracker) = tracker_settings(&project) else {
+        return Vec::new();
+    };
+    let secrets = SecretSet::for_project(&project);
     let Ok(client) = build_client(&tracker, ClientSettings::completion()) else {
         return Vec::new();
     };
@@ -134,7 +154,9 @@ pub(crate) fn transition_candidates_for(
     let transitions = parse_transitions(&value);
     completion_candidates(&transitions, current)
         .into_iter()
-        .map(|(value, help)| CompletionCandidate::new(value).help(Some(safe_text(&help).into())))
+        .map(|(value, help)| {
+            CompletionCandidate::new(value).help(Some(secrets.line(&safe_text(&help)).into()))
+        })
         .collect()
 }
 
@@ -164,6 +186,10 @@ fn branch_name(context: &Context) -> Option<String> {
         command.arg("-C").arg(root);
     }
     command.args(["rev-parse", "--abbrev-ref", "HEAD"]);
+    let secrets = read_project(context.config_dir.as_deref())
+        .map(|project| SecretSet::for_project(&project))
+        .unwrap_or_default();
+    secrets.scrub_command(&mut command);
     let output = command.output().ok()?;
     if !output.status.success() {
         return None;

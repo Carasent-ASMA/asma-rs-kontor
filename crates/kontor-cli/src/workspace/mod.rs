@@ -27,14 +27,15 @@ pub(crate) fn run(matches: &ArgMatches) -> ExitClass {
     let project = match read_project(config_dir) {
         Ok(project) => project,
         Err(problem) => {
-            fail(&problem);
+            fail(&empty_secrets(), &problem);
             return ExitClass::Unexpected;
         }
     };
+    let secrets = SecretSet::for_project(&project);
     let folder = match workspaces_folder(&project) {
         Ok(folder) => folder,
         Err(problem) => {
-            fail(&problem);
+            fail(&secrets, &problem);
             return ExitClass::Unexpected;
         }
     };
@@ -43,39 +44,68 @@ pub(crate) fn run(matches: &ArgMatches) -> ExitClass {
         .map(|value| value.trim())
         .filter(|value| !value.is_empty())
     else {
-        fail("workspace needs --project-root PATH");
+        fail(&secrets, "workspace needs --project-root PATH");
         return ExitClass::Local;
     };
     let root = absolute_path(Path::new(project_root));
     if !root.is_dir() {
-        fail("workspace project root does not exist or is not a directory");
+        fail(
+            &secrets,
+            "workspace project root does not exist or is not a directory",
+        );
         return ExitClass::Local;
     }
+    if workspace_folder_is_symlink(&root, &folder) {
+        let workspace_dir = root.join(&folder);
+        fail(
+            &secrets,
+            &format!(
+                "Workspaces folder must not be a symbolic link: {}",
+                workspace_dir.display()
+            ),
+        );
+        return ExitClass::Code(2);
+    }
     let workspace_dir = root.join(folder);
-    let secrets = SecretSet::for_project(&project);
     match name {
         "list" => list(&workspace_dir, &secrets),
         "open" => {
             let Some(workspace_name) = sub.get_one::<String>("name") else {
-                output::note("workspace open needs a NAME");
+                output::note(secrets.line("workspace open needs a NAME"));
                 return ExitClass::Local;
             };
             open(&root, &workspace_dir, workspace_name, &secrets)
         }
         "doctor" => doctor::run(&workspace_dir, &secrets, sub.get_flag("fix")),
         other => {
-            output::note(format!("unknown workspace command: {other}"));
+            output::note(format!(
+                "unknown workspace command: {}",
+                secrets.line(other)
+            ));
             ExitClass::Local
         }
     }
 }
 
-fn fail(message: &str) {
-    let _ = writeln!(
-        std::io::stderr(),
-        "❌ {}",
-        crate::screen::safe_line(message)
-    );
+fn empty_secrets() -> SecretSet {
+    SecretSet::for_project(&serde_yaml_ng::Mapping::new())
+}
+
+fn workspace_folder_is_symlink(root: &Path, folder: &str) -> bool {
+    let mut current = root.to_path_buf();
+    for component in Path::new(folder).components() {
+        current.push(component.as_os_str());
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => return true,
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+fn fail(secrets: &SecretSet, message: &str) {
+    let _ = writeln!(std::io::stderr(), "❌ {}", secrets.line(message));
 }
 
 pub(super) fn absolute_path(path: &Path) -> PathBuf {
@@ -145,11 +175,11 @@ fn valid_name(name: &str) -> bool {
 
 fn open(root: &Path, workspace_dir: &Path, name: &str, secrets: &SecretSet) -> ExitClass {
     if !valid_name(name) {
-        fail(&format!("Invalid workspace name: {name}"));
+        fail(secrets, &format!("Invalid workspace name: {name}"));
         return ExitClass::Unexpected;
     }
     let Some(workspace_file) = resolve_workspace_file(root, workspace_dir, name) else {
-        fail(&format!("Workspace not found: {name}"));
+        fail(secrets, &format!("Workspace not found: {name}"));
         println!("ℹ {}", secrets.line("Hint: run `kontor workspace list`"));
         return ExitClass::Unexpected;
     };
@@ -169,14 +199,14 @@ fn open(root: &Path, workspace_dir: &Path, name: &str, secrets: &SecretSet) -> E
             ExitClass::Success
         }
         Ok(status) => {
-            fail(&format!("Failed to open workspace: {file_name}"));
+            fail(secrets, &format!("Failed to open workspace: {file_name}"));
             match status.code() {
                 Some(code) if (0..=255).contains(&code) => ExitClass::Code(code as u8),
                 _ => ExitClass::Unexpected,
             }
         }
         Err(problem) if problem.kind() == std::io::ErrorKind::NotFound => {
-            fail("VS Code 'code' command is not available in PATH");
+            fail(secrets, "VS Code 'code' command is not available in PATH");
             println!(
                 "ℹ {}",
                 secrets.line(
@@ -186,7 +216,7 @@ fn open(root: &Path, workspace_dir: &Path, name: &str, secrets: &SecretSet) -> E
             ExitClass::Unexpected
         }
         Err(_) => {
-            fail(&format!("Failed to open workspace: {file_name}"));
+            fail(secrets, &format!("Failed to open workspace: {file_name}"));
             ExitClass::Unexpected
         }
     }
@@ -234,8 +264,13 @@ pub(crate) fn open_candidates(current: &OsStr) -> Vec<CompletionCandidate> {
     let Ok(folder) = workspaces_folder(&project) else {
         return Vec::new();
     };
-    let workspace_dir = absolute_path(Path::new(project_root.trim())).join(folder);
-    let lowered = current.to_ascii_lowercase();
+    let secrets = SecretSet::for_project(&project);
+    let root = absolute_path(Path::new(project_root.trim()));
+    if workspace_folder_is_symlink(&root, &folder) {
+        return Vec::new();
+    }
+    let workspace_dir = root.join(folder);
+    let lowered = crate::jira::client::casefold(current);
     let names: BTreeSet<String> = workspace_files(&workspace_dir)
         .into_iter()
         .filter_map(|file| {
@@ -245,7 +280,7 @@ pub(crate) fn open_candidates(current: &OsStr) -> Vec<CompletionCandidate> {
         .collect();
     names
         .into_iter()
-        .filter(|name| name.to_ascii_lowercase().starts_with(&lowered))
-        .map(CompletionCandidate::new)
+        .filter(|name| crate::jira::client::casefold(name).starts_with(&lowered))
+        .map(|name| CompletionCandidate::new(secrets.line(&name)))
         .collect()
 }

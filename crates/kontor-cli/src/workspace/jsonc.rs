@@ -6,6 +6,8 @@
 
 use serde_json::{Map, Number, Value};
 
+const MAX_DEPTH: usize = 128;
+
 #[derive(Debug, Clone)]
 pub(crate) struct Span {
     pub start: usize,
@@ -62,6 +64,7 @@ pub(crate) fn parse(text: &str) -> Result<Node, JsoncError> {
     let mut parser = Parser {
         bytes: text.as_bytes(),
         pos: 0,
+        depth: 0,
     };
     parser.skip_space()?;
     let root = parser.parse_value()?;
@@ -75,6 +78,7 @@ pub(crate) fn parse(text: &str) -> Result<Node, JsoncError> {
 struct Parser<'a> {
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl Parser<'_> {
@@ -212,18 +216,26 @@ impl Parser<'_> {
         }
         let raw = std::str::from_utf8(&self.bytes[start..self.pos])
             .map_err(|_| self.error("invalid JSON number"))?;
-        let value = if raw.contains(['.', 'e', 'E']) {
-            raw.parse::<f64>()
-                .ok()
-                .and_then(Number::from_f64)
-                .map(Value::Number)
-        } else {
-            raw.parse::<i64>()
+        let integer = !raw.contains(['.', 'e', 'E']);
+        let value = if integer
+            && let Some(number) = raw
+                .parse::<i64>()
                 .ok()
                 .map(|number| Value::Number(number.into()))
-                .or_else(|| raw.parse::<u64>().ok().map(|n| Value::Number(n.into())))
-        }
-        .ok_or_else(|| self.error("invalid JSON number"))?;
+                .or_else(|| {
+                    raw.parse::<u64>()
+                        .ok()
+                        .map(|number| Value::Number(number.into()))
+                }) {
+            number
+        } else {
+            let number = raw
+                .parse::<f64>()
+                .ok()
+                .and_then(Number::from_f64)
+                .unwrap_or_else(|| Number::from_f64(0.0).expect("zero is a finite JSON number"));
+            Value::Number(number)
+        };
         Ok(Node {
             value,
             span: Span {
@@ -319,6 +331,16 @@ impl Parser<'_> {
     }
 
     fn parse_object(&mut self) -> Result<Node, JsoncError> {
+        if self.depth >= MAX_DEPTH {
+            return Err(self.error("JSON nesting is too deep"));
+        }
+        self.depth += 1;
+        let result = self.parse_object_body();
+        self.depth -= 1;
+        result
+    }
+
+    fn parse_object_body(&mut self) -> Result<Node, JsoncError> {
         let start = self.pos;
         self.pos += 1;
         let mut map = Map::new();
@@ -376,6 +398,16 @@ impl Parser<'_> {
     }
 
     fn parse_array(&mut self) -> Result<Node, JsoncError> {
+        if self.depth >= MAX_DEPTH {
+            return Err(self.error("JSON nesting is too deep"));
+        }
+        self.depth += 1;
+        let result = self.parse_array_body();
+        self.depth -= 1;
+        result
+    }
+
+    fn parse_array_body(&mut self) -> Result<Node, JsoncError> {
         let start = self.pos;
         self.pos += 1;
         let mut values = Vec::new();

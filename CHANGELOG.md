@@ -77,16 +77,24 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `project.workspaces` (default `workspaces`) and optional `project.work_prompt`
   keys `service`, `prompt_file`, `user_env`, `token_env` (falling back to
   `project.commit_message`), `field`, `field_title` (default `Start text`),
-  `design_note` and `leave_out`. Workspace name completion and symlink/name
-  refusals protect `workspace open`, while `workspace doctor [--fix]` accepts
-  JSONC comments/trailing commas and removes only duplicate folder entries
-  byte-preservingly through a temporary file. `prompt` renders the same
-  comments, linked designs, attachment insights and sanitized issue sections,
-  now as compact JSON with single-pass placeholders, bounded same-origin OCR and
-  write-field read-guard/read-back verification, with screen output stripped of
-  terminal controls and logins removed from output, errors, redirects and child
-  environments. `project.cli.operations` may name `workspace` and `prompt` to
-  hand the commands to kontor; an older `kontor` has neither.
+  `design_note` and `leave_out`, each documented with its omission behavior.
+  Workspace name completion is case-insensitive (including non-ASCII names),
+  symlink/name refusals protect `workspace open`, and a symlinked workspaces
+  folder is refused consistently by `list`, `open`, `doctor` and `--fix` with
+  exit 2. `workspace doctor [--fix]` accepts JSONC comments/trailing commas and
+  big-integer numbers, blocks overly deep nesting, counts and reports a
+  duplicate fix only after a successful write, and removes only duplicate
+  folder entries byte-preservingly through a temporary file. `prompt` renders
+  the same comments, linked designs, attachment insights and sanitized issue
+  sections, now as compact JSON with single-pass placeholders, bounded
+  same-origin OCR, a `--write-field` guard that recognises the configured
+  heading marker (or `--force` replaces anything else), and read-back
+  verification that always reports an unclear write answer as unverified even
+  when the read-back matches. Tokens, joined login forms and encoded credential
+  forms are redacted from output, errors, completion help, redirects and child
+  environments, while user names and e-mail addresses stay readable.
+  `project.cli.operations` may name `workspace` and `prompt` to hand the
+  commands to kontor; an older `kontor` has neither.
 - `kontor git commit --auto [--auto-provider ai|heuristic]`, `kontor acp` and
   `kontor acpupr` can write the commit message through
   `project.commit_message` (`service`, `prompt_file`, `user_env`, `token_env`)

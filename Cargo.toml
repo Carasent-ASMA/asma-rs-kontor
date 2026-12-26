@@ -124,7 +124,7 @@ tempfile = "=3.27.0"
 proptest = "=1.11.0"
 insta = "=1.48.0"
 assert_cmd = "=2.2.2"
-# macOS Vision OCR for Jira image attachment insights (ASMA-9807). Exact pins
+# macOS Vision OCR for Jira image attachment insights. Exact pins
 # match the existing objc2/objc2-foundation lockfile versions.
 objc2 = "=0.6.4"
 objc2-foundation = { version = "=0.3.2", default-features = false, features = ["alloc"] }

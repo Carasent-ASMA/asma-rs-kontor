@@ -44,7 +44,7 @@ pub(crate) fn write_field(
     };
     if !field_is_empty(&current) && !has_top_heading(&current, title) && !force {
         return FieldOutcome::Failed(format!(
-            "refusing to overwrite field {field}: existing content does not start with heading \"{title}\"; pass --force to replace it"
+            "refusing to overwrite field {field}: existing content does not start with the heading marker \"{title}\" that this command recognises; run `kontor prompt --write-field --force` to replace it"
         ));
     }
     let document = build_adf_document(generated, title);
@@ -93,6 +93,11 @@ pub(crate) fn write_field(
         }
     };
     if observed == document {
+        if let Some(detail) = &unclear {
+            return FieldOutcome::Failed(format!(
+                "field {field} unverified: write answer was unclear ({detail}); read-back showed the written start text (heading \"{title}\" and generated content match); check field {field} on {key} with: kontor jira search --query {key} before retrying"
+            ));
+        }
         return FieldOutcome::Written;
     }
     let message = match &unclear {

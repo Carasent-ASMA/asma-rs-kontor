@@ -114,6 +114,62 @@ fn default_workspaces_folder_is_used_when_not_configured() {
     assert!(String::from_utf8_lossy(&result.stdout).contains("📄 team"));
 }
 
+fn completion_values(fixture: &WorkspaceFixture, shell: &str, typed: &str) -> Vec<String> {
+    let root_arg = format!("--project-root={}", fixture.root.display());
+    let words = [
+        "kontor",
+        "workspace",
+        "open",
+        "--config-dir",
+        fixture.config.to_str().unwrap(),
+        root_arg.as_str(),
+        typed,
+    ];
+    let mut command = clean_command();
+    command.env("KONTOR_COMPLETE", shell);
+    if shell == "zsh" {
+        command.env("_CLAP_COMPLETE_INDEX", (words.len() - 1).to_string());
+        command.env("_CLAP_IFS", "\n");
+    }
+    command.arg("--").args(words);
+    let result = output(&mut command);
+    assert!(result.status.success(), "{result:?}");
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    let mut values: Vec<String> = stdout
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            if shell == "zsh" {
+                line.split(':').next().unwrap_or(line).to_owned()
+            } else {
+                line.split('\t').next().unwrap_or(line).to_owned()
+            }
+        })
+        .collect();
+    values.sort_unstable();
+    values
+}
+
+#[test]
+fn completion_is_case_insensitive_for_non_ascii_prefixes() {
+    let fixture = WorkspaceFixture::new("");
+    fixture.add_workspace("Äpfel");
+    fixture.add_workspace("Apfel");
+    fixture.add_workspace("Ärger");
+    for shell in ["zsh", "fish"] {
+        assert_eq!(
+            completion_values(&fixture, shell, "ä"),
+            ["Äpfel", "Ärger"],
+            "{shell}"
+        );
+        assert_eq!(
+            completion_values(&fixture, shell, "ÄP"),
+            ["Äpfel"],
+            "{shell}"
+        );
+    }
+}
+
 #[test]
 fn completion_offers_sorted_workspace_names() {
     let fixture = WorkspaceFixture::new("");
@@ -169,7 +225,7 @@ fn open_invokes_code_directly_with_full_path_and_child_env_scrubbed() {
     make_executable(
         &code,
         &format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$1\" > '{}'\nprintf 'JIRA_EMAIL=%s\\nJIRA_API_TOKEN=%s\\nJIRA_TOKEN=%s\\nCUSTOM_TOKEN=%s\\nCUSTOM_USER=%s\\n' \"$JIRA_EMAIL\" \"$JIRA_API_TOKEN\" \"$JIRA_TOKEN\" \"$CUSTOM_TOKEN\" \"$CUSTOM_USER\" > '{}'\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$1\" > '{}'\nenv > '{}'\n",
             log.display(),
             env_log.display()
         ),
@@ -181,7 +237,14 @@ fn open_invokes_code_directly_with_full_path_and_child_env_scrubbed() {
         .env("JIRA_API_TOKEN", JIRA_TOKEN)
         .env("JIRA_TOKEN", "bearer-secret")
         .env("CUSTOM_TOKEN", "custom-secret")
-        .env("CUSTOM_USER", "custom-user");
+        .env("CUSTOM_USER", "custom-user")
+        .env("MYCOPY", "prefix-custom-secret-suffix")
+        .env("JOINED_COPY", "prefix-custom-user:custom-secret-suffix")
+        .env(
+            "ENCODED_COPY",
+            "prefix-Y3VzdG9tLXVzZXI6Y3VzdG9tLXNlY3JldA==-suffix",
+        )
+        .env("JIRACOPY", format!("prefix-{JIRA_TOKEN}-suffix"));
     let result = output(&mut command);
     assert!(result.status.success(), "{result:?}");
     assert_eq!(
@@ -194,11 +257,20 @@ fn open_invokes_code_directly_with_full_path_and_child_env_scrubbed() {
         "bearer-secret",
         "custom-secret",
         "custom-user",
+        "Y3VzdG9tLXVzZXI6Y3VzdG9tLXNlY3JldA==",
         JIRA_EMAIL,
     ] {
         assert!(
             !env_text.contains(forbidden),
             "child env leaked {forbidden}: {env_text}"
+        );
+    }
+    for name in ["MYCOPY", "JOINED_COPY", "ENCODED_COPY", "JIRACOPY"] {
+        assert!(
+            !env_text
+                .lines()
+                .any(|line| line.starts_with(&format!("{name}="))),
+            "{name} reached child: {env_text}"
         );
     }
 }
@@ -298,6 +370,235 @@ fn doctor_accepts_jsonc_and_checks_exit_classes_without_writing() {
     let blocked = output(&mut fixture.command(&["doctor"]));
     assert_eq!(blocked.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&blocked.stderr).contains("'folders' must be a list"));
+}
+
+#[test]
+fn workspace_errors_and_messages_redact_configured_login_forms() {
+    let fixture = WorkspaceFixture::new(
+        "  work_prompt:\n    user_env: SERVICE_USER\n    token_env: SERVICE_TOKEN\n",
+    );
+    fixture.add_workspace("team");
+    let joined = format!("service-person:{SERVICE_TOKEN}");
+    let encoded = "c2VydmljZS1wZXJzb246c2VydmljZS10b2tlbg==";
+    let run = |args: &[&str]| {
+        let mut command = fixture.command(args);
+        command
+            .env("SERVICE_USER", SERVICE_USER)
+            .env("SERVICE_TOKEN", SERVICE_TOKEN);
+        output(&mut command)
+    };
+    let name = format!("no{SERVICE_TOKEN}such");
+    let missing = run(&["open", "--", &name]);
+    assert_eq!(missing.status.code(), Some(1), "{missing:?}");
+    let stderr = String::from_utf8_lossy(&missing.stderr);
+    assert!(
+        stderr.contains("Workspace not found: no[redacted]such"),
+        "{stderr}"
+    );
+    for secret in [SERVICE_TOKEN, joined.as_str(), encoded] {
+        assert!(!stderr.contains(secret), "{stderr}");
+    }
+
+    fixture.add_workspace(&name);
+    let listed = run(&["list"]);
+    assert!(listed.status.success(), "{listed:?}");
+    let stdout = String::from_utf8_lossy(&listed.stdout);
+    assert!(stdout.contains("📄 no[redacted]such"), "{stdout}");
+    for secret in [SERVICE_TOKEN, joined.as_str(), encoded] {
+        assert!(!stdout.contains(secret), "{stdout}");
+    }
+
+    let token_name = format!("no{SERVICE_TOKEN}such");
+    fixture.add_workspace(&token_name);
+    for shell in ["zsh", "fish"] {
+        let root_arg = format!("--project-root={}", fixture.root.display());
+        let words = [
+            "kontor",
+            "workspace",
+            "open",
+            "--config-dir",
+            fixture.config.to_str().unwrap(),
+            root_arg.as_str(),
+            "no",
+        ];
+        let mut command = clean_command();
+        command
+            .env("KONTOR_COMPLETE", shell)
+            .env("SERVICE_USER", SERVICE_USER)
+            .env("SERVICE_TOKEN", SERVICE_TOKEN);
+        if shell == "zsh" {
+            command.env("_CLAP_COMPLETE_INDEX", (words.len() - 1).to_string());
+            command.env("_CLAP_IFS", "\n");
+        }
+        command.arg("--").args(words);
+        let completion = output(&mut command);
+        assert!(completion.status.success(), "{shell}: {completion:?}");
+        let stdout = String::from_utf8_lossy(&completion.stdout);
+        assert!(stdout.contains("redacted"), "{shell}: {stdout}");
+        for secret in [SERVICE_TOKEN, joined.as_str(), encoded] {
+            assert!(!stdout.contains(secret), "{shell}: {stdout}");
+        }
+    }
+
+    let doctor_fixture = WorkspaceFixture::new(
+        "  work_prompt:\n    user_env: SERVICE_USER\n    token_env: SERVICE_TOKEN\n",
+    );
+    let doctor_dir = doctor_fixture.workspaces();
+    fs::create_dir_all(&doctor_dir).unwrap();
+    let doctor_file = doctor_dir.join("paths.code-workspace");
+    fs::write(
+        &doctor_file,
+        format!("{{\"folders\":[{{\"path\":\"no{SERVICE_TOKEN}such\"}}]}}\n"),
+    )
+    .unwrap();
+    let mut doctor_command = doctor_fixture.command(&["doctor"]);
+    doctor_command
+        .env("SERVICE_USER", SERVICE_USER)
+        .env("SERVICE_TOKEN", SERVICE_TOKEN);
+    let doctor = output(&mut doctor_command);
+    assert_eq!(doctor.status.code(), Some(1), "{doctor:?}");
+    let stdout = String::from_utf8_lossy(&doctor.stdout);
+    assert!(
+        stdout.contains("Missing path: no[redacted]such"),
+        "{stdout}"
+    );
+    for secret in [SERVICE_TOKEN, joined.as_str(), encoded] {
+        assert!(!stdout.contains(secret), "{stdout}");
+    }
+}
+
+#[test]
+fn doctor_blocks_deeply_nested_json_cleanly_without_touching_file() {
+    let fixture = WorkspaceFixture::new("");
+    let dir = fixture.workspaces();
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("deep.code-workspace");
+    for depth in [3000usize, 60_000] {
+        let text = format!(
+            "{{\"folders\":[],\"x\":{}{}}}",
+            "[".repeat(depth),
+            "]".repeat(depth)
+        );
+        fs::write(&file, &text).unwrap();
+        let result = output(&mut fixture.command(&["doctor"]));
+        assert_eq!(result.status.code(), Some(2), "depth {depth}: {result:?}");
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(stderr.contains("Invalid JSON"), "depth {depth}: {stderr}");
+        assert!(stderr.contains("too deep"), "depth {depth}: {stderr}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), text);
+    }
+}
+
+#[test]
+fn doctor_accepts_big_integer_json_numbers() {
+    let fixture = WorkspaceFixture::new("");
+    let dir = fixture.workspaces();
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("numbers.code-workspace");
+    let text = "{\"folders\":[],\"unknown\":12345678901234567890123456,\"negative\":-12345678901234567890123456,\"exponent\":1e400}\n";
+    fs::write(&file, text).unwrap();
+    let result = output(&mut fixture.command(&["doctor"]));
+    assert_eq!(result.status.code(), Some(0), "{result:?}");
+    assert!(
+        String::from_utf8_lossy(&result.stdout).contains("no issues found"),
+        "{result:?}"
+    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), text);
+}
+
+#[test]
+fn doctor_fix_counts_and_prints_only_after_a_successful_write() {
+    let fixture = WorkspaceFixture::new("");
+    let dir = fixture.workspaces();
+    fs::create_dir_all(dir.join("one")).unwrap();
+    let file = dir.join("team.code-workspace");
+    let original = "{\"folders\":[{\"path\":\"one\"},{\"path\":\"one\"}]}\n";
+    fs::write(&file, original).unwrap();
+    let before: Vec<PathBuf> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+    let result = output(&mut fixture.command(&["doctor", "--fix"]));
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(result.status.code(), Some(2), "{result:?}");
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        stderr.contains("Failed to update workspace file"),
+        "{stderr}"
+    );
+    assert!(
+        !stdout.contains("Removed duplicate folder target"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("fixed=1"), "{stdout}");
+    assert!(stdout.contains("blocking=1"), "{stdout}");
+    assert!(stdout.contains("fixed=0"), "{stdout}");
+    assert_eq!(fs::read_to_string(&file).unwrap(), original);
+    let after: Vec<PathBuf> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(before.len(), after.len());
+}
+
+#[test]
+fn workspace_commands_refuse_a_symlinked_workspaces_folder() {
+    for nested in [false, true] {
+        let fixture = if nested {
+            WorkspaceFixture::new("  workspaces: custom/ws\n")
+        } else {
+            WorkspaceFixture::new("")
+        };
+        let outside = fixture._temp.path().join("outside");
+        let outside_ws = if nested {
+            outside.join("ws")
+        } else {
+            outside.clone()
+        };
+        fs::create_dir_all(outside_ws.join("one")).unwrap();
+        let outside_file = outside_ws.join("team.code-workspace");
+        let original = "{\"folders\":[{\"path\":\"one\"},{\"path\":\"one\"}]}\n";
+        fs::write(&outside_file, original).unwrap();
+        if nested {
+            symlink(&outside, fixture.root.join("custom")).unwrap();
+        } else {
+            symlink(&outside, fixture.workspaces()).unwrap();
+        }
+        let marker = fixture.root.join("code-was-run");
+        make_executable(
+            &fixture.bin.join("code"),
+            &format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+        );
+        for args in [
+            vec!["list"],
+            vec!["open", "--", "team"],
+            vec!["doctor"],
+            vec!["doctor", "--fix"],
+        ] {
+            let mut command = fixture.command(&args);
+            command.env("PATH", path_with(&fixture.bin));
+            let result = output(&mut command);
+            assert_eq!(
+                result.status.code(),
+                Some(2),
+                "nested={nested} {args:?}: {result:?}"
+            );
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            assert!(
+                stderr.contains("symbolic link"),
+                "nested={nested} {args:?}: {stderr}"
+            );
+            assert!(
+                !String::from_utf8_lossy(&result.stdout).contains("team"),
+                "nested={nested} {args:?}: {result:?}"
+            );
+            assert!(!marker.exists(), "code ran for symlinked folder");
+            assert_eq!(fs::read_to_string(&outside_file).unwrap(), original);
+            assert_eq!(fs::read_dir(&outside_ws).unwrap().count(), 2);
+        }
+    }
 }
 
 #[test]

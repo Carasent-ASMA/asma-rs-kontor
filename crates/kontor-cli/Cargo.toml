@@ -51,7 +51,7 @@ kontor-core = { path = "../kontor-core", version = "=0.3.0" }
 kontor-jira = { path = "../kontor-jira", version = "=0.3.0" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-# ASMA-9807: image attachment OCR uses the system Vision framework in memory;
+# Image attachment OCR uses the system Vision framework in memory;
 # no temporary image files are written.
 objc2 = { workspace = true }
 objc2-foundation = { workspace = true }

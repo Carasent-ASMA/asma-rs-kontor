@@ -126,6 +126,7 @@ fn validate_file(file: &Path, secrets: &SecretSet, fix: bool, totals: &mut Total
     };
     let mut seen: HashSet<PathBuf> = HashSet::new();
     let mut duplicate_indices: Vec<usize> = Vec::new();
+    let mut duplicate_paths: Vec<String> = Vec::new();
     let base = file
         .parent()
         .map(|parent| {
@@ -152,11 +153,7 @@ fn validate_file(file: &Path, secrets: &SecretSet, fix: bool, totals: &mut Total
         let resolved = resolve_path(&base, rel_path);
         if seen.contains(&resolved) {
             if fix {
-                totals.fixed += 1;
-                info(
-                    secrets,
-                    &format!("Removed duplicate folder target: {rel_path}"),
-                );
+                duplicate_paths.push(rel_path.to_owned());
                 duplicate_indices.push(index);
             } else {
                 totals.warnings += 1;
@@ -187,6 +184,13 @@ fn validate_file(file: &Path, secrets: &SecretSet, fix: bool, totals: &mut Total
                 &format!("Failed to update workspace file: {problem}"),
             );
             return;
+        }
+        totals.fixed += duplicate_paths.len() as u32;
+        for rel_path in &duplicate_paths {
+            info(
+                secrets,
+                &format!("Removed duplicate folder target: {rel_path}"),
+            );
         }
         success(
             secrets,

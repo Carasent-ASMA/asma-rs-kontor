@@ -263,13 +263,24 @@ fn copy_failure_keeps_printed_text_and_copy_success_without_stdout() {
     make_executable(
         &bin.join("pbcopy"),
         &format!(
-            "#!/bin/sh\ncat > '{}'\nprintf 'JIRA_API_TOKEN=%s\\nSERVICE_TOKEN=%s\\n' \"$JIRA_API_TOKEN\" \"$SERVICE_TOKEN\" > '{}'\nprintf 'copy failed' >&2\nexit 1\n",
+            "#!/bin/sh\ncat > '{}'\nenv > '{}'\nprintf 'copy failed' >&2\nexit 1\n",
             copied.display(),
             env_log.display()
         ),
     );
+    let joined = format!("service-person:{SERVICE_TOKEN}");
+    let full_joined = format!("{SERVICE_USER}:{SERVICE_TOKEN}");
+    let encoded = "c2VydmljZS1wZXJzb246c2VydmljZS10b2tlbg==";
+    let full_encoded = "c2VydmljZS1wZXJzb25AZXhhbXBsZS5pbnZhbGlkOnNlcnZpY2UtdG9rZW4=";
     let mut command = fixture.command(&["--from", "EXM-1", "--copy", "--stdout"]);
-    command.env("PATH", path_with(&bin));
+    command
+        .env("PATH", path_with(&bin))
+        .env("MYCOPY", format!("prefix-{SERVICE_TOKEN}-suffix"))
+        .env("JOINED_COPY", format!("prefix-{joined}-suffix"))
+        .env("FULL_JOINED_COPY", format!("prefix-{full_joined}-suffix"))
+        .env("ENCODED_COPY", format!("prefix-{encoded}-suffix"))
+        .env("FULL_ENCODED_COPY", format!("prefix-{full_encoded}-suffix"))
+        .env("JIRACOPY", format!("prefix-{JIRA_TOKEN}-suffix"));
     let result = command.output().unwrap();
     assert_eq!(result.status.code(), Some(1));
     assert_eq!(
@@ -282,8 +293,34 @@ fn copy_failure_keeps_printed_text_and_copy_success_without_stdout() {
     );
     assert_eq!(fs::read_to_string(&copied).unwrap(), "Generated prompt");
     let env_text = fs::read_to_string(&env_log).unwrap();
-    assert!(!env_text.contains(SERVICE_TOKEN), "{env_text}");
-    assert!(!env_text.contains(JIRA_TOKEN), "{env_text}");
+    for forbidden in [
+        SERVICE_TOKEN,
+        JIRA_TOKEN,
+        joined.as_str(),
+        full_joined.as_str(),
+        encoded,
+        full_encoded,
+    ] {
+        assert!(
+            !env_text.contains(forbidden),
+            "child env leaked {forbidden}: {env_text}"
+        );
+    }
+    for name in [
+        "MYCOPY",
+        "JOINED_COPY",
+        "FULL_JOINED_COPY",
+        "ENCODED_COPY",
+        "FULL_ENCODED_COPY",
+        "JIRACOPY",
+    ] {
+        assert!(
+            !env_text
+                .lines()
+                .any(|line| line.starts_with(&format!("{name}="))),
+            "{name} reached child: {env_text}"
+        );
+    }
 
     make_executable(&bin.join("pbcopy"), "#!/bin/sh\ncat > /dev/null\n");
     let mut command = fixture.command(&["--from", "EXM-1", "--copy"]);
@@ -304,7 +341,7 @@ fn copy_returns_without_waiting_for_background_clipboard_holder() {
     make_executable(
         &bin.join("pbcopy"),
         &format!(
-            "#!/bin/sh\ncat > '{}'\nsleep 30 &\nprintf '%s\\n' \"$!\" > '{}'\nexit 0\n",
+            "#!/bin/sh\ncat > '{}'\nsleep 120 &\nprintf '%s\\n' \"$!\" > '{}'\nexit 0\n",
             copied.display(),
             background_pid.display()
         ),
@@ -314,7 +351,7 @@ fn copy_returns_without_waiting_for_background_clipboard_holder() {
     let mut command = fixture.command(&["--from", "EXM-1", "--copy"]);
     command.env("PATH", path_with(&bin));
     let mut child = spawn_with_files(&mut command, &stdout_path, &stderr_path);
-    let status = wait_for_child(&mut child, Duration::from_secs(5));
+    let status = wait_for_child(&mut child, Duration::from_secs(30));
     if status.is_none() {
         let _ = child.kill();
         let _ = child.wait();
@@ -457,16 +494,35 @@ fn write_field_unclear_answer_reads_back_before_claiming_result() {
     fixture.jira.add_issue(first);
     fixture.jira.set_update_status_after_change(Some(502));
     let result = fixture.run(&["--from", "EXM-1", "--write-field"]);
-    assert!(
-        result.status.success(),
-        "{result:?} {}",
-        String::from_utf8_lossy(&result.stderr)
-    );
+    assert_eq!(result.status.code(), Some(1), "{result:?}");
     assert_eq!(String::from_utf8_lossy(&result.stdout), "Prompt\n");
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    for expected in [
+        "unverified",
+        "http 502",
+        "read-back showed the written start text",
+        "heading \"Start text\"",
+        "check",
+        "customfield_10001",
+        "EXM-1",
+    ] {
+        assert!(stderr.contains(expected), "{stderr}");
+    }
+    assert!(!stderr.contains("Written"), "{stderr}");
     let saved = fixture.jira.field("EXM-1", "customfield_10001");
     assert_eq!(saved["type"], "doc");
     assert_eq!(saved["content"][0]["content"][0]["text"], "Start text");
     assert_eq!(saved["content"][1]["content"][0]["text"], "Prompt");
+    assert_eq!(
+        fixture
+            .jira
+            .requests()
+            .iter()
+            .filter(|request| request.method == "PUT")
+            .count(),
+        1,
+        "one PUT only"
+    );
 
     fixture.jira.clear_requests();
     fixture

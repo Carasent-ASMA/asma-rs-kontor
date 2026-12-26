@@ -119,11 +119,18 @@ fn resolve(settings: &Settings, labels: Labels<'_>) -> Result<Resolved, String> 
     let authorization = format!("Bearer {encoded}");
     let mut secrets = vec![
         authorization,
+        format!("Basic {encoded}"),
         encoded.clone(),
-        token,
-        raw_user,
-        normalized_user,
+        token.clone(),
+        format!("{normalized_user}:{token}"),
     ];
+    if raw_user != normalized_user {
+        let raw_encoded = crate::jira::client::base64(format!("{raw_user}:{token}").as_bytes());
+        secrets.push(format!("Bearer {raw_encoded}"));
+        secrets.push(format!("Basic {raw_encoded}"));
+        secrets.push(raw_encoded);
+        secrets.push(format!("{raw_user}:{token}"));
+    }
     secrets.retain(|secret| !secret.is_empty());
     secrets.sort_by_key(|secret| std::cmp::Reverse(secret.chars().count()));
     Ok(Resolved {
@@ -375,18 +382,19 @@ mod tests {
     }
 
     #[test]
-    fn redaction_hides_header_token_and_user() {
+    fn redaction_hides_header_token_joined_and_encoded_forms_but_keeps_user_readable() {
         let secrets = vec![
             "Bearer c2VjcmV0".to_owned(),
             "c2VjcmV0".to_owned(),
             "secret-token".to_owned(),
-            "person@example.invalid".to_owned(),
+            "service-person:secret-token".to_owned(),
         ];
-        let text = "Authorization: Bearer c2VjcmV0 token=secret-token person@example.invalid";
+        let text = "Authorization: Bearer c2VjcmV0 token=secret-token joined=service-person:secret-token user service-person@example.invalid";
         let safe = redact(text, &secrets);
         assert!(!safe.contains("c2VjcmV0"));
         assert!(!safe.contains("secret-token"));
-        assert!(!safe.contains("person@example.invalid"));
+        assert!(!safe.contains("service-person:secret-token"));
+        assert!(safe.contains("service-person@example.invalid"));
         assert!(safe.contains("[redacted]"));
     }
 

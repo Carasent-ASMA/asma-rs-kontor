@@ -634,6 +634,11 @@ fn publication_is_an_optional_explicit_project_policy_in_the_same_schema() {
     assert!(work_prompt_rule.contains("leave_out"));
     assert!(work_prompt_rule.contains("--force"));
     assert!(work_prompt_rule.contains("redirects"));
+    assert!(work_prompt_rule.contains("project.work_prompt.service is not configured"));
+    assert!(work_prompt_rule.contains("project.work_prompt.token_env is not configured"));
+    assert!(work_prompt_rule.contains("project.work_prompt.field is not configured"));
+    assert!(work_prompt_rule.contains("marker the command recognises"));
+    assert!(work_prompt_rule.contains("user names and e-mail addresses stay readable"));
     let commit_message_rule = string(
         &schema["project"]["nested"]["commit_message"]["rule"],
         "project.nested.commit_message.rule",

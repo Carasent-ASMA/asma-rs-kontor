@@ -3,8 +3,9 @@
 //!
 //! The tracker site and project key come only from the selected project's
 //! `project.tracker` block; the person's credentials come only from
-//! `JIRA_EMAIL` and `JIRA_API_TOKEN`. Values are never printed, passed to Git
-//! or written to any file.
+//! `JIRA_EMAIL` and `JIRA_API_TOKEN`. Tokens and encoded login forms are never
+//! printed, passed to Git or written to any file; user names and e-mail
+//! addresses stay readable in diagnostics.
 
 use std::time::Duration;
 
@@ -43,23 +44,44 @@ pub(crate) fn sanitize(text: &str) -> String {
         .collect()
 }
 
-/// Remove the configured login and any Authorization token form from one
-/// server-supplied plain or JSON value. Static command text is not passed
-/// through this.
+/// Remove tokens and any joined or encoded login form from one server-supplied
+/// plain or JSON value while keeping user names and e-mail addresses readable.
+/// Static command text is not passed through this.
 pub(crate) fn redact_secrets(text: &str) -> String {
     let email = env_nonempty("JIRA_EMAIL").unwrap_or_default();
     let token = env_nonempty("JIRA_API_TOKEN").unwrap_or_default();
     let bearer = env_nonempty("JIRA_TOKEN").unwrap_or_default();
-    let encoded = if !email.is_empty() && !token.is_empty() {
-        base64(format!("{email}:{token}").as_bytes())
-    } else {
-        String::new()
-    };
-    let mut result = text.to_owned();
-    for secret in [&encoded, &token, &bearer, &email] {
-        if !secret.is_empty() {
-            result = result.replace(secret.as_str(), "[redacted]");
+    let normalized = email
+        .split_once('@')
+        .map(|(before, _)| before.trim())
+        .unwrap_or(email.as_str());
+    let mut secrets: Vec<String> = Vec::new();
+    let mut add = |value: String| {
+        if !value.is_empty() && !secrets.iter().any(|existing| existing == &value) {
+            secrets.push(value);
         }
+    };
+    add(bearer);
+    if !token.is_empty() {
+        add(token.clone());
+        if !normalized.is_empty() {
+            for user in [normalized, email.as_str()] {
+                if user.is_empty() {
+                    continue;
+                }
+                let joined = format!("{user}:{token}");
+                let encoded = base64(joined.as_bytes());
+                add(format!("Bearer {encoded}"));
+                add(format!("Basic {encoded}"));
+                add(encoded);
+                add(joined);
+            }
+        }
+    }
+    secrets.sort_by_key(|secret| std::cmp::Reverse(secret.chars().count()));
+    let mut result = text.to_owned();
+    for secret in &secrets {
+        result = result.replace(secret.as_str(), "[redacted]");
     }
     result
 }

@@ -270,6 +270,57 @@ fn login_names_stay_readable_while_tokens_and_auth_forms_are_redacted() {
 }
 
 #[test]
+fn prompt_completion_redacts_service_login_forms_in_help() {
+    let fixture = SafetyFixture::new(None);
+    let joined = format!("service-person:{SERVICE_TOKEN}");
+    let encoded = "c2VydmljZS1wZXJzb246c2VydmljZS10b2tlbg==";
+    let summary = format!("Topic {SERVICE_USER} {SERVICE_TOKEN} {joined} {encoded}");
+    fixture
+        .jira
+        .add_issue(issue_with_attachments(&fixture, json!([]), &summary));
+    let config = fixture.config.to_string_lossy().into_owned();
+    for shell in ["zsh", "fish"] {
+        let words = ["kontor", "prompt", "--config-dir", &config, "--from", "T"];
+        let mut command = clean_command();
+        command
+            .current_dir(&fixture.root)
+            .env("KONTOR_COMPLETE", shell)
+            .env("JIRA_EMAIL", JIRA_EMAIL)
+            .env("JIRA_API_TOKEN", JIRA_TOKEN)
+            .env("JIRA_TOKEN", "bearer-secret")
+            .env("SERVICE_USER", SERVICE_USER)
+            .env("SERVICE_TOKEN", SERVICE_TOKEN);
+        if shell == "zsh" {
+            command.env("_CLAP_COMPLETE_INDEX", (words.len() - 1).to_string());
+            command.env("_CLAP_IFS", "\n");
+        }
+        command.arg("--").args(words);
+        let result = command.output().unwrap();
+        assert!(result.status.success(), "{shell}: {result:?}");
+        assert!(result.stderr.is_empty(), "{shell}: {result:?}");
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        assert!(stdout.contains("EXM-1"), "{shell}: {stdout}");
+        assert!(stdout.contains("[redacted]"), "{shell}: {stdout}");
+        assert!(
+            stdout.contains(SERVICE_USER),
+            "{shell}: user e-mail must stay readable: {stdout}"
+        );
+        for secret in [
+            SERVICE_TOKEN,
+            joined.as_str(),
+            encoded,
+            "service-person:service-token",
+            "c2VydmljZS1wZXJzb25AZXhhbXBsZS5pbnZhbGlkOnNlcnZpY2UtdG9rZW4=",
+        ] {
+            assert!(
+                !stdout.contains(secret),
+                "{shell}: leaked {secret}: {stdout}"
+            );
+        }
+    }
+}
+
+#[test]
 fn service_failure_redacts_login_and_screen_output_strips_terminal_controls() {
     let fixture = SafetyFixture::new(None);
     fixture.jira.add_issue(issue_with_attachments(
@@ -277,10 +328,14 @@ fn service_failure_redacts_login_and_screen_output_strips_terminal_controls() {
         json!([]),
         &format!("Bad \u{1b}[31mred\u{7} summary {JIRA_TOKEN} {SERVICE_TOKEN}"),
     ));
+    let joined = format!("service-person:{SERVICE_TOKEN}");
+    let encoded = "c2VydmljZS1wZXJzb246c2VydmljZS10b2tlbg==";
     fixture.service.set_raw(
         500,
         &json!({
-            "message": format!("leak {SERVICE_TOKEN} {SERVICE_USER} {JIRA_TOKEN} Bearer {JIRA_TOKEN}")
+            "message": format!(
+                "leak {SERVICE_USER} {JIRA_EMAIL} {SERVICE_TOKEN} {joined} {encoded}"
+            )
         })
         .to_string(),
     );
@@ -291,12 +346,14 @@ fn service_failure_redacts_login_and_screen_output_strips_terminal_controls() {
     assert!(!stderr.contains('\u{1b}'), "{stderr:?}");
     assert!(!stderr.contains('\u{7}'), "{stderr:?}");
     assert!(stderr.contains("[redacted]"), "{stderr}");
+    assert!(stderr.contains(SERVICE_USER), "{stderr}");
+    assert!(stderr.contains(JIRA_EMAIL), "{stderr}");
     for secret in [
         SERVICE_TOKEN,
-        SERVICE_USER,
+        joined.as_str(),
+        encoded,
         JIRA_TOKEN,
         "bearer-secret",
-        JIRA_EMAIL,
     ] {
         assert!(!stderr.contains(secret), "leak {secret}: {stderr}");
     }

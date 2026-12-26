@@ -700,9 +700,12 @@ service to write the commit subject and body. Every key in the optional
 The service receives `POST` with JSON `{"prompt": ...}` and the header
 `Authorization: Bearer base64(<user>:<token>)`, and answers JSON
 `{"content": ...}`. The request has a 90-second bound and an answer larger than
-65,536 bytes is refused. The token, header, user value and encoded login are
-never printed, written to arguments, passed to Git children or hooks, or sent to
-a redirect target. The prompt diff is taken from one temporary-index snapshot of
+65,536 bytes is refused. Tokens, joined login forms and encoded Authorization
+forms are never printed, written to arguments or sent to a redirect target;
+user names and e-mail addresses stay readable in diagnostics. Every child
+process loses the configured login variables and any variable whose value is
+or contains one of those credential forms, and redirects are never followed.
+The prompt diff is taken from one temporary-index snapshot of
 exactly the commit content (the staged index, plus tracked unstaged changes with
 `--include-unstaged`, plus untracked files with `--include-untracked`), bounded
 by the existing diff budget (500,000 bytes total, 100,000 per file, a 40,000-byte
@@ -757,42 +760,55 @@ folder is always resolved below the workspace root passed with
   refuses `/`, `..`, backslash and control characters, refuses a symlink that
   resolves outside the workspace folder, runs `code` directly without a shell
   with the full path, and returns `code`'s non-zero exit status. A missing
-  `code` command reports one clear diagnostic and exits 1. Login environment
-  variables are removed from the child.
-- `kontor workspace doctor [--fix]` accepts JSONC comments and trailing commas,
-  exits 0 when clean, 1 on warnings and 2 on blocking findings. `--fix` removes
-  only duplicate folder entries byte-preservingly (comments, order, spacing and
-  unknown entries stay intact) and writes the result through a temporary file
-  in the same folder as the file's target; a symbolic link stays a link and its
-  target is updated. No other file is written.
+  `code` command reports one clear diagnostic and exits 1. Login variables and
+  any child environment variable containing a login, token, joined or encoded
+  credential form are removed from the child.
+- A symlinked workspaces folder, or a symlinked component of a configured
+  folder path, is refused consistently by `list`, `open`, `doctor` and
+  `doctor --fix` with one blocking diagnostic and exit 2; `--fix` never writes
+  through it. Individual `.code-workspace` file symlinks keep their own
+  contained-target rule.
+- `kontor workspace doctor [--fix]` accepts JSONC comments and trailing commas
+  and valid JSON numbers including big integers; nesting deeper than the
+  parser bound is a blocking finding. It exits 0 when clean, 1 on warnings and
+  2 on blocking findings. `--fix` removes only duplicate folder entries
+  byte-preservingly (comments, order, spacing and unknown entries stay intact)
+  and writes the result through a temporary file in the same folder as the
+  file's target; a symbolic link stays a link and its target is updated. A
+  duplicate fix is counted and reported only after the write succeeds; a
+  failed write is blocking with exit 2 and leaves the file intact. No other
+  file is written.
 
 ### Work-start prompt service (`project.work_prompt`)
 
 `kontor prompt --from <key or search>` reads one Jira issue and asks a
 configured service to write a work-start prompt. An exact issue key is read
 directly from the issue endpoint (a missing key reports no match); words and
-number prefixes use Jira search. Every key in the optional
-`project.work_prompt` block is optional:
+number prefixes use Jira search. The `project.work_prompt` block itself is
+optional; the table lists every key and what happens when it is omitted:
 
-| Key | Meaning |
+| Key | Meaning and omission behavior |
 | --- | --- |
-| `service` | Absolute URL of the prompt-generation service. It must use `https`, except `http` is allowed only on `localhost` or `127.0.0.1`. Credentials in the URL are refused and redirects are never followed. |
-| `prompt_file` | Relative path to the prompt template inside the selected config folder; the same containment rules as `commit_message.prompt_file` apply. Omitted uses the built-in project-neutral template. The placeholders are `{{ISSUE_KEY}}`, `{{ISSUE_URL}}`, `{{ISSUE_TYPE}}`, `{{ISSUE_SUMMARY}}`, `{{COMMENTS}}`, `{{FIGMA_DESIGNS}}`, `{{ATTACHMENT_INSIGHTS}}`, and `{{ISSUE_PAYLOAD}}` (`{{ISSUE_TOON}}` and `{{ISSUE_JSON}}` are accepted aliases for the compact JSON payload). Replacement is single-pass, so placeholder-like text inside issue data is never expanded again. |
-| `user_env` | Environment variable holding the service user name or e-mail; falls back to `project.commit_message.user_env`, then `JIRA_EMAIL`. The part before `@` is sent. |
-| `token_env` | Environment variable holding the service token; falls back to `project.commit_message.token_env`. When neither is configured the command fails with `project.work_prompt.token_env is not configured`. |
-| `field` | Jira field id written by `--write-field` (also hidden alias `--write-ai-interpretation`). It has no built-in site default; a missing value fails at the write stage, after any printed prompt text. |
-| `field_title` | Heading text placed at the top of the written ADF document and required from existing non-empty field content. Defaults to `Start text`. Existing non-empty content whose top heading differs is refused unless `--force` is given. |
-| `design_note` | Project guidance placed before `Linked Jira designs:` when the issue has linked Figma references. Omitted emits only `Linked Jira designs:` and the references. |
-| `leave_out` | List of site field ids (for example additional `customfield_*` ids) omitted from the sanitized issue payload in addition to the generic noise keys. |
+| `service` | Absolute URL of the prompt-generation service, required for `kontor prompt` to generate text. It must use `https`, except `http` is allowed only on `localhost` or `127.0.0.1`; credentials in the URL are refused and redirects are never followed. Omitted fails with the one-line reason `project.work_prompt.service is not configured`. |
+| `prompt_file` | Relative path to the prompt template inside the selected config folder; the same containment rules as `commit_message.prompt_file` apply. Omitted uses the built-in project-neutral template; an invalid, missing, escaping or empty file fails with a one-line error. The placeholders are `{{ISSUE_KEY}}`, `{{ISSUE_URL}}`, `{{ISSUE_TYPE}}`, `{{ISSUE_SUMMARY}}`, `{{COMMENTS}}`, `{{FIGMA_DESIGNS}}`, `{{ATTACHMENT_INSIGHTS}}`, and `{{ISSUE_PAYLOAD}}` (`{{ISSUE_TOON}}` and `{{ISSUE_JSON}}` are accepted aliases for the compact JSON payload). Replacement is single-pass, so placeholder-like text inside issue data is never expanded again. |
+| `user_env` | Environment variable holding the service user name or e-mail; falls back to `project.commit_message.user_env`, then `JIRA_EMAIL`. The part before `@` is sent. An unset or empty resolved variable fails with a one-line error naming that variable. |
+| `token_env` | Environment variable holding the service token; falls back to `project.commit_message.token_env`. When neither is configured the command fails with the one-line reason `project.work_prompt.token_env is not configured`; an unset or empty resolved variable fails naming that variable. |
+| `field` | Jira field id written by `--write-field` (also hidden alias `--write-ai-interpretation`). It has no built-in site default; omitted fails at the write stage, after any printed prompt text, with the one-line reason `project.work_prompt.field is not configured`. |
+| `field_title` | Heading text placed at the top of the written ADF document and the marker the command recognises on existing non-empty content. Defaults to `Start text`. Existing non-empty content whose top heading is not that marker is refused unless `--force` replaces anything else; the heading is a content guard, not proof that this command wrote earlier text. |
+| `design_note` | Project guidance placed before `Linked Jira designs:` when the issue has linked Figma references. Omitted emits only `Linked Jira designs:` and the references; it adds nothing when there are no linked designs. |
+| `leave_out` | List of site field ids (for example additional `customfield_*` ids) omitted from the sanitized issue payload in addition to the generic noise keys. Omitted adds no extra ids. |
 
 The service receives `POST` with JSON `{"prompt": ...}` and the header
 `Authorization: Bearer base64(<user>:<token>)`, and answers JSON
 `{"content": ...}`; the same URL, no-redirect, 90-second timeout, answer size
-bound and login redaction as `project.commit_message` apply. Issue text is sent
-only to the configured prompt service and Jira site. Attachment pictures are
-fetched only from the configured Jira site (a different origin, URL credentials
-and redirects are refused), at most three attachments, 5 MB each; image text
-uses macOS Vision OCR in memory (no temporary file) with at most 500 extracted
+bound and token/joined/encoded login-form redaction as
+`project.commit_message` apply, while user names and e-mail addresses stay
+readable in diagnostics. Issue text is sent only to the configured prompt
+service and Jira site. Issue completion help redacts the same Jira and
+configured service credential forms. Attachment pictures are fetched only from
+the configured Jira site (a different origin, URL credentials and redirects
+are refused), at most three attachments, 5 MB each; image text uses macOS
+Vision OCR in memory (no temporary file) with at most 500 extracted
 characters, other machines report `OCR is unavailable on this machine`, and
 videos are not downloaded and report `video was not analyzed` without running
 a video converter or writing temporary files. The sanitized issue payload is
@@ -802,16 +818,21 @@ compact JSON (not TOON).
 without `--stdout`) to standard output; resolution, preview (`--print-prompt`,
 hidden alias `--print-input`), ignored-key summaries, copy and write notes go
 to standard error. Jira and service text is stripped of terminal control codes
-before it reaches the screen, logins are never printed, passed to children or
-sent to redirects, and later failures (copy or field write) never hide prompt
-text already printed. `--append TEXT` is repeatable and appends an
-`Additional user context:` section. `--write-field` reads the current field,
-refuses non-empty content without the configured top heading unless `--force`,
-writes one PUT, then reads the field back and verifies it matches; after an
-unclear write answer it reads back, counts an equal read-back as written, and
-otherwise reports the field as unverified with the issue and field to check.
-An interruption after the update was sent also reports the field as unverified
-with that check.
+before it reaches the screen; tokens, joined login forms and encoded
+Authorization forms are never printed, passed to children or sent to
+redirects, while user names and e-mail addresses stay readable. Every child
+loses variables named as logins and any variable whose value is or contains a
+configured credential form. Later failures (copy or field write) never hide
+prompt text already printed. `--append TEXT` is repeatable and appends an
+`Additional user context:` section. `--write-field` reads the current field;
+existing non-empty content is replaced only when its top heading is the
+configured `field_title` marker the command recognises, or when `--force`
+replaces anything else (for example `kontor prompt --write-field --force`).
+It writes one PUT and reads the field back. An unclear write answer is never
+reported as written: it is reported as unverified with non-zero exit even when
+the read-back matches, saying what the read-back showed, and naming the issue
+and field to check. An interruption after the update was sent also reports the
+field as unverified with that check.
 
 ### Selected team, profile, domain and committee authoring
 
