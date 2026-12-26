@@ -63,7 +63,8 @@ fn main() -> std::process::ExitCode {
 async fn run() -> ExitClass {
     let matches = commands::build().get_matches();
     if let Some((
-        group @ ("fleet" | "git" | "jira" | "plan" | "session" | "worktree" | "acp" | "acpupr"),
+        group @ ("fleet" | "git" | "jira" | "plan" | "session" | "sync" | "worktree" | "acp"
+        | "acpupr"),
         group_matches,
     )) = matches.subcommand()
     {
@@ -93,6 +94,7 @@ async fn run() -> ExitClass {
             "worktree" => git::run_worktree(group_matches),
             "acp" => git::run_acp(group_matches, false),
             "acpupr" => git::run_acp(group_matches, true),
+            "sync" => git::run_sync(group_matches),
             _ => git::run(group_matches),
         };
     }

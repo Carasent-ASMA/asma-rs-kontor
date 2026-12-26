@@ -238,6 +238,47 @@ fn kill_group(pid: u32) {
 #[cfg(not(unix))]
 fn kill_group(_pid: u32) {}
 
+/// Wait for a child in its own process group while observing an interrupt.
+/// On interrupt, send SIGINT to the group first so Git can end normally and
+/// remove its lock files, allow a short grace, then kill the group hard. The
+/// group is cleaned once more after the child exits so helpers such as hooks
+/// cannot outlive it.
+pub(crate) fn wait_child_interruptible(
+    child: &mut std::process::Child,
+) -> std::io::Result<std::process::ExitStatus> {
+    let mut interrupted_run = false;
+    let mut kill_deadline: Option<Instant> = None;
+    loop {
+        match child.try_wait()? {
+            Some(status) => {
+                if interrupted_run {
+                    kill_group(child.id());
+                }
+                return Ok(status);
+            }
+            None => {
+                if kill_deadline.is_none() && interrupted() {
+                    interrupted_run = true;
+                    if !interrupt_group(child.id()) {
+                        let _ = child.kill();
+                    }
+                    kill_deadline = Some(Instant::now() + NETWORK_GRACE);
+                }
+                if let Some(deadline) = kill_deadline
+                    && Instant::now() >= deadline
+                {
+                    kill_group(child.id());
+                    let _ = child.kill();
+                    let status = child.wait()?;
+                    kill_group(child.id());
+                    return Ok(status);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+}
+
 fn execute(command: Command, display: String, verbose: bool, policy: InterruptPolicy) -> RunResult {
     execute_full(command, display, verbose, policy, None, false, None)
 }

@@ -11,6 +11,7 @@ mod branch;
 mod catalog;
 pub(crate) mod checkout;
 mod commit;
+mod completion;
 mod config;
 mod gh;
 mod gitcmd;
@@ -18,11 +19,24 @@ mod jira;
 mod merge_facts;
 mod merge_pr;
 mod name;
+mod pointer_fix;
+mod pointer_targets;
+mod pointer_tracker;
+mod pointers;
+mod prune;
+mod prune_refs;
 mod publication;
+mod pull;
 mod render;
 mod repo;
 mod scope;
 mod status;
+mod sync;
+mod sync_clone;
+mod sync_exec;
+mod sync_lock;
+mod synccheck;
+mod workspace;
 mod worktree;
 
 pub(crate) use config::BranchSettings;
@@ -81,6 +95,22 @@ pub(crate) fn repo_completion(
         .filter(|value| value.to_ascii_lowercase().contains(&needle))
         .map(clap_complete::engine::CompletionCandidate::new)
         .collect()
+}
+
+pub(crate) fn scope_completion(
+    current: &std::ffi::OsStr,
+) -> Vec<clap_complete::engine::CompletionCandidate> {
+    completion::scope_candidates(current)
+}
+
+pub(crate) fn remote_completion(
+    current: &std::ffi::OsStr,
+) -> Vec<clap_complete::engine::CompletionCandidate> {
+    completion::remote_candidates(current)
+}
+
+pub(crate) fn run_sync(sync_matches: &ArgMatches) -> ExitClass {
+    sync::run_top_level(sync_matches)
 }
 
 pub(crate) fn branch_issue_completion(
@@ -195,6 +225,21 @@ pub(crate) fn run(git_matches: &ArgMatches) -> ExitClass {
     }
     if name == "merge-pr" {
         return merge_pr::run(git_matches, status_matches);
+    }
+    if name == "init" {
+        return sync::run_git_init(git_matches, status_matches);
+    }
+    if name == "pull" {
+        return pull::run(git_matches, status_matches);
+    }
+    if name == "prune-branches" {
+        return prune::run_command(git_matches, status_matches);
+    }
+    if name == "verify-pointers" || name == "verify-pointer" {
+        return pointers::run(git_matches, status_matches);
+    }
+    if name == "sync-check" {
+        return synccheck::run(git_matches, status_matches);
     }
     if name != "status" {
         output::note(format!("unknown git command: {name}"));

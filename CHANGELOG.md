@@ -115,6 +115,18 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   any folder, using only the Python standard library. `project.cli.operations`
   may name `plan` to hand `validate`, `sync`, `render` and `export` to
   `kontor plan`. An older `kontor` has no `plan` command.
+- `kontor sync` (`--dry-run` plans without changes) clones missing or empty
+  modules, fast-forwards clean ones on their catalog branch, skips every other
+  state with a reason, retries temporary fetch failures, and with `--force-drop`
+  discards work only on a module's own catalog branch. `kontor git init` is
+  the same command and warns that `--remote` and `--no-recursive` do nothing.
+  `kontor git pull` fast-forwards only and refuses `--with-dependents`;
+  `kontor git prune-branches` removes gone-upstream branches and prints a
+  `git branch NAME SHA` recovery line; `kontor git verify-pointers`
+  (`verify-pointer`) and `kontor git sync-check` keep their facts and exit
+  codes. Scope, `--repo` and `--remote` complete in shells, and one
+  `project.cli.operations.sync` setting hands `sync`, `git init`, `git pull`,
+  `git prune-branches`, `git verify-pointers`/`verify-pointer` and `git sync-check` to `kontor`.
 - `kontor jira create`, `kontor jira describe` and `kontor jira assign` are
   local Jira write commands with no daemon, credential file or MCP tool. Their
   closed Markdown-to-ADF converter lives in `kontor-jira` and accepts headings,

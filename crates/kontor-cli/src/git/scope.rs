@@ -69,6 +69,7 @@ pub(crate) fn worktree_entry(
     Some(RepoEntry {
         path: scope.to_owned(),
         url: String::new(),
+        branch: String::new(),
     })
 }
 
@@ -98,6 +99,7 @@ pub(crate) fn infer_from_cwd(
         all.push(RepoEntry {
             path: discovered,
             url: String::new(),
+            branch: String::new(),
         });
     }
     all.sort_by(|left, right| left.path.cmp(&right.path));
