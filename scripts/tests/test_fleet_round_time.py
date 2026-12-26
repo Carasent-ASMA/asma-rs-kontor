@@ -154,6 +154,28 @@ class RestartReads(unittest.TestCase):
         self.assertGreater(len(read), 1)
         self.assertEqual(self.sent, [])
 
+    def test_workspace_renamed_during_recheck_vacant_refuses_before_restart(self):
+        self.start()
+        original_vacant = d._vacant
+        changed = {"on": True}
+
+        def vacant(*args, **kwargs):
+            if changed["on"]:
+                changed["on"] = False
+                self.space_name = "TSW • OTHER"
+            return original_vacant(*args, **kwargs)
+
+        with patch.object(d, "_vacant", vacant):
+            self.assertEqual(self.scan()[0]["status"], "held")
+        self.assertNotIn("switch", self.calls)
+        self.assertEqual(self.sent, [])
+        self.assertEqual(
+            d._read_state(self.project, fixture.GOAL)["recovery"]["attempts"], []
+        )
+        self.space_name = "TSW • TEST-1"
+        self.assertEqual(self.scan()[0]["status"], "reply_observed")
+        self.assertEqual(self.calls.count("switch"), 1)
+
 
 class LeadPaths(unittest.TestCase):
     def owner(self):
@@ -206,9 +228,15 @@ class LeadCheckLists(unittest.TestCase):
         locals()[_name] = getattr(lead_fixture.LeadCorrections, _name)
     project = lead_fixture.LeadCorrections.project
 
+    def phase(self, goal):
+        try:
+            return self.state(goal).get("phase")
+        except ValueError:
+            return None
+
     def trace_reads(self, brief, run):
         world = self.world
-        events, reads = [], {}
+        events, reads = [], []
 
         def sent():
             return any(row["text"].startswith(brief) for row in world.requests())
@@ -218,11 +246,9 @@ class LeadCheckLists(unittest.TestCase):
 
         def paseo(*args):
             if args[:2] in (("project", "ls"), ("workspace", "ls")) and not sent():
-                listing = d._listing.get()
-                if listing is not None:
-                    key = id(listing)
-                    reads.setdefault(key, []).append(args[:2])
-                    events.append(("read", key))
+                self.assertIsNone(d._listing.get())
+                reads.append(args[:2])
+                events.append(("read", args[0]))
             return original_paseo(*args)
 
         def resolve(*args, **kwargs):
@@ -239,22 +265,21 @@ class LeadCheckLists(unittest.TestCase):
         return reads, events
 
     def assert_fresh_reads(self, reads, events, checks):
-        self.assertEqual(len(reads), checks)
-        for count in reads.values():
-            self.assertEqual(count.count(("project", "ls")), 1)
-            self.assertEqual(count.count(("workspace", "ls")), 1)
+        self.assertEqual(reads.count(("project", "ls")), checks)
+        self.assertEqual(reads.count(("workspace", "ls")), checks)
+        self.assertEqual(len(events), 2 * checks + 2)
         self.assertEqual(events[-1], ("route",))
         self.assertEqual(sum(event == ("route",) for event in events), 2)
         self.assertIsNone(d._listing.get())
 
-    def test_first_start_reads_both_lists_once_before_new_route_and_send(self):
+    def test_first_start_reads_lists_fresh_before_new_route_and_send(self):
         self.define_goal("build-reads", "DEV", lead_fixture.BINDING_BUILD, lead_fixture.BUILD_BRIEF)
         reads, events = self.trace_reads(
             lead_fixture.BUILD_BRIEF, lambda: self.deliver("build-reads")
         )
-        self.assert_fresh_reads(reads, events, 1)
+        self.assert_fresh_reads(reads, events, 5)
 
-    def test_correction_reads_both_lists_once_before_new_route_and_send(self):
+    def test_correction_reads_lists_fresh_before_new_route_and_send(self):
         worker = self.prepare_build("build-reads-correction")
         self.define_goal(
             "fix-reads", "DEV", lead_fixture.BINDING_BUILD, lead_fixture.FIX_BRIEF
@@ -262,7 +287,7 @@ class LeadCheckLists(unittest.TestCase):
         reads, events = self.trace_reads(
             lead_fixture.FIX_BRIEF, lambda: self.deliver("fix-reads")
         )
-        self.assert_fresh_reads(reads, events, 2)
+        self.assert_fresh_reads(reads, events, 6)
         self.assertEqual(
             self.state("fix-reads")["attempts"][-1]["agent_id"], worker
         )
@@ -288,7 +313,7 @@ class LeadCheckLists(unittest.TestCase):
             )
 
         def checkout(place):
-            if d._listing.get() is not None and not changed["on"]:
+            if self.phase("build-workspace") == "sending" and not changed["on"]:
                 changed["on"] = True
             return original_checkout(place)
 
@@ -311,6 +336,52 @@ class LeadCheckLists(unittest.TestCase):
 
     def test_workspace_closed_during_slow_reads_is_refused_before_send(self):
         self.refuse_workspace_change_during_slow_reads(close=True)
+
+    def test_workspace_renamed_during_release_vacant_refuses_then_retry_works(self):
+        goal = "build-release-rename"
+        self.define_goal(goal, "DEV", lead_fixture.BINDING_BUILD, lead_fixture.BUILD_BRIEF)
+        original_paseo = self.world.paseo
+        original_vacant = d._vacant
+        changed = {"rename_next": True, "renamed": False}
+
+        def paseo(args):
+            result = original_paseo(args)
+            if not (changed["renamed"] and args[:2] == ["workspace", "ls"]):
+                return result
+            rows = json.loads(result.stdout)
+            for row in rows:
+                row["name"] = "TSW • OTHER"
+            return subprocess.CompletedProcess(
+                result.args, result.returncode, json.dumps(rows), result.stderr
+            )
+
+        def vacant(*args, **kwargs):
+            if self.phase(goal) == "sending" and changed["rename_next"]:
+                changed["rename_next"] = False
+                changed["renamed"] = True
+            return original_vacant(*args, **kwargs)
+
+        with (
+            patch.object(self.world, "paseo", paseo),
+            patch.object(d, "_vacant", vacant),
+        ):
+            with self.assertRaisesRegex(
+                ValueError, r"^Seat no longer ready\. Workspace identity changed\.$"
+            ):
+                self.deliver(goal)
+            self.assertEqual(self.world.requests(), [])
+            self.assertEqual(
+                [m["kind"] for a in self.world.agents.values() for m in a["messages"]],
+                ["ready"],
+            )
+            self.assertEqual(self.state(goal)["phase"], "placing")
+            changed["renamed"] = False
+            self.assertEqual(self.deliver(goal)["status"], "accepted")
+        self.assertEqual(len(self.orders(lead_fixture.BUILD_BRIEF, self.world)), 1)
+        self.assertEqual(
+            [m["kind"] for a in self.world.agents.values() for m in a["messages"]],
+            ["ready", "order"],
+        )
 
     def test_ready_check_refuses_workspace_renamed_after_route(self):
         self.prepare_build("build-ready-rename")
@@ -383,7 +454,8 @@ class LeadCheckLists(unittest.TestCase):
         armed = {"on": False}
 
         def vacant(*args, **kwargs):
-            if d._listing.get() is not None and not armed["on"]:
+            if self.phase("build-last-fail") == "sending" and not armed["on"]:
+                armed["on"] = True
                 raise ValueError("Last check failed.")
             return original_vacant(*args, **kwargs)
 
@@ -397,7 +469,7 @@ class LeadCheckLists(unittest.TestCase):
         reads, events = self.trace_reads(
             lead_fixture.BUILD_BRIEF, lambda: self.deliver("build-last-fail")
         )
-        self.assert_fresh_reads(reads, events, 1)
+        self.assert_fresh_reads(reads, events, 5)
         self.assertEqual(len(self.world.requests()), 1)
         self.assertIsNone(d._listing.get())
 
@@ -415,7 +487,7 @@ class LeadCheckLists(unittest.TestCase):
         routes = []
 
         def vacant(*args, **kwargs):
-            if d._listing.get() is not None and not state["slow"]:
+            if self.phase(goal) == "sending" and not state["slow"]:
                 state["calls"] += 1
                 if state["calls"] == call_index:
                     state["slow"] = True
@@ -471,7 +543,7 @@ class LeadCheckLists(unittest.TestCase):
 
     def test_correction_115_seconds_sends_once_on_fresh_route(self):
         with self.run_slow(
-            "fix-115", correction=True, seconds=115, call_index=2
+            "fix-115", correction=True, seconds=115
         ) as (clock, routes, worker, _):
             receipt = self.deliver("fix-115")
             self.assertEqual(receipt["status"], "accepted")
@@ -503,7 +575,7 @@ class LeadCheckLists(unittest.TestCase):
 
     def test_correction_181_seconds_refuses_with_limit_then_retry(self):
         with self.run_slow(
-            "fix-181", correction=True, seconds=181, call_index=2
+            "fix-181", correction=True, seconds=181
         ) as (clock, routes, worker, _):
             with self.assertRaises(ValueError) as caught:
                 self.deliver("fix-181")
@@ -529,7 +601,7 @@ class LeadCheckLists(unittest.TestCase):
             return {**route, "model": "changed-model", "effort": "low"}
 
         with self.run_slow(
-            "fix-route-change", correction=True, seconds=0, call_index=2,
+            "fix-route-change", correction=True, seconds=0,
             mutate=changed,
         ) as (clock, routes, worker, _):
             with self.assertRaisesRegex(
@@ -588,7 +660,7 @@ class LeadCheckLists(unittest.TestCase):
         changed = {"on": False}
 
         def vacant(*args, **kwargs):
-            if d._listing.get() is not None and not changed["on"]:
+            if self.phase("build-message") == "sending" and not changed["on"]:
                 changed["on"] = True
                 worker = next(iter(self.world.agents))
                 self.world.add_entry(

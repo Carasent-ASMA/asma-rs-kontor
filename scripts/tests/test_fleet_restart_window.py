@@ -101,7 +101,7 @@ class RestartLimit(unittest.TestCase):
         routes = []
 
         def vacant(*args, **kwargs):
-            if d._listing.get() is not None and not state["slow"]:
+            if not state["slow"]:
                 state["calls"] += 1
                 if state["calls"] == 1:
                     state["slow"] = True

@@ -226,8 +226,14 @@ class SettledSeat(unittest.TestCase):
         state = {"calls": 0, "routes": 0, "slow": False}
         routes = []
 
+        def sending():
+            try:
+                return d._read_state(self.seat.project, NEXT, observe=True).get("phase") == "sending"
+            except ValueError:
+                return False
+
         def vacant(*args, **kwargs):
-            if d._listing.get() is not None and not state["slow"]:
+            if sending() and not state["slow"]:
                 state["calls"] += 1
                 if state["calls"] == call_index:
                     state["slow"] = True

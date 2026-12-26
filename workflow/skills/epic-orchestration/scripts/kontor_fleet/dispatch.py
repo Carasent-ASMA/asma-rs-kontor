@@ -18,7 +18,7 @@ import sys
 import tempfile
 import time
 import uuid
-from contextlib import closing, contextmanager
+from contextlib import closing
 from contextvars import ContextVar
 from copy import deepcopy
 from datetime import datetime, timezone
@@ -138,24 +138,7 @@ def _listed(*args: str) -> list[dict]:
 def _fresh_listing() -> None:
     """A restart or a send never reads the round's shared lists."""
     if _listing.get() is not None:
-        _listing.set({})
-
-
-@contextmanager
-def _fresh_lists():
-    """One check reads new project and workspace lists once, then drops them."""
-    token = _listing.set({})
-    try:
-        yield
-    finally:
-        _listing.reset(token)
-
-
-def _checked(function):
-    def run():
-        with _fresh_lists():
-            return function()
-    return run
+        _listing.set(None)
 
 
 _SEAT_ID = re.compile(
@@ -1918,7 +1901,6 @@ def _supervise(
             failure_text = last["text"]
             failed = {a["agent_id"] for a in state["attempts"][:-1]}
 
-            @_checked
             def recheck():
                 require(
                     {s["id"] for s in _native(goal)}
@@ -2999,7 +2981,6 @@ def _dispatch(
     def correction_ready(attempt_value, route_value, closed=False):
         release_error = None
 
-        @_checked
         def ready_release():
             nonlocal release_error
             try:
@@ -3426,7 +3407,6 @@ def _dispatch(
         lead_subscribed = None
         release_error = None
 
-        @_checked
         def release():
             nonlocal issued, lead_subscribed
             require(not needs_watch or enrolled, _ENROLLMENT_FAILED)
