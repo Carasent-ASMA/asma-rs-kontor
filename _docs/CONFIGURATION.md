@@ -1174,37 +1174,65 @@ unique native session IDs and an independent configured model company.
 After a quota pause, a failed seat, an uncertain launch, or a restart, a later
 attempt reconciles the durable launch identity in `<folder>/launches.jsonl`
 before trying again, recovers any report the original session produced, and
-runs only the missing consultations. Once a report is durably checkpointed its
-launch is consumed, so a later explicit `/desk review` starts fresh sessions
-instead of replaying old answers. It does not repeat completed ones, drop
-their confirmed blockers or turn incomplete coverage green, and it never reuses
-evidence after those inputs change.
+runs only the missing consultations. A valid unfinished checkpoint is admitted
+even when no paired checker is currently usable: the saved checker report is
+validated against the configured settings, and only currently available
+independent specialist routes are launched for missing roles. A failed
+`Being reviewed` or result status write does not block consultation recovery;
+publication is retried separately and retains a confirmed blocker. Once a
+report is durably checkpointed its launch is consumed, so a later explicit
+`/desk review` starts fresh sessions instead of replaying old answers. It does
+not repeat completed ones, drop their confirmed blockers or turn incomplete
+coverage green, and it never reuses evidence after those inputs change.
 
 Every native Paseo launch is charged atomically before it can spend, across
-jobs and every model fallback, including launches later discarded. The rolling
-24 hour `sessions_per_day` budget counts those durable charges plus any legacy
-unmetered lines in the existing `reviews.jsonl` log; `reviews.jsonl` keeps its
-start/end format. A launch's request identity is persisted before its create
-and reused for reconciliation, and an unconfirmed launch keeps its slot held
-until terminal readback or confirmed cleanup.
+jobs and every model fallback, including launches later discarded. The clock is
+read, charges counted and the reservation written under the launch-ledger lock;
+future-dated charges after a clock rollback still count conservatively. The
+rolling 24 hour `sessions_per_day` budget counts those durable charges plus any
+legacy unmetered lines in the existing `reviews.jsonl` log; `reviews.jsonl`
+keeps its start/end format. The budget gates new launches only, never
+readback or reconciliation of already-charged work. A request proved unsent is
+recorded as such and releases its charge. On a connection that advertises the
+Paseo creation lifecycle, a review launch uses the keyed create with the
+durable launch identity as `idempotencyKey` and `agentId`, reconciles an
+unconfirmed result through the creation journal and exact agent, workspace,
+route, posture and first-turn readback, and never resends the create. Older
+connections remain lookup-only. A launch or cleanup keeps its charge and slot
+until exact terminal or settled evidence; a zero CLI stop exit is not enough
+because Paseo may treat a stop before `running` as a successful no-op, and an
+unverified identity is never cancelled.
 
-Publication is bound to the exact review inputs and attempt. A changed title,
-body, base or head is rechecked immediately before publication and again before
-the mark, aborting the stale result instead of marking the current commit. A
-post and readback carry
-an exact scope/attempt/result hidden marker, so a restart restores only the
-accepted post's mark and a newer `/desk review` arriving before readback cannot
-cause a duplicate submission; the finished result is published once.
+`STOP` is rechecked under the launch-ledger lock and immediately before the
+actual socket writer after any connection wait; an unsent reservation is
+recorded unsent while a possibly sent request keeps its charge and remains
+subject to readback.
+
+Publication is bound to the exact review inputs, attempt and admitted explicit
+orders. Effective review policy is reread before posting, marking or restoring;
+a verified supersession marker admits the current policy scope even when an
+older terminal mark would otherwise suppress it. A changed title, body, base
+or head is rechecked immediately before posting, marking and restoring a lost
+mark, aborting the stale result instead of marking the current commit. Posts
+and marks have separate receipts, and admitted `/desk review` orders are
+recorded by GitHub id in `<folder>/orders`, independent of status timestamps.
+A post and readback carry an exact scope/attempt/result hidden marker, so a
+restart restores only the accepted post's mark when the saved state and text
+still match its guarded retained coverage; inconsistent or missing coverage
+holds instead of restoring green. An ambiguous post stays pending until its
+exact authored marker is found or GitHub clearly refused it, without resending;
+a newer explicit order survives restoring an older mark and runs once.
 
 Remaining limits are narrower. `max_specialists` is a per-review concurrency
 ceiling, so simultaneous review jobs can still run up to `at_once *
 max_specialists` specialist sessions together even though the daily session
-budget is atomic across them. An unconfirmed launch holds its lookup slot and
-halts further batches for that review until reconciled. `STOP` is checked
-before room dispatch, before a checker or model fallback starts and before each
-batch; sessions already running in a batch are not cancelled by `STOP`, they
-finish, count and are saved before no further batch starts. Historical posted
-omissions and legacy head-only post readback are separate future work.
+budget is atomic across them. An unconfirmed launch or failed cleanup holds its
+slot and halts further batches for that review until reconciled. `STOP` is
+checked before room dispatch, before a checker or model fallback starts, before
+each batch and immediately before dispatch; sessions already running in a batch
+are not cancelled by `STOP`, they finish, count and are saved before no further
+batch starts. Historical posted omissions and legacy head-only post readback
+are separate future work.
 
 Before its first review, after a change of Paseo or of the models, and once a
 day, the desk tries to break out of a session with each model, one after

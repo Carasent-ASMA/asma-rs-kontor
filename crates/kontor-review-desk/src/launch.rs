@@ -7,7 +7,7 @@
 //! persisted before the effect so a restart can reconcile it instead of asking
 //! the same role twice.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -108,6 +108,15 @@ pub struct Launch {
     pub number: u64,
     /// Reviewed head.
     pub head: String,
+    /// Whether the create was sent through the keyed creation lifecycle.
+    #[serde(default)]
+    pub keyed: bool,
+    /// Labels the launch asked to carry.
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    /// Paseo workspace the launch was created in.
+    #[serde(default)]
+    pub workspace: String,
 }
 
 /// How one launch ended.
@@ -125,6 +134,8 @@ pub enum EndStatus {
     NotCreated,
     /// The desk stopped the session.
     Stopped,
+    /// The request was provably not written to Paseo.
+    Unsent,
 }
 
 /// Terminal launch record.
@@ -222,26 +233,41 @@ fn append(folder: &Path, line: &Value) -> Result<(), String> {
 }
 
 /// Sessions reserved in the launch journal within the rolling 24 hours.
+///
+/// Future-dated reservations are counted conservatively: after a clock
+/// rollback a charged launch must not become free until it also leaves the
+/// rolling window. A launch recorded `unsent` never spent anything.
 #[must_use]
 pub fn recent_launches(log: &str, now: Timestamp) -> usize {
     let cutoff = now - 24.hours();
-    let mut count = 0;
+    let mut launches: Vec<(String, Timestamp)> = Vec::new();
+    let mut unsent: BTreeSet<String> = BTreeSet::new();
     for line in log.lines() {
         let Ok(value) = serde_json::from_str::<Value>(line) else {
             continue;
         };
-        if value["event"] != "launch" {
-            continue;
-        }
-        let at = value["at"]
-            .as_str()
-            .and_then(|text| text.parse::<Timestamp>().ok());
-        let Some(at) = at else { continue };
-        if at >= cutoff && at <= now {
-            count += 1;
+        match value["event"].as_str() {
+            Some("launch") => {
+                let at = value["at"]
+                    .as_str()
+                    .and_then(|text| text.parse::<Timestamp>().ok());
+                if let Some(at) = at {
+                    let id = value["id"].as_str().unwrap_or_default().to_owned();
+                    launches.push((id, at));
+                }
+            }
+            Some("launch_end") if value["status"] == "unsent" => {
+                if let Some(id) = value["id"].as_str() {
+                    unsent.insert(id.to_owned());
+                }
+            }
+            _ => {}
         }
     }
-    count
+    launches
+        .into_iter()
+        .filter(|(id, at)| *at >= cutoff && !unsent.contains(id))
+        .count()
 }
 
 /// Legacy session counts from the pre-ledger `reviews.jsonl` format. New lines
@@ -258,7 +284,7 @@ pub fn legacy_sessions(log: &str, now: Timestamp) -> usize {
         let at = value["at"]
             .as_str()
             .and_then(|at| at.parse::<Timestamp>().ok());
-        if at.is_none_or(|at| at < cutoff || at > now) {
+        if at.is_none_or(|at| at < cutoff) {
             continue;
         }
         if value["event"] == "start" {
@@ -277,27 +303,48 @@ pub fn used_sessions(folder: &Path, log: &str, now: Timestamp) -> Result<usize, 
     Ok(recent_launches(&ledger, now) + legacy_sessions(log, now))
 }
 
+/// What one atomic reservation decided.
+#[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
+pub enum ReserveOutcome {
+    /// The launch was charged and its durable identity persisted.
+    Launched(Launch),
+    /// The rolling session allowance is exhausted.
+    Limit,
+    /// `STOP` was present under the ledger lock.
+    Stop,
+}
+
 /// Atomically charge and persist one launch identity before its native create.
 ///
-/// `Ok(None)` means the rolling session allowance is exhausted and nothing was
-/// reserved or charged.
+/// The clock is read, charges counted and the launch recorded under one ledger
+/// lock. `stop` is rechecked under that same lock so a wait on the lock cannot
+/// reserve after `STOP` appeared.
 ///
 /// # Errors
 /// Says why the journal could not be read or written.
-pub fn reserve(
+#[allow(clippy::too_many_arguments)]
+pub fn reserve_checked(
     meter: &Meter,
     model: &Model,
     role: &Role,
     title: &str,
     room: &str,
-    at: Timestamp,
-) -> Result<Option<Launch>, String> {
+    workspace: &str,
+    labels: &BTreeMap<String, String>,
+    keyed: bool,
+    stop: Option<&(dyn Fn() -> bool + Send + Sync)>,
+) -> Result<ReserveOutcome, String> {
     with_lock(&meter.folder, || {
+        if stop.is_some_and(|stop| stop()) {
+            return Ok(ReserveOutcome::Stop);
+        }
         let ledger = read_file(&meter.folder.join(LEDGER))?;
         let log = read_file(&meter.folder.join(LOG))?;
+        let at = Timestamp::now();
         let used = recent_launches(&ledger, at) + legacy_sessions(&log, at);
         if used >= meter.limit {
-            return Ok(None);
+            return Ok(ReserveOutcome::Limit);
         }
         let launch = Launch {
             id: uuid::Uuid::now_v7().to_string(),
@@ -313,12 +360,38 @@ pub fn reserve(
             repository: meter.repository.clone(),
             number: meter.number,
             head: meter.head.clone(),
+            keyed,
+            labels: labels.clone(),
+            workspace: workspace.to_owned(),
         };
         let mut line = serde_json::to_value(&launch).map_err(|error| error.to_string())?;
         line["event"] = json!("launch");
         append_unlocked(&meter.folder, &line)?;
-        Ok(Some(launch))
+        Ok(ReserveOutcome::Launched(launch))
     })
+}
+
+/// Atomically charge and persist one launch identity before its native create.
+///
+/// `Ok(None)` means the rolling session allowance is exhausted and nothing was
+/// reserved or charged. The clock is read under the ledger lock; the `at`
+/// parameter is kept only for call compatibility with older callers.
+///
+/// # Errors
+/// Says why the journal could not be read or written.
+pub fn reserve(
+    meter: &Meter,
+    model: &Model,
+    role: &Role,
+    title: &str,
+    room: &str,
+    _at: Timestamp,
+) -> Result<Option<Launch>, String> {
+    let labels = BTreeMap::new();
+    match reserve_checked(meter, model, role, title, room, "", &labels, false, None)? {
+        ReserveOutcome::Launched(launch) => Ok(Some(launch)),
+        ReserveOutcome::Limit | ReserveOutcome::Stop => Ok(None),
+    }
 }
 
 /// Record the native session id once a launch is acknowledged or reconciled.
@@ -519,7 +592,7 @@ mod tests {
     #[test]
     fn rolling_ledger_and_legacy_lines_share_one_budget() {
         let folder = tempfile::tempdir().unwrap();
-        let now: Timestamp = "2026-01-20T12:00:00Z".parse().unwrap();
+        let now = Timestamp::now();
         let recent = now - 1.hour();
         let log = format!(
             "{{\"event\":\"start\",\"at\":\"{recent}\",\"checker\":true}}\n\
@@ -563,6 +636,104 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .recoverable()
+        );
+    }
+
+    #[test]
+    fn stop_set_while_waiting_for_the_ledger_prevents_reservation() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let folder = tempfile::tempdir().unwrap();
+        let meter = Meter {
+            folder: folder.path().to_path_buf(),
+            limit: 1,
+            scope: "scope".to_owned(),
+            repository: "owner/name".to_owned(),
+            number: 1,
+            base: "b".to_owned(),
+            head: "h".to_owned(),
+        };
+        let held = lock_file(folder.path()).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_for_thread = Arc::clone(&stop);
+        let (started_tx, started_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let labels = BTreeMap::new();
+            started_tx.send(()).unwrap();
+            let outcome = reserve_checked(
+                &meter,
+                &model(),
+                &Role::checker(),
+                "REV A",
+                "/room",
+                "w",
+                &labels,
+                true,
+                Some(&|| stop_for_thread.load(Ordering::SeqCst)),
+            );
+            done_tx.send(outcome).unwrap();
+        });
+        started_rx.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        stop.store(true, Ordering::SeqCst);
+        drop(held);
+        let outcome = done_rx.recv().unwrap().unwrap();
+        handle.join().unwrap();
+        assert!(matches!(outcome, ReserveOutcome::Stop), "{outcome:?}");
+        assert_eq!(read_ledger(folder.path()).unwrap(), "");
+    }
+
+    #[test]
+    fn future_dated_charges_count_and_unsent_launches_do_not() {
+        let now = Timestamp::now();
+        let future = now + 2.hours();
+        let log = format!(
+            "{{\"event\":\"launch\",\"id\":\"future\",\"at\":\"{future}\"}}\n\
+             {{\"event\":\"launch\",\"id\":\"unsent\",\"at\":\"{future}\"}}\n\
+             {{\"event\":\"launch_end\",\"id\":\"unsent\",\"status\":\"unsent\"}}\n\
+             {{\"event\":\"start\",\"at\":\"{future}\"}}\n"
+        );
+        assert_eq!(recent_launches(&log, now), 1);
+        assert_eq!(legacy_sessions(&log, now), 1);
+
+        let folder = tempfile::tempdir().unwrap();
+        let meter = Meter {
+            folder: folder.path().to_path_buf(),
+            limit: 1,
+            scope: "scope".to_owned(),
+            repository: "owner/name".to_owned(),
+            number: 1,
+            base: "b".to_owned(),
+            head: "h".to_owned(),
+        };
+        std::fs::write(
+            folder.path().join(LEDGER),
+            format!("{{\"event\":\"launch\",\"id\":\"future\",\"at\":\"{future}\"}}\n"),
+        )
+        .unwrap();
+        assert!(
+            reserve(&meter, &model(), &Role::checker(), "REV A", "/room", now)
+                .unwrap()
+                .is_none(),
+            "a future-dated charge must keep blocking after a clock rollback"
+        );
+        std::fs::write(
+            folder.path().join(LEDGER),
+            format!(
+                "{{\"event\":\"launch\",\"id\":\"future\",\"at\":\"{future}\"}}\n\
+                 {{\"event\":\"launch_end\",\"id\":\"future\",\"status\":\"unsent\"}}\n"
+            ),
+        )
+        .unwrap();
+        assert!(
+            reserve(&meter, &model(), &Role::checker(), "REV A", "/room", now)
+                .unwrap()
+                .is_some(),
+            "an unsent reservation releases its charge"
         );
     }
 }

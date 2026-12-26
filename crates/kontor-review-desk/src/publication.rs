@@ -5,6 +5,7 @@
 //! post so a restart can read back the accepted post by its exact marker
 //! instead of restoring a head-only result or posting a duplicate.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -26,6 +27,31 @@ pub struct Last {
     pub text: String,
     /// Whether a review post is part of this result.
     pub post_expected: bool,
+}
+
+/// How far one separate network effect got.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ReceiptState {
+    /// No effect was attempted yet.
+    #[default]
+    None,
+    /// Dispatch was attempted and its outcome is not yet settled.
+    Attempted,
+    /// The effect is confirmed present.
+    Accepted,
+    /// The service proved it refused the effect without accepting it.
+    Refused,
+}
+
+/// Receipt for one separately reconciled effect.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct Receipt {
+    /// Current state of this effect.
+    pub state: ReceiptState,
+    /// Optional bounded detail from the last refusal.
+    #[serde(default)]
+    pub detail: String,
 }
 
 /// Publication state for one exact review scope.
@@ -52,6 +78,15 @@ pub struct Record {
     /// Last result prepared for publication.
     #[serde(default)]
     pub last: Option<Last>,
+    /// Explicit `/desk review` orders admitted by this attempt.
+    #[serde(default)]
+    pub admitted_orders: Vec<String>,
+    /// Separate receipt for the comment post.
+    #[serde(default)]
+    pub post_receipt: Receipt,
+    /// Separate receipt for the commit status write.
+    #[serde(default)]
+    pub status_receipt: Receipt,
 }
 
 impl Record {
@@ -69,6 +104,9 @@ impl Record {
             attempt: uuid::Uuid::now_v7().to_string(),
             mark_set: false,
             last: None,
+            admitted_orders: Vec::new(),
+            post_receipt: Receipt::default(),
+            status_receipt: Receipt::default(),
         }
     }
 
@@ -173,6 +211,197 @@ pub fn remove(folder: &Path, pr: &PullRequest, policy: &str) -> Result<(), Strin
     match load(folder, pr, policy)? {
         Some(_) => fs::remove_file(&file).map_err(|error| error.to_string()),
         None => Ok(()),
+    }
+}
+
+/// Durable consumption of explicit `/desk review` orders by GitHub id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct OrderBook {
+    /// Repository.
+    pub repository: String,
+    /// Pull request number.
+    pub number: u64,
+    /// GitHub ids of orders already admitted by an attempt.
+    #[serde(default)]
+    pub consumed: Vec<String>,
+}
+
+fn orders_path(folder: &Path, pr: &PullRequest) -> PathBuf {
+    folder.join("orders").join(format!(
+        "orders-{}-{}.json",
+        pr.repository.replace('/', "__"),
+        pr.number
+    ))
+}
+
+/// Read consumed order ids for one pull request.
+///
+/// # Errors
+/// Refuses an unreadable, invalid or mismatched order record.
+pub fn load_orders(folder: &Path, pr: &PullRequest) -> Result<Option<OrderBook>, String> {
+    let file = orders_path(folder, pr);
+    let text = match fs::read_to_string(&file) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(format!(
+                "the order record {} could not be read: {error}",
+                file.display()
+            ));
+        }
+    };
+    let book: OrderBook = serde_json::from_str(&text)
+        .map_err(|error| format!("the order record {} is not valid: {error}", file.display()))?;
+    if book.repository != pr.repository || book.number != pr.number {
+        return Err(format!(
+            "the order record {} belongs to another pull request",
+            file.display()
+        ));
+    }
+    Ok(Some(book))
+}
+
+/// Write consumed order ids atomically.
+///
+/// # Errors
+/// Says why the record could not be written.
+pub fn save_orders(folder: &Path, book: &OrderBook) -> Result<(), String> {
+    let pr = PullRequest {
+        repository: book.repository.clone(),
+        number: book.number,
+        title: String::new(),
+        body: String::new(),
+        base: String::new(),
+        head: String::new(),
+    };
+    let file = orders_path(folder, &pr);
+    if let Some(parent) = file.parent() {
+        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let new = file.with_extension("new");
+    let bytes = serde_json::to_vec(book).map_err(|error| error.to_string())?;
+    fs::write(&new, bytes)
+        .and_then(|()| fs::rename(new, file))
+        .map_err(|error| error.to_string())
+}
+
+/// Persist that these explicit order ids were admitted by a durable attempt.
+///
+/// # Errors
+/// Says why the existing record was unsafe or could not be written.
+pub fn consume_orders(folder: &Path, pr: &PullRequest, ids: &[String]) -> Result<(), String> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let mut book = load_orders(folder, pr)?.unwrap_or_else(|| OrderBook {
+        repository: pr.repository.clone(),
+        number: pr.number,
+        consumed: Vec::new(),
+    });
+    let mut set: BTreeSet<String> = book.consumed.into_iter().collect();
+    for id in ids {
+        if !id.is_empty() {
+            set.insert(id.clone());
+        }
+    }
+    book.consumed = set.into_iter().collect();
+    save_orders(folder, &book)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SupersededRecord {
+    repository: String,
+    number: u64,
+    base: String,
+    head: String,
+    title: String,
+    body: String,
+    policy: String,
+}
+
+fn superseded_path(folder: &Path, pr: &PullRequest, policy: &str) -> PathBuf {
+    folder.join("review-superseded").join(format!(
+        "superseded-{}-{}-{}.json",
+        pr.repository.replace('/', "__"),
+        pr.number,
+        scope(pr, policy)
+    ))
+}
+
+/// Remember that the current effective policy superseded an older attempt for
+/// these exact pull request inputs.
+///
+/// # Errors
+/// Says why the marker could not be written.
+pub fn mark_superseded(folder: &Path, pr: &PullRequest, policy: &str) -> Result<(), String> {
+    let file = superseded_path(folder, pr, policy);
+    if let Some(parent) = file.parent() {
+        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let marker = SupersededRecord {
+        repository: pr.repository.clone(),
+        number: pr.number,
+        base: pr.base.clone(),
+        head: pr.head.clone(),
+        title: pr.title.clone(),
+        body: pr.body.clone(),
+        policy: policy.to_owned(),
+    };
+    let new = file.with_extension("new");
+    let bytes = serde_json::to_vec(&marker).map_err(|error| error.to_string())?;
+    fs::write(&new, bytes)
+        .and_then(|()| fs::rename(new, file))
+        .map_err(|error| error.to_string())
+}
+
+/// Whether a verified supersession marker exists for this exact scope.
+///
+/// # Errors
+/// Refuses an unreadable or invalid marker.
+pub fn superseded(folder: &Path, pr: &PullRequest, policy: &str) -> Result<bool, String> {
+    let file = superseded_path(folder, pr, policy);
+    let text = match fs::read_to_string(&file) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(format!(
+                "the supersession marker {} could not be read: {error}",
+                file.display()
+            ));
+        }
+    };
+    let marker: SupersededRecord = serde_json::from_str(&text).map_err(|error| {
+        format!(
+            "the supersession marker {} is not valid: {error}",
+            file.display()
+        )
+    })?;
+    if marker.repository != pr.repository
+        || marker.number != pr.number
+        || marker.base != pr.base
+        || marker.head != pr.head
+        || marker.title != pr.title
+        || marker.body != pr.body
+        || marker.policy != policy
+    {
+        return Err(format!(
+            "the supersession marker {} belongs to other inputs",
+            file.display()
+        ));
+    }
+    Ok(true)
+}
+
+/// Clear a supersession marker once the new attempt has a durable result.
+///
+/// # Errors
+/// Says why the marker could not be removed.
+pub fn clear_superseded(folder: &Path, pr: &PullRequest, policy: &str) -> Result<(), String> {
+    let file = superseded_path(folder, pr, policy);
+    match fs::remove_file(&file) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.to_string()),
     }
 }
 

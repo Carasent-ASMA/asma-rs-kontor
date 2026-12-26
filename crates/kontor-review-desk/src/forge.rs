@@ -34,12 +34,14 @@ const MOST_TALK: usize = 30_000;
 
 const FIELDS: &str = r#"number title body state isDraft baseRefOid headRefOid author{__typename}
  commits(last:1){nodes{commit{committedDate status{context(name:"kontor-pr-desk"){state description createdAt}}}}}
- comments(last:$talk){nodes{body createdAt authorAssociation viewerDidAuthor author{login}}}
- reviews(last:$talk){nodes{body createdAt authorAssociation viewerDidAuthor author{login}}}"#;
+ comments(last:$talk){nodes{id body createdAt authorAssociation viewerDidAuthor author{login}}}
+ reviews(last:$talk){nodes{id body createdAt authorAssociation viewerDidAuthor author{login}}}"#;
 
 /// One comment or review with text.
 #[derive(Debug, Clone)]
 pub struct Post {
+    /// Stable GitHub identity of this comment or review.
+    pub id: String,
     /// Who wrote it.
     pub by: String,
     /// When.
@@ -59,7 +61,7 @@ impl Post {
 
     /// A command stands alone on a line. Text in a quote, in code or in the
     /// desk's own posts is never one.
-    fn orders_review(&self) -> bool {
+    pub fn orders_review(&self) -> bool {
         let mut code = false;
         self.member
             && !self.by_desk()
@@ -109,10 +111,23 @@ impl Open {
         let mut posts = Vec::new();
         for list in ["/comments/nodes", "/reviews/nodes"] {
             for post in node.pointer(list)?.as_array()? {
+                let by = text(&post["author"]["login"]);
+                let at = time(&post["createdAt"])?;
+                let body = text(&post["body"]);
+                let id = text(&post["id"]);
+                let id = if id.is_empty() {
+                    format!(
+                        "legacy:{by}:{at}:{:016x}",
+                        crate::pending::stable_hash(&body)
+                    )
+                } else {
+                    id
+                };
                 posts.push(Post {
-                    by: text(&post["author"]["login"]),
-                    at: time(&post["createdAt"])?,
-                    body: text(&post["body"]),
+                    id,
+                    by,
+                    at,
+                    body,
                     member: matches!(
                         post["authorAssociation"].as_str(),
                         Some("OWNER" | "MEMBER" | "COLLABORATOR")
@@ -162,6 +177,13 @@ impl Open {
             .posts
             .iter()
             .any(|post| post.orders_review() && since.is_none_or(|since| post.at > since));
+        self.waits_with_orders(now, ordered)
+    }
+
+    /// Whether the newest commit waits for a review, given an authoritative
+    /// explicit-order decision made by GitHub id rather than timestamps.
+    #[must_use]
+    pub fn waits_with_orders(&self, now: Timestamp, ordered: bool) -> bool {
         self.ready
             && (ordered
                 || match &self.mark {
@@ -172,6 +194,24 @@ impl Open {
                     Some(mark) if mark.state == "PENDING" => true,
                     Some(mark) => mark.text.ends_with(AGAIN) && now > mark.at + 1.hour(),
                 })
+    }
+
+    /// Explicit review orders on the pull request, oldest first.
+    #[must_use]
+    pub fn review_orders(&self) -> Vec<&Post> {
+        self.posts
+            .iter()
+            .filter(|post| post.orders_review())
+            .collect()
+    }
+
+    /// When the desk's own post carrying this exact marker was created.
+    #[must_use]
+    pub fn marker_at(&self, marker: &str) -> Option<Timestamp> {
+        self.posts
+            .iter()
+            .find(|post| post.by_desk() && post.body.contains(marker))
+            .map(|post| post.at)
     }
 
     /// The result the desk already posted for this commit, when nobody asked for
@@ -418,40 +458,68 @@ impl Forge {
         self.insist(&path, &body).await.map(drop)
     }
 
+    /// One attempt at a result review post, with an exact readback when the
+    /// answer is lost. An ambiguous attempt is never resent: the caller keeps
+    /// its receipt and reconciles the exact authored marker later.
+    ///
+    /// # Errors
+    /// Says why the reviewed pull request changed during readback.
+    pub async fn post_once(&self, pr: &PullRequest, text: &str) -> Result<PostOutcome, String> {
+        let path = format!("repos/{}/pulls/{}/reviews", pr.repository, pr.number);
+        let body = json!({"event": "COMMENT", "commit_id": pr.head, "body": text});
+        let expected = scoped_marker_in(text);
+        match self.api(&path, &body).await {
+            Ok(_) => Ok(PostOutcome::Accepted),
+            Err(reason) => {
+                if refused(&reason) {
+                    return Ok(PostOutcome::Refused(reason));
+                }
+                match self.one(&pr.repository, pr.number).await {
+                    Ok(after) => {
+                        if expected.is_some_and(|marker| after.has_desk_marker(marker)) {
+                            return Ok(PostOutcome::Accepted);
+                        }
+                        if after.pr.repository != pr.repository
+                            || after.pr.number != pr.number
+                            || after.pr.base != pr.base
+                            || after.pr.head != pr.head
+                            || after.pr.title != pr.title
+                            || after.pr.body != pr.body
+                        {
+                            return Err(format!(
+                                "{reason}. The reviewed pull request changed before publication"
+                            ));
+                        }
+                        Ok(PostOutcome::Uncertain(reason))
+                    }
+                    Err(_) => Ok(PostOutcome::Uncertain(reason)),
+                }
+            }
+        }
+    }
+
     /// Post the findings as one review that approves and blocks nothing. It is
     /// sent again only when GitHub does not have it.
     ///
     /// # Errors
     /// Says why GitHub refused it.
     pub async fn post(&self, pr: &PullRequest, text: &str) -> Result<(), String> {
+        let expected = scoped_marker_in(text);
+        if expected.is_some() {
+            return match self.post_once(pr, text).await? {
+                PostOutcome::Accepted => Ok(()),
+                PostOutcome::Refused(reason) | PostOutcome::Uncertain(reason) => Err(reason),
+            };
+        }
         let path = format!("repos/{}/pulls/{}/reviews", pr.repository, pr.number);
         let body = json!({"event": "COMMENT", "commit_id": pr.head, "body": text});
-        let expected = scoped_marker_in(text);
         for pause in PAUSES {
             let Err(reason) = self.api(&path, &body).await else {
                 return Ok(());
             };
             tokio::time::sleep(Duration::from_secs(pause)).await;
-            // GitHub refuses a commit that was replaced. It may also have taken
-            // the post without saying so. A scoped post is found by its exact
-            // marker, even when a newer /desk review arrived before readback.
             let after = self.one(&pr.repository, pr.number).await?;
-            if let Some(marker) = expected {
-                if after.has_desk_marker(marker) {
-                    return Ok(());
-                }
-                if after.pr.repository != pr.repository
-                    || after.pr.number != pr.number
-                    || after.pr.base != pr.base
-                    || after.pr.head != pr.head
-                    || after.pr.title != pr.title
-                    || after.pr.body != pr.body
-                {
-                    return Err(format!(
-                        "{reason}. The reviewed pull request changed before publication"
-                    ));
-                }
-            } else if after.pr.head != pr.head || after.posted().is_some() {
+            if after.pr.head != pr.head || after.posted().is_some() {
                 return Ok(());
             }
             if refused(&reason) {
@@ -460,6 +528,17 @@ impl Forge {
         }
         Err("GitHub did not take the review".to_owned())
     }
+}
+
+/// Result of one scoped review post attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PostOutcome {
+    /// GitHub accepted the post.
+    Accepted,
+    /// GitHub clearly refused it without accepting anything.
+    Refused(String),
+    /// The post may or may not have landed; reconcile by marker, never resend.
+    Uncertain(String),
 }
 
 fn parse_word(word: &str) -> Mark {
@@ -805,6 +884,44 @@ mod tests {
         let script = format!("[ $2 = graphql ] && exec cat answer\n{BROKEN}");
         let reason = gh(home.path(), &script).post(&pr, &text).await.unwrap_err();
         assert!(reason.contains("changed before publication"), "{reason}");
+        let calls = std::fs::read_to_string(home.path().join("calls")).unwrap();
+        assert_eq!(
+            calls
+                .lines()
+                .filter(|line| line.contains("reviews"))
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn a_scoped_post_with_an_empty_readback_is_uncertain_and_not_resent() {
+        let pr = node(Value::Null, json!([])).pr;
+        let mut result = outcome(Mark::ChangesNeeded);
+        result.blocking.push((
+            "REV A".to_owned(),
+            Finding {
+                file: "a.ts".to_owned(),
+                line: 3,
+                problem: "It breaks".to_owned(),
+                failure: "A user sees it break".to_owned(),
+                harm: Harm::Leak,
+                normal_use: true,
+            },
+        ));
+        let marker = scoped_marker("scope", "attempt", "result", &result);
+        let text = post_with_marker(&result, "h", &[], &marker).unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let answer = json!({"data": {"repository": {"pullRequest": raw(Value::Null, json!([]))}}});
+        std::fs::write(home.path().join("answer"), answer.to_string()).unwrap();
+        let script =
+            "[ $2 = graphql ] && exec cat answer\necho 'gh: Bad Gateway (HTTP 502)' >&2; exit 1\n"
+                .to_owned();
+        let outcome = gh(home.path(), &script)
+            .post_once(&pr, &text)
+            .await
+            .unwrap();
+        assert!(matches!(outcome, PostOutcome::Uncertain(_)), "{outcome:?}");
         let calls = std::fs::read_to_string(home.path().join("calls")).unwrap();
         assert_eq!(
             calls

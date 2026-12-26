@@ -281,6 +281,33 @@ pub struct ReviewCreate<'a> {
     pub prompt: &'a str,
 }
 
+/// Everything one keyed read-only review session is created from.
+#[derive(Debug)]
+pub struct ReviewCreateKeyed<'a> {
+    /// The correlation id of this request.
+    pub request_id: String,
+    /// Durable launch identity used as both idempotency key and native id.
+    pub launch_id: &'a str,
+    /// The correlation id of the first turn.
+    pub client_message_id: &'a str,
+    /// The workspace that shows the session.
+    pub workspace_id: &'a str,
+    /// The folder the session starts in and may read.
+    pub room: &'a str,
+    /// The Paseo provider id.
+    pub provider: &'a str,
+    /// The model id inside that provider.
+    pub model: &'a str,
+    /// The reasoning effort, when the model takes one.
+    pub effort: Option<&'a str>,
+    /// The visible title.
+    pub title: &'a str,
+    /// Plain labels. A review session carries no credential and no Kontor scope.
+    pub labels: &'a BTreeMap<String, String>,
+    /// The whole assignment.
+    pub prompt: &'a str,
+}
+
 /// The mode and provider options that leave a review session nothing but
 /// reading files in its own folder.
 ///
@@ -1319,24 +1346,41 @@ impl PaseoRpc {
         )
     }
 
+    fn review_config(
+        provider: &str,
+        room: &str,
+        model: &str,
+        effort: Option<&str>,
+        title: &str,
+    ) -> RuntimeResult<serde_json::Value> {
+        let (mode, options) = review_containment(provider)?;
+        let mut config = serde_json::json!({
+            "provider": provider,
+            "cwd": room,
+            "model": model,
+            "title": title,
+            "modeId": mode,
+            "providerOptions": options,
+            "toolPolicy": { "preapproved": [], "unmatched": "deny" },
+        });
+        if let Some(effort) = effort {
+            config["thinkingOptionId"] = serde_json::json!(effort);
+        }
+        Ok(config)
+    }
+
     /// `create_agent_request` for one read-only review session.
     ///
     /// # Errors
     /// Refuses a provider whose containment has not been proved.
     pub fn review_agent_create(parts: ReviewCreate<'_>) -> RuntimeResult<Self> {
-        let (mode, options) = review_containment(parts.provider)?;
-        let mut config = serde_json::json!({
-            "provider": parts.provider,
-            "cwd": parts.room,
-            "model": parts.model,
-            "title": parts.title,
-            "modeId": mode,
-            "providerOptions": options,
-            "toolPolicy": { "preapproved": [], "unmatched": "deny" },
-        });
-        if let Some(effort) = parts.effort {
-            config["thinkingOptionId"] = serde_json::json!(effort);
-        }
+        let config = Self::review_config(
+            parts.provider,
+            parts.room,
+            parts.model,
+            parts.effort,
+            parts.title,
+        )?;
         Ok(Self::mutate(
             "create_agent_request",
             "status",
@@ -1345,6 +1389,40 @@ impl PaseoRpc {
                 "config": config,
                 "workspaceId": parts.workspace_id,
                 "initialPrompt": parts.prompt,
+                "labels": parts.labels,
+            }),
+        ))
+    }
+
+    /// `agent.create.request` for one keyed read-only review session.
+    ///
+    /// The durable launch id is both the idempotency key and the caller-chosen
+    /// native id, so a lost reply can be settled from the creation journal
+    /// without a second launch. The first turn carries its own durable
+    /// correlation id; the read-only containment is identical to the legacy
+    /// review create.
+    ///
+    /// # Errors
+    /// Refuses a provider whose containment has not been proved.
+    pub fn review_agent_create_keyed(parts: ReviewCreateKeyed<'_>) -> RuntimeResult<Self> {
+        let config = Self::review_config(
+            parts.provider,
+            parts.room,
+            parts.model,
+            parts.effort,
+            parts.title,
+        )?;
+        Ok(Self::mutate(
+            "agent.create.request",
+            "agent.create.response",
+            parts.request_id,
+            serde_json::json!({
+                "agentId": parts.launch_id,
+                "idempotencyKey": parts.launch_id,
+                "config": config,
+                "workspaceId": parts.workspace_id,
+                "initialPrompt": parts.prompt,
+                "clientMessageId": parts.client_message_id,
                 "labels": parts.labels,
             }),
         ))
@@ -1986,6 +2064,26 @@ pub trait PaseoTransport: Send + Sync + fmt::Debug {
     /// As [`PaseoTransport::run`].
     async fn request(&self, request: &PaseoRpc) -> RuntimeResult<PaseoFrame>;
 
+    /// Make one session-protocol request after checking whether dispatch is
+    /// still allowed once any connection wait has finished.
+    ///
+    /// `Ok(None)` means the frame was provably not written on the socket; an
+    /// error after dispatch may mean the request was already sent, so callers
+    /// must keep its charge and read it back instead of sending it again.
+    ///
+    /// # Errors
+    /// As [`PaseoTransport::request`].
+    async fn request_before_dispatch(
+        &self,
+        request: &PaseoRpc,
+        may_dispatch: &(dyn Fn() -> bool + Send + Sync),
+    ) -> RuntimeResult<Option<PaseoFrame>> {
+        if !may_dispatch() {
+            return Ok(None);
+        }
+        self.request(request).await.map(Some)
+    }
+
     /// Drain the frames the daemon pushed for `agent_id` since the subscription
     /// was activated.
     ///
@@ -2466,6 +2564,37 @@ impl PaseoTransport for PaseoLiveTransport {
     }
 
     async fn request(&self, request: &PaseoRpc) -> RuntimeResult<PaseoFrame> {
+        self.request_checked(request, None)
+            .await?
+            .ok_or(RuntimeError::Transport {
+                rule: "the runtime request was not dispatched",
+            })
+    }
+
+    async fn request_before_dispatch(
+        &self,
+        request: &PaseoRpc,
+        may_dispatch: &(dyn Fn() -> bool + Send + Sync),
+    ) -> RuntimeResult<Option<PaseoFrame>> {
+        self.request_checked(request, Some(may_dispatch)).await
+    }
+
+    async fn drain_stream(&self, agent_id: &str) -> RuntimeResult<Vec<serde_json::Value>> {
+        self.gated().await?;
+        let held = self.connection.lock().await;
+        let connection = held.as_ref().ok_or(RuntimeError::Transport {
+            rule: "the daemon protocol socket is not connected",
+        })?;
+        Ok(connection.multiplex.drain_stream(agent_id))
+    }
+}
+
+impl PaseoLiveTransport {
+    async fn request_checked(
+        &self,
+        request: &PaseoRpc,
+        may_dispatch: Option<&(dyn Fn() -> bool + Send + Sync)>,
+    ) -> RuntimeResult<Option<PaseoFrame>> {
         // The gate first, always. `gated` establishes the connection if there
         // is none and re-establishes it if the reader died, so no frame is ever
         // written before a pushed identity has been read on *this* socket.
@@ -2474,6 +2603,11 @@ impl PaseoTransport for PaseoLiveTransport {
         let deadline = Duration::from_secs(self.timeout_seconds);
         {
             let mut held = self.connection.lock().await;
+            // Check again only after every connection wait, on the exact lock
+            // that owns the writer and immediately before the write.
+            if may_dispatch.is_some_and(|allowed| !allowed()) {
+                return Ok(None);
+            }
             let connection = held.as_mut().ok_or(RuntimeError::Transport {
                 rule: "the daemon protocol socket is not connected",
             })?;
@@ -2500,7 +2634,7 @@ impl PaseoTransport for PaseoLiveTransport {
             }
         }
         match tokio::time::timeout(deadline, waiting).await {
-            Ok(Ok(frame)) => frame,
+            Ok(Ok(frame)) => frame.map(Some),
             // The sender was dropped, which means the reader task ended: the
             // socket died with this request in flight.
             Ok(Err(_)) => Err(RuntimeError::Transport {
@@ -2521,15 +2655,6 @@ impl PaseoTransport for PaseoLiveTransport {
                 })
             }
         }
-    }
-
-    async fn drain_stream(&self, agent_id: &str) -> RuntimeResult<Vec<serde_json::Value>> {
-        self.gated().await?;
-        let held = self.connection.lock().await;
-        let connection = held.as_ref().ok_or(RuntimeError::Transport {
-            rule: "the daemon protocol socket is not connected",
-        })?;
-        Ok(connection.multiplex.drain_stream(agent_id))
     }
 }
 
@@ -2627,6 +2752,52 @@ mod tests {
         for provider in ["codex", "cursor", "pi"] {
             assert!(create(provider).is_err(), "{provider}");
         }
+    }
+
+    #[test]
+    fn a_keyed_review_keeps_read_only_containment_and_carries_the_launch_identity() {
+        let labels = BTreeMap::from([("review.launch".to_owned(), "launch-1".to_owned())]);
+        let keyed = |provider: &'static str| {
+            PaseoRpc::review_agent_create_keyed(ReviewCreateKeyed {
+                request_id: "request-1".to_owned(),
+                launch_id: "launch-1",
+                client_message_id: "turn-1",
+                workspace_id: "wks_1",
+                room: "/room",
+                provider,
+                model: "model",
+                effort: Some("max"),
+                title: "REV A",
+                labels: &labels,
+                prompt: "Review.",
+            })
+        };
+        let frame = keyed("claude").unwrap();
+        assert_eq!(frame.request_type, "agent.create.request");
+        assert_eq!(frame.response_type, "agent.create.response");
+        assert_eq!(frame.message["agentId"], "launch-1");
+        assert_eq!(frame.message["idempotencyKey"], "launch-1");
+        assert_eq!(frame.message["clientMessageId"], "turn-1");
+        assert_eq!(frame.message["workspaceId"], "wks_1");
+        assert_eq!(frame.message["initialPrompt"], "Review.");
+        assert_eq!(
+            frame.message["labels"],
+            serde_json::json!({"review.launch": "launch-1"})
+        );
+        let config = &frame.message["config"];
+        assert_eq!(config["cwd"], "/room");
+        assert_eq!(config["model"], "model");
+        assert_eq!(config["modeId"], "default");
+        assert_eq!(config["thinkingOptionId"], "max");
+        assert_eq!(
+            config["toolPolicy"],
+            serde_json::json!({ "preapproved": [], "unmatched": "deny" })
+        );
+        assert_eq!(
+            config["providerOptions"]["extraArgs"]["tools"],
+            "Read,Glob,Grep"
+        );
+        assert!(keyed("codex").is_err());
     }
 
     fn template_provenance() -> ConsultationRouteProvenance {

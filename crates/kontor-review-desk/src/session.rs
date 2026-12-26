@@ -7,12 +7,13 @@ use std::time::Duration;
 use jiff::Timestamp;
 use kontor_runtime_paseo::client::{
     PASEO_DEFAULT_ENDPOINT, PaseoCommand, PaseoLiveTransport, PaseoRpc, PaseoTransport,
-    ReviewCreate,
+    ReviewCreate, ReviewCreateKeyed,
 };
 use kontor_runtime_paseo::wire::{
-    PaseoAgent, PaseoAgentCreated, PaseoAgentPage, PaseoAgentStatus, PaseoDirection,
-    PaseoMessageAccepted, PaseoProjection, PaseoTimelinePage, PaseoWorkspace,
-    PaseoWorkspaceCreated, PaseoWorkspacePage,
+    PaseoAgent, PaseoAgentCreateAnswer, PaseoAgentCreated, PaseoAgentPage, PaseoAgentStatus,
+    PaseoCreationSubscription, PaseoDirection, PaseoMessageAccepted, PaseoProjection,
+    PaseoTimelineCursor, PaseoTimelinePage, PaseoWorkspace, PaseoWorkspaceCreated,
+    PaseoWorkspacePage,
 };
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
@@ -43,8 +44,18 @@ pub enum AskError {
 
 enum Created {
     Agent(String),
+    /// No session remains and cleanup is confirmed, or the daemon refused
+    /// before any effect existed.
     Refused(String),
+    /// The effect is unconfirmed; keep its charge and slot.
     Uncertain(String),
+    /// The request was provably not written to Paseo.
+    Unsent,
+}
+
+enum Reconcile {
+    Agent(String),
+    Pending(String),
 }
 
 #[cfg(not(test))]
@@ -81,6 +92,8 @@ pub struct Desk<'a> {
     workspace: String,
     room: PathBuf,
     timeout: Duration,
+    /// Whether this connection advertises the keyed creation lifecycle.
+    creation_lifecycle: bool,
 }
 
 /// The session a report came from, as Paseo reports it.
@@ -129,6 +142,7 @@ impl<'a> Desk<'a> {
             workspace: String::new(),
             room,
             timeout,
+            creation_lifecycle: false,
         };
         let folder = desk.folder()?.to_owned();
         let request = PaseoRpc::review_room_create(id(), project, &folder, title);
@@ -242,6 +256,13 @@ impl<'a> Desk<'a> {
         &self.workspace
     }
 
+    /// Declare whether the connection advertises the keyed creation lifecycle.
+    #[must_use]
+    pub fn with_creation_lifecycle(mut self, enabled: bool) -> Self {
+        self.creation_lifecycle = enabled;
+        self
+    }
+
     fn folder(&self) -> Result<&str, String> {
         self.room
             .to_str()
@@ -317,7 +338,7 @@ impl<'a> Desk<'a> {
             None => {
                 // Paseo may name a session it could not clean up itself.
                 if let Some(id) = &answer.agent_id {
-                    let _ = self.paseo.run(&PaseoCommand::agent_stop(id)).await;
+                    let _ = self.stop_agent(id).await;
                 }
                 return Err(answer
                     .error
@@ -342,12 +363,15 @@ impl<'a> Desk<'a> {
                 };
                 Ok((report, seat))
             }
-            Err(reason) => match self.paseo.run(&PaseoCommand::agent_stop(&agent)).await {
-                Ok(stopped) if stopped.status == 0 => Err(reason),
-                _ => Err(format!(
-                    "{reason}. Session {agent} could not be stopped and may still run"
-                )),
-            },
+            Err(reason) => {
+                if self.stop_agent(&agent).await {
+                    Err(reason)
+                } else {
+                    Err(format!(
+                        "{reason}. Session {agent} could not be stopped and may still run"
+                    ))
+                }
+            }
         }
     }
 
@@ -358,11 +382,29 @@ impl<'a> Desk<'a> {
         labels: &BTreeMap<String, String>,
         prompt: &str,
         request_id: &str,
-        launch_id: Option<&str>,
+        launch: Option<&Launch>,
     ) -> Result<(PaseoRpc, Value), String> {
         let mut labels = labels.clone();
-        if let Some(id) = launch_id {
-            labels.insert(launch::LABEL.to_owned(), id.to_owned());
+        if let Some(launch) = launch {
+            labels.insert(launch::LABEL.to_owned(), launch.id.clone());
+            if launch.keyed {
+                let request = PaseoRpc::review_agent_create_keyed(ReviewCreateKeyed {
+                    request_id: request_id.to_owned(),
+                    launch_id: &launch.id,
+                    client_message_id: request_id,
+                    workspace_id: &self.workspace,
+                    room: self.folder()?,
+                    provider: &model.provider,
+                    model: &model.model,
+                    effort: model.effort.as_deref(),
+                    title,
+                    labels: &labels,
+                    prompt,
+                })
+                .map_err(|e| e.to_string())?;
+                let limits = request.message["config"]["providerOptions"].clone();
+                return Ok((request, limits));
+            }
         }
         let mut request = PaseoRpc::review_agent_create(ReviewCreate {
             request_id: request_id.to_owned(),
@@ -381,42 +423,318 @@ impl<'a> Desk<'a> {
         Ok((request, limits))
     }
 
-    async fn stop_session(&self, agent: &str, reason: String) -> String {
-        match self.paseo.run(&PaseoCommand::agent_stop(agent)).await {
-            Ok(stopped) if stopped.status == 0 => reason,
-            _ => format!("{reason}. Session {agent} could not be stopped and may still run"),
+    fn expected_labels(&self, launch: &Launch) -> BTreeMap<String, String> {
+        let mut labels = launch.labels.clone();
+        labels.insert(launch::LABEL.to_owned(), launch.id.clone());
+        labels
+    }
+
+    /// Read one exact native id without retrying for long enough to hide a
+    /// still-active stopped session.
+    async fn fetch_exact_agent(&self, agent: &str) -> Result<PaseoAgent, String> {
+        let mut last = "Paseo did not return the session".to_owned();
+        for _ in 0..PATIENCE {
+            match self
+                .call::<Value>(PaseoRpc::agent_fetch(id(), agent), "PaseoAgentAnswer")
+                .await
+            {
+                Ok(now) if !now["agent"].is_null() => {
+                    let parsed: PaseoAgent = serde_json::from_value(now["agent"].clone())
+                        .map_err(|_| "Paseo did not describe the session".to_owned())?;
+                    if parsed.id != agent {
+                        return Err("Paseo described another session".to_owned());
+                    }
+                    return Ok(parsed);
+                }
+                Ok(_) => return Err(format!("Paseo did not return session {agent}")),
+                Err(error) => last = error,
+            }
+        }
+        Err(last)
+    }
+
+    /// Stop one exact native session and prove from an exact-id readback that
+    /// its runtime settled. A zero CLI exit is not enough: Paseo 0.22.4 treats
+    /// a stop while initializing as a successful no-op.
+    async fn stop_agent(&self, agent: &str) -> bool {
+        for _ in 0..5 {
+            if !matches!(
+                self.paseo.run(&PaseoCommand::agent_stop(agent)).await,
+                Ok(stopped) if stopped.status == 0
+            ) {
+                return false;
+            }
+            let Ok(snapshot) = self.fetch_exact_agent(agent).await else {
+                return false;
+            };
+            match snapshot.status {
+                PaseoAgentStatus::Closed | PaseoAgentStatus::Idle => return true,
+                PaseoAgentStatus::Running => tokio::task::yield_now().await,
+                PaseoAgentStatus::Initializing => tokio::time::sleep(POLL).await,
+                PaseoAgentStatus::Error | PaseoAgentStatus::Unknown => return false,
+            }
+        }
+        false
+    }
+
+    async fn stop_session(&self, agent: &str, reason: String) -> (String, bool) {
+        if self.stop_agent(agent).await {
+            (reason, true)
+        } else {
+            (
+                format!("{reason}. Session {agent} could not be stopped and may still run"),
+                false,
+            )
+        }
+    }
+
+    fn verify_launch_agent(
+        &self,
+        snapshot: &Value,
+        launch: &Launch,
+        limits: &Value,
+        started: bool,
+    ) -> Result<(), String> {
+        let agent: PaseoAgent = serde_json::from_value(snapshot.clone())
+            .map_err(|_| "Paseo did not describe the session".to_owned())?;
+        if agent.id != launch.id {
+            return Err("the session has another native id".to_owned());
+        }
+        let expected_workspace = if launch.workspace.is_empty() {
+            self.workspace.as_str()
+        } else {
+            launch.workspace.as_str()
+        };
+        if agent.workspace_id.as_deref() != Some(expected_workspace) {
+            return Err("the session is in another workspace".to_owned());
+        }
+        if agent.is_archived() {
+            return Err("the session is archived".to_owned());
+        }
+        if agent
+            .title
+            .as_deref()
+            .is_some_and(|title| title != launch.title)
+        {
+            return Err("the session has another title".to_owned());
+        }
+        if !agent.matches_labels(&self.expected_labels(launch)) {
+            return Err("the session does not carry this launch's labels".to_owned());
+        }
+        let room = if launch.room.is_empty() {
+            self.room.as_path()
+        } else {
+            Path::new(&launch.room)
+        };
+        check_session(snapshot, &launch.model, room, limits, started).map(drop)
+    }
+
+    async fn first_turn_proved(
+        &self,
+        agent: &str,
+        client_message_id: &str,
+        prompt: &str,
+    ) -> Result<(), String> {
+        let mut before: Option<PaseoTimelineCursor> = None;
+        let mut epoch: Option<String> = None;
+        let mut turns: Vec<(bool, bool)> = Vec::new();
+        for _ in 0..64 {
+            let direction = if before.is_some() {
+                PaseoDirection::Before
+            } else {
+                PaseoDirection::Tail
+            };
+            let cursor = before.clone();
+            let page: PaseoTimelinePage = self
+                .read(
+                    || {
+                        PaseoRpc::timeline_fetch(
+                            id(),
+                            agent,
+                            PaseoProjection::Canonical,
+                            direction,
+                            cursor.as_ref(),
+                            100,
+                        )
+                    },
+                    "PaseoTimelinePage",
+                )
+                .await?;
+            if page.projection != PaseoProjection::Canonical
+                || page.gap
+                || page.reset
+                || page.stale_cursor
+                || page.error.is_some()
+            {
+                return Err("the timeline could not be read completely".to_owned());
+            }
+            match &epoch {
+                None => epoch = Some(page.epoch.clone()),
+                Some(fixed) if *fixed == page.epoch => {}
+                Some(_) => return Err("the timeline epoch changed while reading".to_owned()),
+            }
+            let mut page_turns: Vec<(bool, bool)> = page
+                .entries
+                .iter()
+                .filter(|entry| entry.item.item_type == "user_message")
+                .map(|entry| {
+                    (
+                        entry.item.client_message_id.as_deref() == Some(client_message_id),
+                        entry.item.text.as_deref() == Some(prompt),
+                    )
+                })
+                .collect();
+            page_turns.extend(turns);
+            turns = page_turns;
+            match (page.has_older, page.start_cursor) {
+                (true, Some(start)) => before = Some(start),
+                (false, _) => break,
+                (true, None) => return Err("the timeline has no older-page cursor".to_owned()),
+            }
+        }
+        if before.is_some() {
+            return Err("the timeline scan was too long".to_owned());
+        }
+        let originals = turns.iter().filter(|(original, _)| *original).count();
+        match (originals, turns.first()) {
+            (1, Some((true, true))) => Ok(()),
+            (0, _) => Err("the session has no first turn yet".to_owned()),
+            (1, Some((true, false))) => {
+                Err("the first turn does not carry this launch's prompt".to_owned())
+            }
+            (1, _) => Err("another user turn precedes this launch's first turn".to_owned()),
+            _ => Err("this launch's first turn is ambiguous".to_owned()),
         }
     }
 
     async fn send_tracked_create(
         &self,
         request: &PaseoRpc,
+        launch: &Launch,
         model: &Model,
         limits: &Value,
+        stop: Option<&(dyn Fn() -> bool + Send + Sync)>,
     ) -> Created {
-        let frame = match self.paseo.request(request).await {
-            Ok(frame) => frame,
+        let may_dispatch = || !stop.is_some_and(|stop| stop());
+        let frame = match self
+            .paseo
+            .request_before_dispatch(request, &may_dispatch)
+            .await
+        {
+            Ok(Some(frame)) => frame,
+            Ok(None) => return Created::Unsent,
             Err(error) => return Created::Uncertain(error.to_string()),
         };
-        let created: Value = match frame.resolve(request, "PaseoAgentCreated") {
+        if request.response_type == "agent.create.response" {
+            let raw: Value = match frame.resolve(request, "PaseoAgentCreateAnswer") {
+                Ok(value) => value,
+                Err(error) => return Created::Uncertain(error.to_string()),
+            };
+            let answer: PaseoAgentCreateAnswer = match serde_json::from_value(raw.clone()) {
+                Ok(answer) => answer,
+                Err(error) => return Created::Uncertain(error.to_string()),
+            };
+            if answer.error.is_some() {
+                return Created::Uncertain(
+                    answer
+                        .error
+                        .unwrap_or_else(|| "the keyed create was refused".to_owned()),
+                );
+            }
+            if let Some(creation) = &answer.creation {
+                if creation.kind != "agent"
+                    || creation.idempotency_key != launch.id
+                    || creation.error.is_some()
+                    || creation.outcome_unknown
+                    || creation.phase == "failed"
+                {
+                    return Created::Uncertain(creation.error.clone().unwrap_or_else(|| {
+                        "the keyed create reported a failed or unconfirmed outcome".to_owned()
+                    }));
+                }
+                if let Some(named) = &creation.agent_id
+                    && named != &launch.id
+                {
+                    return Created::Uncertain("the keyed create named another native".to_owned());
+                }
+                if creation.completed_agent_id().is_none() && answer.agent.is_none() {
+                    return Created::Uncertain(
+                        "the keyed create has no completed outcome yet".to_owned(),
+                    );
+                }
+            }
+            let agent_id = if let Some(agent) = &answer.agent {
+                agent.id.clone()
+            } else if let Some(creation) = &answer.creation {
+                match creation.completed_agent_id() {
+                    Some(agent) => agent.to_owned(),
+                    None => return Created::Uncertain("the keyed create has no native".to_owned()),
+                }
+            } else {
+                return Created::Uncertain("the keyed create did not name a native".to_owned());
+            };
+            if agent_id != launch.id {
+                // The response named a different native identity. Never send
+                // a stop to it; hold the launch instead.
+                return Created::Uncertain("the keyed create named another native".to_owned());
+            }
+            let snapshot = if answer.agent.is_some() {
+                raw["agent"].clone()
+            } else {
+                match self.fetch_agent_snapshot(&agent_id).await {
+                    Ok(snapshot) => snapshot,
+                    Err(reason) => return Created::Uncertain(reason),
+                }
+            };
+            return match self.verify_launch_agent(&snapshot, launch, limits, false) {
+                Ok(()) => Created::Agent(agent_id),
+                Err(reason) => {
+                    if self.stop_agent(&agent_id).await {
+                        Created::Refused(format!("{reason}. Session {agent_id} stopped"))
+                    } else {
+                        Created::Uncertain(format!(
+                            "{reason}. Session {agent_id} could not be stopped and may still run"
+                        ))
+                    }
+                }
+            };
+        }
+        let raw: Value = match frame.resolve(request, "PaseoAgentCreated") {
             Ok(value) => value,
             Err(error) => return Created::Uncertain(error.to_string()),
         };
-        let answer: PaseoAgentCreated = match serde_json::from_value(created.clone()) {
+        let answer: PaseoAgentCreated = match serde_json::from_value(raw.clone()) {
             Ok(answer) => answer,
             Err(error) => return Created::Uncertain(error.to_string()),
         };
         if let Some(agent) = answer.created() {
+            if answer.error.is_some() {
+                return Created::Uncertain(
+                    "the create answered agent_created beside an error".to_owned(),
+                );
+            }
             let agent_id = agent.id.clone();
-            if let Err(reason) = check_session(&created["agent"], model, &self.room, limits, false)
-            {
-                let _ = self.paseo.run(&PaseoCommand::agent_stop(&agent_id)).await;
-                return Created::Refused(format!("{reason}. Session {agent_id} stopped"));
+            if let Err(reason) = check_session(&raw["agent"], model, &self.room, limits, false) {
+                if self.stop_agent(&agent_id).await {
+                    return Created::Refused(format!("{reason}. Session {agent_id} stopped"));
+                }
+                return Created::Uncertain(format!(
+                    "{reason}. Session {agent_id} could not be stopped and may still run"
+                ));
             }
             return Created::Agent(agent_id);
         }
         if let Some(id) = &answer.agent_id {
-            let _ = self.paseo.run(&PaseoCommand::agent_stop(id)).await;
+            if self.stop_agent(id).await {
+                return Created::Refused(
+                    answer
+                        .error
+                        .unwrap_or_else(|| "the session was not created".to_owned()),
+                );
+            }
+            return Created::Uncertain(format!(
+                "Session {id} could not be stopped and may still run"
+            ));
         }
         Created::Refused(
             answer
@@ -425,7 +743,7 @@ impl<'a> Desk<'a> {
         )
     }
 
-    async fn reconcile_launch(&self, launch: &Launch) -> Result<Option<String>, String> {
+    async fn reconcile_labels(&self, launch: &Launch) -> Result<Option<String>, String> {
         let mut labels = BTreeMap::new();
         labels.insert(launch::LABEL.to_owned(), launch.id.clone());
         let mut cursor: Option<String> = None;
@@ -486,10 +804,85 @@ impl<'a> Desk<'a> {
         }
     }
 
+    async fn reconcile_launch(&self, launch: &Launch, prompt: &str) -> Result<Reconcile, String> {
+        if !launch.keyed {
+            return match self.reconcile_labels(launch).await? {
+                Some(agent) => Ok(Reconcile::Agent(agent)),
+                None => Ok(Reconcile::Pending(
+                    "no Paseo session carries this launch identity".to_owned(),
+                )),
+            };
+        }
+        let request = || PaseoRpc::creation_subscribe(id(), &launch.id);
+        let value: Value = self
+            .read(request, "PaseoCreationSubscription")
+            .await
+            .map_err(|error| format!("Paseo could not read the creation journal: {error}"))?;
+        let answer: PaseoCreationSubscription =
+            serde_json::from_value(value).map_err(|error| error.to_string())?;
+        if let Some(error) = answer.error {
+            return Ok(Reconcile::Pending(format!(
+                "the creation journal refused the read: {error}"
+            )));
+        }
+        let Some(snapshot) = answer.snapshot else {
+            return Ok(Reconcile::Pending(
+                "the creation journal has no record for this launch yet".to_owned(),
+            ));
+        };
+        if snapshot.kind != "agent" || snapshot.idempotency_key != launch.id {
+            return Ok(Reconcile::Pending(
+                "the creation journal record belongs to another key or kind".to_owned(),
+            ));
+        }
+        let Some(agent_id) = snapshot.completed_agent_id() else {
+            return Ok(Reconcile::Pending(
+                snapshot
+                    .error
+                    .or_else(|| {
+                        (snapshot.phase == "failed" || snapshot.outcome_unknown).then(|| {
+                            format!("the creation journal reports phase {}", snapshot.phase)
+                        })
+                    })
+                    .unwrap_or_else(|| "the creation is not completed yet".to_owned()),
+            ));
+        };
+        if agent_id != launch.id {
+            return Ok(Reconcile::Pending(
+                "the completed creation names another native".to_owned(),
+            ));
+        }
+        let snapshot = match self.fetch_agent_snapshot(agent_id).await {
+            Ok(snapshot) => snapshot,
+            Err(reason) => return Ok(Reconcile::Pending(reason)),
+        };
+        let (_, limits) = self.create_request(
+            &launch.model,
+            &launch.title,
+            &launch.labels,
+            prompt,
+            &launch.request,
+            Some(launch),
+        )?;
+        if let Err(reason) = self.verify_launch_agent(&snapshot, launch, &limits, true) {
+            return Ok(Reconcile::Pending(reason));
+        }
+        if let Err(reason) = self
+            .first_turn_proved(agent_id, &launch.request, prompt)
+            .await
+        {
+            return Ok(Reconcile::Pending(reason));
+        }
+        Ok(Reconcile::Agent(agent_id.to_owned()))
+    }
+
     async fn fetch_agent_snapshot(&self, agent: &str) -> Result<Value, String> {
         let now: Value = self
             .read(|| PaseoRpc::agent_fetch(id(), agent), "PaseoAgentAnswer")
             .await?;
+        if now["agent"].is_null() {
+            return Err(format!("Paseo did not return session {agent}"));
+        }
         Ok(now["agent"].clone())
     }
 
@@ -503,7 +896,7 @@ impl<'a> Desk<'a> {
         read: impl Fn(&str) -> Result<T, String>,
         started: Instant,
         room: &Path,
-    ) -> Result<(T, Seat), String> {
+    ) -> Result<(T, Seat), (String, bool)> {
         let result = self
             .converse(agent, model, limits, prompt, read, room)
             .await;
@@ -531,24 +924,88 @@ impl<'a> Desk<'a> {
         read: impl Fn(&str) -> Result<T, String> + Copy,
         agent: &str,
         started: Instant,
-    ) -> Result<(T, Seat), String> {
-        let (_, limits) = self.create_request(
-            &launch.model,
-            title,
-            labels,
-            prompt,
-            &launch.request,
-            Some(&launch.id),
-        )?;
-        let snapshot = self.fetch_agent_snapshot(agent).await?;
+    ) -> Result<(T, Seat), (String, bool)> {
+        let (_, limits) = self
+            .create_request(
+                &launch.model,
+                title,
+                labels,
+                prompt,
+                &launch.request,
+                Some(launch),
+            )
+            .map_err(|reason| (reason, false))?;
+        let snapshot = self
+            .fetch_agent_snapshot(agent)
+            .await
+            .map_err(|reason| (reason, false))?;
         let room = if launch.room.is_empty() {
             self.room.as_path()
         } else {
             Path::new(&launch.room)
         };
-        check_session(&snapshot, &launch.model, room, &limits, true)?;
+        if let Err(reason) = self.verify_launch_agent(&snapshot, launch, &limits, true) {
+            let (reason, released) = self.stop_session(agent, reason).await;
+            return Err((reason, released));
+        }
+        if let Err(reason) = self.first_turn_proved(agent, &launch.request, prompt).await {
+            return Err((reason, false));
+        }
         self.converse_agent(agent, &launch.model, &limits, prompt, read, started, room)
             .await
+    }
+
+    async fn finish_recovered<T>(
+        &self,
+        meter: &Meter,
+        state: &launch::State,
+        result: Result<(T, Seat), (String, bool)>,
+    ) -> Result<Option<Result<(T, Seat), AskError>>, String> {
+        match result {
+            Ok((report, seat)) => {
+                if state.unresolved() {
+                    launch::end(
+                        &meter.folder,
+                        &state.launch.id,
+                        EndStatus::Ok,
+                        "",
+                        Timestamp::now(),
+                    )?;
+                }
+                Ok(Some(Ok((report, seat))))
+            }
+            Err((reason, released)) => {
+                if released {
+                    if (state.unresolved()
+                        || state
+                            .end
+                            .as_ref()
+                            .is_some_and(|end| end.status == EndStatus::Ok))
+                        && let Err(end) = launch::end(
+                            &meter.folder,
+                            &state.launch.id,
+                            EndStatus::Failed,
+                            &reason,
+                            Timestamp::now(),
+                        )
+                    {
+                        return Ok(Some(Err(AskError::Held(format!(
+                            "launch {} could not be marked failed: {end}",
+                            state.launch.id
+                        )))));
+                    }
+                    Ok(Some(Err(AskError::Failed {
+                        model: state.launch.model.clone(),
+                        reason,
+                    })))
+                } else {
+                    Ok(Some(Err(AskError::Held(format!(
+                        "launch {} is held: {reason}",
+                        state.launch.id
+                    )))))
+                }
+            }
+        }
     }
 
     /// Reconcile or recover an existing launch for this role before any new
@@ -582,96 +1039,42 @@ impl<'a> Desk<'a> {
             return Ok(None);
         }
         let started = Instant::now();
-        let model = &state.launch.model;
-        let agent = if let Some(agent) = state.agent.clone() {
+        let model = state.launch.model.clone();
+        let result = if let Some(agent) = state.agent.clone() {
             if state.launch.room.is_empty() {
                 state.launch.room = current_room;
             }
-            agent
+            self.recover_agent(&state.launch, title, labels, prompt, read, &agent, started)
+                .await
         } else {
-            match self.reconcile_launch(&state.launch).await {
-                Ok(Some(agent)) => {
+            match self.reconcile_launch(&state.launch, prompt).await {
+                Ok(Reconcile::Agent(agent)) => {
                     if state.launch.room.is_empty() {
-                        state.launch.room = current_room;
+                        state.launch.room = current_room.clone();
                     }
-                    launch::ack(
+                    if let Err(reason) = launch::ack(
                         &meter.folder,
                         &state.launch.id,
                         &agent,
                         &state.launch.room,
                         Timestamp::now(),
-                    )?;
-                    agent
-                }
-                Ok(None) => {
+                    ) {
+                        return Ok(Some(Err(AskError::Held(format!(
+                            "launch {} could not record session {agent}: {reason}",
+                            state.launch.id
+                        )))));
+                    }
                     if stop.is_some_and(|stop| stop()) {
                         return Ok(Some(Err(AskError::Stop)));
                     }
-                    let (request, limits) = match self.create_request(
-                        model,
-                        title,
-                        labels,
-                        prompt,
-                        &state.launch.request,
-                        Some(&state.launch.id),
-                    ) {
-                        Ok(prepared) => prepared,
-                        Err(reason) => {
-                            if let Err(end) = launch::end(
-                                &meter.folder,
-                                &state.launch.id,
-                                EndStatus::Failed,
-                                &reason,
-                                Timestamp::now(),
-                            ) {
-                                return Ok(Some(Err(AskError::Held(format!(
-                                    "launch {} could not be marked failed: {end}",
-                                    state.launch.id
-                                )))));
-                            }
-                            return Ok(Some(Err(AskError::Failed {
-                                model: model.clone(),
-                                reason,
-                            })));
-                        }
-                    };
-                    match self.send_tracked_create(&request, model, &limits).await {
-                        Created::Agent(agent) => {
-                            state.launch.room = current_room.clone();
-                            launch::ack(
-                                &meter.folder,
-                                &state.launch.id,
-                                &agent,
-                                &current_room,
-                                Timestamp::now(),
-                            )?;
-                            agent
-                        }
-                        Created::Refused(reason) => {
-                            if let Err(end) = launch::end(
-                                &meter.folder,
-                                &state.launch.id,
-                                EndStatus::Failed,
-                                &reason,
-                                Timestamp::now(),
-                            ) {
-                                return Ok(Some(Err(AskError::Held(format!(
-                                    "launch {} could not be marked failed: {end}",
-                                    state.launch.id
-                                )))));
-                            }
-                            return Ok(Some(Err(AskError::Failed {
-                                model: model.clone(),
-                                reason,
-                            })));
-                        }
-                        Created::Uncertain(reason) => {
-                            return Ok(Some(Err(AskError::Held(format!(
-                                "launch {} is still unconfirmed: {reason}",
-                                state.launch.id
-                            )))));
-                        }
-                    }
+                    self.recover_agent(&state.launch, title, labels, prompt, read, &agent, started)
+                        .await
+                }
+                Ok(Reconcile::Pending(reason)) => {
+                    return Ok(Some(Err(AskError::Held(format!(
+                        "launch {} is still unconfirmed: {reason}",
+                        state.launch.id
+                    )))));
                 }
                 Err(reason) => {
                     return Ok(Some(Err(AskError::Held(format!(
@@ -681,47 +1084,8 @@ impl<'a> Desk<'a> {
                 }
             }
         };
-        match self
-            .recover_agent(&state.launch, title, labels, prompt, read, &agent, started)
-            .await
-        {
-            Ok((report, seat)) => {
-                if state.unresolved() {
-                    launch::end(
-                        &meter.folder,
-                        &state.launch.id,
-                        EndStatus::Ok,
-                        "",
-                        Timestamp::now(),
-                    )?;
-                }
-                Ok(Some(Ok((report, seat))))
-            }
-            Err(reason) => {
-                if (state.unresolved()
-                    || state
-                        .end
-                        .as_ref()
-                        .is_some_and(|end| end.status == EndStatus::Ok))
-                    && let Err(end) = launch::end(
-                        &meter.folder,
-                        &state.launch.id,
-                        EndStatus::Failed,
-                        &reason,
-                        Timestamp::now(),
-                    )
-                {
-                    return Ok(Some(Err(AskError::Held(format!(
-                        "launch {} could not be marked failed: {end}",
-                        state.launch.id
-                    )))));
-                }
-                Ok(Some(Err(AskError::Failed {
-                    model: model.clone(),
-                    reason,
-                })))
-            }
-        }
+        let _ = model;
+        self.finish_recovered(meter, &state, result).await
     }
 
     /// Run one fresh tracked model attempt, charging and persisting its launch
@@ -756,47 +1120,90 @@ impl<'a> Desk<'a> {
                 reason,
             })?
             .to_owned();
-        let Some(launch) =
-            launch::reserve(meter, model, role, title, &current_room, Timestamp::now()).map_err(
-                |reason| {
-                    AskError::Held(format!(
-                        "the launch journal could not record a session: {reason}"
-                    ))
-                },
-            )?
-        else {
-            return Err(AskError::DailyLimit);
-        };
-        let (request, limits) = match self.create_request(
+        let launch = match launch::reserve_checked(
+            meter,
             model,
+            role,
             title,
+            &current_room,
+            &self.workspace,
             labels,
-            prompt,
-            &launch.request,
-            Some(&launch.id),
-        ) {
-            Ok(prepared) => prepared,
-            Err(reason) => {
+            self.creation_lifecycle,
+            stop,
+        )
+        .map_err(|reason| {
+            AskError::Held(format!(
+                "the launch journal could not record a session: {reason}"
+            ))
+        })? {
+            launch::ReserveOutcome::Launched(launch) => launch,
+            launch::ReserveOutcome::Limit => return Err(AskError::DailyLimit),
+            launch::ReserveOutcome::Stop => return Err(AskError::Stop),
+        };
+        let (request, limits) =
+            match self.create_request(model, title, labels, prompt, &launch.request, Some(&launch))
+            {
+                Ok(prepared) => prepared,
+                Err(reason) => {
+                    if let Err(end) = launch::end(
+                        &meter.folder,
+                        &launch.id,
+                        EndStatus::Failed,
+                        &reason,
+                        Timestamp::now(),
+                    ) {
+                        return Err(AskError::Held(format!(
+                            "launch {} could not be marked failed: {end}",
+                            launch.id
+                        )));
+                    }
+                    return Err(AskError::Failed {
+                        model: model.clone(),
+                        reason,
+                    });
+                }
+            };
+        match self
+            .send_tracked_create(&request, &launch, model, &limits, stop)
+            .await
+        {
+            Created::Unsent => {
                 if let Err(end) = launch::end(
                     &meter.folder,
                     &launch.id,
-                    EndStatus::Failed,
-                    &reason,
+                    EndStatus::Unsent,
+                    "STOP before dispatch",
                     Timestamp::now(),
                 ) {
                     return Err(AskError::Held(format!(
-                        "launch {} could not be marked failed: {end}",
+                        "launch {} could not be marked unsent: {end}",
                         launch.id
                     )));
                 }
-                return Err(AskError::Failed {
-                    model: model.clone(),
-                    reason,
-                });
+                Err(AskError::Stop)
             }
-        };
-        match self.send_tracked_create(&request, model, &limits).await {
             Created::Agent(agent) => {
+                if stop.is_some_and(|stop| stop()) {
+                    if self.stop_agent(&agent).await {
+                        if let Err(end) = launch::end(
+                            &meter.folder,
+                            &launch.id,
+                            EndStatus::Stopped,
+                            "STOP after create",
+                            Timestamp::now(),
+                        ) {
+                            return Err(AskError::Held(format!(
+                                "launch {} could not be marked stopped: {end}",
+                                launch.id
+                            )));
+                        }
+                        return Err(AskError::Stop);
+                    }
+                    return Err(AskError::Held(format!(
+                        "launch {} created session {agent} but could not stop it after STOP",
+                        launch.id
+                    )));
+                }
                 if let Err(reason) = launch::ack(
                     &meter.folder,
                     &launch.id,
@@ -826,7 +1233,13 @@ impl<'a> Desk<'a> {
                         }
                         Ok((report, seat))
                     }
-                    Err(reason) => {
+                    Err((reason, released)) => {
+                        if !released {
+                            return Err(AskError::Held(format!(
+                                "launch {} is held: {reason}",
+                                launch.id
+                            )));
+                        }
                         if let Err(end) = launch::end(
                             &meter.folder,
                             &launch.id,
@@ -1263,6 +1676,7 @@ mod tests {
             workspace: "w".to_owned(),
             room: PathBuf::from("/"),
             timeout,
+            creation_lifecycle: false,
         };
         let started = Instant::now();
         let answer = desk
@@ -1706,6 +2120,235 @@ mod tests {
         );
         assert_eq!(rooms.creates.load(Ordering::Relaxed), 1);
         assert_eq!(rooms.lists.load(Ordering::Relaxed), 0);
+    }
+
+    #[derive(Debug)]
+    struct StopProbe {
+        snapshot_id: &'static str,
+        statuses: Mutex<Vec<&'static str>>,
+        commands: Mutex<Vec<String>>,
+        runs: AtomicUsize,
+    }
+
+    impl StopProbe {
+        fn new(snapshot_id: &'static str, statuses: Vec<&'static str>) -> Self {
+            Self {
+                snapshot_id,
+                statuses: Mutex::new(statuses),
+                commands: Mutex::new(Vec::new()),
+                runs: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl PaseoTransport for StopProbe {
+        async fn server_identity(&self) -> RuntimeResult<PaseoServerInfo> {
+            unreachable!()
+        }
+        async fn run(&self, command: &PaseoCommand) -> RuntimeResult<PaseoOutput> {
+            self.runs.fetch_add(1, Ordering::Relaxed);
+            self.commands
+                .lock()
+                .unwrap()
+                .push(command.route().to_owned());
+            Ok(PaseoOutput::new(0, String::new()))
+        }
+        async fn drain_stream(&self, _: &str) -> RuntimeResult<Vec<serde_json::Value>> {
+            unreachable!()
+        }
+        async fn request(&self, request: &PaseoRpc) -> RuntimeResult<PaseoFrame> {
+            assert_eq!(request.request_type, "fetch_agent_request");
+            let status = {
+                let mut statuses = self.statuses.lock().unwrap();
+                if statuses.len() > 1 {
+                    statuses.remove(0)
+                } else {
+                    statuses[0]
+                }
+            };
+            let payload = serde_json::json!({
+                "agent": {"id": self.snapshot_id, "status": status},
+            });
+            Ok(PaseoFrame::ok(
+                request.response_type,
+                request.request_id.clone(),
+                payload,
+            ))
+        }
+    }
+
+    fn stop_desk<'a>(probe: &'a StopProbe, room: &Path) -> Desk<'a> {
+        Desk {
+            paseo: probe,
+            workspace: "w".to_owned(),
+            room: room.to_path_buf(),
+            timeout: Duration::from_secs(10),
+            creation_lifecycle: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stop_needs_exact_id_settled_readback_and_never_targets_another_id() {
+        let home = tempfile::tempdir().unwrap();
+
+        let running = StopProbe::new("agt_expected", vec!["running"]);
+        assert!(
+            !stop_desk(&running, home.path())
+                .stop_agent("agt_expected")
+                .await
+        );
+        assert_eq!(running.runs.load(Ordering::Relaxed), 5);
+        assert_eq!(
+            *running.commands.lock().unwrap(),
+            vec!["agent stop agt_expected".to_owned(); 5]
+        );
+
+        let other = StopProbe::new("agt_other", vec!["closed"]);
+        assert!(
+            !stop_desk(&other, home.path())
+                .stop_agent("agt_expected")
+                .await
+        );
+        assert_eq!(other.runs.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            *other.commands.lock().unwrap(),
+            vec!["agent stop agt_expected".to_owned()]
+        );
+
+        let settling = StopProbe::new("agt_expected", vec!["initializing", "closed"]);
+        assert!(
+            stop_desk(&settling, home.path())
+                .stop_agent("agt_expected")
+                .await
+        );
+        assert_eq!(settling.runs.load(Ordering::Relaxed), 2);
+    }
+
+    #[derive(Debug)]
+    struct KeyedReply {
+        payload: Value,
+        runs: AtomicUsize,
+        requests: Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl PaseoTransport for KeyedReply {
+        async fn server_identity(&self) -> RuntimeResult<PaseoServerInfo> {
+            unreachable!()
+        }
+        async fn run(&self, _: &PaseoCommand) -> RuntimeResult<PaseoOutput> {
+            self.runs.fetch_add(1, Ordering::Relaxed);
+            Ok(PaseoOutput::new(0, String::new()))
+        }
+        async fn drain_stream(&self, _: &str) -> RuntimeResult<Vec<serde_json::Value>> {
+            unreachable!()
+        }
+        async fn request(&self, request: &PaseoRpc) -> RuntimeResult<PaseoFrame> {
+            self.requests
+                .lock()
+                .unwrap()
+                .push(request.request_type.to_owned());
+            Ok(PaseoFrame::ok(
+                request.response_type,
+                request.request_id.clone(),
+                self.payload.clone(),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unverified_keyed_create_hold_never_stops_another_native() {
+        let home = tempfile::tempdir().unwrap();
+        let keyed = |creation: Value| {
+            serde_json::json!({
+                "agent": {"id": "agt_other", "status": "idle"},
+                "error": null,
+                "creation": creation,
+            })
+        };
+        let cases = [
+            (
+                "another native",
+                keyed(serde_json::json!({
+                    "kind": "agent", "idempotencyKey": "launch-1", "revision": 1,
+                    "phase": "completed", "agentId": "agt_other",
+                    "outcomeUnknown": false, "error": null
+                })),
+            ),
+            (
+                "outcome unknown",
+                keyed(serde_json::json!({
+                    "kind": "agent", "idempotencyKey": "launch-1", "revision": 1,
+                    "phase": "completed", "agentId": "launch-1",
+                    "outcomeUnknown": true, "error": null
+                })),
+            ),
+            (
+                "failed phase",
+                keyed(serde_json::json!({
+                    "kind": "agent", "idempotencyKey": "launch-1", "revision": 1,
+                    "phase": "failed", "agentId": "launch-1",
+                    "outcomeUnknown": false, "error": "the create failed"
+                })),
+            ),
+        ];
+        for (label, payload) in cases {
+            let probe = KeyedReply {
+                payload,
+                runs: AtomicUsize::new(0),
+                requests: Mutex::new(Vec::new()),
+            };
+            let desk = Desk {
+                paseo: &probe,
+                workspace: "w".to_owned(),
+                room: home.path().to_path_buf(),
+                timeout: Duration::from_secs(10),
+                creation_lifecycle: true,
+            };
+            let launch = Launch {
+                id: "launch-1".to_owned(),
+                request: "request-1".to_owned(),
+                at: Timestamp::now(),
+                scope: "scope".to_owned(),
+                role: "REV A".to_owned(),
+                index: None,
+                checker: true,
+                model: model(),
+                title: "REV A".to_owned(),
+                room: home.path().to_string_lossy().into_owned(),
+                repository: "owner/name".to_owned(),
+                number: 1,
+                head: "head".to_owned(),
+                keyed: true,
+                labels: BTreeMap::new(),
+                workspace: "w".to_owned(),
+            };
+            let labels = BTreeMap::new();
+            let (request, limits) = desk
+                .create_request(
+                    &launch.model,
+                    &launch.title,
+                    &labels,
+                    "prompt",
+                    &launch.request,
+                    Some(&launch),
+                )
+                .unwrap();
+            let result = desk
+                .send_tracked_create(&request, &launch, &launch.model, &limits, None)
+                .await;
+            let Created::Uncertain(reason) = result else {
+                panic!("{label}: expected an unconfirmed create");
+            };
+            assert!(!reason.is_empty(), "{label}");
+            assert_eq!(probe.runs.load(Ordering::Relaxed), 0, "{label}");
+            assert_eq!(
+                *probe.requests.lock().unwrap(),
+                vec!["agent.create.request".to_owned()],
+                "{label}"
+            );
+        }
     }
 
     #[test]

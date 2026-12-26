@@ -209,6 +209,33 @@ impl Pending {
         if self.gaps != gaps {
             return Err("saved unreadable gaps do not match this change".to_owned());
         }
+        self.validate_coverage(settings)
+    }
+
+    /// Check the guarded coverage itself without needing the changed files.
+    ///
+    /// Restoring a published mark happens before the review room is prepared;
+    /// this proves the marker, outcome and retained roles agree even then.
+    ///
+    /// # Errors
+    /// Names the inconsistent or unsafe part.
+    pub(crate) fn validate_preserved(&self, settings: &Settings) -> Result<(), String> {
+        if !self.consistent() {
+            return Err("saved coverage has inconsistent seats or receipts".to_owned());
+        }
+        let gaps: Vec<String> = self
+            .unreadable
+            .iter()
+            .filter(|path| !settings.no_text.0.is_match(path))
+            .cloned()
+            .collect();
+        if self.gaps != gaps {
+            return Err("saved unreadable gaps do not match this policy".to_owned());
+        }
+        self.validate_coverage(settings)
+    }
+
+    fn validate_coverage(&self, settings: &Settings) -> Result<(), String> {
         if self.checker_seat.agent.trim().is_empty()
             || !settings.checkers.contains(&self.checker_seat.model)
         {
