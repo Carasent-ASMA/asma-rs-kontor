@@ -483,6 +483,21 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Every lead chat always has one goal, the final result the person wants, and
+  its title names that goal. The goal comes from the ticket or epic's Goal
+  section; a ticket has its own goal and key also without an epic, and a lead
+  that owns only one part of an epic takes the result of that part. A ticket
+  with no goal gets a proposed sentence and a question; an unclear goal after
+  the first exchange is asked for. A new task, step, check or blocker is not a
+  new goal; when the person changes the goal, the lead says the new goal in
+  one sentence and proposes the same change for the ticket when it owns it.
+  The title is set as soon as the goal is clear and changes only when the
+  person changes the goal, with the Jira key kept; the rename tool and the
+  shared naming guide say the same. Side topics may be discussed in the lead
+  chat, but nothing outside its goal is built there except tiny work; small
+  side work goes to a builder and QA on the tickets desk with `--side-work`,
+  and a side discussion that goes deeper or turns into a plan is offered with
+  `offer_new_lsa` (ASMA-9837, with the separate-work card in ASMA-9795).
 - The pull request review desk takes its reviewer and advisors from the active
   fleet and `packs/advisors.yml`; `orchestration/review-desk.yml` names roles,
   companies and limits, falls through chains automatically, retries at once

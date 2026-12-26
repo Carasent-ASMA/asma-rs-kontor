@@ -15,6 +15,7 @@ import { fakePaseo, fixtureSessions, otherServer, remotePaseo, remoteSessions, H
 import { InstallationServer, useHosts } from "./sdk-client";
 import { Icon, ToastLayer } from "./sdk-react-native";
 import { PluginPopover, SHEET_BELOW_WIDTH } from "./plugin-popover";
+import { SeparateWorkDemo } from "./separate-work-demo";
 import { shellColors, themeName } from "./theme";
 import { WORKSPACES } from "../fixtures/sessions";
 import { PLAN_99101, PLAN_99102 } from "../fixtures/sources";
@@ -63,7 +64,8 @@ export function HostShell() {
     // With the Kontor sidebar chosen the host opens on a conversation, as Paseo does; the full screen stays one press away on the header item.
     const sessions = KONTOR_SIDEBAR ? fixtureSessions().filter((value) => !value.agent.archivedAt) : [];
     const first = sessions.find((value) => value.agent.status === "running") ?? sessions[0];
-    const start: HostRoute = first ? { kind: "agent", agentId: first.agent.id } : { kind: "screen", screenId: "sessions", params: scenario.start?.sheet ? { sheet: scenario.start.sheet } : scenario.start?.tab && scenario.start.tab !== "Sessions" ? { tab: scenario.start.tab } : {} };
+    const start: HostRoute = scenario.start?.agentId ? { kind: "agent", agentId: scenario.start.agentId }
+      : first ? { kind: "agent", agentId: first.agent.id } : { kind: "screen", screenId: "sessions", params: scenario.start?.sheet ? { sheet: scenario.start.sheet } : scenario.start?.tab && scenario.start.tab !== "Sessions" ? { tab: scenario.start.tab } : {} };
     return [start];
   });
   const [logOpen, setLogOpen] = useState(false);
@@ -236,7 +238,8 @@ function AgentShim({ agentId, hostProps, onOpenWorkspace }: { agentId: string; h
     <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>Labels {Object.entries(agent.labels).map(([key, value]) => `${key}=${value}`).join(", ") || "none"}</Text>
     {agent.workspaceId ? <Pressable accessibilityRole="button" onPress={() => onOpenWorkspace(agent.workspaceId!)} style={{ alignSelf: "flex-start", minHeight: 44, justifyContent: "center" }}><Text style={{ color: colors.foreground, textDecorationLine: "underline" }}>Open workspace</Text></Pressable> : null}
     <View testID="host-chat" style={{ marginTop: 12, padding: 12, borderRadius: 8, borderWidth: 1, borderStyle: "dashed", borderColor: colors.border }}>
-      <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>Fixture chat: in Paseo the conversation shows here. Nothing is loaded or sent in the prototype.</Text>
+      {scenario.id === "separate-work" ? <SeparateWorkDemo agentId={agentId} hostProps={hostProps} />
+        : <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>Fixture chat: in Paseo the conversation shows here. Nothing is loaded or sent in the prototype.</Text>}
     </View>
   </ScrollView>
     <View testID="host-composer" style={{ gap: 6, padding: 8, borderTopWidth: 1, borderColor: colors.border, backgroundColor: colors.surface1 }}>

@@ -1523,6 +1523,7 @@ def _supervise(
     authorize=lambda: None,
     terminal=None,
     parent_watched=False,
+    side_work=False,
 ):
     """Follow the existing input and resume proven interruptions, never an unknown effect."""
     attempt = _effective(state)
@@ -1552,7 +1553,7 @@ def _supervise(
             _save(project, goal, state, "accepted", accepting=(before_read, authorize()))
         elif not observe:
             _save(project, goal, state, "accepted")
-        if new_assignment:
+        if new_assignment and not side_work:
             try:
                 _session_key(place["epic"] if "epic" in place else place["task"])
             except Exception:
@@ -2316,6 +2317,7 @@ def dispatch(
     require_watch=False,
     bind_review=None,
     review_target=None,
+    side_work=False,
 ):
     """Optionally bind an existing review owner after readiness, before any work send."""
     if review_target is not None:
@@ -2338,7 +2340,7 @@ def dispatch(
         host = _started_host(project, goal, host)
         return _dispatch(
             path, host, binding, assignment, placement, unavailable, excluded, check_handoff,
-            lease=None,
+            lease=None, side_work=side_work,
         )
     require(
         not require_watch or supervise,
@@ -2373,7 +2375,7 @@ def dispatch(
                     "cannot dispatch unsupervised and nothing was started."
                 )
             require(not require_watch, "Binding is not enabled for watcher enrollment.")
-            return _dispatch(*args, lease=lease, supervise=supervise)
+            return _dispatch(*args, lease=lease, supervise=supervise, side_work=side_work)
 
         registration = watch_grant or supervision.registration
         request = dict(
@@ -2385,6 +2387,7 @@ def dispatch(
             binding=binding,
             unavailable=list(unavailable),
             excluded=list(excluded),
+            **({"side_work": True} if side_work else {}),
         )
         grant = registration(path, binding)
         if agent_new:
@@ -2422,6 +2425,7 @@ def dispatch(
                 require_watch=require_watch,
                 bind_review=bind_review,
                 review_target=review_target,
+                side_work=side_work,
             )
         except KeyboardInterrupt:
             supervision.retire(project, goal, interrupted=request)
@@ -2498,6 +2502,7 @@ def _dispatch(
     read_review_result=None,
     bind_review=None,
     review_target=None,
+    side_work=False,
 ) -> dict:
     """Deliver one assignment or reconcile the original native turn."""
     observe = lease is None
@@ -3184,6 +3189,7 @@ def _dispatch(
                         authorize=guard,
                         terminal=terminal,
                         parent_watched=watched_by_parent(),
+                        side_work=side_work,
                     )
                 )
             _fresh_listing()
@@ -3601,6 +3607,7 @@ def _dispatch(
             owner=owner,
             authorize=guard,
             parent_watched=by_parent,
+            side_work=side_work,
         )
         if (
             by_parent
@@ -3637,6 +3644,7 @@ def _dispatch(
                         owner=owner,
                         authorize=guard,
                         parent_watched=by_parent,
+                        side_work=side_work,
                     )
                     break
             if receipt.get("status") == "uncertain":

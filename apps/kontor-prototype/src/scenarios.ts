@@ -2,6 +2,7 @@ import type { OrganizationSettings } from "../../paseo-plugin/shared/organizatio
 import type { KeyboardSettings } from "../../paseo-plugin/shared/keyboard";
 import type { SessionGrouping } from "../../paseo-plugin/client/session-view-store";
 import type { TakeoverSimMode } from "./host/session-takeover";
+import type { TopicOfferSettings } from "../../paseo-plugin/shared/session-create";
 
 /**
  * Review scenarios. Each opens the same plugin source on a deterministic
@@ -12,14 +13,18 @@ export type Scenario = {
   readonly id: string;
   readonly title: string;
   readonly summary: string;
-  readonly inventory: "base" | "large" | "long" | "roles" | "times" | "none" | "usage" | "desks" | "lifecycle" | "integration" | "recovery" | "captured";
+  readonly inventory: "base" | "large" | "long" | "roles" | "times" | "none" | "usage" | "desks" | "lifecycle" | "integration" | "recovery" | "captured" | "separate-work";
   readonly sources: boolean;
   readonly tokenomicsSource?: "local";
   readonly settings?: Partial<OrganizationSettings>;
+  /** The saved host wait for separate-work cards; 0 means only a click opens one. */
+  readonly topicOffer?: Partial<TopicOfferSettings>;
   /** The saved keyboard document; without it the Back shortcut is off, as on a new host. */
   readonly keyboard?: Partial<KeyboardSettings>;
   readonly start?: {
     readonly tab?: "Sessions" | "Board" | "Overview" | "Settings" | "Plan" | "Tokenomics" | "Fleet";
+    /** Opens this synthetic conversation directly, as the separate-work preview does. */
+    readonly agentId?: string;
     readonly sourceId?: string;
     readonly query?: string;
     readonly status?: "error" | "needs_input" | "running" | "attention" | "earlier_error";
@@ -110,4 +115,5 @@ export const SCENARIOS: readonly Scenario[] = [
   { id: "host-offline", title: "Host goes offline", summary: "The host drops after 4 s: last known states, marked stale.", inventory: "base", sources: true, start: { tab: "Board", sourceId: "plan-99101" }, hostOfflineAfterMs: 4000 },
   { id: "keyboard-back", title: "Keyboard: Back shortcut", summary: "The Back shortcut is saved as Cmd+` (Cmd+< on Norwegian). Open another view, then press it to go back one view. It does nothing while you type in Search or with a menu open. Settings › Keyboard changes it and has Test shortcut.", inventory: "base", sources: true, settings: EXPANDED, keyboard: { backShortcut: "cmd-backquote" }, start: { tab: "Board", sourceId: "plan-99101" } },
   { id: "no-sessions", title: "No sessions", summary: "An empty host: Board tasks have no linked sessions.", inventory: "none", sources: true, start: { tab: "Board", sourceId: "plan-99101" } },
+  { id: "separate-work", title: "Separate work card", summary: "The real topic-offer card and Separate-work time setting in a synthetic LSA lead chat. State buttons change page memory only; no Paseo host, session or setting is real.", inventory: "separate-work", sources: false, start: { agentId: "agt_lsa_separate_work" } },
 ];

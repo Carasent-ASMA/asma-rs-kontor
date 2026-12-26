@@ -2,53 +2,45 @@ import { useEffect, useRef, useState } from "react";
 import { Text, View } from "react-native";
 import { useRpc, type PluginClientContext, type PluginTimelineItemProps } from "@getpaseo/plugin/client";
 import type { z } from "zod";
-import { readCreateOptions, topicChoice, topicKind, topicOffer, type CreateOutcome } from "../shared/session-create";
-import { resolveDraft } from "./new-lsa-form";
+import { topicChoice, topicKind, topicOffer, type CreateOutcome } from "../shared/session-create";
 import { Action } from "./page-controls";
 import { handOffOpen, withdrawHandOff } from "./session-actions";
-import { useOrganizationSettings } from "./use-organization-settings";
 
 type Props = PluginTimelineItemProps<z.infer<typeof topicOffer>> & { open(outcome: CreateOutcome): void };
+type ActionName = "read" | "start" | "stay" | "check" | "bringback";
 
-export function TopicOffer({ agentId, host, item: { data: offer }, theme: { colors }, open }: Props) {
-  const respond = useRpc(topicChoice), options = useRpc(readCreateOptions);
-  const settings = useOrganizationSettings().state;
-  const [choice, setChoice] = useState<Awaited<ReturnType<typeof respond>> | null>(null);
+function timeText(value: string | null | undefined): string | null {
+  if (!value) return null;
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return null;
+  const hh = String(date.getHours()).padStart(2, "0"), mm = String(date.getMinutes()).padStart(2, "0");
+  return `${hh}:${mm}`;
+}
+
+function dueText(dueAt: string | null | undefined): string {
+  const time = timeText(dueAt);
+  if (!time) return "This looks like separate work. This chat keeps working.";
+  return `This looks like separate work. A new chat opens at ${time} unless you choose. This chat keeps working.`;
+}
+
+export function TopicOffer({ agentId, item: { data: offer }, theme: { colors }, open }: Props) {
+  const respond = useRpc(topicChoice);
+  const [reply, setReply] = useState<Awaited<ReturnType<typeof respond>> | null>(null);
   const [message, setMessage] = useState("");
-  const busy = useRef(false), active = useRef(false);
+  const busy = useRef(false), active = useRef(false), wake = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [loading, setLoading] = useState(false);
-  const outcome = choice?.outcome;
 
-  async function answer(action: "read" | "start" | "stay" | "check") {
+  async function answer(action: ActionName) {
     if (busy.current) return;
     busy.current = true;
     setLoading(true);
     setMessage("");
     try {
-      const intent = { agentId, offer, action };
-      let selection;
-      if (action === "start") {
-        if (settings.status !== "ready") throw new Error("Check your New lead default first.");
-        let catalog = await options({});
-        const adam = catalog.desks.find(desk => desk.kind === "adam");
-        if (!adam?.lead.ADHOC) throw new Error("The Adam ad hoc workspace is unavailable.");
-        if (adam.projectId !== catalog.catalogProjectId) catalog = await options({ projectId: adam.projectId });
-        const draft = resolveDraft(catalog, { projectId: adam.projectId, topic: offer.topic }, settings.values.newLeadDefault);
-        if (draft.problem || draft.defaultNote || !draft.provider || !draft.model || draft.mode?.dangerous)
-          throw new Error(draft.problem ?? "Review your New lead default and permissions before starting.");
-        selection = { projectId: adam.projectId, provider: draft.provider.id, model: draft.model.id,
-          modeId: draft.mode?.id ?? null, effort: draft.effort?.id ?? null, featureValues: draft.featureValues };
-      }
+      const result = await respond({ agentId, offer, action });
       if (!active.current) return;
-      const result = await respond({ ...intent, selection });
-      if (!active.current) return;
-      setChoice(result);
-      if (action === "start" && result.outcome?.state === "verified" && result.outcome.agentId) open(result.outcome);
+      setReply(result);
     } catch (error) {
-      if (active.current) {
-        setChoice(null);
-        setMessage(error instanceof Error ? error.message : "Could not confirm this choice.");
-      }
+      if (active.current) setMessage(error instanceof Error ? error.message : "Could not confirm this choice.");
     } finally {
       busy.current = false;
       if (active.current) setLoading(false);
@@ -61,19 +53,58 @@ export function TopicOffer({ agentId, host, item: { data: offer }, theme: { colo
     return () => { active.current = false; };
   }, []);
 
-  if (choice?.state === "stayed") return <Text style={{ color: colors.foregroundMuted }}>Continuing here</Text>;
+  useEffect(() => {
+    if (wake.current) { clearTimeout(wake.current); wake.current = null; }
+    if (loading || message || (reply?.state === "started" && reply.broughtBack)) return;
+    const retryAt = reply?.retryAt ? Date.parse(reply.retryAt) : Number.NaN;
+    const dueAt = reply?.state === "offered" && reply.dueAt ? Date.parse(reply.dueAt) : Number.NaN;
+    const retrying = Number.isFinite(retryAt);
+    const target = retrying ? retryAt : dueAt;
+    if (!Number.isFinite(target)) return;
+    const wait = Math.max(1000, target - Date.now() + (retrying ? 1500 : 200));
+    wake.current = setTimeout(() => { void answer("read"); }, wait);
+    return () => { if (wake.current) { clearTimeout(wake.current); wake.current = null; } };
+  }, [reply, loading, message]);
+
+  if (reply?.state === "stayed") return <Text style={{ color: colors.foregroundMuted }}>Continuing here</Text>;
+  const outcome = reply?.outcome;
+  const opened = reply?.state === "started" && outcome && (outcome.state === "verified" || outcome.state === "differences") && outcome.agentId;
+  const statusLines: string[] = [];
+  if (message) statusLines.push(message);
+  else if (loading) statusLines.push("Checking…");
+  else if (reply?.state === "started") {
+    if (opened) {
+      if (reply.broughtBack) statusLines.push("Brought back here.");
+      else {
+        statusLines.push(`Opened: ${reply.title ?? outcome!.title}`);
+        if (reply.keyFailed) statusLines.push(`The key could not be set: ${reply.keyMessage ?? "unknown error"}`);
+        if (reply.message) statusLines.push(reply.message);
+      }
+    } else statusLines.push(reply.message ?? "Checking the new chat…");
+  } else if (reply?.state === "sent" || reply?.state === "ambiguous") statusLines.push(reply.message ?? "");
+  else if (reply?.state === "refused") statusLines.push(reply.message ?? "Nothing was opened.");
+  else statusLines.push(dueText(reply?.state === "offered" ? reply.dueAt : offer.dueAt));
+  if (!loading && !message && !(reply?.state === "started" && reply.broughtBack)) {
+    const retryAt = timeText(reply?.retryAt);
+    if (retryAt) statusLines.push(`Kontor tries again at ${retryAt}.`);
+  }
+
   return <View testID="kontor-topic-offer" style={{ backgroundColor: colors.surface1, padding: 12, borderRadius: 10, gap: 8 }}>
     <Text accessibilityRole="header" style={{ color: colors.foreground, fontWeight: "600" }}>{offer.topic}</Text>
     <Text selectable style={{ color: colors.foreground }}>{offer.handoff}</Text>
-    <Text accessibilityLiveRegion="polite" style={{ color: colors.foregroundMuted }}>{message || (loading ? "Checking…" : outcome?.message ??
-      "Start a separate conversation with this handoff and your New lead default. This chat stays open.")}</Text>
+    {offer.key ? <Text selectable style={{ color: colors.foregroundMuted }}>Jira: {offer.key}</Text> : null}
+    <Text accessibilityLiveRegion="polite" style={{ color: colors.foregroundMuted }}>{statusLines.join("\n")}</Text>
+    {opened && reply?.trigger === "auto" && !reply.broughtBack ? <Text style={{ color: colors.foregroundMuted }}>Opened by itself.</Text> : null}
     <View style={{ flexDirection: "row", gap: 8, flexWrap: "wrap" }}>
-      {!choice ? <Action label="Refresh" colors={colors} disabled={loading} onPress={() => answer("read")} />
-        : outcome?.agentId && (outcome.state === "verified" || outcome.state === "differences")
-          ? <Action label="Open new LSA" colors={colors} onPress={() => open(outcome)} />
-          : outcome?.state === "unknown" ? <Action label="Check" colors={colors} disabled={loading} onPress={() => answer("check")} />
-          : <Action label="Start new LSA" colors={colors} disabled={loading} onPress={() => answer("start")} />}
-      {choice?.state === "offered" ? <Action label="Continue here" colors={colors} disabled={loading} onPress={() => answer("stay")} /> : null}
+      {!reply || reply.state === "offered" || reply.state === "refused" ? <>
+        <Action label="Open now" colors={colors} disabled={loading} onPress={() => answer("start")} />
+        <Action label="Keep it here" colors={colors} disabled={loading} onPress={() => answer("stay")} />
+      </> : null}
+      {reply?.state === "started" && !opened ? <Action label="Check" colors={colors} disabled={loading} onPress={() => answer("check")} /> : null}
+      {opened ? <>
+        <Action label="Open chat" colors={colors} onPress={() => open(outcome!)} />
+        {!reply?.broughtBack ? <Action label="Bring back here" colors={colors} disabled={loading} onPress={() => answer("bringback")} /> : null}
+      </> : null}
     </View>
   </View>;
 }

@@ -66,6 +66,7 @@ import {filterDirectoryEntries} from ${client('session-view.ts')};
 import {providerBlockedView} from ${client('provider-blocked-filter.ts')};
 document.body.style.margin='0';
 const query=new URLSearchParams(location.search), dark=query.get('theme')==='dark', compact=innerWidth<700;
+const card=query.get('card')||'before';
 const colors={surface0:dark?'#15171c':'#fff',surface1:dark?'#1f222a':'#f5f6f8',surface2:dark?'#2e333e':'#e6ebf2',foreground:dark?'#ecedf0':'#20242c',foregroundMuted:dark?'#a8adb7':'#5e6570',border:dark?'#414754':'#c7cdd7',accent:dark?'#9cbfff':'#245bba',accentForeground:dark?'#15171c':'#fff',statusSuccess:'#168047',statusWarning:'#a76b0a',statusDanger:'#b02222'};
 const HOST='fixture-a';
 const reviews=new Map();
@@ -90,9 +91,29 @@ window.fixture={archiveMode:'confirmed',hostStatus:'online',hostListeners:new Se
  client:hostId=>{if(hostId!==HOST)throw new Error('Unexpected host '+hostId);return {agents:{list}};},
  recent:()=>readRecent(HOST).record.visits.map(visit=>visit.id),
  rpc:async(name,input)=>{window.fixture.calls.push({name,input});
-  if(name==='sessions.topic-choice')return input.action==='start'
-   ?{state:'started',outcome:{state:'verified',agentId:'fixture-created-exact',workspaceId:'wks-adhoc',message:'Created and verified.'}}
-   :{state:input.action==='stay'?'stayed':'offered'};
+  if(name==='sessions.topic-choice'){
+   const title='LSA • EXA-42 • REVIEW STALE PRS';
+   const verified=()=>({requestId:'req',state:'verified',title,agentId:'fixture-created-exact',workspaceId:'wks-adhoc',message:'Created and verified.',differences:[],persona:'supported',checkedAt:new Date().toISOString()});
+   const opened=extra=>({state:'started',title,outcome:verified(),...(extra||{})});
+   if(input.action==='stay')return {state:'stayed'};
+   if(input.action==='start'){
+    if(card==='refused')return {state:'refused',message:'Mode plan cannot be carried. Nothing was created.'};
+    return opened();
+   }
+   if(input.action==='check')return opened();
+   if(input.action==='bringback'){
+    if(card==='working')return opened({message:'It is still working. Bring it back here when it has finished; nothing was archived.'});
+    return opened({broughtBack:true,message:'Brought back here.'});
+   }
+   if(card==='zero')return {state:'offered',dueAt:null};
+   if(card==='opened'||card==='working'||card==='broughtback')return opened();
+   if(card==='refused')return {state:'refused',message:'Mode plan cannot be carried. Nothing was created.'};
+   if(card==='keyfailed')return {state:'started',title:'LSA • ADHOC • REVIEW STALE PRS',outcome:{...verified(),title:'LSA • ADHOC • REVIEW STALE PRS'},keyFailed:true,keyMessage:'Jira issue EXA-42 is closed; the chat key was not changed.'};
+   if(card==='sent')return {state:'sent',title:'LSA • EXA-123 • Existing work',message:'Sent to LSA • EXA-123 • Existing work, which already works on this.'};
+   if(card==='ambiguous')return {state:'ambiguous',names:['LSA • EXA-123 • First','LSA • EXA-123 • Second'],message:'Several chats already work on EXA-123: LSA • EXA-123 • First, LSA • EXA-123 • Second. Nothing was opened. Open the right chat and give it this summary.'};
+   if(card==='unknown')return {state:'started',outcome:{...verified(),state:'unknown',agentId:null},title,message:'The creation outcome is unknown. Check again.'};
+   return {state:'offered',dueAt:new Date(2026,0,1,14,32,0).toISOString()};
+  }
   if(name==='sessions.create-options'){await new Promise(resolve=>setTimeout(resolve,10));
     if(query.has('outside')&&input.workspaceId)return {...catalog,catalogProjectId:null,providers:[]};
     return catalog;}
@@ -148,7 +169,9 @@ function App(){const pill=useRef(null);const [open,setOpen]=useState(false),[rou
  const frame={borderWidth:1,borderColor:colors.border,backgroundColor:colors.surface1,overflow:'hidden'};
  if(query.has('topic')&&!route){
   const Offer=registerTopicOffer({openScreen,addTimelineRenderer:renderer=>renderer.Component},'kontor');
-  return <Offer agentId="dup-1" host={{id:HOST}} theme={{colors}} item={{data:{id:'fixture',topic:'REVIEW STALE PRS',handoff:'Keep existing permissions. Decide when to flag a stale PR.'}}}/>;
+  const dueAt=card==='zero'?null:new Date(2026,0,1,14,32,0).toISOString();
+  const data={id:'11111111-1111-4111-8111-111111111111',topic:'REVIEW STALE PRS',handoff:'Decide how to report stale PRs. Open questions: owners. Next step: draft a plan.',dueAt};
+  return <View style={{minHeight:innerHeight,width:innerWidth,backgroundColor:colors.surface0,padding:12}}><Offer agentId="dup-1" host={{id:HOST}} theme={{colors}} item={{data}}/></View>;
  }
  return <View style={{height:innerHeight,width:innerWidth,backgroundColor:colors.surface0}}>
   {route?<StrictMode key={mount}><KontorStandIn params={route.params??{}}/></StrictMode>:<Text style={{color:colors.foreground,margin:16}}>Composer</Text>}
@@ -169,9 +192,9 @@ async function pageFor(width, theme = 'light', extra = '') {
   const context = await browser.newContext({ viewport: { width, height: 844 }, reducedMotion: width === 320 ? 'reduce' : 'no-preference', hasTouch: width < 700, isMobile: width < 700 });
   const page = await context.newPage();
   page.setDefaultTimeout(5000);
-  await page.goto(server.resolvedUrls.local[0] + '?theme=' + theme + extra, { waitUntil: 'domcontentloaded' });
-  await page.waitForFunction(()=>window.fixture?.inventoryCalls.length>=2);
-  if(!extra.includes('&topic'))await openPopover(page);
+  await page.goto(server.resolvedUrls.local[0] + '?theme=' + theme + extra, { waitUntil: 'domcontentloaded', timeout: 60000 });
+  if(extra.includes('&topic'))await page.waitForFunction(()=>window.fixture);
+  else { await page.waitForFunction(()=>window.fixture?.inventoryCalls.length>=2); await openPopover(page); }
   return { page, context };
 }
 async function openPopover(page) {
@@ -244,6 +267,7 @@ async function run(name, test) {
       { find: /^@getpaseo\/plugin$/, replacement: sdk.resolve('@getpaseo/plugin') },
       { find: /^@getpaseo\/plugin\/client$/, replacement: path.join(fixture, 'sdk-client.ts') },
       { find: /^@getpaseo\/plugin\/client\/react-native$/, replacement: path.join(fixture, 'sdk-native.tsx') },
+      { find: /^@getpaseo\/plugin\/client\/ui$/, replacement: path.join(fixture, 'sdk-native.tsx') },
     ] },
   });
   await server.listen(); browser = await chromium.launch({ headless: true }); report.browser = browser.version();
@@ -550,35 +574,85 @@ async function run(name, test) {
         assert.deepEqual(now.recent, ['dup-2', 'dup-1']);
       } finally { await context.close(); }
     });
-    for (const width of [320, 390, 1440]) for (const theme of ['light','dark']) await run(`${width}-topic-offer-${theme}`, async () => {
-      const { page, context } = await pageFor(width, theme, '&quick&topic');
+    const cardStates = ['before','zero','refused','keyfailed','opened','sent','ambiguous','unknown','working','broughtback','stayed'];
+    for (const width of [320, 390, 1440]) for (const theme of ['light','dark']) for (const card of cardStates) await run(`${width}-topic-offer-${card}-${theme}`, async () => {
+      const { page, context } = await pageFor(width, theme, `&topic&card=${card}`);
       try {
-        const start = page.getByRole('button', { name: 'Start new LSA', exact: true });
-        const stay = page.getByRole('button', { name: 'Continue here', exact: true });
-        await start.waitFor();
-        await stay.waitFor();
-        await page.getByText('Keep existing permissions.', {exact:false}).waitFor();
-        for (const button of [start, stay]) {
-          const box = await button.boundingBox();
-          assert.ok(box.x >= 0 && box.x + box.width <= width);
-        }
+        await page.getByTestId('kontor-topic-offer').waitFor();
+        await page.getByText('Decide how to report stale PRs', { exact: false }).waitFor();
         const decisions = () => page.evaluate(() => window.fixture.calls.filter(c => c.name === 'sessions.topic-choice').map(c => c.input));
-        assert.deepEqual((await decisions()).map(c => c.action), ['read']);
-        await page.screenshot({ path: path.join(output, `${width}-topic-offer-${theme}.png`) });
-        if (theme === 'dark') {
-          await stay.click();
-          await page.getByText('Continuing here').waitFor();
-          assert.deepEqual((await decisions()).map(c => c.action), ['read','stay']);
-          assert.deepEqual((await state(page)).opens, []);
-        } else {
-          await start.click();
+        const says = async text => page.getByText(text, { exact: false }).waitFor();
+        let expectedButtons = [];
+        if (card === 'before') {
+          expectedButtons = ['Open now', 'Keep it here'];
+          await says('This looks like separate work. A new chat opens at 14:32 unless you choose. This chat keeps working.');
+        } else if (card === 'zero') {
+          expectedButtons = ['Open now', 'Keep it here'];
+          await says('This looks like separate work. This chat keeps working.');
+          assert.ok(!(await page.getByTestId('kontor-topic-offer').innerText()).includes('A new chat opens at'));
+        } else if (card === 'refused') {
+          expectedButtons = ['Open now', 'Keep it here'];
+          await says('Mode plan cannot be carried. Nothing was created.');
+        } else if (card === 'keyfailed') {
+          expectedButtons = ['Open chat', 'Bring back here'];
+          await says('Opened: LSA • ADHOC • REVIEW STALE PRS The key could not be set: Jira issue EXA-42 is closed; the chat key was not changed.');
+        } else if (card === 'opened') {
+          expectedButtons = ['Open chat', 'Bring back here'];
+          await says('Opened: LSA • EXA-42 • REVIEW STALE PRS');
+        } else if (card === 'sent') {
+          await says('Sent to LSA • EXA-123 • Existing work, which already works on this.');
+        } else if (card === 'ambiguous') {
+          await says('Several chats already work on EXA-123: LSA • EXA-123 • First, LSA • EXA-123 • Second. Nothing was opened. Open the right chat and give it this summary.');
+        } else if (card === 'unknown') {
+          expectedButtons = ['Check'];
+          await says('The creation outcome is unknown. Check again.');
+        } else if (card === 'working') {
+          await page.getByRole('button', { name: 'Bring back here', exact: true }).click();
+          await says('It is still working. Bring it back here when it has finished; nothing was archived.');
+          expectedButtons = ['Open chat', 'Bring back here'];
+        } else if (card === 'broughtback') {
+          await page.getByRole('button', { name: 'Bring back here', exact: true }).click();
+          await page.getByText('Brought back here.', { exact: true }).waitFor();
+          expectedButtons = ['Open chat'];
+        } else if (card === 'stayed') {
+          await page.getByRole('button', { name: 'Keep it here', exact: true }).click();
+          await page.getByText('Continuing here', { exact: true }).waitFor();
+        }
+        if (card !== 'stayed') {
+          const buttons = await page.getByTestId('kontor-topic-offer').getByRole('button').allTextContents();
+          assert.deepEqual(buttons.map(text => text.trim()), expectedButtons);
+          for (const label of expectedButtons) {
+            const box = await page.getByRole('button', { name: label, exact: true }).boundingBox();
+            assert.ok(box.x >= 0 && box.x + box.width <= width);
+          }
+        }
+        const calls = await decisions();
+        assert.ok(calls.length >= 1 && calls.every(call => !('selection' in call)));
+        assert.ok((await state(page)).opens.length === 0);
+        await page.screenshot({ path: path.join(output, `${width}-topic-offer-${card}-${theme}.png`) });
+        if (card === 'opened') {
+          await page.getByRole('button', { name: 'Open chat', exact: true }).click();
           await page.waitForFunction(() => window.fixture.opens.length === 1);
-          const calls = await decisions();
-          assert.deepEqual(calls.map(c => c.action), ['read','start']);
-          assert.equal(calls[1].selection.model, 'first');
           assert.deepEqual((await state(page)).opens, [{ agentId: 'fixture-created-exact', serverId: 'fixture-a' }]);
         }
       } finally { await context.close(); }
+    });
+    await run('topic-offer-actions', async () => {
+      const first = await pageFor(390, 'light', '&topic&card=before');
+      try {
+        await first.page.getByRole('button', { name: 'Open now', exact: true }).click();
+        await first.page.getByText('Opened: LSA • EXA-42 • REVIEW STALE PRS', { exact: true }).waitFor();
+        const calls = await first.page.evaluate(() => window.fixture.calls.filter(c => c.name === 'sessions.topic-choice').map(c => c.input));
+        assert.deepEqual(calls.map(call => call.action), ['read', 'start']);
+        assert.ok(!('selection' in calls[1]));
+      } finally { await first.context.close(); }
+      const second = await pageFor(390, 'dark', '&topic&card=zero');
+      try {
+        await second.page.getByRole('button', { name: 'Keep it here', exact: true }).click();
+        await second.page.getByText('Continuing here', { exact: true }).waitFor();
+        const calls = await second.page.evaluate(() => window.fixture.calls.filter(c => c.name === 'sessions.topic-choice').map(c => c.input));
+        assert.deepEqual(calls.map(call => call.action), ['read', 'stay']);
+      } finally { await second.context.close(); }
     });
     for (const width of [320, 390, 1440]) for (const theme of ['light','dark']) await run(`${width}-new-chat-${theme}`, async () => {
       const { page, context } = await pageFor(width, theme, '&quick');

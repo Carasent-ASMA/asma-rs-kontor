@@ -521,6 +521,7 @@ fn completion_walks_every_closed_value_option_including_bools_and_global_tier_in
             "--unavailable-account",
             "--excluded-vendor",
             "--observe",
+            "--side-work",
             "--supervise",
             "--no-supervise",
             "--label",
