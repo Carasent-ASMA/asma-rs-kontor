@@ -2,7 +2,7 @@
 
 mod assign;
 pub(crate) mod client;
-mod common;
+pub(crate) mod common;
 mod completion;
 pub(crate) mod config;
 mod create;
@@ -28,8 +28,16 @@ pub(crate) fn capture_completion_context() {
     completion::capture_completion_context();
 }
 
+pub(crate) fn captured_config_dir() -> Option<String> {
+    completion::captured_config_dir()
+}
+
 pub(crate) fn issue_candidates(current: &OsStr) -> Vec<CompletionCandidate> {
     completion::issue_candidates(current)
+}
+
+pub(crate) fn captured_project_root() -> Option<String> {
+    completion::captured_project_root()
 }
 
 pub(crate) fn transition_candidates(current: &OsStr) -> Vec<CompletionCandidate> {

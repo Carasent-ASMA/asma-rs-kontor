@@ -129,14 +129,18 @@ pub(crate) fn run_branch_list(git_matches: &ArgMatches, matches: &ArgMatches) ->
             return ExitClass::Local;
         }
     };
-    let (settings, root, entries, root_alias) =
-        match selection::load_workspace(config_dir.as_deref(), project_root.as_deref(), &cwd) {
-            Ok(loaded) => loaded,
-            Err(problem) => {
-                error(problem);
-                return ExitClass::Local;
-            }
-        };
+    let (settings, root, entries, root_alias) = match selection::load_workspace(
+        config_dir.as_deref(),
+        project_root.as_deref(),
+        &cwd,
+        super::WorkspaceChange::Read,
+    ) {
+        Ok(loaded) => loaded,
+        Err(problem) => {
+            error(problem);
+            return ExitClass::Local;
+        }
+    };
     let scope = match repo.or_else(|| infer_branch_scope(&root, &entries, &root_alias, &cwd)) {
         Some(scope) => scope,
         None => {
@@ -262,6 +266,7 @@ fn run_create_with(
             options.config_dir.as_deref(),
             options.project_root.as_deref(),
             &cwd,
+            super::WorkspaceChange::Change(options.repo.as_deref()),
         ) {
             Ok(loaded) => loaded,
             Err(problem) => {

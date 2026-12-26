@@ -26,11 +26,29 @@ use kontor_mcp::{ArgType, CallerTier, REGISTRY, ToolSpec};
 
 /// Command groups declared directly in the CLI beside the registry commands.
 pub(crate) const EXPLICIT_GROUPS: &[&str] = &[
-    "fleet", "git", "jira", "plan", "session", "worktree", "acp", "acpupr",
+    "confluence",
+    "fleet",
+    "git",
+    "jira",
+    "plan",
+    "prompt",
+    "session",
+    "sync",
+    "worktree",
+    "workspace",
+    "acp",
+    "acpupr",
 ];
+
+/// Registry-backed local commands a person types by name.
+const HUMAN_LOCAL_COMMANDS: &[&str] = &["project-init", "shell-init"];
 
 /// The only spellings `str::parse::<bool>` accepts.
 const BOOL_VALUES: &[&str] = &["true", "false"];
+
+fn visible_command(name: &str) -> bool {
+    EXPLICIT_GROUPS.contains(&name) || HUMAN_LOCAL_COMMANDS.contains(&name)
+}
 
 fn closed_values(values: &'static [&'static str]) -> ArgValueCandidates {
     ArgValueCandidates::new(move || {
@@ -68,14 +86,73 @@ fn flag_name(argument: &str) -> String {
     argument.replace('_', "-")
 }
 
-/// The whole command tree.
+/// The whole command tree with the human-facing commands in the short help.
 #[must_use]
 pub(crate) fn build() -> Command {
-    let root = Command::new("kontor")
+    build_tree(true)
+}
+
+/// The whole command tree with every command visible, for `kontor help --all`.
+#[must_use]
+pub(crate) fn all_help() -> String {
+    let mut command = build_tree(false);
+    command.build();
+    let mut text = command.render_long_help().to_string();
+    let helpers: Vec<String> = crate::helper::names_on_path()
+        .into_iter()
+        .filter(|name| name != "help" && !command_has_name(&command, name))
+        .collect();
+    if !helpers.is_empty() {
+        text.push_str("\nHelper programs found on PATH:\n");
+        for name in helpers {
+            text.push_str(&format!("  {name}  (kontor-{name})\n"));
+        }
+    }
+    text
+}
+
+/// Whether the built command tree already has a command or group called `name`.
+pub(crate) fn has_command(name: &str) -> bool {
+    command_has_name(&build(), name)
+}
+
+fn command_has_name(command: &clap::Command, name: &str) -> bool {
+    command
+        .get_subcommands()
+        .any(|subcommand| subcommand.get_name() == name)
+}
+
+/// The completion command tree: the real tree plus the helper names found on
+/// `PATH`. A real command keeps its own candidate.
+pub(crate) fn completion_build() -> Command {
+    let root = build();
+    let helpers: Vec<String> = crate::helper::names_on_path()
+        .into_iter()
+        .filter(|name| name != "help" && !command_has_name(&root, name))
+        .collect();
+    helpers
+        .into_iter()
+        .fold(root, |root, name| root.subcommand(Command::new(leak(name))))
+}
+
+/// Render the help that `kontor help [TOPIC...]` asks for, as clap would
+/// render `--help` on the root or on the named command path.
+pub(crate) fn help(arguments: &[String]) -> Option<clap::Error> {
+    let mut argv = vec!["kontor".to_owned()];
+    let short = arguments.is_empty();
+    argv.extend(arguments.iter().cloned());
+    argv.push("--help".to_owned());
+    let mut command = build_tree(short);
+    command.try_get_matches_from_mut(argv).err()
+}
+
+fn build_tree(short: bool) -> Command {
+    let mut root = Command::new("kontor")
         .version(env!("CARGO_PKG_VERSION"))
         .about("Set up a Kontor project or operate one realm.")
         .subcommand_required(true)
         .arg_required_else_help(true)
+        .disable_help_subcommand(true)
         .arg(
             Arg::new("state_root")
                 .long("state-root")
@@ -110,13 +187,25 @@ pub(crate) fn build() -> Command {
                 .global(true)
                 .help("Where the realm listens, when it is not on its default loopback port."),
         );
+    if short {
+        root = root.after_help("Run `kontor help --all` to list every command.");
+    }
 
-    let root = REGISTRY
-        .iter()
-        .fold(root, |root, tool| root.subcommand(subcommand(tool)));
-    EXPLICIT_GROUPS
-        .iter()
-        .fold(root, |root, name| root.subcommand(explicit_command(name)))
+    let root = REGISTRY.iter().fold(root, |root, tool| {
+        let name = command_name(tool.name);
+        let mut command = subcommand(tool);
+        if short && !visible_command(&name) {
+            command = command.hide(true);
+        }
+        root.subcommand(command)
+    });
+    EXPLICIT_GROUPS.iter().fold(root, |root, name| {
+        let mut command = explicit_command(name);
+        if short && !visible_command(name) {
+            command = command.hide(true);
+        }
+        root.subcommand(command)
+    })
 }
 
 /// One hand-written command group with no tool, route, realm or credential.
@@ -125,12 +214,16 @@ pub(crate) fn build() -> Command {
 /// match are the one list the collision test checks against the registry.
 fn explicit_command(name: &str) -> Command {
     match name {
+        "confluence" => confluence_group(),
         "fleet" => fleet_group(),
         "git" => git_group(),
         "jira" => jira_group(),
         "plan" => crate::fleet::plan_group(),
+        "prompt" => prompt_command(),
         "session" => session_group(),
+        "sync" => sync_command(),
         "worktree" => worktree_group(),
+        "workspace" => workspace_group(),
         "acp" => acp_command(false),
         "acpupr" => acp_command(true),
         other => panic!("explicit command group {other} is not declared"),
@@ -460,6 +553,236 @@ fn jira_group() -> Command {
         )
 }
 
+/// The `workspace` group: VS Code workspace shortcuts driven by selected config.
+fn workspace_group() -> Command {
+    Command::new("workspace")
+        .about("List, open and check VS Code workspaces for the selected project.")
+        .subcommand_required(true)
+        .arg_required_else_help(true)
+        .subcommand(
+            Command::new("list")
+                .about("List .code-workspace names in the configured workspace folder.")
+                .arg(jira_config_dir_arg())
+                .arg(jira_project_root_arg()),
+        )
+        .subcommand(
+            Command::new("open")
+                .about("Open one workspace in VS Code with the code command.")
+                .arg(
+                    Arg::new("name")
+                        .value_name("NAME")
+                        .required(true)
+                        .action(ArgAction::Set)
+                        .allow_hyphen_values(true)
+                        .add(ArgValueCompleter::new(|current: &std::ffi::OsStr| {
+                            crate::workspace::open_candidates(current)
+                        }))
+                        .help("Workspace name, with or without .code-workspace"),
+                )
+                .arg(jira_config_dir_arg())
+                .arg(jira_project_root_arg()),
+        )
+        .subcommand(
+            Command::new("doctor")
+                .about("Check .code-workspace files and optionally remove duplicate folders.")
+                .arg(
+                    Arg::new("fix")
+                        .long("fix")
+                        .action(ArgAction::SetTrue)
+                        .help("Remove duplicate folder entries byte-preservingly"),
+                )
+                .arg(jira_config_dir_arg())
+                .arg(jira_project_root_arg()),
+        )
+}
+
+/// The `prompt` command: generate a Jira work-start prompt with no daemon.
+fn prompt_command() -> Command {
+    Command::new("prompt")
+        .about("Generate a work-start prompt from a Jira issue.")
+        .arg(
+            Arg::new("from")
+                .long("from")
+                .value_name("KEY_OR_SEARCH")
+                .required(true)
+                .action(ArgAction::Set)
+                .allow_hyphen_values(true)
+                .add(ArgValueCompleter::new(|current: &std::ffi::OsStr| {
+                    crate::jira::issue_candidates(current)
+                }))
+                .help("Jira issue key or search query"),
+        )
+        .arg(
+            Arg::new("append")
+                .long("append")
+                .value_name("TEXT")
+                .action(ArgAction::Append)
+                .allow_hyphen_values(true)
+                .help("Append custom steering text to the rendered prompt input (repeatable)"),
+        )
+        .arg(
+            Arg::new("print_prompt")
+                .long("print-prompt")
+                .alias("print-input")
+                .action(ArgAction::SetTrue)
+                .help("Print the rendered model input to stderr before generating"),
+        )
+        .arg(
+            Arg::new("write_field")
+                .long("write-field")
+                .alias("write-ai-interpretation")
+                .action(ArgAction::SetTrue)
+                .help("Write the generated prompt into the configured Jira field"),
+        )
+        .arg(
+            Arg::new("force")
+                .long("force")
+                .action(ArgAction::SetTrue)
+                .help("Replace existing field content without a matching top heading"),
+        )
+        .arg(
+            Arg::new("copy")
+                .long("copy")
+                .action(ArgAction::SetTrue)
+                .help("Copy the generated prompt to the system clipboard"),
+        )
+        .arg(
+            Arg::new("stdout")
+                .long("stdout")
+                .action(ArgAction::SetTrue)
+                .help("Print the generated prompt to stdout even when --copy is used"),
+        )
+        .arg(jira_config_dir_arg())
+}
+
+/// The `confluence` group: publish, pull, sync and spaces with no daemon.
+fn confluence_group() -> Command {
+    Command::new("confluence")
+        .about("Publish, pull and sync Confluence pages.")
+        .subcommand_required(true)
+        .arg_required_else_help(true)
+        .subcommand(
+            Command::new("publish")
+                .about("Publish a Markdown file or folder to Confluence.")
+                .arg(
+                    Arg::new("source")
+                        .value_name("PATH")
+                        .required(true)
+                        .action(ArgAction::Set)
+                        .help("Markdown file or folder to publish"),
+                )
+                .arg(
+                    Arg::new("to")
+                        .long("to")
+                        .value_name("PATH")
+                        .required(true)
+                        .action(ArgAction::Set)
+                        .add(ArgValueCompleter::new(|current: &std::ffi::OsStr| {
+                            crate::confluence::space_candidates(current)
+                        }))
+                        .help("Confluence parent page path, optionally starting with SPACEKEY/"),
+                )
+                .arg(
+                    Arg::new("title")
+                        .long("title")
+                        .value_name("TEXT")
+                        .action(ArgAction::Set)
+                        .help("Override the page title"),
+                )
+                .arg(
+                    Arg::new("dry_run")
+                        .long("dry-run")
+                        .action(ArgAction::SetTrue)
+                        .help("Preview without creating, updating or attaching"),
+                )
+                .arg(jira_config_dir_arg()),
+        )
+        .subcommand(
+            Command::new("pull")
+                .about("Download a Confluence page as a Markdown file.")
+                .arg(
+                    Arg::new("page")
+                        .value_name("PAGE")
+                        .required(true)
+                        .action(ArgAction::Set)
+                        .add(ArgValueCompleter::new(|current: &std::ffi::OsStr| {
+                            crate::confluence::space_candidates(current)
+                        }))
+                        .help("Page path, content number or browser address"),
+                )
+                .arg(
+                    Arg::new("to")
+                        .long("to")
+                        .value_name("DIR")
+                        .action(ArgAction::Set)
+                        .default_value(".")
+                        .help("Local directory to save the Markdown file"),
+                )
+                .arg(
+                    Arg::new("dry_run")
+                        .long("dry-run")
+                        .action(ArgAction::SetTrue)
+                        .help("Preview without writing the local file"),
+                )
+                .arg(jira_config_dir_arg()),
+        )
+        .subcommand(
+            Command::new("sync")
+                .about("Sync a Markdown file or folder with Confluence.")
+                .arg(
+                    Arg::new("source")
+                        .value_name("PATH")
+                        .required(true)
+                        .action(ArgAction::Set)
+                        .help("Markdown file or folder to sync"),
+                )
+                .arg(
+                    Arg::new("to")
+                        .long("to")
+                        .value_name("PATH")
+                        .required(true)
+                        .action(ArgAction::Set)
+                        .add(ArgValueCompleter::new(|current: &std::ffi::OsStr| {
+                            crate::confluence::space_candidates(current)
+                        }))
+                        .help("Confluence parent page path"),
+                )
+                .arg(
+                    Arg::new("recursive")
+                        .long("recursive")
+                        .action(ArgAction::SetTrue)
+                        .help("Scan subdirectories for .md files (default)"),
+                )
+                .arg(
+                    Arg::new("no_recursive")
+                        .long("no-recursive")
+                        .action(ArgAction::SetTrue)
+                        .conflicts_with("recursive")
+                        .help("Only scan the top-level folder"),
+                )
+                .arg(
+                    Arg::new("dry_run")
+                        .long("dry-run")
+                        .action(ArgAction::SetTrue)
+                        .help("Print the plan without making any change"),
+                )
+                .arg(
+                    Arg::new("force")
+                        .long("force")
+                        .value_name("DIRECTION")
+                        .action(ArgAction::Set)
+                        .value_parser(["local", "confluence"])
+                        .help("Force sync direction: local push or confluence pull"),
+                )
+                .arg(jira_config_dir_arg()),
+        )
+        .subcommand(
+            Command::new("spaces")
+                .about("List available Confluence spaces.")
+                .arg(jira_config_dir_arg()),
+        )
+}
+
 fn jira_config_dir_arg() -> Arg {
     Arg::new("config_dir")
         .long("config-dir")
@@ -624,6 +947,259 @@ fn acp_command(upr: bool) -> Command {
     command
 }
 
+fn workspace_config_dir_arg() -> Arg {
+    Arg::new("config_dir")
+        .long("config-dir")
+        .value_name("PATH")
+        .action(ArgAction::Set)
+        .help("Selected project config folder; overrides KONTOR_CONFIG_DIR")
+}
+
+fn workspace_project_root_arg() -> Arg {
+    Arg::new("project_root")
+        .long("project-root")
+        .value_name("PATH")
+        .action(ArgAction::Set)
+        .help("Workspace root; defaults to walking up to the repository catalog")
+}
+
+fn jobs_arg(default: &'static str, help: &'static str) -> Arg {
+    Arg::new("jobs")
+        .long("jobs")
+        .value_name("N")
+        .default_value(default)
+        .value_parser(clap::value_parser!(u64).range(1..))
+        .action(ArgAction::Set)
+        .help(help)
+}
+
+fn scoped_scope_arg(required: bool) -> Arg {
+    Arg::new("scope")
+        .value_name("SCOPE")
+        .required(required)
+        .action(ArgAction::Set)
+        .add(ArgValueCompleter::new(|current: &std::ffi::OsStr| {
+            crate::git::scope_completion(current)
+        }))
+        .help("Repository, module name, domain, alias or workspace root")
+}
+
+fn remote_arg() -> Arg {
+    Arg::new("remote")
+        .long("remote")
+        .value_name("REMOTE")
+        .default_value("origin")
+        .action(ArgAction::Set)
+        .add(ArgValueCompleter::new(|current: &std::ffi::OsStr| {
+            crate::git::remote_completion(current)
+        }))
+        .help("Git remote name")
+}
+
+fn pull_command() -> Command {
+    Command::new("pull")
+        .about("Pull selected repositories with fast-forward only.")
+        .arg(
+            Arg::new("with_dependents")
+                .long("with-dependents")
+                .action(ArgAction::SetTrue)
+                .help("Refused: name repositories with --repo instead"),
+        )
+        .arg(
+            Arg::new("target_only")
+                .long("target-only")
+                .action(ArgAction::SetTrue)
+                .help("Accepted compatibility flag; no dependents are expanded"),
+        )
+        .arg(jobs_arg("40", "Repositories to pull in parallel"))
+        .arg(
+            Arg::new("dry_run")
+                .long("dry-run")
+                .action(ArgAction::SetTrue)
+                .help("Show planned pull commands without executing"),
+        )
+        .arg(workspace_config_dir_arg())
+        .arg(workspace_project_root_arg())
+}
+
+fn prune_branches_command() -> Command {
+    Command::new("prune-branches")
+        .about("Delete local branches whose remote branch is gone.")
+        .arg(remote_arg())
+        .arg(
+            Arg::new("force")
+                .long("force")
+                .action(ArgAction::SetTrue)
+                .help("Force-delete local branches (uses git branch -D)"),
+        )
+        .arg(
+            Arg::new("dry_run")
+                .long("dry-run")
+                .action(ArgAction::SetTrue)
+                .help("Show branches that would be deleted without changing refs"),
+        )
+        .arg(workspace_config_dir_arg())
+        .arg(workspace_project_root_arg())
+}
+
+fn verify_pointers_command(name: &'static str) -> Command {
+    Command::new(name)
+        .about("Verify module checkouts against their catalog branch.")
+        .arg(remote_arg())
+        .arg(
+            Arg::new("branch")
+                .long("branch")
+                .value_name("BRANCH")
+                .action(ArgAction::Set)
+                .help("Branch to verify against (default: configured base branch)"),
+        )
+        .arg(
+            Arg::new("no_fetch")
+                .long("no-fetch")
+                .action(ArgAction::SetTrue)
+                .help("Skip fetching module remotes before verification"),
+        )
+        .arg(
+            Arg::new("fix")
+                .long("fix")
+                .action(ArgAction::SetTrue)
+                .help("Fast-forward eligible clean, on-branch checkouts"),
+        )
+        .arg(
+            Arg::new("strict")
+                .long("strict")
+                .action(ArgAction::SetTrue)
+                .help("Fail verification on a dirty checkout instead of skipping it"),
+        )
+        .arg(
+            Arg::new("registry_fallback")
+                .long("registry-fallback")
+                .action(ArgAction::SetTrue)
+                .help("Include registry-linked dependencies when package.json has no link: deps"),
+        )
+        .arg(jobs_arg("40", "Repositories to verify in parallel"))
+        .arg(
+            Arg::new("verbose_results")
+                .long("verbose-results")
+                .action(ArgAction::SetTrue)
+                .help("Show per-repo verification results during execution"),
+        )
+        .arg(workspace_config_dir_arg())
+        .arg(workspace_project_root_arg())
+}
+
+fn sync_check_command() -> Command {
+    Command::new("sync-check")
+        .about("Check ahead/behind sync state across selected repositories.")
+        .arg(remote_arg())
+        .arg(
+            Arg::new("branch")
+                .long("branch")
+                .value_name("BRANCH")
+                .action(ArgAction::Set)
+                .help("Remote branch to compare against (default: configured base branch)"),
+        )
+        .arg(
+            Arg::new("fetch")
+                .long("fetch")
+                .action(ArgAction::SetTrue)
+                .help("Fetch remote refs before checking ahead/behind (default)"),
+        )
+        .arg(
+            Arg::new("no_fetch")
+                .long("no-fetch")
+                .action(ArgAction::SetTrue)
+                .help("Do not fetch remote refs before checking ahead/behind"),
+        )
+        .arg(jobs_arg("40", "Repositories to check in parallel"))
+        .arg(
+            Arg::new("verbose")
+                .long("verbose")
+                .action(ArgAction::SetTrue)
+                .help("Show underlying Git commands and detailed errors"),
+        )
+        .arg(workspace_config_dir_arg())
+        .arg(workspace_project_root_arg())
+}
+
+fn git_init_command() -> Command {
+    Command::new("init")
+        .about("Sync catalog modules; compatibility alias of kontor sync.")
+        .arg(scoped_scope_arg(false))
+        .arg(
+            Arg::new("remote")
+                .long("remote")
+                .action(ArgAction::SetTrue)
+                .help("Legacy compatibility flag; sync behavior is unchanged"),
+        )
+        .arg(
+            Arg::new("recursive")
+                .long("recursive")
+                .action(ArgAction::SetTrue)
+                .help("Legacy compatibility flag; sync behavior is unchanged"),
+        )
+        .arg(
+            Arg::new("no_recursive")
+                .long("no-recursive")
+                .action(ArgAction::SetTrue)
+                .help("Legacy compatibility flag; catalog has no nested modules"),
+        )
+        .arg(jobs_arg("4", "Catalog modules to sync in parallel"))
+        .arg(
+            Arg::new("interactive")
+                .long("interactive")
+                .action(ArgAction::SetTrue)
+                .help("Legacy compatibility flag; sync behavior is unchanged"),
+        )
+        .arg(
+            Arg::new("no_interactive")
+                .long("no-interactive")
+                .action(ArgAction::SetTrue)
+                .help("Legacy compatibility flag; sync behavior is unchanged"),
+        )
+        .arg(
+            Arg::new("force_drop")
+                .long("force-drop")
+                .action(ArgAction::SetTrue)
+                .help("Discard local blockers in scoped modules before sync"),
+        )
+        .arg(
+            Arg::new("verbose")
+                .long("verbose")
+                .action(ArgAction::SetTrue)
+                .help("Legacy compatibility flag; sync behavior is unchanged"),
+        )
+        .arg(
+            Arg::new("dry_run")
+                .long("dry-run")
+                .action(ArgAction::SetTrue)
+                .help("Show planned catalog sync without executing"),
+        )
+        .arg(workspace_config_dir_arg())
+        .arg(workspace_project_root_arg())
+}
+
+fn sync_command() -> Command {
+    Command::new("sync")
+        .about("Clone missing workspace modules and fast-forward clean ones.")
+        .arg(scoped_scope_arg(false))
+        .arg(jobs_arg("4", "Modules to sync in parallel"))
+        .arg(
+            Arg::new("dry_run")
+                .long("dry-run")
+                .action(ArgAction::SetTrue)
+                .help("Show planned clone/fast-forward actions without running them"),
+        )
+        .arg(
+            Arg::new("force_drop")
+                .long("force-drop")
+                .action(ArgAction::SetTrue)
+                .help("Discard local blockers in scoped modules before sync"),
+        )
+        .arg(workspace_config_dir_arg())
+        .arg(workspace_project_root_arg())
+}
+
 /// The `git` group: local Git inspection with no route or credential.
 fn git_group() -> Command {
     Command::new("git")
@@ -637,7 +1213,7 @@ fn git_group() -> Command {
                 .global(true)
                 .action(ArgAction::Set)
                 .add(ArgValueCompleter::new(|current: &std::ffi::OsStr| {
-                    crate::git::repo_completion(current)
+                    crate::git::scope_completion(current)
                 }))
                 .help("Target repository, path or workspace root alias"),
         )
@@ -1044,6 +1620,12 @@ fn git_group() -> Command {
                         .help("Workspace root; defaults to walking up to the repository catalog"),
                 ),
         )
+        .subcommand(git_init_command())
+        .subcommand(pull_command())
+        .subcommand(prune_branches_command())
+        .subcommand(verify_pointers_command("verify-pointers"))
+        .subcommand(verify_pointers_command("verify-pointer"))
+        .subcommand(sync_check_command())
 }
 
 /// The `worktree` group: child-repo worktrees below `.worktrees`.
@@ -1421,6 +2003,24 @@ mod tests {
             ]
         );
         assert!(names.contains("fleet-policy-resolve"));
+    }
+
+    #[test]
+    fn every_explicit_group_is_in_the_short_help_without_a_second_list() {
+        let command = build();
+        for group in EXPLICIT_GROUPS {
+            assert!(visible_command(group), "{group} is not visible");
+            let subcommand = command
+                .find_subcommand(group)
+                .unwrap_or_else(|| panic!("{group} has no command"));
+            assert!(!subcommand.is_hide_set(), "{group} is hidden");
+        }
+        for group in HUMAN_LOCAL_COMMANDS {
+            assert!(visible_command(group), "{group} is not visible");
+            assert!(!command.find_subcommand(group).unwrap().is_hide_set());
+        }
+        assert!(!visible_command("realm-get"));
+        assert!(!visible_command("epic-apply"));
     }
 
     #[test]

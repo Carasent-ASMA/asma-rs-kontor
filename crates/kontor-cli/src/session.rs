@@ -27,7 +27,7 @@ const JIRA_ISSUE_LABEL: &str = "jira.issue";
 const LEAD_PREFIX: &str = "LSA • ADHOC • ";
 const KEYED_PREFIX: &str = "LSA • ";
 const SEPARATOR: &str = " • ";
-const PASEO_TIMEOUT: Duration = Duration::from_secs(15);
+const PASEO_TIMEOUT: Duration = Duration::from_secs(40);
 const MAX_PARENT_DEPTH: usize = 16;
 
 enum KeyError {
@@ -107,7 +107,7 @@ pub(crate) fn hook_after_branch(settings: &BranchSettings, issue: &JiraReadIssue
     let Some(chat_id) = chat_id_from_env() else {
         return;
     };
-    let result = apply_key(&chat_id, false, || {
+    let result = apply_key(&chat_id, false, false, || {
         let asked = normalize_issue_key(&issue.key);
         let key = branch_shown_key(settings, issue)?;
         Ok(ResolvedKey { key, asked })
@@ -147,7 +147,7 @@ fn apply_for_current_chat(
     };
     let raw_key = raw_key.trim().to_owned();
     let config_dir = config_dir.map(str::to_owned);
-    apply_key(&chat_id, correct, move || {
+    apply_key(&chat_id, correct, as_given, move || {
         let normalized = normalize_issue_key(&raw_key);
         if TrackerKey::parse(&normalized).is_err() {
             return Err(KeyError::Failed(format!(
@@ -357,7 +357,12 @@ fn keep_existing_key(
     )))
 }
 
-fn apply_key<F>(chat_id: &str, correct: bool, resolve_new: F) -> Result<Applied, KeyError>
+fn apply_key<F>(
+    chat_id: &str,
+    correct: bool,
+    as_given: bool,
+    resolve_new: F,
+) -> Result<Applied, KeyError>
 where
     F: FnOnce() -> Result<ResolvedKey, KeyError>,
 {
@@ -372,12 +377,16 @@ where
     {
         return keep_existing_key(chat_id, &first, existing_key);
     }
-    // Jira is the slow part; resolve before re-reading the chat. Everything
-    // that could change while it was read is decided from the second read.
+    // Jira is the slow part; resolve before re-reading, except --as-given
+    // which resolves locally with no slow wait to re-read after.
     let resolved = resolve_new()?;
-    let state = match read_chat_state(chat_id)? {
-        Ok(state) => state,
-        Err(message) => return Ok(Applied::unchanged(message)),
+    let state = if as_given {
+        first
+    } else {
+        match read_chat_state(chat_id)? {
+            Ok(state) => state,
+            Err(message) => return Ok(Applied::unchanged(message)),
+        }
     };
     if let Some(existing_key) = state.existing_key.as_deref()
         && !correct

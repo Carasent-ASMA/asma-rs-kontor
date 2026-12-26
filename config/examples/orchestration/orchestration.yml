@@ -35,6 +35,11 @@ project:
   # never resolved from, or checked for containment inside, this config folder.
   repository_catalog: modules.yml
 
+  # Optional workspace-root-relative path to the JSON file that declares scope
+  # aliases and domains. Without it, aliases and domains do not resolve; module
+  # paths, names and folder names still do. It follows the same path rules.
+  repository_scopes: .kontor/scopes.json
+
   decision_authorities:
     platform: Platform Owner
     architecture: Architecture Review

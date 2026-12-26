@@ -69,9 +69,10 @@ fn configured_secret_env() -> &'static Mutex<SecretEnvironment> {
     REGISTERED.get_or_init(|| Mutex::new(SecretEnvironment::default()))
 }
 
-/// Keep the configured commit-message login names and every copy of the
-/// configured token value out of every Git child and hook, including children
-/// spawned by hooks. The user name value is deliberately never matched.
+/// Keep the configured commit-message login names and every copy or containing
+/// copy of the configured token value out of every Git child and hook,
+/// including children spawned by hooks. The user name value is deliberately
+/// never matched.
 pub(crate) fn scrub_secret_env(names: &[String], token_value: Option<&str>) {
     let mut registered = configured_secret_env()
         .lock()
@@ -99,7 +100,7 @@ fn strip_secret_environment(command: &mut Command) {
         let secret_value = !values.is_empty()
             && value
                 .to_str()
-                .is_some_and(|text| values.iter().any(|secret| secret == text.trim()));
+                .is_some_and(|text| values.iter().any(|secret| text.contains(secret.as_str())));
         if secret_name || secret_value {
             command.env_remove(key);
         }

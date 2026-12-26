@@ -11,12 +11,14 @@ use std::path::Path;
 use kontor_core::branch::{BranchType, ProjectBranchRules};
 use serde_yaml_ng::Value as Yaml;
 
-use crate::jira::config::{read_project, tracker_settings};
+use crate::jira::config::{read_project, read_project_at, tracker_settings};
 
 #[derive(Debug, Clone)]
 pub(crate) struct Settings {
     /// Workspace-root-relative repository list file.
     pub repository_catalog: String,
+    /// Optional workspace-root-relative repository aliases and domains file.
+    pub repository_scopes: Option<String>,
     /// Confirmed tracker project key from `project.key` when present.
     pub project_key: Option<String>,
     /// Display/scope alias derived from `project.resource_roots.modules` when set.
@@ -81,15 +83,24 @@ pub(crate) struct BranchSettings {
     pub commit_message: CommitMessageSettings,
 }
 
-pub(crate) fn load(config_dir: Option<&str>) -> Result<Settings, String> {
-    let project = read_project(config_dir)?;
-    base_settings(&project)
-}
-
 /// Read the base configuration plus the tracker and branch policy only branch
 /// creation needs.
 pub(crate) fn load_branch(config_dir: Option<&str>) -> Result<(Settings, BranchSettings), String> {
     let project = read_project(config_dir)?;
+    let settings = base_settings(&project)?;
+    let branch = branch_settings(&project)?;
+    Ok((settings, branch))
+}
+
+/// Read settings from an already selected config folder.
+pub(crate) fn load_from_root(root: &Path) -> Result<Settings, String> {
+    let project = read_project_at(root)?;
+    base_settings(&project)
+}
+
+/// Read base and branch settings from an already selected config folder.
+pub(crate) fn load_branch_from_root(root: &Path) -> Result<(Settings, BranchSettings), String> {
+    let project = read_project_at(root)?;
     let settings = base_settings(&project)?;
     let branch = branch_settings(&project)?;
     Ok((settings, branch))
@@ -105,6 +116,17 @@ fn base_settings(project: &serde_yaml_ng::Mapping) -> Result<Settings, String> {
             .filter(|catalog| valid_relative_path(catalog))
             .ok_or_else(|| "invalid project.repository_catalog".to_owned())?
             .to_owned(),
+    };
+
+    let repository_scopes = match project.get("repository_scopes") {
+        None | Some(Yaml::Null) => None,
+        Some(value) => Some(
+            value
+                .as_str()
+                .filter(|scopes| valid_relative_path(scopes))
+                .ok_or_else(|| "invalid project.repository_scopes".to_owned())?
+                .to_owned(),
+        ),
     };
 
     let project_key = project
@@ -173,6 +195,7 @@ fn base_settings(project: &serde_yaml_ng::Mapping) -> Result<Settings, String> {
 
     Ok(Settings {
         repository_catalog,
+        repository_scopes,
         project_key,
         root_alias,
         worktree_root: worktree_root.to_owned(),
@@ -180,7 +203,7 @@ fn base_settings(project: &serde_yaml_ng::Mapping) -> Result<Settings, String> {
     })
 }
 
-fn commit_message_settings(
+pub(crate) fn commit_message_settings(
     project: &serde_yaml_ng::Mapping,
 ) -> Result<CommitMessageSettings, String> {
     let Some(value) = project
@@ -290,7 +313,7 @@ fn branch_settings(project: &serde_yaml_ng::Mapping) -> Result<BranchSettings, S
     })
 }
 
-fn valid_relative_path(path: &str) -> bool {
+pub(crate) fn valid_relative_path(path: &str) -> bool {
     if path.is_empty()
         || path.starts_with('/')
         || path.contains('\\')

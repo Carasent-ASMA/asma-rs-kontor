@@ -34,21 +34,26 @@ pub(super) fn run(matches: &ArgMatches) -> ExitClass {
             return ExitClass::Local;
         }
     };
-    let (settings, branch_config, root) =
-        match config::load_branch(config_dir.as_deref()).and_then(|values| {
-            let root = super::super::resolve_workspace_root(
-                &cwd,
-                project_root.as_deref(),
-                &values.0.repository_catalog,
-            )?;
-            Ok((values.0, values.1, root))
-        }) {
-            Ok((settings, branch_config, root)) => (settings, branch_config, root),
-            Err(problem) => {
-                error(problem);
-                return ExitClass::Local;
-            }
-        };
+    let (settings, branch_config, root) = match crate::selection::selected_config(
+        config_dir.as_deref().map(Path::new),
+    )
+    .and_then(|selected| {
+        let (settings, branch) = config::load_branch_from_root(&selected.root)?;
+        let root = super::super::resolve_workspace_root(
+            &cwd,
+            project_root.as_deref(),
+            &selected.root,
+            &settings.repository_catalog,
+            super::super::WorkspaceChange::Change(Some(raw_mod.as_str())),
+        )?;
+        Ok((settings, branch, root))
+    }) {
+        Ok((settings, branch_config, root)) => (settings, branch_config, root),
+        Err(problem) => {
+            error(problem);
+            return ExitClass::Local;
+        }
+    };
     let root_alias = selection::root_alias(&root, &settings);
     if let Err(class) = refuse_superproject(&raw_mod, &root_alias) {
         return class;

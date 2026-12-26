@@ -189,24 +189,20 @@ pub(super) fn run(git_matches: &ArgMatches, matches: &ArgMatches) -> ExitClass {
             return ExitClass::Local;
         }
     };
-    match crate::selection::selected_config_dir(options.config_dir.as_deref().map(Path::new)) {
-        Ok(Some(_)) => {}
-        Ok(None) => {
-            commit::error(
-                "config folder selection missing: pass --config-dir or set KONTOR_CONFIG_DIR",
-            );
-            return ExitClass::Local;
-        }
-        Err(problem) => {
-            commit::error(problem);
-            return ExitClass::Local;
-        }
-    }
+    let selected =
+        match crate::selection::selected_config(options.config_dir.as_deref().map(Path::new)) {
+            Ok(selected) => selected,
+            Err(problem) => {
+                commit::error(problem);
+                return ExitClass::Local;
+            }
+        };
     let (settings, branch_settings, root, entries, root_alias) =
-        match super::checkout::selection::load_branch_workspace(
-            options.config_dir.as_deref(),
+        match super::checkout::selection::load_branch_workspace_from(
+            &selected,
             options.project_root.as_deref(),
             &cwd,
+            super::WorkspaceChange::Change(options.repo.as_deref()),
         ) {
             Ok(loaded) => loaded,
             Err(problem) => {

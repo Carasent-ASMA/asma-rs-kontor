@@ -1,10 +1,10 @@
 //! Selected project values shared by the Jira commands and branch creation.
 //!
 //! The tracker site and project key come only from the selected folder's
-//! `orchestration/orchestration.yml`; nothing is inferred from the environment
-//! or the invocation folder.
+//! `orchestration/orchestration.yml`; the folder follows the one selection rule
+//! and nothing is inferred from the invocation folder.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_yaml_ng::Value as Yaml;
 
@@ -22,20 +22,20 @@ pub(crate) fn load_tracker(config_dir: Option<&str>) -> Result<TrackerSettings, 
     tracker_settings(&project)
 }
 
-pub(crate) fn selected_root(config_dir: Option<&str>) -> Result<std::path::PathBuf, String> {
+pub(crate) fn selected_root(config_dir: Option<&str>) -> Result<PathBuf, String> {
     crate::selection::selected_config_dir(config_dir.map(Path::new))
-        .map_err(str::to_owned)?
-        .ok_or_else(|| {
-            "config folder selection missing: pass --config-dir or set KONTOR_CONFIG_DIR".to_owned()
-        })
 }
 
 pub(crate) fn read_project(config_dir: Option<&str>) -> Result<serde_yaml_ng::Mapping, String> {
     let root = selected_root(config_dir)?;
+    read_project_at(&root)
+}
+
+pub(crate) fn read_project_at(root: &Path) -> Result<serde_yaml_ng::Mapping, String> {
     let entry = root.join(ENTRY).canonicalize().map_err(|_| {
         "selected config folder has no readable orchestration/orchestration.yml".to_owned()
     })?;
-    if !entry.starts_with(&root) || !entry.is_file() {
+    if !entry.starts_with(root) || !entry.is_file() {
         return Err(
             "orchestration/orchestration.yml must be a file inside the selected config folder"
                 .to_owned(),

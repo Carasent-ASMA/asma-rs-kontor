@@ -9,8 +9,9 @@
 //!
 //! Hand-written command groups live beside the generated commands in the same
 //! clap tree when a human-facing command has no tool, route, realm or credential.
-//! `git`, `jira`, `plan`, `session`, `worktree` and `fleet` are declared and
-//! dispatched locally without a second command or completion list.
+//! `confluence`, `fleet`, `git`, `jira`, `plan`, `prompt`, `session`, `worktree`
+//! and `workspace` are declared and dispatched locally without a second command
+//! or completion list.
 //!
 //! The process holds exactly one credential tier, defaulting to `observer`: a
 //! command that mutates has to be asked for with `--tier operator` or
@@ -18,14 +19,20 @@
 
 mod async_run;
 mod commands;
+mod confluence;
 mod fleet;
 mod git;
+mod helper;
 mod jira;
 mod local;
 mod output;
+mod prompt;
+mod screen;
 mod selection;
 mod session;
 mod surface;
+mod work_settings;
+mod workspace;
 
 pub(crate) const KONTOR_COMPLETE: &str = "KONTOR_COMPLETE";
 
@@ -42,9 +49,17 @@ fn main() -> std::process::ExitCode {
         git::capture_completion_context();
         jira::capture_completion_context();
     }
-    CompleteEnv::with_factory(commands::build)
+    CompleteEnv::with_factory(commands::completion_build)
         .var(KONTOR_COMPLETE)
         .complete();
+
+    if let Some(code) = helper::dispatch_request() {
+        return code;
+    }
+
+    if let Some(code) = help_request() {
+        return code;
+    }
 
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -59,11 +74,51 @@ fn main() -> std::process::ExitCode {
     std::process::ExitCode::from(runtime.block_on(run()).code())
 }
 
+fn help_request() -> Option<std::process::ExitCode> {
+    let arguments: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let mut index = 0;
+    while index < arguments.len() {
+        let argument = arguments[index].to_str()?;
+        match argument {
+            "--tier" | "--state-root" | "--base-url" => index += 2,
+            _ if ["--tier=", "--state-root=", "--base-url="]
+                .iter()
+                .any(|prefix| argument.starts_with(prefix)) =>
+            {
+                index += 1;
+            }
+            "help" => {
+                let rest = arguments[index + 1..]
+                    .iter()
+                    .map(|value| value.to_str().map(str::to_owned))
+                    .collect::<Option<Vec<_>>>()?;
+                return Some(run_help(&rest));
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn run_help(arguments: &[String]) -> std::process::ExitCode {
+    if arguments.len() == 1 && arguments[0] == "--all" {
+        return std::process::ExitCode::from(output::emit_plain(&commands::all_help()).code());
+    }
+    let Some(error) = commands::help(arguments) else {
+        output::note("help could not be rendered");
+        return std::process::ExitCode::from(ExitClass::Unexpected.code());
+    };
+    let code = error.exit_code();
+    let _ = error.print();
+    std::process::ExitCode::from(u8::try_from(code).unwrap_or(2))
+}
+
 /// Parse, connect, dispatch one tool and print exactly one document.
 async fn run() -> ExitClass {
     let matches = commands::build().get_matches();
     if let Some((
-        group @ ("fleet" | "git" | "jira" | "plan" | "session" | "worktree" | "acp" | "acpupr"),
+        group @ ("confluence" | "fleet" | "git" | "jira" | "plan" | "prompt" | "session" | "sync"
+        | "worktree" | "workspace" | "acp" | "acpupr"),
         group_matches,
     )) = matches.subcommand()
     {
@@ -86,13 +141,17 @@ async fn run() -> ExitClass {
                 output::note("session is a local command, so it takes no --state-root");
                 ExitClass::Local
             }
+            "confluence" => confluence::run(group_matches),
             "fleet" => fleet::run(group_matches),
             "plan" => fleet::run_plan(group_matches),
             "jira" => jira::run(group_matches),
+            "prompt" => prompt::run(group_matches),
             "session" => session::run(group_matches),
+            "workspace" => workspace::run(group_matches),
             "worktree" => git::run_worktree(group_matches),
             "acp" => git::run_acp(group_matches, false),
             "acpupr" => git::run_acp(group_matches, true),
+            "sync" => git::run_sync(group_matches),
             _ => git::run(group_matches),
         };
     }

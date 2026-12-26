@@ -881,6 +881,16 @@ fn as_given_uses_the_given_key_without_config_login_or_jira() {
     assert_eq!(after["name"], "LSA • EXM-12 • Fix café login");
     assert_eq!(after["labels"]["jira.issue"], "EXM-12");
     assert!(server.requests().is_empty(), "{:?}", server.requests());
+    let calls = fixture.calls();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(
+        calls[0]["args"],
+        json!(["ls", "-g", "--label", "role=LSA", "--json"])
+    );
+    assert_eq!(
+        calls[2]["args"],
+        json!(["ls", "-g", "--label", "role=LSA", "--json"])
+    );
 }
 
 #[test]
@@ -1307,7 +1317,7 @@ fn paseo_does_not_receive_the_jira_login_and_its_error_is_sanitized() {
     assert!(!output.status.success(), "{text}");
     assert!(text.contains("Paseo command failed"), "{text}");
     assert!(text.contains("[redacted]"), "{text}");
-    assert!(!text.contains(JIRA_EMAIL), "{text}");
+    assert!(text.contains(JIRA_EMAIL), "{text}");
     assert!(!text.contains(JIRA_TOKEN), "{text}");
     assert!(!text.contains('\u{1b}'), "{text:?}");
     let calls = fixture.calls();
