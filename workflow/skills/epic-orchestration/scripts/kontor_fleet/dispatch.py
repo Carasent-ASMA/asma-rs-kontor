@@ -32,13 +32,14 @@ _SWITCH_REASONS = {"capacity", "handoff", "pool_exhausted"}
 _SWITCH_READBACK_SECONDS = 15
 _SEND_READBACK_SECONDS = 20
 _SEND_READBACK_INTERVAL = 1.0
+_LEAD_CORRECTION_NOTE = guidance._LEAD_CORRECTION_NOTE
 _SEND_READBACK_NOTE = (
     "The work was handed to Paseo, is not confirmed yet, Kontor keeps checking, "
-    "do not send it again."
+    "do not send it again. " + _LEAD_CORRECTION_NOTE
 )
 _LEAD_RESTART_NOTE = (
     "Kontor restarts this worker in the same chat after a short connection error, "
-    "normally within 2 minutes; wait that long."
+    "normally within 2 minutes; wait that long. " + _LEAD_CORRECTION_NOTE
 )
 _ZERO_SUB_CONTINUE = (
     "You were interrupted by a usage limit; that has been sorted out. "
@@ -2433,6 +2434,13 @@ def dispatch(
         return receipt
 
 
+def _correction_receipt(receipt: dict) -> dict:
+    """Add only the correction sentence to a lead receipt that has no note."""
+    if receipt.get("parent_delivery") is True and "note" not in receipt:
+        return {**receipt, "note": _LEAD_CORRECTION_NOTE}
+    return receipt
+
+
 def _check_pending(db, goal, slot, state):
     require(
         db.execute(
@@ -3080,7 +3088,7 @@ def _dispatch(
             placing = True
         allow_correction = False
         if observe and state.get("phase") == "capacity":
-            return {**state, "status": "capacity"}
+            return _correction_receipt({**state, "status": "capacity"})
         if placing:
             require(not observe, "No pending effect to observe.")
             _fresh_listing()
@@ -3156,25 +3164,27 @@ def _dispatch(
                 require(observed == sealed_review, "Recorded review changed.")
                 return dict(status="review_rechecked", reply_proof=observed)
             if state["phase"] in ("sending", "accepted", "checking", "resuming"):
-                return _supervise(
-                    project,
-                    fields,
-                    place,
-                    state,
-                    labels,
-                    check,
-                    info,
-                    rows,
-                    supervise,
-                    renew,
-                    retain,
-                    single=orphan is not None,
-                    scan_until=scan_until,
-                    owner=owner,
-                    observe=observe,
-                    authorize=guard,
-                    terminal=terminal,
-                    parent_watched=watched_by_parent(),
+                return _correction_receipt(
+                    _supervise(
+                        project,
+                        fields,
+                        place,
+                        state,
+                        labels,
+                        check,
+                        info,
+                        rows,
+                        supervise,
+                        renew,
+                        retain,
+                        single=orphan is not None,
+                        scan_until=scan_until,
+                        owner=owner,
+                        observe=observe,
+                        authorize=guard,
+                        terminal=terminal,
+                        parent_watched=watched_by_parent(),
+                    )
                 )
             _fresh_listing()
             while (
@@ -3187,7 +3197,7 @@ def _dispatch(
             status = (_reuse_ready(info, rows, attempt) if "reuse" in attempt
                       else _probe(info, rows, check, attempt.get("provider")))
             if observe:
-                return {**state, "status": status}
+                return _correction_receipt({**state, "status": status})
             if status == "capacity":
                 check_refusal(attempt)
                 attempt.update(agent_id=info["Id"], refusal_id=rows[0]["messageId"])
@@ -3635,4 +3645,4 @@ def _dispatch(
             if "note" not in receipt:
                 receipt["note"] = _LEAD_RESTART_NOTE
             return {**receipt, "lead_subscribed": lead_subscribed is True}
-        return receipt
+        return _correction_receipt(receipt)

@@ -513,6 +513,81 @@ class Dispatch(unittest.TestCase):
         self.assertEqual(self.deliver()["status"], "uncertain")
         self.assertEqual(self.sends, [PROMPT])
 
+    def test_lead_dispatch_receipt_hints_how_to_send_a_correction(self):
+        self.reject = False
+        with self.from_parent():
+            receipt = self.deliver(supervise=True, watch_grant=lambda *_: DIGEST)
+            repeated = self.deliver(supervise=True, watch_grant=lambda *_: DIGEST)
+            observed = self.deliver(observe=True)
+        self.assertEqual(receipt["status"], "accepted")
+        self.assertEqual(receipt["note"], d._LEAD_RESTART_NOTE)
+        for name, result in (("repeat", repeated), ("observe", observed)):
+            with self.subTest(case=name):
+                self.assertEqual(result["status"], "accepted")
+                self.assertEqual(result["note"], d._LEAD_CORRECTION_NOTE)
+                self.assertNotIn("Kontor restarts", result["note"])
+
+    def test_finished_lead_job_receipt_has_only_the_correction_note(self):
+        self.reject = False
+        with self.from_parent():
+            self.assertEqual(
+                self.deliver(supervise=True, watch_grant=lambda *_: DIGEST)["status"],
+                "accepted",
+            )
+            self.agents[-1]["rows"].append(
+                dict(type="assistant_message", text="Done.", messageId="reply")
+            )
+            self.agents[-1]["info"]["Status"] = self.agents[-1]["seat"]["status"] = "idle"
+            with patch.object(
+                d.reply,
+                "proof",
+                lambda *args, **kwargs: dict(
+                    result_sha256=d._sha(args[-1][-1]["text"])
+                ),
+            ):
+                receipt = self.deliver(supervise=True, watch_grant=lambda *_: DIGEST)
+        self.assertEqual(receipt["status"], "reply_observed")
+        self.assertEqual(receipt["note"], d._LEAD_CORRECTION_NOTE)
+        self.assertNotIn("Kontor restarts", receipt["note"])
+
+    def test_capacity_refusal_of_lead_job_has_no_restart_promise(self):
+        with self.from_parent():
+            self.reject = True
+
+            def check(*args):
+                if self.agents:
+                    raise d.DispatchError("authority changed")
+
+            with self.assertRaisesRegex(d.DispatchError, "authority changed"):
+                d.dispatch(
+                    self.root,
+                    self.host,
+                    BINDING,
+                    self.assignment,
+                    self.place,
+                    (),
+                    ("excluded",),
+                    check,
+                    supervise=True,
+                    watch_grant=lambda *_: DIGEST,
+                )
+            receipt = self.deliver(observe=True)
+        self.assertEqual(receipt["status"], "capacity")
+        self.assertEqual(receipt["note"], d._LEAD_CORRECTION_NOTE)
+        self.assertNotIn("Kontor restarts", receipt["note"])
+
+    def test_job_without_a_lead_has_no_note_when_agent_id_is_set(self):
+        self.reject = False
+        with self.from_parent():
+            self.assertEqual(
+                self.deliver(supervise=True, watch_grant=lambda *_: DIGEST)["status"],
+                "accepted",
+            )
+            with patch.object(d, "_supervise", return_value={"status": "accepted"}):
+                receipt = self.deliver(supervise=True, watch_grant=lambda *_: DIGEST)
+        self.assertEqual(receipt, {"status": "accepted"})
+        self.assertNotIn("note", receipt)
+
     def test_parent_uncertain_after_send_reads_until_accepted_once(self):
         self.reject = False
         self.hide_reads = 1
