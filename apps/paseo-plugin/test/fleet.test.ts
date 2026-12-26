@@ -6,7 +6,7 @@ vi.mock("react-native", () => ({ ActivityIndicator: "ActivityIndicator", BackHan
 vi.mock("@getpaseo/plugin/client", () => ({ useRpc: () => async () => null }));
 vi.mock("@getpaseo/plugin/client/react-native", () => ({ Icon: "Icon", Modal: "Modal", ScrollView: "ScrollView", TextInput: "TextInput" }));
 vi.mock("../client/control-help", () => { const help = () => ({ bindings: {}, dismiss: () => {}, hold: () => {}, forget: () => {} }); return { useControlHelp: help, useActionHelp: help }; });
-import { Review } from "../client/fleet-page";
+import { Review, reviewSummary } from "../client/fleet-page";
 
 const role = (ref: string, name: string, chain: string) => ({ ref, team: "Team", name, chain, avoids: null });
 const VIEW: FleetView = {
@@ -55,7 +55,7 @@ it("round2 point1 polls the same draft and rejects an answer for an edited draft
   const checked = draftOf(VIEW);
   const replies: FleetCheckResult[] = [
     { state: "running" },
-    { approval: "digest-1", changes: [], restart: false, problems: [] },
+    { approval: "digest-1", changes: [], other: [], restart: false, problems: [] },
   ];
   const request = vi.fn(async (_input: { revision: string; draft: typeof checked }) => replies.shift()!);
   const delays: number[] = [];
@@ -66,7 +66,7 @@ it("round2 point1 polls the same draft and rejects an answer for an edited draft
   expect(request.mock.calls[0]).toEqual(request.mock.calls[1]);
   expect(delays).toEqual([1000]);
   const edited = editSteps(VIEW, checked, VIEW.roles[2]!, [["c"]], false);
-  const stale = await pollCheck(async () => ({ approval: "digest-1", changes: [], restart: false, problems: [] }),
+  const stale = await pollCheck(async () => ({ approval: "digest-1", changes: [], other: [], restart: false, problems: [] }),
     { revision: "r1", draft: checked }, () => ({ revision: "r1", draft: edited }), async () => {});
   expect(stale).toEqual({ stale: true });
 });
@@ -221,7 +221,7 @@ describe("round5 replacement helpers", () => {
 
   it("round5 groups roles with the same review change once with all names and keeps different changes apart", () => {
     const view: FleetView = { ...VIEW, roles: [role("x/verify", "Verify", "check"), role("y/verify", "Verify Two", "check"), role("x/build", "Build", "build")] };
-    const check: FleetCheck = { approval: "digest-1", restart: false, problems: [], changes: [
+    const check: FleetCheck = { approval: "digest-1", restart: false, problems: [], other: [], changes: [
       { ref: "x/verify", before: [["a@high"]], after: [["b"]], settings: [], now: null },
       { ref: "y/verify", before: [["a@high"]], after: [["b"]] },
       { ref: "x/build", before: [["b"]], after: [["a@high"]], settings: ["changed"], now: "b (high)" },
@@ -234,5 +234,73 @@ describe("round5 replacement helpers", () => {
     expect(shown.match(/Before/g)).toHaveLength(2);
     expect(shown).toContain("First usable now: b (high)");
     expect(shown.indexOf("Verify (Team), Verify Two (Team)")).toBeLessThan(shown.indexOf("Build (Team)"));
+  });
+});
+
+const hostElements = (node: ReactNode): { type: unknown; props: Record<string, unknown> }[] => {
+  if (Array.isArray(node)) return node.flatMap(hostElements);
+  if (!isValidElement(node)) return [];
+  const element = node as ReactElement<Record<string, unknown>>;
+  if (typeof element.type === "function") return hostElements((element.type as (props: Record<string, unknown>) => ReactNode)(element.props));
+  return [{ type: element.type, props: element.props }, ...hostElements(element.props.children as ReactNode)];
+};
+const reviewCheck = (patch: Partial<FleetCheck> = {}): FleetCheck => ({
+  approval: "digest-1", changes: [], other: [], restart: false, problems: [], ...patch,
+});
+const roleChange = { ref: "x/build", before: [["b"]], after: [["a@high"]], settings: [], now: null };
+
+describe("round6 review shows every change that Apply activates", () => {
+  it("round6 shows every other-file line in full in an 'Also goes live' block above role changes", () => {
+    const lines = [
+      "project.owner: added, not set becomes platform",
+      "orchestration/orchestration.yml: project.commit_message.prompt_file changed, prompts/commit.md becomes prompts/commit-layout.md, and this made-up line is long enough to wrap across the review twice while every word stays visible",
+    ];
+    const view: FleetView = { ...VIEW, roles: [role("x/build", "Build", "build")] };
+    const tree = Review({ view, check: reviewCheck({ changes: [roleChange], other: lines }), wide: true, colors: {} as never });
+    const shown = roleText(tree);
+    expect(shown).toContain("Also goes live");
+    expect(shown.split("Also goes live").length - 1).toBe(1);
+    for (const line of lines) expect(shown).toContain(line);
+    expect(shown.indexOf(lines[0]!)).toBeLessThan(shown.indexOf(lines[1]!));
+    expect(shown.indexOf("Also goes live")).toBeLessThan(shown.indexOf("Build (Team)"));
+    for (const line of lines) {
+      const node = hostElements(tree).find((element) => element.type === "Text" && element.props.children === line);
+      expect(node, line).toBeDefined();
+      expect(node!.props.numberOfLines).toBeUndefined();
+    }
+  });
+
+  it("round6 keeps the 'Also goes live' block when no role changed", () => {
+    const line = "project.owner: added, not set becomes platform";
+    const check = reviewCheck({ other: [line], restart: true });
+    const shown = roleText(Review({ view: VIEW, check, wide: false, colors: {} as never }));
+    expect(shown).toContain("Also goes live");
+    expect(shown).toContain(line);
+    expect(shown).not.toContain("Before");
+    expect(reviewSummary(check)).toBe("Other settings");
+  });
+
+  it("round6 leaves out the 'Also goes live' block when there are no other lines", () => {
+    const check = reviewCheck({ changes: [roleChange] });
+    const shown = roleText(Review({ view: VIEW, check, wide: false, colors: {} as never }));
+    expect(shown).not.toContain("Also goes live");
+    expect(shown).toContain("Build (Team)");
+    expect(reviewSummary(check)).toBe("1 role");
+  });
+
+  it("round6 says why the service restarts when restart is true", () => {
+    const restarting = roleText(Review({ view: VIEW, check: reviewCheck({ restart: true }), wide: false, colors: {} as never }));
+    expect(restarting).toContain("Accounts or project settings changed too. The Kontor service restarts once. That can take a few minutes.");
+    const quiet = roleText(Review({ view: VIEW, check: reviewCheck({ restart: false }), wide: false, colors: {} as never }));
+    expect(quiet).toContain("Applies to new work. Running work keeps its model. No restart.");
+    expect(quiet).not.toContain("Accounts or project settings changed too.");
+  });
+
+  it("round6 names other settings in the fixed review bar", () => {
+    expect(reviewSummary({ changes: [roleChange, roleChange, roleChange], other: ["line"] })).toBe("3 roles and other settings");
+    expect(reviewSummary({ changes: [roleChange], other: ["line"] })).toBe("1 role and other settings");
+    expect(reviewSummary({ changes: [roleChange, roleChange, roleChange], other: [] })).toBe("3 roles");
+    expect(reviewSummary({ changes: [], other: ["line"] })).toBe("Other settings");
+    expect(reviewSummary({ changes: [], other: [] })).toBe("");
   });
 });

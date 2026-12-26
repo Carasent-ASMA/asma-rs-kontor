@@ -45,7 +45,8 @@ draws the real plugin Fleet layout: full model names and aligned step widths on
 wide screens, short chips on phones, role step editing, model replacement and
 review before apply. The Kontor answers are simulated in page memory and never
 write files. Append `&fleet=not-active`, `&fleet=refuse`, `&fleet=timeout`,
-`&fleet=room-unknown` or `&fleet=slow` to exercise those states.
+`&fleet=room-unknown`, `&fleet=slow` or `&fleet=other-files` (two other
+changes, one long, and a service restart) to exercise those states.
 
 ## Tokenomics report preview
 

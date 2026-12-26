@@ -489,6 +489,10 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- The Fleet page review now shows every other file change that Apply activates,
+  under **Also goes live** above the role changes, and says when accounts or
+  project settings make the Kontor service restart. The footer and applied
+  message name other settings too, and an unclear answer is refused (ASMA-9809).
 - Paseo's list of sidebar views (Settings → Sidebar) shows **Kontor** once.
   A view saved with an older Kontor still opens Kontor (ASMA-9816).
 - The fleet commands accept an unchanged saved settings snapshot as
