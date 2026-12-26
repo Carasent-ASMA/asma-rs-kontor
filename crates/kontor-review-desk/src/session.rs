@@ -78,7 +78,7 @@ pub fn paseo(command: &str, name: &str) -> Result<PaseoLiveTransport, String> {
         .map_err(|e| e.to_string())
 }
 
-fn id() -> String {
+pub(crate) fn id() -> String {
     uuid::Uuid::now_v7().to_string()
 }
 

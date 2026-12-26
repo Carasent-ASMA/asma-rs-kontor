@@ -467,6 +467,10 @@ async fn serve(
             folder.join("orchestration/review-desk.yml"),
             daemon.state().signals().stops(),
         ));
+        tokio::spawn(kontor_review_desk::keeper::run(
+            folder.join("orchestration/pr-keeper.yml"),
+            daemon.state().signals().stops(),
+        ));
     }
     let _succession_supervisor = daemon.spawn_succession_supervisor(daemon.jira_reconciler());
     let _completion_scanner = daemon.spawn_completion_scanner(COMPLETION_SCAN_INTERVAL);

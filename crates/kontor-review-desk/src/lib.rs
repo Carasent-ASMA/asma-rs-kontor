@@ -13,6 +13,7 @@
 
 pub mod check;
 pub mod forge;
+pub mod keeper;
 pub mod live;
 pub mod probe;
 pub mod report;
