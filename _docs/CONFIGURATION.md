@@ -1281,9 +1281,11 @@ stale success mark or a newer order, and is absent from `active` and `queue`;
 `seen` and the top-level `held` entry retain the reason. An unconfirmed
 publication uses the error text `Not reviewed: Waiting for confirmation`, and a
 definitively refused status waiting for its hour uses short retry wording such
-as `Not reviewed: Status refused. Retrying in an hour.`. This display is local
-only: the underlying review stays pending without a forged failure, completion
-or changed retry counter.
+as `Not reviewed: Status refused. Retrying in an hour.`. The read-only
+visibility does not depend on permission to start work and remains while the
+desk is paused or no checker qualifies. This display is local only: the
+underlying review stays pending without a forged failure, completion or changed
+retry counter.
 
 The mark on a commit is `success` for Passed, `failure` for ChangesNeeded,
 `error` for NotReviewed, and `pending` for a review in progress or a result that

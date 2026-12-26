@@ -356,14 +356,44 @@ impl Shift {
             policy,
             _lease: lease,
         });
+        let available = !paused && unavailable.is_none();
         let mut held = BTreeMap::new();
         let mut ready = Vec::new();
-        for open in all.iter().filter(|_| !paused && unavailable.is_none()) {
+        for open in all.iter() {
             let reference = open.reference();
             if (self.active.values()).any(|active| active.reference() == reference) {
                 continue;
             }
             let mut found = decision(&job.live.folder, &job.policy, open, now, false);
+            if !available {
+                match found {
+                    Decision::Blocked { reason, error } => {
+                        held.insert(reference, Held { reason, error });
+                    }
+                    Decision::CheckPublication => {
+                        held.insert(
+                            reference,
+                            Held {
+                                reason: "the earlier review post could not be confirmed".to_owned(),
+                                error: UNCONFIRMED_ERROR,
+                            },
+                        );
+                    }
+                    Decision::Recover => {
+                        held.insert(
+                            reference,
+                            Held {
+                                reason:
+                                    "the earlier review publication is waiting for confirmation"
+                                        .to_owned(),
+                                error: UNCONFIRMED_ERROR,
+                            },
+                        );
+                    }
+                    _ => {}
+                }
+                continue;
+            }
             if matches!(found, Decision::CheckPublication) {
                 match job.forge.one(&open.pr.repository, open.pr.number).await {
                     Ok(deep) => {
@@ -4714,6 +4744,110 @@ bindings:
         .unwrap()
         .unwrap();
         assert!(record.publication.is_some() && !record.finished);
+    }
+
+    #[tokio::test]
+    async fn a_paused_desk_keeps_a_pending_publication_failed_and_worker_idle() {
+        let h = Harness::new(&PLAN);
+        h.pr(1, &[("plain.rs", b"fn a() {}\n")]);
+        h.edit(|state| state["lose_status"] = json!(["Passed"]));
+        h.round(&mut h.shift()).await.unwrap();
+        assert_eq!(h.mark(1).0, "SUCCESS");
+        h.edit(|state| {
+            let pr = &mut state["prs"][0];
+            pr["title"] = json!("Changed title");
+            pr["comments"].as_array_mut().unwrap().push(json!({
+                "body": "/desk review", "createdAt": Timestamp::now().to_string(),
+                "authorAssociation": "MEMBER", "viewerDidAuthor": false,
+                "author": {"login": "someone"}
+            }));
+        });
+        let record_file = h.attempt_path(1);
+        let record_before = std::fs::read(&record_file).unwrap();
+        let log_file = h.dir.join("desk/reviews.jsonl");
+        let log_before = std::fs::read(&log_file).unwrap();
+        let writes = h.gh_state()["status_writes"].as_u64().unwrap();
+        let sessions = h.reviews().len();
+        let posts = h.posts(1).len();
+
+        let mut shift = h.shift();
+        shift.paused_until = Some(Timestamp::now() + 1.hour());
+        h.round(&mut shift).await.unwrap();
+        assert!(shift.jobs.is_empty() && shift.active.is_empty());
+        let overview = h.overview();
+        assert_eq!(overview["failed"]["name#1"]["error"], UNCONFIRMED_ERROR);
+        assert!(overview["active"].get("name#1").is_none());
+        assert!(
+            overview["queue"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|row| row["pr"] != "name#1")
+        );
+        assert!(overview["seen"]["name#1"].get("held").is_some());
+        assert_eq!(overview["held"]["name#1"]["error"], UNCONFIRMED_ERROR);
+        assert_eq!(h.mark(1).0, "SUCCESS");
+        assert_eq!(std::fs::read(&record_file).unwrap(), record_before);
+        assert_eq!(std::fs::read(&log_file).unwrap(), log_before);
+        assert_eq!(h.gh_state()["status_writes"].as_u64().unwrap(), writes);
+        assert_eq!(h.reviews().len(), sessions);
+        assert_eq!(h.posts(1).len(), posts);
+    }
+
+    #[tokio::test]
+    async fn no_checker_keeps_a_pending_publication_failed_across_restart() {
+        let h = Harness::new(&PLAN);
+        h.pr(1, &[("plain.rs", b"fn a() {}\n")]);
+        h.edit(|state| state["lose_status"] = json!(["Passed"]));
+        h.round(&mut h.shift()).await.unwrap();
+        assert_eq!(h.mark(1).0, "SUCCESS");
+        h.edit(|state| {
+            let pr = &mut state["prs"][0];
+            pr["title"] = json!("Changed title");
+            pr["comments"].as_array_mut().unwrap().push(json!({
+                "body": "/desk review", "createdAt": Timestamp::now().to_string(),
+                "authorAssociation": "MEMBER", "viewerDidAuthor": false,
+                "author": {"login": "someone"}
+            }));
+        });
+        let record_file = h.attempt_path(1);
+        let record_before = std::fs::read(&record_file).unwrap();
+        let log_file = h.dir.join("desk/reviews.jsonl");
+        let log_before = std::fs::read(&log_file).unwrap();
+        let writes = h.gh_state()["status_writes"].as_u64().unwrap();
+        let sessions = h.reviews().len();
+        let posts = h.posts(1).len();
+        for model in ["chk-a", "chk-b", "spec-a", "spec-b"] {
+            h.world().probe_fail.push(model.to_owned());
+        }
+
+        for restart in 0..2 {
+            let mut shift = h.shift();
+            let error = h.round(&mut shift).await.unwrap_err();
+            assert!(error.contains("no checker is left"), "{error}");
+            assert!(
+                shift.jobs.is_empty() && shift.active.is_empty(),
+                "restart {restart} launched work without a checker"
+            );
+            let overview = h.overview();
+            assert_eq!(overview["failed"]["name#1"]["error"], UNCONFIRMED_ERROR);
+            assert!(overview["active"].get("name#1").is_none());
+            assert!(
+                overview["queue"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|row| row["pr"] != "name#1")
+            );
+            assert!(overview["seen"]["name#1"].get("held").is_some());
+            assert_eq!(overview["held"]["name#1"]["error"], UNCONFIRMED_ERROR);
+            assert_eq!(h.mark(1).0, "SUCCESS");
+            assert_eq!(std::fs::read(&record_file).unwrap(), record_before);
+            assert_eq!(std::fs::read(&log_file).unwrap(), log_before);
+            assert_eq!(h.gh_state()["status_writes"].as_u64().unwrap(), writes);
+            assert_eq!(h.reviews().len(), sessions);
+            assert_eq!(h.posts(1).len(), posts);
+        }
     }
 
     #[tokio::test]
