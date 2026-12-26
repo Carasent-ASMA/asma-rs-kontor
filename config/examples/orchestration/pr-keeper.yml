@@ -6,6 +6,7 @@ gh: /usr/local/bin/gh
 folder: /var/lib/kontor/pr-keeper
 repositories:
   - example/demo
+ticket: KEY
 send: false
 only:
   - example/demo#12

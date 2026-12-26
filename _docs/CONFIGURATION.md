@@ -1069,37 +1069,59 @@ Without it, or with a `STOP` file in its `folder`, the keeper does nothing.
 | Key | Meaning |
 | --- | --- |
 | `server`, `paseo`, `gh`, `folder`, `repositories` | The Paseo server id, the `paseo` and `gh` commands, the keeper's folder, and the repositories as `owner/name`. |
-| `send` | `false` writes only what it would do to the log; no message is sent and no chat is started. The trial has no two-pull-request limit and shows every hand-over it would make. |
-| `only` | Optional trial list of `owner/name#number`; only those pull requests are watched, with the comments they already have. |
+| `ticket` | Required uppercase project key letters, for example `KEY`. The first `KEY-<number>` as a whole word in the branch, otherwise in the title, is the ticket key. |
+| `send` | `false` writes only what it would do to the log; no message is sent and no chat is started. The trial has no two-pull-request limit and shows every hand-over it would make, including one that would start a new chat, once with `would_start`, `handover` and `would_send`. |
+| `only` | Optional trial list of `owner/name#number`; only those pull requests are watched, with the comments they already have whatever their age. |
 | `start` | Optional `project`, `cwd`, `provider`, `model` and `effort` for a new lead chat when no lead is found. Without it the owner is asked instead. |
 | `desk` | Optional name of a separate desk account; today the desk shares the logged-in account. |
 
 The keeper keeps `keeper.json` and `keeper.jsonl` in its `folder`: decisions,
-handed-over comments, chat and message ids, reminders and owner requests. When
-both live files are absent and a trial left `state-trial.json`, each pull request
-keeps the time the trial first saw it; nothing else is carried over. The first
-time a pull request enters the state file, comments that already have a person's
-answer or a resolved thread are marked `answered_before` and never handed over.
-A lost or broken `keeper.json` starts from now instead of handing over old
-comments again.
+handed-over comments, chat and message ids, reminders and owner requests. STOP
+is looked at once per round. The state holds one `started_at` for the whole
+keeper; a comment written before it is old. When both live files are absent and
+a trial left `state-trial.json`, only its `started_at` is carried over; nothing
+else is carried over. A lost or broken `keeper.json` starts with `started_at`
+now instead of handing over old comments again. On first sight, comments that
+already have a person's answer or a resolved thread are marked `answered_before`
+and never handed over, while older comments of pull requests in `only` are still
+taken.
 
 A desk post counts only when its last non-empty line begins with the hidden desk
-note, and the note is left out of the text sent to the lead. A reminder names
-only the links of unanswered comments. The ticket key is taken from the start of
-the last branch part, or else from the first title word (also after `fix:`);
-otherwise the owner is asked. A pull request gets at most one new lead chat ever,
-and the keeper starts a new lead chat only for a ticket key it can read. The
-text of all comments in one message is at most 40,000 characters; invisible
-formatting characters are removed.
+note, and the note is left out of the text sent to the lead. The keeper counts
+desk posts handed over since the last comment of a person: `changes`, `look` and
+"not reviewed" (`none`) count alike, on a new commit or the same one. Three are
+handed over; the next asks the owner (`endless_talk`), and a `passed` post for
+the newest commit ends that question. A reminder names only the links of
+unanswered comments. A handed comment counts as answered when the logged-in
+account wrote after the hand-over in its thread or the thread is resolved, on
+every round; a comment that disappeared from GitHub counts as answered too. A
+comment without a thread keeps the first-sight rule while later own comments do
+not prove which comment they answer. Reviews are asked with the last 100 entries
+because GitHub counts each answer in a thread as a review; the other lists stay
+at 50.
+
+A pull request gets at most one new lead chat ever. The text of all comments in
+one message counts as sent, including its `> ` quote prefixes, and is at most
+40,000 characters; a comment that gets no text says so in one line with its
+link. Invisible formatting characters are removed, including direction controls
+and variation selectors.
 
 A chat gets one reminder after ten quiet minutes with unanswered comments; then
 the owner is asked. Five clear refusals (`accepted: false`) or five failed
-`agent run` starts in a row ask the owner once and free the slot; transport
-errors and deadlines do not count, and a new person comment tries again with the
-comments still open. Every question to the owner is written to the state, the
-log and the server warning; a fixed message is sent only to a known, unarchived
-chat with no message already waiting. The keeper writes no code, approves
-nothing and merges nothing.
+starts in a row ask the owner and free the slot. A failed start is any `agent
+run` that gives no chat id, errors or misses its deadline, or a start folder
+without a matching workspace; a workspace list that cannot be read does not
+count. Each failed start writes a `start_failed` line with its number. The fifth
+failure always asks the owner again and moves the question time, even if a
+question is already open; after that nothing is tried until a newer comment of a
+person. A chat found by its labels while failed starts are counted is the chat
+that was started, so it is marked `started`. A pull request whose list is
+incomplete (over 50 entries) has its owner question and waiting message kept
+per pull request; an error while asking the owner there is noted for that pull
+request and does not end the round. Every question to the owner is written to
+the state, the log and the server warning; a fixed message is sent only to a
+known, unarchived chat with no message already waiting. The keeper writes no
+code, approves nothing and merges nothing.
 
 ### The PR desk contract
 
