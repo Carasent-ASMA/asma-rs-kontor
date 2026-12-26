@@ -1193,9 +1193,11 @@ recorded durably in `<folder>/spends/` immediately before it starts and counted
 once across restarts; cached answers are not charged again. Old
 `reviews.jsonl` lines remain readable, while new lines are marked as ledger
 lines so restarts do not count them twice. The allowance and folder are not
-reset while jobs are live; a folder change waits for active jobs to finish. A
-required advisor that cannot start within the remaining allowance stays
-outstanding and the review is not green.
+reset while jobs are live; a lower configured allowance applies to the shared
+live budget before any new admission, while an increase waits until idle, and a
+folder change waits for active jobs to finish. A required advisor that cannot
+start within the remaining allowance stays outstanding and the review is not
+green.
 
 Each pull request has one authoritative attempt record under
 `<folder>/attempts/`. Only one desk works in a folder at a time, protected by a
@@ -1204,14 +1206,18 @@ are written before its session starts and settled when its answer arrives. A
 completed answer and its question scope are immutable and kept for the same
 inputs and review policy; a retry resumes only missing work, even after an older
 post or a change in model availability. A session whose outcome is unknown, a
-failed receipt save, or an uncertain create or stop is not followed by a new
-launch and the pull request gets a visible non-green hold instead. A matching
-partial attempt still finishes after a proven blocker was posted, keeping that
-blocker visible. An interrupted attempt with a proven blocker keeps the blocker
-visible. Confirmed finished records are kept in
-`<folder>/attempts/history/` before a newer request or a changed scope, title,
-description, base or policy gets its own record. Explicit `/desk review` orders
-survive a running attempt and start a separate one.
+failed receipt save, or an uncertain create or stop sets a hold shared by every
+model chain of that pull request attempt; no further model launch, including
+another active chain's fallback, starts after the hold, while answered results
+are kept and other pull requests continue. The pull request gets a visible
+non-green hold instead. A matching partial attempt still finishes after a
+proven blocker was posted, keeping that blocker visible. An interrupted attempt
+with a proven blocker keeps the blocker visible. Confirmed finished records are
+copied to `<folder>/attempts/history/` without unlinking the current record,
+then atomically replaced only when the current file still matches the old record;
+an unfamiliar or changed file is preserved and held, and a crash in the
+replacement sequence re-evaluates the old scope before continuing. Explicit
+`/desk review` orders survive a running attempt and start a separate attempt.
 
 Unfamiliar or wrong-pull-request attempt records, unfinished records whose
 inputs changed without a newer order, and old draft desk evidence (with `key` =
@@ -1223,18 +1229,24 @@ place and hold only that pull request; normal legacy `results/` files are not a
 blanket hold. A file named `STOP` stops every new session launch, including a
 fallback or queued advisor, while in-flight answers finish.
 
-Before a post or final status has an effect, its full input identity and exact
-status state and text are written to the attempt record with a durable
-publication token. A review post carries that token, and recovery confirms that
-exact post before marking; it never re-posts blindly. The final status carries
-the same token in its target URL, is dispatched at most once per token, and is
-read back for the intended head, token, state and text before recovery retires
-it. A verified acceptance is finalized without a second status write; an
-unconfirmed effect or transient lookup error preserves uncertainty and does not
-resend. A clearly refused status remains recoverable. Before
-posting or marking, the desk checks again that the frozen base, head, title and
-description still match the pull request, and a changed pull request is
-reviewed again instead of receiving a stale result.
+Before a post or final status has an effect, its full input identity, exact
+status state and text, and the result coverage needed for completion accounting
+are written to the attempt record with a durable publication token. A review
+post carries that token, is sent at most once, and is confirmed by polling for
+the exact token before marking; it is never re-posted blindly, and a delayed
+confirmation stays pending without holding other pull requests. The review post
+body is trimmed by Unicode character count before stamping so the complete
+receipt and final desk marker stay within GitHub's limit. The final status
+carries the same token in its target URL, is dispatched at most once per token,
+and is read back for the intended head, token, state and text before recovery
+retires it. A verified acceptance is finalized without a second status write and
+records its completion accounting once; an unconfirmed effect or transient
+lookup error preserves uncertainty and does not resend. Pending recovery that
+cannot progress from the current read is not admitted on every round. A clearly
+refused status remains recoverable. Before posting or marking, the desk checks
+again that the frozen base, head, title and description still match the pull
+request, and a changed pull request is reviewed again instead of receiving a
+stale result.
 
 `live` holds the Paseo `server` id, the `paseo` and `gh` commands, the Paseo
 `project` that shows the rooms, the desk's `folder`, the `repositories`,

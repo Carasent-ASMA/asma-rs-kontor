@@ -21,6 +21,9 @@ use crate::session::{Disposition, Seat};
 /// The record shape this desk writes and reads.
 pub const SCHEMA_VERSION: u32 = 1;
 
+/// Serialises replacement of one current attempt record inside this process.
+static REPLACE_LOCK: Mutex<()> = Mutex::new(());
+
 /// Where one request stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -176,6 +179,24 @@ pub struct Publication {
     pub status_attempted: bool,
     /// Whether the attempt becomes finished after the status is acknowledged.
     pub complete: bool,
+    /// The model failures seen while filling this attempt's requests.
+    #[serde(default)]
+    pub failures: Vec<String>,
+    /// How many consultation sessions and failures this attempt covered.
+    #[serde(default)]
+    pub specialists: usize,
+    /// How many blocking findings the result named.
+    #[serde(default)]
+    pub blocking: usize,
+    /// How many open questions the result named.
+    #[serde(default)]
+    pub questions: usize,
+    /// How many suggestions the result named.
+    #[serde(default)]
+    pub suggestions: usize,
+    /// Whether the pull request was still open after the review.
+    #[serde(default)]
+    pub open: bool,
     /// `owner/name`.
     pub repository: String,
     /// The pull request number.
@@ -486,8 +507,7 @@ pub fn archive(folder: &Path, pr: &PullRequest, record: &Record) -> Result<(), S
     } else {
         write_new(&historical, &bytes)?;
     }
-    fs::remove_file(&source)
-        .map_err(|_| "the earlier review record could not be moved to history".to_owned())
+    Ok(())
 }
 
 /// The live attempt record, kept consistent on disk before every launch.
@@ -532,6 +552,79 @@ impl Journal {
             .map_err(|error| format!("the review record could not be written: {error}"))?;
         let file = path(folder, pr);
         write_new(&file, &bytes)?;
+        Ok(Self {
+            file,
+            record: Mutex::new(record),
+        })
+    }
+
+    /// Replace the matching current attempt record with a new attempt under
+    /// one atomic write. A changed or unfamiliar file is left untouched.
+    ///
+    /// # Errors
+    /// Refuses a changed, unfamiliar or missing record, or a save that fails.
+    pub fn replace(
+        folder: &Path,
+        pr: &PullRequest,
+        old: &Record,
+        started: Timestamp,
+        policy: &str,
+        order: Option<&str>,
+    ) -> Result<Self, String> {
+        let record = Record {
+            schema_version: SCHEMA_VERSION,
+            attempt: uuid::Uuid::now_v7().to_string(),
+            repository: pr.repository.clone(),
+            number: pr.number,
+            base: pr.base.clone(),
+            head: pr.head.clone(),
+            title: pr.title.clone(),
+            body: pr.body.clone(),
+            started: started.to_string(),
+            policy: policy.to_owned(),
+            order: order.map(str::to_owned),
+            checker: None,
+            advisors: Vec::new(),
+            publication: None,
+            finished: false,
+        };
+        record.check()?;
+        let bytes = serde_json::to_vec(&record)
+            .map_err(|error| format!("the review record could not be written: {error}"))?;
+        let file = path(folder, pr);
+        let _guard = REPLACE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let current = fs::read(&file).map_err(|_| {
+            "the earlier review record changed before it could be replaced".to_owned()
+        })?;
+        let current: serde_json::Value = serde_json::from_slice(&current).map_err(|_| {
+            "the earlier review record changed before it could be replaced".to_owned()
+        })?;
+        let expected = serde_json::to_value(old)
+            .map_err(|_| "the earlier review record could not be read".to_owned())?;
+        if current != expected {
+            return Err("the earlier review record changed before it could be replaced".to_owned());
+        }
+        let new = file.with_extension(format!("new-{}", uuid::Uuid::now_v7().simple()));
+        if let Some(parent) = file.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|error| format!("the review record folder: {error}"))?;
+        }
+        let mut handle = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&new)
+            .map_err(|error| format!("the review record could not be written: {error}"))?;
+        if let Err(error) = handle.write_all(&bytes).and_then(|()| handle.sync_all()) {
+            let _ = fs::remove_file(&new);
+            return Err(format!("the review record could not be written: {error}"));
+        }
+        drop(handle);
+        if let Err(error) = fs::rename(&new, &file) {
+            let _ = fs::remove_file(&new);
+            return Err(format!("the review record could not be written: {error}"));
+        }
         Ok(Self {
             file,
             record: Mutex::new(record),
@@ -935,8 +1028,9 @@ mod tests {
         // A finished record is archived before a new attempt gets its own id;
         // an old receipt cannot join the new attempt.
         journal.published(true).unwrap();
-        archive(folder, &record, &journal.snapshot()).unwrap();
-        let next = Journal::create(folder, &record, Timestamp::now(), "p", None).unwrap();
+        let old = journal.snapshot();
+        archive(folder, &record, &old).unwrap();
+        let next = Journal::replace(folder, &record, &old, Timestamp::now(), "p", None).unwrap();
         let next_request = next.start_advisor("security", &[]).unwrap();
         assert_ne!(request, next_request);
         assert!(
@@ -1056,6 +1150,12 @@ mod tests {
                 post: false,
                 status_attempted: false,
                 complete: true,
+                failures: vec![],
+                specialists: 1,
+                blocking: 0,
+                questions: 0,
+                suggestions: 0,
+                open: true,
                 repository: snapshot.repository.clone(),
                 number: snapshot.number,
                 base: snapshot.base.clone(),
@@ -1071,6 +1171,34 @@ mod tests {
         journal.published(false).unwrap();
         assert!(!journal.snapshot().finished);
         assert!(journal.snapshot().publication.is_none());
+    }
+
+    #[test]
+    fn archive_keeps_the_current_record_and_replacement_refuses_unfamiliar_bytes() {
+        let home = tempfile::tempdir().unwrap();
+        let folder = home.path();
+        let record = pr(8, "head");
+        let journal = Journal::create(folder, &record, Timestamp::now(), "p1", None).unwrap();
+        let old = journal.snapshot();
+        archive(folder, &record, &old).unwrap();
+        let file = path(folder, &record);
+        assert!(file.exists(), "archive removed the current record");
+        assert_eq!(read(folder, &record).unwrap().unwrap().attempt, old.attempt);
+
+        let foreign = b"{\"foreign\":true}".to_vec();
+        fs::write(&file, &foreign).unwrap();
+        let error =
+            Journal::replace(folder, &record, &old, Timestamp::now(), "p2", None).unwrap_err();
+        assert!(error.contains("replaced"), "{error}");
+        assert_eq!(fs::read(&file).unwrap(), foreign);
+
+        fs::write(&file, serde_json::to_vec(&old).unwrap()).unwrap();
+        let next = Journal::replace(folder, &record, &old, Timestamp::now(), "p2", None).unwrap();
+        assert_ne!(next.snapshot().attempt, old.attempt);
+        assert_eq!(
+            read(folder, &record).unwrap().unwrap().attempt,
+            next.snapshot().attempt
+        );
     }
 
     #[test]

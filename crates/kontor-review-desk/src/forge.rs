@@ -507,29 +507,43 @@ impl Forge {
     ) -> Result<(), String> {
         let path = format!("repos/{}/pulls/{}/reviews", pr.repository, pr.number);
         let body = json!({"event": "COMMENT", "commit_id": pr.head, "body": text});
+        // Send at most once. An empty or broken read after an uncertain send
+        // never proves the post was refused, so only poll for its exact token.
+        let Err(reason) = self.api(&path, &body).await else {
+            return Ok(());
+        };
+        if refused(&reason) {
+            return Err(reason);
+        }
+        let mut last_error = None;
         for pause in PAUSES {
-            let Err(reason) = self.api(&path, &body).await else {
-                return Ok(());
-            };
             tokio::time::sleep(Duration::from_secs(pause)).await;
-            // GitHub refuses a commit that was replaced. It may also have taken
-            // the post without saying so, so confirm the exact scope and token.
-            let after = self.one(&pr.repository, pr.number).await?;
-            if let Some(token) = token {
-                if after.has_attempt_post(token) {
-                    return Ok(());
+            match self.one(&pr.repository, pr.number).await {
+                Ok(after) => {
+                    last_error = None;
+                    if let Some(token) = token {
+                        if after.has_attempt_post(token) {
+                            return Ok(());
+                        }
+                    } else if same_scope(&after.pr, pr) && after.posted().is_some() {
+                        return Ok(());
+                    }
+                    if !same_scope(&after.pr, pr) {
+                        return Err(
+                            "the pull request changed while the review was being posted".to_owned()
+                        );
+                    }
                 }
-            } else if same_scope(&after.pr, pr) && after.posted().is_some() {
-                return Ok(());
-            }
-            if !same_scope(&after.pr, pr) {
-                return Err("the pull request changed while the review was being posted".to_owned());
-            }
-            if refused(&reason) {
-                return Err(reason);
+                Err(error) => last_error = Some(error),
             }
         }
-        Err("GitHub did not take the review".to_owned())
+        Err(last_error.unwrap_or_else(|| {
+            if token.is_some() {
+                format!("the review post could not be confirmed: {reason}")
+            } else {
+                "GitHub did not take the review".to_owned()
+            }
+        }))
     }
 }
 
@@ -544,15 +558,40 @@ pub fn same_scope(a: &PullRequest, b: &PullRequest) -> bool {
         && a.body == b.body
 }
 
-/// Add the attempt receipt token to a review post before its hidden result mark.
+/// Add the attempt receipt token to a review post before its hidden result mark,
+/// trimming only the human-readable section so the complete receipt and final
+/// marker fit within GitHub's character limit.
 #[must_use]
-pub fn stamp(mut text: String, token: &str) -> String {
+pub fn stamp(text: String, token: &str) -> String {
+    const MOST: usize = 65_535;
     let marker = format!("<!-- {NAME} ");
     let Some(at) = text.rfind(&marker) else {
         return text;
     };
-    text.insert_str(at, &format!("<!-- {NAME}-attempt {token} -->\n"));
-    text
+    let receipt = format!("<!-- {NAME}-attempt {token} -->");
+    let existing = text[..at].rfind(&receipt);
+    let (cut_point, note) = match existing {
+        Some(start) => (start, String::new()),
+        None => (at, format!("{receipt}\n")),
+    };
+    let tail = &text[cut_point..];
+    let tail_chars = tail.chars().count() + note.chars().count();
+    let prefix = &text[..cut_point];
+    let keep = MOST.saturating_sub(tail_chars);
+    let mut out = String::with_capacity(MOST.min(text.len() + note.len()));
+    let prefix_chars = prefix.chars().count();
+    if prefix_chars <= keep {
+        out.push_str(prefix);
+    } else {
+        let byte = prefix
+            .char_indices()
+            .nth(keep)
+            .map_or(prefix.len(), |(index, _)| index);
+        out.push_str(&prefix[..byte]);
+    }
+    out.push_str(&note);
+    out.push_str(tail);
+    out
 }
 
 /// Whether GitHub gave a clear no, so that asking again would not help. In doubt
@@ -780,17 +819,19 @@ mod tests {
             assert_eq!(calls(home.path(), "statuses"), asked, "{words}");
         }
 
-        // GitHub took the first post without saying so, or never got it.
+        // GitHub took the first post without saying so, or never got it. An
+        // unconfirmed write is never sent a second time.
         let own = json!([{"body": "<!-- kontor-pr-desk h passed -->", "createdAt": NOW, "authorAssociation": "MEMBER", "viewerDidAuthor": true, "author": {"login": "desk"}}]);
-        for (posts, sent) in [(own, 1), (json!([]), 2)] {
+        for (posts, took) in [(own, true), (json!([]), false)] {
             let home = tempfile::tempdir().unwrap();
             let answer = json!({"data": {"repository": {"pullRequest": raw(Value::Null, posts)}}});
             std::fs::write(home.path().join("answer"), answer.to_string()).unwrap();
             let script = format!(
                 "[ $2 = graphql ] && exec cat answer\n[ $n -ge 2 ] || {BROKEN}\necho '{{}}'"
             );
-            gh(home.path(), &script).post(&pr, "text").await.unwrap();
-            assert_eq!(calls(home.path(), "reviews"), sent);
+            let result = gh(home.path(), &script).post(&pr, "text").await;
+            assert_eq!(result.is_ok(), took);
+            assert_eq!(calls(home.path(), "reviews"), 1);
         }
     }
 
@@ -860,6 +901,20 @@ mod tests {
                 .token,
             None
         );
+    }
+
+    #[test]
+    fn a_stamped_post_fits_the_limit_and_keeps_its_final_marker() {
+        let suffix = "\n<!-- kontor-pr-desk h1 look -->";
+        let input = format!("{}{}", "x".repeat(65_535 - suffix.len()), suffix);
+        let token = "01952d90-2ec0-74ea-9ab1-7392acb63dff";
+        let stamped = stamp(input, token);
+        assert!(stamped.chars().count() <= 65_535);
+        assert!(stamped.ends_with(suffix));
+        assert!(stamped.contains(token));
+        assert_eq!(stamped.matches("kontor-pr-desk-attempt").count(), 1);
+        let twice = stamp(stamped.clone(), token);
+        assert_eq!(twice, stamped, "stamping twice repeated the receipt");
     }
 
     #[test]

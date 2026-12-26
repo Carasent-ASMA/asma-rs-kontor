@@ -302,11 +302,21 @@ impl Shift {
             if self.daily_folder != live.folder {
                 return Err("the desk folder changed while reviews are still running".to_owned());
             }
-            Arc::clone(
+            let log = match fs::read_to_string(live.folder.join(LOG)) {
+                Ok(log) => log,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+                Err(error) => return Err(error.to_string()),
+            };
+            let spends = check::spend_times(&live.folder)?;
+            let used = sessions_used(&spends, &log, now);
+            let allowance = live.sessions_per_day.saturating_sub(used);
+            let daily = Arc::clone(
                 self.daily
                     .as_ref()
                     .ok_or("the daily allowance is not ready")?,
-            )
+            );
+            daily.lower_to(allowance);
+            daily
         };
 
         let job = Arc::new(Job {
@@ -637,6 +647,16 @@ fn inspect_record(
     })
 }
 
+/// Whether the current read shows the exact frozen status of a publication.
+fn pinned_status(open: &Open, publication: &attempt::Publication) -> bool {
+    open.pr.head == publication.head
+        && open.mark.as_ref().is_some_and(|mark| {
+            mark.state.eq_ignore_ascii_case(&publication.state)
+                && mark.text == publication.text
+                && mark.token.as_deref() == Some(publication.token.as_str())
+        })
+}
+
 /// The single admission and recovery decision for a pull request.
 fn decision(folder: &Path, policy: &str, open: &Open, now: Timestamp) -> Decision {
     if !open.open || !open.ready {
@@ -720,7 +740,12 @@ fn decision(folder: &Path, policy: &str, open: &Open, now: Timestamp) -> Decisio
         }
         return Decision::Skip;
     }
-    if record.publication.is_some() {
+    if let Some(publication) = &record.publication {
+        if (publication.post && !open.has_attempt_post(&publication.token))
+            || (publication.status_attempted && !pinned_status(open, publication))
+        {
+            return Decision::Skip;
+        }
         let held = open
             .mark
             .as_ref()
@@ -740,7 +765,7 @@ fn decision(folder: &Path, policy: &str, open: &Open, now: Timestamp) -> Decisio
             Decision::Skip
         };
     }
-    if newer_order || waiting || retry_due {
+    if newer_order || waiting || retry_due || record.checker.is_none() {
         Decision::Work
     } else {
         Decision::Skip
@@ -1010,14 +1035,28 @@ impl Job {
                         if self.daily.left() == 0 {
                             return Err(DAILY_LIMIT.to_owned());
                         }
-                        attempt::archive(&folder, pr, &record)?;
-                        Journal::create(
+                        if let Err(error) = attempt::archive(&folder, pr, &record) {
+                            warn!(detail = %error, "the earlier review record could not be preserved");
+                            return self
+                                .hold(open, "the earlier review record could not be preserved")
+                                .await;
+                        }
+                        match Journal::replace(
                             &folder,
                             pr,
+                            &record,
                             started,
                             &self.policy,
                             latest_order.as_deref(),
-                        )?
+                        ) {
+                            Ok(journal) => journal,
+                            Err(error) => {
+                                warn!(detail = %error, "the earlier review record could not be replaced");
+                                return self
+                                    .hold(open, "the earlier review record could not be replaced")
+                                    .await;
+                            }
+                        }
                     } else {
                         return self
                             .hold(open, "the earlier review attempt is not settled")
@@ -1027,8 +1066,28 @@ impl Job {
                     if self.daily.left() == 0 {
                         return Err(DAILY_LIMIT.to_owned());
                     }
-                    attempt::archive(&folder, pr, &record)?;
-                    Journal::create(&folder, pr, started, &self.policy, latest_order.as_deref())?
+                    if let Err(error) = attempt::archive(&folder, pr, &record) {
+                        warn!(detail = %error, "the earlier review record could not be preserved");
+                        return self
+                            .hold(open, "the earlier review record could not be preserved")
+                            .await;
+                    }
+                    match Journal::replace(
+                        &folder,
+                        pr,
+                        &record,
+                        started,
+                        &self.policy,
+                        latest_order.as_deref(),
+                    ) {
+                        Ok(journal) => journal,
+                        Err(error) => {
+                            warn!(detail = %error, "the earlier review record could not be replaced");
+                            return self
+                                .hold(open, "the earlier review record could not be replaced")
+                                .await;
+                        }
+                    }
                 } else {
                     Journal::load(&folder, pr, record)
                 }
@@ -1160,6 +1219,12 @@ impl Job {
             post: post_text.is_some(),
             status_attempted: false,
             complete,
+            failures: review.failures.clone(),
+            specialists: review.consultations.len() + review.failures.len(),
+            blocking: outcome.blocking.len(),
+            questions: outcome.open_questions.len(),
+            suggestions: outcome.suggestions.len(),
+            open: after.open,
             repository: pr.repository.clone(),
             number: pr.number,
             base: pr.base.clone(),
@@ -1168,7 +1233,7 @@ impl Job {
             body: pr.body.clone(),
             policy: self.policy.clone(),
         };
-        if let Err(error) = journal.begin_publication(publication) {
+        if let Err(error) = journal.begin_publication(publication.clone()) {
             return Err(format!(
                 "the review publication could not be recorded: {error}"
             ));
@@ -1200,12 +1265,10 @@ impl Job {
             }
             return Err(reason);
         }
-        self.note(&json!({"event": "end", "at": Timestamp::now(), "started": started, "committed": open.committed,
-            "repository": pr.repository, "number": pr.number, "head": pr.head, "mark": text, "open": after.open,
-            "blocking": outcome.blocking.len(), "questions": outcome.open_questions.len(),
-            "suggestions": outcome.suggestions.len(), "specialists": review.consultations.len() + review.failures.len(), "failures": review.failures, "ledger": true}))?;
-        if let Err(error) = journal.published(complete) {
-            warn!(detail = %error, "the review attempt record could not be settled");
+        let started_text = journal.snapshot().started;
+        if let Err(error) = self.finish_publication(&journal, &publication, &started_text, &after) {
+            warn!(detail = %error, "the review publication could not be settled");
+            return Err(error);
         }
         Ok(refusal)
     }
@@ -1246,26 +1309,22 @@ impl Job {
                 .map_err(|e| (e, Retry::Hour));
         }
         if publication.post && !open.has_attempt_post(&publication.token) {
-            return self
-                .hold(open, "the earlier review result could not be confirmed")
-                .await
-                .map_err(|e| (e, Retry::Hour));
+            return Err((
+                "the earlier review post could not be confirmed".to_owned(),
+                Retry::Hour,
+            ));
         }
+        let started_text = record.started.clone();
         let journal = Journal::load(folder, &open.pr, record);
         if publication.status_attempted {
-            let accepted = open.pr.head == publication.head
-                && open.mark.as_ref().is_some_and(|mark| {
-                    mark.state.eq_ignore_ascii_case(&publication.state)
-                        && mark.text == publication.text
-                        && mark.token.as_deref() == Some(publication.token.as_str())
-                });
-            if !accepted {
+            if !pinned_status(open, &publication) {
                 return Err((
                     "the earlier review status could not be confirmed".to_owned(),
                     Retry::Hour,
                 ));
             }
-            if let Err(error) = journal.published(publication.complete) {
+            if let Err(error) = self.finish_publication(&journal, &publication, &started_text, open)
+            {
                 warn!(detail = %error, "the review publication could not be settled");
                 return Err((error, Retry::Hour));
             }
@@ -1289,11 +1348,46 @@ impl Job {
             }
             return Err((reason, Retry::Hour));
         }
-        if let Err(error) = journal.published(publication.complete) {
+        if let Err(error) = self.finish_publication(&journal, &publication, &started_text, open) {
             warn!(detail = %error, "the review publication could not be settled");
             return Err((error, Retry::Hour));
         }
         Ok(Refusal::None)
+    }
+
+    /// Append this publication's completion accounting once, then retire its
+    /// pending intent. A retry after a local save failure sees the token in the
+    /// log and does not account for the same completion twice.
+    fn finish_publication(
+        &self,
+        journal: &Journal,
+        publication: &attempt::Publication,
+        started: &str,
+        open: &Open,
+    ) -> Result<(), String> {
+        let log = self.live.folder.join(LOG);
+        let logged = match fs::read_to_string(&log) {
+            Ok(text) => text
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .any(|line| line["event"] == "end" && line["token"] == publication.token.as_str()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(format!("the log could not be read: {error}")),
+        };
+        if !logged {
+            self.note(&json!({
+                "event": "end", "at": Timestamp::now(), "started": started,
+                "committed": open.committed, "repository": publication.repository,
+                "number": publication.number, "head": publication.head,
+                "mark": publication.text, "open": publication.open,
+                "blocking": publication.blocking, "questions": publication.questions,
+                "suggestions": publication.suggestions, "specialists": publication.specialists,
+                "failures": publication.failures, "ledger": true, "token": publication.token
+            }))?;
+        }
+        journal
+            .published(publication.complete)
+            .map_err(|error| format!("the review attempt record could not be settled: {error}"))
     }
 
     /// A visible yellow hold that waits for a person and changes no record.
@@ -3973,6 +4067,60 @@ bindings:
         let (state, text) = h.mark(1);
         assert_eq!(state, "ERROR");
         assert!(text.ends_with(AGAIN), "{text}");
+    }
+
+    #[tokio::test]
+    async fn recovered_status_completions_do_not_consume_the_retry_bound() {
+        let h = Harness::new(&PLAN);
+        let head = h.pr(1, &[("plain.rs", b"fn one() {}\n")]);
+        for round in 0..4 {
+            if round > 0 {
+                h.edit(|state| {
+                    state["prs"][0]["comments"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(json!({
+                            "body": "/desk review", "createdAt": Timestamp::now().to_string(),
+                            "authorAssociation": "MEMBER", "viewerDidAuthor": false,
+                            "author": {"login": "someone"}
+                        }));
+                });
+            }
+            if round < 3 {
+                h.edit(|state| state["lose_status"] = json!(["Passed"]));
+            }
+            let before = h.reviews().len();
+            let mut shift = h.shift();
+            h.round(&mut shift).await.unwrap();
+            assert_eq!(h.mark(1).0, "SUCCESS", "round {round}");
+            assert!(
+                h.reviews().len() > before,
+                "order {} was not admitted",
+                round + 1
+            );
+            let sessions = h.reviews().len();
+            let writes = h.gh_state()["status_writes"].as_u64().unwrap();
+            let mut restarted = h.shift();
+            h.round(&mut restarted).await.unwrap();
+            assert_eq!(h.reviews().len(), sessions, "round {round} repeated work");
+            assert_eq!(
+                h.gh_state()["status_writes"].as_u64().unwrap(),
+                writes,
+                "round {round} repeated its status"
+            );
+            assert_eq!(h.mark(1).0, "SUCCESS");
+            let log = std::fs::read_to_string(h.dir.join("desk/reviews.jsonl")).unwrap();
+            assert_eq!(spent(&log, &head, Timestamp::now()).1, 0);
+            assert_eq!(
+                h.log()
+                    .iter()
+                    .filter(|line| line["event"] == "end" && line["head"] == head.as_str())
+                    .count(),
+                round + 1,
+                "round {round} completion accounting"
+            );
+        }
+        assert_eq!(h.reviews().len(), 4);
     }
 
     #[tokio::test]

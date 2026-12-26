@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use futures::stream::{FuturesUnordered, StreamExt};
@@ -70,6 +71,20 @@ enum SpendError {
     Store(String),
 }
 
+/// A hold shared by every model chain of one pull request review attempt.
+#[derive(Clone, Default)]
+struct Hold(Arc<AtomicBool>);
+
+impl Hold {
+    fn held(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    fn set(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
 /// The durable session-spend ledger and remaining shared allowance.
 pub(crate) struct Daily {
     folder: Option<PathBuf>,
@@ -100,6 +115,18 @@ impl Daily {
 
     pub(crate) fn exhausted(&self) -> bool {
         self.left() == 0
+    }
+
+    /// Apply a lower configured allowance to the live shared budget without
+    /// resetting it. Increases stay ignored until the desk is idle.
+    pub(crate) fn lower_to(&self, left: usize) {
+        let mut current = self
+            .left
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *current != usize::MAX {
+            *current = (*current).min(left);
+        }
     }
 
     /// Consume one session immediately before its model launch and record the
@@ -187,6 +214,7 @@ enum Finish {
     Failed,
     Limited,
     Stopped,
+    Held,
     Uncertain,
     Store,
 }
@@ -203,7 +231,9 @@ impl Search {
         match self.finish {
             Finish::Uncertain => Disposition::Uncertain,
             Finish::Stopped => Disposition::Stopped,
-            Finish::Answer | Finish::Failed | Finish::Limited | Finish::Store => Disposition::Clean,
+            Finish::Answer | Finish::Failed | Finish::Limited | Finish::Held | Finish::Store => {
+                Disposition::Clean
+            }
         }
     }
 }
@@ -225,6 +255,7 @@ async fn first_report(
     ask: Ask<'_>,
     config: &DeskConfig,
     daily: &Daily,
+    hold: &Hold,
 ) -> Search {
     let mut failures = Vec::new();
     let mut launched = false;
@@ -237,6 +268,17 @@ async fn first_report(
                 launched,
             };
         }
+        if hold.held() {
+            if failures.is_empty() {
+                failures.push("the review was held before another session was tried".to_owned());
+            }
+            return Search {
+                found: None,
+                failures,
+                finish: Finish::Held,
+                launched,
+            };
+        }
         if let Err(error) = daily.spend(&model.model) {
             return match error {
                 SpendError::Limit => Search {
@@ -246,6 +288,7 @@ async fn first_report(
                     launched,
                 },
                 SpendError::Store(reason) => {
+                    hold.set();
                     failures.push(format!("the session spend could not be recorded: {reason}"));
                     Search {
                         found: None,
@@ -280,6 +323,7 @@ async fn first_report(
                 match disposition {
                     Disposition::Clean => {}
                     Disposition::Uncertain => {
+                        hold.set();
                         return Search {
                             found: None,
                             failures,
@@ -439,6 +483,7 @@ pub(crate) async fn check_with(
         };
     }
 
+    let hold = Hold::default();
     let saved_checker = saved.as_ref().and_then(|record| record.checker.as_ref());
     let reused_checker = saved_checker
         .filter(|checker| checker.status == Status::Done)
@@ -486,6 +531,7 @@ pub(crate) async fn check_with(
             },
             config,
             &daily,
+            &hold,
         )
         .await;
         if let Some(journal) = journal
@@ -551,16 +597,17 @@ pub(crate) async fn check_with(
                     outcome,
                 };
             }
-            Finish::Uncertain => {
+            Finish::Uncertain | Finish::Held => {
+                let reason = if found.finish == Finish::Held {
+                    "the review was held"
+                } else {
+                    "a review session's outcome is unknown"
+                };
                 let outcome = if let Some(journal) = journal {
-                    held_outcome(
-                        config,
-                        &journal.snapshot(),
-                        "a review session's outcome is unknown",
-                    )
+                    held_outcome(config, &journal.snapshot(), reason)
                 } else {
                     Outcome {
-                        mark: Mark::NeedsPerson("a review session's outcome is unknown".to_owned()),
+                        mark: Mark::NeedsPerson(reason.to_owned()),
                         blocking: vec![],
                         suggestions: vec![],
                         open_questions: vec![],
@@ -747,8 +794,12 @@ pub(crate) async fn check_with(
     let mut limited_any = false;
     let mut record_error: Option<String> = None;
     while !queue.is_empty() || !running.is_empty() {
-        let halted =
-            uncertain || stopped || settlement_failed || store_error || record_error.is_some();
+        let halted = hold.held()
+            || uncertain
+            || stopped
+            || settlement_failed
+            || store_error
+            || record_error.is_some();
         if !halted && running.len() < settings.max_advisors {
             if desk.stopped() {
                 stopped = true;
@@ -784,6 +835,7 @@ pub(crate) async fn check_with(
                                 start_errors.insert(who, error);
                                 record_error =
                                     Some("the advisor request could not be recorded".to_owned());
+                                hold.set();
                                 while let Some((rest, _, _)) = queue.pop_front() {
                                     stalled.insert(rest);
                                 }
@@ -799,6 +851,7 @@ pub(crate) async fn check_with(
                     let unreadable = unreadable.clone();
                     let request_id = request.unwrap_or_default();
                     let daily = Arc::clone(&daily);
+                    let hold = hold.clone();
                     running.push(Box::pin(async move {
                         let search = first_report(
                             desk,
@@ -812,6 +865,7 @@ pub(crate) async fn check_with(
                             },
                             config,
                             &daily,
+                            &hold,
                         )
                         .await;
                         Answer {
@@ -830,6 +884,7 @@ pub(crate) async fn check_with(
             if !queue.is_empty() {
                 if daily.exhausted()
                     && !(stopped
+                        || hold.held()
                         || uncertain
                         || settlement_failed
                         || store_error
@@ -854,14 +909,26 @@ pub(crate) async fn check_with(
         };
         let mut leave_out = false;
         match answer.finish {
-            Finish::Uncertain => uncertain = true,
+            Finish::Uncertain => {
+                hold.set();
+                uncertain = true;
+            }
             Finish::Stopped => {
+                hold.set();
                 stopped = true;
                 if !answer.launched {
                     leave_out = true;
                 }
             }
-            Finish::Store => store_error = true,
+            Finish::Held => {
+                if !answer.launched {
+                    leave_out = true;
+                }
+            }
+            Finish::Store => {
+                hold.set();
+                store_error = true;
+            }
             Finish::Limited => {
                 limited_any = true;
                 if !answer.launched {
@@ -881,9 +948,11 @@ pub(crate) async fn check_with(
             let disposition = match answer.finish {
                 Finish::Uncertain => Disposition::Uncertain,
                 Finish::Stopped => Disposition::Stopped,
-                Finish::Answer | Finish::Failed | Finish::Limited | Finish::Store => {
-                    Disposition::Clean
-                }
+                Finish::Answer
+                | Finish::Failed
+                | Finish::Limited
+                | Finish::Held
+                | Finish::Store => Disposition::Clean,
             };
             if let Err(error) = journal.finish_advisor(
                 &answer.who,
@@ -892,6 +961,7 @@ pub(crate) async fn check_with(
                 &answer.failures,
                 disposition,
             ) {
+                hold.set();
                 rejected.insert(answer.who.clone(), error);
                 settlement_failed = true;
                 continue;
@@ -1127,6 +1197,17 @@ mod tests {
     use crate::report::Harm;
 
     use crate::test_support::{ROLES, SETTINGS, config};
+
+    #[test]
+    fn lowering_the_allowance_caps_the_live_budget_without_raising_it() {
+        let daily = Daily::new(None, 5);
+        daily.spend("m").unwrap();
+        assert_eq!(daily.left(), 4);
+        daily.lower_to(2);
+        assert_eq!(daily.left(), 2);
+        daily.lower_to(9);
+        assert_eq!(daily.left(), 2, "an increase was applied while active");
+    }
 
     #[test]
     fn a_specialist_gets_its_subject_and_every_numbered_question() {
