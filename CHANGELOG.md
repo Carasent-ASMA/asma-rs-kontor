@@ -69,7 +69,6 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- An optional PR keeper started by `kontord` from `orchestration/pr-keeper.yml` wakes the lead chat for new comments on the logged-in account's open pull requests, follows answers on GitHub, reminds once and asks the owner when needed (ASMA-9806).
 - The Kontor Paseo plugin's **More → Settings → Hide chat tabs** device setting
   hides Paseo's workspace tab row while a chat is open and the Kontor sidebar
   view is shown; the row stays for a file or terminal (ASMA-9792).
@@ -89,6 +88,7 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   tracker key keep the key and use the Jira issue type when it is available,
   the token environment variable has no built-in project default, and the
   heuristic uses the repository folder name as it is.
+- An optional PR keeper started by `kontord` from `orchestration/pr-keeper.yml` wakes the lead chat for new comments on the logged-in account's open pull requests, follows answers on GitHub, reminds once and asks the owner when needed (ASMA-9806).
 - If files or the index change while `kontor git commit --auto`, `kontor acp` or
   `kontor acpupr` is generating a message, the commit stops before staging or
   committing with exit code 1 and says nothing was committed.
