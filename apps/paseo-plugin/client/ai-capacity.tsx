@@ -4,7 +4,7 @@ import { useRpc } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/react-native";
 import { readCapacity, readRouting, readSwitches, type AccountHistory, type AccountRouting, type Period, type CapacityReports, type CapacityRow, type CapacityScope } from "../shared/ai-capacity";
 import { freshAvailability } from "../shared/session-lifecycle";
-import { compactCount, freshness, gap, HOST_WIDE_ROUTE_TIMEOUT_MS, observeCapacity, summary, type Reading } from "./capacity-view";
+import { accountEventLabel, compactCount, freshness, gap, HOST_WIDE_ROUTE_TIMEOUT_MS, observeCapacity, summary, type Reading } from "./capacity-view";
 import { Action, Copy, Disclosure, DisclosureChevron, pressFeedback, type Colors } from "./page-controls";
 import { isArchivedSession, type DirectoryEntry } from "./session-directory";
 import { OperationSheet, SheetFooter } from "./operation-sheet";
@@ -66,7 +66,7 @@ function Switches({ scope, session, colors }: { scope: CapacityScope; session: N
       const target = session.entries.find(entry => entry.id === event.continuation && !entry.catalogCopyAt &&
         !isArchivedSession(entry) && freshAvailability(entry)?.state !== "missing");
       return <View key={index}>
-        <Copy colors={colors} small>{date(event.at)} · {event.reason.replace("_", " ")} · {event.outcome}</Copy>
+        <Copy colors={colors} small>{date(event.at)} · {accountEventLabel(event)}</Copy>
         {event.continuation ? target && session.onOpen ?
           <Action colors={colors} label="Open continuation" accessibilityLabel={`Open continuation · ${target.title}`} onPress={() => session.onOpen?.(target)} /> :
           <Copy colors={colors} small muted>Continuation unavailable here</Copy> : null}

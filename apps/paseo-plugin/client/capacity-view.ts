@@ -3,6 +3,13 @@ import type { CapacityHistory, HistoryRange } from "../shared/capacity-history";
 
 export const HOST_WIDE_ROUTE_TIMEOUT_MS = 56_000;
 
+/** A ZeroSub follow-up is a recorded message. It proves neither successful routing nor task completion. */
+export function accountEventLabel(event: AccountHistory["events"][number]) {
+  const outcome = { switched: "Account changed", pending: "Account change pending", continued: "Follow-up recorded",
+    stayed: "Account unchanged", reset: "Account reset" }[event.outcome];
+  return `${outcome} · ${event.reason.replaceAll("_", " ")}`;
+}
+
 type Payload = CapacityReports | AccountRouting | AccountHistory | Providers | Stats | CapacityHistory;
 type Gap = "unavailable" | "unsupported" | "timeout";
 type Response<T> = CapacityScope & { days?: number; range?: HistoryRange } & ({ status: "ok"; data: T } | { status: Gap });

@@ -265,8 +265,9 @@ vi.mock("react-native", () => ({ Easing: { linear: (t: number) => t },
   View: "View",
 }));
 
+const fleetRead = vi.hoisted(() => vi.fn());
 vi.mock("@getpaseo/plugin/client", () => ({
-  useRpc: () => async () => { throw new Error("Lifecycle RPC unavailable in this fixture"); },
+  useRpc: (rpc?: { name: string }) => rpc?.name === "capacity.session-status" ? fleetRead : async () => { throw new Error("Lifecycle RPC unavailable in this fixture"); },
   getPaseoClient: directory.getClient,
   useHosts: () => [
     { serverId: "host-a", status: "online" },
@@ -495,7 +496,7 @@ function renderScreen(organization?: Parameters<typeof SessionsScreen>[0]["organ
       params: {},
       organization,
       ...native,
-    } as PluginScreenProps),
+    }),
   );
   const list = findByTestID(tree, "sessions-list");
   const fullToolbar = walk(tree).find((element) => element.props.testID === "sessions-full-toolbar");
@@ -584,6 +585,7 @@ describe("SessionsScreen toolbar events", () => {
     clearSessionViews({ work: "all", status: "current" });
     harness.reset();
     directory.inputs = [];
+    fleetRead.mockReset();
     directory.getClient.mockReset();
     directory.getClient.mockImplementation(() => { throw new Error("No host in the sessions-screen event test"); });
     directory.state = {
@@ -784,7 +786,7 @@ describe("SessionsScreen toolbar events", () => {
       host: { id: "host-a", label: "srv_host-a" }, layout: { compact: true, platform: "ios" },
       navigation: { openAgent: () => undefined, openBrowser: () => undefined, openWorkspace: () => undefined },
       theme: { colors } as PluginTheme, params: {}, workspaces: [{ id: "w-empty", name: "Empty desk", projectKey: null, projectName: null }],
-    } as PluginScreenProps));
+    }));
     const renderItem = findByTestID(harness.current(), "sessions-list").props.renderItem as (info: { item: unknown }) => ElementLike;
     const rendered = (row: GroupRow) => { const view = unwrapPulseProvider(renderItem({ item: row })) as ElementLike & { type: (props: Record<string, unknown>) => ElementLike }; return view.type(view.props); };
     const counts = (tree: ElementLike) => walk(tree).filter((element) => (element.props.style as { fontVariant?: string[] } | undefined)?.fontVariant?.includes("tabular-nums")).map(textOf);
@@ -802,7 +804,7 @@ describe("SessionsScreen toolbar events", () => {
       host: { id: "host-a", label: "srv_host-a" }, layout: { compact: false, platform: "web" },
       navigation: { openAgent: () => undefined, openBrowser: () => undefined, openWorkspace: () => undefined },
       theme: { colors } as PluginTheme, params: {}, workspaceNote,
-    } as PluginScreenProps));
+    }));
     let tree = render("Empty workspaces from the workspace list read 10:00:00");
     expect(findByTestID(tree, "sessions-list").props.ListFooterComponent).toBeNull();
     expect(textOf(findByTestID(tree, "sessions-options-count"))).toContain(". Empty workspaces from the workspace list read 10:00:00.");
@@ -840,7 +842,7 @@ describe("SessionsScreen toolbar events", () => {
           },
           theme: { colors } as PluginTheme,
           params: {},
-        } as PluginScreenProps),
+        }),
       );
 
     render();
@@ -1521,7 +1523,7 @@ describe("SessionsScreen toolbar events", () => {
           navigation: { openAgent: () => undefined, openBrowser: () => undefined, openWorkspace: () => undefined },
           theme: { colors } as PluginTheme,
           params: {},
-        } as PluginScreenProps),
+        }),
       );
     });
     // host-b reads the same sessions and shows the same session in its tree, so only the host differs.
@@ -1631,7 +1633,9 @@ describe("SessionsScreen toolbar events", () => {
       .map(({ label, value }) => `${label}: ${value}`);
     const close = () => walk(dialog()!.props.header).find((element) => element.props.label === "Close")!;
     const open = (id: string) => perform(row(id), "details");
-    return { openAgent, save, row, menu, dialog, times, usage, lines, close, open };
+    const status = () => Object.fromEntries((content().find(line => line.type === SessionDetailSection && line.props.title === "Native status and availability")!.props.values as { label: string; value: string }[])
+      .map(({ label, value }) => [label, value]));
+    return { openAgent, save, row, menu, dialog, times, usage, lines, status, close, open };
   }
 
   const placeEntries = () => [
@@ -1745,6 +1749,68 @@ describe("SessionsScreen toolbar events", () => {
     expect((menuOf(result).props.entry as { title: string }).title).toBe(placeEntries()[0]!.title);
     perform(result, "details");
     expect(screen.dialog()).toBeDefined();
+  });
+
+  it("distinguishes identical workspace and task names by native identity without promoting a previous goal", () => {
+    const labels = { task: "ASMA-1234", role: "QA", orchestration: "paseo-direct", operation: "previous-goal" };
+    const work = (id: string, name: string) => sessionEntry(id, { projectKey: "prj-" + id, projectName: name, workspaceId: "ws-" + id,
+      workspaceName: "Same name", title: "QA • ASMA-1234 • Review", labels });
+    const screen = renderDetails([
+      { ...work("alpha", "ASMA Modules"), status: "error" as const, providerSignal: "quota" as const },
+      { ...work("beta", "Espeland Architectura"), pendingPermissionCount: 2, needsInput: true },
+      sessionEntry("lead", { projectKey: "prj_desk", projectName: "DESK • ADAM", workspaceId: "wks_desk" }),
+    ]);
+    screen.open("alpha");
+    expect(screen.status()).toMatchObject({ "Native session ID": "alpha", "Native project": "ASMA Modules",
+      "Native project ID": "prj-alpha", "Native workspace ID": "ws-alpha", "Provider signal": "Quota, rate limit or billing · session snapshot",
+      "Fleet wait and recovery": "Unavailable in this session snapshot." });
+    expect(JSON.stringify(screen.status())).not.toMatch(/previous-goal|Wait reason/);
+    (screen.dialog()!.props.onClose as () => void)(); harness.flush();
+    screen.open("beta");
+    expect(screen.status()).toMatchObject({ "Native session ID": "beta", "Native project": "Espeland Architectura",
+      "Native project ID": "prj-beta", "Native workspace ID": "ws-beta", "Wait reason": "Permission requested (2 pending)" });
+    expect(screen.status()).not.toHaveProperty("Provider signal");
+    (screen.dialog()!.props.onClose as () => void)(); harness.flush();
+    screen.open("lead");
+    expect(screen.status()).toMatchObject({ "Native session ID": "lead" });
+    expect(screen.status()).not.toHaveProperty("Fleet wait and recovery");
+    expect(screen.lines()).toContain("Native project ID: prj_desk");
+  });
+
+  it("reads a supervised session once, without consulting an earlier goal label or opening ordinary chats", async () => {
+    const observedAt = "2026-12-21T01:10:50Z";
+    const agent = sessionEntry("supervised", { labels: { orchestration: "paseo-direct", operation: "old-goal" } });
+    const screen = renderDetails([agent, sessionEntry("ordinary")]);
+    fleetRead.mockImplementation(async scope => ({ ...scope, status: "ok",
+      data: { observedAt, phase: "accepted", recovery: "switch", reason: "pool_exhausted", revision: "a".repeat(64) } }));
+    screen.open("ordinary");
+    await vi.advanceTimersByTimeAsync(1);
+    expect(fleetRead).not.toHaveBeenCalled();
+    (screen.dialog()!.props.onClose as () => void)(); harness.flush();
+    screen.open("supervised");
+    await vi.advanceTimersByTimeAsync(1); harness.flush();
+    expect(screen.status()["Fleet wait and recovery"]).toBe("Account pool exhausted · new provider input accepted · observed " + observedAt);
+    expect(fleetRead).toHaveBeenCalledExactlyOnceWith({ hostId: "host-a", agentId: agent.id, workspaceId: agent.workspaceId,
+      projectId: agent.projectKey, updatedAt: agent.updatedAt });
+    directory.state = { ...(directory.state as object), entries: [{ ...agent, updatedAt: observedAt }] };
+    harness.flush(); await vi.advanceTimersByTimeAsync(1); harness.flush();
+    expect(screen.status()["Fleet wait and recovery"]).toBe("Unavailable in this session snapshot.");
+    expect(fleetRead).toHaveBeenCalledTimes(1);
+  });
+
+  it("drops a late fleet response after navigation and rejects another project's response", async () => {
+    const labels = { orchestration: "paseo-direct" };
+    const screen = renderDetails([sessionEntry("first", { labels }), sessionEntry("next", { labels })]);
+    let finish = () => {};
+    const data = { observedAt: "2026-12-21T01:10:50Z", recovery: "pending", reason: "handoff", phase: "resuming", revision: "c".repeat(64) };
+    fleetRead.mockImplementationOnce(scope => new Promise(resolve => {
+      finish = () => resolve({ ...scope, status: "ok", data });
+    })).mockImplementationOnce(async scope => ({ ...scope, projectId: "different", status: "ok", data }));
+    screen.open("first"); await vi.advanceTimersByTimeAsync(1);
+    (screen.dialog()!.props.onClose as () => void)(); harness.flush();
+    screen.open("next"); finish(); await vi.advanceTimersByTimeAsync(1); harness.flush();
+    expect(fleetRead).toHaveBeenCalledTimes(2);
+    expect(screen.status()["Fleet wait and recovery"]).toBe("Unavailable in this session snapshot.");
   });
 
   it("reports native parentage and independent declared associations in desk Details", () => {
@@ -2476,7 +2542,7 @@ describe("SessionsScreen mobile filter page", () => {
       navigation: { openAgent: () => undefined, openBrowser: () => undefined, openWorkspace: () => undefined },
       theme: { colors } as PluginTheme,
       params: {},
-    } as PluginScreenProps));
+    }));
     expect(fullToolbarShown()).toBe(true);
     expect(findByTestID(harness.current(), "sessions-slim-toolbar-slot").props.accessibilityElementsHidden).toBe(true);
     expect(findByTestID(screen(), "sessions-slim-search").props.accessibilityState).toBeUndefined();

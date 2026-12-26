@@ -119,7 +119,7 @@ function moreViews(menu: ReactElement<Record<string, unknown>> | undefined): str
   return items.map((item) => String(item.props.label));
 }
 function mount(compact: boolean, initial?: Partial<KontorRoute>, at: { hostId?: string; params?: Record<string, string> } = {}) {
-  const props: PluginScreenProps = { host: { id: at.hostId ?? `shell-${++sequence}`, label: "Host" }, layout: { compact, platform: "ios" }, params: at.params ?? {}, navigation: { openAgent: vi.fn(), openWorkspace: vi.fn(), openBrowser: vi.fn() },
+  const props: PluginScreenProps = { ...{ openScreen: vi.fn() }, host: { id: at.hostId ?? `shell-${++sequence}`, label: "Host" }, layout: { compact, platform: "ios" }, params: at.params ?? {}, navigation: { openAgent: vi.fn(), openWorkspace: vi.fn(), openBrowser: vi.fn() },
     theme: { colors: { surface0: "#fff", surface1: "#eee", surface2: "#ddd", foreground: "#111", foregroundMuted: "#555", border: "#aaa", accent: "#00f", accentForeground: "#fff", statusSuccess: "#080", statusWarning: "#850", statusDanger: "#b00" } } };
   if (initial) navigate(props.host.id, initial);
   const entry = KontorScreen(props);

@@ -1,7 +1,7 @@
 import { affected, cached, comparison, measure, metrics, money, remaining, warning } from "../client/provider-view";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { CapacityReports, CapacityRow } from "../shared/ai-capacity";
-import { compactCount, freshness, HOST_WIDE_ROUTE_TIMEOUT_MS, observeCapacity, summary } from "../client/capacity-view";
+import { accountEventLabel, compactCount, freshness, HOST_WIDE_ROUTE_TIMEOUT_MS, observeCapacity, summary } from "../client/capacity-view";
 
 const now = Date.parse("2026-11-15T00:00:00Z");
 const at = (ms: number) => new Date(now + ms).toISOString();
@@ -162,4 +162,11 @@ describe("compact counts", () => {
     [999499, "999K"], [999500, "1M"], [999999, "1M"], [1000000, "1M"], [12345678, "12.3M"],
     [999499999, "999M"], [999999999, "1B"], [1000000000, "1B"], [1435000000, "1.44B"], [1400000000, "1.4B"],
   ] as const)("formats %i as %s", (n, expected) => expect(compactCount(n)).toBe(expected));
+});
+
+it("reports an account event separately from fleet recovery", () => {
+  const event = { at: at(0), reason: "near_limit" as const, continuation: null };
+  expect(accountEventLabel({ ...event, outcome: "pending" })).toBe("Account change pending · near limit");
+  expect(accountEventLabel({ ...event, outcome: "switched" })).toBe("Account changed · near limit");
+  expect(accountEventLabel({ ...event, outcome: "continued" })).toBe("Follow-up recorded · near limit");
 });

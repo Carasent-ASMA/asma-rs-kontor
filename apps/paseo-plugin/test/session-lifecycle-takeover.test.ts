@@ -47,7 +47,7 @@ function agent(id: string, patch: Partial<Agent> = {}): Agent {
     requiresAttention: false, attentionReason: null, attentionTimestamp: null, archivedAt: null, ...patch } as Agent;
 }
 const WORKSPACE = { id: "wks-1", projectId: "prj-1", projectDisplayName: "DESK • ADAM", projectRootPath: "/fixtures", projectKind: "directory", workspaceKind: "local_checkout",
-  name: "TSW", title: null, workspaceDirectory: "/fixtures/wks-1", archivingAt: null, status: "done", statusEnteredAt: null, activityAt: null, scripts: [] } as PaseoWorkspace;
+  name: "TSW", title: null, workspaceDirectory: "/fixtures/wks-1", archivingAt: null, status: "done", statusEnteredAt: null, activityAt: null, scripts: [] } as PaseoWorkspace & { projectId: string };
 const SNAPSHOT = { requestId: "fixture", generatedAt: "2026-10-25T08:59:00.000Z", entries: [
   { provider: "claude-a", label: "Claude A", enabled: true, status: "ready", defaultModeId: "default",
     models: [{ provider: "claude-a", id: "claude-opus-5", label: "Opus 5", thinkingOptions: [{ id: "xhigh", label: "X-High" }] }],

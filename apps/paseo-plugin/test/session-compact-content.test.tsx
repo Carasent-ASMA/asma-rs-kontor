@@ -16,6 +16,18 @@ const projection = () => deriveSessionProjection({ hostId: "fixture-host", cover
 afterEach(() => vi.useRealTimers());
 
 describe("compact session row content", () => {
+  it("does not derive a fleet state from restricted labels, catalog copies, archive or missing identity", () => {
+    const source = entry({ labels: { orchestration: "paseo-direct" }, projectName: null, projectKey: null,
+      workspaceId: null, status: "error", providerSignal: "unavailable" });
+    const values = (e: DirectoryEntry, labels: boolean) => Object.fromEntries(sessionRowDetails(e, labels).map(v => [v.label, v.value]));
+    expect(values(source, false)).not.toHaveProperty("Fleet wait and recovery");
+    expect(values(source, true)).toMatchObject({ "Native project ID": "Unavailable", "Native workspace ID": "Unavailable" });
+    expect(values({ ...source, archivedAt: source.updatedAt }, true)).not.toHaveProperty("Provider signal");
+    const copy = values({ ...source, catalogCopyAt: null }, true);
+    expect(copy).not.toHaveProperty("Fleet wait and recovery");
+    expect(copy).not.toHaveProperty("Provider signal");
+  });
+
   // The row note carries sessionAvailabilityLabel; the warning needs current exact-ID evidence.
   it("shows a missing-record warning only for current exact-ID evidence", () => {
     vi.useFakeTimers(); vi.setSystemTime(Date.parse("2026-10-25T10:00:10Z"));

@@ -171,7 +171,9 @@ function createRequest(overrides: Partial<AgentCreateRequest> = {}): AgentCreate
 }
 
 function openRequest(overrides: Partial<SessionOpenRequest> = {}): SessionOpenRequest {
+  const capabilities = { tools: true, disabledTools: [], appendSystemPrompt: true, mcpServers: true };
   return {
+    ...{ capabilities },
     agentId: "agent-1",
     workspaceId: "wks_0000000000000001",
     provider: "claude",

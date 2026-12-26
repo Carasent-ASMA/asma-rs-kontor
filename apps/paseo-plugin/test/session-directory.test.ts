@@ -2198,3 +2198,21 @@ it("offers a continuation hint only on an active native error or running provide
     expect(toDirectoryEntry({ ...source, agent: { ...agent, archivedAt: "2026-01-01" } }).providerBlocked).toBeUndefined();
   }
 });
+
+it("never reuses the prior project after a workspace move or a change of project identity", () => {
+  const source = entry("a", { projectName: "Private project", workspaceName: "Private workspace" });
+  const previous = toDirectoryEntry(source);
+  expect(toDirectoryEntry({ agent: source.agent, project: null }, previous).projectName).toBe("Private project");
+  expect(toDirectoryEntry({ agent: { ...source.agent, workspaceId: "other" }, project: null }, previous))
+    .toMatchObject({ projectName: null, projectKey: null, workspaceName: null });
+  expect(toDirectoryEntry({ ...source, project: { ...source.project!, projectKey: "other", projectName: "", workspaceName: "" } }, previous))
+    .toMatchObject({ projectName: null, projectKey: "other", workspaceName: null });
+});
+
+it("retains just the provider signal on an active error and drops it on quiet readback", () => {
+  const source = entry("issue", { status: "error" });
+  const error = toDirectoryEntry({ ...source, agent: { ...source.agent, lastError: "401 private-account" } });
+  expect(error.providerSignal).toBe("auth");
+  expect(JSON.stringify(error)).not.toContain("private-account");
+  expect(toDirectoryEntry(entry("issue"), error).providerSignal).toBeUndefined();
+});
