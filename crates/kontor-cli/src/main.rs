@@ -18,6 +18,7 @@
 //! `--tier admin`, so a careless invocation reads rather than writes.
 
 mod async_run;
+mod cli_env;
 mod commands;
 mod confluence;
 mod fleet;
@@ -61,6 +62,12 @@ fn main() -> std::process::ExitCode {
         return code;
     }
 
+    let matches = commands::build().get_matches();
+    if let Err(problem) = cli_env::load_for_matches(&matches) {
+        output::note(problem);
+        return std::process::ExitCode::from(ExitClass::Local.code());
+    }
+
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -71,7 +78,7 @@ fn main() -> std::process::ExitCode {
             return std::process::ExitCode::from(ExitClass::Unexpected.code());
         }
     };
-    std::process::ExitCode::from(runtime.block_on(run()).code())
+    std::process::ExitCode::from(runtime.block_on(run(matches)).code())
 }
 
 fn help_request() -> Option<std::process::ExitCode> {
@@ -113,9 +120,8 @@ fn run_help(arguments: &[String]) -> std::process::ExitCode {
     std::process::ExitCode::from(u8::try_from(code).unwrap_or(2))
 }
 
-/// Parse, connect, dispatch one tool and print exactly one document.
-async fn run() -> ExitClass {
-    let matches = commands::build().get_matches();
+/// Connect, dispatch one tool and print exactly one document.
+async fn run(matches: clap::ArgMatches) -> ExitClass {
     if let Some((
         group @ ("confluence" | "fleet" | "git" | "jira" | "plan" | "prompt" | "session" | "sync"
         | "worktree" | "workspace" | "acp" | "acpupr"),

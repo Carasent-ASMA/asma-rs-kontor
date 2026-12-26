@@ -60,7 +60,13 @@ pub(crate) fn dispatch_request() -> Option<ExitCode> {
                     return None;
                 }
                 return match find(name) {
-                    Ok(Some(path)) => Some(run(name, &path, &arguments[index + 1..])),
+                    Ok(Some(path)) => {
+                        if let Err(problem) = crate::cli_env::load_for_helper() {
+                            output::note(problem);
+                            return Some(ExitCode::from(ExitClass::Local.code()));
+                        }
+                        Some(run(name, &path, &arguments[index + 1..]))
+                    }
                     Ok(None) => None,
                     Err(problem) => {
                         output::note(problem);
