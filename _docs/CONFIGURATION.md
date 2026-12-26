@@ -2999,10 +2999,18 @@ Each takes `--config-dir PATH` or `KONTOR_CONFIG_DIR`. A registered project
 folder uses that project's machine selection; any other chosen folder is read
 directly for that call and never changes the machine's saved selection. Naming
 the registered project folder explicitly with `--config-dir` still counts as
-the machine's own folder. `show` and `resolve` may take over a pending edit of
-the machine's own folder, as `asma fleet` does today. Only `dispatch --observe`
-and `result` never move the saved selection; a folder chosen for one call never
-does. The watcher job name and optional grant format come from the existing
+the machine's own folder. An unchanged saved snapshot of a registered project is
+also accepted as `--config-dir` or `KONTOR_CONFIG_DIR`: `show`, `resolve`,
+`result`, `dispatch` and `dispatch --observe` use that snapshot without
+refreshing it or moving the saved selection, and `recover` and
+`authorize-recovery` use the owner's watcher with it. Its default host file and
+watcher setting come from the owner's folder; `apply`, `bind`, `defaults` and
+`checkpoint` refuse a snapshot, as do changed, renamed or linked snapshots and
+other folders inside the project state. `show` and `resolve` may take over a
+pending edit of the machine's own folder, as `asma fleet` does today. Only
+`dispatch --observe` and `result` never move the saved selection; a folder
+chosen for one call never does. The watcher job name and optional grant format
+come from the existing
 `direct_delivery.watcher` setting (`label` and optional `schema`) in the
 registered project folder's `orchestration/tooling.yml`; an explicit `--label`
 wins. Without a watcher label dispatch behaves as `--no-supervise`, and

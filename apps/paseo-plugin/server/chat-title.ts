@@ -17,7 +17,8 @@ import type { CreateRecord, createSessionCreateService } from "./session-create"
 
 const JIRA_ISSUE_LABEL = "jira.issue";
 const ADHOC_PREFIX = "LSA • ADHOC • ";
-const SESSION_KEY_TIMEOUT = 60_000;
+// Stay above all inner Paseo calls together; otherwise this outer limit cuts the work in the middle.
+const SESSION_KEY_TIMEOUT = 180_000;
 const SESSION_KEY_MAX_BYTES = 64 * 1024;
 const OFFER_WAIT_DEFAULT_MINUTES = 10;
 const OFFER_DAY_MS = 24 * 60 * 60_000;
@@ -29,7 +30,7 @@ const naming = [
   "For this conversation only, propose_chat_topic renames this chat through Kontor. Never rename the session directly.",
   "Call propose_chat_topic as soon as the topic is clear, before lengthy work, and again whenever the chat's purpose changes. Use 3–6 specific words, no prefix or sensitive details. Improve an operator's initial topic only if shorter, clearer and more informative. Respect a request to keep a name. A verified proposal names the chat immediately.",
   "Search Jira as soon as the topic is clear and before creating a ticket.",
-  "Use set_chat_key (not a shell command) when the person names a ticket or the discussion shows a ticket already exists, and after creating a ticket for this chat's own work. Tell the person which key is set. Jira may resolve the ticket to its epic, so the key that is set can be the ticket's epic. If several tickets fit, ask before setting one. If the ticket is closed, report that instead of using it. If set_chat_key refuses, tell the person the refusal and do not repeat the attempt. A ticket that is only mentioned, related, or for side work does not set this chat's key. One chat keeps one key. Pass correct only when the person says the existing key is wrong and should be replaced.",
+  "Use set_chat_key (not a shell command) when the person names a ticket or the discussion shows a ticket already exists, and after creating a ticket for this chat's own work. Tell the person which key is set. Jira may resolve the ticket to its epic, so the key that is set can be the ticket's epic. If several tickets fit, ask before setting one. If the ticket is closed, report that instead of using it. If set_chat_key refuses, tell the person the refusal and do not repeat the attempt. When the tool says that Paseo or Jira did not answer in time or that the command timed out, continue the work and call it once more after the next step. A ticket that is only mentioned, related, or for side work does not set this chat's key. One chat keeps one key. Pass correct only when the person says the existing key is wrong and should be replaced.",
 ].join("\n");
 const splitting = [
   "Sizes for separate work: tiny work (a question or a few minutes) is done here. Small work (one ticket, one pull request, no plan) goes to a builder and QA on the tickets desk, started with --side-work so this chat keeps its key. Big work (several tickets, a plan or a design decision) gets offer_new_lsa once with a proposed topic, an optional key and a short handoff covering decisions, constraints, open questions and next step; no secrets. If the ticket belongs to an epic, pass the epic's key. If the person told this chat to work on its own, pass now: true so offer_new_lsa opens a new chat at once and the card reports it. Work this chat cannot continue without is done here. Small work that grows becomes big and then gets the card. After offering, keep working. Do not wait for the choice; never start, reassign or archive a session yourself.",

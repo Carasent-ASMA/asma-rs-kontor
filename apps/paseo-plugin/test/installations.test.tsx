@@ -43,17 +43,19 @@ vi.mock("../client/host-monitor/footer", () => ({ HostMonitorFooterItem: () => n
 type View = { id: string; Component: ComponentType<object> };
 type Header = { Component: ComponentType<object> };
 type Command = { id: string; onSelect(context: { openScreen: Kontor["openScreen"] }): void };
-type Kontor = { serverId: string; views: View[]; commands: Command[]; header: Header | null; openScreen: ReturnType<typeof vi.fn>; stop(): void; select(id: string | undefined): void };
-let paseo: Kontor[], redraw: () => void, dom: { window: { document: { getElementById(id: string): { textContent: string; click(): void } | null }; close(): void } }, root: { render(node: ReactNode): void; unmount(): void };
+type Kontor = { serverId: string; views: View[]; commands: Command[]; header: Header | null; openScreen: ReturnType<typeof vi.fn>; selectSidebarView: ReturnType<typeof vi.fn>; stop(): void; select(id: string | undefined): void };
+let paseo: Kontor[], redraw: () => void, sidebarChoice: string | null, sidebarListeners: Set<() => void>, dom: { window: { document: { getElementById(id: string): { textContent: string; click(): void } | null }; close(): void } }, root: { render(node: ReactNode): void; unmount(): void };
 const act = (run: () => unknown) => runtime.React.act(async () => { await run(); });
 /** What Paseo draws under the chosen view id, and from whose Kontor; null is Paseo's own sidebar. */
-const drawn = (id = "kontor-sidebar") => [...paseo].sort((a, b) => a.serverId.localeCompare(b.serverId)).flatMap(({ serverId, views }) => views.filter(view => view.id === id).map(view => ({ serverId, view })))[0] ?? null;
-/** Every frame Paseo could have shown, where an empty one would be its own sidebar flashing up, and whose sessions each Kontor listed. */
+const drawn = (id = sidebarChoice) => [...paseo].sort((a, b) => a.serverId.localeCompare(b.serverId)).flatMap(({ serverId, views }) => views.filter(view => view.id === id).map(view => ({ serverId, view })))[0] ?? null;
+/** Every frame Paseo rendered, where an empty one would be its own sidebar flashing up, and whose sessions each Kontor listed. */
 let frames: string[], listed: string[];
+const chooseSidebar = (id: string) => { sidebarChoice = id; for (const listener of [...sidebarListeners]) listener(); redraw(); };
 function Paseo() {
   const [, set] = runtime.React.useState(0);
-  redraw = () => { frames.push(drawn()?.serverId ?? "none"); set((n: number) => n + 1); };
+  redraw = () => { set((n: number) => n + 1); };
   const shown = drawn(), first = paseo[0], h = runtime.React.createElement;
+  frames.push(shown?.serverId ?? "none");
   return h(runtime.React.Fragment, null, first?.header ? h(first.header.Component, { key: "row", host: { id: first.serverId }, openScreen: first.openScreen }) : null,
     shown ? h(shown.view.Component, { key: shown.serverId, theme: { colors: {} }, layout: { compact: false }, active: { agent: null, workspace: null }, navigation: {}, dismiss() {} }) : null);
 }
@@ -61,10 +63,20 @@ const page = () => dom.window.document.getElementById("root")!.textContent;
 const settle = () => act(() => new Promise(resolve => setTimeout(resolve, 0)));
 
 /** Loads one server's Kontor. `answer` is its reply to "which server are you?"; an old build never joins. */
-async function install(serverId: string, answer: () => Promise<string> = async () => serverId): Promise<Kontor> {
+async function install(serverId: string, answer: () => Promise<string> = async () => serverId, withController = true): Promise<Kontor> {
   vi.resetModules();
   const contribute = (await import("../index.client")).default, { selectSessionServer } = await import("../client/session-server");
-  const kontor: Kontor = { serverId, views: [], commands: [], header: null, openScreen: vi.fn(), stop() {}, select: selectSessionServer };
+  const kontor: Kontor = { serverId, views: [], commands: [], header: null, openScreen: vi.fn(), selectSidebarView: vi.fn(), stop() {}, select: selectSessionServer };
+  const selectSidebarView = vi.fn(async (id: string) => {
+    if (!kontor.views.some(view => view.id === id)) throw new Error(`Sidebar view is not registered: ${id}`);
+    chooseSidebar(id);
+  });
+  kontor.selectSidebarView = selectSidebarView;
+  const sidebarView = {
+    isActive: (id: string) => sidebarChoice === id && kontor.views.some(view => view.id === id),
+    select: selectSidebarView,
+    subscribe: (listener: () => void) => { sidebarListeners.add(listener); return () => { sidebarListeners.delete(listener); }; },
+  };
   const none = () => () => undefined;
   const client = { rpc: answer, openScreen: kontor.openScreen, addScreen: none, addCommandCenterItem: (item: Command) => { kontor.commands.push(item); return () => undefined; }, addSidebarFooterItem: none, addSlashCommand: none,
     addSidebarHeaderItem: (item: Header) => { kontor.header = item; return () => undefined; },
@@ -72,7 +84,7 @@ async function install(serverId: string, answer: () => Promise<string> = async (
       if (kontor.views.some(other => other.id === view.id)) throw new Error(`Duplicate sidebar view: ${view.id}`);
       kontor.views.push(view); redraw();
       return () => { kontor.views = kontor.views.filter(other => other !== view); redraw(); };
-    } };
+    }, ...(withController ? { sidebarView } : {}) };
   await act(() => {
     paseo.push(kontor);
     const cleanup = contribute(client as never);
@@ -83,6 +95,7 @@ async function install(serverId: string, answer: () => Promise<string> = async (
 
 beforeEach(async () => {
   paseo = []; frames = []; listed = []; runtime.started = []; runtime.left = () => undefined; runtime.listed = hostId => { listed.push(`${drawn()?.serverId}:${hostId}`); }; redraw = () => undefined;
+  sidebarChoice = "kontor-sidebar"; sidebarListeners = new Set();
   runtime.hosts = [{ serverId: "srv_a", label: "Mac", status: "online" }, { serverId: "srv_b", label: "Desktop", status: "online" }];
   dom = new runtime.JSDOM("<!doctype html><div id='root'></div>");
   vi.stubGlobal("window", dom.window); vi.stubGlobal("document", dom.window.document); vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -96,13 +109,15 @@ afterEach(async () => {
   dom.window.close(); vi.useRealTimers(); vi.unstubAllGlobals();
 });
 
-it("lets each chosen server's own Kontor draw the sidebar, every view id together, without a gap", async () => {
+it("lets each chosen server's own Kontor draw the sidebar under one view id, without a gap", async () => {
   const a = await install("srv_a"), b = await install("srv_b");
   await settle();
   expect([drawn()?.serverId, page()]).toEqual(["srv_a", expect.stringContaining("sessions of srv_a")]);
   frames = [];
   await act(() => a.select("srv_b"));
-  expect([drawn()?.serverId, drawn("kontor-servers")?.serverId, drawn("kontor")?.serverId, page()]).toEqual(["srv_b", "srv_b", "srv_b", expect.stringContaining("sessions of srv_b")]);
+  expect([drawn()?.serverId, drawn("kontor-servers")?.serverId, drawn("kontor")?.serverId, page()]).toEqual(["srv_b", undefined, undefined, expect.stringContaining("sessions of srv_b")]);
+  expect(a.views).toEqual([]);
+  expect(b.views.map(view => view.id)).toEqual(["kontor-sidebar"]);
   // The tile opens the shown server's own Kontor, and so does Paseo's Kontor row, which still comes from the first one.
   for (const id of ["tile", "row"]) await act(() => dom.window.document.getElementById(id)!.click());
   expect(b.openScreen.mock.calls.map(([input]) => input.params)).toEqual([expect.objectContaining({ handoffHost: "srv_b" }), expect.objectContaining({ tab: "Overview" })]);
@@ -111,7 +126,7 @@ it("lets each chosen server's own Kontor draw the sidebar, every view id togethe
   expect(b.openScreen).toHaveBeenCalledTimes(4);
   expect(a.openScreen).not.toHaveBeenCalled();
   await act(() => b.select("srv_a"));
-  expect([drawn()?.serverId, drawn("kontor-servers")?.serverId, drawn("kontor")?.serverId, page()]).toEqual(["srv_a", "srv_a", "srv_a", expect.stringContaining("sessions of srv_a")]);
+  expect([drawn()?.serverId, drawn("kontor-servers")?.serverId, drawn("kontor")?.serverId, page()]).toEqual(["srv_a", undefined, undefined, expect.stringContaining("sessions of srv_a")]);
   expect(frames).not.toContain("none");
   // Neither ever lists the other's sessions on the way, which would ask its own server about them.
   expect([...new Set(listed)].sort()).toEqual(["srv_a:srv_a", "srv_b:srv_b"]);
@@ -182,18 +197,81 @@ it("gives the sidebar back when the shown server's Kontor stops, and takes it ov
 });
 
 it("is never displaced by an older Kontor that keeps its view and sorts first", async () => {
-  const older = { serverId: "srv_0", commands: [], header: null, openScreen: vi.fn(), stop() { paseo = paseo.filter(other => other !== older); }, select() {},
+  const older = { serverId: "srv_0", commands: [], header: null, openScreen: vi.fn(), selectSidebarView: vi.fn(), stop() { paseo = paseo.filter(other => other !== older); }, select() {},
     views: ["kontor-servers", "kontor"].map(id => ({ id, Component: () => runtime.React.createElement("p", null, "drawn by the older build") })) };
   paseo.push(older);
   await install("srv_a"); const b = await install("srv_b");
   await settle();
-  // The saved choice of the older id moves to the new one, which only installations that step aside offer.
   expect([drawn("kontor-servers")?.serverId, drawn()?.serverId, page()]).toEqual(["srv_0", "srv_a", expect.stringContaining("sessions of srv_a")]);
+  // The saved choice of an older id moves to the new one, while the older build keeps its own view.
+  await act(() => chooseSidebar("kontor-servers"));
+  await settle();
+  expect([sidebarChoice, drawn("kontor-servers")?.serverId, drawn()?.serverId]).toEqual(["kontor-sidebar", "srv_0", "srv_a"]);
   await act(() => b.select("srv_b"));
   expect(page()).toContain("sessions of srv_b");
   // A server whose build is older has no Kontor to hand over to, so its sessions stay listed.
   await act(() => b.select("srv_0"));
   expect([drawn()?.serverId, page()]).toEqual(["srv_b", expect.stringContaining("sessions of srv_0")]);
+});
+
+it("offers nothing and moves nothing once it has stepped aside for another server", async () => {
+  const a = await install("srv_a"), b = await install("srv_b");
+  await settle();
+  await act(() => a.select("srv_b"));
+  await settle();
+  expect([a.views, b.views.map(view => view.id)]).toEqual([[], ["kontor-sidebar"]]);
+  await act(() => chooseSidebar("kontor"));
+  await settle();
+  expect([sidebarChoice, a.views, a.selectSidebarView.mock.calls.length, b.selectSidebarView.mock.calls.length, b.views.map(view => view.id)])
+    .toEqual(["kontor-sidebar", [], 0, 1, ["kontor-sidebar"]]);
+});
+
+it("moves a saved older sidebar choice on start and reload without a gap", async () => {
+  sidebarChoice = "kontor";
+  frames = [];
+  const a = await install("srv_a");
+  await settle();
+  expect([sidebarChoice, a.views.map(view => view.id), drawn()?.serverId, page()])
+    .toEqual(["kontor-sidebar", ["kontor-sidebar"], "srv_a", expect.stringContaining("sessions of srv_a")]);
+  expect(frames).not.toContain("none");
+  await act(() => a.stop());
+  sidebarChoice = "kontor-servers";
+  frames = [];
+  const reloaded = await install("srv_a");
+  await settle();
+  expect([sidebarChoice, reloaded.views.map(view => view.id), drawn()?.serverId])
+    .toEqual(["kontor-sidebar", ["kontor-sidebar"], "srv_a"]);
+  expect(frames).not.toContain("none");
+});
+
+it("keeps Kontor under the old choice when storing fails, and still hands over and removes the plugin", async () => {
+  const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+  const a = await install("srv_a"), b = await install("srv_b");
+  await settle();
+  a.selectSidebarView.mockImplementation(async () => { await Promise.resolve(); chooseSidebar("kontor"); throw new Error("refused"); });
+  await act(() => chooseSidebar("kontor"));
+  await settle();
+  expect([sidebarChoice, error.mock.calls.length, a.selectSidebarView.mock.calls.length]).toEqual(["kontor", 1, 1]);
+  expect([drawn()?.serverId, a.views.some(view => view.id === "kontor")]).toEqual(["srv_a", true]);
+  // The installation already stepped aside stays out of it.
+  expect([b.views, b.selectSidebarView.mock.calls.length]).toEqual([[], 0]);
+  await act(() => a.select("srv_b"));
+  await settle();
+  expect([drawn()?.serverId, a.views, b.views.map(view => view.id), page()])
+    .toEqual(["srv_b", [], ["kontor-sidebar"], expect.stringContaining("sessions of srv_b")]);
+  expect(error).toHaveBeenCalledTimes(1);
+  await act(() => a.stop());
+  expect([sidebarListeners.size, drawn()?.serverId]).toEqual([1, "srv_b"]);
+  vi.restoreAllMocks();
+});
+
+it("keeps offering all three views to hand over on an older Paseo without a sidebar view controller", async () => {
+  const a = await install("srv_a", undefined, false), b = await install("srv_b", undefined, false);
+  await settle();
+  expect(a.views.map(view => view.id)).toEqual(["kontor-sidebar", "kontor-servers", "kontor"]);
+  await act(() => a.select("srv_b"));
+  expect([drawn()?.serverId, drawn("kontor-servers")?.serverId, drawn("kontor")?.serverId])
+    .toEqual(["srv_b", "srv_b", "srv_b"]);
 });
 
 it("keeps listing from the first installation while a server has no Kontor or an older one that never joins", async () => {

@@ -50,7 +50,8 @@ _CHECKOUT_TIMEOUT = (
     "The Git check took too long; the checkout was not judged; "
     "running the same command again is safe"
 )
-_SESSION_KEY_TIMEOUT = 60
+# Stay above all inner Paseo calls together; otherwise this outer limit cuts the work in the middle.
+_SESSION_KEY_TIMEOUT = 180
 _ENROLLMENT_FAILED = (
     "Cannot enroll this seat for recovery: supervision could not be set up for this "
     "seat, no work was sent, and running the same command again continues with the "
