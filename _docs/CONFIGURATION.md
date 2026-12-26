@@ -3207,7 +3207,7 @@ changes, settings or first usable model apart.
 
 `kontor-fleet edit` prints one JSON policy view from the folder named by
 `--config-dir` or `KONTOR_CONFIG_DIR`, or the registered folder. A saved
-snapshot folder named there is refused and nothing is written.
+snapshot folder named there is refused and nothing is written. The view has
 `revision` (SHA-256 of its `fleet.yml`), `active` (whether the running service
 holds exactly that file), `folder`, `models` (`alias`, `id`, `vendor`,
 `efforts`, `free`, and `usable: false` when the model's domain is declared
