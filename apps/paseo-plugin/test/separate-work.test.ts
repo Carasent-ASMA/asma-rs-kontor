@@ -49,11 +49,11 @@ function outcome(patch: Record<string, unknown>): Outcome {
     agentId: "lead-1", workspaceId: "w1", message: "Created and verified.", differences: [], persona: "supported",
     checkedAt: new Date(Date.now()).toISOString(), ...patch } as Outcome;
 }
-function page(agentId: string, agent: Record<string, unknown>, entries: EntrySeed[], limit = 200) {
+function page(agentId: string, agent: Record<string, unknown>, entries: EntrySeed[], limit = 200, activeSegmentStartSeq = 0) {
   const rows = entries.map((entry, i) => ({ ...entry, provider: entry.provider ?? agent.provider, seqStart: i + 1, seqEnd: i + 1,
     sourceSeqRanges: [{ startSeq: i + 1, endSeq: i + 1 }], collapsed: [] }));
   return { agentId, agent: structuredClone(agent), projection: "canonical", epoch: "epoch", direction: "tail",
-    endCursor: { epoch: "epoch", seq: rows.length }, activeSegmentStartSeq: 0, retirements: [],
+    endCursor: { epoch: "epoch", seq: rows.length }, activeSegmentStartSeq, retirements: [],
     window: { minSeq: 1, maxSeq: rows.length, nextSeq: rows.length + 1 }, entries: rows.slice(-limit),
     hasOlder: rows.length > limit, hasNewer: false, gap: false, reset: false, staleCursor: false, error: null };
 }
@@ -73,6 +73,7 @@ async function fixture(options: { waitMinutes?: number; existingRoot?: string; l
     labels: { role: "LSA", ...(options.labels ?? {}) },
   };
   const sourceEntries: EntrySeed[] = [user("Plan the release and review stale PRs", 2000, "turn-1")];
+  let activeSegmentStartSeq = 0;
   const agents = new Map<string, Record<string, any>>([[SOURCE, source]]);
   const timelines = new Map<string, EntrySeed[]>([[SOURCE, sourceEntries]]);
   const workspaces = new Map<string, { id: string; title: string; name: string; archivedAt: null; archivingAt: null; workspaceDirectory: string; projectId: string }>();
@@ -110,7 +111,7 @@ async function fixture(options: { waitMinutes?: number; existingRoot?: string; l
     timeline: {
       refetch: vi.fn(async (options: { limit?: number } = {}) => {
         const agent = agents.get(id); if (!agent) throw new Error("missing agent");
-        return page(id, agent, timelines.get(id) ?? [], options.limit);
+        return page(id, agent, timelines.get(id) ?? [], options.limit, activeSegmentStartSeq);
       }),
       append: vi.fn(async (item: any) => { appended.push(item); }),
     },
@@ -227,6 +228,7 @@ async function fixture(options: { waitMinutes?: number; existingRoot?: string; l
     stored: async (offerData: { id: string }) => JSON.parse(await readFile(join(root, "topics", offerData.id), "utf8")),
     result: async (offerData: { id: string }) => JSON.parse(await readFile(join(root, "topics", offerData.id + ".result"), "utf8")),
     setSettings: (minutes: number) => { settings = { status: "ready" as const, values: topicOfferSettingsSchema.parse({ waitMinutes: minutes }) }; },
+    setMarker: (mark: number) => { activeSegmentStartSeq = mark; },
     createNext: (fn: (input: Record<string, unknown>, handoff: string) => Promise<Record<string, unknown>> | Record<string, unknown>) => createsBehaviour.push(fn),
     onCheck: (fn: (record: { request: Record<string, unknown>; outcome: Outcome | null }) => Promise<Outcome> | Outcome) => { checkBehaviour = fn; },
     onKey: (fn: (id: string, key: string) => Promise<{ stdout: string }>) => { keyBehaviour = fn; },
@@ -280,6 +282,31 @@ describe("separate work offers", () => {
     expect(card.data.dueAt).toBe(dueAt);
     expect(await f.rpc(card.data, "read")).toEqual({ state: "offered", dueAt });
   }
+
+  async function noCard(f: Awaited<ReturnType<typeof fixture>>) {
+    expect(f.value().appended.filter((item: any) => item.kind === topicKind)).toEqual([]);
+    expect(await readdir(join(f.root, "topics")).catch(() => [])).toEqual([]);
+  }
+
+  it.each([
+    ["a user message of another turn arrives after the turn ends", (f: Awaited<ReturnType<typeof fixture>>) => {
+      f.source.activeTurn = null;
+      f.sourceEntries.push(user("Late message", 0, "turn-2"));
+    }, "completed"],
+    ["the last row has another provider", (f: Awaited<ReturnType<typeof fixture>>) => {
+      f.sourceEntries.push({ timestamp: iso(Date.now()), turnId: "turn-1", provider: "codex",
+        item: { type: "assistant_message", text: "other provider" } as AgentTimelineItem });
+    }, "completed"],
+    ["the timeline marker changes", (f: Awaited<ReturnType<typeof fixture>>) => { f.setMarker(1); }, "completed"],
+    ["the turn is stopped", () => {}, "stopped"],
+    ["the turn fails", () => {}, "failed"],
+  ])("withholds the card when %s", async (_, prepare, kind) => {
+    const f = await fixture();
+    expect((await f.propose()).text).toContain("Proposal received");
+    prepare(f);
+    await f.complete("turn-1", kind);
+    await noCard(f);
+  });
 
   it("offers a card when the turn starts with a <paseo-message>", async () => {
     const f = await fixture();
