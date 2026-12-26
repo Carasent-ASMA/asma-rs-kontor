@@ -9,6 +9,12 @@ The entry imports `../paseo-plugin/index.client.tsx` directly. There is no copie
 plugin client. [Source-sync audit](SOURCE-SYNC.md) pins the source and records
 the reference delta, retained files and remaining boundaries.
 
+## Separate-work card preview
+
+Use `?scenario=separate-work` for a synthetic LSA lead chat carrying the real
+`client/topic-offer.tsx` card and the real Separate-work time setting; the state
+buttons change page memory only and reach no Paseo host. Run `pnpm --filter @carasent/kontor-paseo-plugin-prototype dev` and open `http://127.0.0.1:58141/?embed=1&scenario=separate-work`.
+
 ## AI capacity preview
 
 Use `?scenario=integrated-review` for synthetic host-wide reports in Overview
@@ -45,7 +51,8 @@ draws the real plugin Fleet layout: full model names and aligned step widths on
 wide screens, short chips on phones, role step editing, model replacement and
 review before apply. The Kontor answers are simulated in page memory and never
 write files. Append `&fleet=not-active`, `&fleet=refuse`, `&fleet=timeout`,
-`&fleet=room-unknown` or `&fleet=slow` to exercise those states.
+`&fleet=room-unknown`, `&fleet=slow` or `&fleet=other-files` (two other
+changes, one long, and a service restart) to exercise those states.
 
 The real card **When a vendor is used up** below the room line shows the host
 `limit-switch` setting. Its first line is **Your own chats, not Kontor's

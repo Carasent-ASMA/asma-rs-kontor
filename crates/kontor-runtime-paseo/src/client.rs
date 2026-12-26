@@ -281,6 +281,14 @@ pub struct ReviewCreate<'a> {
     pub prompt: &'a str,
 }
 
+/// Whether review sessions on this provider can be limited to reading files.
+///
+/// This asks [`review_containment`], so there is only one list of providers.
+#[must_use]
+pub fn review_containment_supported(provider: &str) -> bool {
+    review_containment(provider).is_ok()
+}
+
 /// The mode and provider options that leave a review session nothing but
 /// reading files in its own folder.
 ///
@@ -4359,5 +4367,12 @@ mod tests {
                 .parse::<crate::wire::PaseoCliAgentStarted>("x")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn review_containment_supported_answers_claude_opencode_and_codex() {
+        assert!(review_containment_supported("claude"));
+        assert!(review_containment_supported("opencode"));
+        assert!(!review_containment_supported("codex"));
     }
 }

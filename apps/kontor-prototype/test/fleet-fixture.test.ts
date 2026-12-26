@@ -119,4 +119,29 @@ describe("Fleet page fixture", () => {
     }
     expect(new Set(checkChanges.map((change) => JSON.stringify([change.before, change.after]))).size).toBe(1);
   });
+
+  it("shows other files and a restart in the other-files state", async () => {
+    const { fleetRpc } = await fixture("other-files");
+    const view = await fleetRpc("fleet.read", {}) as FleetView;
+    const draft = draftOf(view);
+    const check = await fleetRpc("fleet.check", { revision: view.revision, draft }) as {
+      approval: string | null; restart: boolean; changes: unknown[]; other: string[];
+    };
+    expect(check.approval).toBeTruthy();
+    expect(check.changes).toEqual([]);
+    expect(check.restart).toBe(true);
+    expect(check.other).toHaveLength(2);
+    expect(check.other[0]).toBe("project.owner: added, not set becomes platform");
+    expect(check.other[1]!.length).toBeGreaterThan(120);
+    await expect(fleetRpc("fleet.apply", { approval: check.approval })).resolves.toEqual({ state: "running" });
+    await new Promise((resolve) => setTimeout(resolve, 1300));
+    await expect(fleetRpc("fleet.apply", { approval: check.approval })).resolves.toEqual({
+      state: "applied", message: "Applied to other settings. New work uses it, and the file is saved.",
+    });
+    const normal = await fixture("");
+    const base = await normal.fleetRpc("fleet.read", {}) as FleetView;
+    const plain = await normal.fleetRpc("fleet.check", { revision: base.revision, draft: draftOf(base) }) as { other: string[]; restart: boolean };
+    expect(plain.other).toEqual([]);
+    expect(plain.restart).toBe(false);
+  });
 });

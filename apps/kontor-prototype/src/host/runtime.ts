@@ -7,6 +7,9 @@ import type { PaseoApi } from "@getpaseo/client";
 import { DEFAULT_ORGANIZATION_SETTINGS, organizationSettingsSchema, type OrganizationSettings } from "../../../paseo-plugin/shared/organization";
 import { DEFAULT_KEYBOARD_SETTINGS, keyboardSettingsSchema, type KeyboardSettings } from "../../../paseo-plugin/shared/keyboard";
 import { DEFAULT_HOST_MONITOR_SETTINGS, hostMonitorSettingsSchema, type HostMonitorSettings } from "../../../paseo-plugin/shared/host-monitor-settings";
+import { topicOfferSettingsSchema, type TopicOfferSettings } from "../../../paseo-plugin/shared/session-create";
+import { separateWorkSessions } from "../fixtures/separate-work";
+import { separateWorkRpc } from "./separate-work";
 import { limitSwitchSettingsSchema, type LimitSwitchSettings } from "../../../paseo-plugin/shared/limit-switch";
 import { baseSessions, deskSessions, DESK_PROJECTS, DESK_WORKSPACES, longSessions, roleSessions, scrollSessions, timeSessions, WORKSPACES, type FixtureSession } from "../fixtures/sessions";
 import { modelUsageSessions } from "../fixtures/model-usage";
@@ -71,7 +74,7 @@ if (scenario.inventory === "captured") {
 }
 const inventory = { none: () => [], large: scrollSessions, long: longSessions, roles: roleSessions, times: timeSessions, base: baseSessions, usage: modelUsageSessions, desks: deskSessions, lifecycle: lifecycleSessions, integration: integrationSessions, recovery: recoverySessions,
   limit: (): FixtureSession[] => limitChatState ? [limitChatSession(limitChatState)] : [],
-  captured: (): FixtureSession[] => captured?.sessions ?? [] }[scenario.inventory];
+  captured: (): FixtureSession[] => captured?.sessions ?? [], "separate-work": separateWorkSessions }[scenario.inventory];
 for (const value of inventory()) sessions.set(value.agent.id, value);
 
 type Observer = { snapshot?: (value: unknown) => void; update?: (message: unknown) => void; error?: (error: unknown) => void };
@@ -287,6 +290,7 @@ export async function invokeRpc(method: string, input: unknown): Promise<unknown
   if (method === "sessions.usage-totals" && params.get("usage") === "pending") return new Promise(() => {});
   if (NAVIGATOR_RPCS.has(method)) return navigator.invoke(method, input);
   if (method.startsWith("sessions.takeover-")) return takeover.invoke(method, input);
+  if (method === "sessions.topic-choice" && scenario.id === "separate-work") return separateWorkRpc(method, input);
   if (method.startsWith("sessions.")) return lifecycleRpc(method, input);
   if (method.startsWith("fleet.")) return fleetRpc(method, input);
   if (method === "limit-switch.ask" || method === "limit-switch.back") return limitSwitchFixtureRpc(method, input);
@@ -378,6 +382,30 @@ export async function saveKeyboard(values: unknown, revision: string): Promise<b
   keyboardValues = parsed.data; keyboardRevision += 1; keyboardSaving = false;
   logHostEvent("keyboard.save", `rev-${keyboardRevision} · backShortcut ${parsed.data.backShortcut}`);
   for (const listener of keyboardListeners) listener();
+  return true;
+}
+
+// The separate-work wait setting is a host document like the one in Kontor Settings; it stays in page memory.
+let topicOfferValues: TopicOfferSettings = topicOfferSettingsSchema.parse({ ...(scenario.topicOffer ?? {}) });
+let topicOfferRevision = 1;
+let topicOfferSaving = false;
+const topicOfferListeners = new Set<SettingsListener>();
+export function topicOfferSnapshot() {
+  return { values: topicOfferValues, revision: `rev-${topicOfferRevision}`, saving: topicOfferSaving };
+}
+export function subscribeTopicOffer(listener: SettingsListener): () => void {
+  topicOfferListeners.add(listener);
+  return () => topicOfferListeners.delete(listener);
+}
+export async function saveTopicOffer(values: unknown, revision: string): Promise<boolean> {
+  if (revision !== `rev-${topicOfferRevision}`) return false;
+  const parsed = topicOfferSettingsSchema.safeParse(values);
+  if (!parsed.success) return false;
+  topicOfferSaving = true; for (const listener of topicOfferListeners) listener();
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  topicOfferValues = parsed.data; topicOfferRevision += 1; topicOfferSaving = false;
+  logHostEvent("topic-offer.save", `rev-${topicOfferRevision} · waitMinutes ${parsed.data.waitMinutes}`);
+  for (const listener of topicOfferListeners) listener();
   return true;
 }
 

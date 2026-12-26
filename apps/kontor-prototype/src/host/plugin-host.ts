@@ -1,5 +1,5 @@
 import type { ComponentType } from "react";
-import type { PluginButton, PluginTimelineRendererContribution } from "paseo-sdk/client";
+import type { PluginButton } from "paseo-sdk/client";
 import { callPluginRpc } from "paseo-sdk/host";
 import contribute from "../../../paseo-plugin/index.client";
 import { logHostEvent } from "./event-log";
@@ -13,6 +13,7 @@ import { fakePaseo, HOST_ID, invokeOtherRpc, invokeRpc, otherKontor, otherServer
  */
 type Screen = { id: string; title: unknown; Component: ComponentType<any> };
 type SidebarItem = { id: string; title: string; Component: ComponentType<any> };
+type TimelineRenderer = { kind: string; version: number; schema: { parse(input: unknown): unknown }; Component: ComponentType<any> };
 export type Pill = { id: string; workspaceId: string; agentId: string; button: PluginButton };
 export type HostRoute =
   | { kind: "screen"; screenId: string; params: Record<string, string>; hostId?: string }
@@ -20,16 +21,19 @@ export type HostRoute =
   | { kind: "workspace"; workspaceId: string };
 
 const screens = new Map<string, Screen>();
+const timelineRenderers = new Map<string, TimelineRenderer>();
 const sidebar: SidebarItem[] = [];
 let sidebarViews: Array<SidebarItem & { serverId: string }> = [];
 const pills = new Map<string, Pill>();
-const timelineRenderers = new Map<string, PluginTimelineRendererContribution>();
 const listeners = new Set<() => void>();
 let version = 0;
 function changed() { version += 1; for (const listener of listeners) listener(); }
 export function subscribeRegistry(listener: () => void) { listeners.add(listener); return () => listeners.delete(listener); }
 export function registryVersion() { return version; }
 export function contributedScreen(id: string, serverId = HOST_ID) { return screens.get(`${serverId}/${id}`); }
+export function contributedTimelineRenderer(kind: string, version: number, serverId = HOST_ID) {
+  return timelineRenderers.get(`${serverId}/${kind}:${version}`);
+}
 export function contributedSidebar(): readonly SidebarItem[] { return sidebar; }
 /** Paseo's sidebar view, chosen by id in the app's settings: of several installations offering it, the first by server draws it. */
 export function contributedSidebarView() {
@@ -38,11 +42,6 @@ export function contributedSidebarView() {
 export function pillsFor(agentId: string): Pill[] {
   return [...pills.values()].filter((pill) => pill.agentId === agentId && pill.button.visible !== false);
 }
-/** The plugin timeline renderer registered for one item kind on a server. */
-export function contributedTimelineRenderer(kind: string, serverId = HOST_ID): PluginTimelineRendererContribution | undefined {
-  return timelineRenderers.get(`${serverId}\u0000${kind}`);
-}
-
 let openScreenHandler: (route: HostRoute) => void = () => undefined;
 export function setOpenScreenHandler(handler: (route: HostRoute) => void) { openScreenHandler = handler; }
 
@@ -73,10 +72,9 @@ const createClient = (serverId: string) => { const main = serverId === HOST_ID, 
   addAttachmentSource: () => cleanup,
   addTheme: () => cleanup,
   addTimelineTransformer: () => cleanup,
-  addTimelineRenderer(contribution: PluginTimelineRendererContribution) {
-    const key = `${serverId}\u0000${contribution.kind}`;
-    timelineRenderers.set(key, contribution);
-    changed();
+  addTimelineRenderer(contribution: TimelineRenderer) {
+    const key = `${serverId}/${contribution.kind}:${contribution.version}`;
+    timelineRenderers.set(key, contribution); changed();
     return () => { if (timelineRenderers.get(key) === contribution) { timelineRenderers.delete(key); changed(); } };
   },
   addSurface: () => cleanup,

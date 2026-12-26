@@ -16,6 +16,7 @@ import { fakePaseo, fixtureSessions, fixtureTimeline, otherServer, remotePaseo, 
 import { InstallationServer, useHosts } from "./sdk-client";
 import { Icon, ToastLayer } from "./sdk-react-native";
 import { PluginPopover, SHEET_BELOW_WIDTH } from "./plugin-popover";
+import { SeparateWorkDemo } from "./separate-work-demo";
 import { shellColors, themeName } from "./theme";
 import { WORKSPACES } from "../fixtures/sessions";
 import { PLAN_99101, PLAN_99102 } from "../fixtures/sources";
@@ -65,6 +66,7 @@ export function HostShell() {
     const sessions = KONTOR_SIDEBAR ? fixtureSessions().filter((value) => !value.agent.archivedAt) : [];
     const first = sessions.find((value) => value.agent.status === "running") ?? sessions[0];
     const start: HostRoute = scenario.start?.chat ? { kind: "agent", agentId: LIMIT_CHAT_AGENT_ID }
+      : scenario.start?.agentId ? { kind: "agent", agentId: scenario.start.agentId }
       : first ? { kind: "agent", agentId: first.agent.id } : { kind: "screen", screenId: "sessions", params: scenario.start?.sheet ? { sheet: scenario.start.sheet } : scenario.start?.tab && scenario.start.tab !== "Sessions" ? { tab: scenario.start.tab } : {} };
     return [start];
   });
@@ -238,21 +240,22 @@ function AgentShim({ agentId, hostProps, onOpenWorkspace }: { agentId: string; h
     <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>Labels {Object.entries(agent.labels).map(([key, value]) => `${key}=${value}`).join(", ") || "none"}</Text>
     {agent.workspaceId ? <Pressable accessibilityRole="button" onPress={() => onOpenWorkspace(agent.workspaceId!)} style={{ alignSelf: "flex-start", minHeight: 44, justifyContent: "center" }}><Text style={{ color: colors.foreground, textDecorationLine: "underline" }}>Open workspace</Text></Pressable> : null}
     <View testID="host-chat" style={{ marginTop: 12, padding: 12, borderRadius: 8, borderWidth: 1, borderStyle: "dashed", borderColor: colors.border, gap: 8 }}>
-      {fixtureTimeline(agentId).length ? fixtureTimeline(agentId).map((entry) => {
-        if (entry.type === "plugin") {
-          const renderer = contributedTimelineRenderer(entry.kind, HOST_ID);
-          if (!renderer) return <Text key={entry.id} style={{ color: colors.foregroundMuted, fontSize: 12 }}>Plugin item {entry.kind}</Text>;
-          const Renderer = renderer.Component as unknown as ComponentType<Record<string, unknown>>;
-          return <Renderer key={entry.id} {...hostProps} agentId={agentId}
-            item={{ type: "plugin", kind: entry.kind, version: entry.version, data: entry.data }} timestamp={new Date(entry.timestamp)} />;
-        }
-        if (entry.type === "provider_switch") return <Text key={entry.id} style={{ color: colors.foregroundMuted, fontSize: 12 }}>
-          Provider switch: {entry.fromProvider} → {entry.toProvider}
-        </Text>;
-        return <View key={entry.id} style={{ alignSelf: entry.type === "user_message" ? "flex-end" : "flex-start", maxWidth: "85%", padding: 8, borderRadius: 8, backgroundColor: colors.surface1 }}>
-          <Text selectable style={{ color: colors.foreground, fontSize: 13 }}>{entry.text}</Text>
-        </View>;
-      }) : <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>Fixture chat: in Paseo the conversation shows here. Nothing is loaded or sent in the prototype.</Text>}
+      {scenario.id === "separate-work" ? <SeparateWorkDemo agentId={agentId} hostProps={hostProps} />
+        : fixtureTimeline(agentId).length ? fixtureTimeline(agentId).map((entry) => {
+          if (entry.type === "plugin") {
+            const renderer = contributedTimelineRenderer(entry.kind, entry.version, HOST_ID);
+            if (!renderer) return <Text key={entry.id} style={{ color: colors.foregroundMuted, fontSize: 12 }}>Plugin item {entry.kind}</Text>;
+            const Renderer = renderer.Component as unknown as ComponentType<Record<string, unknown>>;
+            return <Renderer key={entry.id} {...hostProps} agentId={agentId}
+              item={{ type: "plugin", kind: entry.kind, version: entry.version, data: entry.data }} timestamp={new Date(entry.timestamp)} />;
+          }
+          if (entry.type === "provider_switch") return <Text key={entry.id} style={{ color: colors.foregroundMuted, fontSize: 12 }}>
+            Provider switch: {entry.fromProvider} → {entry.toProvider}
+          </Text>;
+          return <View key={entry.id} style={{ alignSelf: entry.type === "user_message" ? "flex-end" : "flex-start", maxWidth: "85%", padding: 8, borderRadius: 8, backgroundColor: colors.surface1 }}>
+            <Text selectable style={{ color: colors.foreground, fontSize: 13 }}>{entry.text}</Text>
+          </View>;
+        }) : <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>Fixture chat: in Paseo the conversation shows here. Nothing is loaded or sent in the prototype.</Text>}
     </View>
   </ScrollView>
     <View testID="host-composer" style={{ gap: 6, padding: 8, borderTopWidth: 1, borderColor: colors.border, backgroundColor: colors.surface1 }}>
