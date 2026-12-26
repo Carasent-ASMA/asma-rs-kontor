@@ -9,8 +9,8 @@
 //!
 //! Hand-written command groups live beside the generated commands in the same
 //! clap tree when a human-facing command has no tool, route, realm or credential.
-//! `git`, `jira`, `session`, `worktree` and `fleet` are declared and dispatched
-//! locally without a second command or completion list.
+//! `git`, `jira`, `plan`, `session`, `worktree` and `fleet` are declared and
+//! dispatched locally without a second command or completion list.
 //!
 //! The process holds exactly one credential tier, defaulting to `observer`: a
 //! command that mutates has to be asked for with `--tier operator` or
@@ -62,8 +62,10 @@ fn main() -> std::process::ExitCode {
 /// Parse, connect, dispatch one tool and print exactly one document.
 async fn run() -> ExitClass {
     let matches = commands::build().get_matches();
-    if let Some((group @ ("fleet" | "git" | "jira" | "session" | "worktree"), group_matches)) =
-        matches.subcommand()
+    if let Some((
+        group @ ("fleet" | "git" | "jira" | "plan" | "session" | "worktree"),
+        group_matches,
+    )) = matches.subcommand()
     {
         if matches.get_one::<String>("base_url").is_some() {
             output::note("a local command calls no daemon, so it takes no --base-url");
@@ -76,11 +78,16 @@ async fn run() -> ExitClass {
                 );
                 ExitClass::Local
             }
+            "plan" if matches.get_one::<String>("state_root").is_some() => {
+                output::note("plan is a local command, so it takes no --state-root");
+                ExitClass::Local
+            }
             "session" if matches.get_one::<String>("state_root").is_some() => {
                 output::note("session is a local command, so it takes no --state-root");
                 ExitClass::Local
             }
             "fleet" => fleet::run(group_matches),
+            "plan" => fleet::run_plan(group_matches),
             "jira" => jira::run(group_matches),
             "session" => session::run(group_matches),
             "worktree" => git::run_worktree(group_matches),

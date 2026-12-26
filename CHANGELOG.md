@@ -85,6 +85,17 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `--no-supervise`.
 - `project.cli.operations` may name `fleet` to hand `show`, `resolve`,
   `dispatch`, `result`, `recover` and `authorize-recovery` to `kontor fleet`.
+- `kontor plan validate`, `sync`, `render`, `export` and `check-changes`
+  hand over to the workflow pack's `kontor-fleet` program, which runs the
+  shared `plan_graph.py` validator moved into
+  `workflow/skills/epic-orchestration/scripts/kontor_fleet/`. The project key
+  is `project.tracker.project_key` of the selected config folder; an explicit
+  `--project-key` wins. Only that key is read, so a missing fleet, an
+  unfinished snapshot or a stopped service does not hinder a plan check. The
+  standalone validator runs with `--project-key KEY` before its command, in
+  any folder, using only the Python standard library. `project.cli.operations`
+  may name `plan` to hand `validate`, `sync`, `render` and `export` to
+  `kontor plan`. An older `kontor` has no `plan` command.
 - `kontor jira create`, `kontor jira describe` and `kontor jira assign` are
   local Jira write commands with no daemon, credential file or MCP tool. Their
   closed Markdown-to-ADF converter lives in `kontor-jira` and accepts headings,
@@ -301,6 +312,8 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- The fleet program reads each settings text once per command instead of up to
+  50 times (ASMA-9802).
 - Kontor's worker continuation accepts ZeroSub 1.46.0 and every later 1.x
   release. Before, it accepted only 1.46.0 (ASMA-9780).
 - Kontor's smallest text is 12 px, always on a 16 px line. Every button, select

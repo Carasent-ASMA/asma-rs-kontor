@@ -6,6 +6,7 @@ catalog evidence only. No launch, permission, quota or spend grant is inferred.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -13,6 +14,7 @@ import re
 import subprocess
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from pathlib import Path, PureWindowsPath
 from typing import cast
 
@@ -135,6 +137,16 @@ class _UniqueKeyLoader(yaml.SafeLoader):
         return super().construct_mapping(node, deep=deep)
 
 
+@lru_cache(maxsize=32)
+def _parsed(data: bytes) -> object:
+    return yaml.load(data, Loader=_UniqueKeyLoader)
+
+
+def load_settings(data: bytes) -> object:
+    """Read YAML once per exact text; one command asks for the same files often."""
+    return copy.deepcopy(_parsed(data))
+
+
 def _reference(root: Path, value: object) -> Path:
     """Resolve existing YAML files relative to the explicitly selected folder."""
     if not isinstance(value, str) or not value.strip():
@@ -158,7 +170,7 @@ def _sources(config_dir: Path, host_file: Path) -> tuple[Path, bytes, bytes, byt
     """Re-read the project selector and both documents for every proposal."""
     root = config_dir.resolve(strict=True)
     entry = _reference(root, "orchestration/orchestration.yml").read_bytes()
-    selector = _mapping(yaml.load(entry, Loader=_UniqueKeyLoader))
+    selector = _mapping(load_settings(entry))
     project = _mapping(selector.get("project"))
     reference = selector.get("fleet")
     if selector.get("schema_version") != 1 or project.get("fleet") != reference:
@@ -271,7 +283,7 @@ def _health(evidence: _Evidence) -> Document:
 
 def _fleet_bytes(root: Path) -> bytes:
     entry = _reference(root, "orchestration/orchestration.yml")
-    doc = _mapping(yaml.load(entry.read_bytes(), Loader=_UniqueKeyLoader))
+    doc = _mapping(load_settings(entry.read_bytes()))
     if doc.get("schema_version") != 1 or _mapping(doc.get("project")).get("fleet") != doc.get("fleet"):
         raise DirectRouteError("Project and bundle fleet references must agree.")
     return _reference(root, doc.get("fleet")).read_bytes()
@@ -283,14 +295,14 @@ def _single(binding: str) -> bool:
 
 def _delivery(root: Path) -> Document:
     config = _reference(root, "orchestration/tooling.yml")
-    doc = _mapping(yaml.load(config.read_bytes(), Loader=_UniqueKeyLoader))
+    doc = _mapping(load_settings(config.read_bytes()))
     settings = _mapping(doc.get("direct_delivery"))
     if "recovery_scope" not in settings:
         return settings
     keys = ("watch_bindings", "native_switch_bindings", "zerosub_exhaustion_bindings")
     if settings["recovery_scope"] != "fleet" or any(k in settings for k in keys):
         raise DirectRouteError("Use fleet recovery or explicit recovery lists, never both.")
-    policy = _mapping(yaml.load(_fleet_bytes(root), Loader=_UniqueKeyLoader))
+    policy = _mapping(load_settings(_fleet_bytes(root)))
     if policy.get("schema_version") != 2:
         raise DirectRouteError("Fleet recovery needs a schema 2 policy.")
     # Only independently placeable roles. Committee membership is a joint decision.
@@ -425,8 +437,8 @@ def _proposal(selected: Document, evidence: _Evidence, host_hash: str) -> Docume
 def _documents(
     policy_bytes: bytes, host_bytes: bytes, binding_key: str
 ) -> tuple[Document, Document]:
-    policy = _mapping(yaml.load(policy_bytes, Loader=_UniqueKeyLoader))
-    host = _mapping(yaml.load(host_bytes, Loader=_UniqueKeyLoader))
+    policy = _mapping(load_settings(policy_bytes))
+    host = _mapping(load_settings(host_bytes))
     if policy.get("schema_version") != 2 or host.get("schema_version") != 1:
         raise DirectRouteError("Expected a schema 2 fleet and a schema 1 host.")
     bindings = _mapping(policy.get("bindings"))
