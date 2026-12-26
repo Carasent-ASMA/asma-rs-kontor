@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 import yaml
@@ -92,6 +92,13 @@ def invoke(monkeypatch, capsys, *args):
     return code, captured.out, captured.err
 
 
+def tree(root: Path):
+    return {
+        str(path.relative_to(root)): path.read_bytes() if path.is_file() else None
+        for path in sorted(root.rglob("*"))
+    }
+
+
 @pytest.fixture
 def world(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path.resolve()))
@@ -100,6 +107,568 @@ def world(tmp_path, monkeypatch):
     machine = Project(folder)
     pin = machine.bind()
     return tmp_path, folder, machine, pin
+
+
+@pytest.fixture(params=["local", "tracked"])
+def saved_world(request, tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path.resolve()))
+    if request.param == "tracked":
+        upstream = tmp_path / "upstream"
+        upstream.mkdir()
+        configure(upstream / "configs", "ONE")
+        git(upstream, "init", "-q", "-b", "master")
+        git(upstream, "add", "configs")
+        git(upstream, "commit", "-qm", "first")
+        repo = tmp_path / "checkout"
+        git(tmp_path, "clone", "-q", str(upstream), str(repo))
+        folder = repo / "configs"
+        write_host(folder)
+        machine = Project(folder)
+        pin = machine.bind(repo=repo)
+    else:
+        folder = configure(tmp_path / "one/configs", "ONE").resolve()
+        write_host(folder)
+        machine = Project(folder)
+        pin = machine.bind()
+    return tmp_path, folder, machine, pin
+
+
+def test_saved_snapshot_commands_use_it_without_moving_selection(
+    saved_world, monkeypatch, capsys
+):
+    tmp_path, folder, machine, pin = saved_world
+    write_watcher(folder, label="example.watcher", schema="example/grant@1")
+    assignment, placement = inputs(tmp_path)
+    outcome = tmp_path / "result.json"
+    outcome.write_text("{}")
+    host = folder / "host.yml"
+    selected = machine.selector.read_bytes()
+    state_before = tree(machine.state)
+    snapshot_before = tree(pin)
+
+    code, out, _ = invoke(monkeypatch, capsys, "--config-dir", str(pin), "show")
+    assert code == 0
+    shown = json.loads(out)
+    assert shown["config_dir"] == str(pin)
+    assert shown["policy_hash"] == sha((pin / "orchestration/fleet.yml").read_bytes())
+    assert shown["source"] == "override"
+
+    routes, prepared = [], []
+    def resolve(selected_pin, host_path, binding, **kwargs):
+        routes.append((selected_pin, host_path))
+        return route(selected_pin, host_path)
+    monkeypatch.setattr(direct, "resolve_direct", resolve)
+    monkeypatch.setattr(
+        guidance, "prepare",
+        lambda where, proposal, assignment_path: prepared.append(where) or {"brief": "Check"},
+    )
+    code, out, _ = invoke(
+        monkeypatch, capsys, "--config-dir", str(pin), "resolve",
+        "--binding-key", BINDING, "--assignment", str(assignment),
+    )
+    assert code == 0
+    proposal = json.loads(out)
+    assert proposal["config_dir"] == str(pin) and proposal["source"] == "override"
+    assert routes == [(pin, host)] and prepared == [pin]
+    assert proposal["guidance"] == {"brief": "Check"}
+
+    recorded = []
+    monkeypatch.setattr(
+        guidance, "record",
+        lambda where, result: recorded.append((where, result)) or {"status": "recorded"},
+    )
+    code, out, _ = invoke(
+        monkeypatch, capsys, "--config-dir", str(pin), "result",
+        "--result", str(outcome),
+    )
+    assert code == 0 and json.loads(out) == {"status": "recorded"}
+    assert recorded == [(pin, outcome)]
+
+    delivered, registered = [], []
+    def deliver(selected_pin, host_path, binding, assignment_path, placement_path, *args, **kwargs):
+        record = dict(selected=selected_pin, host=host_path, kwargs=kwargs)
+        if kwargs.get("watch_grant") is not None:
+            record["grant"] = kwargs["watch_grant"](selected_pin, binding)
+        delivered.append(record)
+        return {"status": "accepted"}
+    def register(self, selected_pin, binding, host_path=None, **kwargs):
+        registered.append((self.standing.label, self.schema, self.standing.config, self.tracker, selected_pin))
+        return f"{self.standing.label}:{self.schema}"
+    monkeypatch.setattr(dispatch, "dispatch", deliver)
+    monkeypatch.setattr(watcher.Watcher, "registration", register)
+    code, out, _ = invoke(
+        monkeypatch, capsys, "--config-dir", str(pin), "dispatch",
+        "--binding-key", BINDING, "--assignment", str(assignment),
+        "--placement", str(placement),
+    )
+    assert code == 0
+    answer = json.loads(out)
+    assert answer["config_dir"] == str(pin) and answer["snapshot"] == pin.name
+    assert delivered[-1]["selected"] == pin and delivered[-1]["host"] == host
+    assert delivered[-1]["kwargs"]["supervise"]
+    assert delivered[-1]["grant"] == "example.watcher:example/grant@1"
+    assert registered[-1][:3] == ("example.watcher", "example/grant@1", folder)
+    assert registered[-1][4] == pin
+    if isinstance(registered[-1][3], Project):
+        assert registered[-1][3].config == folder
+    else:
+        assert registered[-1][3].selector == machine.selector
+
+    code, out, _ = invoke(
+        monkeypatch, capsys, "--config-dir", str(pin), "dispatch", "--observe",
+        "--binding-key", BINDING, "--assignment", str(assignment),
+        "--placement", str(placement),
+    )
+    assert code == 0
+    assert delivered[-1]["selected"] == pin and delivered[-1]["host"] == host
+    assert delivered[-1]["kwargs"]["observe"] and not delivered[-1]["kwargs"]["supervise"]
+    assert json.loads(out)["config_dir"] == str(pin)
+
+    recovered = []
+    def recover(self, selected_pin, digest):
+        recovered.append(
+            (self.standing.label, self.schema, self.standing.config, selected_pin, digest)
+        )
+        return []
+    monkeypatch.setattr(watcher.Watcher, "recover", recover)
+    digest = "a" * 64
+    code, out, _ = invoke(
+        monkeypatch, capsys, "--config-dir", str(pin), "recover", "--digest", digest,
+    )
+    assert code == 0 and json.loads(out) == []
+    assert recovered == [
+        ("example.watcher", "example/grant@1", folder, pin, digest)
+    ]
+
+    authorized = []
+    def authorize(self, selected_pin, standing, bindings):
+        authorized.append(
+            (self.standing.label, self.schema, self.standing.config, selected_pin, standing, bindings)
+        )
+        return {"digest": "b" * 64}
+    monkeypatch.setattr(watcher.Watcher, "authorize", authorize)
+    code, out, _ = invoke(
+        monkeypatch, capsys, "--config-dir", str(pin), "authorize-recovery",
+        "--standing-sha256", "c" * 64, "--binding-key", BINDING,
+    )
+    assert code == 0 and json.loads(out) == {"digest": "b" * 64}
+    assert authorized == [
+        ("example.watcher", "example/grant@1", folder, pin, "c" * 64, (BINDING,))
+    ]
+    assert machine.selector.read_bytes() == selected
+    assert tree(machine.state) == state_before and tree(pin) == snapshot_before
+
+
+def test_dispatch_answer_config_dir_is_accepted_by_result(world, monkeypatch, capsys):
+    tmp_path, folder, machine, pin = world
+    assignment, placement = inputs(tmp_path)
+    outcome = tmp_path / "result.json"
+    outcome.write_text("{}")
+    monkeypatch.setattr(dispatch, "dispatch", lambda *args, **kwargs: {"status": "accepted"})
+    code, out, _ = invoke(
+        monkeypatch, capsys, "--config-dir", str(folder), "dispatch",
+        "--binding-key", BINDING, "--assignment", str(assignment),
+        "--placement", str(placement),
+    )
+    assert code == 0
+    answered = json.loads(out)["config_dir"]
+    assert answered == str(pin)
+    recorded = []
+    monkeypatch.setattr(
+        guidance, "record",
+        lambda where, result: recorded.append((where, result)) or {"status": "recorded"},
+    )
+    code, _, _ = invoke(
+        monkeypatch, capsys, "--config-dir", answered, "result", "--result", str(outcome),
+    )
+    assert code == 0 and recorded == [(pin, outcome)]
+    assert machine.selected() == pin
+
+
+def test_saved_snapshot_works_from_kontor_config_dir(saved_world, monkeypatch, capsys):
+    tmp_path, _, machine, pin = saved_world
+    outcome = tmp_path / "result.json"
+    outcome.write_text("{}")
+    recorded = []
+    monkeypatch.setenv("KONTOR_CONFIG_DIR", str(pin))
+    monkeypatch.setattr(
+        guidance, "record",
+        lambda where, result: recorded.append((where, result)) or {"status": "recorded"},
+    )
+    code, _, _ = invoke(monkeypatch, capsys, "result", "--result", str(outcome))
+    assert code == 0 and recorded == [(pin, outcome)]
+    assert machine.selected() == pin
+
+
+@pytest.fixture
+def snapshot_dispatch(tmp_path, monkeypatch):
+    import test_fleet_dispatch as delivery
+
+    client = delivery.Dispatch()
+    original = client.resolve
+    def resolve(path, host, binding, **kwargs):
+        result = original(path, host, binding, **kwargs)
+        result["policy_hash"] = sha((Path(path) / "orchestration/fleet.yml").read_bytes())
+        return result
+    client.resolve = resolve
+    client.setUp()
+    try:
+        client.reject = False
+        client.config = client.root / "orchestration/tooling.yml"
+        (client.root / "orchestration/fleet.yml").write_text(
+            "schema_version: 2\n"
+            "domains:\n"
+            "  local:\n"
+            "    provider: example\n"
+            "    accounts: [one]\n"
+            "models:\n"
+            "  m:\n"
+            "    domain: local\n"
+            "    id: a/b\n"
+            "    vendor: example\n"
+            "    efforts: [high]\n"
+            "chains:\n"
+            "  c: [[m@high]]\n"
+            "bindings:\n"
+            "  team/example/make: c\n"
+        )
+        state = tmp_path / "state"
+        state.mkdir(mode=0o700)
+        monkeypatch.setenv("XDG_STATE_HOME", str(state))
+        project = Project(client.root)
+        pin = project.bind()
+        monkeypatch.setattr(watcher, "check_handoff", lambda *_: None)
+        yield client, project, pin
+    finally:
+        client.doCleanups()
+
+
+def test_second_dispatch_through_saved_snapshot_starts_nothing(
+    snapshot_dispatch, monkeypatch, capsys
+):
+    client, project, pin = snapshot_dispatch
+    flags = [
+        "--config-dir", str(pin), "dispatch",
+        "--binding-key", BINDING,
+        "--host-file", str(client.host),
+        "--assignment", str(client.assignment),
+        "--placement", str(client.place),
+        "--excluded-vendor", "excluded",
+    ]
+    code, out, _ = invoke(monkeypatch, capsys, *flags)
+    assert code == 0 and json.loads(out)["config_dir"] == str(pin)
+    assert len(client.agents) == 1 and len(client.sends) == 1
+    code, out, _ = invoke(monkeypatch, capsys, *flags)
+    assert code == 0
+    assert len(client.agents) == 1 and len(client.sends) == 1
+    assert project.selected() == pin
+
+
+def test_dispatch_with_older_saved_snapshot_starts_job_with_that_policy(
+    snapshot_dispatch, monkeypatch, capsys
+):
+    client, project, old = snapshot_dispatch
+    old_policy = sha((old / "orchestration/fleet.yml").read_bytes())
+    fleet = client.root / "orchestration/fleet.yml"
+    fleet.write_text(fleet.read_text() + "# newer policy\n")
+    newer = project.current(force=True)
+    new_policy = sha((newer / "orchestration/fleet.yml").read_bytes())
+    assert newer != old and new_policy != old_policy and project.selected() == newer
+    flags = [
+        "--config-dir", str(old), "dispatch",
+        "--binding-key", BINDING,
+        "--host-file", str(client.host),
+        "--assignment", str(client.assignment),
+        "--placement", str(client.place),
+        "--excluded-vendor", "excluded",
+    ]
+    code, out, err = invoke(monkeypatch, capsys, *flags)
+    assert code == 0, err
+    assert json.loads(out)["config_dir"] == str(old)
+    assert len(client.agents) == 1 and len(client.sends) == 1
+    labels = client.agents[0]["seat"]["labels"]
+    assert labels["fleet"] == old_policy and labels["fleet"] != new_policy
+    assert project.selected() == newer
+
+
+def test_saved_snapshot_uses_its_owner_not_another_project(
+    world, tmp_path, monkeypatch, capsys
+):
+    _, folder, machine, pin = world
+    write_watcher(folder, label="example.a", schema="example/a@1")
+    other = configure(tmp_path / "two/configs", "TWO").resolve()
+    write_host(other)
+    other_machine = Project(other)
+    other_pin = other_machine.bind()
+    write_watcher(other, label="example.b", schema="example/b@1")
+    assignment, placement = inputs(tmp_path)
+    labels = []
+    def deliver(selected_pin, host_path, binding, assignment_path, placement_path, *args, **kwargs):
+        if kwargs.get("watch_grant") is not None:
+            kwargs["watch_grant"](selected_pin, binding)
+        return {"status": "accepted"}
+    def register(self, selected_pin, binding, host_path=None, **kwargs):
+        labels.append((self.standing.label, self.schema))
+        return f"{self.standing.label}:{self.schema}"
+    monkeypatch.setattr(dispatch, "dispatch", deliver)
+    monkeypatch.setattr(watcher.Watcher, "registration", register)
+    for owner, project, snapshot, label, schema in (
+        (machine, folder, pin, "example.a", "example/a@1"),
+        (other_machine, other, other_pin, "example.b", "example/b@1"),
+    ):
+        code, out, _ = invoke(
+            monkeypatch, capsys, "--config-dir", str(snapshot), "dispatch",
+            "--binding-key", BINDING, "--assignment", str(assignment),
+            "--placement", str(placement),
+        )
+        assert code == 0 and json.loads(out)["config_dir"] == str(snapshot)
+        assert labels[-1] == (label, schema)
+        assert owner.selected() == snapshot
+
+
+def test_older_saved_snapshot_uses_that_snapshot_without_moving_selection(
+    world, monkeypatch, capsys, tmp_path
+):
+    tmp_path, folder, machine, old = world
+    write_watcher(folder, label="example.watcher", schema="example/grant@1")
+    fleet = folder / "orchestration/fleet.yml"
+    fleet.write_bytes(fleet.read_bytes() + b"# newer policy\n")
+    newer = machine.current(force=True)
+    assert newer != old and machine.selected() == newer
+    selected = machine.selector.read_bytes()
+    host = folder / "host.yml"
+
+    code, out, _ = invoke(monkeypatch, capsys, "--config-dir", str(old), "show")
+    assert code == 0
+    shown = json.loads(out)
+    assert shown["config_dir"] == str(old)
+    assert shown["policy_hash"] == sha((old / "orchestration/fleet.yml").read_bytes())
+    assert shown["policy_hash"] != sha(fleet.read_bytes())
+
+    seen = []
+    monkeypatch.setattr(
+        direct, "resolve_direct",
+        lambda pin, host_path, binding, **kwargs: seen.append((pin, host_path)) or route(pin, host_path),
+    )
+    code, out, _ = invoke(
+        monkeypatch, capsys, "--config-dir", str(old), "resolve",
+        "--binding-key", BINDING,
+    )
+    assert code == 0
+    proposal = json.loads(out)
+    assert proposal["config_dir"] == str(old)
+    assert proposal["policy_hash"] == shown["policy_hash"]
+    assert seen == [(old, host)]
+
+    assignment, placement = inputs(tmp_path)
+    outcome = tmp_path / "outcome.json"
+    outcome.write_text("{}")
+    recorded = []
+    monkeypatch.setattr(
+        guidance, "record",
+        lambda where, result: recorded.append(where) or {"status": "recorded"},
+    )
+    code, _, _ = invoke(
+        monkeypatch, capsys, "--config-dir", str(old), "result",
+        "--result", str(outcome),
+    )
+    assert code == 0 and recorded == [old]
+
+    delivered = []
+    monkeypatch.setattr(
+        dispatch, "dispatch",
+        lambda pin, host_path, *args, **kwargs: delivered.append((pin, host_path, kwargs))
+        or {"status": "accepted"},
+    )
+    code, out, _ = invoke(
+        monkeypatch, capsys, "--config-dir", str(old), "dispatch", "--observe",
+        "--binding-key", BINDING, "--assignment", str(assignment),
+        "--placement", str(placement),
+    )
+    assert code == 0 and delivered[-1][0] == old and delivered[-1][2]["observe"]
+    assert json.loads(out)["config_dir"] == str(old)
+
+    recovered = []
+    monkeypatch.setattr(
+        watcher.Watcher, "recover",
+        lambda self, pin, digest: recovered.append(pin) or [],
+    )
+    code, _, _ = invoke(
+        monkeypatch, capsys, "--config-dir", str(old), "recover", "--digest", "a" * 64,
+    )
+    assert code == 0 and recovered == [old]
+    assert machine.selector.read_bytes() == selected and machine.selected() == newer
+
+
+def test_show_sync_with_snapshot_leaves_owner_pending_edit_alone(
+    world, monkeypatch, capsys
+):
+    _, folder, machine, pin = world
+    fleet = folder / "orchestration/fleet.yml"
+    fleet.write_bytes(fleet.read_bytes() + b"# pending edit\n")
+    selector = machine.selector.read_bytes()
+    history = sorted(machine.history.iterdir())
+    state_before = tree(machine.state)
+    code, out, err = invoke(
+        monkeypatch, capsys, "--config-dir", str(pin), "show", "--sync",
+    )
+    assert code == 0, err
+    shown = json.loads(out)
+    assert shown["config_dir"] == str(pin) and shown["source"] == "override"
+    assert shown["policy_hash"] == sha((pin / "orchestration/fleet.yml").read_bytes())
+    assert shown["policy_hash"] != sha(fleet.read_bytes())
+    assert machine.selector.read_bytes() == selector
+    assert sorted(machine.history.iterdir()) == history
+    assert tree(machine.state) == state_before
+
+
+def test_saved_snapshot_refusals_keep_state_unchanged(saved_world, monkeypatch, capsys):
+    tmp_path, _, machine, pin = saved_world
+    selector = machine.selector.read_bytes()
+    original_mode = pin.stat().st_mode & 0o777
+    state_mode = machine.state.stat().st_mode & 0o777
+
+    fleet = pin / "orchestration/fleet.yml"
+    fleet.chmod(0o600)
+    fleet.write_bytes(fleet.read_bytes() + b"# changed\n")
+    before = tree(machine.state)
+    code, out, err = invoke(monkeypatch, capsys, "--config-dir", str(pin), "show")
+    assert code == 1 and json.loads(out)["status"] == "held" and err.strip()
+    assert tree(machine.state) == before and machine.selector.read_bytes() == selector
+
+    renamed = pin.parent / "renamed"
+    pin.rename(renamed)
+    before = tree(machine.state)
+    code, out, err = invoke(monkeypatch, capsys, "--config-dir", str(renamed), "show")
+    assert code == 1 and json.loads(out)["status"] == "held" and err.strip()
+    assert tree(machine.state) == before and machine.selector.read_bytes() == selector
+    renamed.rename(pin)
+    fleet.chmod(0o600)
+    fleet.write_bytes(fleet.read_bytes().removesuffix(b"# changed\n"))
+    fleet.chmod(0o400)
+
+    linked = pin.parent / "linked"
+    linked.symlink_to(pin)
+    code, out, err = invoke(monkeypatch, capsys, "--config-dir", str(linked), "show")
+    assert code == 1 and json.loads(out)["status"] == "held" and "without links" in err
+    linked.unlink()
+
+    other = configure(tmp_path / "two/configs", "TWO").resolve()
+    other_pin = Project(other).bind()
+    imported = pin.parent / other_pin.name
+    shutil.copytree(other_pin, imported)
+    before = tree(machine.state)
+    code, out, err = invoke(monkeypatch, capsys, "--config-dir", str(imported), "show")
+    assert code == 1 and json.loads(out)["status"] == "held" and err.strip()
+    assert tree(machine.state) == before and machine.selector.read_bytes() == selector
+    shutil.rmtree(imported)
+
+    before = tree(machine.state)
+    pin.chmod(0o777)
+    code, out, err = invoke(monkeypatch, capsys, "--config-dir", str(pin), "show")
+    assert code == 1 and json.loads(out)["status"] == "held" and err.strip()
+    pin.chmod(original_mode)
+    machine.state.chmod(0o755)
+    code, out, err = invoke(monkeypatch, capsys, "--config-dir", str(pin), "show")
+    assert code == 1 and "Expected private project state." in err
+    machine.state.chmod(state_mode)
+    real_uid = os.getuid()
+    with monkeypatch.context() as patch_uid:
+        patch_uid.setattr("kontor_fleet.project.os.getuid", lambda: real_uid + 1)
+        code, out, err = invoke(monkeypatch, capsys, "--config-dir", str(pin), "show")
+    assert code == 1 and json.loads(out)["status"] == "held" and err.strip()
+    assert tree(machine.state) == before and machine.selector.read_bytes() == selector
+
+
+def test_saved_snapshot_unreadable_owner_has_plain_reason(
+    saved_world, tmp_path, monkeypatch, capsys
+):
+    tmp_path, folder, machine, pin = saved_world
+    reason = (
+        "The project folder of this saved snapshot cannot be found or read; "
+        "name the present configuration folder with --config-dir."
+    )
+    selector = machine.selector.read_bytes()
+    moved = tmp_path / "moved-config"
+    folder.rename(moved)
+    try:
+        code, out, err = invoke(monkeypatch, capsys, "--config-dir", str(pin), "show")
+    finally:
+        moved.rename(folder)
+    assert code == 1 and json.loads(out)["status"] == "held" and reason in err
+    assert str(folder) not in out + err and str(pin) not in out + err
+    assert machine.selector.read_bytes() == selector and machine.selected() == pin
+
+    original = machine.record.read_bytes()
+    try:
+        machine.record.write_text("{")
+        before = tree(machine.state)
+        code, out, err = invoke(monkeypatch, capsys, "--config-dir", str(pin), "show")
+        assert code == 1 and json.loads(out)["status"] == "held" and reason in err
+        assert str(folder) not in out + err and str(pin) not in out + err
+        assert tree(machine.state) == before
+
+        machine.record.unlink()
+        before = tree(machine.state)
+        code, out, err = invoke(monkeypatch, capsys, "--config-dir", str(pin), "show")
+        assert code == 1 and json.loads(out)["status"] == "held" and reason in err
+        assert str(folder) not in out + err and str(pin) not in out + err
+        assert tree(machine.state) == before
+    finally:
+        machine.record.write_bytes(original)
+    assert machine.selector.read_bytes() == selector and machine.selected() == pin
+
+
+def test_chosen_folder_below_state_kontor_not_projects_stays_override(
+    world, tmp_path, monkeypatch, capsys
+):
+    _, folder, machine, pin = world
+    chosen = tmp_path / "kontor/chosen"
+    shutil.copytree(folder, chosen)
+    selector = machine.selector.read_bytes()
+    state_before = tree(machine.state)
+    code, out, err = invoke(
+        monkeypatch, capsys, "--config-dir", str(chosen), "show",
+    )
+    assert code == 0, err
+    shown = json.loads(out)
+    assert shown["source"] == "override" and shown["config_dir"] == str(chosen)
+    assert shown["policy_hash"] == sha(
+        (chosen / "orchestration/fleet.yml").read_bytes()
+    )
+    assert machine.selector.read_bytes() == selector
+    assert tree(machine.state) == state_before
+
+
+def test_other_state_folders_and_mutating_commands_refuse_snapshot(
+    saved_world, monkeypatch, capsys, tmp_path
+):
+    tmp_path, _, machine, pin = saved_world
+    receipts = machine.state / "receipts"
+    receipts.mkdir(mode=0o700)
+    enrollment = machine.state / "enrollment"
+    enrollment.mkdir(mode=0o700, exist_ok=True)
+    before = tree(machine.state)
+    for folder in (receipts, enrollment, machine.state):
+        code, out, err = invoke(
+            monkeypatch, capsys, "--config-dir", str(folder), "show",
+        )
+        assert code == 1 and json.loads(out)["status"] == "held"
+        assert "Keep project state outside the configuration." in err
+        assert tree(machine.state) == before
+    for command in (
+        ["apply"],
+        ["bind"],
+        ["defaults"],
+        ["checkpoint", "--epic", "ONE-1"],
+    ):
+        code, out, err = invoke(
+            monkeypatch, capsys, "--config-dir", str(pin), *command,
+        )
+        assert code == 1 and json.loads(out)["status"] == "held"
+        assert "Keep project state outside the configuration." in err
+        assert tree(machine.state) == before
+    assert machine.selected() == pin
 
 
 def test_override_show_and_dispatch_never_move_the_machine_selection(world, monkeypatch, capsys):
@@ -368,7 +937,7 @@ def test_held_replica_refuses_dispatch_and_is_reported(tmp_path, monkeypatch, ca
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path.resolve()))
     upstream = tmp_path / "upstream"
     upstream.mkdir()
-    config = configure(upstream / "configs", "ONE")
+    configure(upstream / "configs", "ONE")
     git(upstream, "init", "-q", "-b", "master")
     git(upstream, "add", "configs")
     git(upstream, "commit", "-qm", "first")
@@ -423,6 +992,24 @@ def test_held_replica_refuses_dispatch_and_is_reported(tmp_path, monkeypatch, ca
     shown = json.loads(out)
     assert shown["replicas"]["status"] == "held" and shown["revision"]
     assert "checked" in shown
+
+
+def test_tick_refuses_saved_snapshot(world, monkeypatch, capsys):
+    _, folder, machine, pin = world
+    write_watcher(folder, label="example.watcher", schema="example/grant@1")
+    ticks = []
+    monkeypatch.setattr(
+        watcher.Watcher,
+        "tick",
+        lambda self: ticks.append(self.standing.label) or [],
+    )
+    selector = machine.selector.read_bytes()
+    code, out, err = invoke(
+        monkeypatch, capsys, "--config-dir", str(pin), "tick",
+    )
+    assert code == 1 and json.loads(out)["status"] == "held"
+    assert "not a registered project" in err
+    assert ticks == [] and machine.selector.read_bytes() == selector
 
 
 def test_watcher_commands_use_project_setting_and_explicit_label(world, monkeypatch, capsys):

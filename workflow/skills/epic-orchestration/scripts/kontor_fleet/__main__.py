@@ -211,6 +211,9 @@ def _run_plan(args: argparse.Namespace) -> int:
 def _target(config: Path) -> tuple[Project | None, bool, Path]:
     """Recognise the registered machine folder; every other chosen folder is one-off."""
     folder = _folder(config)
+    owner = Project.snapshot_owner(folder)
+    if owner is not None:
+        return owner, False, folder
     try:
         project = Project(folder, create_state=False)
     except FileNotFoundError:
@@ -369,8 +372,9 @@ def run(args: argparse.Namespace):
         return update(project.config, project.state / "defaults.json", apply=args.apply)
 
     machine, own, folder = _target(args.config_dir)
+    snapshot = machine is not None and not own
     target = machine if own else None
-    config = target.config if target is not None else folder
+    config = machine.config if machine is not None else folder
     if args.action == "show":
         if args.worktree:
             if target is not None:
@@ -399,17 +403,17 @@ def run(args: argparse.Namespace):
                 result["replicas"] = report["replicas"]
         return result
     if args.action in ("recover", "tick", "authorize-recovery"):
-        if target is None:
+        if target is None and (not snapshot or args.action == "tick"):
             raise ValueError("This folder is not a registered project.")
         setting = watcher_setting(config)
         named_label, schema = setting if setting is not None else (None, None)
         label = args.label if args.label is not None else named_label
         if label is None:
             raise ValueError("The project settings name no watcher label.")
-        owner = _watch_owner(target, label, schema)
+        owner = _watch_owner(machine, label, schema)
         if args.action == "tick":
             return owner.tick()
-        pin = target.selected()
+        pin = folder if snapshot else target.selected()
         if args.action == "recover":
             return owner.recover(pin, args.digest)
         return owner.authorize(pin, args.standing_sha256, tuple(args.binding_key))
@@ -511,7 +515,7 @@ def run(args: argparse.Namespace):
                 selection = _selection(target, pin, require_sync=True)
             else:
                 pin = folder
-            setting = watcher_setting(config) if target is not None else None
+            setting = watcher_setting(config) if machine is not None else None
             named_label, schema = setting if setting is not None else (None, None)
             label = args.label if args.label is not None else named_label
             if args.supervise is not None:
@@ -524,8 +528,8 @@ def run(args: argparse.Namespace):
         grant_seen = False
         if not args.observe and supervise and label is None:
             watch_reason = watcher.NO_WATCHER
-        if not args.observe and supervise and label is not None and target is not None:
-            owner = _watch_owner(target, label, schema)
+        if not args.observe and supervise and label is not None and machine is not None:
+            owner = _watch_owner(machine, label, schema)
         if owner is not None:
             def registration(selected, binding):
                 nonlocal grant_seen, watch_reason
@@ -601,6 +605,10 @@ def main() -> int:
     args = parser.parse_args()
     # Only a person who can answer reads plain text. Anything else gets the result.
     person = args.action == "apply" and sys.stdin.isatty() and sys.stdout.isatty()
+    if args.config_dir is None and args.action != "plan":
+        selected = os.environ.get("KONTOR_CONFIG_DIR", "").strip()
+        if selected:
+            args.config_dir = Path(selected)
     if args.config_dir is None and args.action not in ("apply", "plan"):
         parser.error("the following arguments are required: --config-dir")
     if args.action == "plan":
