@@ -40,6 +40,8 @@ pub fn clean_environment(command: &mut Command) {
         "JIRA_API_TOKEN",
         "JIRA_TOKEN",
         "JIRA_BASE_URL",
+        "PASEO_AGENT_ID",
+        "PASEO_HOME",
         "ASMA_ORCHESTRATION_SURFACE",
         "EXM_ORCHESTRATION_SURFACE",
         "KONTOR_AUTH",

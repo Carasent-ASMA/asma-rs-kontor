@@ -78,6 +78,19 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `kontor fleet show`, `resolve`, `dispatch`, `result`, `recover` and
+  `authorize-recovery` hand over to the workflow pack's `kontor-fleet` program
+  with explicit options, help, Tab completion, and the program's exit code.
+  `kontor-fleet` gains `recover --digest`, `resolve --assignment` guidance,
+  `config_dir` and `policy_hash` in its answers, dispatch `--supervise` and
+  `--no-supervise`, held-replica refusal for a followed release, and refusal
+  reasons on standard error without host values. The watcher job label and
+  optional grant format come from the existing `direct_delivery.watcher`
+  setting in `orchestration/tooling.yml`, read from the registered project
+  folder; an explicit `--label` wins and a missing label dispatches as
+  `--no-supervise`.
+- `project.cli.operations` may name `fleet` to hand `show`, `resolve`,
+  `dispatch`, `result`, `recover` and `authorize-recovery` to `kontor fleet`.
 - `kontor jira create`, `kontor jira describe` and `kontor jira assign` are
   local Jira write commands with no daemon, credential file or MCP tool. Their
   closed Markdown-to-ADF converter lives in `kontor-jira` and accepts headings,
@@ -221,6 +234,17 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `add`, existing worktrees of the chosen module for `remove`, and catalog
   modules for `--mod`. `project.cli.operations` may name `worktree`; an older
   `kontor` has none of these commands or the operation.
+- `kontor session key <KEY>` sets the calling ad hoc lead chat's visible Jira
+  key and `jira.issue` label through Paseo. Jira resolves a ticket to its epic;
+  `--as-given` uses KEY directly without Jira, config folder or login, and
+  `--correct` replaces an existing key. Branch creation and accepted dispatch
+  set the key too. The Paseo plugin exposes `set_chat_key` with `key` and
+  optional `correct` beside `propose_chat_topic`, running the installed `asma`
+  executable with the chat's `PASEO_AGENT_ID`. Existing keys follow the visible
+  name: a missing or different `jira.issue` label is repaired from a keyed name
+  without `--correct`, and an `LSA • ADHOC • <topic>` name stays settable
+  regardless of the label. A resolved epic key is reported with the ticket key
+  it came from.
 - `kontor shell-init --shell zsh|fish` prints plain shell setup for dynamic
   completion driven by the installed binary, plus a guarded alias function and
   completion when the selected configuration sets `project.cli.alias`. The alias

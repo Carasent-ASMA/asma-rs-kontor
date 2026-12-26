@@ -125,6 +125,7 @@ pub(crate) fn resolve_issue(
             key: normalized,
             summary: title.to_owned(),
             issue_type: "manual".to_owned(),
+            read: None,
         });
     }
 
