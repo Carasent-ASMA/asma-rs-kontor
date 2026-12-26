@@ -79,8 +79,8 @@ describe("limit switch timeline renderers", () => {
   it("renders the wait note and hides the answer marker", () => {
     const { registered } = renderers();
     const Wait = registered.get("kontor-limit-wait")!.Component;
-    const wait = elements(harness.current.render(() => Wait({ item: { data: { message: "Every Claude account is used up. Kontor waits until 10:30, then moves this chat to ChatGPT." } }, theme })));
-    expect(visible(wait[0]!.props.children as ReactNode)).toContain("Kontor waits until 10:30");
+    const wait = elements(harness.current.render(() => Wait({ item: { data: { message: "Every Claude account is used up. At 15:46 this chat goes on with Claude if it has room again, otherwise with ChatGPT." } }, theme })));
+    expect(visible(wait[0]!.props.children as ReactNode)).toContain("At 15:46 this chat goes on with Claude if it has room again, otherwise with ChatGPT.");
     expect(wait[0]!.props.testID).toBe("kontor-limit-wait");
     const Answer = registered.get("kontor-limit-answer")!.Component;
     expect(Answer({ item: { data: { id: "x", action: "stay" } }, theme })).toBeNull();
@@ -96,6 +96,9 @@ describe("limit switch timeline renderers", () => {
     expect(visible(tree)).toContain("Continue this chat on sol?");
     let actions = elements(tree).filter(({ type }) => type === "Action");
     expect(actions.map(({ props }) => props.label)).toEqual(["Continue on sol", "Stay"]);
+    expect(actions[0]!.props).toMatchObject({ small: true, selected: true });
+    expect(actions[1]!.props).toMatchObject({ small: true });
+    expect(actions[1]!.props.selected).toBeUndefined();
     expect(host.rpc).toHaveBeenCalledWith("limit-switch.ask", { agentId: "agent-1", id: "ask-1", action: "read" });
 
     (actions[0]!.props.onPress as () => void)();
@@ -130,8 +133,29 @@ describe("limit switch timeline renderers", () => {
     expect(visible(tree)).toContain("Claude has room again");
     const actions = elements(tree).filter(({ type }) => type === "Action");
     expect(actions.map(({ props }) => props.label)).toEqual(["Back to Claude", "Stay here"]);
+    expect(actions[0]!.props).toMatchObject({ small: true, selected: true });
+    expect(actions[1]!.props).toMatchObject({ small: true });
+    expect(actions[1]!.props.selected).toBeUndefined();
     (actions[0]!.props.onPress as () => void)();
     await flush();
     expect(host.rpc).toHaveBeenCalledWith("limit-switch.back", { agentId: "agent-1", id: "back-1", action: "back" });
+  });
+
+  it("answers a Back press while the chat is working and keeps the buttons", async () => {
+    const { registered } = renderers();
+    host.rpc.mockImplementation(async (name: string, input: { action?: string }) =>
+      name === "limit-switch.back" && input.action === "back"
+        ? { state: "open", message: "This chat is working. Press again when it is idle." } : { state: "open", message: null });
+    const Back = registered.get("kontor-limit-back")!.Component;
+    const back = { id: "back-1", provider: "claude", label: "Claude", message: "Claude has room again" };
+    let tree = renderComponent(Back, { agentId: "agent-1", item: { data: back }, theme });
+    await flush();
+    tree = renderComponent(Back, { agentId: "agent-1", item: { data: back }, theme });
+    const actions = elements(tree).filter(({ type }) => type === "Action");
+    (actions[0]!.props.onPress as () => void)();
+    await flush();
+    tree = renderComponent(Back, { agentId: "agent-1", item: { data: back }, theme });
+    expect(visible(tree)).toContain("This chat is working. Press again when it is idle.");
+    expect(elements(tree).filter(({ type }) => type === "Action")).toHaveLength(2);
   });
 });

@@ -99,15 +99,28 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   view is shown; the row stays for a file or terminal (ASMA-9792).
 - When every account of a chat's vendor is used up, the chat follows the active
   fleet steps of its own role instead of a separate Settings list. The Fleet
-  page card **Your chats** chooses **Wait 30 min, then move** (default), **Move
+  page card **When a vendor is used up** first says **Your own chats, not
+  Kontor's workers.** It chooses **Wait 30 min, then move** (default), **Move
   at once** or **Ask me**, saved directly as host setting version 2; a version 1
   list migrates once (empty to Ask me, filled to Wait with one mode per
-  provider). A missing provider mode is named on the card with its picker and
-  never guessed. Wait writes one note, looks again after 30 minutes and
-  recovers a recent wait after reload; Ask shows **Continue on &lt;model&gt;**
-  and **Stay**; a Kontor-moved chat offers once at turn end to go **Back to
-  &lt;Vendor&gt;** when its first vendor has room again. Workers and `kontor.*`
-  chats stay untouched (ASMA-9810).
+  provider). After **Moves to**, one wrapping line of chips shows the LSA and
+  TPM chain vendors with their saved permission mode, or **choose mode**; a tap
+  opens that vendor's picker below the line, also to change a saved mode. Only
+  ranked modes are offered; a vendor without one is muted text saying Paseo
+  does not say how strict its modes are. A non-lead role gets the note that Kontor
+  moves only lead chats (LSA, TPM), and a ticket-prefixed title follows LSA.
+  Wait writes one note naming the time and that the chat then goes on with the
+  first vendor if it has room again, otherwise the next one; a turn end during
+  the wait wakes it at once, the target uses the clock at which the wait ends,
+  and when the first vendor has room again the chat receives the approved
+  resume message once under the move checks. An unreadable room answer leaves a
+  note instead of silence. Ask has no age limit and its first button uses the
+  selected style; a Kontor move writes chat metadata `kontor.limit-move` so the
+  back offer reads no timeline at every turn end, handles a new limit first,
+  stays open through later messages while still on the moved-to vendor, and
+  answers a busy press with a note to press again when idle; the key is removed
+  after Back, Stay here, or a person's move. Workers and `kontor.*` chats stay
+  untouched (ASMA-9810).
 - **More → Fleet** shows each team and role with ordered model steps, free
   fallbacks and each vendor's room, and lets a person edit steps or replace one
   model in every role without hand-editing YAML. Wide screens show full model

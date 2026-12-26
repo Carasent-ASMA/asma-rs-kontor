@@ -53,13 +53,13 @@ function ChoiceCard({ agentId, message, chooseLabel, stayLabel, run, theme, test
   }
 
   const open = !result || result.state === "open";
-  const shown = open ? message : result.message ?? message;
+  const shown = result?.message ?? message;
   return <View testID={testID} style={{ backgroundColor: colors.surface1, padding: 12, borderRadius: 10, gap: 8 }}>
     <Text selectable style={{ color: colors.foreground }}>{shown}</Text>
     {error ? <Text accessibilityLiveRegion="polite" style={{ color: colors.statusWarning }}>{error}</Text> : null}
     {open ? <View style={{ flexDirection: "row", gap: 8, flexWrap: "wrap" }}>
-      <Action label={chooseLabel} colors={colors} onPress={() => press("choose")} />
-      <Action label={stayLabel} colors={colors} onPress={() => press("stay")} />
+      <Action small selected label={chooseLabel} colors={colors} onPress={() => press("choose")} />
+      <Action small label={stayLabel} colors={colors} onPress={() => press("stay")} />
     </View> : null}
   </View>;
 }

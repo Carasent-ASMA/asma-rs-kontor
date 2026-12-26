@@ -172,6 +172,19 @@ export function Review({ view, check, wide, colors }: { view: FleetView; check: 
   </Card>;
 }
 
+/** Providers of the non-free, usable models in the LSA and TPM chains, in step order. */
+function chatProviders(view: FleetView): string[] {
+  const providers = view.roles.filter((role) => /\/(?:lsa|tpm)$/i.test(role.ref))
+    .flatMap((role) => (view.chains[role.chain] ?? []).flatMap((names) => names.map((name) => {
+      const model = view.models.find((entry) => entry.alias === parseStep(name).alias);
+      return model && !model.free && model.usable ? model.provider ?? null : null;
+    })));
+  return [...new Set(providers.filter((provider): provider is string => !!provider))]
+    .sort((left, right) => providerLabel(left).localeCompare(providerLabel(right)));
+}
+const rankedModes = (provider: CreateProvider | undefined) =>
+  provider ? provider.modes.filter((mode) => permissionLevel(provider, mode.id) >= 0) : [];
+
 /** The host setting for chats at a limit; saved directly, without fleet review or apply. */
 export function YourChatsCard({ view, compact, colors }: { view: FleetView; compact: boolean; colors: Colors }) {
   const settingsState = useSettings(limitSwitchSettings), readOptions = useRpc(readCreateOptions);
@@ -181,9 +194,19 @@ export function YourChatsCard({ view, compact, colors }: { view: FleetView; comp
   const [busy, setBusy] = useState(false);
   const ready = settingsState.status === "ready";
   const saved = ready ? settingsState.values : { atLimit: "wait" as AtLimit, modes: {} as Record<string, string> };
-  const missing = ready ? [...new Set(view.models.filter((model) => !model.free && model.usable && model.provider).map((model) => model.provider!))]
-    .filter((provider) => !(provider in saved.modes)) : [];
+  useEffect(() => {
+    if (!ready) return;
+    let active = true;
+    readOptions({}).then((reply) => { if (active) setHostProviders(reply.providers); },
+      () => { if (active) { setHostProviders(null); setProblem("This host's permission modes could not be read. Try again."); } });
+    return () => { active = false; };
+  }, [ready]);
   const labelFor = (provider: string) => providerLabel(provider, hostProviders?.find((entry) => entry.id === provider)?.label);
+  const providers = chatProviders(view);
+  const rankedFor = (provider: string) => rankedModes(hostProviders?.find((entry) => entry.id === provider));
+  const chips = providers.filter((provider) => rankedFor(provider).length > 0);
+  const unranked = providers.filter((provider) => rankedFor(provider).length === 0);
+  const picked = picking && chips.includes(picking) ? picking : null;
   const saveMode = async (provider: string, mode: string) => {
     if (!ready || busy) return;
     const entry = hostProviders?.find((item) => item.id === provider);
@@ -195,7 +218,7 @@ export function YourChatsCard({ view, compact, colors }: { view: FleetView; comp
     try {
       const ok = await settingsState.save({ atLimit: saved.atLimit, modes: { ...saved.modes, [provider]: mode } }, settingsState.revision);
       setProblem(ok ? null : "Your chat setting was not saved. Try again.");
-      if (ok) { setPicking(null); setHostProviders(null); }
+      if (ok) setPicking(null);
     } finally { setBusy(false); }
   };
   const chooseAtLimit = async (atLimit: AtLimit) => {
@@ -206,37 +229,42 @@ export function YourChatsCard({ view, compact, colors }: { view: FleetView; comp
       setProblem(ok ? null : "Your chat setting was not saved. Try again.");
     } finally { setBusy(false); }
   };
-  const openPicker = async (provider: string) => {
-    setPicking(provider); setHostProviders(null); setProblem(null);
-    try { setHostProviders((await readOptions({})).providers); }
-    catch { setProblem("This host's permission modes could not be read. Try again."); setHostProviders(null); }
-  };
-  const chosenProvider = picking ? hostProviders?.find((entry) => entry.id === picking) : undefined;
-  return <Card title="Your chats" colors={colors}>
+  return <Card title="When a vendor is used up" colors={colors}>
+    <Copy colors={colors} muted small>Your own chats, not Kontor's workers.</Copy>
     {!ready ? <Copy colors={colors} muted small>{settingsState.status === "loading" ? "Reading your chat setting…" : "Your chat setting could not be read."}</Copy>
       : <>
         <Choices bare label="When every account is used up" options={AT_LIMIT_ORDER.map((id) => ({ id, label: AT_LIMIT[id].label, note: AT_LIMIT[id].text }))}
           selected={saved.atLimit} layout={compact ? "wrap" : "segmented"} dense tall={false} colors={colors}
           onSelect={(id) => { void chooseAtLimit(id as AtLimit); }} />
-        {compact ? null : <Copy colors={colors} muted small>{AT_LIMIT[saved.atLimit].text}</Copy>}
-        {missing.map((provider) => {
-          const label = labelFor(provider);
-          return <View key={provider} style={{ gap: 4 }}>
-            {picking === provider ? <View style={{ gap: 4 }}>
-              <Copy colors={colors} small>{`Choose a permission mode for ${label}`}</Copy>
-              {hostProviders === null ? <Copy colors={colors} muted small>{problem ?? "Reading permission modes…"}</Copy>
-                : chosenProvider && chosenProvider.modes.length ? <Choices bare label={`Permission mode for ${label}`} dense layout="wrap" tall={false} colors={colors}
-                    options={chosenProvider.modes.map((mode) => ({ id: mode.id, label: modeLabel(mode) }))} selected={saved.modes[provider] ?? null}
-                    onSelect={(id) => { void saveMode(provider, id); }} />
-                : <Copy colors={colors} muted small>{problem ?? `This host lists no permission modes for ${label}.`}</Copy>}
-              {problem && hostProviders !== null && chosenProvider?.modes.length ? <Copy colors={colors} small>{problem}</Copy> : null}
-              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4 }}><Action small label="Close" colors={colors} disabled={busy} onPress={() => { setPicking(null); setHostProviders(null); setProblem(null); }} /></View>
-            </View> : <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4 }}>
-              <Action small label={`Choose a permission mode for ${label}`} colors={colors} disabled={busy} onPress={() => { void openPicker(provider); }} />
-            </View>}
-          </View>;
-        })}
-        {problem && picking === null ? <Copy colors={colors} small>{problem}</Copy> : null}
+        <Copy colors={colors} muted small>{AT_LIMIT[saved.atLimit].text}</Copy>
+        {hostProviders === null ? <Copy colors={colors} muted small>{problem ?? "Reading permission modes…"}</Copy>
+          : <View style={{ gap: 4 }}>
+            <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+              <Text style={{ color: colors.foreground, fontSize: 12, lineHeight: 16, fontWeight: "600" }}>Moves to</Text>
+              {chips.map((provider) => {
+                const label = labelFor(provider), mode = saved.modes[provider];
+                return <Pressable key={provider} accessibilityRole="button" accessibilityLabel={`${label}: ${mode ?? "choose mode"}`} accessibilityState={{ expanded: picked === provider }}
+                  onPress={() => { setPicking(picked === provider ? null : provider); setProblem(null); }}
+                  style={({ pressed }: { pressed: boolean }) => ({ minHeight: CONTROL_HEIGHT, maxWidth: "100%", justifyContent: "center", paddingHorizontal: 10, paddingVertical: 4, borderRadius: 16, borderWidth: 1,
+                    ...pressFeedback(colors, pressed), borderColor: mode ? colors.border : colors.statusWarning, backgroundColor: pressed || !mode ? colors.surface2 : undefined })}>
+                  <Text style={{ color: mode ? colors.foreground : colors.statusWarning, fontSize: 12, lineHeight: 16, fontWeight: mode ? "400" : "600" }}>{`${label} · ${mode ?? "choose mode"}`}</Text>
+                </Pressable>;
+              })}
+            </View>
+            {unranked.map((provider) => <Copy key={provider} colors={colors} muted small>{`${labelFor(provider)} cannot be used: Paseo does not say how strict its modes are.`}</Copy>)}
+            {picked ? (() => {
+              const label = labelFor(picked), options = rankedFor(picked).map((mode) => ({ id: mode.id, label: modeLabel(mode) }));
+              return <View style={{ gap: 4 }}>
+                <Copy colors={colors} small>{`Choose a permission mode for ${label}`}</Copy>
+                <Choices bare label={`Permission mode for ${label}`} dense layout="wrap" tall={false} colors={colors}
+                  options={options} selected={options.some((option) => option.id === saved.modes[picked]) ? saved.modes[picked]! : null}
+                  onSelect={(id) => { void saveMode(picked, id); }} />
+                {problem ? <Copy colors={colors} small>{problem}</Copy> : null}
+                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4 }}><Action small label="Close" colors={colors} disabled={busy} onPress={() => { setPicking(null); setProblem(null); }} /></View>
+              </View>;
+            })() : null}
+            {problem && picked === null ? <Copy colors={colors} small>{problem}</Copy> : null}
+          </View>}
       </>}
   </Card>;
 }

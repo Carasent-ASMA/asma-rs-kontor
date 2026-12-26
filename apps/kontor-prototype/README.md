@@ -47,23 +47,35 @@ review before apply. The Kontor answers are simulated in page memory and never
 write files. Append `&fleet=not-active`, `&fleet=refuse`, `&fleet=timeout`,
 `&fleet=room-unknown` or `&fleet=slow` to exercise those states.
 
-The real **Your chats** card below the room line shows the host `limit-switch`
-setting. On an embed (`?embed=1&scenario=fleet`), add `&limit=wait`,
-`&limit=move` or `&limit=ask` to open with that choice selected, and
-`&modes=saved` to start with a mode saved for Claude and ChatGPT; without it the
-fictional card names the providers whose permission mode is still missing and
-opens the real picker. Choosing a radio button or a
-permission mode saves to the simulated host setting and logs
-`limit-switch.save`.
+The real card **When a vendor is used up** below the room line shows the host
+`limit-switch` setting. Its first line is **Your own chats, not Kontor's
+workers.**, it shows the chosen choice's sentence on a phone too, and its one
+wrapping chip line after **Moves to** lists the LSA and TPM chain vendors
+without free and unavailable models: **ChatGPT · auto-review**, **Claude ·
+auto**, **OpenCode · choose mode**, plus the muted note **Cursor cannot be used:
+Paseo does not say how strict its modes are.** because the synthetic Cursor
+host lists no ranked mode. A tap opens that vendor's ranked modes below the
+line, also to change a saved mode; modes without a rank are not offered. On an
+embed (`?embed=1&scenario=fleet`), add `&limit=wait`, `&limit=move` or
+`&limit=ask` to open with that choice selected, and `&modes=saved` to start
+with modes saved for Claude and ChatGPT (`auto` and `auto-review`); without it
+every chip says **choose mode**. Choosing a choice or a permission mode saves
+to the simulated host setting and logs `limit-switch.save`.
 
 The chat scenarios draw the real plugin timeline renderers in the host chat
 shim:
 
-- `?scenario=limit-chat-wait` shows the waiting note.
+- `?scenario=limit-chat-wait` shows the waiting note with made-up times that
+  fit together: the limit says **resets 15:30**, and at 15:46 the chat goes on
+  with Claude if it has room again, otherwise with ChatGPT.
+- `?scenario=limit-chat-resume` shows the same chat after the wait, with
+  Claude's room back and Kontor's resume message in the same chat.
 - `?scenario=limit-chat-ask` shows **Continue on sol** and **Stay**; pressing
-  either changes fixture memory only and drops the buttons.
+  Continue changes fixture memory only and shows **Continued on sol.**;
+  pressing Stay shows **Stayed on Claude.** and drops the buttons.
 - `?scenario=limit-chat-back` shows **Claude has room again** with **Back to
-  Claude** and **Stay here**; pressing either changes fixture memory only.
+  Claude** and **Stay here**; pressing Back changes fixture memory only and
+  shows **Moved back to Claude.**; Stay here shows **Stayed here.**
 
 `limit-switch.ask` and `limit-switch.back` are simulated fixture answers, never
 a real vendor or chat move.
@@ -214,10 +226,11 @@ All reference scenario IDs remain available. Each uses fictional data only.
 
 | ID | Scenario |
 | --- | --- |
-| `fleet` | Fleet: fictional roles, full names, replace a model, grouped review and Your chats choices (simulated) |
+| `fleet` | Fleet: fictional roles, full names, replace a model, grouped review and When a vendor is used up choices and mode chips (simulated) |
 | `limit-chat-wait` | Limit chat: fictional waiting note (simulated) |
-| `limit-chat-ask` | Limit chat: fictional Continue on sol / Stay question (simulated) |
-| `limit-chat-back` | Limit chat: fictional Claude has room again back offer (simulated) |
+| `limit-chat-resume` | Limit chat: fictional resumed chat after the wait (simulated) |
+| `limit-chat-ask` | Limit chat: fictional Continue on sol / Stay question and messages after a press (simulated) |
+| `limit-chat-back` | Limit chat: fictional Claude has room again back offer and messages after a press (simulated) |
 | `tokenomics` | Native Tokenomics: all 19 report pages, synthetic usage/review/delivery data |
 | `tokenomics-scroll` | 73 synthetic delivery rows, continuous bounded reads and complete CSV |
 | `tokenomics-local` | The same native client over the explicit bounded server-side local report source |

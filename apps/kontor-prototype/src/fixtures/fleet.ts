@@ -17,7 +17,7 @@ const FICTIONAL: FleetView = {
     { alias: "unknown-a", id: "unknown/model", vendor: "unknown", domain: "opencode", provider: "opencode", efforts: [], free: false, usable: true },
     { alias: "tiny", id: "openrouter/example/tiny:free", vendor: "example", domain: "opencode", provider: "opencode", efforts: [], free: true, usable: true },
   ],
-  chains: { lead: [["opus@xhigh"], ["flash@max"], ["tiny"]], build: [["flash@max"], ["sol@xhigh"]], check: [["sol@xhigh"], ["opus@xhigh"], ["flash@max"]],
+  chains: { lead: [["opus@xhigh"], ["flash@max"], ["tiny"]], build: [["flash@max"], ["sol@xhigh"], ["composer@high"]], check: [["sol@xhigh"], ["opus@xhigh"], ["flash@max"]],
     judge: [["muse@high"], ["composer@high"], ["nemotron@high"], ["grok@high"]] },
   roles: [
     { ref: "leadership/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/lsa", team: "Leadership", name: "LSA", chain: "lead", avoids: null },

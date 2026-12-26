@@ -49,6 +49,7 @@ const cloneFleet = (fleet: ActiveFleetPolicy = FLEET): ActiveFleetPolicy => stru
 
 type Entry = { item: Record<string, unknown> & { type: string }; turnId?: string; timestamp: string };
 type Appended = { type: string; kind?: string; data?: any; [key: string]: unknown };
+type WaitStep = (() => void) | { at: number; run: () => void };
 const says = (type: string, text: string, turnId = TURN): Entry => ({ item: { type, text }, turnId, timestamp: iso(AT - 1000) });
 const zerosubRow = (patch: Record<string, unknown> = {}, at = AT): Entry => ({ timestamp: iso(at), item: { type: "plugin", pluginId: "zerosub", id: `switch-${at}`, kind: "zerosub-switch", version: 1,
   data: { family: "claude", from: "A", to: "A", reason: "exhausted", resetsAt: iso(at + 3_600_000), continued: false, continuedIn: null, toFamily: null, toProvider: null, outcome: "stayed", detail: null, at: iso(at), ...patch } } });
@@ -60,18 +61,24 @@ type FixtureOptions = {
   atLimit?: AtLimit; modes?: Record<string, string>; ready?: ReadonlySet<string> | null; provider?: string; mode?: string;
   labels?: Record<string, string>; title?: string; options?: Record<string, unknown> | null; model?: string | null;
   fleet?: ActiveFleetPolicy; readFleet?: () => Promise<ActiveFleetPolicy>; agentId?: string;
+  metadataHost?: boolean; metadata?: Record<string, unknown>; onReady?: () => void;
   openRecovery?: () => Promise<{ paseo: unknown; close: () => void } | null>;
 };
 function fixture({ atLimit = "move", modes = MODES, ready = new Set(["codex", "claude"]) as ReadonlySet<string> | null,
   provider: from = "claude", mode = "auto", labels = {} as Record<string, string>, title = "A chat with no role",
   options = {} as Record<string, unknown> | null, model = "opus", fleet = cloneFleet(),
-  readFleet = async () => cloneFleet(fleet), agentId = AGENT, openRecovery = async () => null }: FixtureOptions = {}) {
+  readFleet = async () => cloneFleet(fleet), agentId = AGENT, metadataHost = true, metadata = {},
+  onReady, openRecovery = async () => null }: FixtureOptions = {}) {
   const entries: Entry[] = [says("user_message", "Fix the bug"), says("assistant_message", "You've hit your limit · resets 3pm")];
   const agent = { id: agentId, provider: from, model: model as string | null, title, workspaceId: "wks", currentModeId: mode as string | null, labels, ...(options ? { options } : {}),
+    ...(metadataHost ? { metadata: { ...metadata } as Record<string, unknown> } : {}),
     archivedAt: null as string | null, activeTurn: null as { turnId: string } | null, updatedAt: iso(AT) };
   const appended: Appended[] = [];
-  const onWait: (() => void)[] = [], waits: number[] = [];
+  const metadataWrites: Record<string, unknown>[] = [];
+  const sent: string[] = [];
+  const onWait: WaitStep[] = [], waits: number[] = [];
   let clock = AT, readyNow = ready;
+  let refreshes = 0, timelineReads = 0;
   let settings: LimitSwitchSettings = { atLimit, modes: { ...modes } };
   const setReady = (next: ReadonlySet<string> | null) => { readyNow = next; };
   const setSettings = (next: Partial<LimitSwitchSettings>) => { settings = { ...settings, ...next, modes: next.modes ? { ...next.modes } : settings.modes }; };
@@ -85,10 +92,27 @@ function fixture({ atLimit = "move", modes = MODES, ready = new Set(["codex", "c
   });
   const loading = { entries: ENTRIES.map((entry) => ({ ...entry, status: "loading" })) };
   const providers = { snapshot: vi.fn(async () => loading), waitForReady: vi.fn(async () => ({ entries: ENTRIES })) };
-  const handle = () => ({ refresh: async () => ({ agent: { ...agent } }), timeline: {
-    refetch: async () => ({ entries: [...entries] }),
-    append: async (item: Entry["item"]) => { appended.push(item); entries.push({ item: { ...item, pluginId: "kontor" }, timestamp: iso(clock) }); },
-  } });
+  const send = vi.fn(async (text: string) => {
+    sent.push(text);
+    entries.push({ item: { type: "user_message", text }, timestamp: iso(clock) });
+    agent.updatedAt = iso(clock);
+  });
+  const setMetadata = vi.fn(async (patch: Record<string, unknown>) => {
+    metadataWrites.push(patch);
+    const next = { ...((agent as { metadata?: Record<string, unknown> }).metadata ?? {}) };
+    for (const [key, value] of Object.entries(patch)) { if (value === null) delete next[key]; else next[key] = value; }
+    (agent as { metadata?: Record<string, unknown> }).metadata = next;
+    return next;
+  });
+  const handle = () => ({
+    refresh: async () => { refreshes += 1; return { agent: { ...agent } }; },
+    send,
+    ...(metadataHost ? { setMetadata } : {}),
+    timeline: {
+      refetch: async () => { timelineReads += 1; return { entries: [...entries] }; },
+      append: async (item: Entry["item"]) => { appended.push(item); entries.push({ item: { ...item, pluginId: "kontor" }, timestamp: iso(clock) }); },
+    },
+  });
   const create = vi.fn();
   const paseo = {
     hosts: { list: async () => ({ self: { serverId: "host" } }) }, providers,
@@ -103,20 +127,37 @@ function fixture({ atLimit = "move", modes = MODES, ready = new Set(["codex", "c
     handle: (contract: { name: string }, handler: (input: unknown, context: unknown) => Promise<unknown>) => { handlers.set(contract.name, handler); },
   };
   const stop = contributeLimitSwitch(server as unknown as PluginServerContext, switchSession as unknown as SwitchSession, {
-    readyVendors: async () => readyNow, now: () => clock,
-    wait: async (ms) => { waits.push(ms); clock += ms; onWait.shift()?.(); await new Promise((done) => setImmediate(done)); },
+    readyVendors: async () => { onReady?.(); return readyNow; }, now: () => clock,
+    wait: async (ms, signal) => {
+      waits.push(ms);
+      const step = onWait[0];
+      if (step && typeof step === "object" && step.at < ms) {
+        onWait.shift();
+        clock += step.at;
+        step.run();
+        if (signal?.aborted) return;
+        clock += ms - step.at;
+      } else {
+        clock += ms;
+        const callback = onWait.shift();
+        if (typeof callback === "function") callback();
+      }
+      await new Promise((done) => setImmediate(done));
+    },
     readFleet, openRecovery: openRecovery as never,
   });
   stops.push(stop);
   const settle = async () => { for (let i = 0; i < 1200; i += 1) await new Promise((done) => setImmediate(done)); };
   const rpc = (name: string, input: unknown): Promise<any> => handlers.get(name)!(input, { paseo });
   const hookTurn = (turnId: string, patch: Record<string, unknown> = {}) =>
-    hook({ agent: { id: agent.id, provider: agent.provider, background: false, ...patch }, turnId, outcome: { kind: "completed" } }, { paseo });
+    hook({ agent: { id: agent.id, provider: agent.provider, background: false, metadata: (agent as { metadata?: Record<string, unknown> }).metadata ?? {}, ...patch }, turnId, outcome: { kind: "completed" } }, { paseo });
   const end = async (outcome: Record<string, unknown> = { kind: "completed" }, patch: Record<string, unknown> = {}, turnId = TURN) => {
-    await hook({ agent: { id: agent.id, provider: agent.provider, background: false, ...patch }, turnId, outcome }, { paseo });
+    await hook({ agent: { id: agent.id, provider: agent.provider, background: false, metadata: (agent as { metadata?: Record<string, unknown> }).metadata ?? {}, ...patch }, turnId, outcome }, { paseo });
     await settle();
   };
-  return { entries, agent, appended, onWait, waits, providers, switchSession, create, paseo, end, hook: hookTurn, rpc, stop, settle, clock: () => clock, setReady, setSettings, settings: () => settings };
+  return { entries, agent: agent as typeof agent & { metadata?: Record<string, unknown> }, appended, metadataWrites, sent, send, onWait, waits, providers, switchSession, create, paseo, end, hook: hookTurn, rpc, stop, settle,
+    clock: () => clock, advance: (ms: number) => { clock += ms; }, setReady, setSettings, settings: () => settings, refreshes: () => refreshes, timelineReads: () => timelineReads,
+    resetReads: () => { refreshes = 0; timelineReads = 0; } };
 }
 
 describe("limit switch settings v2", () => {
@@ -180,12 +221,20 @@ describe("limit switch fleet order", () => {
     expect(unlabelled.switchSession.mock.calls[0]![0]).toMatchObject({ provider: "codex" });
   });
 
-  it("leaves a chat with an unknown role in place with one note", async () => {
-    const f = fixture({ labels: { role: "SWE" } });
+  it("leaves a chat with a non-lead role in place with one note that names the role", async () => {
+    const f = fixture({ labels: { role: "QA" } });
     f.entries.push(zerosubRow());
     await f.end();
     expect(f.switchSession).not.toHaveBeenCalled();
-    expect(f.appended).toMatchObject([{ kind: limitNoteKind, data: { message: expect.stringContaining("no steps for role SWE") } }]);
+    expect(f.appended).toMatchObject([{ kind: limitNoteKind, data: { message: "Kontor left this chat here. It moves only lead chats (LSA, TPM); this one is QA." } }]);
+  });
+
+  it("treats a ticket key at the start of the title as no role and follows the LSA steps", async () => {
+    const f = fixture({ title: "ABC-123 • Follow the fleet" });
+    f.entries.push(zerosubRow());
+    await f.end();
+    expect(f.switchSession).toHaveBeenCalledOnce();
+    expect(f.switchSession.mock.calls[0]![0]).toMatchObject({ provider: "codex", model: "gpt" });
   });
 
   it("seeded defect: an unreadable fleet leaves the chat with a note and never moves it", async () => {
@@ -414,19 +463,42 @@ describe("limit switch wait", () => {
     expect(f.waits.some((ms) => ms >= 29 * 60_000)).toBe(true);
     expect(f.appended.filter((item) => item.kind === limitWaitKind)).toHaveLength(1);
     const note = f.appended.find((item) => item.kind === limitWaitKind)!;
-    expect(note.data).toMatchObject({ rowId: `switch-${AT}`, provider: "claude", message: expect.stringMatching(/^Every Claude account is used up\. Kontor waits until \d\d:\d\d, then moves this chat to ChatGPT\.$/) });
+    expect(note.data).toMatchObject({ rowId: `switch-${AT}`, provider: "claude", message: expect.stringMatching(/^Every Claude account is used up\. At \d\d:\d\d this chat goes on with Claude if it has room again, otherwise with ChatGPT\.$/) });
     expect(note.data.until).toBe(iso(AT + 30 * 60_000));
     expect(f.switchSession).toHaveBeenCalledOnce();
     expect(f.switchSession.mock.calls[0]![0]).toMatchObject({ provider: "codex" });
   });
 
-  it("seeded defect: wait does not move when the vendor has room again after 30 minutes", async () => {
+  it("seeded defect: when the vendor has room again after the wait, the chat resumes on its own vendor once", async () => {
     const f = fixture({ atLimit: "wait", ready: new Set(["codex"]) });
     f.onWait.push(() => {}, () => { f.entries.push(zerosubRow()); }, () => f.setReady(new Set(["claude", "codex"])));
     await f.end();
     expect(f.appended.filter((item) => item.kind === limitWaitKind)).toHaveLength(1);
     expect(f.switchSession).not.toHaveBeenCalled();
     expect(f.appended.filter((item) => item.kind === limitNoteKind)).toHaveLength(0);
+    expect(f.send).toHaveBeenCalledOnce();
+    expect(f.send.mock.calls[0]![0]).toBe("Claude has room again. Pick up exactly where the work stopped, unless the latest instruction says to stop, pause or wait. Do not redo finished work.");
+    await f.end();
+    expect(f.send).toHaveBeenCalledOnce();
+  });
+
+  it("resume checks the chat again directly before sending and sends nothing when it is busy", async () => {
+    const f = fixture({ atLimit: "wait", ready: new Set(["claude"]), onReady: () => { f.agent.activeTurn = { turnId: "turn-3" }; } });
+    f.onWait.push(() => {}, () => { f.entries.push(zerosubRow()); });
+    await f.end();
+    expect(f.send).not.toHaveBeenCalled();
+    expect(f.switchSession).not.toHaveBeenCalled();
+  });
+
+  it("seeded defect: wait leaves a note when ZeroSub cannot see whether the vendor has room", async () => {
+    const f = fixture({ atLimit: "wait", ready: new Set(["codex"]) });
+    f.onWait.push(() => {}, () => { f.entries.push(zerosubRow()); }, () => f.setReady(null));
+    await f.end();
+    expect(f.switchSession).not.toHaveBeenCalled();
+    expect(f.send).not.toHaveBeenCalled();
+    expect(f.appended.filter((item) => item.kind === limitNoteKind)).toMatchObject([
+      { data: { message: "Kontor could not see whether Claude has room, so it left the chat here." } },
+    ]);
   });
 
   it("wait does nothing when ZeroSub or a person acted during the wait", async () => {
@@ -434,6 +506,39 @@ describe("limit switch wait", () => {
     f.onWait.push(() => {}, () => { f.entries.push(zerosubRow()); }, () => f.entries.push(says("user_message", "Stop here", "turn-2")));
     await f.end();
     expect(f.switchSession).not.toHaveBeenCalled();
+    expect(f.send).not.toHaveBeenCalled();
+  });
+
+  it("seeded defect: a turn end during a wait wakes it at once and handles the new limit", async () => {
+    const f = fixture({ atLimit: "wait", ready: new Set(["codex"]) });
+    f.onWait.push(
+      () => {},
+      () => { f.entries.push(zerosubRow()); },
+      { at: 5 * 60_000, run: () => {
+        const at = f.clock();
+        f.entries.push(says("user_message", "One more thing", "turn-2"), says("assistant_message", "You've hit your limit · resets 4pm", "turn-2"));
+        f.entries.push(zerosubRow({}, at));
+        void f.hook("turn-2");
+      } },
+    );
+    await f.end();
+    expect(f.switchSession).toHaveBeenCalledOnce();
+    expect(f.switchSession.mock.calls[0]![0]).toMatchObject({ provider: "codex" });
+    expect(f.appended.filter((item) => item.kind === limitWaitKind)).toHaveLength(2);
+  });
+
+  it("seeded defect: wait picks its target with the clock at which the wait ends", async () => {
+    const fleet = cloneFleet();
+    fleet.chains.lead = [["opus@high"]];
+    const f = fixture({ atLimit: "wait", provider: "codex", mode: "auto-review", ready: new Set(["claude"]), fleet });
+    f.entries.unshift({ item: { type: "provider_switch", fromProvider: "claude", toProvider: "codex" }, timestamp: iso(AT - 25 * 60_000) });
+    f.onWait.push(() => {}, () => { f.entries.push(zerosubRow({ family: "codex" })); });
+    await f.end();
+    expect(f.appended.filter((item) => item.kind === limitWaitKind)).toMatchObject([
+      { data: { message: expect.stringContaining("otherwise with Claude.") } },
+    ]);
+    expect(f.switchSession).toHaveBeenCalledOnce();
+    expect(f.switchSession.mock.calls[0]![0]).toMatchObject({ provider: "claude", model: "opus" });
   });
 
   it("seeded defect: a reload after a move does not move the same chat twice", async () => {
@@ -512,7 +617,7 @@ describe("limit switch wait", () => {
     expect(reads).not.toContain("old-agent");
     expect(reads).not.toContain("worker-agent");
     expect(appended.filter((item) => item.kind === limitWaitKind)).toHaveLength(1);
-    expect(appended.filter((item) => item.kind === limitWaitKind)[0]!.data.message).toContain("Kontor waits until");
+    expect(appended.filter((item) => item.kind === limitWaitKind)[0]!.data.message).toContain("this chat goes on with Claude if it has room again");
     expect(waits).toEqual([10 * 60_000]);
     expect(switched).toHaveLength(1);
   });
@@ -590,22 +695,56 @@ describe("limit switch ask", () => {
     expect(result).toMatchObject({ state: "refused", message: expect.stringContaining("used up") });
     expect(f.switchSession).not.toHaveBeenCalled();
   });
+
+  it("seeded defect: a person's press and its recheck still work after the ask is older than 45 minutes", async () => {
+    const f = fixture({ atLimit: "ask" });
+    f.entries.push(zerosubRow());
+    await f.end();
+    const id = f.appended.find((item) => item.kind === limitAskKind)!.data.id as string;
+    f.advance(60 * 60_000);
+    const result = await f.rpc("limit-switch.ask", { agentId: AGENT, id, action: "continue" });
+    expect(result).toMatchObject({ state: "moved", message: "Continued on sol." });
+    expect(f.switchSession).toHaveBeenCalledOnce();
+    expect(f.switchSession.mock.calls[0]![0]).toMatchObject({ provider: "codex", model: "gpt" });
+  });
 });
 
 describe("limit switch back", () => {
-  const afterMove = (f: ReturnType<typeof fixture>, from = "claude", to = "codex", handoff = true) => {
+  const afterMove = (f: ReturnType<typeof fixture>, options: { from?: string; to?: string; kontor?: boolean; since?: number } = {}) => {
+    const { from = "claude", to = "codex", kontor = true, since = 60 * 60_000 } = options;
     f.entries.splice(0, f.entries.length, says("user_message", "Fix the bug"));
     f.entries.push(
-      { item: { type: "provider_switch", fromProvider: from, toProvider: to, fromModel: "opus", toModel: "gpt" }, timestamp: iso(AT - 60_000) },
-      says("user_message", handoff ? `Kontor moved this chat from Claude to ChatGPT, because every Claude account has reached its usage limit. Run paseo logs ${AGENT}` : "Please continue on ChatGPT", "turn-2"),
+      { item: { type: "provider_switch", fromProvider: from, toProvider: to, fromModel: "opus", toModel: "gpt" }, timestamp: iso(AT - since) },
+      says("user_message", kontor ? `Kontor moved this chat from Claude to ChatGPT, because every Claude account has reached its usage limit. Run paseo logs ${AGENT}` : "Please continue on ChatGPT", "turn-2"),
       says("assistant_message", "Done", "turn-2"),
     );
-    f.agent.provider = to; f.agent.model = "gpt"; f.agent.currentModeId = "auto-review";
+    f.agent.provider = to; f.agent.model = to === "codex" ? "gpt" : "opus";
+    f.agent.currentModeId = to === "codex" ? "auto-review" : "auto";
+    if (kontor) f.agent.metadata = { "kontor.limit-move": { from, to } };
+    else if (f.agent.metadata) delete f.agent.metadata["kontor.limit-move"];
   };
+
+  it("seeded defect: a Kontor move writes one metadata key and the next turn offers back from it", async () => {
+    const f = fixture();
+    f.entries.push(zerosubRow());
+    await f.end();
+    expect(f.metadataWrites).toContainEqual({ "kontor.limit-move": { from: "claude", to: "codex" } });
+    expect(f.agent.metadata).toMatchObject({ "kontor.limit-move": { from: "claude", to: "codex" } });
+    expect(f.switchSession).toHaveBeenCalledOnce();
+    f.entries.splice(0, f.entries.length, says("user_message", "Plain history only"), says("assistant_message", "Finished", "turn-2"));
+    f.setReady(new Set(["claude", "codex"]));
+    await f.end();
+    expect(f.switchSession).toHaveBeenCalledOnce();
+    const offers = f.appended.filter((item) => item.kind === limitBackKind);
+    expect(offers).toHaveLength(1);
+    expect(offers[0]!.data).toMatchObject({ provider: "claude", label: "Claude", message: "Claude has room again" });
+    expect(f.metadataWrites).toContainEqual({ "kontor.limit-move": { from: "claude", to: "codex" } });
+  });
 
   it("offers once at the end of a turn when the first vendor has room again, and never moves by itself", async () => {
     const f = fixture();
     afterMove(f);
+    f.setReady(new Set(["claude", "codex"]));
     await f.end();
     expect(f.switchSession).not.toHaveBeenCalled();
     const offers = f.appended.filter((item) => item.kind === limitBackKind);
@@ -615,9 +754,61 @@ describe("limit switch back", () => {
     expect(f.appended.filter((item) => item.kind === limitBackKind)).toHaveLength(1);
   });
 
+  it("does not read the chat for the back offer at turn end when there is no move key", async () => {
+    const f = fixture();
+    f.entries.splice(0, f.entries.length, says("user_message", "Plain question"), says("assistant_message", "Plain answer", "turn-2"));
+    f.resetReads();
+    await f.end();
+    expect(f.timelineReads()).toBe(1);
+    expect(f.refreshes()).toBe(0);
+    expect(f.appended.filter((item) => item.kind === limitBackKind)).toHaveLength(0);
+  });
+
+  it("removes a move key whose destination is no longer the chat's provider", async () => {
+    const f = fixture({ provider: "opencode", mode: "build", metadata: { "kontor.limit-move": { from: "claude", to: "codex" } } });
+    f.entries.splice(0, f.entries.length, says("user_message", "Plain question"), says("assistant_message", "Plain answer", "turn-2"));
+    await f.end();
+    expect(f.metadataWrites).toContainEqual({ "kontor.limit-move": null });
+    expect(f.agent.metadata?.["kontor.limit-move"]).toBeUndefined();
+    expect(f.appended.filter((item) => item.kind === limitBackKind)).toHaveLength(0);
+  });
+
+  it("removes the move key after Stay here", async () => {
+    const f = fixture();
+    afterMove(f);
+    f.setReady(new Set(["claude", "codex"]));
+    await f.end();
+    const id = f.appended.find((item) => item.kind === limitBackKind)!.data.id as string;
+    expect(await f.rpc("limit-switch.back", { agentId: AGENT, id, action: "stay" })).toMatchObject({ state: "stayed" });
+    expect(f.metadataWrites).toContainEqual({ "kontor.limit-move": null });
+    expect(f.agent.metadata?.["kontor.limit-move"]).toBeUndefined();
+    expect(f.switchSession).not.toHaveBeenCalled();
+  });
+
+  it("removes the move key after Back and never offers again", async () => {
+    const f = fixture();
+    afterMove(f);
+    f.setReady(new Set(["claude", "codex"]));
+    await f.end();
+    const id = f.appended.find((item) => item.kind === limitBackKind)!.data.id as string;
+    const first = await f.rpc("limit-switch.back", { agentId: AGENT, id, action: "back" });
+    expect(first).toMatchObject({ state: "moved", message: "Moved back to Claude." });
+    expect(f.switchSession).toHaveBeenCalledOnce();
+    expect(f.switchSession.mock.calls[0]![0]).toMatchObject({ provider: "claude", model: "opus", modeId: "auto" });
+    expect(f.switchSession.mock.calls[0]![0].text.startsWith("Kontor returned this chat to Claude")).toBe(true);
+    expect(f.metadataWrites).toContainEqual({ "kontor.limit-move": null });
+    expect(f.agent.metadata?.["kontor.limit-move"]).toBeUndefined();
+    const second = await f.rpc("limit-switch.back", { agentId: AGENT, id, action: "back" });
+    expect(second).toMatchObject({ state: "moved" });
+    expect(f.switchSession).toHaveBeenCalledOnce();
+    await f.end();
+    expect(f.appended.filter((item) => item.kind === limitBackKind)).toHaveLength(1);
+  });
+
   it("seeded defect: no back offer in a chat a person moved", async () => {
     const f = fixture();
-    afterMove(f, "claude", "codex", false);
+    afterMove(f, { kontor: false });
+    f.setReady(new Set(["claude", "codex"]));
     await f.end();
     expect(f.appended.filter((item) => item.kind === limitBackKind)).toHaveLength(0);
     expect(f.switchSession).not.toHaveBeenCalled();
@@ -626,13 +817,13 @@ describe("limit switch back", () => {
   it("seeded defect: Back moves once and never bounces back and forth", async () => {
     const f = fixture();
     afterMove(f);
+    f.setReady(new Set(["claude", "codex"]));
     await f.end();
     const id = f.appended.find((item) => item.kind === limitBackKind)!.data.id as string;
     const first = await f.rpc("limit-switch.back", { agentId: AGENT, id, action: "back" });
     expect(first).toMatchObject({ state: "moved", message: "Moved back to Claude." });
     expect(f.switchSession).toHaveBeenCalledOnce();
     expect(f.switchSession.mock.calls[0]![0]).toMatchObject({ provider: "claude", model: "opus", modeId: "auto" });
-    expect(f.switchSession.mock.calls[0]![0].text.startsWith("Kontor returned this chat to Claude")).toBe(true);
     const second = await f.rpc("limit-switch.back", { agentId: AGENT, id, action: "back" });
     expect(second).toMatchObject({ state: "moved" });
     expect(f.switchSession).toHaveBeenCalledOnce();
@@ -640,21 +831,55 @@ describe("limit switch back", () => {
     expect(f.appended.filter((item) => item.kind === limitBackKind)).toHaveLength(1);
   });
 
-  it("Stay closes the back offer without moving, and a continued chat closes it too", async () => {
+  it("keeps the back offer open through later messages and moves when pressed", async () => {
     const f = fixture();
     afterMove(f);
+    f.setReady(new Set(["claude", "codex"]));
     await f.end();
     const id = f.appended.find((item) => item.kind === limitBackKind)!.data.id as string;
-    expect(await f.rpc("limit-switch.back", { agentId: AGENT, id, action: "stay" })).toMatchObject({ state: "stayed" });
+    f.entries.push(says("user_message", "Next task", "turn-3"), says("assistant_message", "Done again", "turn-3"));
+    expect(await f.rpc("limit-switch.back", { agentId: AGENT, id, action: "read" })).toEqual({ state: "open", message: null });
+    expect(await f.rpc("limit-switch.back", { agentId: AGENT, id, action: "back" })).toMatchObject({ state: "moved", message: "Moved back to Claude." });
+    expect(f.switchSession).toHaveBeenCalledOnce();
+  });
+
+  it("seeded defect: a Back press while the chat is working says so and changes nothing", async () => {
+    const f = fixture();
+    afterMove(f);
+    f.setReady(new Set(["claude", "codex"]));
+    await f.end();
+    const id = f.appended.find((item) => item.kind === limitBackKind)!.data.id as string;
+    f.agent.activeTurn = { turnId: "turn-3" };
+    const busy = await f.rpc("limit-switch.back", { agentId: AGENT, id, action: "back" });
+    expect(busy).toEqual({ state: "open", message: "This chat is working. Press again when it is idle." });
     expect(f.switchSession).not.toHaveBeenCalled();
-    const g = fixture();
-    afterMove(g);
-    await g.end();
-    const gid = g.appended.find((item) => item.kind === limitBackKind)!.data.id as string;
-    g.entries.push(says("user_message", "Next task", "turn-3"));
-    expect(await g.rpc("limit-switch.back", { agentId: AGENT, id: gid, action: "read" })).toMatchObject({ state: "continued" });
-    expect(await g.rpc("limit-switch.back", { agentId: AGENT, id: gid, action: "back" })).toMatchObject({ state: "continued" });
-    expect(g.switchSession).not.toHaveBeenCalled();
+    expect(f.metadataWrites.filter((patch) => "kontor.limit-move" in patch)).toEqual([]);
+    f.agent.activeTurn = null;
+    expect(await f.rpc("limit-switch.back", { agentId: AGENT, id, action: "back" })).toMatchObject({ state: "moved" });
+    expect(f.switchSession).toHaveBeenCalledOnce();
+  });
+
+  it("seeded defect: handles a new limit before offering back when the first vendor has room again", async () => {
+    const f = fixture();
+    afterMove(f);
+    f.entries.push(says("user_message", "More work", "turn-3"), says("assistant_message", "You've hit your limit · resets 4pm", "turn-3"), zerosubRow({ family: "codex" }));
+    f.setReady(new Set(["claude"]));
+    await f.end({ kind: "completed" }, {}, "turn-3");
+    expect(f.switchSession).toHaveBeenCalledOnce();
+    expect(f.switchSession.mock.calls[0]![0]).toMatchObject({ provider: "claude", model: "opus" });
+    expect(f.appended.filter((item) => item.kind === limitBackKind)).toHaveLength(0);
+  });
+
+  it("offers no back when the host has no metadata, and a move still works", async () => {
+    const f = fixture({ metadataHost: false });
+    f.entries.push(zerosubRow());
+    await f.end();
+    expect(f.switchSession).toHaveBeenCalledOnce();
+    expect(f.appended.filter((item) => item.kind === limitNoteKind)).toHaveLength(0);
+    f.setReady(new Set(["claude", "codex"]));
+    await f.end();
+    expect(f.appended.filter((item) => item.kind === limitBackKind)).toHaveLength(0);
+    expect(f.switchSession).toHaveBeenCalledOnce();
   });
 
   it("offers no back when the first vendor still has no room and leaves workers alone", async () => {
@@ -667,5 +892,47 @@ describe("limit switch back", () => {
     afterMove(worker);
     await worker.end();
     expect(worker.appended).toEqual([]);
+  });
+});
+
+describe("limit switch recovery", () => {
+  it("seeded defect: a recovered chat that fails gets the same note as any other", async () => {
+    const targetEntries: Entry[] = [says("user_message", "Fix"), says("assistant_message", "You've hit your limit"), zerosubRow({}, AT - 20 * 60_000)];
+    const recent = { id: AGENT, provider: "claude", model: "opus", title: "LSA • A", currentModeId: "auto", options: {}, labels: {}, updatedAt: iso(AT) };
+    const appended: Appended[] = [];
+    const recoveryPaseo = {
+      hosts: { list: async () => ({ self: { serverId: "host" } }) },
+      providers: {
+        snapshot: async () => { throw new Error("providers unreadable"); },
+        waitForReady: async () => { throw new Error("providers unreadable"); },
+      },
+      agents: {
+        list: async () => ({ entries: [{ agent: recent, project: null }], pageInfo: { hasMore: false } }),
+        ref: () => ({
+          refresh: async () => ({ agent: { ...recent } }),
+          timeline: {
+            refetch: async () => ({ entries: [...targetEntries] }),
+            append: async (item: Entry["item"]) => { appended.push(item); targetEntries.push({ item: { ...item, pluginId: "kontor" }, timestamp: iso(AT + 10 * 60_000) }); },
+          },
+        }),
+      },
+    };
+    let clock = AT;
+    const server = {
+      registerSettings: () => ({ read: async () => ({ status: "ready" as const, revision: "r1", values: { atLimit: "wait" as const, modes: { ...MODES } } }) }),
+      addHook: () => () => {},
+      handle: () => {},
+    };
+    const stop = contributeLimitSwitch(server as unknown as PluginServerContext, vi.fn() as unknown as SwitchSession, {
+      readyVendors: async () => new Set(["codex"]), now: () => clock,
+      wait: async (ms) => { clock += ms; await new Promise((done) => setImmediate(done)); },
+      readFleet: async () => cloneFleet(),
+      openRecovery: async () => ({ paseo: recoveryPaseo as never, close: vi.fn() }),
+    });
+    stops.push(stop);
+    for (let i = 0; i < 400; i += 1) await new Promise((done) => setImmediate(done));
+    expect(appended.filter((item) => item.kind === limitNoteKind)).toMatchObject([
+      { data: { message: "Kontor could not finish this chat's move. Check its model before you continue." } },
+    ]);
   });
 });

@@ -347,22 +347,27 @@ sign-in or routing changes.
 
 ## When a vendor runs out
 
-The **Fleet** page has a **Your chats** card below the vendor room line. It
-holds three choices for every chat whose vendor is used up: **Wait 30 min, then
-move** (default), **Move at once** and **Ask me**. The choice is a host plugin
+The **Fleet** page has a **When a vendor is used up** card below the vendor
+room line. Its first small line says **Your own chats, not Kontor's workers.**
+It holds three choices for every chat whose vendor is used up: **Wait 30 min,
+then move** (default), **Move at once** and **Ask me**. The chosen choice's
+sentence shows below the buttons on a phone too. The choice is a host plugin
 setting, saved directly when pressed; it does not go through fleet review or
 apply. The old **More → Settings → When a vendor runs out** card is gone.
 
 - **The order.** At the limit, Kontor reads the active fleet and takes the steps
   of the chat's own role. The role is the chat's `role` label, or without one
-  the role code at the start of its title (`LSA • ...`). A chat with no role
-  takes the LSA steps. An unknown role, a role without a binding, or an
-  unreadable or ambiguous active fleet leaves the chat where it is, with one
-  note. LSA follows `leadership/<team>/lsa` and TPM `leadership/<team>/tpm`.
-  Kontor skips free models, models marked unavailable, and steps on the chat's
-  own provider; alternatives in one step are tried in their order. The provider
-  is Paseo's plain provider (`claude`, `codex`, `opencode`, `cursor`) from the
-  model's fleet domain; ZeroSub chooses the account inside a vendor.
+  the role code at the start of its title (`LSA • ...`); a title that starts
+  with a ticket key (`ABC-123 • ...`) has no role and follows the LSA steps. A
+  chat with no role takes the LSA steps. A chat with another role stays with
+  one note: `Kontor left this chat here. It moves only lead chats (LSA, TPM);
+  this one is QA.` A role without a binding, or an unreadable or ambiguous
+  active fleet, also leaves the chat where it is, with one note. LSA follows
+  `leadership/<team>/lsa` and TPM `leadership/<team>/tpm`. Kontor skips free
+  models, models marked unavailable, and steps on the chat's own provider;
+  alternatives in one step are tried in their order. The provider is Paseo's
+  plain provider (`claude`, `codex`, `opencode`, `cursor`) from the model's
+  fleet domain; ZeroSub chooses the account inside a vendor.
 - **Who does what.** ZeroSub switches accounts within one vendor. Kontor acts
   only on ZeroSub's final row, for Claude and ChatGPT chats, and uses Paseo's
   provider switch. Turn off ZeroSub's option to continue on another provider.
@@ -373,12 +378,19 @@ apply. The old **More → Settings → When a vendor runs out** card is gone.
 - **You choose the permissions.** The host setting stores one mode per provider.
   A version 1 list is read once: an empty list becomes **Ask me**; a filled list
   becomes **Wait 30 min, then move** and carries its modes over, one per
-  provider. A provider without a saved mode is skipped, and the Fleet card says
-  **Choose a permission mode for &lt;vendor&gt;** with its picker. Kontor skips
-  any target whose mode Paseo does not rank or ranks looser than the chat's own.
-  That ranking has four levels and does not compare the vendors' rules:
-  OpenCode's Build follows your OpenCode configuration. It has neither the
-  checks of Claude's Auto mode nor the sandbox of ChatGPT's Auto-review.
+  provider. A provider without a saved mode is skipped. The card shows one
+  wrapping line of small chips after **Moves to** for the vendors in the LSA
+  and TPM chains, without free and unavailable models: **ChatGPT ·
+  auto-review**, **Claude · auto**, **OpenCode · choose mode**. A chip without a
+  saved mode is the one that stands out. A tap opens that vendor's picker below
+  the line, also to change a saved mode, offering only modes Paseo ranks; an
+  unranked mode is never saved. A vendor with no ranked mode is not a chip but
+  the muted text `Cursor cannot be used: Paseo does not say how strict its
+  modes are.` Kontor skips any target whose mode Paseo does not rank or ranks
+  looser than the chat's own. That ranking has four levels and does not compare
+  the vendors' rules: OpenCode's Build follows your OpenCode configuration. It
+  has neither the checks of Claude's Auto mode nor the sandbox of ChatGPT's
+  Auto-review.
 - **Chats that ask you stay.** Automatic moves (Wait and Move at once) require a
   chat that already runs without asking a person: Claude in Auto or Bypass,
   ChatGPT in Auto-review or Full Access. A chat with its own vendor settings,
@@ -387,28 +399,51 @@ apply. The old **More → Settings → When a vendor runs out** card is gone.
   **Back ...** may move a permission-asking chat if the target's ranked level is
   not looser than the chat's own ceiling.
 - **Wait.** At the limit Kontor writes one note: `Every Claude account is used
-  up. Kontor waits until HH:MM, then moves this chat to <next>.` After 30
-  minutes it looks again: ZeroSub's row must still be the last word, the chat
-  idle, and the vendor still without room, then it moves with every check
-  above. If the vendor has room again, or ZeroSub or a person acted meanwhile,
-  it does nothing. The wait survives a plugin reload: at start Kontor looks
-  once at recently stopped chats (under 45 minutes old, a small page rather
-  than every chat) and continues a still-valid wait.
+  up. At HH:MM this chat goes on with Claude if it has room again, otherwise
+  with ChatGPT.` The target is chosen with the clock at which the wait ends. A
+  turn end in the same chat ends its wait at once and is handled straight away;
+  a move that has started is never interrupted. After 30 minutes Kontor looks
+  again: ZeroSub's row must still be the last word, the chat idle, and every
+  source rule must pass. If the first vendor has room again, Kontor checks the
+  chat again directly before sending one message in the same chat: `<vendor>
+  has room again. Pick up exactly where the work stopped, unless the latest
+  instruction says to stop, pause or wait. Do not redo finished work.` It
+  sends never twice and under the same conditions as a move: the row is still
+  the last word, idle, unattended and without a `fleet` or `kontor.*` label. If
+  ZeroSub does not answer whether the vendor has room, Kontor leaves one note:
+  `Kontor could not see whether <vendor> has room, so it left the chat here.`
+  Otherwise it moves with every check above. If ZeroSub or a person acted
+  meanwhile, it does nothing. The wait survives a plugin reload: at start
+  Kontor looks once at recently stopped chats (under 45 minutes old, a small
+  page rather than every chat) with Paseo's public client and continues a
+  still-valid wait; a recovered chat that fails gets the same note as any
+  other.
 - **Ask.** One message in the chat says what is used up and offers **Continue
-  on &lt;model&gt;** and **Stay**. Continue runs the same move with the same
-  checks at that moment; pressing twice moves once. **Stay** closes the message.
-  If the chat goes on otherwise, the message updates to say so and drops its
-  buttons.
-- **Back.** When Kontor moved a chat and its first vendor has room again, at
-  the end of a turn the chat offers once **&lt;Vendor&gt; has room again** with
-  **Back to &lt;Vendor&gt;** and **Stay here**. Kontor never moves back by
-  itself and uses no timer. It offers only in chats whose last vendor change
-  Kontor made; a person's own move gets no offer, and the back move itself does
-  not trigger another.
+  on &lt;model&gt;** and **Stay**; Continue uses the selected primary-button
+  style and Stay a normal outlined button, readable in both themes. Continue
+  runs the same move with the same checks at that moment; pressing twice moves
+  once. A person's press and recheck have no age limit: only the row still
+  being the last word counts. **Stay** closes the message. If the chat goes on
+  otherwise, the message updates to say so and drops its buttons.
+- **Back.** After Kontor moves a chat it writes one chat metadata key,
+  `kontor.limit-move`, with `{from, to}`. When the first vendor has room again,
+  at the end of a turn that did not end at a limit, the chat offers **&lt;Vendor&gt;
+  has room again** with **Back to &lt;Vendor&gt;** and **Stay here**. A turn end
+  handles a new limit first; the offer belongs to a turn that did not end at a
+  limit. At a turn end with no key there is no read for the offer. A key whose
+  `to` is not the chat's present provider means a person moved it, so the key
+  is removed. The offer stays open through later messages while the chat is on
+  the moved-to vendor and nobody chose **Stay here**; a press while the chat
+  works answers `This chat is working. Press again when it is idle.` and
+  changes nothing. The key is removed after Back and after **Stay here**. A host
+  without chat metadata gets no back offer and nothing else changes. Kontor
+  never moves back by itself and uses no timer.
 - **One attempt per limit.** Kontor skips a vendor whose accounts are used up,
   one it cannot check and one the chat left in the last 30 minutes. It checks
   the chat again just before the move, so a new message from you or a choice at
-  ZeroSub's account button wins. If the chat stays, one note in it says why.
+  ZeroSub's account button wins. If the chat stays, one note in it says why; if
+  a recovered or moved chat fails, the note is `Kontor could not finish this
+  chat's move. Check its model before you continue.`
 - **What the chat loses.** The next model receives the latest part of the
   history and the command that reads all of it. Commands that ran in the
   background may stop with the move; the first message says so.
@@ -418,7 +453,7 @@ apply. The old **More → Settings → When a vendor runs out** card is gone.
 
 `test/limit-switch.test.ts` covers the decisions, `test/limit-switch-views.test.tsx`
 the chat note, question and back offer, and `test/fleet-your-chats.test.tsx`
-the Fleet card and its permission-mode picker.
+the Fleet card and its permission-mode chips.
 
 ## Host monitor
 
@@ -2449,13 +2484,18 @@ vendor, a signed-out or disabled account, malformed state or no answer as
 `unknown`, never `ready`. A settled room read is dropped once read so the next
 opening asks again.
 
-Below the room line, **Your chats** holds every chat's limit choice (**Wait 30
-min, then move**, **Move at once**, **Ask me**) in one row on a wide screen and
-compact on a phone. Choosing saves the host `limit-switch` setting directly.
-Each non-free usable model provider without a saved permission mode is named
-with **Choose a permission mode for &lt;vendor&gt;**, which opens the modes this
-host lists for that provider; a mode Paseo does not rank is refused and never
-saved. The vendor labels come from the plain Paseo provider names.
+Below the room line, **When a vendor is used up** holds every chat's limit
+choice (**Wait 30 min, then move**, **Move at once**, **Ask me**) in one row on
+a wide screen and compact on a phone, with the first line **Your own chats, not
+Kontor's workers.** and the chosen sentence below the buttons on both widths.
+Choosing saves the host `limit-switch` setting directly. After **Moves to**, one
+wrapping chip line shows each vendor in the LSA and TPM chains, without free and
+unavailable models, as **&lt;Vendor&gt; · &lt;saved mode&gt;** or **&lt;Vendor&gt;
+· choose mode**; the missing-mode chip stands out. A tap opens that vendor's
+picker below the line, also to change a saved mode, and only modes Paseo ranks
+are offered. A vendor without a ranked mode is the muted text **&lt;Vendor&gt;
+cannot be used: Paseo does not say how strict its modes are.** The vendor labels
+come from the plain Paseo provider names.
 
 `fleet.read`, `fleet.check`, `fleet.apply` and `fleet.room` call
 `kontor-fleet` beside the configured `KONTOR_PLUGIN_CLI_COMMAND` (or

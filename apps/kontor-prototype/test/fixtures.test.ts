@@ -76,7 +76,7 @@ describe("current plugin contracts", () => {
       .toMatchObject({ state: "refused", agentId: null, message: "Speed warp is not offered for this model." });
     expect(await callPluginRpc(executeCreate, invoke, { ...base, requestId: crypto.randomUUID(), provider: "opencode", model: "gpt-6-astra", effort: null, modeId: null }))
       .toMatchObject({ state: "refused", message: "Model gpt-6-astra is not selectable for OpenCode." });
-    expect((await callPluginRpc(executeCreate, invoke, { ...base, requestId: crypto.randomUUID(), provider: "opencode", model: "zai-coding-plan/glm-5.3", effort: null, modeId: null })).state).toBe("verified");
+    expect((await callPluginRpc(executeCreate, invoke, { ...base, requestId: crypto.randomUUID(), provider: "opencode", model: "zai-coding-plan/glm-5.3", effort: null, modeId: "build" })).state).toBe("verified");
     expect(added.size).toBe(2);
     await expect(invoke("sessions.summary-save", {})).rejects.toThrow("Unsupported fixture creation RPC sessions.summary-save");
   });

@@ -96,7 +96,7 @@ describe("Fleet page fixture", () => {
 
     const replaced = replaceModel(view, draft, "flash", "grok");
     expect(replaced.chains.lead).toEqual([["opus@xhigh"], ["grok@xhigh"], ["tiny"]]);
-    expect(replaced.chains.build).toEqual([["grok@xhigh"], ["sol@xhigh"]]);
+    expect(replaced.chains.build).toEqual([["grok@xhigh"], ["sol@xhigh"], ["composer@high"]]);
     expect(replaced.chains.check).toEqual([["sol@xhigh"], ["opus@xhigh"], ["grok@xhigh"]]);
     expect(replaced.chains.judge).toBe(draft.chains.judge);
     expect(changedRoles(view, replaced).map((role) => role.ref).sort()).toEqual(shared.map((role) => role.ref).sort());

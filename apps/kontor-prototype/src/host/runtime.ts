@@ -405,9 +405,9 @@ export async function saveHostMonitor(values: unknown, revision: string): Promis
   return true;
 }
 
-// The Limit switch settings document lives in fixture memory; `limit=` picks the choice and `modes=saved` fills every provider.
+// The Limit switch settings document lives in fixture memory; `limit=` picks the choice and `modes=saved` fills Claude and ChatGPT.
 const limitChoice = params.get("limit") === "move" || params.get("limit") === "ask" ? params.get("limit") as "move" | "ask" : "wait";
-const savedModes = params.get("modes") === "saved" ? { claude: "default", codex: "fixture-mode" } : {};
+const savedModes = params.get("modes") === "saved" ? { claude: "auto", codex: "auto-review" } : {};
 let limitSwitchValues: LimitSwitchSettings = limitSwitchSettingsSchema.parse({ atLimit: limitChoice, modes: savedModes });
 let limitSwitchRevision = 1;
 let limitSwitchSaving = false;
