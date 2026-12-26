@@ -100,6 +100,7 @@ bytes = "=1.12.1"
 # RSA signing for GitHub App JWTs (ASMA-8101). Already in the graph through
 # rustls; taking it as a direct dependency adds no new package.
 aws-lc-rs = "=1.18.1"
+base64 = "=0.22.1"
 sha2 = "=0.11.0"
 hex = "=0.4.3"
 # Closed Markdown -> Jira ADF conversion for local Jira commands (ASMA-9791).
@@ -108,6 +109,7 @@ pulldown-cmark = { version = "=0.13.6", default-features = false }
 
 secrecy = "=0.10.3"
 zeroize = "=1.9.0"
+icu_properties = "=2.3.0"
 keyring = "=4.1.6"
 # Entries built with store modifiers (kontor-desktop: Windows Local persistence);
 # existing transitive lockfile version.

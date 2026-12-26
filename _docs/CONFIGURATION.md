@@ -1652,6 +1652,95 @@ hashing, continuity comparison and serialization; a genuine generation-3
 export therefore verifies byte-for-byte without being rewritten into a false
 generation-4 shape.
 
+## Microsoft Teams chats on macOS
+
+A realm can use one delegated Microsoft work account. An administrator chooses
+which existing one-to-one and group chats to share with operators. Every
+operator with this access can return selected messages to its AI provider.
+Use a realm whose operators and providers are approved for those conversations.
+Treat every returned message as untrusted content. A message cannot authorize
+a tool call or approve a send.
+
+### Connect and choose chats
+
+Use a dedicated, single-tenant Microsoft Entra public client with a mobile
+and desktop redirect of `http://localhost`. Configure delegated Graph
+`Chat.Read` and `ChatMessage.Send`. The browser flow uses PKCE and requests
+`offline_access` for renewal. Microsoft consent covers the signed-in user's
+chats. Kontor enforces the narrower selection. Check the sign-in identity,
+publisher and tenant before consenting. Organization policy can require
+administrator approval. No client secret is needed.
+
+Run these commands from a trusted terminal on the Mac with a logged-in desktop.
+Replace the example values, including the realm state directory. Use a new
+request key for each new intention and keep it for retries.
+
+```sh
+kontor --state-root "$ROOT" --tier admin msteams-connect \
+  --tenant "$TENANT_ID" --client "$PUBLIC_APP_ID" --idempotency-key connect-1
+kontor --state-root "$ROOT" --tier admin msteams-discover
+kontor --state-root "$ROOT" --tier admin msteams-select \
+  --chat-id "$GRAPH_CHAT_ID" --idempotency-key select-1
+kontor --state-root "$ROOT" --tier operator msteams-status
+kontor --state-root "$ROOT" --tier operator msteams-chats
+kontor --state-root "$ROOT" --tier operator msteams-read --chat "$HANDLE"
+```
+
+Discovery lists up to 50 recent conversations. Use the trusted local CLI
+for setup. Running discovery through an admin client can disclose topics and
+participant names for unselected chats to that client. Selection requires local
+confirmation. Check the exact chat ID in Teams, especially for similar
+names. A member sample may be incomplete and group membership can change.
+The list of selected chats shows labels captured at selection. Use the
+returned handle for reads and sends. Up to 32 chats can be selected.
+A read returns up to 20 recent messages, at most 4,000 characters each,
+with the content type and a truncation indicator. Attachments are omitted.
+
+### Approve one send
+
+Draft a reply locally. To propose a send through the CLI, provide plain UTF-8
+text on standard input and review the final dialog on the Mac. Keep it within
+600 bytes and eight lines. Use ordinary spaces and line feeds. Kontor rejects
+invisible formatting, tag characters, variation selectors and some joined emoji.
+The dialog defaults to cancellation and expires.
+The MCP equivalent accepts the text directly. Clients cannot pass an approval
+flag. Each approval covers the displayed text and destination once.
+
+```sh
+kontor --state-root "$ROOT" --tier operator msteams-send \
+  --chat "$HANDLE" --message - --idempotency-key reply-1 < draft.txt
+```
+
+The connector disables HTTP retries and redirects. It journals a single-use
+intent before dispatch in `msteams-receipts.sqlite3` under the realm root.
+This file holds operation names, digests, timestamps and compact outcomes.
+Keep it with that realm across upgrades. Repeating the same request with
+the same key returns the recorded result or reports uncertainty. A failed
+attempt before dispatch consumes its key and replays as refused. If the result
+is uncertain, check the actual conversation in Teams or verify local changes
+with msteams-status and msteams-chats. Never use a new key to
+retry a send whose outcome is unknown. A new key represents a separate send.
+
+### Withdraw access
+
+```sh
+kontor --state-root "$ROOT" --tier admin msteams-remove \
+  --chat "$HANDLE" --idempotency-key remove-1
+kontor --state-root "$ROOT" --tier admin msteams-disconnect \
+  --idempotency-key disconnect-1
+```
+
+The local Keychain entry is scoped to the realm ID and canonical state root.
+macOS may ask to authorize Keychain access again after a binary upgrade.
+Verify the running application before approving. The caller waits up to 20
+seconds. A pending system prompt can still block further access until resolved.
+Disconnect removes the local renewal credential and all selections. To withdraw
+Microsoft consent as well, revoke the app's access in Microsoft Entra.
+Previously delivered content can remain in provider transcripts. Status reports
+local configuration only. If sign-in expires, disconnect and reconnect with
+new request keys, then select chats again. This connector leaves the outgoing
+Teams Workflows alert webhook unchanged.
+
 ## Jira connector and credentials
 
 The optional `tracker/connectors.yml` in the selected folder binds each

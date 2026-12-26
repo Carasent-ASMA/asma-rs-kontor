@@ -1876,11 +1876,41 @@ pub(crate) fn arguments(
         let Some(raw) = matches.get_one::<String>(argument.name) else {
             continue;
         };
+        let message;
+        let raw = if tool.name == "kontor_msteams_send" && argument.name == "message" {
+            if raw != "-" {
+                return Err("Use --message - and provide the Teams text on standard input".into());
+            }
+            message = read_message(std::io::stdin().lock())?;
+            &message
+        } else {
+            raw
+        };
         let value = convert(argument.ty, raw)
             .map_err(|rule| format!("--{} is not valid: {rule}", flag_name(argument.name)))?;
         object.insert(argument.name.to_owned(), value);
     }
     Ok(serde_json::Value::Object(object))
+}
+
+fn read_message(input: impl std::io::Read) -> Result<String, String> {
+    use std::io::Read;
+    let mut text = String::new();
+    input
+        .take(601)
+        .read_to_string(&mut text)
+        .map_err(|_| "Expected UTF-8 Teams text on standard input".to_owned())?;
+    if text.len() > 600 || text.trim().is_empty() {
+        return Err("Expected 1 to 600 bytes of Teams text".into());
+    }
+    Ok(text)
+}
+
+#[test]
+fn msteams_stdin_is_bounded_and_preserves_text() {
+    assert_eq!(read_message("hello\n".as_bytes()).unwrap(), "hello\n");
+    assert!(read_message(" ".as_bytes()).is_err());
+    assert!(read_message("x".repeat(601).as_bytes()).is_err());
 }
 
 /// Convert one text value into the JSON shape its declared type calls for.
