@@ -1,8 +1,8 @@
-//! `kontor fleet`: hand agent-work commands to the workflow pack's program.
+//! `kontor fleet` and `kontor plan`: hand commands to the workflow pack's program.
 //!
-//! The rules live in `kontor-fleet`. This group declares one shared table for
-//! its commands and options, gives them help and completion, chooses the
-//! folder and hands the terminal over. There is no second implementation.
+//! The rules live in `kontor-fleet`. These groups declare one shared table per
+//! group for their commands and options, give them help and completion, choose
+//! the folder and hand the terminal over. There is no second implementation.
 
 use std::ffi::OsStr;
 use std::io::ErrorKind;
@@ -10,7 +10,7 @@ use std::path::Path;
 use std::process::Command;
 
 use clap::{Arg, ArgAction, ArgMatches, Command as ClapCommand, ValueHint};
-use clap_complete::engine::{ArgValueCompleter, CompletionCandidate};
+use clap_complete::engine::{ArgValueCompleter, CompletionCandidate, PathCompleter};
 use serde_yaml_ng::Value as Yaml;
 
 use crate::output::{self, ExitClass};
@@ -29,6 +29,7 @@ enum ValueKind {
 enum Completion {
     None,
     BindingKey,
+    MarkdownFile,
 }
 
 struct OptionSpec {
@@ -101,6 +102,13 @@ const CONFIG_DIR: OptionSpec = dir(
     "config_dir",
     "config-dir",
     "Private config folder; overrides KONTOR_CONFIG_DIR",
+);
+
+const PROJECT_KEY: OptionSpec = value(
+    "project_key",
+    "project-key",
+    "KEY",
+    "Tracker project key; overrides the selected config folder's key",
 );
 
 struct CommandSpec {
@@ -281,6 +289,112 @@ const COMMANDS: &[CommandSpec] = &[
     },
 ];
 
+struct PositionalSpec {
+    id: &'static str,
+    value_name: &'static str,
+    required: bool,
+    multiple: bool,
+    completion: Completion,
+    help: &'static str,
+}
+
+struct PlanCommandSpec {
+    name: &'static str,
+    about: &'static str,
+    options: &'static [OptionSpec],
+    positionals: &'static [PositionalSpec],
+}
+
+const fn plan_positional(
+    id: &'static str,
+    value_name: &'static str,
+    required: bool,
+    multiple: bool,
+    completion: Completion,
+    help: &'static str,
+) -> PositionalSpec {
+    PositionalSpec {
+        id,
+        value_name,
+        required,
+        multiple,
+        completion,
+        help,
+    }
+}
+
+const PLAN_ONE: &[PositionalSpec] = &[plan_positional(
+    "plan",
+    "PLAN",
+    true,
+    false,
+    Completion::MarkdownFile,
+    "Plan file to read or update.",
+)];
+
+const PLANS: &[PositionalSpec] = &[plan_positional(
+    "plans",
+    "PLANS",
+    true,
+    true,
+    Completion::MarkdownFile,
+    "Plan files to validate.",
+)];
+
+/// The one command and option table for the `plan` group.
+const PLAN_COMMANDS: &[PlanCommandSpec] = &[
+    PlanCommandSpec {
+        name: "validate",
+        about: "Check saved PLANS without edits; report PASS and source SHA-256.",
+        options: &[
+            flag(
+                "for_launch",
+                "for-launch",
+                "Also require Jira bindings (and Kontor IDs on governed plans). Checks structure; does not authorize launch or verify remote bindings.",
+            ),
+            value(
+                "tasks",
+                "tasks",
+                "IDS",
+                "With --for-launch on a milestone plan: require bindings only on the epic, these comma-separated tasks and their depends_on closure.",
+            ),
+            PROJECT_KEY,
+            CONFIG_DIR,
+        ],
+        positionals: PLANS,
+    },
+    PlanCommandSpec {
+        name: "sync",
+        about: "Update PLAN's derived view; never invent dependencies or bindings.",
+        options: &[PROJECT_KEY, CONFIG_DIR],
+        positionals: PLAN_ONE,
+    },
+    PlanCommandSpec {
+        name: "export",
+        about: "Validate PLAN and print its graph as JSON without editing it.",
+        options: &[PROJECT_KEY, CONFIG_DIR],
+        positionals: PLAN_ONE,
+    },
+    PlanCommandSpec {
+        name: "render",
+        about: "Print PLAN's derived view without editing it.",
+        options: &[PROJECT_KEY, CONFIG_DIR],
+        positionals: PLAN_ONE,
+    },
+    PlanCommandSpec {
+        name: "check-changes",
+        about: "Validate changed current plans from Git blobs, preserving closed history.",
+        options: &[
+            flag("staged", "staged", "Check staged changes"),
+            value("head", "head", "REV", "Check the plan at this revision"),
+            value("base", "base", "REV", "Compare against this base revision"),
+            PROJECT_KEY,
+            CONFIG_DIR,
+        ],
+        positionals: &[],
+    },
+];
+
 pub(crate) fn group() -> ClapCommand {
     let mut group = ClapCommand::new("fleet")
         .about("Start, check and record Paseo-direct agent work.")
@@ -290,6 +404,49 @@ pub(crate) fn group() -> ClapCommand {
         let mut sub = ClapCommand::new(command.name).about(command.about);
         for option in command.options {
             sub = sub.arg(build_arg(option));
+        }
+        group = group.subcommand(sub);
+    }
+    group
+}
+
+fn build_positional(spec: &PositionalSpec) -> Arg {
+    let mut arg = Arg::new(spec.id)
+        .value_name(spec.value_name)
+        .help(spec.help)
+        .required(spec.required)
+        .value_hint(ValueHint::FilePath);
+    arg = if spec.multiple {
+        arg.num_args(1..).action(ArgAction::Set)
+    } else {
+        arg.action(ArgAction::Set)
+    };
+    if let Completion::MarkdownFile = spec.completion {
+        // Folders are offered too, so a plan further down can be reached.
+        arg = arg.add(ArgValueCompleter::new(PathCompleter::any().filter(
+            |path| {
+                path.is_file()
+                    && path
+                        .extension()
+                        .is_some_and(|end| end.eq_ignore_ascii_case("md"))
+            },
+        )));
+    }
+    arg
+}
+
+pub(crate) fn plan_group() -> ClapCommand {
+    let mut group = ClapCommand::new("plan")
+        .about("Validate plan dependencies and maintain their derived views.")
+        .subcommand_required(true)
+        .arg_required_else_help(true);
+    for command in PLAN_COMMANDS {
+        let mut sub = ClapCommand::new(command.name).about(command.about);
+        for option in command.options {
+            sub = sub.arg(build_arg(option));
+        }
+        for positional in command.positionals {
+            sub = sub.arg(build_positional(positional));
         }
         group = group.subcommand(sub);
     }
@@ -364,6 +521,70 @@ pub(crate) fn run(matches: &ArgMatches) -> ExitClass {
                         program.arg(format!("--{}={value}", option.long));
                     }
                 }
+            }
+        }
+    }
+    hand_over(program)
+}
+
+pub(crate) fn run_plan(matches: &ArgMatches) -> ExitClass {
+    let Some((name, command)) = matches.subcommand() else {
+        output::note("plan needs a command, such as validate");
+        return ExitClass::Local;
+    };
+    let Some(spec) = PLAN_COMMANDS.iter().find(|entry| entry.name == name) else {
+        output::note("plan needs a command, such as validate");
+        return ExitClass::Local;
+    };
+    let flag = command.get_one::<String>("config_dir").map(Path::new);
+    let folder = match crate::selection::selected_config_dir(flag) {
+        Ok(folder) => folder,
+        Err(problem) => {
+            output::note(problem);
+            return ExitClass::Local;
+        }
+    };
+    let mut program = Command::new(PROGRAM);
+    if let Some(folder) = folder {
+        program.arg(format!("--config-dir={}", folder.display()));
+    }
+    if let Some(key) = command.get_one::<String>("project_key") {
+        program.arg(format!("--project-key={key}"));
+    }
+    program.arg("plan");
+    program.arg(spec.name);
+    for option in spec.options {
+        if option.id == "config_dir" || option.id == "project_key" {
+            continue;
+        }
+        match option.kind {
+            ValueKind::Flag => {
+                if command.get_flag(option.id) {
+                    if option.id == "for_launch" && name == "validate" {
+                        program.arg("--require-bindings");
+                    } else {
+                        program.arg(format!("--{}", option.long));
+                    }
+                }
+            }
+            ValueKind::Value | ValueKind::Multiple => {
+                if let Some(values) = command.get_many::<String>(option.id) {
+                    for value in values {
+                        program.arg(format!("--{}={value}", option.long));
+                    }
+                }
+            }
+        }
+    }
+    for positional in spec.positionals {
+        if let Some(values) = command.get_many::<String>(positional.id) {
+            let values: Vec<&String> = values.collect();
+            if values.is_empty() {
+                continue;
+            }
+            program.arg("--");
+            for value in values {
+                program.arg(value);
             }
         }
     }

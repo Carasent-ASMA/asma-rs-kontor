@@ -3,10 +3,14 @@
 #[path = "../git_branch_support/mod.rs"]
 mod fixture;
 
+mod auto_support;
 mod gh;
 mod merge;
 mod realm;
+mod service;
 
+#[allow(unused_imports)]
+pub use auto_support::*;
 pub use fixture::*;
 #[allow(unused_imports)]
 pub use gh::*;
@@ -14,6 +18,8 @@ pub use gh::*;
 pub use merge::*;
 #[allow(unused_imports)]
 pub use realm::*;
+#[allow(unused_imports)]
+pub use service::*;
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;

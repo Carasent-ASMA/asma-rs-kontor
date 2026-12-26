@@ -50,7 +50,8 @@ _CHECKOUT_TIMEOUT = (
     "The Git check took too long; the checkout was not judged; "
     "running the same command again is safe"
 )
-_SESSION_KEY_TIMEOUT = 60
+# Stay above all inner Paseo calls together; otherwise this outer limit cuts the work in the middle.
+_SESSION_KEY_TIMEOUT = 180
 _ENROLLMENT_FAILED = (
     "Cannot enroll this seat for recovery: supervision could not be set up for this "
     "seat, no work was sent, and running the same command again continues with the "
@@ -2470,7 +2471,7 @@ def _dispatch(
         )
     _, entry, policy, host_data = direct._sources(path, host)
     try:
-        definition = direct._mapping(direct.yaml.load(policy, Loader=direct._UniqueKeyLoader))
+        definition = direct._mapping(direct.load_settings(policy))
     except direct.yaml.YAMLError:
         raise DispatchError("Invalid fleet policy.") from None
     rules = direct._mapping(definition.get("rules", {}))
@@ -2782,7 +2783,7 @@ def _dispatch(
                 "This placement cannot move between providers.",
             )
             rejected.add(active["account"])
-            host_doc = direct._mapping(direct.yaml.load(host_data, Loader=direct._UniqueKeyLoader))
+            host_doc = direct._mapping(direct.load_settings(host_data))
             accounts = direct._mapping(host_doc.get("provider_accounts", {}))
             # trigger() has already verified the exact source error. A provider
             # outage affects the whole alias, a retired model need not.

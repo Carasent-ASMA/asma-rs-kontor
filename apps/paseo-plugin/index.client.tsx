@@ -163,12 +163,26 @@ export default function contribute(client: PluginClientContext): () => void {
   const stopFollowingSessionServer = subscribeSessionServer(followSessionServer);
   const stopReturnControl = contributeReturnControl(client, SESSIONS_SCREEN_ID, summaryAttachments.available);
   const stopPlanControl = contributePlanControl(client, SESSIONS_SCREEN_ID);
-  // Owning the old ids is what lets this installation see and move a saved choice of one.
-  // ponytail: every id is listed in Settings and any of them works; drop an old id once no host runs a build that has only it.
-  let shown: ReturnType<typeof client.addSidebarView>[] | null = null;
+  const controller = (client as PluginClientContext & { readonly sidebarView?: SidebarViewController }).sidebarView;
+  // Paseo lists every offered id and lets a plugin see and move only a choice of an id it offers. So the old ids are
+  // offered just long enough to look for a saved choice of one and move it.
+  // ponytail: drop the old ids once no host runs a build that has only them.
+  let adopting = false;
+  const present: Array<() => void> = [], older: Array<() => void> = [];
+  const offer = (into: Array<() => void>, ids: readonly string[]) => { if (!into.length) into.push(...ids.map((id) => client.addSidebarView({ ...sidebarView, id }))); };
+  const withdraw = (from: Array<() => void>) => from.splice(0).forEach((remove) => runCleanup("sidebar view", remove));
+  const adoptLegacyChoice = () => {
+    if (!present.length) return;
+    offer(older, LEGACY_SIDEBAR_VIEW_IDS);
+    if (!controller) return; // An older Paseo cannot move a choice, so there the old ids stay.
+    if (!LEGACY_SIDEBAR_VIEW_IDS.some((id) => controller.isActive(id))) return withdraw(older);
+    if (adopting) return;
+    adopting = true; // Stays true after a failure: Paseo may announce the rolled back choice, which would call this again.
+    controller.select(KONTOR_SIDEBAR_VIEW_ID).then(() => { adopting = false; adoptLegacyChoice(); }, (error: unknown) => console.error("Kontor sidebar view could not be selected", error));
+  };
   const installation: Installation = {
-    show() { shown ??= [KONTOR_SIDEBAR_VIEW_ID, ...LEGACY_SIDEBAR_VIEW_IDS].map((id) => client.addSidebarView({ ...sidebarView, id })); },
-    hide() { const stop = shown; shown = null; stop?.forEach((remove) => runCleanup("sidebar view", remove)); },
+    show() { if (present.length) return; offer(present, [KONTOR_SIDEBAR_VIEW_ID]); adoptLegacyChoice(); },
+    hide() { withdraw(present); withdraw(older); },
     open() { client.openScreen(overviewEntry()); },
     readPage: (input) => client.rpc(readSessionPage, input),
   };
@@ -180,6 +194,7 @@ export default function contribute(client: PluginClientContext): () => void {
       onOpenKontor: (key: string, handoffHost: string) => openKontor((input) => client.openScreen(input), SESSIONS_SCREEN_ID, key, handoffHost),
     }),
   };
+  const stopAdopting = controller?.subscribe(adoptLegacyChoice);
   installation.show();
   let leave: (() => void) | undefined, retry: ReturnType<typeof setTimeout> | undefined;
   const join = () => void client.rpc(readProjectHost, {}).then(
@@ -198,17 +213,6 @@ export default function contribute(client: PluginClientContext): () => void {
     readPagesUntilJoined(installation.readPage);
     join();
   }
-  const controller = (client as PluginClientContext & { readonly sidebarView?: SidebarViewController }).sidebarView;
-  // One attempt at a time, and none after a failure: Paseo may announce the rolled back choice, which would call this again.
-  let adopting = false;
-  const adoptLegacyChoice = () => {
-    if (adopting || !controller || !LEGACY_SIDEBAR_VIEW_IDS.some((id) => controller.isActive(id))) return;
-    adopting = true;
-    // Looks again afterwards: an older build on another host may have moved the same choice to its own id meanwhile.
-    controller.select(KONTOR_SIDEBAR_VIEW_ID).then(() => { adopting = false; adoptLegacyChoice(); }, (error: unknown) => console.error("Kontor sidebar view could not be selected", error));
-  };
-  const stopAdopting = controller?.subscribe(adoptLegacyChoice);
-  adoptLegacyChoice();
   return () => {
     runCleanup("summary attachments", summaryAttachments.remove);
     runCleanup("retained directories", () => disposeRetainedDirectories());
