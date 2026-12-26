@@ -90,6 +90,39 @@ impl Trial {
         fs::write(path, content).unwrap();
     }
 
+    fn write_program(&self, body: &str) {
+        let path = self.bin.join("kontor-fleet");
+        fs::write(&path, body).unwrap();
+        let mut permissions = fs::metadata(&path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&path, permissions).unwrap();
+    }
+
+    fn project_state(&self) -> PathBuf {
+        self.state.join("kontor/projects").join("1".repeat(64))
+    }
+
+    fn snapshot(&self, digest: &str) -> PathBuf {
+        let snapshot = self.project_state().join("history").join(digest);
+        fs::create_dir_all(snapshot.join("orchestration")).unwrap();
+        fs::copy(
+            self.config.join("orchestration/orchestration.yml"),
+            snapshot.join("orchestration/orchestration.yml"),
+        )
+        .unwrap();
+        snapshot
+    }
+
+    fn neutral(&self) -> PathBuf {
+        let neutral = self.root.parent().unwrap().join("neutral");
+        fs::create_dir_all(&neutral).unwrap();
+        neutral
+    }
+
+    fn run_in(&self, cwd: &std::path::Path, args: &[&str]) -> Output {
+        self.command().current_dir(cwd).args(args).output().unwrap()
+    }
+
     fn command(&self) -> Command {
         let mut command = Command::new(binary());
         for (key, _) in std::env::vars_os() {
@@ -606,6 +639,203 @@ fn project_root_is_found_by_walking_up_to_repository_catalog() {
         trial.config.to_str().unwrap(),
     ]);
     assert_refused(&output, &["repository_catalog"], &[]);
+}
+
+const DUMP_ENV_AND_ARGS: &str = "#!/bin/sh\nprintf 'A=[%s]\\n' \"$CLI_ENV_A\"\nfor part in \"$@\"; do printf '[%s]\\n' \"$part\"; done\n";
+
+#[test]
+fn saved_history_snapshot_skips_login_but_ordinary_config_keeps_it() {
+    let trial = Trial::new();
+    trial.write_program(DUMP_ENV_AND_ARGS);
+    trial.write_config(Some("tools/cli.env"));
+    trial.write_env_file("tools/cli.env", b"CLI_ENV_A=login-value\n");
+    let snapshot = trial.snapshot(&"a".repeat(64));
+    assert!(trial.root.join("modules.yml").is_file());
+    assert!(!snapshot.starts_with(&trial.root));
+
+    let selected = trial.project_state().join("selected");
+    fs::write(&selected, format!("{}\n", snapshot.display())).unwrap();
+    let selected_before = fs::read(&selected).unwrap();
+    let neutral = trial.neutral();
+    let private = trial.config.canonicalize().unwrap();
+    let snapshot = snapshot.canonicalize().unwrap();
+    let digest = "b".repeat(64);
+
+    let cases: [(&str, Vec<&str>, String); 3] = [
+        ("show", vec![], String::new()),
+        (
+            "result",
+            vec!["--result", "result.json"],
+            "[--result=result.json]\n".to_owned(),
+        ),
+        (
+            "recover",
+            vec!["--digest", digest.as_str(), "--label", "example.watcher"],
+            format!("[--digest={digest}]\n[--label=example.watcher]\n"),
+        ),
+    ];
+    for (action, tail, tail_output) in &cases {
+        for (folder, expected_env, kind) in [
+            (&private, "A=[login-value]", "private"),
+            (&snapshot, "A=[]", "snapshot"),
+        ] {
+            let mut args = vec!["fleet", *action, "--config-dir", folder.to_str().unwrap()];
+            args.extend(tail.iter().copied());
+            let output = trial.run_in(&neutral, &args);
+            assert_eq!(
+                output.status.code(),
+                Some(0),
+                "{action} {kind}: {}",
+                text(&output.stderr)
+            );
+            assert!(output.stderr.is_empty(), "{}", text(&output.stderr));
+            assert_eq!(
+                text(&output.stdout),
+                format!(
+                    "{expected_env}\n[--config-dir={}]\n[{action}]\n{tail_output}",
+                    folder.display()
+                ),
+                "{action} {kind}"
+            );
+        }
+    }
+
+    let mut env = trial.command();
+    env.current_dir(&neutral)
+        .env("KONTOR_CONFIG_DIR", &snapshot)
+        .args(["fleet", "show"]);
+    let output = env.output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(output.stderr.is_empty());
+    assert_eq!(
+        text(&output.stdout),
+        format!("A=[]\n[--config-dir={}]\n[show]\n", snapshot.display())
+    );
+    assert_eq!(fs::read(&selected).unwrap(), selected_before);
+}
+
+#[test]
+fn saved_history_snapshot_preserves_helper_refusal_and_exit_status() {
+    let trial = Trial::new();
+    trial.write_program(
+        "#!/bin/sh\nprintf 'A=[%s]\\n' \"$CLI_ENV_A\"\nprintf 'kontor-fleet refused.\\n' >&2\nexit 7\n",
+    );
+    trial.write_config(Some("tools/cli.env"));
+    trial.write_env_file("tools/cli.env", b"CLI_ENV_A=login-value\n");
+    let snapshot = trial.snapshot(&"d".repeat(64));
+    let selected = trial.project_state().join("selected");
+    fs::write(&selected, format!("{}\n", snapshot.display())).unwrap();
+    let snapshot = snapshot.canonicalize().unwrap();
+    let neutral = trial.neutral();
+    let digest = "e".repeat(64);
+    let cases: [(&str, Vec<&str>); 3] = [
+        ("show", vec![]),
+        ("result", vec!["--result", "result.json"]),
+        ("recover", vec!["--digest", digest.as_str()]),
+    ];
+    for (action, tail) in cases {
+        let mut args = vec!["fleet", action, "--config-dir", snapshot.to_str().unwrap()];
+        args.extend(tail);
+        let output = trial.run_in(&neutral, &args);
+        assert_eq!(output.status.code(), Some(7), "{action}");
+        assert_eq!(text(&output.stdout), "A=[]\n", "{action}");
+        assert_eq!(text(&output.stderr), "kontor-fleet refused.\n", "{action}");
+    }
+}
+
+#[test]
+fn wrong_cwd_lookalike_and_outdated_snapshot_do_not_load_another_login() {
+    let trial = Trial::new();
+    trial.write_program(DUMP_ENV_AND_ARGS);
+    trial.write_config(Some("tools/cli.env"));
+    trial.write_env_file("tools/cli.env", b"CLI_ENV_A=private-login\n");
+    let digest = "a".repeat(64);
+    let snapshot = trial.snapshot(&digest);
+    let selected = trial.project_state().join("selected");
+    fs::write(&selected, format!("{}\n", snapshot.display())).unwrap();
+    let base = trial.root.parent().unwrap();
+
+    let absent = base.join("absent");
+    let output = trial.run_in(
+        base,
+        &[
+            "fleet",
+            "recover",
+            "--config-dir",
+            absent.to_str().unwrap(),
+            "--digest",
+            digest.as_str(),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    let error = text(&output.stderr);
+    assert_eq!(error.lines().count(), 1, "{error}");
+    assert!(
+        error.contains("selected config folder does not exist or cannot be read"),
+        "{error}"
+    );
+    assert!(!error.contains("project.cli.env_file"), "{error}");
+
+    let output = trial.run_in(
+        &trial.config,
+        &["fleet", "recover", "--digest", digest.as_str()],
+    );
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    let error = text(&output.stderr);
+    assert_eq!(error.lines().count(), 1, "{error}");
+    assert!(
+        error.contains("no registered project config folder"),
+        "{error}"
+    );
+    assert!(!error.contains("private-login"), "{error}");
+
+    let standing = "f".repeat(64);
+    let output = trial.run_in(
+        base,
+        &[
+            "fleet",
+            "authorize-recovery",
+            "--config-dir",
+            snapshot.to_str().unwrap(),
+            "--standing-sha256",
+            standing.as_str(),
+            "--binding-key",
+            "team/example/make",
+        ],
+    );
+    assert_refused(&output, &[], &["private-login"]);
+
+    let newer = trial.snapshot(&"b".repeat(64));
+    fs::write(&selected, format!("{}\n", newer.display())).unwrap();
+    let lookalike_state = base.join("lookalike/kontor/projects").join("1".repeat(64));
+    let lookalike = lookalike_state.join("history").join(&digest);
+    fs::create_dir_all(lookalike.join("orchestration")).unwrap();
+    fs::copy(
+        trial.config.join("orchestration/orchestration.yml"),
+        lookalike.join("orchestration/orchestration.yml"),
+    )
+    .unwrap();
+    fs::write(
+        lookalike_state.join("selected"),
+        format!("{}\n", lookalike.display()),
+    )
+    .unwrap();
+    for folder in [&snapshot, &lookalike] {
+        let output = trial.run_in(
+            base,
+            &[
+                "fleet",
+                "recover",
+                "--config-dir",
+                folder.to_str().unwrap(),
+                "--digest",
+                digest.as_str(),
+            ],
+        );
+        assert_refused(&output, &[], &["private-login"]);
+    }
 }
 
 fn base64(input: &str) -> String {

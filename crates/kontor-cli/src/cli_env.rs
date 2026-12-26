@@ -6,7 +6,9 @@
 //! environment before the multi-threaded runtime starts, so local commands
 //! (including helper programs) inherit its variables without the person
 //! exporting them. Existing process variables always win and values never
-//! appear in diagnostics.
+//! appear in diagnostics. Fleet `recover`, `show` and `result` invoked from the
+//! exact selected saved history snapshot skip this discovery so `kontor-fleet`
+//! can decide the snapshot's validity and authority.
 
 use std::collections::BTreeSet;
 use std::fs::{self, File};
@@ -35,9 +37,10 @@ pub(crate) fn load_for_helper() -> Result<(), String> {
 
 /// Load the selected project's login file for one parsed local invocation.
 ///
-/// `help`, completion, `shell-init`, `project-init` and commands that need no
-/// selected config folder never reach the file. A failed selection or
-/// unreadable project entry leaves the command to report its own error.
+/// `help`, completion, `shell-init`, `project-init`, fleet actions on their exact
+/// selected saved history snapshot and commands that need no selected config
+/// folder never reach the file. A failed selection or unreadable project entry
+/// leaves the command to report its own error.
 ///
 /// # Errors
 /// Returns one value-free diagnostic line when the setting or file is invalid.
@@ -49,7 +52,11 @@ pub(crate) fn load_for_matches(matches: &ArgMatches) -> Result<(), String> {
         return Ok(());
     }
     if crate::commands::EXPLICIT_GROUPS.contains(&name) {
-        return load_selected(config_dir_flag(sub).as_deref());
+        let flag = config_dir_flag(sub);
+        if name == "fleet" && fleet_uses_selected_snapshot(sub, flag.as_deref()) {
+            return Ok(());
+        }
+        return load_selected(flag.as_deref());
     }
     let Some((tool, local)) = crate::commands::resolve(matches) else {
         return Ok(());
@@ -69,6 +76,16 @@ pub(crate) fn load_for_matches(matches: &ArgMatches) -> Result<(), String> {
             load_selected(flag.as_deref())
         }
     }
+}
+
+/// Whether this fleet action was given the exact selected saved history
+/// snapshot and so skip login discovery.
+fn fleet_uses_selected_snapshot(matches: &ArgMatches, flag: Option<&Path>) -> bool {
+    matches!(
+        matches.subcommand(),
+        Some((action, _)) if crate::fleet::uses_saved_history_snapshot(action)
+    ) && crate::selection::selected_config(flag)
+        .is_ok_and(|selected| crate::selection::is_selected_history_snapshot(&selected.root))
 }
 
 /// The `--config-dir` value on this command or any nested subcommand.
@@ -395,5 +412,21 @@ mod tests {
         let entries = parse("KEEP=file\nNEW=loaded\n").expect("a valid file");
         let missing = absent_entries(&entries, |key| key == "KEEP");
         assert_eq!(missing, vec![&("NEW".to_owned(), "loaded".to_owned())]);
+    }
+
+    #[test]
+    fn only_scoped_fleet_actions_may_skip_login_for_a_selected_snapshot() {
+        for action in ["recover", "show", "result"] {
+            assert!(
+                crate::fleet::uses_saved_history_snapshot(action),
+                "{action}"
+            );
+        }
+        for action in ["bind", "apply", "resolve", "dispatch", "authorize-recovery"] {
+            assert!(
+                !crate::fleet::uses_saved_history_snapshot(action),
+                "{action}"
+            );
+        }
     }
 }
