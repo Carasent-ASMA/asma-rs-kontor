@@ -40,6 +40,8 @@ pub fn clean_environment(command: &mut Command) {
         "JIRA_API_TOKEN",
         "JIRA_TOKEN",
         "JIRA_BASE_URL",
+        "PASEO_AGENT_ID",
+        "PASEO_HOME",
         "ASMA_ORCHESTRATION_SURFACE",
         "EXM_ORCHESTRATION_SURFACE",
         "KONTOR_AUTH",
@@ -661,6 +663,8 @@ pub struct JiraState {
     pub readback_status: Arc<Mutex<Option<Value>>>,
     pub readback_extra: Arc<Mutex<Option<Value>>>,
     pub issue_delay: Arc<Mutex<Option<Duration>>>,
+    pub issue_held: Arc<Mutex<bool>>,
+    pub issue_release: Arc<tokio::sync::watch::Sender<bool>>,
     pub apply_error_body: Arc<Mutex<Option<Value>>>,
     pub saved_create_answer: Arc<Mutex<Option<RawFault>>>,
     pub readback_raw_after_write: Arc<Mutex<Option<RawFault>>>,
@@ -680,6 +684,7 @@ impl JiraServer {
             "Basic {}",
             base64_encode(&format!("{JIRA_EMAIL}:{JIRA_TOKEN}"))
         );
+        let (issue_release, _) = tokio::sync::watch::channel(false);
         let state = JiraState {
             issues: Arc::new(Mutex::new(issues)),
             requests: Arc::new(Mutex::new(Vec::new())),
@@ -698,6 +703,8 @@ impl JiraServer {
             readback_status: Arc::new(Mutex::new(None)),
             readback_extra: Arc::new(Mutex::new(None)),
             issue_delay: Arc::new(Mutex::new(None)),
+            issue_held: Arc::new(Mutex::new(false)),
+            issue_release: Arc::new(issue_release),
             apply_error_body: Arc::new(Mutex::new(None)),
             saved_create_answer: Arc::new(Mutex::new(None)),
             readback_raw_after_write: Arc::new(Mutex::new(None)),
@@ -801,6 +808,15 @@ impl JiraServer {
 
     pub fn set_issue_delay(&self, delay: Duration) {
         *self.state.issue_delay.lock().unwrap() = Some(delay);
+    }
+
+    pub fn hold_issue_response(&self) {
+        self.state.issue_release.send_replace(false);
+        *self.state.issue_held.lock().unwrap() = true;
+    }
+
+    pub fn release_issue_response(&self) {
+        self.state.issue_release.send_replace(true);
     }
 
     pub fn set_error_body(&self, body: Value) {
@@ -1044,6 +1060,17 @@ async fn handle_issue(
     let issue_delay = *state.issue_delay.lock().unwrap();
     if let Some(delay) = issue_delay {
         tokio::time::sleep(delay).await;
+    }
+    if *state.issue_held.lock().unwrap() {
+        let mut release = state.issue_release.subscribe();
+        loop {
+            if *release.borrow() {
+                break;
+            }
+            if release.changed().await.is_err() {
+                break;
+            }
+        }
     }
     let wanted = key.to_uppercase();
     let numeric = !wanted.is_empty() && wanted.bytes().all(|byte| byte.is_ascii_digit());

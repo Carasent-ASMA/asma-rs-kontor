@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import type { KontorPluginConfig } from "./config";
+import { ISSUE_KEY } from "../shared/tracker-key";
 
 /** The result of this server's one bounded public-CLI stop attempt; the source readback is authoritative. */
 export type PaseoStopResult = { ok: true } | { ok: false; unavailable: boolean; message: string };
@@ -33,6 +34,30 @@ function exactId(agentId: string): string | null {
   return EXACT_ID.test(agentId) && !agentId.startsWith("-") ? agentId : null;
 }
 
+const TOPIC = /^[^,=•·\p{C}]{3,48}$/u;
+const ADHOC_PREFIX = "LSA • ADHOC • ";
+const LEAD_PREFIX = "LSA • ";
+
+/** The automatic ADHOC title for a visible ADHOC or keyed lead title, or null when it is not one. */
+function chatTitleAuto(visible: string): string | null {
+  if (visible !== visible.toUpperCase()) return null;
+  if (visible.startsWith(ADHOC_PREFIX)) {
+    const topic = visible.slice(ADHOC_PREFIX.length);
+    return TOPIC.test(topic) ? visible : null;
+  }
+  if (!visible.startsWith(LEAD_PREFIX)) return null;
+  const rest = visible.slice(LEAD_PREFIX.length);
+  const split = rest.indexOf(" • ");
+  if (split <= 0) return null;
+  const key = rest.slice(0, split), topic = rest.slice(split + 3);
+  if (!ISSUE_KEY.test(key) || !TOPIC.test(topic)) return null;
+  return `${ADHOC_PREFIX}${topic}`;
+}
+
+function validChatTitles(title: string, titleAuto: string): boolean {
+  return chatTitleAuto(title) === titleAuto && chatTitleAuto(titleAuto) === titleAuto;
+}
+
 /**
  * The installed public CLI is an explicit server-configured executable. It receives one fixed argument vector, the
  * exact source ID, and only the configured daemon home/host. Tests inject `run`; production never shells out.
@@ -40,13 +65,13 @@ function exactId(agentId: string): string | null {
 export function createPaseoPublicCli(
   config: Pick<KontorPluginConfig, "paseoCommand" | "paseoHome" | "paseoHost">,
   run: Run = runPublicCli,
-): PaseoPublicCli & { nameChat(agentId: string, title: string): Promise<void> } {
+): PaseoPublicCli & { nameChat(agentId: string, title: string, titleAuto?: string): Promise<void> } {
   return {
-    async nameChat(agentId, title) {
+    async nameChat(agentId, title, titleAuto = chatTitleAuto(title) ?? "") {
       const id = exactId(agentId);
       // The CLI splits --label on commas, even inside a quoted value.
-      if (!id || title !== title.toUpperCase() || !/^LSA • ADHOC • [^,=•·\p{C}]{3,48}$/u.test(title)) throw new Error("Invalid chat title or target.");
-      await run(config.paseoCommand, ["agent", "update", id, "--name", title, "--label", `title.auto=${title}`, "--json", ...daemonArgs(config)]);
+      if (!id || !validChatTitles(title, titleAuto)) throw new Error("Invalid chat title or target.");
+      await run(config.paseoCommand, ["agent", "update", id, "--name", title, "--label", `title.auto=${titleAuto}`, "--json", ...daemonArgs(config)]);
     },
     async rename(agentId, title) {
       const id = exactId(agentId);

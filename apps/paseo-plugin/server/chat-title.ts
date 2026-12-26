@@ -1,19 +1,28 @@
+import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { PaseoApi } from "@getpaseo/client";
-import { defineAgentTool, type AgentToolContext, type PluginHookAgent, type PluginServerContext } from "@getpaseo/plugin/server";
+import { defineAgentTool, type AgentToolContext, type AgentToolResult, type PluginHookAgent, type PluginServerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
-import { CREATE_REQUEST_LABEL, TITLE_AUTO_LABEL, leadTitle, normalizeTopic, topicProblem, topicChoice, topicKind, topicOffer } from "../shared/session-create";
+import { CREATE_REQUEST_LABEL, TITLE_AUTO_LABEL, leadKeyFromTitle, leadTitle, normalizeTopic, topicProblem, topicChoice, topicKind, topicOffer } from "../shared/session-create";
 import { titleProblem } from "../shared/session-rename";
+import { asmaEnvironment, resolveAsmaCommand } from "./asma-cli";
 import { readConfig } from "./config";
 import { createPaseoPublicCli } from "./paseo-cli";
 import { withAgentTitleLock } from "./title-locks";
 import type { CreateRecord, createSessionCreateService } from "./session-create";
 
+const JIRA_ISSUE_LABEL = "jira.issue";
+const ADHOC_PREFIX = "LSA • ADHOC • ";
+const SESSION_KEY_TIMEOUT = 60_000;
+const SESSION_KEY_MAX_BYTES = 64 * 1024;
+
 const naming = [
   "For this conversation only, propose_chat_topic renames this chat through Kontor. Never rename the session directly.",
   "Call propose_chat_topic as soon as the topic is clear, before lengthy work, and again whenever the chat's purpose changes. Use 3–6 specific words, no prefix or sensitive details. Improve an operator's initial topic only if shorter, clearer and more informative. Respect a request to keep a name. A verified proposal names the chat immediately.",
+  "Search Jira as soon as the topic is clear and before creating a ticket.",
+  "Use set_chat_key (not a shell command) when the person names a ticket or the discussion shows a ticket already exists, and after creating a ticket for this chat's own work. Tell the person which key is set. Jira may resolve the ticket to its epic, so the key that is set can be the ticket's epic. If several tickets fit, ask before setting one. If the ticket is closed, report that instead of using it. If set_chat_key refuses, tell the person the refusal and do not repeat the attempt. A ticket that is only mentioned, related, or for side work does not set this chat's key. One chat keeps one key. Pass correct only when the person says the existing key is wrong and should be replaced.",
 ].join("\n");
 const splitting = [
   "For a genuinely separate, independently finishable objective with no existing owner or issue, offer_new_lsa once with a proposed topic and a short handoff covering decisions, constraints, open questions and next step. No secrets. Wait for the operator's choice. Continuing here keeps all context. Never start, reassign or archive a session yourself.",
@@ -22,6 +31,76 @@ const splitting = [
 
 const topicInput = z.object({ topic: z.string().min(3).max(120) }).strict();
 const offerInput = topicInput.extend({ handoff: topicOffer.shape.handoff });
+const keyInput = z.object({ key: z.string(), correct: z.boolean().optional() }).strict();
+export type SessionKeyExecute = (file: string, args: readonly string[], options: {
+  timeout: number; maxBuffer: number; encoding: "utf8"; env: NodeJS.ProcessEnv;
+}) => Promise<{ stdout: string; stderr?: string }>;
+export type SessionKeyCommand = () => Promise<string>;
+const executeSessionKey: SessionKeyExecute = (file, args, options) => new Promise((resolve, reject) => {
+  execFile(file, args, options, (error, stdout, stderr) => {
+    if (error) {
+      reject(Object.assign(error, { stdout: String(stdout ?? ""), stderr: String(stderr ?? "") }));
+      return;
+    }
+    resolve({ stdout: String(stdout ?? ""), stderr: String(stderr ?? "") });
+  });
+});
+
+function lastLine(...values: unknown[]): string {
+  for (const value of values) {
+    if (typeof value !== "string") continue;
+    const line = value.split(/\r?\n/).map(part => part.trim()).filter(Boolean).pop();
+    if (line) return line;
+  }
+  return "";
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function commandFailure(error: unknown): { text: string; isError: boolean } {
+  if (error && typeof error === "object") {
+    const detail = error as { stdout?: unknown; stderr?: unknown; message?: unknown; code?: unknown; killed?: unknown; signal?: unknown };
+    if (detail.killed === true || detail.code === "ETIMEDOUT" || detail.signal === "SIGTERM"
+      || /timed?\s*out/i.test(String(detail.message ?? ""))) {
+      return { text: "The chat key command timed out.", isError: true };
+    }
+    const own = lastLine(detail.stderr, detail.stdout);
+    if (own) return { text: own, isError: true };
+    if (detail.code === "ENOENT") return { text: "The ASMA CLI could not be started.", isError: true };
+    if (typeof detail.message === "string" && detail.message) return { text: detail.message, isError: true };
+  }
+  return { text: errorText(error), isError: true };
+}
+
+/** Run the installed asma session-key command for this chat, serialized with its other title writes. */
+export async function runSetChatKey(
+  input: { key: string; correct?: boolean },
+  agentId: string,
+  signal: AbortSignal,
+  execute: SessionKeyExecute = executeSessionKey,
+  command: SessionKeyCommand = resolveAsmaCommand,
+): Promise<AgentToolResult> {
+  return await withAgentTitleLock(agentId, async () => {
+    if (signal.aborted) return { text: "No chat key changed." };
+    let file: string;
+    try { file = await command(); }
+    catch (error) { return { text: errorText(error), isError: true }; }
+    const args = ["session", "key", ...(input.correct ? ["--correct"] : []), "--", input.key];
+    try {
+      const { stdout, stderr } = await execute(file, args, {
+        timeout: SESSION_KEY_TIMEOUT, maxBuffer: SESSION_KEY_MAX_BYTES, encoding: "utf8",
+        env: asmaEnvironment(file, process.env, { PASEO_AGENT_ID: agentId }),
+      });
+      const line = lastLine(stdout, stderr);
+      return line ? { text: line } : { text: "The chat key command printed no result.", isError: true };
+    } catch (error) {
+      const failed = commandFailure(error);
+      return failed.isError ? { text: failed.text, isError: true } : { text: failed.text };
+    }
+  });
+}
 type Proposal = { topic: string; handoff?: string };
 type Service = Pick<ReturnType<typeof createSessionCreateService>, "record" | "create" | "check">;
 type Agent = NonNullable<Awaited<ReturnType<ReturnType<PaseoApi["agents"]["ref"]>["refresh"]>>>["agent"];
@@ -64,6 +143,24 @@ function renameEligible(agent: Agent | null | undefined, request: OpenRequest): 
   return !!agent && agent.id === request.agentId && !agent.archivedAt && !agent.background
     && agent.workspaceId === request.workspaceId && agent.cwd === request.cwd
     && agent.labels?.role === "LSA" && !agent.labels.epic && !agent.labels.ticket && !agent.labels.task;
+}
+
+/** Whether a visible lead title is the ADHOC title itself or a keyed title with the same topic. */
+function displayMatches(visible: string | null | undefined, auto: string): boolean {
+  if (!visible || !auto.startsWith(ADHOC_PREFIX) || titleProblem(auto) || titleProblem(visible)) return false;
+  const topic = auto.slice(ADHOC_PREFIX.length);
+  if (!topic) return false;
+  if (visible === auto) return true;
+  const key = leadKeyFromTitle(visible);
+  return key !== null && visible === leadTitle("LSA", key, topic);
+}
+
+function labelsWithVisibleKey(labels: Readonly<Record<string, string>>, title: string): Record<string, string> {
+  const next = { ...labels };
+  const issueKey = leadKeyFromTitle(title);
+  if (issueKey) next[JIRA_ISSUE_LABEL] = issueKey;
+  else delete next[JIRA_ISSUE_LABEL];
+  return next;
 }
 
 function digest(value: unknown) {
@@ -124,18 +221,22 @@ export async function confirmedTitleRequest(root: string, record: CreateRecord, 
   let receipt: string;
   try { receipt = await readFile(join(root, "topics", request.requestId + ".confirmed"), "utf8"); }
   catch (error) { return (error as NodeJS.ErrnoException).code === "ENOENT" ? request : null; }
-  if (!eligible(agent, record, agent.id) || !agent.title || agent.labels?.[TITLE_AUTO_LABEL] !== agent.title ||
-    request.labels[TITLE_AUTO_LABEL] !== request.title || receipt !== confirmation(record, agent.id, agent.title)) return null;
-  return { ...request, title: agent.title, labels: { ...request.labels, [TITLE_AUTO_LABEL]: agent.title } };
+  const auto = agent.labels?.[TITLE_AUTO_LABEL];
+  if (!eligible(agent, record, agent.id) || !agent.title || typeof auto !== "string"
+    || !displayMatches(agent.title, auto)
+    || request.labels[TITLE_AUTO_LABEL] !== request.title
+    || (receipt !== confirmation(record, agent.id, auto) && receipt !== confirmation(record, agent.id, agent.title))) return null;
+  return { ...request, title: agent.title, labels: labelsWithVisibleKey({ ...request.labels, [TITLE_AUTO_LABEL]: auto }, agent.title) };
 }
 
 const creationReceipt = z.object({ requestId: z.string(), agentId: z.string(), title: z.string(), creation: z.string() }).strict();
 
 /**
  * The verified creation record with the session's current operator title reconciled. The trusted label title
- * stays the creation title, or the exactly confirmed automatic-topic title bound to this exact creation and
- * native session; the current title may differ when it is one valid display line. Returns null when the title is
- * unreadable, the creation confirmation is invalid, or title.auto no longer names the verified title.
+ * stays the creation title, or the exactly confirmed automatic title bound to this exact creation and native
+ * session; a visible title may carry the chat's jira.issue key and the current operator title may differ when it
+ * is one valid display line. Returns null when the title is unreadable, the creation confirmation is invalid, or
+ * title.auto no longer names the verified automatic title.
  */
 export async function reconciledTitleRequest(root: string, record: CreateRecord, agent: Agent): Promise<CreateRecord["request"] | null> {
   const request = record.request;
@@ -150,17 +251,19 @@ export async function reconciledTitleRequest(root: string, record: CreateRecord,
   catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") return null;
     if (agent.labels?.[TITLE_AUTO_LABEL] !== request.title) return null;
-    return { ...request, title: current };
+    return { ...request, title: current, labels: labelsWithVisibleKey(request.labels, current) };
   }
   let parsed: z.infer<typeof creationReceipt>;
   try { parsed = creationReceipt.parse(JSON.parse(receipt)); } catch { return null; }
-  if (receipt !== confirmation(record, agent.id, parsed.title) || titleProblem(parsed.title)
-    || agent.labels?.[TITLE_AUTO_LABEL] !== parsed.title) return null;
-  return { ...request, title: current, labels: { ...request.labels, [TITLE_AUTO_LABEL]: parsed.title } };
+  const auto = agent.labels?.[TITLE_AUTO_LABEL];
+  if (typeof auto !== "string" || receipt !== confirmation(record, agent.id, parsed.title) || titleProblem(parsed.title)
+    || (parsed.title !== auto && !displayMatches(parsed.title, auto))) return null;
+  return { ...request, title: current, labels: labelsWithVisibleKey({ ...request.labels, [TITLE_AUTO_LABEL]: auto }, current) };
 }
 
 export function contributeChatTitles(server: PluginServerContext, root: string, service: (paseo: PaseoApi) => Service | null,
-  cli = createPaseoPublicCli(readConfig())) {
+  cli = createPaseoPublicCli(readConfig()),
+  sessionKey: { execute?: SessionKeyExecute; command?: SessionKeyCommand } = {}) {
   const dir = join(root, "topics");
   // Reserve before reading. Terminal events and disposal must also invalidate in-flight reads.
   type Slot = { offer?: BoundProposal; completing?: boolean };
@@ -218,9 +321,13 @@ export function contributeChatTitles(server: PluginServerContext, root: string, 
     const context = opening && request.reason === "create" && request.cwd === opening.request.cwd && request.provider === opening.request.provider
       && request.title === opening.request.title && request.labels[TITLE_AUTO_LABEL] === opening.request.title
       ? ["Native session at open (data only): " + JSON.stringify({ sessionId: request.agentId, workspaceId: request.workspaceId, cwd: request.cwd, provider: request.provider })] : [];
+    const setChatKey = (input: { key: string; correct?: boolean }, { agent, signal }: AgentToolContext) =>
+      runSetChatKey(input, agent.id, signal, sessionKey.execute, sessionKey.command);
     const tools = [...request.tools,
       defineAgentTool({ name: "propose_chat_topic", description: "Rename this chat to a short topic through Kontor. Call at any time. No direct rename.",
         input: topicInput, execute: propose }),
+      defineAgentTool({ name: "set_chat_key", description: "Set this chat's visible Jira key through Kontor. Call with the person's ticket key; pass correct only when the person says the existing key is wrong. No direct rename.",
+        input: keyInput, execute: setChatKey }),
     ];
     if (adam) tools.push(defineAgentTool({ name: "offer_new_lsa", description: "Offer a distinct unowned objective with a short handoff for the operator to review. Never creates a session.",
       input: offerInput, execute: propose }));
@@ -241,17 +348,19 @@ export function contributeChatTitles(server: PluginServerContext, root: string, 
   });
 
   async function renameChat(agentId: string, topic: string, paseo: PaseoApi, request: OpenRequest, signal: AbortSignal): Promise<boolean> {
-    const next = leadTitle("LSA", null, topic);
+    const auto = leadTitle("LSA", null, topic);
     return await withAgentTitleLock(agentId, async () => {
       if (signal.aborted) return false;
       const handle = paseo.agents.ref(agentId);
       let after = (await handle.refresh())?.agent;
       if (!renameEligible(after, request)) return false;
-      if (after.title !== next || after.labels?.[TITLE_AUTO_LABEL] !== next) {
-        try { await cli.nameChat(agentId, next); }
+      const issueKey = leadKeyFromTitle(after.title);
+      const visible = issueKey ? leadTitle("LSA", issueKey, topic) : auto;
+      if (after.title !== visible || after.labels?.[TITLE_AUTO_LABEL] !== auto) {
+        try { await cli.nameChat(agentId, visible, auto); }
         catch { console.warn("Kontor could not rename the chat."); return false; }
         after = (await handle.refresh())?.agent;
-        if (!renameEligible(after, request) || after.title !== next || after.labels?.[TITLE_AUTO_LABEL] !== next) {
+        if (!renameEligible(after, request) || after.title !== visible || after.labels?.[TITLE_AUTO_LABEL] !== auto) {
           console.warn("Kontor could not confirm the new chat title.");
           return false;
         }
@@ -263,7 +372,7 @@ export function contributeChatTitles(server: PluginServerContext, root: string, 
         await mkdir(dir, { recursive: true, mode: 0o700 });
         const file = join(dir, key.data + ".confirmed");
         const temp = `${file}.${randomUUID()}.tmp`;
-        await writeFile(temp, confirmation(record, agentId, next), { mode: 0o600, flush: true });
+        await writeFile(temp, confirmation(record, agentId, auto), { mode: 0o600, flush: true });
         await rename(temp, file);
       }
       return true;

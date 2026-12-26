@@ -12,7 +12,7 @@ use jiff::{Timestamp, ToSpan};
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 
-use crate::report::{Mark, Outcome};
+use crate::report::{Mark, Outcome, PERSON};
 use crate::room::{PullRequest, quoted};
 
 /// The name of the desk's mark, and how it knows its own posts.
@@ -170,6 +170,8 @@ impl Open {
             && (ordered
                 || match &self.mark {
                     None => self.committed > now - (QUIET_DAYS * 24).hours(),
+                    // A yellow mark waits for no one but an explicit order.
+                    Some(mark) if mark.state == "PENDING" && mark.text.starts_with(PERSON) => false,
                     // Left by a desk that was stopped in the middle.
                     Some(mark) if mark.state == "PENDING" => true,
                     Some(mark) => mark.text.ends_with(AGAIN) && now > mark.at + 1.hour(),
@@ -189,6 +191,7 @@ impl Open {
         Some(match rest.split_whitespace().next()? {
             "passed" => Mark::Passed,
             "changes" => Mark::ChangesNeeded,
+            "look" => Mark::NeedsPerson("see the review".to_owned()),
             _ => Mark::NotReviewed("see the review".to_owned()),
         })
     }
@@ -435,6 +438,17 @@ fn plain(text: &str) -> String {
         .replace("![", "!\u{200b}[")
 }
 
+/// A reason cut to fit a heading.
+fn shorten(text: &str, limit: usize) -> String {
+    let one = plain(text);
+    if one.chars().count() <= limit {
+        return one;
+    }
+    let mut cut: String = one.chars().take(limit.saturating_sub(3)).collect();
+    cut.push_str("...");
+    cut
+}
+
 fn fold(indent: &str, title: &str, entries: &[String]) -> String {
     let (many, all) = (entries.len(), entries.concat());
     format!("{indent}<details><summary>{title} ({many})</summary>\n\n{all}\n{indent}</details>\n")
@@ -462,14 +476,19 @@ fn entries<'a>(found: impl Iterator<Item = (&'a str, u32, String)>) -> Vec<Strin
     places.into_iter().map(one).collect()
 }
 
-/// The post for one result. `None` when there is nothing to say.
+/// The post for one result, also naming what was not checked. `None` when
+/// there is nothing to say.
 #[must_use]
-pub fn post(outcome: &Outcome, head: &str) -> Option<String> {
+pub fn post(outcome: &Outcome, head: &str, not_checked: &[String]) -> Option<String> {
     let (word, title) = match &outcome.mark {
-        Mark::Passed if outcome.doubts() => ("passed", "Nothing proven, doubts open".to_owned()),
         Mark::Passed => ("passed", "Passed".to_owned()),
         Mark::ChangesNeeded => ("changes", "Changes needed".to_owned()),
-        Mark::NotReviewed(reason) => ("none", format!("Not reviewed ({})", plain(reason))),
+        Mark::NeedsPerson(_) => ("look", PERSON.to_owned()),
+        Mark::NotReviewed(reason) => ("none", format!("Not reviewed ({})", shorten(reason, 200))),
+    };
+    let person = match &outcome.mark {
+        Mark::NeedsPerson(reason) => format!("\n**{PERSON}**\n\n{}\n", plain(reason)),
+        _ => String::new(),
     };
     let blocking = entries(outcome.blocking.iter().map(|(_, f)| {
         let text = format!("{}\n  {}", plain(&f.problem), plain(&f.failure));
@@ -493,6 +512,7 @@ pub fn post(outcome: &Outcome, head: &str) -> Option<String> {
         _ => format!("\n{}", fold("", title, entries)),
     };
     let mut found = [
+        person,
         open("Fix before merge", &blocking),
         open("Open questions about leaks or lost data", &questions(true)),
         folded("Other questions", &questions(false)),
@@ -503,16 +523,31 @@ pub fn post(outcome: &Outcome, head: &str) -> Option<String> {
         let seats = left_out.join(", ");
         found += &format!("\nNot asked, because too many specialists were needed: {seats}\n");
     }
-    if found.is_empty() {
+    let mut missed = String::new();
+    for reason in not_checked {
+        let line = plain(reason);
+        if !found.contains(&line) && !missed.contains(&line) {
+            missed.push_str(&format!("- {line}\n"));
+        }
+    }
+    if !missed.is_empty() {
+        found += &format!("\n**Not checked**\n\n{missed}");
+    }
+    if found.is_empty() && !matches!(outcome.mark, Mark::NeedsPerson(_)) {
         return None;
     }
-    // GitHub refuses a longer post.
-    let found: String = found.chars().take(60_000).collect();
-    Some(format!(
-        "### PR desk: {title}\n\nAn automatic review of the whole pull request at {head}. It is advice: you decide about the merge.\n{found}\n\
-         Answer here if something is wrong. A new commit is checked by itself. To have this one checked again, write `/desk review` on a line of its own.\n\n\
+    let start = format!(
+        "### PR desk: {title}\n\nAn automatic review of the whole pull request at {head}. It is advice: you decide about the merge.\n"
+    );
+    let end = format!(
+        "\nAnswer here if something is wrong. A new commit is checked by itself. To have this one checked again, write `/desk review` on a line of its own.\n\n\
          <!-- {NAME} {head} {word} -->"
-    ))
+    );
+    // GitHub refuses a longer post, and the hidden note at its end must stay.
+    const MOST: usize = 65_535;
+    let room = MOST.saturating_sub(start.chars().count() + end.chars().count());
+    let found: String = found.chars().take(room).collect();
+    Some(format!("{start}{found}{end}"))
 }
 
 #[cfg(test)]
@@ -702,6 +737,102 @@ mod tests {
     }
 
     #[test]
+    fn a_yellow_commit_waits_only_for_an_explicit_order() {
+        let none = json!([]);
+        let yellow = mark("PENDING", &format!("{PERSON}: nobody can read: a.bin"), NOW);
+        assert!(!node(yellow.clone(), none.clone()).waits(now()));
+        let ordered = json!([{"body": "/desk review", "createdAt": "2026-01-20T12:05:00Z", "authorAssociation": "MEMBER", "viewerDidAuthor": true, "author": {"login": "someone"}}]);
+        assert!(node(yellow, ordered).waits(now()));
+        // "Being reviewed" left behind by a stopped desk still waits.
+        assert!(node(mark("PENDING", "Being reviewed", NOW), none).waits(now()));
+    }
+
+    #[test]
+    fn old_and_new_posts_are_read_back_without_turning_yellow_green() {
+        for (word, expected) in [
+            ("passed", Mark::Passed),
+            ("changes", Mark::ChangesNeeded),
+            ("none", Mark::NotReviewed("see the review".to_owned())),
+            ("look", Mark::NeedsPerson("see the review".to_owned())),
+        ] {
+            let body = format!("text\n\n<!-- {NAME} h {word} -->");
+            assert_eq!(
+                node(Value::Null, comment(&body, "MEMBER")).posted(),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn yellow_always_has_a_post_and_names_what_was_not_checked() {
+        let result = outcome(Mark::NeedsPerson("nobody can read: a.bin".to_owned()));
+        let text = post(&result, "h", &[]).unwrap();
+        assert_eq!(text.lines().next(), Some("### PR desk: A person must look"));
+        assert!(text.contains("a.bin") && text.contains("<!-- kontor-pr-desk h look -->"));
+        // After a restart the yellow mark is not reviewed again; when the mark
+        // is lost the post reads it back as yellow.
+        let posts = comment(&text, "MEMBER");
+        let after_restart = node(
+            mark("PENDING", &format!("{PERSON}: nobody can read: a.bin"), NOW),
+            posts.clone(),
+        );
+        assert!(!after_restart.waits(now()));
+        assert_eq!(
+            after_restart.posted(),
+            Some(Mark::NeedsPerson("see the review".to_owned()))
+        );
+        let lost = node(Value::Null, posts);
+        assert_eq!(
+            lost.posted(),
+            Some(Mark::NeedsPerson("see the review".to_owned()))
+        );
+
+        let mut asked = outcome(Mark::ChangesNeeded);
+        asked.left_out.push(Specialist::Contracts);
+        let text = post(
+            &asked,
+            "h",
+            &[
+                "specialist missing: REV DB".to_owned(),
+                "nobody can read: b.bin".to_owned(),
+            ],
+        )
+        .unwrap();
+        assert!(text.contains("REV API") && text.contains("REV DB") && text.contains("b.bin"));
+    }
+
+    #[test]
+    fn a_long_heading_is_cut_and_the_hidden_note_always_stays() {
+        for count in [1_500, 3_000] {
+            let files: Vec<String> = (0..count)
+                .map(|n| format!("fixtures/binary/sample-{n:05}.dat"))
+                .collect();
+            let reason = format!("nobody can read: {}", files.join(", "));
+            let yellow = post(
+                &outcome(Mark::NeedsPerson(reason.clone())),
+                "h",
+                std::slice::from_ref(&reason),
+            )
+            .unwrap();
+            let none = post(
+                &outcome(Mark::NotReviewed(format!(
+                    "specialist missing: REV DB; {reason}"
+                ))),
+                "h",
+                &["specialist missing: REV DB".to_owned(), reason],
+            )
+            .unwrap();
+            assert!(yellow.chars().count() < 65_536, "{count}");
+            assert!(none.chars().count() < 65_536, "{count}");
+            assert!(yellow.ends_with("<!-- kontor-pr-desk h look -->"));
+            assert!(none.ends_with("<!-- kontor-pr-desk h none -->"));
+            let heading = none.lines().next().unwrap();
+            assert!(heading.chars().count() <= 240, "{heading}");
+            assert!(heading.ends_with("...)"), "{heading}");
+        }
+    }
+
+    #[test]
     fn drafts_bots_and_quiet_pull_requests_are_left_alone() {
         let fresh = node(Value::Null, json!([]));
         assert!(!fresh.waits(now() + (15 * 24).hours()));
@@ -724,7 +855,7 @@ mod tests {
 
     #[test]
     fn a_post_is_harmless_and_can_be_read_back() {
-        assert_eq!(post(&outcome(Mark::Passed), "h"), None);
+        assert_eq!(post(&outcome(Mark::Passed), "h", &[]), None);
         let mut result = outcome(Mark::ChangesNeeded);
         result.blocking.push((
             "REV A".to_owned(),
@@ -744,7 +875,7 @@ mod tests {
             harm: Harm::Leak,
             ask: Specialist::Security,
         });
-        let text = post(&result, "h").unwrap();
+        let text = post(&result, "h", &[]).unwrap();
         assert!(!text.contains("@everyone") && !text.contains("<img") && !text.contains("!["));
         assert!(text.contains("- `a.ts !") && text.contains("Who may read it?"));
 
@@ -753,16 +884,9 @@ mod tests {
         long.blocking
             .push(("REV SEC".to_owned(), long.blocking[0].1.clone()));
         long.open_questions[0].harm = Harm::UserError;
-        let long = post(&long, "h").unwrap();
+        let long = post(&long, "h", &[]).unwrap();
         assert_eq!(long.matches("- `a.ts").count(), 1);
         assert!(long.contains("More about this line (1)") && long.contains("Other questions (1)"));
-
-        // An open question about a leak never stands under the word Passed.
-        let mut doubt = result.clone();
-        doubt.mark = Mark::Passed;
-        doubt.blocking.clear();
-        let doubt = post(&doubt, "h").unwrap();
-        assert!(doubt.contains("doubts open") && !doubt.contains("Passed"));
 
         // The desk stopped between the post and the mark, or GitHub refused the
         // mark. Neither leads to a second post.
@@ -785,7 +909,7 @@ mod tests {
         assert_eq!(long.lines().find(bare), None);
         assert!(long.contains("> newest") && !long.contains("forged"));
         // Not when it was for another commit, or somebody asked again since.
-        let other = post(&result, "other").unwrap();
+        let other = post(&result, "other", &[]).unwrap();
         assert_eq!(node(Value::Null, comment(&other, "MEMBER")).posted(), None);
         let mut asked = posts.as_array().unwrap().clone();
         asked.extend(

@@ -25,6 +25,9 @@ mod scope;
 mod status;
 mod worktree;
 
+pub(crate) use config::BranchSettings;
+
+use std::collections::BTreeSet;
 use std::io::IsTerminal as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -48,6 +51,36 @@ pub(crate) fn completion_config_dir() -> Option<String> {
 
 pub(crate) fn checkout_completion_candidates() -> Vec<clap_complete::engine::CompletionCandidate> {
     checkout::completion_candidates()
+}
+
+pub(crate) fn repo_completion(
+    current: &std::ffi::OsStr,
+) -> Vec<clap_complete::engine::CompletionCandidate> {
+    let Some(current) = current.to_str() else {
+        return Vec::new();
+    };
+    let Some((_settings, _branch, _root, entries, alias)) =
+        checkout::selection::completion_load_branch_workspace()
+    else {
+        return Vec::new();
+    };
+    let mut values = BTreeSet::new();
+    values.insert(alias);
+    values.insert("root".to_owned());
+    for entry in entries {
+        if entry.path != "." {
+            values.insert(entry.path.clone());
+        }
+        if entry.repo_name() != "." && !entry.repo_name().is_empty() {
+            values.insert(entry.repo_name().to_owned());
+        }
+    }
+    let needle = current.to_ascii_lowercase();
+    values
+        .into_iter()
+        .filter(|value| value.to_ascii_lowercase().contains(&needle))
+        .map(clap_complete::engine::CompletionCandidate::new)
+        .collect()
 }
 
 pub(crate) fn branch_issue_completion(
@@ -122,6 +155,10 @@ pub(crate) fn worktree_module_completion() -> Vec<clap_complete::engine::Complet
 
 pub(crate) fn run_worktree(worktree_matches: &ArgMatches) -> ExitClass {
     worktree::run(worktree_matches)
+}
+
+pub(crate) fn run_acp(matches: &ArgMatches, upr: bool) -> ExitClass {
+    commit::run_acp(matches, upr)
 }
 
 pub(crate) fn run(git_matches: &ArgMatches) -> ExitClass {
