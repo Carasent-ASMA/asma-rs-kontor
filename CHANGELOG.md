@@ -507,7 +507,15 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Bring back here** sends the new lead's last answer as an Automatic Kontor
   notice that names the new chat and says it is information, not a new goal,
   task or approval, keeping the source chat's goal, name and Jira key; it does
-  not count as a person's message for the automatic-open brake (ASMA-9795).
+  not count as a person's message for the automatic-open brake. It writes a
+  minimal temporary pending flag (no answer text) before sending; an uncertain
+  send or restart checks the source canonical timeline for the fixed message id
+  on retry, never resends, keeps both chats and retry actions with an
+  uncertainty message until visible, then reconciles and archives without
+  resending. Incomplete lead or source timeline reads (error, gap, reset, stale
+  cursor, newer entries) are rejected for retry instead of bringing back an old
+  answer. The pending flag is removed on confirmation; recovery stays on this
+  version or newer while delivery is uncertain (ASMA-9795).
 - The pull request review desk takes its reviewer and advisors from the active
   fleet and `packs/advisors.yml`; `orchestration/review-desk.yml` names roles,
   companies and limits, falls through chains automatically, retries at once

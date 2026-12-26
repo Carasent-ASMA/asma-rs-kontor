@@ -146,6 +146,9 @@ const offerResultSchema = z.object({
   keyMessage: z.string().optional(),
   broughtBack: z.boolean().optional(),
   answerSent: z.boolean().optional(),
+  // Temporary until delivery is confirmed. It stores no answer text. Older strict result
+  // readers reject this top-level field, so recover a pending return on this version or newer.
+  bringBackPending: z.boolean().optional(),
   retryable: z.boolean().optional(),
   retries: z.number().int().min(0).optional(),
   retryAt: z.iso.datetime().optional(),
@@ -458,24 +461,50 @@ export function contributeChatTitles(server: PluginServerContext, root: string, 
     return `kontor-topic-bringback-${offerId}`;
   }
 
+  function completeTimelinePage(page: History | null | undefined, agentId: string, direction: "tail" | "before"): page is History {
+    return !!page && page.agentId === agentId && (!page.agent || page.agent.id === agentId)
+      && page.projection === "canonical"
+      && typeof page.epoch === "string" && page.epoch.trim() !== ""
+      && page.error === null && page.gap === false && page.reset === false && page.staleCursor === false
+      && typeof page.hasOlder === "boolean" && typeof page.hasNewer === "boolean"
+      && (direction !== "tail" || page.hasNewer === false)
+      && Array.isArray(page.entries);
+  }
+
+  async function readLeadAnswer(paseo: PaseoApi, leadId: string): Promise<{ ok: true; answer: string | null } | { ok: false }> {
+    try {
+      const page = await paseo.agents.ref(leadId).timeline.refetch({ direction: "tail", projection: "canonical", limit: 200 });
+      if (!completeTimelinePage(page, leadId, "tail")) return { ok: false };
+      const last = page.entries.findLast(entry => entry.item.type === "assistant_message" && entry.item.text.trim() !== "");
+      return { ok: true, answer: last && last.item.type === "assistant_message" ? last.item.text : null };
+    } catch { return { ok: false }; }
+  }
+
   async function timelineHasMessage(paseo: PaseoApi, agentId: string, clientMessageId: string, createdAt?: string): Promise<boolean> {
     const cardAt = createdAt ? Date.parse(createdAt) : Number.NaN;
     let cursor: { epoch: string; seq: number } | undefined;
+    let epoch: string | undefined;
     const seen = new Set<string>();
     for (let pages = 0; pages < 100; pages += 1) {
-      const page = await paseo.agents.ref(agentId).timeline.refetch({ direction: pages === 0 ? "tail" : "before",
+      const direction = pages === 0 ? "tail" : "before";
+      const page = await paseo.agents.ref(agentId).timeline.refetch({ direction,
         projection: "canonical", limit: 200, ...(cursor ? { cursor } : {}) });
-      if (!page || page.error) throw new Error("The receiver timeline could not be read.");
+      if (!completeTimelinePage(page, agentId, direction)) throw new Error("The receiver timeline could not be read consistently.");
+      if (epoch === undefined) epoch = page.epoch;
+      else if (page.epoch !== epoch) throw new Error("The receiver timeline could not be read consistently.");
       if (page.entries.some(entry => entry.item.type === "user_message" && entry.item.clientMessageId === clientMessageId)) return true;
       if (Number.isFinite(cardAt) && page.entries.some(entry => Date.parse(entry.timestamp) < cardAt)) return false;
       if (!page.hasOlder) return false;
-      if (!page.startCursor) throw new Error("The receiver timeline could not be read.");
+      if (!page.startCursor || page.startCursor.epoch !== page.epoch
+        || !Number.isSafeInteger(page.startCursor.seq) || page.startCursor.seq < 1) {
+        throw new Error("The receiver timeline could not be read consistently.");
+      }
       const key = `${page.startCursor.epoch}:${page.startCursor.seq}`;
-      if (seen.has(key)) throw new Error("The receiver timeline could not be read.");
+      if (seen.has(key)) throw new Error("The receiver timeline could not be read consistently.");
       seen.add(key);
       cursor = page.startCursor;
     }
-    throw new Error("The receiver timeline could not be read.");
+    throw new Error("The receiver timeline could not be read consistently.");
   }
 
   function locked(id: string, work: () => Promise<OfferReply>): Promise<OfferReply> {
@@ -898,36 +927,46 @@ export function contributeChatTitles(server: PluginServerContext, root: string, 
     if (lead.activeTurn?.turnId || lead.status === "running" || lead.status === "initializing" || runningWorkers > 0) {
       return keep("It is still working. Bring it back here when it has finished; nothing was archived.");
     }
-    if (!result.answerSent) {
-      let answer: string | null = null;
-      try {
-        const page = await paseo.agents.ref(leadId).timeline.refetch({ direction: "tail", projection: "canonical", limit: 200 });
-        const last = page.entries.findLast(entry => entry.item.type === "assistant_message" && entry.item.text.trim() !== "");
-        answer = last && last.item.type === "assistant_message" ? last.item.text : null;
-      } catch { answer = null; }
-      if (!answer) return keep("The new chat has no answer to bring back; nothing was archived.");
-      const message = broughtBackMessage(result.title, answer);
+    if (result.bringBackPending) {
+      const messageId = bringBackMessageId(stored.id);
+      let visible: boolean;
+      try { visible = await timelineHasMessage(paseo, stored.agentId, messageId); }
+      catch {
+        return keep("The answer's delivery is still unconfirmed because this chat's history could not be read consistently. The new chat was not archived, and Bring back here will check again without sending a second copy.");
+      }
+      if (!visible) {
+        return keep("The answer's delivery is not confirmed yet: it is not in this chat's history. The new chat was not archived, and Bring back here will check again without sending a second copy.");
+      }
+      const { message: _oldMessage, bringBackPending: _pending, ...answered } = result;
+      result = await writeOfferResult(path, { ...answered, answerSent: true }, stored);
+    } else if (!result.answerSent) {
+      const selected = await readLeadAnswer(paseo, leadId);
+      if (!selected.ok) return keep("The new chat's history could not be read consistently, so no answer was brought back. Nothing was sent or archived; try again.");
+      if (!selected.answer) return keep("The new chat has no answer to bring back; nothing was archived.");
+      const message = broughtBackMessage(result.title, selected.answer);
       const messageId = bringBackMessageId(stored.id);
       let alreadySent: boolean;
       try { alreadySent = await timelineHasMessage(paseo, stored.agentId, messageId, stored.createdAt); }
-      catch (error) { return keep(`Could not send the answer back here: ${errorText(error)}. Nothing was archived.`); }
+      catch { return keep("Could not send the answer back here. Nothing was archived."); }
       if (!alreadySent) {
+        result = await writeOfferResult(path, { ...result, bringBackPending: true,
+          message: "The answer's delivery is not confirmed yet. The new chat was not archived, and Bring back here will check this chat again instead of sending a second copy." }, stored);
         try {
           await paseo.agents.ref(stored.agentId).send(message, { activeTurnBehavior: "queue", messageId });
-        } catch (error) {
-          return keep(`Could not send the answer back here: ${errorText(error)}. Nothing was archived.`);
+        } catch {
+          return keep("The answer may or may not have reached this chat. Its delivery is not confirmed yet, and the new chat was not archived. Bring back here will check this chat again and will never send a second copy.");
         }
       }
-      const { message: _oldMessage, ...answered } = result;
+      const { message: _oldMessage, bringBackPending: _pending, ...answered } = result;
       result = await writeOfferResult(path, { ...answered, answerSent: true }, stored);
     }
     try {
       const current = (await paseo.agents.ref(leadId).refresh())?.agent;
       if (!current) throw new Error("The new chat could not be read.");
       if (!current.archivedAt) await paseo.agents.ref(leadId).archive();
-    } catch (error) {
+    } catch {
       return replyFromResult(await writeOfferResult(path, { ...result,
-        message: `The answer was sent here, but the new chat could not be archived: ${errorText(error)}` }, stored));
+        message: "The answer was sent here, but the new chat could not be archived." }, stored));
     }
     return replyFromResult(await writeOfferResult(path, { ...result, broughtBack: true, message: "Brought back here." }, stored));
   }

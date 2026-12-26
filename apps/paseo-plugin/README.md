@@ -1536,8 +1536,26 @@ use synthetic data; session-specific readback evidence stays outside the tree.
   that names the new chat and says it is information, not a new goal, task or
   approval; the source keeps its goal, name and Jira key, and the notice does
   not count as a person's message for the automatic-open brake. It archives
-  the new lead only after the send is confirmed; the ticket stays. Work this
-  chat cannot continue
+  the new lead only after the send is confirmed. Before sending it writes a
+  temporary pending flag in the local offer result, never a copy of the answer
+  or its text; an arbitrary send exception is treated as uncertain delivery.
+  Bring back here never resends while delivery is uncertain: only the next
+  Bring back here click checks the source's canonical timeline for the offer's
+  fixed message id, including after a restart. While that message is not visible, or the history cannot be read
+  consistently, both chats stay open, the card keeps its Open chat and Bring
+  back here actions, and it explains that delivery is unconfirmed. Once the
+  same message id is visible, Kontor reconciles it and archives the new lead
+  without resending. An empty clean timeline does not prove a refusal, and
+  there is no automatic polling or resend: if the message never appears (for
+  example after a crash between writing the flag and sending), the safe
+  unresolved-delivery limit is to leave both chats open for a person to
+  resolve. The pending flag is removed when delivery is confirmed; while it is
+  present recovery stays on this version or newer, because older strict result
+  readers cannot read the pending result. The new lead's answer is selected
+  only from a complete canonical tail (no error, gap, reset, stale cursor or
+  newer entries); otherwise nothing is sent or archived and a later click can
+  retry after a consistent read. The ticket stays. Work this chat cannot
+  continue
   without is done here. Small work that grows becomes big and then gets the
   card. Repeated
   clicks and restarts use one fixed creation id, so a click and the timer
@@ -2888,7 +2906,21 @@ Automatic Kontor notice that names the new chat, says the answer is
 information, not a new goal, task or approval, and asks the source to keep its
 goal, name and Jira key; it does not count as a person's message for the
 automatic-open brake, and archives the new lead only after that send is
-confirmed. A timer-started creation refusal
+confirmed. It selects the answer only from a complete canonical lead tail (no
+error, gap, reset, stale cursor or newer entries) and otherwise leaves both
+chats open for retry. Before sending it writes a minimal temporary pending flag
+(no answer text) in the local offer result. A send exception is treated as
+uncertain delivery and a restart does not itself check or resend: each next
+Bring back here click checks the source's canonical timeline for the offer's
+fixed message id, never resends, explains the uncertainty, and keeps both chats
+and the retry actions until the message is visible; then it reconciles and
+archives without resending. An empty clean
+timeline does not prove a refusal and there is no automatic resend or polling:
+if the message never appears, the safe unresolved-delivery limit is to leave
+both chats open for a person to resolve. The pending flag is removed when
+delivery is confirmed; while it is present, recovery stays on this plugin
+version or newer because older strict result readers cannot read the pending
+result. A timer-started creation refusal
 that left no creation record retries once a minute at most ten times and shows
 the retry time until they are used up; a click keeps its answer and can try
 again, and a stored refused record gets a fresh creation id written before the
