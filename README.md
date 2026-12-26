@@ -170,9 +170,11 @@ Then `kontor hello world` runs `kontor-hello world` and prints `hello world`.
 No configuration key is needed. Helper names match `^[a-z][a-z0-9-]*$`;
 anything with `/`, `..`, uppercase letters, spaces or control characters is
 never a helper. Only `PATH` is searched: empty entries and the current folder
-are skipped. A non-executable helper, or two different executables with the
-same name on `PATH`, prints one diagnostic line on standard error and exits 2
-without running the helper. Global options before `NAME` are consumed by
+are skipped. A non-executable `kontor-NAME` anywhere on `PATH` blocks the
+helper, even if an executable copy exists elsewhere, and the diagnostic names
+that file. Two different executables with the same name on `PATH` also print
+one diagnostic line on standard error and exit 2 without running the helper.
+Global options before `NAME` are consumed by
 `kontor` as usual and are not passed to the helper. `kontor help --all` lists
 executable `kontor-NAME` programs found on `PATH`, and Tab completion offers
 their names in zsh and fish. Without a helper, the unknown-command answer is

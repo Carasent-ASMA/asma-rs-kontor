@@ -1,10 +1,12 @@
 //! Helper programs named `kontor-NAME` found on `PATH`.
 //!
 //! A helper is only considered when no real `kontor` command or group has the
-//! same name. The lookup validates the name shape, searches only `PATH`,
+//! same name. The lookup validates the name shape, searches all of `PATH`,
 //! skips the current folder and refuses a non-executable or ambiguous helper.
-//! The helper runs directly, without a shell, with the arguments after `NAME`
-//! unchanged and its standard streams and environment inherited.
+//! A non-executable `kontor-NAME` anywhere on `PATH` blocks the helper even
+//! when an executable copy exists elsewhere. The helper runs directly, without
+//! a shell, with the arguments after `NAME` unchanged and its standard streams
+//! and environment inherited.
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;

@@ -351,6 +351,77 @@ fn two_different_executables_are_ambiguous_and_one_file_twice_is_allowed() {
 }
 
 #[test]
+fn non_executable_duplicate_blocks_helper_in_either_path_order() {
+    let trial = Trial::new();
+    let executable_dir = trial.root.path().join("bin-exec");
+    let non_executable_dir = trial.root.path().join("bin-nonexec");
+    let middle_dir = trial.root.path().join("bin-middle");
+    let later_dir = trial.root.path().join("bin-later");
+    for directory in [
+        &executable_dir,
+        &non_executable_dir,
+        &middle_dir,
+        &later_dir,
+    ] {
+        fs::create_dir_all(directory).unwrap();
+    }
+    let executable_path = executable_dir.join("kontor-mixed");
+    write_executable(&executable_path, MARK_AND_RUN);
+    let non_executable_path = non_executable_dir.join("kontor-mixed");
+    let later_non_executable_path = later_dir.join("kontor-mixed");
+    for path in [&non_executable_path, &later_non_executable_path] {
+        fs::write(path, format!("#!/bin/sh\n{MARK_AND_RUN}")).unwrap();
+        let mut permissions = fs::metadata(path).unwrap().permissions();
+        permissions.set_mode(0o644);
+        fs::set_permissions(path, permissions).unwrap();
+    }
+    let cases = [
+        (
+            "executable-first",
+            vec![&executable_dir, &non_executable_dir],
+            &non_executable_path,
+        ),
+        (
+            "non-executable-first",
+            vec![&non_executable_dir, &executable_dir],
+            &non_executable_path,
+        ),
+        (
+            "executable-then-later-non-executable",
+            vec![&executable_dir, &middle_dir, &later_dir],
+            &later_non_executable_path,
+        ),
+    ];
+    for (label, directories, blocked_path) in cases {
+        let marker_name = format!("mixed-helper-ran-{label}");
+        let marker = trial.marker(&marker_name);
+        let path = std::env::join_paths(directories).unwrap();
+        let output = trial
+            .command()
+            .arg("mixed")
+            .env("PATH", path)
+            .env("KONTOR_HELPER_MARK", &marker)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{label}: {output:?}");
+        assert!(output.stdout.is_empty(), "{label}: {output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(stderr.lines().count(), 1, "{label}: {stderr:?}");
+        assert!(stderr.contains("kontor-mixed"), "{label}: {stderr}");
+        assert!(
+            stderr.contains(&blocked_path.display().to_string()),
+            "{label}: {stderr}"
+        );
+        assert!(stderr.contains("not executable"), "{label}: {stderr}");
+        assert!(
+            !stderr.contains(&executable_path.display().to_string()),
+            "{label}: diagnostic named the executable instead: {stderr}"
+        );
+        assert!(!marker.exists(), "{label}: the executable helper ran");
+    }
+}
+
+#[test]
 fn current_folder_is_never_searched() {
     let trial = Trial::new();
     let marker = trial.marker("current-folder-helper-ran");
