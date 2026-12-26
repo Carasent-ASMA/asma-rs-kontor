@@ -42,6 +42,10 @@ const FICTIONAL: FleetView = {
   ],
 };
 const mode = new URLSearchParams(globalThis.location?.search ?? "").get("fleet");
+const OTHER_FILES = [
+  "project.owner: added, not set becomes platform",
+  "orchestration/orchestration.yml: project.commit_message.prompt_file changed, prompts/commit.md becomes prompts/commit-layout.md, and this made-up line is long enough to wrap across the review twice while every word stays visible",
+];
 const initial = captured && Object.keys(captured).length ? fleetViewSchema.parse(captured) : FICTIONAL;
 let view: FleetView = { ...initial, chains: structuredClone(initial.chains), roles: structuredClone(initial.roles), models: structuredClone(initial.models), room: structuredClone(initial.room) };
 if (mode === "not-active") view = { ...view, active: false, activeSince: null };
@@ -73,7 +77,7 @@ export async function fleetRpc(method: string, input: unknown): Promise<unknown>
   if (method === "fleet.check") {
     const { revision, draft } = input as { revision: string; draft: FleetDraft };
     await wait(400);
-    if (revision !== view.revision) return { approval: null, problems: ["The fleet file changed since this page read it."], restart: false, unchanged: false, changes: [] };
+    if (revision !== view.revision) return { approval: null, problems: ["The fleet file changed since this page read it."], restart: false, unchanged: false, changes: [], other: [] };
     const vendor = (name: string) => view.models.find((model) => model.alias === parseStep(name).alias)?.vendor;
     const problems = view.roles.flatMap((role) => {
       const maker = view.roles.find((item) => item.ref === role.avoids);
@@ -83,7 +87,8 @@ export async function fleetRpc(method: string, input: unknown): Promise<unknown>
     });
     const before = draftOf(view), approval = problems.length ? null : `approval-${++sequence}`;
     if (approval) checked.set(approval, draft);
-    return { approval, problems, restart: false, unchanged: false,
+    const other = approval && mode === "other-files" ? OTHER_FILES : [];
+    return { approval, problems, restart: other.length > 0, unchanged: false, other,
       changes: changedRoles(view, draft).map((role) => ({ ref: role.ref, before: stepsOf(before, role.ref), after: stepsOf(draft, role.ref), settings: [], now: null })) };
   }
   if (method === "fleet.apply") {
@@ -99,7 +104,8 @@ export async function fleetRpc(method: string, input: unknown): Promise<unknown>
         const roles = changedRoles(view, draft).length;
         view = { ...view, revision: `fixture-${++sequence}`, active: true, activeSince: new Date().toISOString(), chains: draft.chains,
           roles: view.roles.map((role) => ({ ...role, chain: draft.bindings[role.ref]! })) };
-        return { state: "applied", message: `Applied${roles ? ` to ${roles} ${roles === 1 ? "role" : "roles"}` : ""}. New work uses it, and the file is saved.` };
+        const changed = [roles ? `${roles} ${roles === 1 ? "role" : "roles"}` : "", mode === "other-files" ? "other settings" : ""].filter(Boolean).join(" and ");
+        return { state: "applied", message: `Applied${changed ? ` to ${changed}` : ""}. New work uses it, and the file is saved.` };
       })();
       applies.set(approval, job);
     }

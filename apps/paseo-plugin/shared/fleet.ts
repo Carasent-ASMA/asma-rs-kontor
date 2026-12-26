@@ -42,8 +42,8 @@ const change = z.object({
   settings: z.array(z.string()).optional(), now: z.string().nullable().optional(),
 });
 export const readFleet = defineRpc({ name: "fleet.read", input: z.object({}), output: fleetViewSchema });
-/** Writes nothing. `approval` names exactly the change that was shown. */
-const fleetCheckSchema = z.object({ approval: z.string().nullable(), changes: z.array(change), restart: z.boolean(), problems: z.array(z.string()), unchanged: z.boolean().optional() });
+/** Writes nothing. `approval` names exactly the change that was shown. `changes` are role changes; `other` names every other file change in order. */
+const fleetCheckSchema = z.object({ approval: z.string().nullable(), changes: z.array(change), other: z.array(z.string()), restart: z.boolean(), problems: z.array(z.string()), unchanged: z.boolean().optional() });
 /** A check that is still busy after the plugin wait answers running; the page asks again with the same draft. */
 export const checkFleet = defineRpc({ name: "fleet.check", input: z.object({ revision: z.string(), draft: fleetDraftSchema }),
   output: z.union([z.object({ state: z.literal("running") }), fleetCheckSchema]) });

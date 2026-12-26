@@ -2482,10 +2482,18 @@ the page instead of guessing.
 
 A check keeps the draft under its approval digest, writes nothing, and lists
 each changed role before and after with changed settings and the first usable
-model now. The review shows roles with the same change once with all their
-names, and keeps roles with different changes, settings or first usable model
-apart. Its footer names the number of changed roles and offers **Back to
-editing** and **Apply**.
+model now. Its answer keeps role changes in `changes` and carries every other
+file change line from the program in `other`, unchanged and in order. An older
+answer without those lines, or a line that is not text, is refused as unclear.
+The review shows roles with the same change once with all their names, and
+keeps roles with different changes, settings or first usable model apart. It
+shows the other file change lines in an **Also goes live** block directly above
+the role changes, wrapping every line in full; the block is absent when the list
+is empty and stays when no role changed. When `restart` is true, the review says
+accounts or project settings changed too and the Kontor service restarts once.
+Its footer names the changed roles and other settings when that block is shown,
+and offers **Back to editing** and **Apply**. After Apply, the message names
+other settings too instead of claiming only roles changed.
 
 Repeated calls with the same revision and draft join that one
 program; a check that is still busy after 20 seconds answers

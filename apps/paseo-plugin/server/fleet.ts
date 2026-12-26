@@ -147,6 +147,7 @@ const approvalSchema = z.object({
 });
 
 type ProgramDocument = { document: Record<string, unknown> } | { problem: string };
+type CheckedDraft = { revision: string; chains: Record<string, string[][]>; bindings: Record<string, string>; other: string[] };
 
 function programDocument(outcome: EditOutcome, requireStatus = true): ProgramDocument {
   if (outcome.failure === "missing") return { problem: FLEET_MISSING_MESSAGE };
@@ -160,7 +161,7 @@ function programDocument(outcome: EditOutcome, requireStatus = true): ProgramDoc
   return { problem: READ_UNCLEAR_MESSAGE };
 }
 
-function applyDocument(outcome: ApplyOutcome): FleetApplied {
+function applyDocument(outcome: ApplyOutcome, other = false): FleetApplied {
   if (outcome.failure === "missing") return { state: "uncertain", message: FLEET_MISSING_MESSAGE };
   if (outcome.failure === "size") return { state: "uncertain", message: "The fleet editor answered with too much output." };
   if (outcome.failure === "spawn") return { state: "uncertain", message: APPLY_UNCLEAR_MESSAGE };
@@ -174,7 +175,8 @@ function applyDocument(outcome: ApplyOutcome): FleetApplied {
   const reason = typeof parsed.reason === "string" && parsed.reason.trim() ? parsed.reason.trim() : null;
   if (status === "applied") {
     const roles = typeof parsed.roles === "number" && Number.isInteger(parsed.roles) && parsed.roles > 0 ? parsed.roles : 0;
-    return { state: "applied", message: `Applied${roles ? ` to ${roles} ${roles === 1 ? "role" : "roles"}` : ""}. New work uses it, and the file is saved.` };
+    const changed = [roles ? `${roles} ${roles === 1 ? "role" : "roles"}` : "", other ? "other settings" : ""].filter(Boolean).join(" and ");
+    return { state: "applied", message: `Applied${changed ? ` to ${changed}` : ""}. New work uses it, and the file is saved.` };
   }
   if (status === "unchanged") return { state: "applied", message: "Kontor already runs this fleet." };
   if (status === "restored") return { state: "restored", message: reason ?? "The previous fleet is back, and your edits are still here." };
@@ -340,7 +342,7 @@ export function contributeFleet(server: PluginServerContext, deps: FleetDependen
   const open = deps.open ?? openLocal;
   const waitMs = deps.waitMs ?? FLEET_CALL_WAIT_MS;
   const command = fleetCommand(config);
-  const checked = new Map<string, { revision: string; chains: Record<string, string[][]>; bindings: Record<string, string> }>();
+  const checked = new Map<string, CheckedDraft>();
   const jobs = new Map<string, { promise: Promise<FleetApplied>; settled: boolean }>();
   const checkJobs = new Map<string, Promise<FleetCheck>>();
   const roomJobs = new Map<string, Promise<Record<string, VendorRoom>>>();
@@ -367,19 +369,20 @@ export function contributeFleet(server: PluginServerContext, deps: FleetDependen
       revision: input.revision, chains: input.draft.chains, bindings: input.draft.bindings,
     }));
     const result = programDocument(outcome);
-    if ("problem" in result) return { approval: null, changes: [], restart: false, problems: [result.problem], unchanged: false };
+    if ("problem" in result) return { approval: null, changes: [], other: [], restart: false, problems: [result.problem], unchanged: false };
     const document = result.document;
     if (document.status === "held") {
-      return { approval: null, changes: [], restart: false, problems: [messageOf(document.reason, CHECK_UNCLEAR_MESSAGE)], unchanged: false };
+      return { approval: null, changes: [], other: [], restart: false, problems: [messageOf(document.reason, CHECK_UNCLEAR_MESSAGE)], unchanged: false };
     }
-    if (document.status === "unchanged") return { approval: null, changes: [], restart: false, problems: [], unchanged: true };
+    if (document.status === "unchanged") return { approval: null, changes: [], other: [], restart: false, problems: [], unchanged: true };
     const parsed = approvalSchema.safeParse(document);
-    if (!parsed.success) return { approval: null, changes: [], restart: false, problems: [CHECK_UNCLEAR_MESSAGE], unchanged: false };
+    if (!parsed.success) return { approval: null, changes: [], other: [], restart: false, problems: [CHECK_UNCLEAR_MESSAGE], unchanged: false };
     const approval = parsed.data;
     remember(checked, approval.approval, {
       revision: input.revision,
       chains: JSON.parse(JSON.stringify(input.draft.chains)),
       bindings: JSON.parse(JSON.stringify(input.draft.bindings)),
+      other: [...approval.changes],
     });
     const previous = jobs.get(approval.approval);
     if (previous?.settled) jobs.delete(approval.approval);
@@ -388,6 +391,7 @@ export function contributeFleet(server: PluginServerContext, deps: FleetDependen
       changes: Object.entries(approval.roles).map(([ref, role]) => ({
         ref, before: role.before, after: role.after, settings: role.settings, now: role.now,
       })),
+      other: approval.changes,
       restart: approval.restart, problems: [], unchanged: false,
     };
   }
@@ -413,8 +417,10 @@ export function contributeFleet(server: PluginServerContext, deps: FleetDependen
     if (!draft) throw new Error("Review the change again.");
     let job = jobs.get(input.approval);
     if (!job) {
-      const promise = spawnApply(command, ["edit", "--draft", "-", "--yes", input.approval], JSON.stringify(draft))
-        .then(applyDocument).catch(() => ({ state: "uncertain", message: APPLY_UNCLEAR_MESSAGE } as FleetApplied));
+      const promise = spawnApply(command, ["edit", "--draft", "-", "--yes", input.approval],
+        JSON.stringify({ revision: draft.revision, chains: draft.chains, bindings: draft.bindings }))
+        .then((outcome) => applyDocument(outcome, draft.other.length > 0))
+        .catch(() => ({ state: "uncertain", message: APPLY_UNCLEAR_MESSAGE } as FleetApplied));
       job = { promise, settled: false };
       void promise.then(() => { job!.settled = true; });
       jobs.set(input.approval, job);

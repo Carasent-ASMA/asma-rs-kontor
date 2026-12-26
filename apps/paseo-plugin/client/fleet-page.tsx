@@ -145,14 +145,26 @@ function RoleDetail({ view, draft, role, onDraft, onBack, colors }: { view: Flee
   </View>;
 }
 
+/** The fixed review bar names roles, and other settings when that block is shown. */
+export function reviewSummary(check: Pick<FleetCheck, "changes" | "other">): string {
+  const count = check.changes.length, roles = count ? `${count} ${count === 1 ? "role" : "roles"}` : "";
+  if (check.other.length) return roles ? `${roles} and other settings` : "Other settings";
+  return roles;
+}
+
 /** Roles that get the same change stand together, so a model replaced in many roles stays short to read. */
 export function Review({ view, check, wide, colors }: { view: FleetView; check: FleetCheck; wide: boolean; colors: Colors }) {
   const groups = new Map<string, FleetCheck["changes"]>();
   for (const change of check.changes) { const key = JSON.stringify([change.before, change.after, change.settings ?? [], change.now ?? null]); groups.set(key, [...(groups.get(key) ?? []), change]); }
   const named = (ref: string) => { const role = view.roles.find((item) => item.ref === ref); return role ? `${role.name} (${role.team})` : `${ref} (new role)`; };
   return <Card title={check.approval ? "Review before it applies" : check.unchanged ? "Nothing to apply" : "Kontor does not accept this"} colors={colors}>
-    {check.approval ? <Copy colors={colors} muted small>{check.restart ? "The Kontor service restarts once. That can take a few minutes." : "Applies to new work. Running work keeps its model. No restart."}</Copy> : null}
+    {check.approval ? <Copy colors={colors} muted small>{check.restart ? "Accounts or project settings changed too. The Kontor service restarts once. That can take a few minutes." : "Applies to new work. Running work keeps its model. No restart."}</Copy> : null}
     {check.problems.map((problem) => <Copy key={problem} colors={colors}>{problem}</Copy>)}
+    {check.other.length ? <View testID="fleet-other" style={{ gap: 4, padding: 8, borderRadius: 8, borderWidth: 1, borderColor: colors.border }}>
+      <Text style={{ color: colors.foreground, fontSize: 13, lineHeight: 18, fontWeight: "600" }}>Also goes live</Text>
+      {check.other.map((line, index) => <Copy key={index} colors={colors}>{line}</Copy>)}
+    </View> : null}
+    {check.approval && !check.changes.length ? <Copy colors={colors}>No role gets another model.</Copy> : null}
     {[...groups].map(([key, changes]) => { const change = changes[0]!; return <View key={key} style={{ gap: 4, paddingVertical: 6, borderTopWidth: 1, borderColor: colors.border }}>
       <Text style={{ color: colors.foreground, fontSize: 13, lineHeight: 18, fontWeight: "600" }}>{changes.map((item) => named(item.ref)).join(", ")}</Text>
       {([["Before", change.before], ["After", change.after]] as const).map(([label, steps]) => <View key={label} style={{ flexDirection: "row", gap: 6 }}>
@@ -284,8 +296,8 @@ export function FleetPage({ colors, compact, hostId }: { colors: Colors; compact
       <ScrollView style={{ flex: 1, minWidth: 0 }} contentContainerStyle={{ padding: 12, gap: 10 }}>{alert}{list}</ScrollView>
       {compact ? null : <ScrollView key={replacing ? "replace" : selected ?? "none"} style={{ flexGrow: 0, flexShrink: 0, width: 400 }} contentContainerStyle={{ paddingVertical: 12, paddingRight: 12, gap: 10 }}>{detail ?? <Copy colors={colors} muted>Choose a role to change its steps.</Copy>}</ScrollView>}
     </View>
-    {review ? <View testID="fleet-review" style={{ flexDirection: "row", alignItems: "center", gap: 6, padding: 10, borderTopWidth: 1, borderColor: colors.border, backgroundColor: colors.surface1 }}>
-      <View style={{ flex: 1, minWidth: 0 }}><Copy colors={colors}>{review.changes.length ? `${review.changes.length} ${review.changes.length === 1 ? "role" : "roles"}` : ""}</Copy></View>
+    {review ? <View testID="fleet-review" style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6, padding: 10, borderTopWidth: 1, borderColor: colors.border, backgroundColor: colors.surface1 }}>
+      <View style={{ flexGrow: 1, flexShrink: 1 }}><Copy colors={colors}>{reviewSummary(review)}</Copy></View>
       <Action small label="Back to editing" colors={colors} disabled={busy} onPress={() => setReview(null)} />
       {review.approval ? <Action small selected label={busy ? "Applying…" : "Apply"} colors={colors} disabled={busy} onPress={commit} /> : null}
     </View> : pending ? <View testID="fleet-pending" style={{ flexDirection: "row", alignItems: "center", gap: 6, padding: 10, borderTopWidth: 1, borderColor: colors.border, backgroundColor: colors.surface1 }}>
