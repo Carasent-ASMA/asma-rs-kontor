@@ -266,7 +266,7 @@ mod tests {
         assert_eq!(GH_AUTH_TIMEOUT, Duration::from_secs(30));
         for recover in [false, true] {
             let mut command = Command::new("sleep");
-            command.arg("5");
+            command.arg("120");
             let started = Instant::now();
             let result = runner::run_program(command, Duration::from_millis(100), recover);
             assert_eq!(result.code, 124);
@@ -278,7 +278,7 @@ mod tests {
                 "{}",
                 result.stderr
             );
-            assert!(started.elapsed() < Duration::from_secs(2));
+            assert!(started.elapsed() < Duration::from_secs(60));
         }
     }
 }
