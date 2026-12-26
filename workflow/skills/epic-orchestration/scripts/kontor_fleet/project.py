@@ -19,6 +19,10 @@ from . import direct, guidance, tracking
 from .tracking import SelectionError
 
 ENTRY = Path("orchestration/orchestration.yml")
+_SNAPSHOT_OWNER_REASON = (
+    "The project folder of this saved snapshot cannot be found or read; "
+    "name the present configuration folder with --config-dir."
+)
 
 
 class OtherConfiguration(SelectionError):
@@ -140,6 +144,43 @@ class Project:
         self.record = self.state / "source.json"
         self.selector = self.state / "selected"
         self.history = self.state / "history"
+
+    @classmethod
+    def snapshot_owner(cls, folder: Path) -> Project | None:
+        """Return the registered owner of a saved snapshot, refusing other state folders."""
+        try:
+            root = _state_root().resolve(strict=True)
+        except FileNotFoundError:
+            return None
+        projects = root / "kontor/projects"
+        if not folder.is_relative_to(projects):
+            return None
+        relative = folder.relative_to(projects)
+        if len(relative.parts) != 3 or relative.parts[1] not in ("history", "releases"):
+            raise SelectionError("Keep project state outside the configuration.")
+        state = projects / relative.parts[0]
+        _private(state)
+        record = state / "source.json"
+        try:
+            if not (record.exists() or record.is_symlink()):
+                raise FileNotFoundError
+            value, _ = guidance._json(record)
+            owner = cls(Path(guidance._text(value.get("config_dir"))), create_state=False)
+        except (OSError, ValueError):
+            raise SelectionError(_SNAPSHOT_OWNER_REASON) from None
+        if owner.state != state:
+            raise SelectionError("This folder belongs to another project.")
+        try:
+            owner._profile()
+        except (OSError, ValueError):
+            raise SelectionError(_SNAPSHOT_OWNER_REASON) from None
+        try:
+            retained = owner.retained(folder.name)
+        except (OSError, guidance.GuidanceError):
+            raise SelectionError(_SNAPSHOT_OWNER_REASON) from None
+        if retained != folder:
+            raise SelectionError("This folder is not a retained snapshot.")
+        return owner
 
     def _profile(self) -> dict:
         _private(self.state)
@@ -306,6 +347,9 @@ class Project:
                 raise SelectionError("Modified configuration history.")
         else:
             raise SelectionError("Unknown configuration source.")
+        info = pin.lstat()
+        if info.st_uid != os.getuid() or info.st_mode & 0o022:
+            raise SelectionError("Unsafe saved snapshot.")
         return pin
 
     def check_watch_state(self) -> None:

@@ -364,6 +364,9 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Paseo's list of sidebar views (Settings → Sidebar) shows **Kontor** once.
   A view saved with an older Kontor still opens Kontor (ASMA-9816).
+- The fleet commands accept an unchanged saved settings snapshot as
+  `--config-dir` or `KONTOR_CONFIG_DIR`, without refreshing it or moving the
+  saved selection (ASMA-9797).
 - The plugin prototype loads again. It had tried to run a server-only file in the
   browser (ASMA-8353).
 - A watcher keeps its permission for a lead role when the fleet changes. Before,
