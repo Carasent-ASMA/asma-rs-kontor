@@ -11,8 +11,27 @@ use predicates::prelude::*;
 const FAKE: &str = "#!/bin/sh\nfor part in \"$@\"; do echo \"[$part]\"; done\nexit 7\n";
 
 fn kontor(path: &Path) -> Command {
+    let state = path.join("kontor-state");
+    let project = state.join("kontor/projects/example");
+    std::fs::create_dir_all(&project).expect("project state");
+    let record = project.join("source.json");
+    let folder = path.canonicalize().expect("a folder");
+    std::fs::write(
+        &record,
+        serde_json::json!({
+            "config_dir": folder.to_str().expect("utf-8 path"),
+            "source": "local",
+        })
+        .to_string(),
+    )
+    .expect("record");
+    std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o600)).expect("mode");
     let mut command = Command::cargo_bin("kontor").expect("the kontor binary");
-    command.env_clear().env("PATH", path);
+    command
+        .env_clear()
+        .env("PATH", path)
+        .env("HOME", path)
+        .env("XDG_STATE_HOME", &state);
     command
 }
 
@@ -27,13 +46,13 @@ fn installed() -> tempfile::TempDir {
 #[test]
 fn the_program_gets_the_choice_and_its_exit_code_returns() {
     let home = installed();
+    let folder = home.path().canonicalize().expect("a folder");
+    let named = format!("[--config-dir={}]\n[apply]\n", folder.display());
     kontor(home.path())
         .args(["fleet", "apply"])
         .assert()
         .code(7)
-        .stdout("[apply]\n");
-    let folder = home.path().canonicalize().expect("a folder");
-    let named = format!("[--config-dir={}]\n[apply]\n", folder.display());
+        .stdout(named.clone());
     kontor(home.path())
         .args(["fleet", "apply", "--yes", "abc", "--config-dir"])
         .arg(home.path())
@@ -278,6 +297,7 @@ fn the_last_supervision_switch_wins() {
 #[test]
 fn values_are_passed_on_as_one_word() {
     let home = installed();
+    let folder = home.path().canonicalize().expect("a folder");
     let output = kontor(home.path())
         .args([
             "fleet",
@@ -293,8 +313,11 @@ fn values_are_passed_on_as_one_word() {
     assert_eq!(output.status.code(), Some(7), "{output:?}");
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
-        "[dispatch]\n[--binding-key=-dash]\n[--host-file=]\n\
-         [--assignment=assignment.json]\n[--placement=placement.json]\n[--no-supervise]\n",
+        format!(
+            "[--config-dir={}]\n[dispatch]\n[--binding-key=-dash]\n[--host-file=]\n\
+             [--assignment=assignment.json]\n[--placement=placement.json]\n[--no-supervise]\n",
+            folder.display()
+        ),
         "{output:?}"
     );
 }

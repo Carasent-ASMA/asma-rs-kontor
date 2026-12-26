@@ -56,12 +56,35 @@ Kontor YAML; a harness-owned file is a generated projection instead.
 
 - Select the folder explicitly with `--config-dir <path>`. When both are set,
   `--config-dir` wins over `KONTOR_CONFIG_DIR`.
+- Local `kontor` commands, completion and `kontor shell-init` use a third step
+  when neither names a folder: the private project folders registered on this
+  computer under `<state>/kontor/projects/*/source.json` (state root
+  `XDG_STATE_HOME` or `~/.local/state`). A record whose folder is missing or
+  whose `source` is not `local` (for example `tracked`) is skipped when another
+  good record exists; if none remains, the command behaves as if no folder were
+  registered. A relative-path, malformed, unreadable, symlinked, foreign-owned
+  or group/other-writable record refuses the selection by name, even when
+  another good record exists. One registered folder is taken. With several, the
+  command takes the registered folder whose workspace contains the current
+  folder (longest match), and otherwise refuses and names the choices. With
+  none it says so in one line and names `kontor fleet bind`, which starts the
+  workflow program's existing `bind`; no other command registers a folder.
+- Never take a settings folder from the current folder or from a repository
+  that is not registered. `kontord`, realm commands, `git-policy` and
+  `git-task-integrate` keep their own explicit selection rules, and a saved
+  snapshot as settings folder lies outside every workspace and keeps its
+  existing behavior.
 - Resolve a relative input once, against the working directory of the setup
   invocation, then persist the absolute selection for later commands and service
   launches. Record and show the resolved absolute path.
 - Do not guess the folder from the current directory, a state root, a legacy
   project path or an old state-root file. An absent selection, a missing folder, a missing
-  referenced file or invalid YAML is refused by name.
+  referenced file or invalid YAML is refused by name. Errors name only the path
+  that helps, never the content of a settings file.
+- The workspace comes from `--project-root`, then upward from the current
+  folder, then upward from the selected settings folder. In the third case a
+  command that changes something must name `--repo` or a scope, unless it is
+  the whole-workspace `sync`; reading commands stay usable.
 - The same selected YAML source serves Paseo-direct and `kontord`-governed work.
   Setting up the direct option does not require `kontord`.
 - On Windows, each side uses its own absolute path: WSL2 for `kontord` and
@@ -1251,7 +1274,7 @@ Startup reads `<state-root>/.env` only when the selected folder contains
 
 | Location | Holds | Schema; when absent |
 | --- | --- | --- |
-| Selected config folder (§1.1) | Authored settings that vary by project, user or machine: orchestration, tracker, packs, fleet, quota signals and `host.yml` | YAML only; selected explicitly with `--config-dir` or `KONTOR_CONFIG_DIR`; a missing or invalid folder is refused by name |
+| Selected config folder (§1.1) | Authored settings that vary by project, user or machine: orchestration, tracker, packs, fleet, quota signals and `host.yml` | YAML only; selected with `--config-dir`, `KONTOR_CONFIG_DIR`, or the registered private folder for local `kontor` commands; a missing or invalid folder is refused by name |
 | `<state-root>/kontor.db` | Every versioned specification published through `/v1`: Team Definitions, topology specs, role catalogs, work profiles, team templates, advisor profiles, committee templates, completion profiles, Core Team revisions, connector field/workflow specs; also Team Definition defaults, epic pins and migration evidence, desk, durable-seat, desk-Adam and PR-review records, and the durable capacity ceilings, which are read once at startup | Store migrations through v136; created and migrated at first start |
 | `<state-root>/catalog.db` | The observational work catalog's own database: logical plans, occurrences, content revisions, aliases, explicit/declared associations, sweep pages, generations, diagnostics and conflicts; the separate read-only Jira observation generation, pages, aliases, coverage and tombstones; and the native Paseo projects, workspaces, sessions, census pages and native generation. Separate from `kontor.db`; it never gates scheduling | Catalog schema version 3 (v1 plan tables, `0002_jira_evidence.sql`, `0003_native_census.sql`); created and migrated when `kontord` starts. A failure opens no catalog and leaves governed service untouched |
 | `<state-root>/catalog.json` | Operator-owned effective catalog scope: repositories/worktrees, permitted `.github/plans`, imported operator sources with their IDs and pins, registry path, cadence, scan budget, and an optional read-only `jira` section (project, scope JQL, declared keys, endpoint/credential reference, cadence and bounds). Migrated once from the effective plugin configuration because `launchd` does not inherit its environment | `schemaVersion: 1`, camelCase; absent: the catalog migrates the plugin configuration when one exists, otherwise zero repositories is a valid catalog; absent `jira`: no Jira collector |
@@ -2983,11 +3006,12 @@ reconciliation and verify the outcome independently.
 
 ### Starting, checking and recording agent work
 
-`kontor fleet` hands the six direct-supervision commands to the same
+`kontor fleet` hands the direct-supervision commands and `bind` to the same
 `kontor-fleet` program that owns their rules, passing each explicit option on
 and returning its exit code:
 
 ```sh
+kontor fleet bind --config-dir PATH [--repository REPO] [--shared-fleet FILE] [--branch BRANCH]
 kontor fleet show [--sync]
 kontor fleet resolve --binding-key KEY --host-file HOST [--assignment FILE]
 kontor fleet dispatch --binding-key KEY --host-file HOST --assignment FILE --placement FILE [--observe] [--pin DIGEST] [--supervise | --no-supervise] [--label LABEL]
@@ -2996,7 +3020,9 @@ kontor fleet recover --digest DIGEST
 kontor fleet authorize-recovery --standing-sha256 SHA256 --binding-key KEY
 ```
 
-Each takes `--config-dir PATH` or `KONTOR_CONFIG_DIR`. A registered project
+Each takes `--config-dir PATH` or `KONTOR_CONFIG_DIR`, or uses the registered
+private folder with the same flag-variable-registered rule as other local
+commands; `kontor fleet bind` enrolls one folder. A registered project
 folder uses that project's machine selection; any other chosen folder is read
 directly for that call and never changes the machine's saved selection. Naming
 the registered project folder explicitly with `--config-dir` still counts as
@@ -3034,7 +3060,8 @@ kontor plan check-changes --staged | --head REV [--base REV]
 
 `--for-launch` passes `--require-bindings` to the validator; `--tasks` scopes a
 milestone launch check. Each command takes `--config-dir PATH` or
-`KONTOR_CONFIG_DIR`; the project key is `project.tracker.project_key` of that
+`KONTOR_CONFIG_DIR`, or the registered private folder; the project key is
+`project.tracker.project_key` of that
 folder, and `--project-key KEY` overrides it. Only that key is read, so a
 missing fleet, an unfinished snapshot or a stopped service does not hinder a
 plan check. Only `sync` writes the plan file; `check-changes` is the hook and pull
@@ -3059,9 +3086,10 @@ entry point `kontor_fleet.__main__:main`; without it, `kontor` names what is
 missing and changes nothing. `python3 -m kontor_fleet --config-dir "$CONFIG"
 apply` runs the same code directly.
 
-The folder comes from `--config-dir`, then `KONTOR_CONFIG_DIR`, then the one
-private folder registered on this computer, which the command prints. With two or
-more registered folders it asks for `--config-dir`.
+The folder comes from `--config-dir`, then `KONTOR_CONFIG_DIR`, then the
+registered private folders by the one rule (deepest workspace match when
+several contain the current folder; otherwise it refuses and names the
+choices). With none registered, it names `kontor fleet bind`.
 
 To see how many approved roles the watcher still covers after the change, name
 the watcher in `orchestration/tooling.yml`. `label` is its launchd label and

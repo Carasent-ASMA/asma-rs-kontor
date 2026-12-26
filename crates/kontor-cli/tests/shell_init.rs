@@ -17,7 +17,14 @@ fn command() -> Command {
     let mut cmd = Command::new(binary());
     cmd.env_remove("KONTOR_CONFIG_DIR")
         .env_remove("KONTOR_COMPLETE")
-        .env_remove("COMPLETE");
+        .env_remove("COMPLETE")
+        .env(
+            "XDG_STATE_HOME",
+            std::env::temp_dir().join(format!(
+                "kontor-cli-shell-init-state-{}",
+                std::process::id()
+            )),
+        );
     cmd
 }
 
@@ -558,8 +565,9 @@ fn completion_walks_every_closed_value_option_including_bools_and_global_tier_in
         }
         for tool in REGISTRY {
             let command = tool_command(tool.name);
+            let matched = complete(shell, &["kontor", &command]);
             assert!(
-                commands.iter().any(|candidate| candidate == &command),
+                matched.iter().any(|candidate| candidate == &command),
                 "{shell}: missing command {command}"
             );
             let options = complete(shell, &["kontor", &command, "--"]);

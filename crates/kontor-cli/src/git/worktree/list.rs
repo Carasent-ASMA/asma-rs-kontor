@@ -104,7 +104,11 @@ pub(super) fn run_list(matches: &ArgMatches) -> ExitClass {
     let verbose = verbose(matches);
     let config_dir = option(matches, "config_dir");
     let project_root = option(matches, "project_root");
-    let workspace = match load_workspace(config_dir.as_deref(), project_root.as_deref()) {
+    let workspace = match load_workspace(
+        config_dir.as_deref(),
+        project_root.as_deref(),
+        super::super::WorkspaceChange::Read,
+    ) {
         Ok(workspace) => workspace,
         Err(problem) => {
             error(problem);

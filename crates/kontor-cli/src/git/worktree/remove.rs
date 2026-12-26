@@ -29,14 +29,17 @@ pub(super) fn run_remove(matches: &ArgMatches) -> ExitClass {
     let verbose = verbose(matches);
     let config_dir = option(matches, "config_dir");
     let project_root = option(matches, "project_root");
-    let (settings, root, root_alias) =
-        match super::load_settings(config_dir.as_deref(), project_root.as_deref()) {
-            Ok(values) => values,
-            Err(problem) => {
-                error(problem);
-                return ExitClass::Local;
-            }
-        };
+    let (settings, root, root_alias) = match super::load_settings(
+        config_dir.as_deref(),
+        project_root.as_deref(),
+        super::super::WorkspaceChange::Change(Some(raw_mod.as_str())),
+    ) {
+        Ok(values) => values,
+        Err(problem) => {
+            error(problem);
+            return ExitClass::Local;
+        }
+    };
     if let Err(class) = refuse_superproject(&raw_mod, &root_alias) {
         return class;
     }
