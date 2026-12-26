@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import {
-  applyFleet, checkFleet, fleetChainsSchema, OTHER_VENDOR_LABELS, readFleet, readFleetRoom,
+  applyFleet, checkFleet, familyForVendor, fleetChainsSchema, readFleet, readFleetRoom, vendorLabel,
   type FleetApplied, type FleetView, type VendorRoom,
 } from "../shared/fleet";
 import { teamsSourceBindings } from "../shared/teams-source-bindings";
@@ -12,7 +12,7 @@ import { readConfig, type KontorPluginConfig } from "./config";
 import { sourceCatalog } from "./read-sources";
 import { createTeamsSourceAdapter } from "./teams-source-adapter";
 import { connected, openLocal, type Open } from "./capacity-host";
-import { VENDORS, zerosubAccountReady, zerosubState, type ZeroSubAccount } from "./limit-switch";
+import { zerosubAccountReady, zerosubState, type ZeroSubAccount } from "./limit-switch";
 
 export const FLEET_OUTPUT_LIMIT = 256 * 1024;
 export const FLEET_CALL_WAIT_MS = 20_000;
@@ -186,7 +186,7 @@ export async function readTeamTemplates(): Promise<Templates> {
 }
 
 const displayRole = (value: string) => value.split(/[-_\s]+/).filter(Boolean)
-  .map((word) => word[0]!.toUpperCase() + word.slice(1)).join(" ");
+  .map((word) => word.length <= 3 ? word.toUpperCase() : word[0]!.toUpperCase() + word.slice(1)).join(" ");
 
 /** Every configured binding becomes one page role; team names join only the already-read templates. */
 export function rolesFromBindings(
@@ -217,20 +217,8 @@ export function rolesFromBindings(
   });
 }
 
-function familyForVendor(vendor: string): string | null {
-  if (vendor === "anthropic" || vendor === "claude") return "claude";
-  if (vendor === "openai" || vendor === "codex") return "codex";
-  return null;
-}
-
-function labelForVendor(vendor: string, family: string | null): string {
-  if (family === "claude" && VENDORS.claude) return VENDORS.claude;
-  if (family === "codex" && VENDORS.codex) return VENDORS.codex;
-  return OTHER_VENDOR_LABELS[vendor] ?? vendor;
-}
-
 function accountAtLimit(account: ZeroSubAccount): boolean {
-  if (account.disabled || account.auth !== "subscription") return false;
+  if (account.disabled || account.auth !== "subscription" || ["signed_out", "disabled", "checking"].includes(account.status)) return false;
   return account.limitedUntil !== null || account.ceilingHit === true || /^(?:limited|exhausted)$/i.test(account.status);
 }
 
@@ -248,7 +236,7 @@ export function roomsForVendors(vendors: readonly string[], accounts: readonly Z
   const result: Record<string, VendorRoom> = {};
   for (const vendor of new Set(vendors)) {
     const family = familyForVendor(vendor);
-    const label = labelForVendor(vendor, family);
+    const label = vendorLabel(vendor);
     if (accounts === null || family === null) { result[vendor] = { vendor, label, state: "unknown", until: null }; continue; }
     const mine = accounts.filter((account) => account.family === family);
     if (!mine.length) { result[vendor] = { vendor, label, state: "unknown", until: null }; continue; }

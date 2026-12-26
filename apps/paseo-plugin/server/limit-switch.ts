@@ -1,14 +1,13 @@
 import type { PaseoApi } from "@getpaseo/client";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
-import { limitNoteKind, limitSwitchSettings, permissionLevel, type NextVendor } from "../shared/limit-switch";
+import { limitNoteKind, limitSwitchSettings, permissionLevel, VENDORS, type NextVendor } from "../shared/limit-switch";
 import { createChoiceProblem, createProviders } from "../shared/session-create";
 import { connected, openLocal } from "./capacity-host";
 import { hasKontorLabels } from "./labels";
 import type { SwitchSession } from "./session-switch";
 
-/** The vendors whose accounts ZeroSub manages, by Paseo provider. Only their limits end in a ZeroSub row. */
-export const VENDORS: Readonly<Record<string, string>> = { claude: "Claude", codex: "ChatGPT" };
+export { VENDORS };
 /** The words of Claude's and ChatGPT's limit messages, wide enough for all of ZeroSub's patterns. Other turn ends cost one read. */
 const LIMIT_WORDS = /(?:hit|reached) your|usage[ _]limit|out of (?:[\w-]+ )?(?:usage|credits)|(?:usage|extra) (?:credits|usage|allocation)|spend(?:ing)? (?:limit|cap)|include usage/i;
 const LIMIT_TEXT_MAX = 1_000;

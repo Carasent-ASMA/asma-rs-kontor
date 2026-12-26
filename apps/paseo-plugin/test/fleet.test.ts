@@ -38,3 +38,9 @@ describe("fleet draft", () => {
     expect(firstOpen(VIEW, [["a@high"]])).toBe(-1);
   });
 });
+
+it("names vendors from the shared maps and leaves unknown vendors as written", async () => {
+  const { vendorLabel } = await import("../shared/fleet");
+  expect([vendorLabel("anthropic"), vendorLabel("claude"), vendorLabel("openai"), vendorLabel("codex"), vendorLabel("deepseek"), vendorLabel("xai"), vendorLabel("acme")])
+    .toEqual(["Claude", "Claude", "ChatGPT", "ChatGPT", "DeepSeek", "xAI", "acme"]);
+});

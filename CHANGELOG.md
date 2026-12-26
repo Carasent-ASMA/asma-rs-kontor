@@ -69,6 +69,29 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **More → Fleet** shows the registered fleet's roles, model steps, free models
+  and per-vendor room, and lets a person review and apply step or chain changes
+  without hand-editing YAML. `kontor-fleet edit` reads the policy view, checks a
+  draft in a private `0700` copy without writing the folder, and applies an
+  approved draft under the enrollment and selection locks through the existing
+  apply path. Its YAML rewrite touches only changed chains, bindings and name
+  comments, preserves comments, alternatives, effort-less models and shared
+  anchors, and refuses any result whose strict parse differs from the old
+  document plus the draft. Refusals include missing or unknown roles, missing
+  or empty chains, invalid names or steps and a stale revision; deletion of a
+  chain is out of scope. `SIGTERM` restores the previous fleet like Ctrl+C.
+  The plugin's `fleet.read`, `fleet.check`, `fleet.apply` and `fleet.room`
+  RPCs run `kontor-fleet` with a small environment; the detached apply joins
+  repeated calls with the same approval, answers `running` after at most 20
+  seconds per call, and maps only `applied`/`unchanged` to applied, refusals and
+  restored results to `restored`, and unclear answers to `uncertain`. Room reads ZeroSub
+  through Limit switch's schema and account rule; no answer, an unmanaged vendor
+  or a signed-out/disabled account is `unknown`, never `ready`. The page shows
+  **The file has changes that are not active yet** when the folder differs from
+  the running service, keeps edits after a restored/refused apply, re-reads the
+  active fleet after an uncertain one, and names an older program, no registered
+  folder or two folders instead of guessing. The Fleet page and contract omit
+  the earlier placeholder chats and at-limit fields (ASMA-9809).
 - `kontor fleet show`, `resolve`, `dispatch`, `result`, `recover` and
   `authorize-recovery` hand over to the workflow pack's `kontor-fleet` program
   with explicit options, help, Tab completion, and the program's exit code.

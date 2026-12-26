@@ -431,6 +431,26 @@ def test_sigterm_during_apply_restores_the_previous_fleet_like_ctrl_c(kontor, mo
     assert kontor.runs(kontor.original)
 
 
+def test_every_rewrite_runs_the_final_strict_comparison(kontor, monkeypatch):
+    doc = document()
+    chains = {name: [list(step) for step in steps] for name, steps in doc["chains"].items()}
+    chains["new-chain"] = [["sol"]]
+    checked = []
+    original = edit._verify
+
+    def spy(old_doc, wanted_chains, wanted_bindings, text):
+        checked.append(text)
+        return original(old_doc, wanted_chains, wanted_bindings, text)
+
+    monkeypatch.setattr(edit, "_verify", spy)
+    text = edit.rewrite(FLEET, doc, chains, dict(doc["bindings"]), today="2026-12-26")
+    assert checked == [text]
+    # Emitted text that differs from the draft must be refused by rewrite itself.
+    monkeypatch.setattr(edit, "_flow", lambda values: "[wrong]")
+    with pytest.raises(ApplyError, match="did not match"):
+        edit.rewrite(FLEET, doc, chains, dict(doc["bindings"]), today="2026-12-26")
+
+
 def test_final_strict_comparison_is_a_standalone_guard():
     doc = document()
     chains = {name: [list(step) for step in steps] for name, steps in doc["chains"].items()}

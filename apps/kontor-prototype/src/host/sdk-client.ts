@@ -7,7 +7,7 @@
  */
 import { createContext, useCallback, useContext, useSyncExternalStore } from "react";
 import type { ZodType } from "zod";
-import { currentHostStatus, fakePaseo, fixtureSessions, otherServer, remotePaseo, remoteSessions, HOST_ID, HOST_LABEL, hostMonitorSnapshot, keyboardSnapshot, saveHostMonitor, saveKeyboard, saveSettings, settingsSnapshot, subscribeHost, subscribeHostMonitor, subscribeKeyboard, subscribeSettings } from "./runtime";
+import { currentHostStatus, fakePaseo, fixtureSessions, otherServer, remotePaseo, remoteSessions, HOST_ID, HOST_LABEL, hostMonitorSnapshot, keyboardSnapshot, limitSwitchSnapshot, saveHostMonitor, saveKeyboard, saveLimitSwitch, saveSettings, settingsSnapshot, subscribeHost, subscribeHostMonitor, subscribeKeyboard, subscribeLimitSwitch, subscribeSettings } from "./runtime";
 import { DEFAULT_ORGANIZATION_SETTINGS } from "../../../paseo-plugin/shared/organization";
 import { logHostEvent } from "./event-log";
 
@@ -71,6 +71,7 @@ const DOCUMENTS: Record<string, SettingsDocument> = {
   organization: { snapshot: cachedSnapshot(settingsSnapshot), subscribe: subscribeSettings, save: saveSettings },
   keyboard: { snapshot: cachedSnapshot(keyboardSnapshot), subscribe: subscribeKeyboard, save: saveKeyboard },
   "host-monitor": { snapshot: cachedSnapshot(hostMonitorSnapshot), subscribe: subscribeHostMonitor, save: saveHostMonitor },
+  "limit-switch": { snapshot: cachedSnapshot(limitSwitchSnapshot), subscribe: subscribeLimitSwitch, save: saveLimitSwitch },
 };
 
 /** The server whose Kontor draws a surface; Paseo gives each installation its own settings. */
@@ -89,7 +90,7 @@ const OTHER_ORGANIZATION: SettingsDocument = {
   },
 };
 
-/** The plugin's three settings documents — organization, keyboard and host-monitor — exist in the fixture host. */
+/** The plugin's settings documents — organization, keyboard, host-monitor and limit-switch — exist in the fixture host. */
 export function useSettings(definition: SettingsDefinition) {
   const other = useContext(InstallationServer) === otherServer;
   const document = other && definition.id === "organization" ? OTHER_ORGANIZATION : DOCUMENTS[definition.id];

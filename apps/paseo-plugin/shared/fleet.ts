@@ -1,5 +1,6 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
+import { VENDORS } from "./limit-switch";
 
 /** One step holds one model, or alternatives of equal rank. Each is `alias@effort`, or a bare alias without effort levels. */
 const step = z.array(z.string().min(1)).min(1);
@@ -10,6 +11,12 @@ export const vendorRoomSchema = z.object({ vendor: z.string(), label: z.string()
 export type VendorRoom = z.infer<typeof vendorRoomSchema>;
 /** The prototype's labels for vendors ZeroSub does not manage; Claude and ChatGPT come from limit-switch.ts. */
 export const OTHER_VENDOR_LABELS: Readonly<Record<string, string>> = { deepseek: "DeepSeek", xai: "xAI" };
+export const familyForVendor = (vendor: string): "claude" | "codex" | null =>
+  vendor === "anthropic" || vendor === "claude" ? "claude" : vendor === "openai" || vendor === "codex" ? "codex" : null;
+export const vendorLabel = (vendor: string): string => {
+  const family = familyForVendor(vendor);
+  return family ? VENDORS[family]! : (OTHER_VENDOR_LABELS[vendor] ?? vendor);
+};
 
 const model = z.object({ alias: z.string(), id: z.string(), vendor: z.string(), efforts: z.array(z.string()), free: z.boolean(), usable: z.boolean() });
 export type FleetModel = z.infer<typeof model>;

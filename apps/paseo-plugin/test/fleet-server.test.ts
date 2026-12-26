@@ -6,6 +6,7 @@ import {
   fleetCommand, readTeamTemplates, rolesFromBindings, roomsForVendors, type ApplyOutcome, type EditOutcome,
 } from "../server/fleet";
 import type { ZeroSubAccount } from "../server/limit-switch";
+import type { FleetView } from "../shared/fleet";
 
 const CONFIG = { cliCommand: "/opt/kontor" } as KontorPluginConfig;
 const REVISION = "a".repeat(64);
@@ -81,16 +82,16 @@ describe("fleet server program and view", () => {
     const roles = rolesFromBindings(POLICY.bindings, POLICY.independent_of, TEMPLATES);
     expect(roles).toEqual([
       { ref: "team/01936f5a-0000-7000-8000-000000000001/builder", team: "Plan, build and verify", name: "Builder", chain: "lead", avoids: null },
-      { ref: "leadership/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/lsa", team: "Leadership", name: "Lsa", chain: "review",
+      { ref: "leadership/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/lsa", team: "Leadership", name: "LSA", chain: "review",
         avoids: "team/01936f5a-0000-7000-8000-000000000001/builder" },
     ]);
     const fallback = rolesFromBindings({ "committee/t/rev-a": "review", "advisor/helper": "lead" }, {}, TEMPLATES);
-    expect(fallback.map((role) => [role.team, role.name])).toEqual([["Committee", "Rev A"], ["Advisor", "Helper"]]);
+    expect(fallback.map((role) => [role.team, role.name])).toEqual([["Committee", "REV A"], ["Advisor", "Helper"]]);
   });
 
   it("reads the policy view from the configured program without extra environment", async () => {
     const { call, deps } = setup();
-    const view = await call("fleet.read", {});
+    const view = await call("fleet.read", {}) as FleetView;
     expect(deps.runEdit).toHaveBeenCalledWith("/opt/kontor-fleet", ["edit"], "");
     expect(view).toMatchObject({ revision: REVISION, active: true, folder: "/tmp/config", room: [] });
     expect(view.roles[0]).toMatchObject({ team: "Plan, build and verify", avoids: null });
@@ -196,14 +197,17 @@ describe("fleet room", () => {
     expect(rooms.xai).toEqual({ vendor: "xai", label: "xAI", state: "unknown", until: null });
     expect(rooms.acme).toEqual({ vendor: "acme", label: "acme", state: "unknown", until: null });
     // No answer, signed out and disabled accounts never become ready.
-    expect(roomsForVendors(["anthropic"], null).anthropic.state).toBe("unknown");
-    expect(roomsForVendors(["anthropic"], [{ ...ACCOUNT, status: "signed_out" }]).anthropic.state).toBe("unknown");
-    expect(roomsForVendors(["anthropic"], [{ ...ACCOUNT, disabled: true }]).anthropic.state).toBe("unknown");
-    expect(roomsForVendors(["anthropic"], [{ ...ACCOUNT, auth: "api" }]).anthropic.state).toBe("unknown");
-    expect(roomsForVendors(["anthropic"], [{ ...ACCOUNT, status: "ready", ceilingHit: true }]).anthropic)
+    const claude = (accounts: ZeroSubAccount[] | null) => roomsForVendors(["anthropic"], accounts).anthropic!;
+    expect(claude(null).state).toBe("unknown");
+    expect(claude([{ ...ACCOUNT, status: "signed_out" }]).state).toBe("unknown");
+    expect(claude([{ ...ACCOUNT, status: "signed_out", limitedUntil: "2030-01-01T00:00:00.000Z" }]).state).toBe("unknown");
+    expect(claude([{ ...ACCOUNT, disabled: true }]).state).toBe("unknown");
+    expect(claude([{ ...ACCOUNT, disabled: true, limitedUntil: "2030-01-01T00:00:00.000Z" }]).state).toBe("unknown");
+    expect(claude([{ ...ACCOUNT, auth: "api" }]).state).toBe("unknown");
+    expect(claude([{ ...ACCOUNT, status: "ready", ceilingHit: true }]))
       .toEqual({ vendor: "anthropic", label: "Claude", state: "limited", until: null });
-    expect(roomsForVendors(["anthropic"], [{ ...ACCOUNT, status: "ready", limitedUntil: "2030-01-01T00:00:00.000Z" }]).anthropic.state).toBe("limited");
-    expect(roomsForVendors(["anthropic"], [ACCOUNT, { ...ACCOUNT, status: "limited", limitedUntil: "2030-01-01T00:00:00.000Z" }]).anthropic.state).toBe("ready");
+    expect(claude([{ ...ACCOUNT, status: "ready", limitedUntil: "2030-01-01T00:00:00.000Z" }]).state).toBe("limited");
+    expect(claude([ACCOUNT, { ...ACCOUNT, status: "limited", limitedUntil: "2030-01-01T00:00:00.000Z" }]).state).toBe("ready");
   });
 
   it("starts one ZeroSub read, answers running until it settles, and shows unknown on failure", async () => {

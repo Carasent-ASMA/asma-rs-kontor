@@ -7,6 +7,7 @@ import type { PaseoApi } from "@getpaseo/client";
 import { DEFAULT_ORGANIZATION_SETTINGS, organizationSettingsSchema, type OrganizationSettings } from "../../../paseo-plugin/shared/organization";
 import { DEFAULT_KEYBOARD_SETTINGS, keyboardSettingsSchema, type KeyboardSettings } from "../../../paseo-plugin/shared/keyboard";
 import { DEFAULT_HOST_MONITOR_SETTINGS, hostMonitorSettingsSchema, type HostMonitorSettings } from "../../../paseo-plugin/shared/host-monitor-settings";
+import { limitSwitchSettingsSchema, type LimitSwitchSettings } from "../../../paseo-plugin/shared/limit-switch";
 import { baseSessions, deskSessions, DESK_PROJECTS, DESK_WORKSPACES, longSessions, roleSessions, scrollSessions, timeSessions, WORKSPACES, type FixtureSession } from "../fixtures/sessions";
 import { modelUsageSessions } from "../fixtures/model-usage";
 import { lifecycleSessions } from "../fixtures/lifecycle";
@@ -333,6 +334,30 @@ export async function saveHostMonitor(values: unknown, revision: string): Promis
   hostMonitorValues = parsed.data; hostMonitorRevision += 1; hostMonitorSaving = false;
   logHostEvent("host-monitor.save", `rev-${hostMonitorRevision} · enabled ${parsed.data.enabled}`);
   for (const listener of hostMonitorListeners) listener();
+  return true;
+}
+
+// The Limit switch settings document lives in fixture memory; it starts empty (off).
+let limitSwitchValues: LimitSwitchSettings = limitSwitchSettingsSchema.parse({});
+let limitSwitchRevision = 1;
+let limitSwitchSaving = false;
+const limitSwitchListeners = new Set<SettingsListener>();
+export function limitSwitchSnapshot() {
+  return { values: limitSwitchValues, revision: `rev-${limitSwitchRevision}`, saving: limitSwitchSaving };
+}
+export function subscribeLimitSwitch(listener: SettingsListener): () => void {
+  limitSwitchListeners.add(listener);
+  return () => limitSwitchListeners.delete(listener);
+}
+export async function saveLimitSwitch(values: unknown, revision: string): Promise<boolean> {
+  if (revision !== `rev-${limitSwitchRevision}`) return false;
+  const parsed = limitSwitchSettingsSchema.safeParse(values);
+  if (!parsed.success) return false;
+  limitSwitchSaving = true; for (const listener of limitSwitchListeners) listener();
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  limitSwitchValues = parsed.data; limitSwitchRevision += 1; limitSwitchSaving = false;
+  logHostEvent("limit-switch.save", `rev-${limitSwitchRevision} · next ${parsed.data.next.length}`);
+  for (const listener of limitSwitchListeners) listener();
   return true;
 }
 
