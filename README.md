@@ -132,6 +132,25 @@ Open `http://127.0.0.1:58141/?scenario=integrated-review` and choose **Overview 
 
 For native use, the [plugin manifest](apps/paseo-plugin/paseo-plugin.json) requires Paseo 0.19.1 or later. See [installation](apps/paseo-plugin/README.md#install-and-uninstall), [running without the daemon](apps/paseo-plugin/README.md#running-without-kontord), [AI capacity and ZeroSub](apps/paseo-plugin/README.md#ai-capacity) and [Tokenomics](apps/paseo-plugin/README.md#native-tokenomics-reports).
 
+## Operations utilities
+
+Is Paseo slow on your Mac, or does New chat say "The host did not answer"? Run this:
+
+```sh
+python3 -I operations/scripts/macos-priority-check.py
+```
+
+Then follow [Is macOS slowing down Paseo?](_docs/operations/2026-12-26-04-06-runbook-macos-slows-down-paseo.md) for the repair and undo.
+
+Scripts in [`operations/`](operations) serve a running Kontor installation and its host. The [operations index](_docs/operations/index.md) lists the guides and runbooks.
+
+| Utility | What it is for | Guide |
+| --- | --- | --- |
+| [`operations/scripts/macos-priority-check.py`](operations/scripts/macos-priority-check.py) | Read-only check that tells you if macOS is slowing down the Paseo service, `kontord`, the OpenCode service or the sccache server | [Is macOS slowing down Paseo?](_docs/operations/2026-12-26-04-06-runbook-macos-slows-down-paseo.md) |
+| [`operations/scripts/kontor-ops.py`](operations/scripts/kontor-ops.py) | Records the build commit beside each Kontor binary and runs the post-deploy readback | [Deploy, readback, rollback and host repair](operations/DEPLOY-READBACK-ROLLBACK.md) |
+| [`operations/scripts/install-launchd-agents.sh`](operations/scripts/install-launchd-agents.sh) | Installs or removes the daily snapshot and log-rotation host agents | [Deploy, readback, rollback and host repair](operations/DEPLOY-READBACK-ROLLBACK.md) |
+| [`operations/scripts/kontor-log-rotate.sh`](operations/scripts/kontor-log-rotate.sh) | Rotates the daemon log in place without restarting it | [Deploy, readback, rollback and host repair](operations/DEPLOY-READBACK-ROLLBACK.md) |
+
 ## Architecture
 
 Kontor connects the plan, the work and the evidence. Each system remains responsible for the facts it can verify.
