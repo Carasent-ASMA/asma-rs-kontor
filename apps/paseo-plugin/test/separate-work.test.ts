@@ -2,7 +2,6 @@ import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os";
 import { setTimeout as realDelay } from "node:timers/promises";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import type { AgentTimelineItem } from "@getpaseo/protocol/agent-types";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -14,7 +13,6 @@ const TOPIC = "Review stale PRs";
 const CLEAN_TOPIC = "REVIEW STALE PRS";
 const HANDOFF = "Decide how to report stale PRs. Open questions: owners. Next step: draft a plan.";
 const START = "2030-01-01T14:00:00.000Z";
-const SELF = fileURLToPath(import.meta.url);
 const iso = (ms: number) => new Date(ms).toISOString();
 type EntrySeed = { timestamp: string; turnId?: string; item: AgentTimelineItem; provider?: string };
 const user = (text: string, ageMs = 1000, turnId = "turn-1"): EntrySeed => ({
@@ -36,7 +34,7 @@ async function flush() {
   await realDelay(20);
   for (let i = 0; i < 120; i++) {
     for (let j = 0; j < 8; j++) await Promise.resolve();
-    await readFile(SELF);
+    await realDelay(1);
     await new Promise<void>((resolve) => setImmediate(resolve));
   }
 }
@@ -560,6 +558,29 @@ describe("separate work offers", () => {
     expect(f.value().creates).toHaveLength(12);
   }, 30_000);
 
+  it("honors a planned retry time when a timer wakes a refused card before its retry is due", async () => {
+    const f = await fixture();
+    const offer = await f.offer();
+    const loading = () => outcome({ state: "refused", agentId: null, requestId: "x", message: "OpenCode: Provider loading. Nothing was created." });
+    f.createNext(loading);
+    f.createNext(loading);
+    await f.due(10 * 60_000);
+    expect(f.value().creates).toHaveLength(1);
+    expect(await f.result(offer)).toMatchObject({ kind: "refused", trigger: "auto", retryable: true, retries: 0 });
+    f.disposeAll();
+    let paseoReads = 0;
+    f.install({ getPaseo: async () => (++paseoReads === 1 ? null : f.paseo) });
+    await flush();
+    expect(paseoReads).toBe(1);
+    await f.due(5_000);
+    expect(f.value().creates).toHaveLength(1);
+    expect(await f.result(offer)).toMatchObject({ kind: "refused", trigger: "auto", retryable: true, retries: 0,
+      retryAt: iso(Date.parse(START) + 11 * 60_000) });
+    await f.due(55_000);
+    expect(f.value().creates).toHaveLength(2);
+    expect(await f.result(offer)).toMatchObject({ kind: "refused", trigger: "auto", retryable: true, retries: 1 });
+  }, 30_000);
+
   it("keeps a click's refused answer without a timer and lets the person click again", async () => {
     const f = await fixture();
     const offer = await f.offer();
@@ -1025,7 +1046,7 @@ describe("separate work offers", () => {
     await f.due(10 * 60_000);
     expect(f.service.check).toHaveBeenCalledTimes(10);
     expect(f.value().creates).toHaveLength(1);
-  });
+  }, 30_000);
 
   it("retries a refused lead-list read once a minute and opens a single lead when the list recovers", async () => {
     const f = await fixture();
@@ -1044,7 +1065,7 @@ describe("separate work offers", () => {
     await f.due(60_000);
     expect(f.value().creates).toHaveLength(1);
     expect(await f.rpc(offer, "read")).toMatchObject({ state: "started", outcome: { state: "verified" } });
-  });
+  }, 30_000);
 
   it("stops retrying a refused lead-list read after ten checks and leaves the reason on the card", async () => {
     const f = await fixture();
@@ -1060,7 +1081,7 @@ describe("separate work offers", () => {
     await f.due(10 * 60_000);
     expect(f.paseo.agents.list.mock.calls.length).toBe(calls);
     expect(f.value().creates).toHaveLength(0);
-  });
+  }, 30_000);
 
   it("retries a refused card when a host call throws", async () => {
     const f = await fixture();
@@ -1072,7 +1093,7 @@ describe("separate work offers", () => {
     await f.due(60_000);
     expect(f.value().creates).toHaveLength(1);
     expect(await f.rpc(offer, "read")).toMatchObject({ state: "started", outcome: { state: "verified" } });
-  });
+  }, 30_000);
 
   it("uses one fixed summary message id so a crash before its result is stored does not send it twice", async () => {
     const f = await fixture();

@@ -749,6 +749,11 @@ export function contributeChatTitles(server: PluginServerContext, root: string, 
     if (result.kind === "refused" && result.retryable) {
       const retries = result.retries ?? 0;
       if (retries >= OFFER_RETRY_LIMIT) return replyFromResult(result);
+      const due = result.retryAt ? Date.parse(result.retryAt) : Number.NaN;
+      if (Number.isFinite(due) && due > now()) {
+        scheduleAt(stored, due - now());
+        return replyFromResult(result);
+      }
       return await perform(stored, result.trigger, paseo, api, path, { retries: retries + 1, retrying: true });
     }
     return replyFromResult(result);
