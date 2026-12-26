@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 
 pub const JIRA_EMAIL: &str = "jira-person@example.invalid";
 pub const JIRA_TOKEN: &str = "secret-token";
+pub const CONFLUENCE_EMAIL: &str = "confluence-person@example.invalid";
+pub const CONFLUENCE_TOKEN: &str = "confluence-secret-token";
 pub const SERVICE_USER: &str = "service-person@example.invalid";
 pub const SERVICE_TOKEN: &str = "service-token";
 
@@ -47,6 +49,8 @@ pub fn remove_secret_environment(command: &mut Command) {
         "JIRA_API_TOKEN",
         "JIRA_TOKEN",
         "JIRA_BASE_URL",
+        "CONFLUENCE_API_EMAIL",
+        "CONFLUENCE_API_TOKEN",
         "KONTOR_AUTH",
         "ASMA_AI_API_TOKEN",
         "ASMA_SYSTEM_USER",

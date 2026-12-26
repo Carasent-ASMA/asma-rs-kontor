@@ -331,6 +331,212 @@ fn copy_failure_keeps_printed_text_and_copy_success_without_stdout() {
 }
 
 #[test]
+fn copy_scrubs_confluence_and_ai_logins_from_child_environment() {
+    let fixture = PromptFixture::new("", "");
+    fixture.set_project(&format!(
+        "  key: EXM\n  tracker:\n    kind: jira\n    site: '{}'\n    project_key: EXM\n  work_prompt:\n    service: '{}'\n    user_env: ASMA_SYSTEM_USER\n    token_env: ASMA_AI_API_TOKEN\n    field: customfield_10001\n",
+        fixture.jira.url, fixture.service.url
+    ));
+    fixture.jira.add_issue(basic_issue(&fixture));
+    fixture.service.set_content("Generated prompt");
+    let bin = fixture.root.join("bin");
+    let copied = fixture.root.join("copied.txt");
+    let env_log = fixture.root.join("copy-env.txt");
+    make_executable(
+        &bin.join("pbcopy"),
+        &format!(
+            "#!/bin/sh\ncat > '{}'\nenv > '{}'\n",
+            copied.display(),
+            env_log.display()
+        ),
+    );
+    let ai_user = "ai-person@example.invalid";
+    let ai_token = "ai-secret-token";
+    let conf_joined = format!("confluence-person:{CONFLUENCE_TOKEN}");
+    let conf_full_joined = format!("{CONFLUENCE_EMAIL}:{CONFLUENCE_TOKEN}");
+    let conf_encoded = "Y29uZmx1ZW5jZS1wZXJzb246Y29uZmx1ZW5jZS1zZWNyZXQtdG9rZW4=";
+    let conf_full_encoded =
+        "Y29uZmx1ZW5jZS1wZXJzb25AZXhhbXBsZS5pbnZhbGlkOmNvbmZsdWVuY2Utc2VjcmV0LXRva2Vu";
+    let ai_joined = format!("ai-person:{ai_token}");
+    let ai_full_joined = format!("{ai_user}:{ai_token}");
+    let ai_encoded = "YWktcGVyc29uOmFpLXNlY3JldC10b2tlbg==";
+    let ai_full_encoded = "YWktcGVyc29uQGV4YW1wbGUuaW52YWxpZDphaS1zZWNyZXQtdG9rZW4=";
+    let jira_joined = format!("jira-person:{JIRA_TOKEN}");
+    let jira_full_joined = format!("{JIRA_EMAIL}:{JIRA_TOKEN}");
+    let jira_encoded = "amlyYS1wZXJzb246c2VjcmV0LXRva2Vu";
+    let jira_full_encoded = "amlyYS1wZXJzb25AZXhhbXBsZS5pbnZhbGlkOnNlY3JldC10b2tlbg==";
+    let mut command = fixture.command(&["--from", "EXM-1", "--copy"]);
+    command
+        .env("PATH", path_with(&bin))
+        .env("ASMA_SYSTEM_USER", ai_user)
+        .env("ASMA_AI_API_TOKEN", ai_token)
+        .env("JIRA_TOKEN", "bearer-secret")
+        .env("CONFLUENCE_API_EMAIL", CONFLUENCE_EMAIL)
+        .env("CONFLUENCE_API_TOKEN", CONFLUENCE_TOKEN)
+        .env("C_CONF_EXACT", CONFLUENCE_TOKEN)
+        .env("C_CONF_MID", format!("pre{CONFLUENCE_TOKEN}post"))
+        .env("C_CONF_PREFIX", format!("{CONFLUENCE_TOKEN}suffix"))
+        .env("C_CONF_SUFFIX", format!("prefix{CONFLUENCE_TOKEN}"))
+        .env("C_CONF_JOINED", format!("prefix-{conf_joined}-suffix"))
+        .env(
+            "C_CONF_FULL_JOINED",
+            format!("prefix-{conf_full_joined}-suffix"),
+        )
+        .env("C_CONF_ENCODED", format!("prefix-{conf_encoded}-suffix"))
+        .env(
+            "C_CONF_FULL_ENCODED",
+            format!("prefix-{conf_full_encoded}-suffix"),
+        )
+        .env(
+            "C_CONF_BEARER",
+            format!("prefix-Bearer {conf_encoded}-suffix"),
+        )
+        .env(
+            "C_CONF_FULL_BEARER",
+            format!("prefix-Bearer {conf_full_encoded}-suffix"),
+        )
+        .env(
+            "C_CONF_BASIC",
+            format!("prefix-Basic {conf_encoded}-suffix"),
+        )
+        .env(
+            "C_CONF_FULL_BASIC",
+            format!("prefix-Basic {conf_full_encoded}-suffix"),
+        )
+        .env("AI_MID", format!("pre{ai_token}post"))
+        .env("AI_PREFIX", format!("{ai_token}suffix"))
+        .env("AI_SUFFIX", format!("prefix{ai_token}"))
+        .env("AI_JOINED", format!("prefix-{ai_joined}-suffix"))
+        .env("AI_FULL_JOINED", format!("prefix-{ai_full_joined}-suffix"))
+        .env("AI_ENCODED", format!("prefix-{ai_encoded}-suffix"))
+        .env(
+            "AI_FULL_ENCODED",
+            format!("prefix-{ai_full_encoded}-suffix"),
+        )
+        .env("AI_BEARER", format!("prefix-Bearer {ai_encoded}-suffix"))
+        .env("AI_BASIC", format!("prefix-Basic {ai_full_encoded}-suffix"))
+        .env("JIRA_API_COPY", format!("pre{JIRA_TOKEN}post"))
+        .env("JIRA_TOKEN_COPY", "prefix-bearer-secret-suffix")
+        .env("JIRA_JOINED", format!("prefix-{jira_joined}-suffix"))
+        .env(
+            "JIRA_FULL_JOINED",
+            format!("prefix-{jira_full_joined}-suffix"),
+        )
+        .env("JIRA_ENCODED", format!("prefix-{jira_encoded}-suffix"))
+        .env(
+            "JIRA_FULL_ENCODED",
+            format!("prefix-{jira_full_encoded}-suffix"),
+        )
+        .env(
+            "JIRA_BEARER",
+            format!("prefix-Bearer {jira_encoded}-suffix"),
+        )
+        .env(
+            "JIRA_BASIC",
+            format!("prefix-Basic {jira_full_encoded}-suffix"),
+        );
+    let result = command.output().unwrap();
+    assert!(
+        result.status.success(),
+        "{result:?} {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(fs::read_to_string(&copied).unwrap(), "Generated prompt");
+    let env_text = fs::read_to_string(&env_log).unwrap();
+    for forbidden in [
+        CONFLUENCE_TOKEN,
+        CONFLUENCE_EMAIL,
+        conf_joined.as_str(),
+        conf_full_joined.as_str(),
+        conf_encoded,
+        conf_full_encoded,
+        "Bearer Y29uZmx1ZW5jZS1wZXJzb246Y29uZmx1ZW5jZS1zZWNyZXQtdG9rZW4=",
+        "Basic Y29uZmx1ZW5jZS1wZXJzb25AZXhhbXBsZS5pbnZhbGlkOmNvbmZsdWVuY2Utc2VjcmV0LXRva2Vu",
+        ai_user,
+        ai_token,
+        ai_joined.as_str(),
+        ai_full_joined.as_str(),
+        ai_encoded,
+        ai_full_encoded,
+        "Bearer YWktcGVyc29uOmFpLXNlY3JldC10b2tlbg==",
+        "Basic YWktcGVyc29uQGV4YW1wbGUuaW52YWxpZDphaS1zZWNyZXQtdG9rZW4=",
+        JIRA_EMAIL,
+        JIRA_TOKEN,
+        "bearer-secret",
+        jira_joined.as_str(),
+        jira_full_joined.as_str(),
+        jira_encoded,
+        jira_full_encoded,
+        "Bearer amlyYS1wZXJzb246c2VjcmV0LXRva2Vu",
+        "Basic amlyYS1wZXJzb25AZXhhbXBsZS5pbnZhbGlkOnNlY3JldC10b2tlbg==",
+    ] {
+        assert!(
+            !env_text.contains(forbidden),
+            "child env leaked {forbidden}: {env_text}"
+        );
+    }
+    for name in [
+        "CONFLUENCE_API_EMAIL",
+        "CONFLUENCE_API_TOKEN",
+        "ASMA_SYSTEM_USER",
+        "ASMA_AI_API_TOKEN",
+        "JIRA_EMAIL",
+        "JIRA_API_TOKEN",
+        "JIRA_TOKEN",
+        "C_CONF_EXACT",
+        "C_CONF_MID",
+        "C_CONF_PREFIX",
+        "C_CONF_SUFFIX",
+        "C_CONF_JOINED",
+        "C_CONF_FULL_JOINED",
+        "C_CONF_ENCODED",
+        "C_CONF_FULL_ENCODED",
+        "C_CONF_BEARER",
+        "C_CONF_FULL_BEARER",
+        "C_CONF_BASIC",
+        "C_CONF_FULL_BASIC",
+        "AI_MID",
+        "AI_PREFIX",
+        "AI_SUFFIX",
+        "AI_JOINED",
+        "AI_FULL_JOINED",
+        "AI_ENCODED",
+        "AI_FULL_ENCODED",
+        "AI_BEARER",
+        "AI_BASIC",
+        "JIRA_API_COPY",
+        "JIRA_TOKEN_COPY",
+        "JIRA_JOINED",
+        "JIRA_FULL_JOINED",
+        "JIRA_ENCODED",
+        "JIRA_FULL_ENCODED",
+        "JIRA_BEARER",
+        "JIRA_BASIC",
+    ] {
+        assert!(
+            !env_text
+                .lines()
+                .any(|line| line.starts_with(&format!("{name}="))),
+            "{name} reached child: {env_text}"
+        );
+    }
+
+    let missing = format!("no{CONFLUENCE_EMAIL}such");
+    let mut message_command = fixture.command(&["--from", &missing]);
+    message_command
+        .env("CONFLUENCE_API_EMAIL", CONFLUENCE_EMAIL)
+        .env("CONFLUENCE_API_TOKEN", CONFLUENCE_TOKEN);
+    let message = message_command.output().unwrap();
+    assert_eq!(message.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&message.stderr);
+    assert!(
+        stderr.contains(&missing),
+        "Confluence e-mail must stay readable: {stderr}"
+    );
+    assert!(!stderr.contains(CONFLUENCE_TOKEN), "{stderr}");
+}
+
+#[test]
 fn copy_returns_without_waiting_for_background_clipboard_holder() {
     let fixture = PromptFixture::new("", "");
     fixture.jira.add_issue(basic_issue(&fixture));

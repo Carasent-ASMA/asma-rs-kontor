@@ -192,13 +192,20 @@ fn apply_env_fallback(
     Ok(())
 }
 
-/// Environment variable names holding Jira or service logins, read leniently so
-/// unrelated config mistakes never stop a child process from being scrubbed.
+/// Environment variable names holding Jira, Confluence or service logins, read
+/// leniently so unrelated config mistakes never stop a child process from being
+/// scrubbed.
 pub(crate) fn secret_env_names(project: &serde_yaml_ng::Mapping) -> Vec<String> {
-    let mut names: Vec<String> = ["JIRA_EMAIL", "JIRA_API_TOKEN", "JIRA_TOKEN"]
-        .iter()
-        .map(|name| (*name).to_owned())
-        .collect();
+    let mut names: Vec<String> = [
+        "JIRA_EMAIL",
+        "JIRA_API_TOKEN",
+        "JIRA_TOKEN",
+        "CONFLUENCE_API_EMAIL",
+        "CONFLUENCE_API_TOKEN",
+    ]
+    .iter()
+    .map(|name| (*name).to_owned())
+    .collect();
     for block in ["work_prompt", "commit_message"] {
         let Some(mapping) = project.get(block).and_then(Yaml::as_mapping) else {
             continue;

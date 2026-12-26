@@ -87,6 +87,7 @@ impl SecretSet {
             "JIRA_API_TOKEN".to_owned(),
             "JIRA_TOKEN".to_owned(),
             "KONTOR_AUTH".to_owned(),
+            "CONFLUENCE_API_TOKEN".to_owned(),
         ];
         for block in ["work_prompt", "commit_message"] {
             if let Some(token_env) = project
@@ -125,8 +126,9 @@ impl SecretSet {
                 }
             }
         }
-        // Default basic Jira login form.
+        // Default basic Jira and Confluence login forms.
         set.add_pair("JIRA_EMAIL", "JIRA_API_TOKEN");
+        set.add_pair("CONFLUENCE_API_EMAIL", "CONFLUENCE_API_TOKEN");
         let commit_user = block_env(project, "commit_message", "user_env");
         let commit_token = block_env(project, "commit_message", "token_env");
         let prompt_user = block_env(project, "work_prompt", "user_env").or(commit_user);
@@ -221,9 +223,9 @@ impl SecretSet {
         self.redact(&safe_line(text))
     }
 
-    /// Remove every configured login variable, every Jira/AI login family and
-    /// any variable whose value is or contains a configured login value or
-    /// credential form from one child process.
+    /// Remove every configured login variable, every Jira/Confluence/AI login
+    /// family and any variable whose value is or contains a configured login
+    /// value or credential form from one child process.
     pub(crate) fn scrub_command(&self, command: &mut Command) {
         for (key, value) in std::env::vars_os() {
             let Some(name) = key.to_str() else {
