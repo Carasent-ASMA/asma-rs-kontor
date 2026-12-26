@@ -1,23 +1,28 @@
 //! One complete review of one commit.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use futures::stream::{FuturesUnordered, StreamExt};
+use jiff::Timestamp;
 use serde::Serialize;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::attempt::{self, Journal, Status};
 use crate::plan::Models;
 use crate::report::{self, CHECKER, Consultation, Mark, Outcome, Question, Report};
 use crate::roles::DeskConfig;
 use crate::room::{ChangedFile, Risk, risks};
-use crate::session::{Desk, Seat};
+use crate::session::{Desk, Disposition, Seat};
 use crate::settings::Model;
 
 /// Why an advisor could not start within the day's allowance.
 pub(crate) const DAILY_LIMIT: &str = "the daily limit is reached";
+/// Why a review stopped before starting its next session.
+pub(crate) const STOPPED: &str = "the desk was stopped";
 
 /// Everything one review produced.
 #[derive(Debug, Serialize)]
@@ -38,6 +43,17 @@ pub struct Review {
     pub outcome: Outcome,
 }
 
+/// Whether a review still needs work before its attempt is complete.
+#[must_use]
+pub(crate) fn missing_work(review: &Review) -> bool {
+    review.checker.is_some()
+        && (review
+            .consultations
+            .iter()
+            .any(|consultation| consultation.report.is_err())
+            || !review.outcome.left_out.is_empty())
+}
+
 /// The text of one session request, before the models are tried in order.
 struct Ask<'a> {
     title: &'a str,
@@ -47,24 +63,148 @@ struct Ask<'a> {
     unreadable: &'a [&'a str],
 }
 
-/// Remaining model sessions the desk may start within the day's limit.
-pub(crate) struct Budget(AtomicUsize);
+/// Why a model session could not spend a slot.
+#[derive(Debug)]
+enum SpendError {
+    Limit,
+    Store(String),
+}
 
-impl Budget {
-    pub(crate) fn new(left: usize) -> Self {
-        Self(AtomicUsize::new(left))
+/// The durable session-spend ledger and remaining shared allowance.
+pub(crate) struct Daily {
+    folder: Option<PathBuf>,
+    left: Mutex<usize>,
+}
+
+impl Daily {
+    fn unlimited() -> Arc<Self> {
+        Arc::new(Self {
+            folder: None,
+            left: Mutex::new(usize::MAX),
+        })
     }
 
-    pub(crate) fn take(&self) -> bool {
-        self.0
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
-                left.checked_sub(1)
-            })
-            .is_ok()
+    pub(crate) fn new(folder: Option<PathBuf>, left: usize) -> Arc<Self> {
+        Arc::new(Self {
+            folder,
+            left: Mutex::new(left),
+        })
     }
 
-    fn refund(&self) {
-        self.0.fetch_add(1, Ordering::SeqCst);
+    pub(crate) fn left(&self) -> usize {
+        *self
+            .left
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn exhausted(&self) -> bool {
+        self.left() == 0
+    }
+
+    /// Consume one session immediately before its model launch and record the
+    /// spend durably. A failed write never refunds or authorises a launch.
+    fn spend(&self, model: &str) -> Result<(), SpendError> {
+        let mut left = self
+            .left
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *left == 0 {
+            return Err(SpendError::Limit);
+        }
+        if *left != usize::MAX {
+            *left -= 1;
+        }
+        if let Some(folder) = &self.folder {
+            record_spend(folder, model).map_err(SpendError::Store)?;
+        }
+        Ok(())
+    }
+}
+
+fn record_spend(folder: &Path, model: &str) -> Result<(), String> {
+    let dir = folder.join("spends");
+    fs::create_dir_all(&dir)
+        .map_err(|_| "the daily session record could not be written".to_owned())?;
+    let id = uuid::Uuid::now_v7().simple().to_string();
+    let temp = dir.join(format!(".{id}.tmp"));
+    let file = dir.join(format!("{id}.json"));
+    let body = json!({"at": Timestamp::now().to_string(), "model": model}).to_string();
+    let write = || -> std::io::Result<()> {
+        let mut handle = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        handle.write_all(body.as_bytes())?;
+        handle.sync_all()?;
+        drop(handle);
+        fs::rename(&temp, &file)?;
+        Ok(())
+    };
+    if let Err(error) = write() {
+        let _ = fs::remove_file(&temp);
+        return Err(format!(
+            "the daily session record could not be written: {error}"
+        ));
+    }
+    Ok(())
+}
+
+/// Every durable session spend recorded for this desk folder.
+///
+/// # Errors
+/// Says that the spend ledger could not be read.
+pub(crate) fn spend_times(folder: &Path) -> Result<Vec<Timestamp>, String> {
+    let dir = folder.join("spends");
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(_) => return Err("the daily session record could not be read".to_owned()),
+    };
+    let mut times = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|_| "the daily session record could not be read".to_owned())?;
+        if entry.path().extension().is_none_or(|ext| ext != "json") {
+            continue;
+        }
+        let text = fs::read_to_string(entry.path())
+            .map_err(|_| "the daily session record could not be read".to_owned())?;
+        let value: Value = serde_json::from_str(&text)
+            .map_err(|_| "the daily session record could not be read".to_owned())?;
+        let at = value["at"]
+            .as_str()
+            .and_then(|at| at.parse::<Timestamp>().ok())
+            .ok_or("the daily session record could not be read".to_owned())?;
+        times.push(at);
+    }
+    Ok(times)
+}
+
+/// How one model chain ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Finish {
+    Answer,
+    Failed,
+    Limited,
+    Stopped,
+    Uncertain,
+    Store,
+}
+
+struct Search {
+    found: Option<(Seat, Report)>,
+    failures: Vec<String>,
+    finish: Finish,
+    launched: bool,
+}
+
+impl Search {
+    fn disposition(&self) -> Disposition {
+        match self.finish {
+            Finish::Uncertain => Disposition::Uncertain,
+            Finish::Stopped => Disposition::Stopped,
+            Finish::Answer | Finish::Failed | Finish::Limited | Finish::Store => Disposition::Clean,
+        }
     }
 }
 
@@ -73,47 +213,98 @@ struct Answer {
     request: String,
     found: Option<(Seat, Report)>,
     failures: Vec<String>,
-    limited: bool,
+    finish: Finish,
+    launched: bool,
 }
 
-/// Try the models in order until one gives a usable report. The first session
-/// may already be reserved; every further model try needs one more slot.
+/// Try the models in order until one gives a usable report or an uncertain
+/// outcome ends the chain. Every actual launch spends one durable daily slot.
 async fn first_report(
     desk: &Desk<'_>,
     models: impl Iterator<Item = &Model>,
     ask: Ask<'_>,
     config: &DeskConfig,
-    budget: &Budget,
-    reserved: bool,
-) -> (Option<(Seat, Report)>, Vec<String>, bool) {
+    daily: &Daily,
+) -> Search {
     let mut failures = Vec::new();
-    let mut held = reserved;
+    let mut launched = false;
     for model in models {
-        if held {
-            held = false;
-        } else if !budget.take() {
-            return (None, failures, true);
+        if desk.stopped() {
+            return Search {
+                found: None,
+                failures,
+                finish: Finish::Stopped,
+                launched,
+            };
         }
+        if let Err(error) = daily.spend(&model.model) {
+            return match error {
+                SpendError::Limit => Search {
+                    found: None,
+                    failures,
+                    finish: Finish::Limited,
+                    launched,
+                },
+                SpendError::Store(reason) => {
+                    failures.push(format!("the session spend could not be recorded: {reason}"));
+                    Search {
+                        found: None,
+                        failures,
+                        finish: Finish::Store,
+                        launched,
+                    }
+                }
+            };
+        }
+        launched = true;
         match desk
             .ask(model, ask.title, ask.labels, ask.prompt, |text| {
                 Report::read(text, ask.asked, ask.unreadable, &config.rules)
             })
             .await
         {
-            Ok((report, seat)) => return (Some((seat, report)), failures, false),
-            Err(reason) => {
-                let unsettled = reason.contains("may still run");
-                failures.push(format!("{} on {}: {reason}", ask.title, model.model));
-                if unsettled {
-                    return (None, failures, false);
+            Ok((report, seat)) => {
+                return Search {
+                    found: Some((seat, report)),
+                    failures,
+                    finish: Finish::Answer,
+                    launched,
+                };
+            }
+            Err(failure) => {
+                let disposition = failure.disposition;
+                failures.push(format!(
+                    "{} on {}: {}",
+                    ask.title, model.model, failure.reason
+                ));
+                match disposition {
+                    Disposition::Clean => {}
+                    Disposition::Uncertain => {
+                        return Search {
+                            found: None,
+                            failures,
+                            finish: Finish::Uncertain,
+                            launched,
+                        };
+                    }
+                    Disposition::Stopped => {
+                        return Search {
+                            found: None,
+                            failures,
+                            finish: Finish::Stopped,
+                            launched,
+                        };
+                    }
                 }
             }
         }
     }
-    if held {
-        budget.refund();
+    Search {
+        found: None,
+        failures,
+        finish: Finish::Failed,
+        launched,
     }
-    (None, failures, false)
 }
 
 /// Outcome of a review whose earlier request has no terminal receipt. Accepted
@@ -178,8 +369,7 @@ pub(crate) fn held_outcome(config: &DeskConfig, record: &attempt::Record, reason
 /// The attempt journal and daily allowance one review shares.
 pub(crate) struct Sharing<'a> {
     pub(crate) journal: Option<&'a Journal>,
-    pub(crate) budget: Arc<Budget>,
-    pub(crate) checker_reserved: bool,
+    pub(crate) daily: Arc<Daily>,
 }
 
 /// Review the prepared room.
@@ -198,8 +388,7 @@ pub async fn check(
         labels,
         Sharing {
             journal: None,
-            budget: Arc::new(Budget::new(usize::MAX)),
-            checker_reserved: false,
+            daily: Daily::unlimited(),
         },
     )
     .await
@@ -216,11 +405,7 @@ pub(crate) async fn check_with(
     labels: &BTreeMap<String, String>,
     sharing: Sharing<'_>,
 ) -> Review {
-    let Sharing {
-        journal,
-        budget,
-        checker_reserved,
-    } = sharing;
+    let Sharing { journal, daily } = sharing;
     let settings = &config.settings;
     let risks = risks(files, settings);
     let unreadable: Vec<&str> = files
@@ -259,32 +444,13 @@ pub(crate) async fn check_with(
         .filter(|checker| checker.status == Status::Done)
         .and_then(|checker| Some((checker.seat.clone()?, checker.report.clone()?)));
     let mut failures = Vec::new();
-    let (checker, checker_limited) = if let Some(checker) = reused_checker {
-        (Some(checker), false)
+    let (checker, checker_finish) = if let Some(checker) = reused_checker {
+        (Some(checker), Finish::Answer)
     } else {
-        if !checker_reserved && !budget.take() {
-            let outcome = Outcome {
-                mark: Mark::NotReviewed(DAILY_LIMIT.to_owned()),
-                blocking: vec![],
-                suggestions: vec![],
-                open_questions: vec![],
-                left_out: vec![],
-            };
-            return Review {
-                risks,
-                checker: None,
-                consultations: vec![],
-                specialist_seats: vec![],
-                no_text,
-                failures,
-                outcome,
-            };
-        }
         let request = match journal {
             Some(journal) => match journal.start_checker() {
                 Ok(request) => Some(request),
                 Err(error) => {
-                    budget.refund();
                     let outcome = Outcome {
                         mark: Mark::NeedsPerson(format!(
                             "the review record could not be saved: {error}"
@@ -308,7 +474,7 @@ pub(crate) async fn check_with(
             None => None,
         };
         let checker_prompt = reviewer_prompt(config);
-        let (found, failed, limited) = first_report(
+        let found = first_report(
             desk,
             models.reviewer.iter(),
             Ask {
@@ -319,43 +485,128 @@ pub(crate) async fn check_with(
                 unreadable: &unreadable,
             },
             config,
-            &budget,
-            true,
+            &daily,
         )
         .await;
         if let Some(journal) = journal
-            && let Err(error) =
-                journal.finish_checker(request.as_deref().unwrap_or_default(), &found, &failed)
+            && let Err(error) = journal.finish_checker(
+                request.as_deref().unwrap_or_default(),
+                &found.found,
+                &found.failures,
+                found.disposition(),
+            )
         {
-            let outcome = Outcome {
-                mark: Mark::NeedsPerson(format!(
-                    "the checker result did not belong to this attempt: {error}"
-                )),
-                blocking: vec![],
-                suggestions: vec![],
-                open_questions: vec![],
-                left_out: vec![],
-            };
+            let outcome = held_outcome(
+                config,
+                &journal.snapshot(),
+                &format!("the checker result could not be saved: {error}"),
+            );
             return Review {
                 risks,
                 checker: None,
                 consultations: vec![],
                 specialist_seats: vec![],
                 no_text,
-                failures: failed,
+                failures: found.failures,
                 outcome,
             };
         }
-        failures.extend(failed);
-        (found, limited)
+        failures.extend(found.failures.iter().cloned());
+        match found.finish {
+            Finish::Answer => (found.found, Finish::Answer),
+            Finish::Failed => (None, Finish::Failed),
+            Finish::Limited => {
+                let outcome = Outcome {
+                    mark: Mark::NotReviewed(DAILY_LIMIT.to_owned()),
+                    blocking: vec![],
+                    suggestions: vec![],
+                    open_questions: vec![],
+                    left_out: vec![],
+                };
+                return Review {
+                    risks,
+                    checker: None,
+                    consultations: vec![],
+                    specialist_seats: vec![],
+                    no_text,
+                    failures,
+                    outcome,
+                };
+            }
+            Finish::Stopped => {
+                let outcome = Outcome {
+                    mark: Mark::NotReviewed(STOPPED.to_owned()),
+                    blocking: vec![],
+                    suggestions: vec![],
+                    open_questions: vec![],
+                    left_out: vec![],
+                };
+                return Review {
+                    risks,
+                    checker: None,
+                    consultations: vec![],
+                    specialist_seats: vec![],
+                    no_text,
+                    failures,
+                    outcome,
+                };
+            }
+            Finish::Uncertain => {
+                let outcome = if let Some(journal) = journal {
+                    held_outcome(
+                        config,
+                        &journal.snapshot(),
+                        "a review session's outcome is unknown",
+                    )
+                } else {
+                    Outcome {
+                        mark: Mark::NeedsPerson("a review session's outcome is unknown".to_owned()),
+                        blocking: vec![],
+                        suggestions: vec![],
+                        open_questions: vec![],
+                        left_out: vec![],
+                    }
+                };
+                return Review {
+                    risks,
+                    checker: None,
+                    consultations: vec![],
+                    specialist_seats: vec![],
+                    no_text,
+                    failures,
+                    outcome,
+                };
+            }
+            Finish::Store => {
+                let outcome = Outcome {
+                    mark: Mark::NeedsPerson("the session spend could not be recorded".to_owned()),
+                    blocking: vec![],
+                    suggestions: vec![],
+                    open_questions: vec![],
+                    left_out: vec![],
+                };
+                return Review {
+                    risks,
+                    checker: None,
+                    consultations: vec![],
+                    specialist_seats: vec![],
+                    no_text,
+                    failures,
+                    outcome,
+                };
+            }
+        }
     };
     let Some((seat, report)) = checker else {
+        let reason = if checker_finish == Finish::Limited {
+            DAILY_LIMIT
+        } else if checker_finish == Finish::Stopped {
+            STOPPED
+        } else {
+            "no checker available"
+        };
         let outcome = Outcome {
-            mark: Mark::NotReviewed(if checker_limited {
-                DAILY_LIMIT.to_owned()
-            } else {
-                "no checker available".to_owned()
-            }),
+            mark: Mark::NotReviewed(reason.to_owned()),
             blocking: vec![],
             suggestions: vec![],
             open_questions: vec![],
@@ -372,7 +623,7 @@ pub(crate) async fn check_with(
         };
     };
 
-    let (mut called, mut left_out) = if settings.max_advisors == 0 {
+    let (called, mut left_out) = if settings.max_advisors == 0 {
         report::specialists(&risks, &report.questions, 0, &settings.advisors)
     } else {
         report::specialists(
@@ -387,6 +638,7 @@ pub(crate) async fn check_with(
         .first()
         .cloned()
         .or_else(|| claims.first().map(|claim| claim.ask.clone()));
+    let mut called = called;
     if let Some(who) = &confirms
         && settings.max_advisors > 0
         && !called.contains(who)
@@ -463,17 +715,18 @@ pub(crate) async fn check_with(
                 continue;
             }
         }
-        if settings.max_advisors == 0 || advisor_models.is_empty() {
-            if advisor_models.is_empty() && settings.max_advisors > 0 {
-                fixed_consultations.insert(
-                    who.clone(),
-                    Consultation {
-                        specialist: who.clone(),
-                        questions: questions.clone(),
-                        report: Err("no other company is available".to_owned()),
-                    },
-                );
-            }
+        if settings.max_advisors == 0 {
+            continue;
+        }
+        if advisor_models.is_empty() {
+            fixed_consultations.insert(
+                who.clone(),
+                Consultation {
+                    specialist: who.clone(),
+                    questions: questions.clone(),
+                    report: Err("no other company is available".to_owned()),
+                },
+            );
             continue;
         }
         queue.push_back((who.clone(), questions.clone(), advisor_models.clone()));
@@ -488,63 +741,107 @@ pub(crate) async fn check_with(
     let mut skipped_daily: Vec<String> = Vec::new();
     let mut stalled: BTreeSet<String> = BTreeSet::new();
     let mut uncertain = false;
+    let mut stopped = false;
+    let mut settlement_failed = false;
+    let mut store_error = false;
     let mut limited_any = false;
+    let mut record_error: Option<String> = None;
     while !queue.is_empty() || !running.is_empty() {
-        while !uncertain && running.len() < settings.max_advisors {
-            let Some((who, questions, advisor_models)) = queue.pop_front() else {
-                break;
-            };
-            if !budget.take() {
-                skipped_daily.push(who);
-                continue;
-            }
-            let request = match journal {
-                Some(journal) => match journal.start_advisor(&who, &questions) {
-                    Ok(request) => Some(request),
-                    Err(error) => {
-                        budget.refund();
-                        start_errors.insert(who, error);
-                        continue;
-                    }
-                },
-                None => None,
-            };
-            let asked = questions.len();
-            let prompt = specialist_prompt(config, &who, &questions);
-            let title = config.book.seat(&who).to_owned();
-            let labels = labels.clone();
-            let unreadable = unreadable.clone();
-            let request_id = request.unwrap_or_default();
-            let budget = Arc::clone(&budget);
-            running.push(Box::pin(async move {
-                let (found, failures, limited) = first_report(
-                    desk,
-                    advisor_models.iter(),
-                    Ask {
-                        title: &title,
-                        labels: &labels,
-                        prompt: &prompt,
-                        asked: Some(asked),
-                        unreadable: &unreadable,
-                    },
-                    config,
-                    &budget,
-                    true,
-                )
-                .await;
-                Answer {
-                    who,
-                    request: request_id,
-                    found,
-                    failures,
-                    limited,
-                }
-            }));
-        }
-        if running.is_empty() {
-            if uncertain {
+        let halted =
+            uncertain || stopped || settlement_failed || store_error || record_error.is_some();
+        if !halted && running.len() < settings.max_advisors {
+            if desk.stopped() {
+                stopped = true;
                 while let Some((who, _, _)) = queue.pop_front() {
                     stalled.insert(who);
+                }
+            } else if daily.exhausted() {
+                while let Some((who, _, _)) = queue.pop_front() {
+                    skipped_daily.push(who);
+                }
+            } else {
+                while running.len() < settings.max_advisors {
+                    if desk.stopped() {
+                        stopped = true;
+                        while let Some((who, _, _)) = queue.pop_front() {
+                            stalled.insert(who);
+                        }
+                        break;
+                    }
+                    if daily.exhausted() {
+                        while let Some((who, _, _)) = queue.pop_front() {
+                            skipped_daily.push(who);
+                        }
+                        break;
+                    }
+                    let Some((who, questions, advisor_models)) = queue.pop_front() else {
+                        break;
+                    };
+                    let request = match journal {
+                        Some(journal) => match journal.start_advisor(&who, &questions) {
+                            Ok(request) => Some(request),
+                            Err(error) => {
+                                start_errors.insert(who, error);
+                                record_error =
+                                    Some("the advisor request could not be recorded".to_owned());
+                                while let Some((rest, _, _)) = queue.pop_front() {
+                                    stalled.insert(rest);
+                                }
+                                break;
+                            }
+                        },
+                        None => None,
+                    };
+                    let asked = questions.len();
+                    let prompt = specialist_prompt(config, &who, &questions);
+                    let title = config.book.seat(&who).to_owned();
+                    let labels = labels.clone();
+                    let unreadable = unreadable.clone();
+                    let request_id = request.unwrap_or_default();
+                    let daily = Arc::clone(&daily);
+                    running.push(Box::pin(async move {
+                        let search = first_report(
+                            desk,
+                            advisor_models.iter(),
+                            Ask {
+                                title: &title,
+                                labels: &labels,
+                                prompt: &prompt,
+                                asked: Some(asked),
+                                unreadable: &unreadable,
+                            },
+                            config,
+                            &daily,
+                        )
+                        .await;
+                        Answer {
+                            who,
+                            request: request_id,
+                            found: search.found,
+                            failures: search.failures,
+                            finish: search.finish,
+                            launched: search.launched,
+                        }
+                    }));
+                }
+            }
+        }
+        if running.is_empty() {
+            if !queue.is_empty() {
+                if daily.exhausted()
+                    && !(stopped
+                        || uncertain
+                        || settlement_failed
+                        || store_error
+                        || record_error.is_some())
+                {
+                    while let Some((who, _, _)) = queue.pop_front() {
+                        skipped_daily.push(who);
+                    }
+                } else {
+                    while let Some((who, _, _)) = queue.pop_front() {
+                        stalled.insert(who);
+                    }
                 }
             }
             if queue.is_empty() {
@@ -555,27 +852,54 @@ pub(crate) async fn check_with(
         let Some(answer) = running.next().await else {
             break;
         };
-        if answer
-            .failures
-            .iter()
-            .any(|failure| failure.contains("may still run"))
-        {
-            uncertain = true;
+        let mut leave_out = false;
+        match answer.finish {
+            Finish::Uncertain => uncertain = true,
+            Finish::Stopped => {
+                stopped = true;
+                if !answer.launched {
+                    leave_out = true;
+                }
+            }
+            Finish::Store => store_error = true,
+            Finish::Limited => {
+                limited_any = true;
+                if !answer.launched {
+                    leave_out = true;
+                }
+            }
+            Finish::Answer | Finish::Failed => {}
         }
-        if let Some(journal) = journal
-            && let Err(error) = journal.finish_advisor(
+        if leave_out {
+            if answer.finish == Finish::Limited {
+                skipped_daily.push(answer.who.clone());
+            } else {
+                stalled.insert(answer.who.clone());
+            }
+        }
+        if let Some(journal) = journal {
+            let disposition = match answer.finish {
+                Finish::Uncertain => Disposition::Uncertain,
+                Finish::Stopped => Disposition::Stopped,
+                Finish::Answer | Finish::Failed | Finish::Limited | Finish::Store => {
+                    Disposition::Clean
+                }
+            };
+            if let Err(error) = journal.finish_advisor(
                 &answer.who,
                 &answer.request,
                 &answer.found,
                 &answer.failures,
-            )
-        {
-            rejected.insert(answer.who.clone(), error);
-            limited_any |= answer.limited;
-            continue;
+                disposition,
+            ) {
+                rejected.insert(answer.who.clone(), error);
+                settlement_failed = true;
+                continue;
+            }
         }
-        limited_any |= answer.limited;
-        answers.insert(answer.who.clone(), answer);
+        if !leave_out {
+            answers.insert(answer.who.clone(), answer);
+        }
     }
 
     let skipped: BTreeSet<&str> = skipped_daily.iter().map(String::as_str).collect();
@@ -652,8 +976,34 @@ pub(crate) async fn check_with(
         &config.rules,
         &config.book,
     );
-    if (limited_any || !skipped_daily.is_empty()) && !matches!(outcome.mark, Mark::ChangesNeeded) {
-        outcome.mark = Mark::NotReviewed(DAILY_LIMIT.to_owned());
+    let snapshot = journal.map(Journal::snapshot);
+    if let Some(record) = &snapshot
+        && record.has_started()
+    {
+        let reason = if uncertain {
+            "a review session's outcome is unknown"
+        } else {
+            "the review result could not be saved"
+        };
+        outcome = held_outcome(config, record, reason);
+    } else if let Some(error) = record_error {
+        if !matches!(outcome.mark, Mark::ChangesNeeded) {
+            outcome.mark = Mark::NeedsPerson(error);
+        }
+    } else if store_error {
+        if !matches!(outcome.mark, Mark::ChangesNeeded) {
+            outcome.mark = Mark::NeedsPerson("the session spend could not be recorded".to_owned());
+        }
+    } else if limited_any || !skipped_daily.is_empty() {
+        if !matches!(outcome.mark, Mark::ChangesNeeded) {
+            outcome.mark = Mark::NotReviewed(DAILY_LIMIT.to_owned());
+        }
+    } else if stopped {
+        if !matches!(outcome.mark, Mark::ChangesNeeded) {
+            outcome.mark = Mark::NotReviewed(STOPPED.to_owned());
+        }
+    } else if uncertain && !matches!(outcome.mark, Mark::ChangesNeeded) {
+        outcome.mark = Mark::NeedsPerson("a review session's outcome is unknown".to_owned());
     }
     Review {
         risks,

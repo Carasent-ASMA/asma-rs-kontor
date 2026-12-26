@@ -44,7 +44,7 @@ const PAUSES: [u64; 5] = if cfg!(test) {
 const MOST_TALK: usize = 30_000;
 
 const FIELDS: &str = r#"number title body state isDraft baseRefOid headRefOid author{__typename}
- commits(last:1){nodes{commit{committedDate status{context(name:"kontor-pr-desk"){state description createdAt}}}}}
+ commits(last:1){nodes{commit{committedDate status{context(name:"kontor-pr-desk"){state description createdAt targetUrl}}}}}
  comments(last:$talk){nodes{body createdAt authorAssociation viewerDidAuthor author{login}}}
  reviews(last:$talk){nodes{body createdAt authorAssociation viewerDidAuthor author{login}}}"#;
 
@@ -90,6 +90,18 @@ pub struct Marked {
     pub text: String,
     /// When it was set.
     pub at: Timestamp,
+    /// The publication token carried by the status target, when it has one.
+    pub token: Option<String>,
+}
+
+/// The token marker carried in a status target URL.
+const STATUS_TOKEN: &str = "#kontor-pr-desk-attempt-";
+
+fn status_token(target: &str) -> Option<String> {
+    target
+        .rsplit_once(STATUS_TOKEN)
+        .map(|(_, token)| token.to_owned())
+        .filter(|token| !token.is_empty())
 }
 
 /// A pull request as GitHub shows it now.
@@ -151,6 +163,7 @@ impl Open {
                     state: text(&mark["state"]),
                     text: text(&mark["description"]),
                     at: time(&mark["createdAt"])?,
+                    token: status_token(&text(&mark["targetUrl"])),
                 }),
                 None => None,
             },
@@ -195,6 +208,25 @@ impl Open {
         self.posts
             .iter()
             .any(|post| post.by_desk() && post.body.contains(&start))
+    }
+
+    /// The newest valid explicit review order on this pull request.
+    #[must_use]
+    pub fn latest_order(&self) -> Option<Timestamp> {
+        self.posts
+            .iter()
+            .filter(|post| post.orders_review())
+            .map(|post| post.at)
+            .max()
+    }
+
+    /// Whether a desk post carrying this publication token is already here.
+    #[must_use]
+    pub fn has_attempt_post(&self, token: &str) -> bool {
+        let note = format!("<!-- {NAME}-attempt {token} -->");
+        self.posts
+            .iter()
+            .any(|post| post.by_desk() && post.body.contains(&note))
     }
 
     /// The result the desk already posted for this commit, when nobody asked for
@@ -412,12 +444,67 @@ impl Forge {
         self.insist(&path, &body).await.map(drop)
     }
 
+    /// Dispatch one publication status exactly once, bound to its durable token.
+    ///
+    /// # Errors
+    /// Says why GitHub refused it or why acceptance is unknown.
+    pub async fn mark_tagged_once(
+        &self,
+        pr: &PullRequest,
+        state: &str,
+        text: &str,
+        token: &str,
+    ) -> Result<(), String> {
+        let path = format!("repos/{}/statuses/{}", pr.repository, pr.head);
+        let text: String = text.chars().take(140).collect();
+        let target = format!(
+            "https://github.com/{}/pull/{}#kontor-pr-desk-attempt-{token}",
+            pr.repository, pr.number
+        );
+        let body = json!({
+            "state": state,
+            "context": NAME,
+            "description": text,
+            "target_url": target
+        });
+        self.api(&path, &body).await.map(drop)
+    }
+
+    /// Whether GitHub gave a clear refusal, proving the call had no effect.
+    #[must_use]
+    pub fn clearly_refused(reason: &str) -> bool {
+        refused(reason)
+    }
+
     /// Post the findings as one review that approves and blocks nothing. It is
     /// sent again only when GitHub does not have it.
     ///
     /// # Errors
     /// Says why GitHub refused it.
     pub async fn post(&self, pr: &PullRequest, text: &str) -> Result<(), String> {
+        self.post_with(pr, text, None).await
+    }
+
+    /// Post one attempt's review, identified by a receipt token, and never
+    /// mistake another desk post for this one.
+    ///
+    /// # Errors
+    /// Says why GitHub refused it or why the result could not be confirmed.
+    pub async fn post_tagged(
+        &self,
+        pr: &PullRequest,
+        text: &str,
+        token: &str,
+    ) -> Result<(), String> {
+        self.post_with(pr, text, Some(token)).await
+    }
+
+    async fn post_with(
+        &self,
+        pr: &PullRequest,
+        text: &str,
+        token: Option<&str>,
+    ) -> Result<(), String> {
         let path = format!("repos/{}/pulls/{}/reviews", pr.repository, pr.number);
         let body = json!({"event": "COMMENT", "commit_id": pr.head, "body": text});
         for pause in PAUSES {
@@ -426,10 +513,17 @@ impl Forge {
             };
             tokio::time::sleep(Duration::from_secs(pause)).await;
             // GitHub refuses a commit that was replaced. It may also have taken
-            // the post without saying so.
+            // the post without saying so, so confirm the exact scope and token.
             let after = self.one(&pr.repository, pr.number).await?;
-            if after.pr.head != pr.head || after.posted().is_some() {
+            if let Some(token) = token {
+                if after.has_attempt_post(token) {
+                    return Ok(());
+                }
+            } else if same_scope(&after.pr, pr) && after.posted().is_some() {
                 return Ok(());
+            }
+            if !same_scope(&after.pr, pr) {
+                return Err("the pull request changed while the review was being posted".to_owned());
             }
             if refused(&reason) {
                 return Err(reason);
@@ -437,6 +531,28 @@ impl Forge {
         }
         Err("GitHub did not take the review".to_owned())
     }
+}
+
+/// Whether two readings name the same frozen pull request inputs.
+#[must_use]
+pub fn same_scope(a: &PullRequest, b: &PullRequest) -> bool {
+    a.repository == b.repository
+        && a.number == b.number
+        && a.base == b.base
+        && a.head == b.head
+        && a.title == b.title
+        && a.body == b.body
+}
+
+/// Add the attempt receipt token to a review post before its hidden result mark.
+#[must_use]
+pub fn stamp(mut text: String, token: &str) -> String {
+    let marker = format!("<!-- {NAME} ");
+    let Some(at) = text.rfind(&marker) else {
+        return text;
+    };
+    text.insert_str(at, &format!("<!-- {NAME}-attempt {token} -->\n"));
+    text
 }
 
 /// Whether GitHub gave a clear no, so that asking again would not help. In doubt
@@ -729,6 +845,21 @@ mod tests {
 
     fn comment(body: &str, who: &str) -> Value {
         json!([{"body": body, "createdAt": "2026-01-20T11:30:00Z", "authorAssociation": who, "viewerDidAuthor": true, "author": {"login": "someone"}}])
+    }
+
+    #[test]
+    fn a_status_target_carries_its_publication_token() {
+        let marked = json!({"state": "SUCCESS", "description": "Passed", "createdAt": NOW,
+            "targetUrl": "https://github.com/owner/name/pull/7#kontor-pr-desk-attempt-token-1"});
+        let found = node(marked, json!([]));
+        assert_eq!(found.mark.unwrap().token.as_deref(), Some("token-1"));
+        assert_eq!(
+            node(mark("SUCCESS", "Passed", NOW), json!([]))
+                .mark
+                .unwrap()
+                .token,
+            None
+        );
     }
 
     #[test]

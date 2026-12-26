@@ -6,7 +6,8 @@
 //! whose outcome is unknown.
 
 use std::collections::BTreeSet;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -15,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::report::{Question, Report};
 use crate::room::{PullRequest, key};
-use crate::session::Seat;
+use crate::session::{Disposition, Seat};
 
 /// The record shape this desk writes and reads.
 pub const SCHEMA_VERSION: u32 = 1;
@@ -154,6 +155,74 @@ impl Advisor {
     }
 }
 
+/// The identity of a publication written before it reaches GitHub.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Publication {
+    /// The attempt that owns this publication.
+    pub attempt: String,
+    /// The durable receipt token in the review post and final status.
+    pub token: String,
+    /// The resolved result word: `passed`, `changes`, `look` or `none`.
+    pub result: String,
+    /// The exact frozen GitHub status state for this publication.
+    pub state: String,
+    /// The exact frozen GitHub status text for this publication.
+    pub text: String,
+    /// Whether a review post belongs to this publication.
+    pub post: bool,
+    /// Whether one status dispatch was already attempted for this token.
+    #[serde(default)]
+    pub status_attempted: bool,
+    /// Whether the attempt becomes finished after the status is acknowledged.
+    pub complete: bool,
+    /// `owner/name`.
+    pub repository: String,
+    /// The pull request number.
+    pub number: u64,
+    /// The reviewed base commit.
+    pub base: String,
+    /// The reviewed head commit.
+    pub head: String,
+    /// The reviewed title.
+    pub title: String,
+    /// The reviewed description.
+    pub body: String,
+    /// The review policy fingerprint.
+    pub policy: String,
+}
+
+impl Publication {
+    fn check(&self, record: &Record) -> Result<(), String> {
+        if self.attempt != record.attempt {
+            return Err("the pending publication belongs to another attempt".to_owned());
+        }
+        if self.token.is_empty() {
+            return Err("the pending publication has no token".to_owned());
+        }
+        if !["passed", "changes", "look", "none"].contains(&self.result.as_str()) {
+            return Err("the pending publication has an unfamiliar result".to_owned());
+        }
+        if !["success", "failure", "pending", "error"].contains(&self.state.as_str())
+            || self.text.is_empty()
+            || self.text.chars().count() > 140
+        {
+            return Err("the pending publication has an invalid status".to_owned());
+        }
+        if self.repository != record.repository
+            || self.number != record.number
+            || self.base != record.base
+            || self.head != record.head
+            || self.title != record.title
+            || self.body != record.body
+            || self.policy != record.policy
+        {
+            return Err("the pending publication belongs to other inputs".to_owned());
+        }
+        Ok(())
+    }
+}
+
 /// The authoritative record of one pull request's review attempt.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -176,10 +245,19 @@ pub struct Record {
     pub body: String,
     /// When the attempt was first recorded.
     pub started: String,
+    /// The review policy fingerprint this attempt used.
+    #[serde(default)]
+    pub policy: String,
+    /// The newest explicit review order this attempt started for.
+    #[serde(default)]
+    pub order: Option<String>,
     /// The checker's request, once it has started.
     pub checker: Option<Checker>,
     /// Every advisor request, in the order each role first started.
     pub advisors: Vec<Advisor>,
+    /// A publication whose effect has not been acknowledged locally.
+    #[serde(default)]
+    pub publication: Option<Publication>,
     /// Whether the result was posted and marked, or became final without retry.
     pub finished: bool,
 }
@@ -205,6 +283,17 @@ impl Record {
         }
         if self.started.is_empty() {
             return Err("the review attempt record has no start".to_owned());
+        }
+        if let Some(order) = &self.order
+            && order.parse::<Timestamp>().is_err()
+        {
+            return Err("the review attempt record has an invalid order time".to_owned());
+        }
+        if let Some(publication) = &self.publication {
+            publication.check(self)?;
+        }
+        if self.finished && self.publication.is_some() {
+            return Err("a settled record still has a pending publication".to_owned());
         }
         let mut requests = BTreeSet::new();
         if let Some(checker) = &self.checker {
@@ -243,6 +332,12 @@ impl Record {
             && self.body == pr.body
     }
 
+    /// The explicit order timestamp this attempt started for, if any.
+    #[must_use]
+    pub fn order_at(&self) -> Option<Timestamp> {
+        self.order.as_deref().and_then(|at| at.parse().ok())
+    }
+
     /// Whether any request lacks a terminal receipt.
     #[must_use]
     pub fn has_started(&self) -> bool {
@@ -264,17 +359,43 @@ pub fn path(folder: &Path, pr: &PullRequest) -> PathBuf {
         .join(format!("{}.json", key(&pr.repository, pr.number)))
 }
 
-fn save_to(file: &Path, record: &Record) -> Result<(), String> {
+fn write_new(file: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = file.parent() {
         fs::create_dir_all(parent).map_err(|error| format!("the review record folder: {error}"))?;
     }
+    let mut handle = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(file)
+        .map_err(|error| format!("the review record could not be written: {error}"))?;
+    handle
+        .write_all(bytes)
+        .and_then(|()| handle.sync_all())
+        .map_err(|error| format!("the review record could not be written: {error}"))
+}
+
+fn save_to(file: &Path, record: &Record) -> Result<(), String> {
     let text = serde_json::to_vec(record)
         .map_err(|error| format!("the review record could not be written: {error}"))?;
-    let new = file.with_extension("new");
-    fs::write(&new, text)
+    let new = file.with_extension(format!("new-{}", uuid::Uuid::now_v7().simple()));
+    if let Some(parent) = file.parent() {
+        fs::create_dir_all(parent).map_err(|error| format!("the review record folder: {error}"))?;
+    }
+    let mut handle = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&new)
         .map_err(|error| format!("the review record could not be written: {error}"))?;
-    fs::rename(&new, file)
-        .map_err(|error| format!("the review record could not be written: {error}"))
+    if let Err(error) = handle.write_all(&text).and_then(|()| handle.sync_all()) {
+        let _ = fs::remove_file(&new);
+        return Err(format!("the review record could not be written: {error}"));
+    }
+    drop(handle);
+    if let Err(error) = fs::rename(&new, file) {
+        let _ = fs::remove_file(&new);
+        return Err(format!("the review record could not be written: {error}"));
+    }
+    Ok(())
 }
 
 /// Read one record, refusing any unfamiliar or inconsistent file untouched.
@@ -293,6 +414,9 @@ pub fn read(folder: &Path, pr: &PullRequest) -> Result<Option<Record>, String> {
     let record: Record = serde_json::from_str(&text)
         .map_err(|_| "the review attempt record is unfamiliar".to_owned())?;
     record.check()?;
+    if record.repository != pr.repository || record.number != pr.number {
+        return Err("the review attempt record belongs to another pull request".to_owned());
+    }
     Ok(Some(record))
 }
 
@@ -339,15 +463,31 @@ pub fn draft_evidence(folder: &Path, pr: &PullRequest) -> Result<bool, String> {
     Ok(false)
 }
 
-/// Mark one matching, already settled-by-receipts record finished.
-pub fn settle(folder: &Path, pr: &PullRequest) {
-    let Ok(Some(mut record)) = read(folder, pr) else {
-        return;
-    };
-    if record.same_inputs(pr) && !record.finished && !record.has_started() {
-        record.finished = true;
-        let _ = save_to(&path(folder, pr), &record);
+/// Keep a confirmed finished record under the history folder before a newer
+/// request gets its own authoritative record.
+///
+/// # Errors
+/// Refuses to touch a path whose bytes cannot be preserved.
+pub fn archive(folder: &Path, pr: &PullRequest, record: &Record) -> Result<(), String> {
+    let source = path(folder, pr);
+    let bytes =
+        fs::read(&source).map_err(|_| "the earlier review record could not be read".to_owned())?;
+    let historical = folder.join("attempts/history").join(format!(
+        "{}-{}.json",
+        key(&pr.repository, pr.number),
+        record.attempt
+    ));
+    if historical.exists() {
+        let old = fs::read(&historical)
+            .map_err(|_| "the earlier review record could not be preserved".to_owned())?;
+        if old != bytes {
+            return Err("the earlier review record could not be preserved".to_owned());
+        }
+    } else {
+        write_new(&historical, &bytes)?;
     }
+    fs::remove_file(&source)
+        .map_err(|_| "the earlier review record could not be moved to history".to_owned())
 }
 
 /// The live attempt record, kept consistent on disk before every launch.
@@ -358,11 +498,18 @@ pub struct Journal {
 }
 
 impl Journal {
-    /// Start a new attempt record and write it before any session starts.
+    /// Start a new attempt record and write it before any session starts. An
+    /// existing record is never replaced here.
     ///
     /// # Errors
-    /// Says that the record could not be written.
-    pub fn create(folder: &Path, pr: &PullRequest, started: Timestamp) -> Result<Self, String> {
+    /// Says that an existing record was kept or the new one could not be written.
+    pub fn create(
+        folder: &Path,
+        pr: &PullRequest,
+        started: Timestamp,
+        policy: &str,
+        order: Option<&str>,
+    ) -> Result<Self, String> {
         let record = Record {
             schema_version: SCHEMA_VERSION,
             attempt: uuid::Uuid::now_v7().to_string(),
@@ -373,14 +520,20 @@ impl Journal {
             title: pr.title.clone(),
             body: pr.body.clone(),
             started: started.to_string(),
+            policy: policy.to_owned(),
+            order: order.map(str::to_owned),
             checker: None,
             advisors: Vec::new(),
+            publication: None,
             finished: false,
         };
         record.check()?;
-        save_to(&path(folder, pr), &record)?;
+        let bytes = serde_json::to_vec(&record)
+            .map_err(|error| format!("the review record could not be written: {error}"))?;
+        let file = path(folder, pr);
+        write_new(&file, &bytes)?;
         Ok(Self {
-            file: path(folder, pr),
+            file,
             record: Mutex::new(record),
         })
     }
@@ -452,6 +605,7 @@ impl Journal {
         request: &str,
         found: &Option<(Seat, Report)>,
         failures: &[String],
+        disposition: Disposition,
     ) -> Result<(), String> {
         let mut record = self.lock();
         let attempt = record.attempt.clone();
@@ -470,10 +624,7 @@ impl Journal {
             checker.seat = Some(seat.clone());
             checker.report = Some(report.clone());
             checker.failures = failures.to_vec();
-        } else if failures
-            .iter()
-            .any(|failure| failure.contains("may still run"))
-        {
+        } else if disposition == Disposition::Uncertain {
             return Ok(());
         } else {
             checker.status = Status::Failed;
@@ -539,6 +690,7 @@ impl Journal {
         request: &str,
         found: &Option<(Seat, Report)>,
         failures: &[String],
+        disposition: Disposition,
     ) -> Result<(), String> {
         let mut record = self.lock();
         let attempt = record.attempt.clone();
@@ -562,10 +714,7 @@ impl Journal {
             advisor.report = Some(report.clone());
             advisor.error = None;
             advisor.failures = failures.to_vec();
-        } else if failures
-            .iter()
-            .any(|failure| failure.contains("may still run"))
-        {
+        } else if disposition == Disposition::Uncertain {
             return Ok(());
         } else {
             advisor.status = Status::Failed;
@@ -575,6 +724,96 @@ impl Journal {
                 failures.join("; ")
             });
             advisor.failures = failures.to_vec();
+        }
+        if let Err(error) = self.save(&record) {
+            *record = before;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Persist the identity of a result before its post or status has an effect.
+    ///
+    /// # Errors
+    /// Refuses a second pending publication, a finished record, an inconsistent
+    /// identity, or a save that cannot complete.
+    pub fn begin_publication(&self, publication: Publication) -> Result<(), String> {
+        let mut record = self.lock();
+        if record.publication.is_some() {
+            return Err("a publication is already pending for this attempt".to_owned());
+        }
+        if record.finished {
+            return Err("a settled attempt cannot publish again".to_owned());
+        }
+        let before = record.clone();
+        record.publication = Some(publication);
+        if let Err(error) = record.check() {
+            *record = before;
+            return Err(error);
+        }
+        if let Err(error) = self.save(&record) {
+            *record = before;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Persist that the one status dispatch for this token is about to run.
+    ///
+    /// # Errors
+    /// Refuses a missing publication or a save that cannot complete.
+    pub fn publication_attempted(&self) -> Result<(), String> {
+        let mut record = self.lock();
+        let before = record.clone();
+        let Some(publication) = record.publication.as_mut() else {
+            return Err("no publication is pending for this attempt".to_owned());
+        };
+        publication.status_attempted = true;
+        if let Err(error) = self.save(&record) {
+            *record = before;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// A clear refusal proved the status was not accepted, so recovery may
+    /// dispatch the same frozen token once again later.
+    ///
+    /// # Errors
+    /// Refuses a missing publication or a save that cannot complete.
+    pub fn publication_refused(&self) -> Result<(), String> {
+        let mut record = self.lock();
+        let before = record.clone();
+        let Some(publication) = record.publication.as_mut() else {
+            return Err("no publication is pending for this attempt".to_owned());
+        };
+        publication.status_attempted = false;
+        if let Err(error) = self.save(&record) {
+            *record = before;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Clear a publication only after its effects were acknowledged. Mark the
+    /// attempt finished when the review had no missing work left.
+    ///
+    /// # Errors
+    /// Refuses to finish an attempt that still has a started request, or a save
+    /// that cannot complete.
+    pub fn published(&self, complete: bool) -> Result<(), String> {
+        let mut record = self.lock();
+        let before = record.clone();
+        if complete && record.has_started() {
+            return Err("a review with a started request cannot be settled".to_owned());
+        }
+        record.publication = None;
+        if complete {
+            record.finished = true;
+        }
+        if let Err(error) = record.check() {
+            *record = before;
+            return Err(error);
         }
         if let Err(error) = self.save(&record) {
             *record = before;
@@ -596,10 +835,11 @@ impl Journal {
         if record.has_started() {
             return Err("a review with a started request cannot be settled".to_owned());
         }
-        let before = record.finished;
+        let before = record.clone();
         record.finished = true;
+        record.publication = None;
         if let Err(error) = self.save(&record) {
-            record.finished = before;
+            *record = before;
             return Err(error);
         }
         Ok(())
@@ -661,12 +901,18 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let folder = home.path();
         let record = pr(1, "head");
-        let journal = Journal::create(folder, &record, Timestamp::now()).unwrap();
+        let journal = Journal::create(folder, &record, Timestamp::now(), "p", None).unwrap();
         let request = journal.start_advisor("security", &[]).unwrap();
         let other = "00000000-0000-0000-0000-000000000000";
         assert!(
             journal
-                .finish_advisor("security", other, &Some((seat("m"), report(false))), &[])
+                .finish_advisor(
+                    "security",
+                    other,
+                    &Some((seat("m"), report(false))),
+                    &[],
+                    Disposition::Clean
+                )
                 .is_err()
         );
         assert_eq!(
@@ -675,18 +921,33 @@ mod tests {
             "a late receipt changed the open request"
         );
         journal
-            .finish_advisor("security", &request, &Some((seat("m"), report(false))), &[])
+            .finish_advisor(
+                "security",
+                &request,
+                &Some((seat("m"), report(false))),
+                &[],
+                Disposition::Clean,
+            )
             .unwrap();
         let settled = journal.snapshot();
         assert_eq!(settled.advisors[0].status, Status::Done);
 
-        // The next attempt has its own id; an old receipt cannot join it.
-        let next = Journal::create(folder, &record, Timestamp::now()).unwrap();
+        // A finished record is archived before a new attempt gets its own id;
+        // an old receipt cannot join the new attempt.
+        journal.published(true).unwrap();
+        archive(folder, &record, &journal.snapshot()).unwrap();
+        let next = Journal::create(folder, &record, Timestamp::now(), "p", None).unwrap();
         let next_request = next.start_advisor("security", &[]).unwrap();
         assert_ne!(request, next_request);
         assert!(
-            next.finish_advisor("security", &request, &Some((seat("m"), report(false))), &[])
-                .is_err()
+            next.finish_advisor(
+                "security",
+                &request,
+                &Some((seat("m"), report(false))),
+                &[],
+                Disposition::Clean
+            )
+            .is_err()
         );
         assert_eq!(next.snapshot().advisors[0].status, Status::Started);
     }
@@ -696,7 +957,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let folder = home.path();
         let record = pr(2, "head");
-        let journal = Journal::create(folder, &record, Timestamp::now()).unwrap();
+        let journal = Journal::create(folder, &record, Timestamp::now(), "p", None).unwrap();
         let mut changed = journal.snapshot();
         changed.advisors.push(Advisor {
             attempt: "another-attempt".to_owned(),
@@ -732,13 +993,19 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let folder = home.path();
         let record = pr(3, "head");
-        let journal = Journal::create(folder, &record, Timestamp::now()).unwrap();
+        let journal = Journal::create(folder, &record, Timestamp::now(), "p", None).unwrap();
         let request = journal.start_advisor("security", &[]).unwrap();
         let failures = [format!(
             "REV SEC on m: no answer. Session {request} could not be stopped and may still run"
         )];
         journal
-            .finish_advisor("security", &request, &None, &failures)
+            .finish_advisor(
+                "security",
+                &request,
+                &None,
+                &failures,
+                Disposition::Uncertain,
+            )
             .unwrap();
         assert_eq!(journal.snapshot().advisors[0].status, Status::Started);
         assert!(
@@ -750,6 +1017,60 @@ mod tests {
         let saved = read(folder, &record).unwrap().unwrap();
         assert!(saved.has_started());
         assert_eq!(saved.advisors[0].questions, Vec::<Question>::new());
+    }
+
+    #[test]
+    fn another_pull_request_record_and_a_pending_publication_are_preserved_checked() {
+        let home = tempfile::tempdir().unwrap();
+        let folder = home.path();
+        let other = pr(6, "head");
+        let here = pr(5, "head");
+        let _foreign = Journal::create(folder, &other, Timestamp::now(), "p", None).unwrap();
+        let foreign_bytes = fs::read(path(folder, &other)).unwrap();
+        fs::create_dir_all(folder.join("attempts")).unwrap();
+        fs::write(path(folder, &here), &foreign_bytes).unwrap();
+        let error = read(folder, &here).unwrap_err();
+        assert!(error.contains("another pull request"), "{error}");
+        assert_eq!(fs::read(path(folder, &here)).unwrap(), foreign_bytes);
+
+        let own = pr(7, "head");
+        let journal = Journal::create(folder, &own, Timestamp::now(), "policy-1", None).unwrap();
+        let request = journal.start_advisor("security", &[]).unwrap();
+        journal
+            .finish_advisor(
+                "security",
+                &request,
+                &Some((seat("m"), report(false))),
+                &[],
+                Disposition::Clean,
+            )
+            .unwrap();
+        let snapshot = journal.snapshot();
+        journal
+            .begin_publication(Publication {
+                attempt: snapshot.attempt.clone(),
+                token: "token-1".to_owned(),
+                result: "passed".to_owned(),
+                state: "success".to_owned(),
+                text: "Passed".to_owned(),
+                post: false,
+                status_attempted: false,
+                complete: true,
+                repository: snapshot.repository.clone(),
+                number: snapshot.number,
+                base: snapshot.base.clone(),
+                head: snapshot.head.clone(),
+                title: snapshot.title.clone(),
+                body: snapshot.body.clone(),
+                policy: snapshot.policy.clone(),
+            })
+            .unwrap();
+        let pending = read(folder, &own).unwrap().unwrap();
+        assert_eq!(pending.publication.unwrap().token, "token-1");
+        assert!(!pending.finished);
+        journal.published(false).unwrap();
+        assert!(!journal.snapshot().finished);
+        assert!(journal.snapshot().publication.is_none());
     }
 
     #[test]
