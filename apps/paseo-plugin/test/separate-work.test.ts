@@ -49,13 +49,13 @@ function outcome(patch: Record<string, unknown>): Outcome {
     agentId: "lead-1", workspaceId: "w1", message: "Created and verified.", differences: [], persona: "supported",
     checkedAt: new Date(Date.now()).toISOString(), ...patch } as Outcome;
 }
-function page(agentId: string, agent: Record<string, unknown>, entries: EntrySeed[]) {
+function page(agentId: string, agent: Record<string, unknown>, entries: EntrySeed[], limit = 200) {
   const rows = entries.map((entry, i) => ({ ...entry, provider: entry.provider ?? agent.provider, seqStart: i + 1, seqEnd: i + 1,
     sourceSeqRanges: [{ startSeq: i + 1, endSeq: i + 1 }], collapsed: [] }));
   return { agentId, agent: structuredClone(agent), projection: "canonical", epoch: "epoch", direction: "tail",
     endCursor: { epoch: "epoch", seq: rows.length }, activeSegmentStartSeq: 0, retirements: [],
-    window: { minSeq: 1, maxSeq: rows.length, nextSeq: rows.length + 1 }, entries: rows,
-    hasOlder: false, hasNewer: false, gap: false, reset: false, staleCursor: false, error: null };
+    window: { minSeq: 1, maxSeq: rows.length, nextSeq: rows.length + 1 }, entries: rows.slice(-limit),
+    hasOlder: rows.length > limit, hasNewer: false, gap: false, reset: false, staleCursor: false, error: null };
 }
 
 async function fixture(options: { waitMinutes?: number; existingRoot?: string; labels?: Record<string, string> } = {}) {
@@ -108,9 +108,9 @@ async function fixture(options: { waitMinutes?: number; existingRoot?: string; l
   const handle = (id: string) => handles[id] ?? (handles[id] = {
     refresh: vi.fn(async () => { const agent = agents.get(id); return agent ? { agent: structuredClone(agent) } : null; }),
     timeline: {
-      refetch: vi.fn(async () => {
+      refetch: vi.fn(async (options: { limit?: number } = {}) => {
         const agent = agents.get(id); if (!agent) throw new Error("missing agent");
-        return page(id, agent, timelines.get(id) ?? []);
+        return page(id, agent, timelines.get(id) ?? [], options.limit);
       }),
       append: vi.fn(async (item: any) => { appended.push(item); }),
     },
@@ -268,6 +268,65 @@ function archiveLead(f: any, agent: Record<string, any>) {
 }
 
 describe("separate work offers", () => {
+  const agentTurn = (f: Awaited<ReturnType<typeof fixture>>, turnId: string) => {
+    f.source.activeTurn = { turnId, startedAt: iso(Date.now()) };
+    f.sourceEntries.push(user("<paseo-message kind=\"agent-message\">Worker update</paseo-message>", 0, turnId));
+  };
+  async function expectCard(f: Awaited<ReturnType<typeof fixture>>) {
+    const card = f.value().appended.filter((item: any) => item.kind === topicKind).at(-1) as any;
+    expect(card).toBeTruthy();
+    const dueAt = new Date(Date.parse(START) + 10 * 60_000).toISOString();
+    expect(await f.stored(card.data)).toMatchObject({ topic: CLEAN_TOPIC, handoff: HANDOFF, agentId: SOURCE, dueAt });
+    expect(card.data.dueAt).toBe(dueAt);
+    expect(await f.rpc(card.data, "read")).toEqual({ state: "offered", dueAt });
+  }
+
+  it("offers a card when the turn starts with a <paseo-message>", async () => {
+    const f = await fixture();
+    f.sourceEntries.splice(0, f.sourceEntries.length);
+    agentTurn(f, "notice-turn");
+    expect((await f.propose()).text).toContain("Proposal received");
+    await f.complete("notice-turn");
+    await expectCard(f);
+  });
+
+  it("offers a card when an agent notice arrives during a person's turn", async () => {
+    const f = await fixture();
+    f.source.activeTurn = { turnId: "person-turn", startedAt: iso(Date.now()) };
+    f.sourceEntries.splice(0, f.sourceEntries.length, user("Review the release", 1000, "person-turn"));
+    expect((await f.propose()).text).toContain("Proposal received");
+    f.sourceEntries.push(user("<paseo-message kind=\"agent-message\">Worker update</paseo-message>", 0, "person-turn"));
+    await f.complete("person-turn");
+    await expectCard(f);
+  });
+
+  it("offers a card when more than 200 rows follow the user message", async () => {
+    const f = await fixture();
+    f.source.activeTurn = { turnId: "long-turn", startedAt: iso(Date.now()) };
+    f.sourceEntries.splice(0, f.sourceEntries.length,
+      user("Review the release", 1000, "long-turn"),
+      ...Array.from({ length: 220 }, (_, index) => ({
+        timestamp: iso(Date.parse(START) + index), turnId: "long-turn",
+        item: { type: "assistant_message", text: `step ${index}` } as AgentTimelineItem,
+      })));
+    expect((await f.propose()).text).toContain("Proposal received");
+    await f.complete("long-turn");
+    await expectCard(f);
+  });
+
+  it("opens at once from an agent-started turn and stops the fourth automatic open in 24 hours", async () => {
+    const f = await fixture();
+    for (let i = 1; i <= 4; i++) {
+      agentTurn(f, `agent-turn-${i}`);
+      expect((await f.propose({ now: true })).text).toContain("Proposal received");
+      await f.complete(`agent-turn-${i}`);
+      await f.due(0);
+      expect(f.value().creates).toHaveLength(Math.min(i, 3));
+    }
+    const fourth = f.value().appended.filter((item: any) => item.kind === topicKind).at(-1) as any;
+    expect(await f.rpc(fourth.data, "read")).toMatchObject({ state: "refused", message: expect.stringContaining("three new chats") });
+  });
+
   it("offers in an ordinary and a keyed lead chat without needing a creation record", async () => {
     const f = await fixture();
     const plain = await f.propose();

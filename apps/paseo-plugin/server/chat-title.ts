@@ -215,11 +215,6 @@ function digest(value: unknown) {
   return createHash("sha256").update(JSON.stringify(value)).digest("hex");
 }
 
-function meaningful({ item }: Entry, record?: CreateRecord) {
-  return item.type === "user_message" && item.text.trim() !== "" && (!record || item.text !== record.request.bootstrapPrompt)
-    && !/<paseo-message\b|^\s*(?:hi|hey|hello)(?: adam)?[!.\s]*$/iu.test(item.text);
-}
-
 function trustedTail(page: History, id: string, record: CreateRecord, turnId: string) {
   // The cursor covers the raw suffix. Its end can be beyond the last visible projected row.
   const latest = page.entries.at(-1), { maxSeq } = page.window;
@@ -1134,8 +1129,6 @@ export function contributeChatTitles(server: PluginServerContext, root: string, 
       const history = await handle.timeline.refetch({ direction: "tail", projection: "canonical", limit: 200 });
       if (!trustedOfferTail(history, id, turnId) || !valid(history.agent) || history.epoch !== proposal.epoch
         || (history.activeSegmentStartSeq ?? 0) !== proposal.marker || history.window.maxSeq < proposal.through) return;
-      const latest = history.entries.findLast(entry => entry.item.type === "user_message");
-      if (latest?.turnId !== turnId || !meaningful(latest)) return;
       if (await hasOpenOffer(id)) return;
       await mkdir(dir, { recursive: true, mode: 0o700 });
       const minutes = await waitMinutes();
