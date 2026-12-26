@@ -69,6 +69,19 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `kontor git`, `kontor jira`, `kontor fleet`, `kontor plan`, `kontor worktree`,
+  `kontor sync`, `kontor acp`, `kontor acpupr`, completion and `kontor shell-init`
+  now select the private project folder registered on this computer when neither
+  `--config-dir` nor `KONTOR_CONFIG_DIR` is given. `kontor fleet bind` starts the
+  workflow program's `bind` to register one. With several registered folders a
+  command chooses the deepest workspace containing the current folder, or names
+  the choices and asks for `--config-dir`. A workspace may also be resolved
+  upward from the selected folder; changing commands then require `--repo` or a
+  scope, while `sync` and reading commands remain usable. Registered records
+  must be regular files owned by the user and not writable by group or others.
+  `kontor --help` lists the commands people type (and `kontor help --all` lists
+  every command), hidden commands still run and complete, and `shell-init`
+  stays safe when no folder or drive is available.
 - The Kontor Paseo plugin's **More → Settings → Hide chat tabs** device setting
   hides Paseo's workspace tab row while a chat is open and the Kontor sidebar
   view is shown; the row stays for a file or terminal (ASMA-9792).

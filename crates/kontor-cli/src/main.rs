@@ -46,6 +46,10 @@ fn main() -> std::process::ExitCode {
         .var(KONTOR_COMPLETE)
         .complete();
 
+    if help_all_requested() {
+        return std::process::ExitCode::from(output::emit_plain(&commands::all_help()).code());
+    }
+
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -57,6 +61,20 @@ fn main() -> std::process::ExitCode {
         }
     };
     std::process::ExitCode::from(runtime.block_on(run()).code())
+}
+
+fn help_all_requested() -> bool {
+    let mut args = std::env::args_os().skip(1);
+    args.next()
+        .and_then(|value| value.into_string().ok())
+        .as_deref()
+        == Some("help")
+        && args
+            .next()
+            .and_then(|value| value.into_string().ok())
+            .as_deref()
+            == Some("--all")
+        && args.next().is_none()
 }
 
 /// Parse, connect, dispatch one tool and print exactly one document.

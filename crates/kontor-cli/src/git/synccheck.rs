@@ -257,6 +257,7 @@ fn execute(options: Options) -> ExitClass {
     let workspace = match workspace::load_workspace(
         options.config_dir.as_deref(),
         options.project_root.as_deref(),
+        super::WorkspaceChange::Read,
     ) {
         Ok(workspace) => workspace,
         Err(problem) => {

@@ -633,15 +633,23 @@ python3 -B "$PACK/scripts/pack.py" --config-dir "$CONFIG" render "$PROJECT"
 KONTOR_CONFIG_DIR="$CONFIG" python3 -B "$PACK/scripts/pack.py" check "$PROJECT"
 ```
 
+Local `kontor` commands also accept the private folder registered on this
+computer with `kontor fleet bind --config-dir "$CONFIG"` when neither the flag
+nor the variable names one. One registered folder is taken; with several, the
+command takes the one whose workspace contains the current folder. With none it
+names `kontor fleet bind`. `kontord`, the pack tool and the plugin keep their
+explicit selection rules.
+
 The rules are:
 
-- `--config-dir` wins over `KONTOR_CONFIG_DIR`.
+- `--config-dir` wins over `KONTOR_CONFIG_DIR`, and for local `kontor` commands
+  both win over the registered private folder.
 - Resolve a relative input once against the setup invocation's working
   directory. Record the absolute selection (§7.2) and pass it to later
   commands and services.
-- There is no fallback to the current directory, a state root, an ASMA path or
-  an old file. A missing selection, missing folder, missing referenced file or
-  invalid YAML is refused by name.
+- There is no fallback to the current directory, an unregistered repository, a
+  realm, an ASMA path or an old file. A missing selection, missing folder,
+  missing referenced file or invalid YAML is refused by name.
 - The same selected YAML source serves Paseo-direct and Kontor-governed work.
   Setting up the direct option does not require `kontord`.
 - The Kontor Paseo plugin reads its session prompts from the same folder, in
@@ -737,10 +745,13 @@ the binary without a second list. Add one line to the shell startup file:
   status is-interactive; and kontor shell-init --shell fish | source
   ```
 
-The selected configuration comes from `--config-dir` or
-`KONTOR_CONFIG_DIR` (the flag wins when both are set). Without a selected
-folder, or when `project.cli.alias` is unset, the command still prints completion
-and emits no alias; other `project.cli` keys are ignored. `project.cli.alias`
+The selected configuration comes from `--config-dir`, or `KONTOR_CONFIG_DIR`,
+or the registered private folder (the flag wins when both are set). Without a
+selected folder, or when its drive is missing, or when `project.cli.alias` is
+unset, the command still prints completion, exits 0 and silently emits no
+alias; a wrong `--config-dir` remains an error, and other `project.cli` keys
+are ignored.
+`project.cli.alias`
 accepts only `^[a-z][a-z0-9-]{0,31}$` and refuses `kontor`; a refused value
 prints no shell code and exits nonzero. The zsh output runs `autoload -Uz
 compinit && compinit -i` only when `compdef` is missing and does not
@@ -756,6 +767,10 @@ for a program with the alias's name (for example
 suggestions. An older daemon ignores the setting, and an older `kontor` has no
 `shell-init`.
 
+`kontor --help` lists only the commands people type; `kontor help --all` lists
+every command. A hidden command still runs and accepts `--help`, and Tab
+completion offers hidden commands when the typed letters match nothing visible.
+
 ## Pack source
 
 | Fact | Value |
@@ -768,7 +783,7 @@ suggestions. An older daemon ignores the setting, and an older `kontor` has no
 
 | Fact | Value |
 | --- | --- |
-| Selection | `--config-dir config` on setup; `KONTOR_CONFIG_DIR` for later commands |
+| Selection | `--config-dir config` on setup; `KONTOR_CONFIG_DIR` or a registered folder for later `kontor` commands |
 | Input | `config` (relative to the project checkout) |
 | Exact path location | Local, untracked: `.local/setup/config-folder` (outside the documentation roots) |
 | Entry file | `orchestration/orchestration.yml` |
