@@ -161,7 +161,7 @@ its own base and validation:
 
 | Class | Keys | Base | Validation |
 | --- | --- | --- | --- |
-| Config-file reference | `fleet`, `core_team`, `project.team_pack`, `project.fleet`, `project.supervision`, `project.tracker.spec`, `project.pr_desk.settings` | the selected config folder root | Relative only, contained in the folder, must exist. `..` escapes and absolute paths are refused. |
+| Config-file reference | `fleet`, `core_team`, `project.team_pack`, `project.fleet`, `project.supervision`, `project.tracker.spec`, `project.pr_desk.settings`, `project.commit_message.prompt_file` | the selected config folder root | Relative only, contained in the folder, must exist. `..` escapes and absolute paths are refused. |
 | Project resource path | `project.documentation_roots`, `project.gap_ledger`, `project.glossary`, `project.decision_authorities.decision_records_root` | a declared `project.resource_roots` entry | The first segment is a root key; the root maps to a repository in `project.forge.repositories`, and the rest resolves inside that checkout. Absolute paths and `..` segments are refused. Never resolved from, or checked for containment inside, the config folder. |
 | Desk history path | `project.pr_desk.history_root` | `host.paths.data_root` | Relative only and contained; absolute paths and `..` segments are refused. The learning log is `<resolved root>/learning.log`, resolved by `PR_DESK_DIR`, then `host.paths.pr_desk`, then `<data_root>/<history_root>`. |
 | Workspace root path | `project.repository_catalog` | the workspace root | Relative only with normal segments; empty, `.`, `..`, backslash and control characters are refused. A command that needs it refuses its absence by key name. Never resolved from, or checked for containment inside, the config folder. |
@@ -653,7 +653,7 @@ and ASMA's concrete values are the test case in
 | `branch` | mapping | `types`, `pattern`, `commit_pattern`; the grammar, not a copy of one branch. Optional `display_order` is a permutation of `types`, the order a project CLI lists them in. kontord checks it at startup and in the bundle reader, then ignores it: `types` keeps its authored order and stays the grammar. kontord refuses any other key, and a daemon older than ASMA-9561 refuses `display_order` too. |
 | `forge` | mapping | `kind`, `organization`, `repositories`, `base_branch`. |
 | `runtime` | mapping | `matrix` of `{name, harness, provider}` launch combinations. |
-| `cli` | mapping | `command` and `verbs` for text and checks that must not hard-code one tool; `host.project_cli.<command>` binds the executable. Optional `operations` delegates `git-task-integrate` to `kontor`; it may also name `git-status` to hand `git status` to `kontor git status`, `git-checkout` to hand `git checkout` to `kontor git checkout`, `git-branch` to hand branch creation to `kontor git branch create` (or `kontor git checkout -b`), `git-commit` to hand a single-repository commit and optional push to `kontor git commit`, `git-merge-pr` to hand an attested squash merge to `kontor git merge-pr`, `jira-search` to hand issue search to `kontor jira search`, `jira-transition` to hand an issue status change to `kontor jira transition`, `jira-create` to hand issue creation to `kontor jira create`, `jira-describe` to hand description replacement to `kontor jira describe`, `jira-assign` to hand assignee changes to `kontor jira assign`, `worktree` to hand child worktree creation, listing and removal to `kontor worktree`, `fleet` to hand `show`, `resolve`, `dispatch`, `result`, `recover` and `authorize-recovery` to `kontor fleet`, or `plan` to hand `validate`, `sync`, `render` and `export` to `kontor plan`. Optional `alias` names one shell alias for `kontor`: it must match `^[a-z][a-z0-9-]{0,31}$` and must not be `kontor`; without it `kontor shell-init` emits no alias. The alias exists only in interactive shells; scripts and non-interactive shells leave any program of that name alone, and the alias runs `kontor` from `PATH`. A name already defined as a function, alias, shell builtin, global alias or reserved word is left unchanged with a warning. `shell-init` reads only `alias` and ignores other `cli` keys; an older daemon ignores the setting, and an older `kontor` has no `shell-init`. See [Shell completion and alias](SETUP-A-PROJECT.md#shell-completion-and-alias). |
+| `cli` | mapping | `command` and `verbs` for text and checks that must not hard-code one tool; `host.project_cli.<command>` binds the executable. Optional `operations` delegates `git-task-integrate` to `kontor`; it may also name `git-status` to hand `git status` to `kontor git status`, `git-checkout` to hand `git checkout` to `kontor git checkout`, `git-branch` to hand branch creation to `kontor git branch create` (or `kontor git checkout -b`), `git-commit` to hand a single-repository commit and optional push to `kontor git commit`, `acp` to hand AI auto-commit and commit-plus-push pull-request shortcuts to the project's program, which starts `kontor git commit` with the same meaning and also needs `git-commit` handed over to `kontor git commit`, `git-merge-pr` to hand an attested squash merge to `kontor git merge-pr`, `jira-search` to hand issue search to `kontor jira search`, `jira-transition` to hand an issue status change to `kontor jira transition`, `jira-create` to hand issue creation to `kontor jira create`, `jira-describe` to hand description replacement to `kontor jira describe`, `jira-assign` to hand assignee changes to `kontor jira assign`, `worktree` to hand child worktree creation, listing and removal to `kontor worktree`, `fleet` to hand `show`, `resolve`, `dispatch`, `result`, `recover` and `authorize-recovery` to `kontor fleet`, or `plan` to hand `validate`, `sync`, `render` and `export` to `kontor plan`. Optional `alias` names one shell alias for `kontor`: it must match `^[a-z][a-z0-9-]{0,31}$` and must not be `kontor`; without it `kontor shell-init` emits no alias. The alias exists only in interactive shells; scripts and non-interactive shells leave any program of that name alone, and the alias runs `kontor` from `PATH`. A name already defined as a function, alias, shell builtin, global alias or reserved word is left unchanged with a warning. `shell-init` reads only `alias` and ignores other `cli` keys; an older daemon ignores the setting, and an older `kontor` has no `shell-init`. See [Shell completion and alias](SETUP-A-PROJECT.md#shell-completion-and-alias). |
 | `team_pack` | path | Folder-relative YAML manifest selecting profile/team, operational-domain and committee candidates; see the selected-pack contract below. |
 | `fleet` | path | Folder-relative fleet policy; must agree with the bundle selector. |
 | `supervision` | path | Folder-relative `autonomous_tpm_v1` cadence profile. The separate watchdog policy is `paseo-supervision.yml` in the selected folder. |
@@ -665,6 +665,7 @@ and ASMA's concrete values are the test case in
 | `glossary` | path | Project glossary. |
 | `worktree_layout` | string | Checkout convention, with `<key-slug>` and `<module>` placeholders. Its fixed managed-root prefix is the worktree folder used by `git status`. |
 | `repository_catalog` | optional path | Workspace-root-relative path to the repository list file read by commands such as `kontor git status`. A missing value is refused by key name; empty, `.`, `..`, backslash and control characters are refused. It is never resolved from, or checked for containment inside, the selected config folder. |
+| `commit_message` | optional mapping | AI commit-message service settings `service`, `prompt_file`, `user_env`, `token_env`; all optional, see [Commit message service](#commit-message-service-projectcommit_message). |
 | `consultation_layout` | optional string | Relative consultation pattern with exactly one whole `<key-slug>` and `<node>` segment, under the managed-root prefix of `worktree_layout`. |
 | `check_runs` | list | Required check-run names. |
 | `capacity` | mapping | `max_delivery_seats`, `max_parallel_tasks`, `start_admission`; see the capacity rules below. |
@@ -678,6 +679,66 @@ less than or equal to `max_parallel_tasks`. `max_delivery_seats` is an
 owner-set project value scoped per team run (ASMA 2); the placement rule does
 not supply it, it is not a global team-run ceiling, and kontord has no such
 field.
+
+### Commit message service (`project.commit_message`)
+
+`kontor git commit --auto` (also the default when neither `-m/--message` nor
+`--force` is given), `kontor acp` and `kontor acpupr` can ask a configured
+service to write the commit subject and body. Every key in the optional
+`project.commit_message` block is optional:
+
+| Key | Meaning |
+| --- | --- |
+| `service` | Absolute URL of the commit-message service. It must use `https`, except `http` is allowed only on `localhost` or `127.0.0.1`. Credentials in the URL are refused and redirects are never followed. |
+| `prompt_file` | Relative path to the prompt template inside the selected config folder. `..`, absolute paths and symlink escapes are refused. Omitted uses the built-in template; an empty or unreadable file is refused into the fallback. |
+| `user_env` | Environment variable holding a user name or e-mail. The part before `@` is sent to the service. Defaults to `JIRA_EMAIL`. |
+| `token_env` | Environment variable holding the service token. It has no default; when omitted, the message falls back to the simple heuristic message with reason `project.commit_message.token_env is not configured`. |
+
+The service receives `POST` with JSON `{"prompt": ...}` and the header
+`Authorization: Bearer base64(<user>:<token>)`, and answers JSON
+`{"content": ...}`. The request has a 90-second bound and an answer larger than
+65,536 bytes is refused. The token, header, user value and encoded login are
+never printed, written to arguments, passed to Git children or hooks, or sent to
+a redirect target. The prompt diff is taken from one temporary-index snapshot of
+exactly the commit content (the staged index, plus tracked unstaged changes with
+`--include-unstaged`, plus untracked files with `--include-untracked`), bounded
+by the existing diff budget (500,000 bytes total, 100,000 per file, a 40,000-byte
+large-file summary and five hunk markers per file). Lock files
+(`package-lock.json`, `package.lock`, `pnpm-lock.yaml`, `pnpm.lock`) are excluded
+from diff content by file name and named in a note. The prompt placeholders are
+`{{REPO_NAME}}`, `{{ALLOWED_TYPES}}`, `{{AI_SUBJECT_MAX_LEN}}`,
+`{{CHANGED_FILES}}` (at most 100 names), `{{DIFF}}` and
+`{{SCOPE_INSTRUCTION}}`; the scope instruction is one fixed sentence asking for
+a short lowercase scope from the changed area or none.
+
+The first valid subject line is normalized to an allowed conventional type,
+uppercase initial policy, no trailing period and the generated subject limit
+(the smallest of the project, AI and configured hook limits); body
+lines are wrapped to 100 characters, `Co-authored-by:` lines and code fences are
+removed, and terminal control characters are stripped before the message is
+validated by the project subject rules, markers and protected-push notice. When
+the branch contains the project tracker key, a generated message's subject is
+rewritten as `<type>[!]: <KEY> <Description>`: the scope is dropped, the body
+and `!` are kept, a leading copy of the same key is removed from the description,
+and the Jira issue type selects `fix` for bug, `feat` for story or feature, and
+`chore` for task or chore; types outside the configured list use the configured
+fallback. The issue type is read once from Jira only for a generated message on
+a keyed branch; an unavailable read prints one warning line and keeps the
+generated type. The generated subject limit shortens the description but never
+the key, and a subject that cannot fit the type and key is refused. A missing
+service or login, prompt-file refusal, timeout, HTTP error or redirect, or
+invalid, empty or oversized answer prints one reason line and falls back to the
+simple filename-based heuristic message, including in `--dry-run`, unless Ctrl+C
+arrived while the service was working (then nothing is changed and the command
+exits as interrupted). `--auto-provider heuristic` skips the service.
+`--pull` runs before the rest of the commit flow, stops on conflicts, skips a
+branch without upstream tracking with a warning, and is previewed without
+running in `--dry-run`. Normal commit refusals happen before any service
+request; the subject-limit refusal when the type and tracker key cannot fit
+happens after the service request. On a real commit with a generated message
+(not `--dry-run`), if the files or index change while the message is written,
+the command stops before staging or committing with exit code 1 and says nothing
+was committed.
 
 ### Selected team, profile, domain and committee authoring
 

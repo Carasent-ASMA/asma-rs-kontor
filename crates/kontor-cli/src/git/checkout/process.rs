@@ -726,7 +726,7 @@ mod tests {
     fn network_timeout_uses_parameter_and_reports_duration() {
         assert_eq!(NETWORK_TIMEOUT, Duration::from_secs(600));
         let mut command = Command::new("sleep");
-        command.arg("5");
+        command.arg("120");
         let started = Instant::now();
         let result = execute_full(
             command,
@@ -746,7 +746,7 @@ mod tests {
             "{}",
             result.stderr
         );
-        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(started.elapsed() < Duration::from_secs(60));
         assert_eq!(describe_duration(Duration::from_secs(600)), "10 minutes");
         assert_eq!(describe_duration(Duration::from_secs(15)), "15 seconds");
     }

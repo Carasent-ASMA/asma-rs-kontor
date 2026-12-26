@@ -7,6 +7,7 @@ use kontor_core::branch::BranchName;
 
 use super::super::checkout::process;
 use super::super::config::BranchSettings;
+use super::checks;
 use super::process as git_process;
 use super::upstream;
 
@@ -163,19 +164,16 @@ fn mirror_override(config: &RemoteConfig, remote: &str) -> Vec<String> {
     }
 }
 
+pub(super) fn current_branch_ref(repo_path: &Path, verbose: bool) -> Option<String> {
+    checks::branch_ref(repo_path, verbose).ok().flatten()
+}
+
 pub(super) fn current_branch(repo_path: &Path, verbose: bool) -> Option<String> {
-    let result = process::read_git(repo_path, &["symbolic-ref", "--quiet", "HEAD"], verbose);
-    if !result.success() {
-        return None;
-    }
-    let value = result.stdout.trim();
-    if value.is_empty() {
-        return None;
-    }
+    let value = current_branch_ref(repo_path, verbose)?;
     Some(
         value
             .strip_prefix("refs/heads/")
-            .unwrap_or(value)
+            .unwrap_or(&value)
             .to_owned(),
     )
 }

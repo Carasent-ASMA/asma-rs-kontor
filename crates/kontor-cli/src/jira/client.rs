@@ -64,7 +64,7 @@ pub(crate) fn redact_secrets(text: &str) -> String {
     result
 }
 
-fn base64(input: &[u8]) -> String {
+pub(crate) fn base64(input: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
     for chunk in input.chunks(3) {
@@ -79,6 +79,11 @@ fn base64(input: &[u8]) -> String {
         }
         if chunk.len() > 2 {
             out.push(ALPHABET[(triple & 0x3f) as usize] as char);
+        }
+        match chunk.len() {
+            1 => out.push_str("=="),
+            2 => out.push('='),
+            _ => {}
         }
     }
     out

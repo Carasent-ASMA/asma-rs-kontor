@@ -402,21 +402,19 @@ fn summary_initial_any_accepts_lowercase_and_any_initial() {
 }
 
 #[test]
-fn missing_message_and_empty_tree_refuse_without_changes() {
+fn absent_message_generates_heuristic_and_empty_tree_refuses() {
     let fixture = Fixture::new(&["shared/one"]);
     let module = fixture.module("shared/one");
     staged_change(&module, "one\n");
-    let head_before = head(&module);
-    let index_before = index_bytes(&module);
     let output = commit(&fixture, &module, &[]);
     let text = combined(&output);
-    assert_ne!(output.status.code(), Some(0), "{text}");
-    assert!(text.contains("-m"), "{text}");
-    assert!(!text.contains("Commit: "), "{text}");
-    assert_unchanged(&module, &head_before, &index_before, "missing message");
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(text.contains("Commit message:"), "{text}");
+    assert_eq!(commit_message(&module), "chore: Update one module");
 
-    git(&module, &["reset", "-q", "HEAD", "--", "tracked.txt"]);
-    write_file(&module, "tracked.txt", "base\n");
+    git(&module, &["reset", "-q", "--hard", "HEAD~1"]);
+    assert_clean(&module, "reset to base");
+    let head_before = head(&module);
     let index_before = index_bytes(&module);
     let output = commit(&fixture, &module, &["-m", "feat: Nothing to commit"]);
     let text = combined(&output);

@@ -48,7 +48,7 @@ fn raw_capture(repo: &Path, args: &[&str], verbose: bool) -> Result<Vec<u8>, Str
     Ok(output.stdout)
 }
 
-fn git_path(repo: &Path, name: &str, verbose: bool) -> Result<PathBuf, String> {
+pub(super) fn git_path(repo: &Path, name: &str, verbose: bool) -> Result<PathBuf, String> {
     let result = process::read_git(repo, &["rev-parse", "--git-path", name], verbose);
     if !result.success() {
         let detail = result.detail();
@@ -69,7 +69,7 @@ fn exists(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok()
 }
 
-fn unmerged_paths(repo: &Path, verbose: bool) -> Result<Vec<Vec<u8>>, String> {
+pub(super) fn unmerged_paths(repo: &Path, verbose: bool) -> Result<Vec<Vec<u8>>, String> {
     let raw = raw_capture(repo, &["ls-files", "--unmerged", "-z"], verbose)?;
     let mut seen = BTreeSet::new();
     let mut paths = Vec::new();
@@ -217,7 +217,12 @@ fn status_entries(repo_path: &Path, verbose: bool) -> Result<Vec<StatusEntry>, S
 #[derive(Debug)]
 pub(super) struct Selection {
     pub chosen: Vec<Vec<u8>>,
+    pub chosen_status: Vec<String>,
     pub untracked: Vec<Vec<u8>>,
+    /// Chosen paths whose working-tree content must replace the index content
+    /// in a commit snapshot: untracked files plus tracked unstaged changes
+    /// when `--include-unstaged` is set.
+    pub stage_worktree: Vec<Vec<u8>>,
     pub any_status: bool,
 }
 
@@ -229,8 +234,11 @@ pub(super) fn selected_changes(
 ) -> Result<Selection, String> {
     let entries = status_entries(repo_path, verbose)?;
     let mut chosen = Vec::new();
+    let mut chosen_status = Vec::new();
     let mut chosen_seen = BTreeSet::new();
     let mut untracked = Vec::new();
+    let mut stage_worktree = Vec::new();
+    let mut stage_seen = BTreeSet::new();
     let mut any_status = false;
     for entry in entries {
         if entry.x == b'!' && entry.y == b'!' {
@@ -241,6 +249,10 @@ pub(super) fn selected_changes(
             if include_untracked {
                 if chosen_seen.insert(entry.path.clone()) {
                     chosen.push(entry.path.clone());
+                    chosen_status.push(format!("{}{}", entry.x as char, entry.y as char));
+                }
+                if stage_seen.insert(entry.path.clone()) {
+                    stage_worktree.push(entry.path.clone());
                 }
                 untracked.push(entry.path);
             }
@@ -254,14 +266,41 @@ pub(super) fn selected_changes(
         if (index_changed || (include_unstaged && worktree_changed))
             && chosen_seen.insert(entry.path.clone())
         {
+            if include_unstaged && worktree_changed && stage_seen.insert(entry.path.clone()) {
+                stage_worktree.push(entry.path.clone());
+            }
             chosen.push(entry.path);
+            chosen_status.push(format!("{}{}", entry.x as char, entry.y as char));
         }
     }
     Ok(Selection {
         chosen,
+        chosen_status,
         untracked,
+        stage_worktree,
         any_status,
     })
+}
+
+pub(super) fn branch_ref(repo_path: &Path, verbose: bool) -> Result<Option<String>, String> {
+    let result = process::read_git(repo_path, &["symbolic-ref", "--quiet", "HEAD"], verbose);
+    if result.success() {
+        let value = result.stdout.trim();
+        if value.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(value.to_owned()))
+        }
+    } else if result.code == 1 {
+        Ok(None)
+    } else {
+        let detail = result.detail();
+        Err(if detail.is_empty() {
+            "cannot read the current branch".to_owned()
+        } else {
+            detail
+        })
+    }
 }
 
 pub(super) fn head_oid(repo_path: &Path, verbose: bool) -> Result<Option<String>, String> {

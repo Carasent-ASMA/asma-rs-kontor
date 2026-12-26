@@ -72,6 +72,25 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The Kontor Paseo plugin's **More → Settings → Hide chat tabs** device setting
   hides Paseo's workspace tab row while a chat is open and the Kontor sidebar
   view is shown; the row stays for a file or terminal (ASMA-9792).
+- `kontor git commit --auto [--auto-provider ai|heuristic]`, `kontor acp` and
+  `kontor acpupr` can write the commit message through
+  `project.commit_message` (`service`, `prompt_file`, `user_env`, `token_env`)
+  and fall back to a simple filename-based message with one reason line. The
+  option is the default when no `-m` message and no `--force` is given, `-m` with
+  `--auto` is refused, the prompt diff comes from one temporary-index snapshot of
+  exactly the committed content, and the service request has no redirects, a
+  90-second bound, a bounded answer, login redaction and configured login
+  variables removed from Git children and hooks. `--pull` runs before the commit
+  flow, stops on conflicts, warns and skips a branch without upstream tracking,
+  and only previews in `--dry-run`; `--print-prompt` and `--transition`/`--repo`
+  completion are available on the new shortcuts. The prompt template now has a
+  single fixed scope sentence. Generated subjects on a branch with the project
+  tracker key keep the key and use the Jira issue type when it is available,
+  the token environment variable has no built-in project default, and the
+  heuristic uses the repository folder name as it is.
+- If files or the index change while `kontor git commit --auto`, `kontor acp` or
+  `kontor acpupr` is generating a message, the commit stops before staging or
+  committing with exit code 1 and says nothing was committed.
 - `kontor fleet show`, `resolve`, `dispatch`, `result`, `recover` and
   `authorize-recovery` hand over to the workflow pack's `kontor-fleet` program
   with explicit options, help, Tab completion, and the program's exit code.

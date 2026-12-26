@@ -22,6 +22,9 @@ fn repo_option(git_matches: &ArgMatches, matches: &ArgMatches) -> Option<String>
 #[derive(Debug, Default)]
 pub(super) struct Options {
     pub(super) message: Option<String>,
+    pub(super) auto: bool,
+    pub(super) auto_provider: String,
+    pub(super) print_prompt: bool,
     pub(super) include_unstaged: bool,
     pub(super) include_untracked: bool,
     pub(super) push: bool,
@@ -36,6 +39,7 @@ pub(super) struct Options {
     pub(super) skip_jira_key: bool,
     pub(super) force_release: bool,
     pub(super) skip_build: bool,
+    pub(super) pull: bool,
     pub(super) dry_run: bool,
     pub(super) verbose: bool,
     pub(super) show_commands: bool,
@@ -46,8 +50,14 @@ pub(super) struct Options {
 }
 
 pub(super) fn parse_options(git_matches: &ArgMatches, matches: &ArgMatches) -> Options {
+    let message = option(matches, "message");
+    let force = matches.get_flag("force");
+    let auto = matches.get_flag("auto") || (message.is_none() && !force);
     Options {
-        message: option(matches, "message"),
+        message,
+        auto,
+        auto_provider: option(matches, "auto_provider").unwrap_or_else(|| "ai".to_owned()),
+        print_prompt: matches.get_flag("print_prompt"),
         include_unstaged: matches.get_flag("include_unstaged"),
         include_untracked: matches.get_flag("include_untracked"),
         push: matches.get_flag("push"),
@@ -55,13 +65,14 @@ pub(super) fn parse_options(git_matches: &ArgMatches, matches: &ArgMatches) -> O
         draft: matches.get_flag("draft"),
         pr_title: option(matches, "pr_title"),
         pr_body: option(matches, "pr_body"),
-        force: matches.get_flag("force"),
+        force,
         transition: option(matches, "transition"),
         allow_protected_push: matches.get_flag("allow_protected_push"),
         without_attestation: matches.get_flag("without_attestation"),
         skip_jira_key: matches.get_flag("skip_jira_key"),
         force_release: matches.get_flag("force_release"),
         skip_build: matches.get_flag("skip_build"),
+        pull: matches.get_flag("pull"),
         dry_run: matches.get_flag("dry_run"),
         verbose: matches.get_flag("verbose"),
         show_commands: matches.get_flag("show_commands"),
@@ -70,6 +81,42 @@ pub(super) fn parse_options(git_matches: &ArgMatches, matches: &ArgMatches) -> O
         project_root: option(matches, "project_root"),
         state_root: option(matches, "state_root")
             .or_else(|| option(git_matches, "state_root"))
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty()),
+    }
+}
+
+/// `kontor acp` / `kontor acpupr`: the same options mapped onto the commit flow.
+pub(super) fn acp_options(matches: &ArgMatches, upr: bool) -> Options {
+    Options {
+        message: None,
+        auto: true,
+        auto_provider: option(matches, "auto_provider").unwrap_or_else(|| "ai".to_owned()),
+        print_prompt: matches.get_flag("print_prompt"),
+        include_unstaged: matches.get_flag("include_unstaged"),
+        include_untracked: upr || matches.get_flag("include_untracked"),
+        push: true,
+        create_pr: upr || matches.get_flag("create_pr"),
+        draft: false,
+        pr_title: None,
+        pr_body: None,
+        force: !upr && matches.get_flag("force"),
+        transition: option(matches, "transition"),
+        allow_protected_push: matches.get_flag("allow_protected_push"),
+        without_attestation: false,
+        skip_jira_key: !upr && matches.get_flag("skip_jira_key"),
+        force_release: matches.get_flag("force_release"),
+        skip_build: matches.get_flag("skip_build"),
+        pull: matches.get_flag("pull"),
+        dry_run: matches.get_flag("dry_run"),
+        verbose: false,
+        show_commands: false,
+        repo: option(matches, "repo")
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty()),
+        config_dir: option(matches, "config_dir"),
+        project_root: option(matches, "project_root"),
+        state_root: option(matches, "state_root")
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty()),
     }

@@ -715,6 +715,10 @@ fn command_usage_lists_publication_options_and_omits_multi_repo_auto_pull() {
     assert!(output.status.success(), "{text}");
     for option in [
         "--message",
+        "--auto",
+        "--auto-provider",
+        "--print-prompt",
+        "--pull",
         "--include-unstaged",
         "--include-untracked",
         "--push",
@@ -736,7 +740,7 @@ fn command_usage_lists_publication_options_and_omits_multi_repo_auto_pull() {
     ] {
         assert!(text.contains(option), "missing {option} in help:\n{text}");
     }
-    for option in ["--auto", "--pull", "--with-dependents"] {
+    for option in ["--with-dependents", "--print-curl", "--print-json-body"] {
         assert!(
             !text.contains(option),
             "unexpected {option} in help:\n{text}"
