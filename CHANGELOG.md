@@ -103,7 +103,10 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   joins the same draft, its answer leaves the map once read, the program stops
   checks after 90 seconds and reads after 20, and an edit made during a check is
   never approved with the old answer. The Fleet page and contract omit the
-  earlier placeholder chats and at-limit fields (ASMA-9809).
+  earlier placeholder chats and at-limit fields. A stopped update or edit
+  finishes its undo even if another stop signal arrives, a hand edit saved
+  just before a replacement is kept, and an ID or hash comment heading is not
+  a group name (ASMA-9809).
 - `kontor git commit --auto [--auto-provider ai|heuristic]`, `kontor acp` and
   `kontor acpupr` can write the commit message through
   `project.commit_message` (`service`, `prompt_file`, `user_env`, `token_env`)

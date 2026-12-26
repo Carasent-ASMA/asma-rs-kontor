@@ -1,10 +1,12 @@
 """One edited fleet moves a synthetic Kontor service forward, or back."""
 
+import contextlib
 import copy
 import json
 import os
 import random
 import re
+import signal
 import subprocess
 from datetime import date
 from pathlib import Path
@@ -214,6 +216,22 @@ def kontor(tmp_path, monkeypatch):
     monkeypatch.setattr(direct, "resolve_direct", service.resolve)
     monkeypatch.setattr(subprocess, "run", service.run)
     return service
+
+
+@contextlib.contextmanager
+def signals_as_stops():
+    """Treat SIGINT and SIGTERM as stops that raise KeyboardInterrupt."""
+    def stop(_signum, _frame):
+        raise KeyboardInterrupt()
+
+    previous = [(number, signal.getsignal(number)) for number in (signal.SIGINT, signal.SIGTERM)]
+    try:
+        for number, _ in previous:
+            signal.signal(number, stop)
+        yield
+    finally:
+        for number, handler in previous:
+            signal.signal(number, handler)
 
 
 def change(kontor, answer=True, **options):
@@ -1334,3 +1352,91 @@ def test_random_documents_show_layout_and_restart_consistently():
             assert keys
             restart = any(not apply._cli_only(path) for path in keys)
             assert restart == expected_restart
+
+
+# --------------------------------------------------------------------------- round three
+
+@pytest.mark.parametrize("name", ["SIGTERM", "SIGINT"])
+def test_round3_signal_during_undo_after_an_ordinary_failure_is_ignored(
+    kontor, monkeypatch, name
+):
+    kontor.edit()
+    plan = apply.prepare(kontor.config)
+    original_copy = apply._copy
+    calls = []
+
+    def copy_then_signal(plan, files):
+        calls.append(True)
+        if len(calls) == 1:
+            raise apply.ApplyError("copy failed")
+        if len(calls) == 2:
+            os.kill(os.getpid(), getattr(signal, name))
+        return original_copy(plan, files)
+
+    monkeypatch.setattr(apply, "_copy", copy_then_signal)
+    with signals_as_stops():
+        with pytest.raises(apply.ApplyError) as reason:
+            apply.execute(plan, plan.approval)
+    assert len(calls) == 2
+    assert "copy failed" in str(reason.value) and "previous fleet is back" in str(reason.value)
+    assert "could NOT be restored" not in str(reason.value)
+    assert kontor.runs(kontor.original) and kontor.fleet.read_bytes() == kontor.original
+
+
+@pytest.mark.parametrize("first,second", [("SIGINT", "SIGTERM"), ("SIGTERM", "SIGINT")])
+def test_round3_second_signal_after_the_first_is_ignored_in_undo(
+    kontor, monkeypatch, first, second
+):
+    kontor.edit()
+    plan = apply.prepare(kontor.config)
+    original_copy = apply._copy
+    calls = []
+
+    def copy_then_signals(plan, files):
+        calls.append(True)
+        if len(calls) == 1:
+            os.kill(os.getpid(), getattr(signal, first))
+        if len(calls) == 2:
+            os.kill(os.getpid(), getattr(signal, second))
+        return original_copy(plan, files)
+
+    monkeypatch.setattr(apply, "_copy", copy_then_signals)
+    with signals_as_stops():
+        with pytest.raises(apply.ApplyError) as reason:
+            apply.execute(plan, plan.approval)
+    assert len(calls) == 2
+    assert "Stopped." in str(reason.value) and "previous fleet is back" in str(reason.value)
+    assert "could NOT be restored" not in str(reason.value)
+    assert kontor.runs(kontor.original) and kontor.fleet.read_bytes() == kontor.original
+
+
+def test_round3_undo_keeps_a_hand_edit_made_before_the_replacement(
+    kontor, monkeypatch
+):
+    kontor.edit()
+    plan = apply.prepare(kontor.config)
+    hand = kontor.original + b"# typed during the undo\n"
+    original_copy = apply._copy
+    original_put = apply._put
+    handed = []
+
+    def fail_forward(plan, files):
+        if files is plan.files:
+            raise apply.ApplyError("copy failed")
+        return original_copy(plan, files)
+
+    def put_after_hand_edit(path, data, *args, **kwargs):
+        if path == kontor.fleet and data == kontor.original and not handed:
+            handed.append(True)
+            path.write_bytes(hand)
+        return original_put(path, data, *args, **kwargs)
+
+    monkeypatch.setattr(apply, "_copy", fail_forward)
+    monkeypatch.setattr(apply, "_put", put_after_hand_edit)
+    with pytest.raises(apply.ApplyError) as reason:
+        apply.execute(plan, plan.approval)
+    assert handed
+    assert kontor.fleet.read_bytes() == hand
+    assert "stay as they are now: orchestration/fleet.yml" in str(reason.value)
+    assert "could NOT be restored" not in str(reason.value)
+    assert kontor.runs(kontor.original)

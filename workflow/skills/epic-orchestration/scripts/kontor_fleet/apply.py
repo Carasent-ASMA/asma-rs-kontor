@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import re
+import signal
 import sqlite3
 import subprocess
 import tempfile
@@ -157,12 +158,57 @@ def _until(done: Callable[[], bool], reason: str) -> None:
         time.sleep(0.5)
 
 
-def _put(path: Path, data: bytes) -> None:
+@contextlib.contextmanager
+def _ignore_stops():
+    """Ignore SIGINT and SIGTERM while a recovery must finish, then restore them."""
+    numbers = [getattr(signal, name) for name in ("SIGINT", "SIGTERM") if hasattr(signal, name)]
+    previous = []
+    try:
+        previous = [(number, signal.getsignal(number)) for number in numbers]
+        for number in numbers:
+            signal.signal(number, signal.SIG_IGN)
+    except (ValueError, OSError):
+        # Outside the main thread Python cannot set handlers; run as today.
+        for number, handler in reversed(previous):
+            try:
+                signal.signal(number, handler)
+            except (ValueError, OSError):
+                pass
+        yield
+        return
+    try:
+        yield
+    finally:
+        for number, handler in reversed(previous):
+            signal.signal(number, handler)
+
+
+class _PutChanged(ApplyError):
+    """The target no longer holds the content the caller last compared."""
+
+
+_MISSING = object()
+
+
+def _put(path: Path, data: bytes, expected: bytes | None | object = _MISSING) -> None:
     """Replace one file completely, so a reader never sees a part of it."""
     with tempfile.TemporaryDirectory(dir=path.parent) as staging:
         draft = Path(staging) / path.name
-        draft.write_bytes(data)
+        with draft.open("wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
         draft.chmod(path.stat().st_mode & 0o777 if path.exists() else 0o600)
+        if expected is not _MISSING:
+            try:
+                current = _regular(path)
+            except FileNotFoundError:
+                current = None
+            except (OSError, ValueError):
+                raise _PutChanged("The file changed while it was being saved.") from None
+            if current != expected:
+                raise _PutChanged("The file changed while it was being saved.")
+        # The rest of a microsecond between that read and the rename stays.
         os.replace(draft, path)
 
 
@@ -522,8 +568,10 @@ def _activate(plan: Plan, root: Path, policy: str, entry: str) -> None:
 
 def _copy(plan: Plan, files: dict[Path, bytes]) -> None:
     for name, data in files.items():
-        if _regular(plan.service.folder / name) != data:
-            _put(plan.service.folder / name, data)
+        path = plan.service.folder / name
+        current = _regular(path)
+        if current != data:
+            _put(path, data, expected=current)
 
 
 def _undo(plan: Plan, *, restarted: bool, locked: bool = False) -> str:
@@ -548,7 +596,10 @@ def _undo(plan: Plan, *, restarted: bool, locked: bool = False) -> str:
         now = _regular(path) if path.exists() else None
         if now in (None, plan.files[name]):
             if now != data:
-                _put(path, data)
+                try:
+                    _put(path, data, expected=now)
+                except _PutChanged:
+                    later.append(str(name))
         elif now != data:
             later.append(str(name))
     broken = False
@@ -605,7 +656,8 @@ def execute(plan: Plan, approval: str, *, locked: bool = False) -> dict:
             _require(pin.name == plan.snapshot, "The files changed during the update.")
         except BaseException as reason:
             try:
-                outcome = _undo(plan, restarted=restarted, locked=locked)
+                with _ignore_stops():
+                    outcome = _undo(plan, restarted=restarted, locked=locked)
             except BaseException as failure:
                 raise ApplyError(
                     f"{_reason(reason)} The previous fleet could NOT be restored: "

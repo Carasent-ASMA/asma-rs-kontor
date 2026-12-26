@@ -28,6 +28,9 @@ _CHAIN = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
 _MODEL = re.compile(r"^[a-z0-9][a-z0-9.-]{0,47}(?:@[a-z0-9-]+)?$")
 _STEP_PREFIX = re.compile(r"^([ \t]*)-[ \t]+$")
 _MARKER = re.compile(r"^(# changed in Kontor )(\d{4}-\d{2}-\d{2})(; before:.*)?$")
+_OPAQUE = re.compile(
+    r"^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+    r"|[0-9a-f]{16,}|\d+)$", re.I)
 
 
 def _today() -> str:
@@ -594,7 +597,8 @@ def _heading_above(lines: list[str], line_no: int) -> str | None:
         return None
     heading = re.sub(r"^\s*#\s?", "", body).strip()
     heading = re.sub(r"\s*\([A-Z][A-Z0-9]*-\d+\)\s*$", "", heading).strip()
-    if not heading or len(heading) > 40 or heading.endswith("."):
+    if (not heading or len(heading) > 40 or heading.endswith(".")
+            or _OPAQUE.fullmatch(heading)):
         return None
     return heading
 
@@ -694,21 +698,43 @@ def _read(config: Path) -> dict:
 
 @contextlib.contextmanager
 def _sigterm():
-    if not hasattr(signal, "SIGTERM"):
+    numbers = [getattr(signal, name) for name in ("SIGINT", "SIGTERM") if hasattr(signal, name)]
+    if not numbers:
         yield
         return
-    def stop(_signum, _frame):
-        raise KeyboardInterrupt()
     try:
-        previous = signal.getsignal(signal.SIGTERM)
-        signal.signal(signal.SIGTERM, stop)
+        previous = [(number, signal.getsignal(number)) for number in numbers]
     except (ValueError, OSError):
+        yield
+        return
+    stack = contextlib.ExitStack()
+    stopped = False
+
+    def stop(_signum, _frame):
+        nonlocal stopped
+        if stopped:
+            return
+        stopped = True
+        stack.enter_context(apply._ignore_stops())
+        raise KeyboardInterrupt()
+
+    try:
+        for number, _ in previous:
+            signal.signal(number, stop)
+    except (ValueError, OSError):
+        for number, handler in previous:
+            try:
+                signal.signal(number, handler)
+            except (ValueError, OSError):
+                pass
         yield
         return
     try:
         yield
     finally:
-        signal.signal(signal.SIGTERM, previous)
+        stack.close()
+        for number, handler in previous:
+            signal.signal(number, handler)
 
 
 @contextlib.contextmanager
@@ -744,7 +770,7 @@ def command(config: Path, payload: object, *, approval: str | None = None) -> di
                     written = False
                     try:
                         written = True
-                        _put(fleet_path, checked_new)
+                        _put(fleet_path, checked_new, expected=current)
                         plan = apply.prepare(project.config)
                         if plan.approval != approval:
                             raise ApplyError("The approval belongs to another change.")
@@ -753,11 +779,12 @@ def command(config: Path, payload: object, *, approval: str | None = None) -> di
                         return result
                     finally:
                         if written:
-                            try:
-                                if _regular(fleet_path) == checked_new:
-                                    _put(fleet_path, current)
-                            except (OSError, ValueError, SelectionError):
-                                pass
+                            with apply._ignore_stops():
+                                try:
+                                    if _regular(fleet_path) == checked_new:
+                                        _put(fleet_path, current, expected=checked_new)
+                                except (OSError, ValueError, SelectionError):
+                                    pass
             except (ApplyError, SelectionError, OSError) as error:
                 reason = apply._reason(error)
                 if "previous fleet is back" in reason:

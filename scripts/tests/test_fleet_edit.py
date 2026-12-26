@@ -18,7 +18,7 @@ from types import SimpleNamespace
 import pytest
 import yaml
 
-from test_fleet_apply import Kontor
+from test_fleet_apply import Kontor, signals_as_stops
 from kontor_fleet import apply, direct, edit, tracking, watcher
 from kontor_fleet.apply import ApplyError
 from kontor_fleet.__main__ import main
@@ -404,9 +404,9 @@ def test_selection_locks_are_taken_before_the_draft_reaches_the_folder(
 
     original_put = edit._put
 
-    def spy_put(path, data):
+    def spy_put(path, data, *args, **kwargs):
         events.append(("put", str(path)))
-        return original_put(path, data)
+        return original_put(path, data, *args, **kwargs)
 
     monkeypatch.setattr(tracking, "selection_lock", spy_lock)
     monkeypatch.setattr(edit, "_put", spy_put)
@@ -561,8 +561,8 @@ def test_point1_stop_during_first_put_restores_the_previous_fleet(tmp_path, monk
     original_put = edit._put
     fired = []
 
-    def put_then_stop(path, data):
-        original_put(path, data)
+    def put_then_stop(path, data, *args, **kwargs):
+        original_put(path, data, *args, **kwargs)
         if not fired:
             fired.append(True)
             raise KeyboardInterrupt()
@@ -669,3 +669,154 @@ def test_point7_read_returns_only_safe_group_headings(tmp_path, monkeypatch):
         "committee/01991c00-0000-7000-8000-000000000001": "Independent review Committee",
         "leadership/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef": "Core leadership",
     }
+
+
+# --------------------------------------------------------------------------- round three
+
+@pytest.mark.parametrize("name", ["SIGTERM", "SIGINT"])
+def test_round3_signal_during_edit_undo_after_a_failure_is_ignored(
+    kontor, monkeypatch, name
+):
+    payload = draft(kontor, lambda chains, bindings: chains.__setitem__("build", [["sol"]]))
+    check = edit.command(kontor.config, payload)
+    original_copy = apply._copy
+    calls = []
+
+    def copy_then_signal(plan, files):
+        calls.append(True)
+        if len(calls) == 1:
+            raise ApplyError("copy failed")
+        if len(calls) == 2:
+            os.kill(os.getpid(), getattr(signal, name))
+        return original_copy(plan, files)
+
+    monkeypatch.setattr(apply, "_copy", copy_then_signal)
+    with signals_as_stops():
+        result = edit.command(kontor.config, payload, approval=check["approval"])
+    assert len(calls) == 2
+    assert result["status"] == "restored" and "copy failed" in result["reason"]
+    assert "previous fleet is back" in result["reason"]
+    assert "could NOT be restored" not in result["reason"]
+    assert kontor.fleet.read_bytes() == kontor.original
+    assert kontor.runs(kontor.original)
+
+
+@pytest.mark.parametrize("first,second", [("SIGTERM", "SIGINT"), ("SIGINT", "SIGTERM")])
+def test_round3_second_signal_after_the_first_is_ignored_in_edit(
+    kontor, monkeypatch, first, second
+):
+    payload = draft(kontor, lambda chains, bindings: chains.__setitem__("build", [["sol"]]))
+    check = edit.command(kontor.config, payload)
+    original_copy = apply._copy
+    calls = []
+
+    def copy_then_signals(plan, files):
+        calls.append(True)
+        if len(calls) == 1:
+            os.kill(os.getpid(), getattr(signal, first))
+        if len(calls) == 2:
+            os.kill(os.getpid(), getattr(signal, second))
+        return original_copy(plan, files)
+
+    monkeypatch.setattr(apply, "_copy", copy_then_signals)
+    with signals_as_stops():
+        result = edit.command(kontor.config, payload, approval=check["approval"])
+    assert len(calls) == 2
+    assert result["status"] == "restored" and "Stopped." in result["reason"]
+    assert "previous fleet is back" in result["reason"]
+    assert "could NOT be restored" not in result["reason"]
+    assert kontor.fleet.read_bytes() == kontor.original
+    assert kontor.runs(kontor.original)
+
+
+@pytest.mark.parametrize("name", ["SIGTERM", "SIGINT"])
+def test_round3_signal_while_finally_puts_the_file_back_is_ignored(
+    kontor, monkeypatch, name
+):
+    payload = draft(kontor, lambda chains, bindings: chains.__setitem__("build", [["sol"]]))
+    check = edit.command(kontor.config, payload)
+    original_prepare = apply.prepare
+
+    def fail_prepare(config):
+        if config == kontor.config:
+            raise ApplyError("late failure")
+        return original_prepare(config)
+
+    original_put = edit._put
+    fired = []
+
+    def put_then_signal(path, data, *args, **kwargs):
+        if path == kontor.fleet and data == kontor.original and not fired:
+            fired.append(True)
+            os.kill(os.getpid(), getattr(signal, name))
+        return original_put(path, data, *args, **kwargs)
+
+    monkeypatch.setattr(apply, "prepare", fail_prepare)
+    monkeypatch.setattr(edit, "_put", put_then_signal)
+    with signals_as_stops():
+        result = edit.command(kontor.config, payload, approval=check["approval"])
+    assert fired
+    assert result["status"] == "held" and "late failure" in result["reason"]
+    assert kontor.fleet.read_bytes() == kontor.original
+    assert kontor.runs(kontor.original) and not kontor.events
+
+
+def test_round3_hand_edit_before_the_put_is_not_lost(kontor, monkeypatch):
+    payload = draft(kontor, lambda chains, bindings: chains.__setitem__("build", [["sol"]]))
+    check = edit.command(kontor.config, payload)
+    hand = kontor.original + b"# hand edit before the put\n"
+    original_put = edit._put
+    fired = []
+
+    def put_after_hand_edit(path, data, *args, **kwargs):
+        if path == kontor.fleet and data != kontor.original and not fired:
+            fired.append(True)
+            path.write_bytes(hand)
+        return original_put(path, data, *args, **kwargs)
+
+    monkeypatch.setattr(edit, "_put", put_after_hand_edit)
+    result = edit.command(kontor.config, payload, approval=check["approval"])
+    assert fired
+    assert result["status"] == "held" and "changed while it was being saved" in result["reason"]
+    assert kontor.fleet.read_bytes() == hand
+    assert kontor.runs(kontor.original) and not kontor.events
+
+
+def test_round3_hand_edit_before_the_way_back_is_not_lost(kontor, monkeypatch):
+    payload = draft(kontor, lambda chains, bindings: chains.__setitem__("build", [["sol"]]))
+    check = edit.command(kontor.config, payload)
+    original_prepare = apply.prepare
+
+    def fail_prepare(config):
+        if config == kontor.config:
+            raise ApplyError("late failure")
+        return original_prepare(config)
+
+    hand = kontor.original + b"# hand edit before the way back\n"
+    original_put = edit._put
+    fired = []
+
+    def put_after_hand_edit(path, data, *args, **kwargs):
+        if path == kontor.fleet and data == kontor.original and not fired:
+            fired.append(True)
+            path.write_bytes(hand)
+        return original_put(path, data, *args, **kwargs)
+
+    monkeypatch.setattr(apply, "prepare", fail_prepare)
+    monkeypatch.setattr(edit, "_put", put_after_hand_edit)
+    result = edit.command(kontor.config, payload, approval=check["approval"])
+    assert fired
+    assert result["status"] == "held" and "late failure" in result["reason"]
+    assert kontor.fleet.read_bytes() == hand
+    assert kontor.runs(kontor.original) and not kontor.events
+
+
+@pytest.mark.parametrize("heading", [
+    "01936f5a-0000-7000-8000-000000000101",
+    "0123456789abcdef0123456789abcdef",
+    "1234567890123456",
+    "12345",
+])
+def test_round3_id_or_hash_heading_is_not_a_heading(heading):
+    assert edit._heading_above([f"# {heading}\n", "bindings:\n"], 1) is None
+    assert edit._heading_above(["# Plan and build\n", "bindings:\n"], 1) == "Plan and build"
