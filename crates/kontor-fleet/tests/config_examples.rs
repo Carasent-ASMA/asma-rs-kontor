@@ -595,8 +595,27 @@ fn publication_is_an_optional_explicit_project_policy_in_the_same_schema() {
             "publication",
             "consultation_layout",
             "repository_catalog",
+            "commit_message",
         ]
     );
+    assert_eq!(
+        schema_keys(
+            &schema["project"]["nested"]["commit_message"]["optional"],
+            "project.nested.commit_message.optional"
+        ),
+        ["service", "prompt_file", "user_env", "token_env"]
+    );
+    let commit_message_rule = string(
+        &schema["project"]["nested"]["commit_message"]["rule"],
+        "project.nested.commit_message.rule",
+    );
+    assert!(commit_message_rule.contains("127.0.0.1"));
+    assert!(commit_message_rule.contains("prompt_file"));
+    assert!(commit_message_rule.contains("user_env"));
+    assert!(commit_message_rule.contains("token_env"));
+    assert!(commit_message_rule.contains("project.commit_message.token_env is not configured"));
+    assert!(!commit_message_rule.contains("ASMA_AI_API_TOKEN"));
+    assert!(commit_message_rule.contains("redirects"));
     assert_eq!(
         schema_keys(
             &schema["publication_contract"]["required"],
@@ -669,6 +688,7 @@ fn the_schema_file_and_both_examples_agree() {
     assert!(cli_rule.contains("git-merge-pr"));
     assert!(cli_rule.contains("jira-search"));
     assert!(cli_rule.contains("jira-transition"));
+    assert!(cli_rule.contains("acp"));
     assert!(cli_rule.contains("jira-create"));
     assert!(cli_rule.contains("jira-describe"));
     assert!(cli_rule.contains("jira-assign"));
@@ -720,6 +740,7 @@ fn the_schema_file_and_both_examples_agree() {
             "project.supervision",
             "project.tracker.spec",
             "project.pr_desk.settings",
+            "project.commit_message.prompt_file",
         ]
     );
     assert_eq!(

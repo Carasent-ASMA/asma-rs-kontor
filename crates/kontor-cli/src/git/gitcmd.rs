@@ -9,7 +9,7 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 const FALLBACK_LOCAL_ENV_VARS: &[&str] = &[
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
@@ -36,7 +36,7 @@ fn local_env_vars() -> &'static [String] {
         probe
             .args(["rev-parse", "--local-env-vars"])
             .stdin(Stdio::null());
-        strip_jira_environment(&mut probe);
+        strip_secret_environment(&mut probe);
         let output = probe.output();
         if let Ok(output) = output
             && output.status.success()
@@ -58,9 +58,49 @@ fn local_env_vars() -> &'static [String] {
     })
 }
 
-fn strip_jira_environment(command: &mut Command) {
-    for (key, _) in std::env::vars_os() {
-        if key.as_encoded_bytes().starts_with(b"JIRA_") {
+#[derive(Default)]
+struct SecretEnvironment {
+    names: Vec<String>,
+    values: Vec<String>,
+}
+
+fn configured_secret_env() -> &'static Mutex<SecretEnvironment> {
+    static REGISTERED: OnceLock<Mutex<SecretEnvironment>> = OnceLock::new();
+    REGISTERED.get_or_init(|| Mutex::new(SecretEnvironment::default()))
+}
+
+/// Keep the configured commit-message login names and every copy of the
+/// configured token value out of every Git child and hook, including children
+/// spawned by hooks. The user name value is deliberately never matched.
+pub(crate) fn scrub_secret_env(names: &[String], token_value: Option<&str>) {
+    let mut registered = configured_secret_env()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for name in names {
+        if !name.is_empty() && !registered.names.contains(name) {
+            registered.names.push(name.clone());
+        }
+    }
+    if let Some(token) = token_value.map(str::trim).filter(|value| !value.is_empty())
+        && !registered.values.iter().any(|value| value == token)
+    {
+        registered.values.push(token.to_owned());
+    }
+}
+
+fn strip_secret_environment(command: &mut Command) {
+    let (names, values) = configured_secret_env()
+        .lock()
+        .map(|registered| (registered.names.clone(), registered.values.clone()))
+        .unwrap_or_default();
+    for (key, value) in std::env::vars_os() {
+        let secret_name = key.as_encoded_bytes().starts_with(b"JIRA_")
+            || names.iter().any(|name| key.to_str() == Some(name.as_str()));
+        let secret_value = !values.is_empty()
+            && value
+                .to_str()
+                .is_some_and(|text| values.iter().any(|secret| secret == text.trim()));
+        if secret_name || secret_value {
             command.env_remove(key);
         }
     }
@@ -72,9 +112,9 @@ fn base_command(read_only: bool) -> Command {
         command.env_remove(key);
     }
     command.env("GIT_TERMINAL_PROMPT", "0").stdin(Stdio::null());
-    // Jira login and tracker settings stay in this process; no Git child
-    // inherits any of them.
-    strip_jira_environment(&mut command);
+    // Jira and commit-message logins stay in this process; no Git child or
+    // hook inherits any of them.
+    strip_secret_environment(&mut command);
     if read_only {
         command.env("GIT_NO_LAZY_FETCH", "1");
     } else {

@@ -2,6 +2,7 @@
 //! optionally publish the branch to its own remote branch.
 
 mod attestation;
+mod auto;
 mod checks;
 mod flow;
 mod merged;
@@ -13,6 +14,7 @@ mod pr_lookup;
 mod pr_report;
 mod process;
 mod publish;
+mod pull;
 mod push;
 mod report;
 mod target;
@@ -128,6 +130,21 @@ pub(super) fn run(git_matches: &ArgMatches, matches: &ArgMatches) -> ExitClass {
     if flow::validate_flags(&options).is_err() {
         return ExitClass::Unexpected;
     }
+    run_with_options(options)
+}
+
+/// `kontor acp` and `kontor acpupr`: the same commit flow with automatic
+/// message generation and push always enabled.
+pub(super) fn run_acp(matches: &ArgMatches, upr: bool) -> ExitClass {
+    install_interrupt_handler();
+    let options = target::acp_options(matches, upr);
+    if flow::validate_flags(&options).is_err() {
+        return ExitClass::Unexpected;
+    }
+    run_with_options(options)
+}
+
+fn run_with_options(options: target::Options) -> ExitClass {
     let cwd = match super::repo::current_dir() {
         Ok(path) => path,
         Err(problem) => {
@@ -161,6 +178,16 @@ pub(super) fn run(git_matches: &ArgMatches, matches: &ArgMatches) -> ExitClass {
                 return ExitClass::Local;
             }
         };
+    let token_value = branch_settings
+        .commit_message
+        .token_env_name()
+        .and_then(|name| std::env::var(name).ok())
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    super::gitcmd::scrub_secret_env(
+        &branch_settings.commit_message.secret_env_names(),
+        token_value.as_deref(),
+    );
     let rules = match message::load_rules(&config_root) {
         Ok(rules) => rules,
         Err(problem) => {
@@ -186,6 +213,11 @@ pub(super) fn run(git_matches: &ArgMatches, matches: &ArgMatches) -> ExitClass {
             return ExitClass::Unexpected;
         }
     };
+    if options.pull
+        && let Some(class) = pull::run(&target, &options)
+    {
+        return class;
+    }
     if let Err(problem) = checks::preflight_repository(&target.path, &target.label, options.verbose)
     {
         if checkout::process::interrupted() {
@@ -197,8 +229,8 @@ pub(super) fn run(git_matches: &ArgMatches, matches: &ArgMatches) -> ExitClass {
     if checkout::process::interrupted() {
         return interrupted_before_change();
     }
-    let branch = match push::current_branch(&target.path, options.verbose) {
-        Some(branch) if !branch.is_empty() => branch,
+    let branch_ref = match push::current_branch_ref(&target.path, options.verbose) {
+        Some(reference) if !reference.is_empty() => reference,
         _ => {
             if checkout::process::interrupted() {
                 return interrupted_before_change();
@@ -210,6 +242,10 @@ pub(super) fn run(git_matches: &ArgMatches, matches: &ArgMatches) -> ExitClass {
             return ExitClass::Unexpected;
         }
     };
+    let branch = branch_ref
+        .strip_prefix("refs/heads/")
+        .unwrap_or(&branch_ref)
+        .to_owned();
     if options.create_pr {
         if settings.base_branch.is_none() {
             error("project.forge.base_branch is missing");
@@ -243,7 +279,7 @@ pub(super) fn run(git_matches: &ArgMatches, matches: &ArgMatches) -> ExitClass {
     if checkout::process::interrupted() {
         return interrupted_before_change();
     }
-    let mut built_message: Option<String> = None;
+    let mut manual_message: Option<String> = None;
     if !options.force {
         if let Some(raw_message) = options.message.as_deref() {
             match message::validate_subject(raw_message, &rules, project_key.as_deref()) {
@@ -268,19 +304,8 @@ pub(super) fn run(git_matches: &ArgMatches, matches: &ArgMatches) -> ExitClass {
                     return ExitClass::Unexpected;
                 }
             }
-            let markers = message::Markers {
-                skip_jira_key: options.skip_jira_key,
-                force_release: options.force_release,
-                skip_build: options.skip_build,
-                allow_protected_push: options.allow_protected_push,
-            };
-            built_message = Some(message::build_message(
-                raw_message,
-                &markers,
-                &target.path,
-                project_key.as_deref(),
-            ));
-        } else if !selection.chosen.is_empty() {
+            manual_message = Some(raw_message.to_owned());
+        } else if !options.auto && !selection.chosen.is_empty() {
             error(format!(
                 "Changes are selected in {} but no commit message was provided",
                 target.label
@@ -433,8 +458,71 @@ pub(super) fn run(git_matches: &ArgMatches, matches: &ArgMatches) -> ExitClass {
         return class;
     }
 
-    let raw_message = options.message.as_deref().unwrap_or("");
-    let built = built_message.unwrap_or_else(|| raw_message.to_owned());
+    let (raw_message, generated_tree) = match manual_message {
+        Some(message) => (message, None),
+        None => {
+            let repo_name = if target.label == root_alias {
+                root_alias.clone()
+            } else {
+                target
+                    .label
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&target.label)
+                    .to_owned()
+            };
+            let tracker = crate::jira::config::TrackerSettings {
+                site: branch_settings.tracker_site.clone(),
+                project_key: branch_settings.tracker_project_key.clone(),
+            };
+            let generated = auto::generate(&auto::Input {
+                repo: &target.path,
+                repo_name: &repo_name,
+                root_alias: &root_alias,
+                rules: &rules,
+                selection: &selection,
+                include_unstaged: options.include_unstaged,
+                old_head: old_head.as_deref(),
+                settings: &branch_settings.commit_message,
+                config_root: &config_root,
+                provider: &options.auto_provider,
+                print_prompt: options.print_prompt,
+                label: &target.label,
+                branch: &branch,
+                project_key: project_key.as_deref(),
+                tracker: &tracker,
+            });
+            match generated {
+                auto::Generated::Interrupted => return interrupted_before_change(),
+                auto::Generated::Refused(problem) => {
+                    error(problem);
+                    return ExitClass::Unexpected;
+                }
+                auto::Generated::Message(generated) => {
+                    if let Err(problem) = message::validate_subject(
+                        &generated.message,
+                        &rules,
+                        project_key.as_deref(),
+                    ) {
+                        error(format!("Invalid commit message: {problem}"));
+                        return ExitClass::Unexpected;
+                    }
+                    (generated.message, Some(generated.tree))
+                }
+            }
+        }
+    };
+    let markers = message::Markers {
+        skip_jira_key: options.skip_jira_key,
+        force_release: options.force_release,
+        skip_build: options.skip_build,
+        allow_protected_push: options.allow_protected_push,
+    };
+    let built =
+        message::build_message(&raw_message, &markers, &target.path, project_key.as_deref());
+    if checkout::process::interrupted() {
+        return interrupted_before_change();
+    }
     let commit_command = commit_args(&built, options.include_unstaged);
     let commit_preview = commit_preview(&target.path, &built, options.include_unstaged);
     let stage_preview = (!selection.untracked.is_empty()).then(|| {
@@ -480,6 +568,7 @@ pub(super) fn run(git_matches: &ArgMatches, matches: &ArgMatches) -> ExitClass {
     say(format!("Repository: {}", target.label));
     say(format!("Branch: {branch}"));
     print_selected_files(&selection.chosen);
+    print_commit_message(&built);
     if options.show_commands || options.verbose {
         if let Some(preview) = stage_preview.as_ref() {
             say(preview);
@@ -487,6 +576,27 @@ pub(super) fn run(git_matches: &ArgMatches, matches: &ArgMatches) -> ExitClass {
         say(&commit_preview);
         for preview in &push_previews {
             say(preview);
+        }
+    }
+
+    if let Some(expected_tree) = generated_tree.as_deref() {
+        match auto::verify_snapshot(
+            &target.path,
+            &selection,
+            options.include_unstaged,
+            old_head.as_deref(),
+            &branch_ref,
+            expected_tree,
+        ) {
+            Ok(true) => {}
+            Ok(false) => {
+                error(auto::FILES_CHANGED);
+                return ExitClass::Unexpected;
+            }
+            Err(problem) => {
+                error(problem);
+                return ExitClass::Unexpected;
+            }
         }
     }
 
