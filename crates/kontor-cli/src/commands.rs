@@ -26,7 +26,16 @@ use kontor_mcp::{ArgType, CallerTier, REGISTRY, ToolSpec};
 
 /// Command groups declared directly in the CLI beside the registry commands.
 pub(crate) const EXPLICIT_GROUPS: &[&str] = &[
-    "fleet", "git", "jira", "plan", "session", "sync", "worktree", "acp", "acpupr",
+    "confluence",
+    "fleet",
+    "git",
+    "jira",
+    "plan",
+    "session",
+    "sync",
+    "worktree",
+    "acp",
+    "acpupr",
 ];
 
 /// Registry-backed local commands a person types by name.
@@ -157,6 +166,7 @@ fn build_tree(short: bool) -> Command {
 /// match are the one list the collision test checks against the registry.
 fn explicit_command(name: &str) -> Command {
     match name {
+        "confluence" => confluence_group(),
         "fleet" => fleet_group(),
         "git" => git_group(),
         "jira" => jira_group(),
@@ -490,6 +500,134 @@ fn jira_group() -> Command {
                         }))
                         .help("Jira issue key or bare numeric id"),
                 ),
+        )
+}
+
+/// The `confluence` group: publish, pull, sync and spaces with no daemon.
+fn confluence_group() -> Command {
+    Command::new("confluence")
+        .about("Publish, pull and sync Confluence pages.")
+        .subcommand_required(true)
+        .arg_required_else_help(true)
+        .subcommand(
+            Command::new("publish")
+                .about("Publish a Markdown file or folder to Confluence.")
+                .arg(
+                    Arg::new("source")
+                        .value_name("PATH")
+                        .required(true)
+                        .action(ArgAction::Set)
+                        .help("Markdown file or folder to publish"),
+                )
+                .arg(
+                    Arg::new("to")
+                        .long("to")
+                        .value_name("PATH")
+                        .required(true)
+                        .action(ArgAction::Set)
+                        .add(ArgValueCompleter::new(|current: &std::ffi::OsStr| {
+                            crate::confluence::space_candidates(current)
+                        }))
+                        .help("Confluence parent page path, optionally starting with SPACEKEY/"),
+                )
+                .arg(
+                    Arg::new("title")
+                        .long("title")
+                        .value_name("TEXT")
+                        .action(ArgAction::Set)
+                        .help("Override the page title"),
+                )
+                .arg(
+                    Arg::new("dry_run")
+                        .long("dry-run")
+                        .action(ArgAction::SetTrue)
+                        .help("Preview without creating, updating or attaching"),
+                )
+                .arg(jira_config_dir_arg()),
+        )
+        .subcommand(
+            Command::new("pull")
+                .about("Download a Confluence page as a Markdown file.")
+                .arg(
+                    Arg::new("page")
+                        .value_name("PAGE")
+                        .required(true)
+                        .action(ArgAction::Set)
+                        .add(ArgValueCompleter::new(|current: &std::ffi::OsStr| {
+                            crate::confluence::space_candidates(current)
+                        }))
+                        .help("Page path, content number or browser address"),
+                )
+                .arg(
+                    Arg::new("to")
+                        .long("to")
+                        .value_name("DIR")
+                        .action(ArgAction::Set)
+                        .default_value(".")
+                        .help("Local directory to save the Markdown file"),
+                )
+                .arg(
+                    Arg::new("dry_run")
+                        .long("dry-run")
+                        .action(ArgAction::SetTrue)
+                        .help("Preview without writing the local file"),
+                )
+                .arg(jira_config_dir_arg()),
+        )
+        .subcommand(
+            Command::new("sync")
+                .about("Sync a Markdown file or folder with Confluence.")
+                .arg(
+                    Arg::new("source")
+                        .value_name("PATH")
+                        .required(true)
+                        .action(ArgAction::Set)
+                        .help("Markdown file or folder to sync"),
+                )
+                .arg(
+                    Arg::new("to")
+                        .long("to")
+                        .value_name("PATH")
+                        .required(true)
+                        .action(ArgAction::Set)
+                        .add(ArgValueCompleter::new(|current: &std::ffi::OsStr| {
+                            crate::confluence::space_candidates(current)
+                        }))
+                        .help("Confluence parent page path"),
+                )
+                .arg(
+                    Arg::new("recursive")
+                        .long("recursive")
+                        .action(ArgAction::SetTrue)
+                        .help("Scan subdirectories for .md files (default)"),
+                )
+                .arg(
+                    Arg::new("no_recursive")
+                        .long("no-recursive")
+                        .action(ArgAction::SetTrue)
+                        .conflicts_with("recursive")
+                        .help("Only scan the top-level folder"),
+                )
+                .arg(
+                    Arg::new("dry_run")
+                        .long("dry-run")
+                        .action(ArgAction::SetTrue)
+                        .help("Print the plan without making any change"),
+                )
+                .arg(
+                    Arg::new("force")
+                        .long("force")
+                        .value_name("DIRECTION")
+                        .action(ArgAction::Set)
+                        .value_parser(["local", "confluence"])
+                        .help("Force sync direction: local push or confluence pull"),
+                )
+                .arg(jira_config_dir_arg()),
+        )
+        .subcommand(
+            Command::new("spaces")
+                .about("List available Confluence spaces.")
+                .arg(jira_config_dir_arg()),
         )
 }
 

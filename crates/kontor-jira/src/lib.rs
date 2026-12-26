@@ -12,6 +12,7 @@ use kontor_core::DomainError;
 use kontor_core::ticket::StatusConflictKind;
 
 pub mod adf;
+pub mod confluence;
 mod connector;
 mod credentials;
 pub mod jira;

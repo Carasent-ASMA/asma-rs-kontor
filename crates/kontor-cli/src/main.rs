@@ -9,7 +9,7 @@
 //!
 //! Hand-written command groups live beside the generated commands in the same
 //! clap tree when a human-facing command has no tool, route, realm or credential.
-//! `git`, `jira`, `plan`, `session`, `worktree` and `fleet` are declared and
+//! `confluence`, `git`, `jira`, `plan`, `session`, `worktree` and `fleet` are declared and
 //! dispatched locally without a second command or completion list.
 //!
 //! The process holds exactly one credential tier, defaulting to `observer`: a
@@ -18,6 +18,7 @@
 
 mod async_run;
 mod commands;
+mod confluence;
 mod fleet;
 mod git;
 mod jira;
@@ -81,8 +82,8 @@ fn help_all_requested() -> bool {
 async fn run() -> ExitClass {
     let matches = commands::build().get_matches();
     if let Some((
-        group @ ("fleet" | "git" | "jira" | "plan" | "session" | "sync" | "worktree" | "acp"
-        | "acpupr"),
+        group @ ("confluence" | "fleet" | "git" | "jira" | "plan" | "session" | "sync" | "worktree"
+        | "acp" | "acpupr"),
         group_matches,
     )) = matches.subcommand()
     {
@@ -105,6 +106,7 @@ async fn run() -> ExitClass {
                 output::note("session is a local command, so it takes no --state-root");
                 ExitClass::Local
             }
+            "confluence" => confluence::run(group_matches),
             "fleet" => fleet::run(group_matches),
             "plan" => fleet::run_plan(group_matches),
             "jira" => jira::run(group_matches),
