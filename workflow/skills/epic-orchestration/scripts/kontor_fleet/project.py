@@ -7,6 +7,7 @@ runtime authority, account state or machine credentials are copied from peers.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import os
 import re
@@ -272,7 +273,8 @@ class Project:
                 raise
 
     def current(
-        self, *, force: bool = False, before_select: Callable[[Path], None] | None = None
+        self, *, force: bool = False, before_select: Callable[[Path], None] | None = None,
+        _locked: bool = False,
     ) -> Path:
         """Admit the request under the selector lock, before publishing its selection."""
         if before_select is not None and not force:
@@ -289,7 +291,8 @@ class Project:
         if source["source"] != "local":
             raise SelectionError("Unknown configuration source.")
         shared = Path(source["shared_fleet"]) if "shared_fleet" in source else None
-        with tracking.selection_lock(self.selector):
+        lock = contextlib.nullcontext() if _locked else tracking.selection_lock(self.selector)
+        with lock:
             files = _read_local(self.config, shared)
             digest = _digest(files)
             self.history.mkdir(mode=0o700, exist_ok=True)

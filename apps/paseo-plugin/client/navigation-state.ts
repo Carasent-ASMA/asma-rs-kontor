@@ -2,7 +2,7 @@ import { readSessionView, writeSessionView, type SessionViewState } from "./sess
 import type { ReadSourceSummary, SourceRead } from "../shared/read-sources";
 import { sourceEpic, sourceInProject } from "./source-scope";
 
-export const DESTINATIONS = ["Overview", "Sessions", "Plan", "Board", "Graph", "Delivery", "Tokenomics", "Decisions", "AI teams & sessions", "Activity", "Inbox", "Search", "Settings"] as const;
+export const DESTINATIONS = ["Overview", "Sessions", "Plan", "Board", "Graph", "Delivery", "Tokenomics", "Decisions", "AI teams & sessions", "Fleet", "Activity", "Inbox", "Search", "Settings"] as const;
 export type Destination = (typeof DESTINATIONS)[number];
 /** A saved folder belongs to Sessions alone. It is never a native project or a plan binding. */
 export type KontorRoute = { tab: Destination; folderId?: string; projectId: string | null; epicKey: string | null; sourceId: string | null; originAgentId: string | null; sourceRevision: string | null };

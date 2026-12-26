@@ -118,6 +118,12 @@ describe("server entry floor mode", () => {
     desk.cleanup();
   });
 
+  it("registers the fleet page reads and its one apply handler once", () => {
+    const started = start();
+    expect(started.handlers.filter(name => name.startsWith("fleet.")).sort()).toEqual(["fleet.apply", "fleet.check", "fleet.read", "fleet.room"]);
+    started.cleanup();
+  });
+
   it("registers summary-only RPCs and exactly one capabilities handler without attachment", () => {
     const started = start();
     for (const name of ["sessions.navigator-capabilities", "sessions.summary-save", "sessions.summary-read", "sessions.summary-latest"]) expect(started.handlers.filter(item => item === name)).toHaveLength(1);

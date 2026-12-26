@@ -97,7 +97,42 @@ pub(crate) fn build() -> Command {
 pub(crate) fn all_help() -> String {
     let mut command = build_tree(false);
     command.build();
-    command.render_long_help().to_string()
+    let mut text = command.render_long_help().to_string();
+    let helpers: Vec<String> = crate::helper::names_on_path()
+        .into_iter()
+        .filter(|name| name != "help" && !command_has_name(&command, name))
+        .collect();
+    if !helpers.is_empty() {
+        text.push_str("\nHelper programs found on PATH:\n");
+        for name in helpers {
+            text.push_str(&format!("  {name}  (kontor-{name})\n"));
+        }
+    }
+    text
+}
+
+/// Whether the built command tree already has a command or group called `name`.
+pub(crate) fn has_command(name: &str) -> bool {
+    command_has_name(&build(), name)
+}
+
+fn command_has_name(command: &clap::Command, name: &str) -> bool {
+    command
+        .get_subcommands()
+        .any(|subcommand| subcommand.get_name() == name)
+}
+
+/// The completion command tree: the real tree plus the helper names found on
+/// `PATH`. A real command keeps its own candidate.
+pub(crate) fn completion_build() -> Command {
+    let root = build();
+    let helpers: Vec<String> = crate::helper::names_on_path()
+        .into_iter()
+        .filter(|name| name != "help" && !command_has_name(&root, name))
+        .collect();
+    helpers
+        .into_iter()
+        .fold(root, |root, name| root.subcommand(Command::new(leak(name))))
 }
 
 /// Render the help that `kontor help [TOPIC...]` asks for, as clap would
