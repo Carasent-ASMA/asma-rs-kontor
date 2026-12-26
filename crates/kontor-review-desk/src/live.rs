@@ -145,9 +145,10 @@ impl Shift {
             return Err("its settings belong to another computer".to_owned());
         }
 
+        let now = Timestamp::now();
         let policy = plan::load_policy(folder, state_root)?;
         let host = plan::load_host(folder)?;
-        let plan = plan::models(&config.settings, &policy, &host);
+        let plan = plan::models(&config.settings, &policy, &host, now);
         let omitted: Vec<String> = plan.omitted.iter().map(plan::Omitted::line).collect();
         if omitted != self.omitted_logged {
             if omitted.is_empty() {
@@ -160,7 +161,6 @@ impl Shift {
             self.omitted_logged = omitted;
         }
 
-        let now = Timestamp::now();
         let paused = self.paused_until.is_some_and(|until| now < until);
         let mut unavailable = None;
         let mut models = plan.models.clone();
@@ -277,7 +277,7 @@ fn no_checker_reason(
                 .collect();
             if !missing.is_empty() {
                 parts.push(format!(
-                    "{name}: no working specialist from another company for {}",
+                    "{name}: no working advisor from another company for {}",
                     missing.join(", ")
                 ));
             }
@@ -881,51 +881,11 @@ mod tests {
         assert_eq!(restored(Mark::NotReviewed("why".to_owned())).0, "error");
     }
 
-    const TEST_SETTINGS: &str = r"
-reviewer: team/pr-review-desk/reviewer
-advisors: [security, database, contracts]
-max_advisors: 3
-companies: [a, b]
-timeout_minutes: 1
-rules_skip: 'a^'
-no_text: '\.png$'
-rules: []
-";
-
-    const TEST_ROLES: &str = r#"
-schema_version: 1
-reviewer: {personality: Calm., skills: []}
-advisors:
-  security:
-    seat: REV SEC
-    settles: login
-    harms: [leak]
-    personality: Suspicious.
-    looks_for: Security.
-    skills: []
-  database:
-    seat: REV DB
-    settles: data
-    harms: [data]
-    personality: Concrete.
-    looks_for: Database.
-    skills: []
-  contracts:
-    seat: REV API
-    settles: contracts
-    harms: [user_error, broken_service]
-    personality: Literal.
-    looks_for: Contracts.
-    skills: []
-"#;
-
-    fn test_config() -> DeskConfig {
-        DeskConfig::parse(TEST_SETTINGS, TEST_ROLES).unwrap()
-    }
+    use crate::test_support::config;
 
     #[test]
     fn what_was_not_checked_is_named_under_changes_needed() {
-        let config = test_config();
+        let config = config();
         let review = Review {
             risks: vec![],
             checker: None,
@@ -979,7 +939,7 @@ advisors:
         safety.new_version("1");
         safety.rest_hour(&first, now, "limits did not hold");
         let passed = vec![second.clone()];
-        let config = test_config();
+        let config = config();
         let plan = Plan {
             models: Models {
                 reviewer: vec![first, second],
@@ -994,7 +954,7 @@ advisors:
         let reason = no_checker_reason(&safety, &config, &plan, &passed, &passed_advisors, now);
         assert!(reason.contains("limits did not hold"), "{reason}");
         assert!(
-            reason.contains("no working specialist from another company"),
+            reason.contains("no working advisor from another company"),
             "{reason}"
         );
     }
@@ -1029,6 +989,7 @@ mod rounds {
     use kontor_runtime_paseo::wire::PaseoServerInfo;
 
     use super::*;
+    use crate::test_support::{ORCHESTRATION, ROLES, SETTINGS, activate};
 
     #[derive(Debug, Clone)]
     enum Says {
@@ -1040,6 +1001,7 @@ mod rounds {
     #[derive(Debug, Clone)]
     struct Agent {
         id: String,
+        provider: String,
         model: String,
         seat: String,
         cwd: String,
@@ -1081,7 +1043,7 @@ mod rounds {
     }
 
     fn agent_json(agent: &Agent, status: &str) -> Value {
-        json!({"id": agent.id, "provider": "claude", "model": agent.model, "cwd": agent.cwd,
+        json!({"id": agent.id, "provider": agent.provider, "model": agent.model, "cwd": agent.cwd,
             "status": status, "runtimeInfo": {"model": agent.model}, "options": agent.options})
     }
 
@@ -1168,6 +1130,7 @@ mod rounds {
                 }
                 "create_agent_request" => {
                     let config = &message["config"];
+                    let provider = text(&config["provider"]);
                     let model = text(&config["model"]);
                     let cwd = text(&config["cwd"]);
                     let seat = text(&config["title"]);
@@ -1205,6 +1168,7 @@ mod rounds {
                     };
                     let agent = Agent {
                         id: format!("agent-{}", world.agents.len() + 1),
+                        provider,
                         running: if probe {
                             0
                         } else {
@@ -1334,60 +1298,32 @@ mod rounds {
     fn host_yaml() -> String {
         let mut out = String::from("schema_version: 1\nprovider_accounts:\n");
         for name in HOST_EXTRA_ACCOUNTS {
+            let serves = match *name {
+                "claude-a" => "{ma: m-a}",
+                "claude-b" => "{mb1: m-b}",
+                "claude-c" => "{mb2: m-b}",
+                _ => "{sc: spec-c}",
+            };
             out.push_str(&format!(
-                "  {name}:\n    provider: claude\n    harness: paseo\n    native_alias: example-{name}\n    credential: env:EXAMPLE_{}\n    serves: {{}}\n",
+                "  {name}:\n    provider: claude\n    harness: paseo\n    native_alias: {name}\n    credential: env:EXAMPLE_{}\n    serves: {serves}\n",
                 name.to_uppercase().replace('-', "_")
             ));
         }
-        let mut claude = HOST_EXTRA_ACCOUNTS.join(", ");
-        let mut codex = Vec::new();
         for (symbol, provider, _) in FLEET_MODELS {
             let name = account(provider, symbol);
             out.push_str(&format!(
-                "  {name}:\n    provider: {provider}\n    harness: paseo\n    native_alias: example-{name}\n    credential: env:EXAMPLE_{}\n    serves: {{}}\n",
+                "  {name}:\n    provider: {provider}\n    harness: paseo\n    native_alias: {name}\n    credential: env:EXAMPLE_{}\n    serves: {{{symbol}: {symbol}}}\n",
                 name.to_uppercase().replace('-', "_")
             ));
-            if *provider == "claude" {
-                claude.push_str(", ");
-                claude.push_str(&name);
-            } else {
-                codex.push(name);
-            }
         }
-        out.push_str(&format!(
-            "routes:\n  claude: [{claude}]\n  codex: [{}]\n",
-            codex.join(", ")
-        ));
+        out.push_str("routes:\n");
+        for (symbol, provider, _) in FLEET_MODELS {
+            let name = account(provider, symbol);
+            out.push_str(&format!("  d-{symbol}: [{name}]\n"));
+        }
+        out.push_str("  da: [claude-a]\n  db: [claude-b]\n  dc: [claude-c]\n  dd: [claude-d]\n");
         out
     }
-
-    const DEFAULT_ROLES: &str = r#"schema_version: 1
-reviewer:
-  personality: Calm and careful.
-  skills: []
-advisors:
-  security:
-    seat: REV SEC
-    settles: login, permissions, personal data
-    harms: [leak]
-    personality: Suspicious by default.
-    looks_for: Your subject is security and personal data.
-    skills: []
-  database:
-    seat: REV DB
-    settles: schema, migrations, stored data
-    harms: [data]
-    personality: Conservative and concrete.
-    looks_for: Your subject is the database and stored data.
-    skills: []
-  contracts:
-    seat: REV API
-    settles: what other code or services expect
-    harms: [user_error, broken_service]
-    personality: Literal and patient.
-    looks_for: Your subject is what other code and other services expect.
-    skills: []
-"#;
 
     fn chain_lines(models: &[&str]) -> String {
         if models.is_empty() {
@@ -1423,10 +1359,14 @@ advisors:
     }
 
     fn settings_yaml(plan: &Plan, gh: &Path, folder: &Path, repo: &str) -> String {
+        let settings = SETTINGS
+            .replace("max_advisors: 3", &format!("max_advisors: {}", plan.max))
+            .replace(
+                "companies: [deepseek, meta, openai, anthropic]",
+                &format!("companies: {}", plan.companies),
+            );
         format!(
-            "reviewer: team/pr-review-desk/reviewer\nadvisors: [security, database, contracts]\nmax_advisors: {}\ncompanies: {}\ntimeout_minutes: 5\nrules_skip: 'a^'\nno_text: '\\.png$'\nrules:\n  - {{advisor: security, reason: auth, path: 'auth'}}\n  - {{advisor: database, reason: db, path: '\\.sql$'}}\nlive:\n  server: srv\n  paseo: /bin/false\n  gh: {}\n  project: proj\n  folder: {}\n  repositories: [{}]\n  sessions_per_day: {}\n  at_once: 2\n  replaces: ''\n",
-            plan.max,
-            plan.companies,
+            "{settings}live:\n  server: srv\n  paseo: /bin/false\n  gh: {}\n  project: proj\n  folder: {}\n  repositories: [{}]\n  sessions_per_day: {}\n  at_once: 2\n  replaces: ''\n",
             gh.display(),
             folder.display(),
             repo,
@@ -1521,8 +1461,13 @@ advisors:
                 settings_yaml(plan, &gh, &dir.join("desk"), &repo),
             )
             .unwrap();
-            std::fs::write(config.join("packs/advisors.yml"), DEFAULT_ROLES).unwrap();
+            std::fs::write(config.join("packs/advisors.yml"), ROLES).unwrap();
             std::fs::write(config.join("orchestration/fleet.yml"), fleet_yaml(plan)).unwrap();
+            std::fs::write(
+                config.join("orchestration/orchestration.yml"),
+                ORCHESTRATION,
+            )
+            .unwrap();
             std::fs::write(config.join("host.yml"), host_yaml()).unwrap();
             Self {
                 _home: home,
@@ -1722,30 +1667,6 @@ advisors:
         (Timestamp::now() - 2.hours()).to_string()
     }
 
-    fn activate(state: &Path, yaml: &str) {
-        use kontor_fleet_activation::{
-            ACTIVATION_V1, FLEET_ACTIVATION_FILE, FLEET_HISTORY_DIR, FleetActivation,
-        };
-        let snapshot = kontor_fleet::FleetSnapshot::parse_policy(yaml).unwrap();
-        let hash = snapshot.hash().clone();
-        let history = state.join(FLEET_HISTORY_DIR);
-        std::fs::create_dir_all(&history).unwrap();
-        let path = history.join(format!("{hash}.yml"));
-        std::fs::write(&path, yaml).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let record = FleetActivation {
-            schema_version: ACTIVATION_V1,
-            source_bundle_hash: None,
-            policy_hash: hash,
-            policy_schema_version: 2,
-            core_team_revision_hash: None,
-            activated_at: "2026-12-26T00:00:00Z".to_owned(),
-        };
-        let record_path = state.join(FLEET_ACTIVATION_FILE);
-        std::fs::write(&record_path, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
-        std::fs::set_permissions(&record_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    }
-
     fn yellow_files() -> Vec<(&'static str, &'static [u8])> {
         vec![
             ("auth.rs", b"let x = 1;\n"),
@@ -1871,7 +1792,7 @@ advisors:
         let h = Harness::new(&PLAN);
         let chk_a = Model {
             company: "a".to_owned(),
-            provider: "claude".to_owned(),
+            provider: "claude-chk-a".to_owned(),
             model: "chk-a".to_owned(),
             effort: None,
         };
@@ -2483,10 +2404,62 @@ bindings:
     }
 
     #[tokio::test]
+    async fn claims_without_a_called_advisor_go_to_one_advisor() {
+        let h = Harness::new(&PLAN);
+        let roles = ROLES
+            .replace("    harms: [data]\n", "    harms: [data, broken_service]\n")
+            .replace(
+                "    harms: [user_error, broken_service]\n",
+                "    harms: [user_error]\n",
+            );
+        h.write("packs/advisors.yml", &roles);
+        let finding = |line: u32, problem: &str, failure: &str, harm: &str| {
+            format!(
+                r#"{{"file":"plain.rs","line":{line},"problem":"{problem}","failure":"{failure}","harm":"{harm}","normal_use":true}}"#
+            )
+        };
+        let broken = finding(2, "Worker stops", "queue halts", "broken_service");
+        let user_error = finding(1, "Wrong total", "user sees wrong total", "user_error");
+        // The report lists the worse claim last; the desk still picks its owner first.
+        let report = checker(&format!("{broken},{user_error}"), "");
+        h.says("chk-a", "REV A", Says::Report(report));
+        h.pr(1, &[("plain.rs", b"fn plain() {}\n")]);
+        let mut shift = h.shift();
+        h.round(&mut shift).await.unwrap();
+        let reviews = h.reviews();
+        assert!(
+            reviews.contains(&("REV API".to_owned(), "spec-b".to_owned())),
+            "{reviews:?}"
+        );
+        assert!(
+            !reviews.contains(&("REV DB".to_owned(), "spec-b".to_owned())),
+            "one report called several advisors: {reviews:?}"
+        );
+        let results = h.results();
+        let consultations = results.last().unwrap()["review"]["consultations"]
+            .as_array()
+            .unwrap();
+        assert_eq!(consultations.len(), 1, "{consultations:?}");
+        assert_eq!(consultations[0]["specialist"], "contracts");
+        assert_eq!(consultations[0]["questions"].as_array().unwrap().len(), 2);
+
+        // With a called advisor, the first called one gets every claim.
+        h.pr(2, &[("auth.rs", b"fn auth() {}\n")]);
+        h.round(&mut shift).await.unwrap();
+        let results = h.results();
+        let consultations = results.last().unwrap()["review"]["consultations"]
+            .as_array()
+            .unwrap();
+        assert_eq!(consultations.len(), 1, "{consultations:?}");
+        assert_eq!(consultations[0]["specialist"], "security");
+        assert_eq!(consultations[0]["questions"].as_array().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
     async fn a_new_speciality_is_added_in_the_settings_alone() {
         let h = Harness::new(&PLAN);
         // The contracts advisor keeps user_error and billing owns broken_service.
-        let roles = DEFAULT_ROLES.replace(
+        let roles = ROLES.replace(
             "    harms: [user_error, broken_service]",
             "    harms: [user_error]",
         ) + "  billing:\n    seat: REV BILL\n    settles: billing and invoices\n    harms: [broken_service]\n    personality: Exact.\n    looks_for: Your subject is billing.\n    skills: []\n";

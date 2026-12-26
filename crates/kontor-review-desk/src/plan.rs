@@ -5,8 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
-use kontor_fleet::FleetSnapshot;
-use kontor_fleet::host_routes::HostRoutes;
+use jiff::Timestamp;
+use kontor_fleet::host_routes::{HostRoutes, QualificationSet, RuntimeMatrix};
+use kontor_fleet::{FleetError, FleetSnapshot};
 
 use crate::probe;
 use crate::settings::{Model, Settings};
@@ -48,21 +49,75 @@ pub struct Plan {
     pub omitted: Vec<Omitted>,
 }
 
-/// Read the fleet policy of one folder: a draft, or the activated policy when
-/// `state_root` is given.
+/// The fleet policy and the route authority it was activated with.
+#[derive(Debug)]
+pub struct Policy {
+    /// The validated policy.
+    pub snapshot: FleetSnapshot,
+    /// The runtime pairs this project allows.
+    pub matrix: RuntimeMatrix,
+    /// The qualified routes, when the activation carries them.
+    pub qualifications: Option<QualificationSet>,
+}
+
+/// Read the fleet policy of one folder: a draft with its own runtime matrix and
+/// qualifications, or the activated policy bundle when `state_root` is given.
 ///
 /// # Errors
 /// Names the file or verification that failed.
-pub fn load_policy(folder: &Path, state_root: Option<&Path>) -> Result<FleetSnapshot, String> {
+pub fn load_policy(folder: &Path, state_root: Option<&Path>) -> Result<Policy, String> {
     match state_root {
-        Some(root) => kontor_fleet_activation::load(root)
-            .map(|activated| activated.policy)
-            .map_err(|error| format!("the active fleet policy could not be read: {error}")),
+        Some(root) => {
+            let activated = kontor_fleet_activation::load(root)
+                .map_err(|error| format!("the active fleet policy could not be read: {error}"))?;
+            let bundle = activated.bundle.as_ref().ok_or(
+                "the active fleet policy has no bundle for its route matrix and qualifications",
+            )?;
+            let matrix = kontor_fleet_activation::routes::read_matrix(root, &bundle.manifest)
+                .map_err(|error| {
+                    format!("the active fleet route matrix could not be read: {error}")
+                })?;
+            let qualifications = kontor_fleet_activation::routes::read_qualifications(
+                root,
+                &bundle.manifest,
+                &activated.policy,
+                &activated.record,
+            )
+            .map_err(|error| {
+                format!("the active fleet route qualifications could not be read: {error}")
+            })?;
+            Ok(Policy {
+                snapshot: activated.policy,
+                matrix,
+                qualifications,
+            })
+        }
         None => {
             let text = fs::read_to_string(folder.join("orchestration/fleet.yml"))
                 .map_err(|error| format!("orchestration/fleet.yml: {error}"))?;
-            FleetSnapshot::parse_policy(&text)
-                .map_err(|error| format!("orchestration/fleet.yml: {error}"))
+            let snapshot = FleetSnapshot::parse_policy(&text)
+                .map_err(|error| format!("orchestration/fleet.yml: {error}"))?;
+            let text = fs::read_to_string(folder.join("orchestration/orchestration.yml"))
+                .map_err(|error| format!("orchestration/orchestration.yml: {error}"))?;
+            let matrix = RuntimeMatrix::parse(&text)
+                .map_err(|error| format!("orchestration/orchestration.yml: {error}"))?;
+            let qualification_file = folder.join("orchestration/route-qualifications.yml");
+            let qualifications = if qualification_file.exists() {
+                let text = fs::read_to_string(&qualification_file)
+                    .map_err(|error| format!("orchestration/route-qualifications.yml: {error}"))?;
+                Some(
+                    QualificationSet::parse(&text, &snapshot).map_err(|error| {
+                        format!("orchestration/route-qualifications.yml: {error}")
+                    })?,
+                )
+            } else {
+                None
+            };
+            Ok(Policy {
+                snapshot,
+                matrix,
+                qualifications,
+            })
         }
     }
 }
@@ -79,7 +134,7 @@ pub fn load_host(folder: &Path) -> Result<HostRoutes, String> {
 
 /// Build one round's model lists from the fleet policy and host routes.
 #[must_use]
-pub fn models(settings: &Settings, policy: &FleetSnapshot, host: &HostRoutes) -> Plan {
+pub fn models(settings: &Settings, policy: &Policy, host: &HostRoutes, now: Timestamp) -> Plan {
     let mut plan = Plan::default();
     plan.models.reviewer = list(
         "reviewer",
@@ -87,6 +142,7 @@ pub fn models(settings: &Settings, policy: &FleetSnapshot, host: &HostRoutes) ->
         settings,
         policy,
         host,
+        now,
         &mut plan.omitted,
     );
     for advisor in &settings.advisors {
@@ -97,6 +153,7 @@ pub fn models(settings: &Settings, policy: &FleetSnapshot, host: &HostRoutes) ->
             settings,
             policy,
             host,
+            now,
             &mut plan.omitted,
         );
         plan.models.advisors.insert(advisor.clone(), models);
@@ -104,57 +161,103 @@ pub fn models(settings: &Settings, policy: &FleetSnapshot, host: &HostRoutes) ->
     plan
 }
 
+fn allowed(settings: &Settings, company: &str) -> bool {
+    settings.companies.iter().any(|allowed| allowed == company)
+}
+
+fn service_of(model: &str) -> Option<&str> {
+    model.split_once('/').map(|(service, _)| service)
+}
+
+fn check_companies(settings: &Settings, company: &str, model: &str) -> Result<(), String> {
+    if !allowed(settings, company) {
+        return Err(format!("company `{company}` is not in companies"));
+    }
+    if let Some(service) = service_of(model)
+        && !allowed(settings, service)
+    {
+        return Err(format!("service `{service}` is not in companies"));
+    }
+    Ok(())
+}
+
+fn omit(omitted: &mut Vec<Omitted>, role: &str, route: &str, reason: String) {
+    omitted.push(Omitted {
+        role: role.to_owned(),
+        route: route.to_owned(),
+        reason,
+    });
+}
+
 fn list(
     role: &str,
     key: &str,
     settings: &Settings,
-    policy: &FleetSnapshot,
+    policy: &Policy,
     host: &HostRoutes,
+    now: Timestamp,
     omitted: &mut Vec<Omitted>,
 ) -> Vec<Model> {
-    let Some(resolution) = policy.resolve(key) else {
-        omitted.push(Omitted {
-            role: role.to_owned(),
-            route: key.to_owned(),
-            reason: "the fleet binds no chain to this role".to_owned(),
-        });
+    let Some(resolution) = policy.snapshot.resolve(key) else {
+        omit(
+            omitted,
+            role,
+            key,
+            "the fleet binds no chain to this role".to_owned(),
+        );
         return Vec::new();
     };
     let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
     let mut models = Vec::new();
     for route in resolution.routes {
-        let company = route.vendor;
-        let account = route.rung.provider.0;
-        let model = route.rung.model.0;
-        let route_name = format!("{company}/{model} on {account}");
-        if !settings.companies.iter().any(|allowed| allowed == &company) {
-            omitted.push(Omitted {
-                role: role.to_owned(),
-                route: route_name,
-                reason: format!("company `{company}` is not in companies"),
-            });
+        let company = route.vendor.clone();
+        let account = &route.rung.provider.0;
+        let canonical_model = &route.rung.model.0;
+        let route_name = format!("{company}/{canonical_model} on {account}");
+        if let Err(reason) = check_companies(settings, &company, canonical_model) {
+            omit(omitted, role, &route_name, reason);
             continue;
         }
-        let Some(provider) = host.provider_of(&account) else {
-            omitted.push(Omitted {
-                role: role.to_owned(),
-                route: route_name,
-                reason: format!("account `{account}` is not on this computer"),
-            });
-            continue;
+        let resolved = match host.resolve(
+            &policy.snapshot,
+            &route.rung,
+            &policy.matrix,
+            policy.qualifications.as_ref(),
+            now,
+        ) {
+            Ok(resolved) => resolved,
+            Err(FleetError::Invalid { rule }) => {
+                omit(omitted, role, &route_name, rule.to_owned());
+                continue;
+            }
+            Err(error) => {
+                omit(omitted, role, &route_name, error.to_string());
+                continue;
+            }
         };
-        if !kontor_runtime_paseo::review_containment_supported(provider) {
-            omitted.push(Omitted {
-                role: role.to_owned(),
-                route: route_name,
-                reason: format!("provider `{provider}` cannot be limited to reading"),
-            });
+        let company = resolved.canonical_vendor.clone();
+        if let Err(reason) = check_companies(settings, &company, &resolved.route_model_id) {
+            omit(omitted, role, &route_name, reason);
             continue;
         }
-        if seen.insert((provider.to_owned(), model.clone())) {
+        if !kontor_runtime_paseo::review_containment_supported(&resolved.route_provider) {
+            omit(
+                omitted,
+                role,
+                &route_name,
+                format!(
+                    "provider `{}` cannot be limited to reading",
+                    resolved.route_provider
+                ),
+            );
+            continue;
+        }
+        let provider = resolved.native_alias.clone();
+        let model = resolved.route_model_id.clone();
+        if seen.insert((provider.clone(), model.clone())) {
             models.push(Model {
-                company: company.clone(),
-                provider: provider.to_owned(),
+                company,
+                provider,
                 model,
                 effort: route.rung.effort.map(|effort| effort.as_str().to_owned()),
             });
@@ -209,18 +312,8 @@ pub fn paired_reviewers(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
-
-    const SETTINGS: &str = r"
-reviewer: team/pr-review-desk/reviewer
-advisors: [security, database, contracts]
-max_advisors: 3
-companies: [deepseek, meta, openai, anthropic]
-timeout_minutes: 5
-rules_skip: '\.md$'
-no_text: '\.png$'
-rules: []
-";
+    use crate::settings::Settings;
+    use crate::test_support::{ORCHESTRATION, SETTINGS, activate, activate_routes};
 
     const FLEET: &str = r"
 schema_version: 2
@@ -232,8 +325,9 @@ domains:
 models:
   flash: {domain: deepseek, id: deepseek/flash, vendor: deepseek, efforts: [max]}
   ember: {domain: meta, id: meta/ember, vendor: meta}
-  code: {domain: codex, id: codex/gpt, vendor: openai}
-  son: {domain: claude, id: claude/son, vendor: anthropic}
+  code: {domain: codex, id: openai/gpt, vendor: openai}
+  son: {domain: claude, id: anthropic/son, vendor: anthropic}
+  gated: {domain: deepseek, id: gateway/flash, vendor: deepseek}
 chains:
   reviewer:
     - [flash@max]
@@ -250,6 +344,8 @@ chains:
   contracts:
     - [flash@max]
     - [ember]
+  gateway:
+    - [gated]
 bindings:
   team/pr-review-desk/reviewer: reviewer
   advisor/security: security
@@ -262,40 +358,55 @@ schema_version: 1
 provider_accounts:
   opencode-deepseek:
     provider: opencode
-    harness: paseo
-    native_alias: example-a
+    harness: opencode
+    native_alias: opencode-primary
     credential: env:EXAMPLE_A
-    serves: {}
+    serves:
+      flash: deepseek/flash
+      gated: gateway/flash
   opencode-deepseek2:
     provider: opencode
-    harness: paseo
-    native_alias: example-a2
+    harness: opencode
+    native_alias: opencode-primary
     credential: env:EXAMPLE_A2
-    serves: {}
+    serves:
+      flash: deepseek/flash
+      gated: gateway/flash
+  opencode-missing:
+    provider: opencode
+    harness: opencode
+    native_alias: opencode-missing
+    credential: env:EXAMPLE_M
+    serves:
+      flash: deepseek/flash
   opencode-meta:
     provider: opencode
-    harness: paseo
-    native_alias: example-b
+    harness: opencode
+    native_alias: opencode-secondary
     credential: env:EXAMPLE_B
-    serves: {}
+    serves:
+      ember: meta/ember
   codex-x:
     provider: codex
     harness: paseo
-    native_alias: example-c
+    native_alias: codex-main
     credential: env:EXAMPLE_C
-    serves: {}
+    serves:
+      code: openai/gpt
   claude-x:
     provider: claude
     harness: paseo
-    native_alias: example-d
+    native_alias: claude-main
     credential: env:EXAMPLE_D
-    serves: {}
+    serves:
+      son: anthropic/son
   claude-disabled:
     provider: claude
     harness: paseo
-    native_alias: example-e
+    native_alias: claude-disabled
     credential: env:EXAMPLE_E
-    serves: {}
+    serves:
+      son: anthropic/son
 routes:
   deepseek: [opencode-deepseek, opencode-deepseek2]
   meta: [opencode-meta]
@@ -312,139 +423,323 @@ routes:
         }
     }
 
+    fn policy(yaml: &str) -> Policy {
+        let snapshot = FleetSnapshot::parse_policy(yaml).unwrap();
+        Policy {
+            snapshot,
+            matrix: RuntimeMatrix::parse(ORCHESTRATION).unwrap(),
+            qualifications: None,
+        }
+    }
+
+    fn plan_with(settings: &str, yaml: &str, host: &str) -> Plan {
+        let settings = Settings::parse(settings).unwrap();
+        let policy = policy(yaml);
+        let host = HostRoutes::parse(host).unwrap();
+        models(&settings, &policy, &host, Timestamp::now())
+    }
+
     fn plan() -> Plan {
-        let settings = Settings::parse(SETTINGS).unwrap();
-        let policy = FleetSnapshot::parse_policy(FLEET).unwrap();
-        let host = HostRoutes::parse(HOST).unwrap();
-        models(&settings, &policy, &host)
+        plan_with(SETTINGS, FLEET, HOST)
+    }
+
+    fn described(list: &[Model]) -> Vec<(&str, &str, &str, Option<&str>)> {
+        list.iter()
+            .map(|model| {
+                (
+                    model.company.as_str(),
+                    model.provider.as_str(),
+                    model.model.as_str(),
+                    model.effort.as_deref(),
+                )
+            })
+            .collect()
     }
 
     #[test]
-    fn models_follow_the_fleet_chains_in_order() {
+    fn models_follow_the_fleet_chains_with_native_alias_and_model_id() {
         let plan = plan();
-        let names = |list: &[Model]| {
-            list.iter()
-                .map(|model| {
-                    (
-                        model.company.clone(),
-                        model.provider.clone(),
-                        model.model.clone(),
-                        model.effort.clone(),
-                    )
-                })
-                .collect::<Vec<_>>()
-        };
         assert_eq!(
-            names(&plan.models.reviewer),
+            described(&plan.models.reviewer),
             [
                 (
-                    "deepseek".to_owned(),
-                    "opencode".to_owned(),
-                    "deepseek/flash".to_owned(),
-                    Some("max".to_owned())
+                    "deepseek",
+                    "opencode-primary",
+                    "deepseek/flash",
+                    Some("max")
                 ),
+                ("meta", "opencode-secondary", "meta/ember", None),
+                ("anthropic", "claude-main", "anthropic/son", None),
+            ]
+        );
+        assert_eq!(
+            described(&plan.models.advisors["security"]),
+            [
+                ("meta", "opencode-secondary", "meta/ember", None),
+                ("anthropic", "claude-main", "anthropic/son", None),
                 (
-                    "meta".to_owned(),
-                    "opencode".to_owned(),
-                    "meta/ember".to_owned(),
-                    None
-                ),
-                (
-                    "anthropic".to_owned(),
-                    "claude".to_owned(),
-                    "claude/son".to_owned(),
-                    None
+                    "deepseek",
+                    "opencode-primary",
+                    "deepseek/flash",
+                    Some("max")
                 ),
             ]
         );
         assert_eq!(
-            names(&plan.models.advisors["security"]),
+            described(&plan.models.advisors["database"]),
             [
+                ("anthropic", "claude-main", "anthropic/son", None),
                 (
-                    "meta".to_owned(),
-                    "opencode".to_owned(),
-                    "meta/ember".to_owned(),
-                    None
-                ),
-                (
-                    "anthropic".to_owned(),
-                    "claude".to_owned(),
-                    "claude/son".to_owned(),
-                    None
-                ),
-                (
-                    "deepseek".to_owned(),
-                    "opencode".to_owned(),
-                    "deepseek/flash".to_owned(),
-                    Some("max".to_owned())
+                    "deepseek",
+                    "opencode-primary",
+                    "deepseek/flash",
+                    Some("max")
                 ),
             ]
         );
-        assert_eq!(
-            names(&plan.models.advisors["database"]),
-            [
-                (
-                    "anthropic".to_owned(),
-                    "claude".to_owned(),
-                    "claude/son".to_owned(),
-                    None
-                ),
-                (
-                    "deepseek".to_owned(),
-                    "opencode".to_owned(),
-                    "deepseek/flash".to_owned(),
-                    Some("max".to_owned())
-                ),
-            ]
-        );
-        // A missing host account, an unsupported provider and a disabled
-        // account are all left out and named with the role and route.
         let omitted: Vec<String> = plan.omitted.iter().map(Omitted::line).collect();
         assert!(
             omitted.iter().any(|line| line.contains("reviewer")
                 && line.contains("opencode-missing")
-                && line.contains("not on this computer")),
+                && line.contains("host_route_slot_unavailable")),
             "{omitted:?}"
         );
         assert!(
             omitted.iter().any(|line| line.contains("reviewer")
-                && line.contains("openai/codex/gpt")
+                && line.contains("openai/openai/gpt")
                 && line.contains("cannot be limited to reading")),
             "{omitted:?}"
         );
         assert!(
             omitted.iter().any(|line| line.contains("reviewer")
                 && line.contains("claude-disabled")
-                && line.contains("not on this computer")),
+                && line.contains("host_route_slot_unavailable")),
             "{omitted:?}"
         );
-        assert!(!opencode_supported_false());
+        assert!(kontor_runtime_paseo::review_containment_supported(
+            "opencode"
+        ));
+        assert!(kontor_runtime_paseo::review_containment_supported("claude"));
+        assert!(!kontor_runtime_paseo::review_containment_supported("codex"));
     }
 
-    fn opencode_supported_false() -> bool {
-        // Guard the provider helper so a second list cannot drift from review_containment.
-        !kontor_runtime_paseo::review_containment_supported("opencode")
-            || !kontor_runtime_paseo::review_containment_supported("claude")
-            || kontor_runtime_paseo::review_containment_supported("codex")
+    #[test]
+    fn runtime_matrix_comes_from_the_active_bundle_or_the_draft_file() {
+        let folder = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(folder.path().join("orchestration")).unwrap();
+        std::fs::write(folder.path().join("orchestration/fleet.yml"), FLEET).unwrap();
+        std::fs::write(
+            folder.path().join("orchestration/orchestration.yml"),
+            ORCHESTRATION,
+        )
+        .unwrap();
+        let claude_only = "schema_version: 1\nproject:\n  runtime:\n    matrix:\n      - {harness: paseo, provider: claude}\n";
+        activate_routes(state.path(), FLEET, claude_only, None);
+        let settings = Settings::parse(SETTINGS).unwrap();
+        let host = HostRoutes::parse(HOST).unwrap();
+        let active = load_policy(folder.path(), Some(state.path())).unwrap();
+        let active_plan = models(&settings, &active, &host, Timestamp::now());
+        assert!(
+            active_plan.omitted.iter().any(|omitted| {
+                omitted.role == "reviewer"
+                    && omitted.route.contains("deepseek/flash")
+                    && omitted.reason == "runtime_pair_not_allowed"
+            }),
+            "{:?}",
+            active_plan.omitted
+        );
+        assert!(
+            active_plan
+                .models
+                .reviewer
+                .iter()
+                .all(|model| model.provider == "claude-main"),
+            "{:?}",
+            active_plan.models.reviewer
+        );
+
+        let draft = load_policy(folder.path(), None).unwrap();
+        let draft_plan = models(&settings, &draft, &host, Timestamp::now());
+        assert!(
+            draft_plan
+                .models
+                .reviewer
+                .iter()
+                .any(|model| model.provider == "opencode-primary"),
+            "{:?}",
+            draft_plan.models.reviewer
+        );
+    }
+
+    #[test]
+    fn a_host_refusal_names_its_rule_and_a_missing_serve_is_not_started() {
+        let host = HOST.replace("      son: anthropic/son\n", "");
+        let plan = plan_with(SETTINGS, FLEET, &host);
+        assert!(
+            plan.omitted.iter().any(|omitted| {
+                omitted.role == "reviewer"
+                    && omitted.route.contains("anthropic/son")
+                    && omitted.reason == "route_not_served"
+            }),
+            "{:?}",
+            plan.omitted
+        );
+        assert!(
+            plan.models
+                .reviewer
+                .iter()
+                .all(|model| model.model != "anthropic/son")
+        );
+        let matrix = "schema_version: 1\nproject:\n  runtime:\n    matrix:\n      - {harness: paseo, provider: claude}\n";
+        let host = HostRoutes::parse(HOST).unwrap();
+        let snapshot = FleetSnapshot::parse_policy(FLEET).unwrap();
+        let policy = Policy {
+            snapshot,
+            matrix: RuntimeMatrix::parse(matrix).unwrap(),
+            qualifications: None,
+        };
+        let settings = Settings::parse(SETTINGS).unwrap();
+        let plan = models(&settings, &policy, &host, Timestamp::now());
+        assert!(
+            plan.omitted.iter().any(|omitted| {
+                omitted.role == "reviewer"
+                    && omitted.route.contains("deepseek/flash")
+                    && omitted.reason == "runtime_pair_not_allowed"
+            }),
+            "{:?}",
+            plan.omitted
+        );
+        assert!(
+            plan.models
+                .reviewer
+                .iter()
+                .all(|model| model.company != "deepseek")
+        );
+    }
+
+    #[test]
+    fn host_effort_and_qualification_checks_are_used() {
+        let host = HOST
+            .replace(
+                "  opencode-deepseek:\n    provider: opencode\n    harness: opencode\n    native_alias: opencode-primary\n    credential: env:EXAMPLE_A\n    serves:",
+                "  opencode-deepseek:\n    provider: opencode\n    harness: opencode\n    native_alias: opencode-primary\n    credential: env:EXAMPLE_A\n    efforts: [high]\n    serves:",
+            )
+            .replace(
+                "  opencode-deepseek2:\n    provider: opencode\n    harness: opencode\n    native_alias: opencode-primary\n    credential: env:EXAMPLE_A2\n    serves:",
+                "  opencode-deepseek2:\n    provider: opencode\n    harness: opencode\n    native_alias: opencode-primary\n    credential: env:EXAMPLE_A2\n    efforts: [high]\n    serves:",
+            );
+        let plan = plan_with(SETTINGS, FLEET, &host);
+        assert!(
+            plan.omitted.iter().any(|omitted| {
+                omitted.role == "reviewer"
+                    && omitted.route.contains("deepseek/flash")
+                    && omitted.reason == "route_effort_unsupported"
+            }),
+            "{:?}",
+            plan.omitted
+        );
+
+        let folder = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let qualified = HOST.replace(
+            "      flash: deepseek/flash\n      gated: gateway/flash\n",
+            "      flash: deepseek-flash-qualified\n      gated: gateway/flash\n",
+        );
+        let qualified = qualified.replace(
+            "    native_alias: opencode-primary\n    credential: env:EXAMPLE_A\n    serves:",
+            "    native_alias: opencode-primary\n    credential: env:EXAMPLE_A\n    qualification: 'opencode@1'\n    serves:",
+        );
+        let qualified = qualified.replace(
+            "  deepseek: [opencode-deepseek, opencode-deepseek2]",
+            "  deepseek: [opencode-deepseek]",
+        );
+        let hash = kontor_core::id::ContentHash::of(
+            b"route=opencode\nharness=opencode\nmodel=flash\ncanonical_model_id=deepseek/flash\ncanonical_vendor=deepseek\nroute_model_id=deepseek-flash-qualified\nefforts=max\nrevision=1",
+        );
+        let qualification = format!(
+            "schema_version: 1\nrecords:\n  - route: opencode\n    harness: opencode\n    model: flash\n    canonical_model_id: deepseek/flash\n    canonical_vendor: deepseek\n    route_model_id: deepseek-flash-qualified\n    efforts: [max]\n    revision: '1'\n    record_hash: '{hash}'\n"
+        );
+        let fleet = FLEET;
+        std::fs::create_dir_all(folder.path().join("orchestration")).unwrap();
+        std::fs::write(folder.path().join("orchestration/fleet.yml"), fleet).unwrap();
+        std::fs::write(
+            folder.path().join("orchestration/orchestration.yml"),
+            ORCHESTRATION,
+        )
+        .unwrap();
+        std::fs::write(
+            folder.path().join("orchestration/route-qualifications.yml"),
+            &qualification,
+        )
+        .unwrap();
+        let host_routes = HostRoutes::parse(&qualified).unwrap();
+        let settings = Settings::parse(SETTINGS).unwrap();
+        let draft = load_policy(folder.path(), None).unwrap();
+        let plan = models(&settings, &draft, &host_routes, Timestamp::now());
+        assert!(
+            plan.omitted.iter().any(|omitted| {
+                omitted.role == "reviewer" && omitted.reason == "route_qualification_unproven"
+            }),
+            "{:?}",
+            plan.omitted
+        );
+        activate_routes(state.path(), fleet, ORCHESTRATION, Some(&qualification));
+        let active = load_policy(folder.path(), Some(state.path())).unwrap();
+        let plan = models(&settings, &active, &host_routes, Timestamp::now());
+        assert_eq!(
+            described(&plan.models.reviewer)[0],
+            (
+                "deepseek",
+                "opencode-primary",
+                "deepseek-flash-qualified",
+                Some("max")
+            )
+        );
+    }
+
+    #[test]
+    fn a_gateway_service_must_also_be_allowed() {
+        let fleet = FLEET.replace(
+            "  advisor/security: security",
+            "  advisor/security: gateway",
+        );
+        let maker_only = plan_with(SETTINGS, &fleet, HOST);
+        assert!(maker_only.models.advisors["security"].is_empty());
+        assert!(
+            maker_only.omitted.iter().any(|omitted| {
+                omitted.role == "advisor security"
+                    && omitted.route.contains("gateway/flash")
+                    && omitted
+                        .reason
+                        .contains("service `gateway` is not in companies")
+            }),
+            "{:?}",
+            maker_only.omitted
+        );
+        let both_settings = SETTINGS.replace(
+            "companies: [deepseek, meta, openai, anthropic]",
+            "companies: [deepseek, meta, openai, anthropic, gateway]",
+        );
+        let both = plan_with(&both_settings, &fleet, HOST);
+        assert_eq!(
+            described(&both.models.advisors["security"]),
+            [("deepseek", "opencode-primary", "gateway/flash", None)]
+        );
     }
 
     #[test]
     fn companies_are_checked_before_any_route_is_used() {
-        let settings = Settings::parse(&SETTINGS.replace(
+        let settings = SETTINGS.replace(
             "companies: [deepseek, meta, openai, anthropic]",
             "companies: [deepseek]",
-        ))
-        .unwrap();
-        let plan = models(
-            &settings,
-            &FleetSnapshot::parse_policy(FLEET).unwrap(),
-            &HostRoutes::parse(HOST).unwrap(),
         );
+        let plan = plan_with(&settings, FLEET, HOST);
         assert_eq!(
             plan.models.reviewer,
             [Model {
                 company: "deepseek".to_owned(),
-                provider: "opencode".to_owned(),
+                provider: "opencode-primary".to_owned(),
                 model: "deepseek/flash".to_owned(),
                 effort: Some("max".to_owned()),
             }]
@@ -454,7 +749,7 @@ routes:
                 plan.models.advisors[advisor],
                 [Model {
                     company: "deepseek".to_owned(),
-                    provider: "opencode".to_owned(),
+                    provider: "opencode-primary".to_owned(),
                     model: "deepseek/flash".to_owned(),
                     effort: Some("max".to_owned()),
                 }]
@@ -470,22 +765,28 @@ routes:
 
     #[test]
     fn missing_bindings_and_unbound_roles_are_named() {
-        let policy =
-            FleetSnapshot::parse_policy(&FLEET.replace("  advisor/database: database\n", ""))
-                .unwrap();
+        let policy_yaml = FLEET.replace("  advisor/database: database\n", "");
         let settings = Settings::parse(SETTINGS).unwrap();
-        let plan = models(&settings, &policy, &HostRoutes::parse(HOST).unwrap());
+        let parsed = policy(&policy_yaml);
+        let plan = models(
+            &settings,
+            &parsed,
+            &HostRoutes::parse(HOST).unwrap(),
+            Timestamp::now(),
+        );
         assert!(plan.models.advisors["database"].is_empty());
         assert!(plan.omitted.iter().any(|omitted| {
             omitted.role == "advisor database"
                 && omitted.reason.contains("binds no chain")
                 && omitted.route == "advisor/database"
         }));
-        let no_reviewer = FleetSnapshot::parse_policy(
-            &FLEET.replace("  team/pr-review-desk/reviewer: reviewer\n", ""),
-        )
-        .unwrap();
-        let plan = models(&settings, &no_reviewer, &HostRoutes::parse(HOST).unwrap());
+        let no_reviewer = policy(&FLEET.replace("  team/pr-review-desk/reviewer: reviewer\n", ""));
+        let plan = models(
+            &settings,
+            &no_reviewer,
+            &HostRoutes::parse(HOST).unwrap(),
+            Timestamp::now(),
+        );
         assert!(plan.models.reviewer.is_empty());
         assert!(plan.omitted.iter().any(|omitted| {
             omitted.role == "reviewer"
@@ -501,13 +802,12 @@ routes:
         let all = paired_reviewers(&settings, &plan.models.reviewer, &plan.models.advisors);
         assert_eq!(
             all.iter().map(|m| m.model.as_str()).collect::<Vec<_>>(),
-            ["deepseek/flash", "meta/ember", "claude/son"]
+            ["deepseek/flash", "meta/ember", "anthropic/son"]
         );
-        // If database only has the same company as the reviewer, that reviewer is dropped.
         let mut advisors = plan.models.advisors.clone();
         advisors.insert(
             "database".to_owned(),
-            vec![model("deepseek", "opencode", "deepseek/flash")],
+            vec![model("deepseek", "opencode-primary", "deepseek/flash")],
         );
         let paired = paired_reviewers(&settings, &plan.models.reviewer, &advisors);
         assert!(
@@ -515,13 +815,12 @@ routes:
             "{paired:?}"
         );
         assert_eq!(paired.len(), 2);
-        // Resting the only foreign advisor for a reviewer breaks its pair.
-        let resting = [model("anthropic", "claude", "claude/son")];
+        let resting = [model("anthropic", "claude-main", "anthropic/son")];
         assert!(pair_left(&settings, &plan.models, &resting));
         let resting = [
-            model("anthropic", "claude", "claude/son"),
-            model("deepseek", "opencode", "deepseek/flash"),
-            model("meta", "opencode", "meta/ember"),
+            model("anthropic", "claude-main", "anthropic/son"),
+            model("deepseek", "opencode-primary", "deepseek/flash"),
+            model("meta", "opencode-secondary", "meta/ember"),
         ];
         assert!(!pair_left(&settings, &plan.models, &resting));
     }
@@ -532,9 +831,15 @@ routes:
         let state = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(folder.path().join("orchestration")).unwrap();
         std::fs::write(folder.path().join("orchestration/fleet.yml"), FLEET).unwrap();
+        std::fs::write(
+            folder.path().join("orchestration/orchestration.yml"),
+            ORCHESTRATION,
+        )
+        .unwrap();
         let draft = load_policy(folder.path(), None).unwrap();
         assert_eq!(
             draft
+                .snapshot
                 .resolve("team/pr-review-desk/reviewer")
                 .unwrap()
                 .routes
@@ -550,15 +855,30 @@ routes:
         let active = load_policy(folder.path(), Some(state.path())).unwrap();
         assert_eq!(
             active
+                .snapshot
                 .resolve("team/pr-review-desk/reviewer")
                 .unwrap()
                 .routes
                 .iter()
                 .map(|route| route.rung.model.0.as_str())
                 .collect::<Vec<_>>(),
-            ["claude/son", "claude/son", "meta/ember"]
+            ["anthropic/son", "anthropic/son", "meta/ember"]
         );
-        // A changed active policy is read again without touching the draft.
+        // Active matrix authority is not the draft file.
+        std::fs::write(
+            folder.path().join("orchestration/orchestration.yml"),
+            "not: [valid",
+        )
+        .unwrap();
+        assert!(load_policy(folder.path(), Some(state.path())).is_ok());
+        let error = load_policy(folder.path(), None).unwrap_err();
+        assert!(error.contains("orchestration.yml"), "{error}");
+        std::fs::write(
+            folder.path().join("orchestration/orchestration.yml"),
+            ORCHESTRATION,
+        )
+        .unwrap();
+
         let next_yaml = active_yaml.replace(
             "  reviewer:\n    - [son]\n    - [ember]",
             "  reviewer:\n    - [flash@max]",
@@ -566,7 +886,8 @@ routes:
         activate(state.path(), &next_yaml);
         let next = load_policy(folder.path(), Some(state.path())).unwrap();
         assert_eq!(
-            next.resolve("team/pr-review-desk/reviewer")
+            next.snapshot
+                .resolve("team/pr-review-desk/reviewer")
                 .unwrap()
                 .routes
                 .iter()
@@ -588,34 +909,37 @@ routes:
         // Host routes are read from the folder and refuse a missing file.
         std::fs::write(folder.path().join("host.yml"), HOST).unwrap();
         let host = load_host(folder.path()).unwrap();
-        assert_eq!(host.provider_of("claude-x"), Some("claude"));
-        assert_eq!(host.provider_of("claude-disabled"), None);
-        assert_eq!(host.provider_of("missing"), None);
+        let parsed = HostRoutes::parse(HOST).unwrap();
+        assert_eq!(
+            host.resolve(
+                &FleetSnapshot::parse_policy(FLEET).unwrap(),
+                &kontor_core::spec::ModelRung {
+                    provider: kontor_core::spec::ProviderRef("claude-x".to_owned()),
+                    model: kontor_core::spec::ModelRef("anthropic/son".to_owned()),
+                    effort: None,
+                },
+                &RuntimeMatrix::parse(ORCHESTRATION).unwrap(),
+                None,
+                Timestamp::now(),
+            )
+            .unwrap()
+            .native_alias,
+            parsed
+                .resolve(
+                    &FleetSnapshot::parse_policy(FLEET).unwrap(),
+                    &kontor_core::spec::ModelRung {
+                        provider: kontor_core::spec::ProviderRef("claude-x".to_owned()),
+                        model: kontor_core::spec::ModelRef("anthropic/son".to_owned()),
+                        effort: None,
+                    },
+                    &RuntimeMatrix::parse(ORCHESTRATION).unwrap(),
+                    None,
+                    Timestamp::now(),
+                )
+                .unwrap()
+                .native_alias
+        );
         std::fs::remove_file(folder.path().join("host.yml")).unwrap();
         assert!(load_host(folder.path()).unwrap_err().contains("host.yml"));
-    }
-
-    fn activate(state: &Path, yaml: &str) {
-        use kontor_fleet_activation::{
-            ACTIVATION_V1, FLEET_ACTIVATION_FILE, FLEET_HISTORY_DIR, FleetActivation,
-        };
-        let snapshot = FleetSnapshot::parse_policy(yaml).unwrap();
-        let hash = snapshot.hash().clone();
-        let history = state.join(FLEET_HISTORY_DIR);
-        std::fs::create_dir_all(&history).unwrap();
-        let path = history.join(format!("{hash}.yml"));
-        std::fs::write(&path, yaml).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let record = FleetActivation {
-            schema_version: ACTIVATION_V1,
-            source_bundle_hash: None,
-            policy_hash: hash,
-            policy_schema_version: 2,
-            core_team_revision_hash: None,
-            activated_at: "2026-12-26T00:00:00Z".to_owned(),
-        };
-        let record_path = state.join(FLEET_ACTIVATION_FILE);
-        std::fs::write(&record_path, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
-        std::fs::set_permissions(&record_path, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
 }

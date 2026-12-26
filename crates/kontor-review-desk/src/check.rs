@@ -123,24 +123,20 @@ pub async fn check(
         &settings.advisors,
     );
     let claims = report.claims(&config.rules);
-    let called_anyway = !called.is_empty();
-    if !called_anyway {
-        for claim in &claims {
-            if !called.contains(&claim.ask) {
-                called.push(claim.ask.clone());
-            }
-        }
+    let confirms = called
+        .first()
+        .cloned()
+        .or_else(|| claims.first().map(|claim| claim.ask.clone()));
+    if let Some(who) = &confirms
+        && !called.contains(who)
+    {
+        called.push(who.clone());
     }
-    let confirms = called_anyway.then(|| called[0].clone());
     let unreadable = unreadable.as_slice();
     let answers = join_all(called.into_iter().map(|who| {
         let mut questions = report::questions_for(&who, &report.questions);
-        if called_anyway {
-            if confirms.as_deref() == Some(who.as_str()) {
-                questions.extend(claims.iter().cloned());
-            }
-        } else {
-            questions.extend(claims.iter().filter(|claim| claim.ask == who).cloned());
+        if confirms.as_deref() == Some(who.as_str()) {
+            questions.extend(claims.iter().cloned());
         }
         let models: Vec<Model> = models
             .advisors
@@ -215,62 +211,16 @@ pub async fn check(
 /// Replace each marked place in the fixed text once. Inserted text is never
 /// scanned again, so a role text that contains `{asked}` stays as written.
 fn render(template: &str, values: &[(&str, String)]) -> String {
-    const ROLE_MARKERS: [&str; 3] = ["{personality}", "{subject}", "{skills}"];
-    let mut out = String::new();
-    let mut prev_blank = false;
-    for raw in template.split_inclusive('\n') {
-        let (line, newline) = raw
-            .strip_suffix('\n')
-            .map_or((raw, ""), |line| (line, "\n"));
-        let trimmed = line.trim();
-        if ROLE_MARKERS.contains(&trimmed) {
-            if let Some((_, value)) = values.iter().find(|(token, _)| *token == trimmed) {
-                let value = value.trim();
-                if !value.is_empty() {
-                    if !out.is_empty() && !out.ends_with("\n\n") {
-                        out.push('\n');
-                    }
-                    out.push_str(value);
-                    out.push('\n');
-                    prev_blank = false;
-                }
-            }
-            continue;
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    for (mark, value) in values {
+        if let Some((before, after)) = rest.split_once(mark) {
+            out.push_str(before);
+            out.push_str(value.trim());
+            rest = after;
         }
-        if trimmed.is_empty() {
-            if prev_blank {
-                continue;
-            }
-            out.push('\n');
-            prev_blank = true;
-            continue;
-        }
-        let mut rest = line;
-        while let Some(start) = rest.find('{') {
-            let token = rest[start..]
-                .find('}')
-                .map(|end| &rest[start..=start + end]);
-            let found = token.and_then(|token| {
-                values
-                    .iter()
-                    .find(|(candidate, _)| *candidate == token)
-                    .map(|(_, value)| (token, value))
-            });
-            if let Some((token, value)) = found {
-                out.push_str(&rest[..start]);
-                out.push_str(value);
-                rest = &rest[start + token.len()..];
-            } else {
-                out.push_str(&rest[..start + 1]);
-                rest = &rest[start + 1..];
-            }
-        }
-        out.push_str(rest);
-        if !newline.is_empty() {
-            out.push('\n');
-        }
-        prev_blank = false;
     }
+    out.push_str(rest);
     out
 }
 
@@ -368,49 +318,7 @@ mod tests {
     use super::*;
     use crate::report::Harm;
 
-    const SETTINGS: &str = r"
-reviewer: team/pr-review-desk/reviewer
-advisors: [security, database, contracts]
-max_advisors: 3
-companies: [a]
-timeout_minutes: 5
-rules_skip: 'a^'
-no_text: '\.png$'
-rules: []
-";
-
-    const ROLES: &str = r#"
-schema_version: 1
-reviewer:
-  personality: Calm and careful.
-  skills: []
-advisors:
-  security:
-    seat: REV SEC
-    settles: login, permissions, personal data
-    harms: [leak]
-    personality: Suspicious by default.
-    looks_for: Your subject is security and personal data.
-    skills: []
-  database:
-    seat: REV DB
-    settles: schema, migrations, stored data
-    harms: [data]
-    personality: Conservative and concrete.
-    looks_for: Your subject is the database and stored data.
-    skills: []
-  contracts:
-    seat: REV API
-    settles: what other code or services expect
-    harms: [user_error, broken_service]
-    personality: Literal and patient.
-    looks_for: Your subject is what other code and other services expect.
-    skills: []
-"#;
-
-    fn config() -> DeskConfig {
-        DeskConfig::parse(SETTINGS, ROLES).unwrap()
-    }
+    use crate::test_support::{ROLES, SETTINGS, config};
 
     #[test]
     fn a_specialist_gets_its_subject_and_every_numbered_question() {

@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-use serde_yaml_ng::{Mapping, Value};
+use serde::Deserialize;
+use serde_yaml_ng::Value;
 
 use crate::report::Harm;
 use crate::settings::Settings;
@@ -103,115 +104,102 @@ impl Book {
     pub fn parse(text: &str, skills_folder: Option<&Path>) -> Result<Self, String> {
         let value: Value = serde_yaml_ng::from_str(text)
             .map_err(|error| format!("packs/advisors.yml: {error}"))?;
-        let root = expect_map(&value, "packs/advisors.yml")?;
-        allowed(
-            root,
-            "packs/advisors.yml",
-            &["schema_version", "reviewer", "advisors"],
-        )?;
-        if root.get("schema_version").and_then(Value::as_u64) != Some(1) {
+        let raw: RawFile = serde_yaml_ng::from_value(value)
+            .map_err(|error| format!("packs/advisors.yml: {error}"))?;
+        if raw.schema_version != 1 {
             return Err("packs/advisors.yml: schema_version must be 1".to_owned());
         }
-        let reviewer_map = root
-            .get("reviewer")
-            .ok_or_else(|| "packs/advisors.yml: `reviewer` is required".to_owned())?;
-        let reviewer_map = expect_map(reviewer_map, "reviewer")?;
-        let reviewer = parse_role(reviewer_map)?;
-        let advisor_maps = root
-            .get("advisors")
-            .ok_or_else(|| "packs/advisors.yml: `advisors` is required".to_owned())?;
-        let advisor_maps = expect_map(advisor_maps, "advisors")?;
+        let reviewer = parse_reviewer(raw.reviewer, skills_folder)?;
         let mut seats = BTreeMap::new();
-        let mut raw_advisors = BTreeMap::new();
-        for (name, value) in advisor_maps {
-            let name = name
-                .as_str()
-                .ok_or("packs/advisors.yml: an advisor name must be text")?;
-            check_name(name, "advisor name")?;
+        let mut advisors = BTreeMap::new();
+        for (name, value) in raw.advisors {
+            check_name(&name, "advisor name")?;
             let path = format!("advisor `{name}`");
-            let map = expect_map(value, &path)?;
-            let role = parse_advisor(map, &path)?;
-            if let Some(other) = seats.insert(role.seat.clone(), name.to_owned()) {
+            let role = parse_advisor(value, &path, skills_folder)?;
+            if let Some(other) = seats.insert(role.seat.clone(), name.clone()) {
                 return Err(format!(
                     "advisors `{other}` and `{name}` share seat `{}`",
                     role.seat
                 ));
             }
-            raw_advisors.insert(name.to_owned(), role);
-        }
-        let reviewer = Role {
-            personality: reviewer.personality,
-            looks_for: reviewer.looks_for,
-            skills: load_list(&reviewer.skills, skills_folder, "reviewer")?,
-        };
-        let mut advisors = BTreeMap::new();
-        for (name, role) in raw_advisors {
-            let owner = format!("advisor `{name}`");
-            let skills = load_list(&role.skills, skills_folder, &owner)?;
-            advisors.insert(
-                name,
-                AdvisorRole {
-                    seat: role.seat,
-                    settles: role.settles,
-                    harms: role.harms,
-                    personality: role.personality,
-                    looks_for: role.looks_for,
-                    skills,
-                },
-            );
+            advisors.insert(name, role);
         }
         Ok(Book { reviewer, advisors })
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawFile {
+    #[serde(default)]
+    schema_version: u32,
+    reviewer: Value,
+    advisors: BTreeMap<String, Value>,
+}
+
+/// The fields the reviewer and an advisor share, plus the advisor-only keys.
+/// Each role is checked alone, so the error names the entry.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawRole {
-    personality: String,
+    #[serde(default)]
+    personality: Option<String>,
+    #[serde(default)]
     looks_for: Option<String>,
-    skills: Vec<String>,
+    #[serde(default)]
+    skills: Option<Vec<String>>,
+    #[serde(default)]
+    seat: Option<String>,
+    #[serde(default)]
+    settles: Option<String>,
+    #[serde(default)]
+    harms: Option<Vec<Harm>>,
 }
 
-struct RawAdvisor {
-    seat: String,
-    settles: String,
-    harms: Vec<Harm>,
-    personality: String,
-    looks_for: String,
-    skills: Vec<String>,
+fn decode(value: Value, path: &str) -> Result<RawRole, String> {
+    serde_yaml_ng::from_value(value).map_err(|error| format!("{path}: {error}"))
 }
 
-fn parse_role(map: &Mapping) -> Result<RawRole, String> {
+fn parse_reviewer(value: Value, skills_folder: Option<&Path>) -> Result<Role, String> {
     let path = "reviewer";
-    allowed(map, path, &["personality", "looks_for", "skills"])?;
-    let personality = required_text(map, "personality", path)?;
-    let looks_for = optional_text(map, "looks_for", path)?;
-    let skills = parse_skill_names(map, path, false)?;
-    Ok(RawRole {
+    let raw = decode(value, path)?;
+    for (name, present) in [
+        ("seat", raw.seat.is_some()),
+        ("settles", raw.settles.is_some()),
+        ("harms", raw.harms.is_some()),
+    ] {
+        if present {
+            return Err(format!("{path}: unknown key `{name}`"));
+        }
+    }
+    let personality = required_text(raw.personality, "personality", path)?;
+    let looks_for = optional_text(raw.looks_for, "looks_for", path)?;
+    let skills = skill_names(raw.skills, false, path)?;
+    let skills = load_list(&skills, skills_folder, path)?;
+    Ok(Role {
         personality,
         looks_for,
         skills,
     })
 }
 
-fn parse_advisor(map: &Mapping, path: &str) -> Result<RawAdvisor, String> {
-    allowed(
-        map,
-        path,
-        &[
-            "seat",
-            "settles",
-            "harms",
-            "personality",
-            "looks_for",
-            "skills",
-        ],
-    )?;
-    let seat = required_text(map, "seat", path)?;
-    let settles = required_text(map, "settles", path)?;
-    let harms = parse_harms(map, path)?;
-    let personality = required_text(map, "personality", path)?;
-    let looks_for = required_text(map, "looks_for", path)?;
-    let skills = parse_skill_names(map, path, true)?;
-    Ok(RawAdvisor {
+fn parse_advisor(
+    value: Value,
+    path: &str,
+    skills_folder: Option<&Path>,
+) -> Result<AdvisorRole, String> {
+    let raw = decode(value, path)?;
+    let seat = required_text(raw.seat, "seat", path)?;
+    let settles = required_text(raw.settles, "settles", path)?;
+    let harms = raw
+        .harms
+        .ok_or_else(|| format!("{path}: `harms` is required"))?;
+    let harms = check_harms(harms, path)?;
+    let personality = required_text(raw.personality, "personality", path)?;
+    let looks_for = required_text(raw.looks_for, "looks_for", path)?;
+    let skills = skill_names(raw.skills, true, path)?;
+    let skills = load_list(&skills, skills_folder, path)?;
+    Ok(AdvisorRole {
         seat,
         settles,
         harms,
@@ -221,75 +209,52 @@ fn parse_advisor(map: &Mapping, path: &str) -> Result<RawAdvisor, String> {
     })
 }
 
-fn parse_skill_names(map: &Mapping, path: &str, required: bool) -> Result<Vec<String>, String> {
-    let Some(value) = map.get("skills") else {
+fn skill_names(
+    values: Option<Vec<String>>,
+    required: bool,
+    path: &str,
+) -> Result<Vec<String>, String> {
+    let Some(names) = values else {
         if required {
             return Err(format!("{path}: `skills` is required"));
         }
         return Ok(Vec::new());
     };
-    let sequence = value
-        .as_sequence()
-        .ok_or_else(|| format!("{path}: `skills` must be a list"))?;
-    let mut names = Vec::new();
-    for item in sequence {
-        let name = item
-            .as_str()
-            .ok_or_else(|| format!("{path}: a skill name must be text"))?;
-        check_name(name, "skill name")?;
-        names.push(name.to_owned());
+    for name in &names {
+        check_name(name, "skill name").map_err(|error| format!("{path}: {error}"))?;
     }
     Ok(names)
 }
 
-fn parse_harms(map: &Mapping, path: &str) -> Result<Vec<Harm>, String> {
-    let value = map
-        .get("harms")
-        .ok_or_else(|| format!("{path}: `harms` is required"))?;
-    let sequence = value
-        .as_sequence()
-        .ok_or_else(|| format!("{path}: `harms` must be a list"))?;
-    let mut harms = Vec::new();
-    for item in sequence {
-        let text = item
-            .as_str()
-            .ok_or_else(|| format!("{path}: a harm must be text"))?;
-        let harm = match text {
-            "leak" => Harm::Leak,
-            "data" => Harm::Data,
-            "user_error" => Harm::UserError,
-            "broken_service" => Harm::BrokenService,
-            _ => {
-                return Err(format!(
-                    "{path}: harm `{text}` must be leak, data, user_error or broken_service"
-                ));
-            }
-        };
-        if harms.contains(&harm) {
-            return Err(format!("{path}: harm `{text}` is listed twice"));
+fn check_harms(harms: Vec<Harm>, path: &str) -> Result<Vec<Harm>, String> {
+    let mut checked = Vec::new();
+    for harm in harms {
+        if harm == Harm::None {
+            return Err(format!(
+                "{path}: harm `none` must be leak, data, user_error or broken_service"
+            ));
         }
-        harms.push(harm);
+        if checked.contains(&harm) {
+            return Err(format!(
+                "{path}: harm `{}` is listed twice",
+                harm_name(harm)
+            ));
+        }
+        checked.push(harm);
     }
-    Ok(harms)
+    Ok(checked)
 }
 
-fn required_text(map: &Mapping, key: &str, path: &str) -> Result<String, String> {
-    let value = map
-        .get(key)
-        .ok_or_else(|| format!("{path}: `{key}` is required"))?
-        .as_str()
-        .ok_or_else(|| format!("{path}: `{key}` must be text"))?;
-    check_text(value, &format!("{path}: {key}"))
+fn required_text(value: Option<String>, key: &str, path: &str) -> Result<String, String> {
+    let value = value.ok_or_else(|| format!("{path}: `{key}` is required"))?;
+    check_text(&value, &format!("{path}: {key}"))
 }
 
-fn optional_text(map: &Mapping, key: &str, path: &str) -> Result<Option<String>, String> {
-    let Some(value) = map.get(key) else {
-        return Ok(None);
-    };
-    let value = value
-        .as_str()
-        .ok_or_else(|| format!("{path}: `{key}` must be text"))?;
-    check_text(value, &format!("{path}: {key}")).map(Some)
+fn optional_text(value: Option<String>, key: &str, path: &str) -> Result<Option<String>, String> {
+    match value {
+        Some(value) => check_text(&value, &format!("{path}: {key}")).map(Some),
+        None => Ok(None),
+    }
 }
 
 fn check_text(value: &str, what: &str) -> Result<String, String> {
@@ -300,22 +265,6 @@ fn check_text(value: &str, what: &str) -> Result<String, String> {
         return Err(format!("{what} is longer than {MAX_ROLE_TEXT} characters"));
     }
     Ok(value.to_owned())
-}
-
-fn expect_map<'a>(value: &'a Value, path: &str) -> Result<&'a Mapping, String> {
-    value
-        .as_mapping()
-        .ok_or_else(|| format!("{path}: must be a mapping"))
-}
-
-fn allowed(map: &Mapping, path: &str, keys: &[&str]) -> Result<(), String> {
-    for key in map.keys() {
-        let key = key.as_str().unwrap_or_default();
-        if !keys.contains(&key) {
-            return Err(format!("{path}: unknown key `{key}`"));
-        }
-    }
-    Ok(())
 }
 
 /// Check one role or skill name.
@@ -598,50 +547,8 @@ pub(crate) fn test_rules() -> AdvisorRules {
 mod tests {
     use super::*;
     use crate::report::Harm;
+    use crate::test_support::{ROLES, SETTINGS};
     use std::os::unix::fs::symlink;
-
-    const SETTINGS: &str = r"
-reviewer: team/pr-review-desk/reviewer
-advisors: [security, database, contracts]
-max_advisors: 3
-companies: [a, b]
-timeout_minutes: 5
-rules_skip: '\.md$'
-no_text: '\.png$'
-rules:
-  - {advisor: security, reason: auth, path: 'auth'}
-  - {advisor: database, reason: db, code: 'SELECT'}
-";
-
-    const ROLES: &str = r#"
-schema_version: 1
-reviewer:
-  personality: Calm.
-  looks_for: Look for whole-change failures.
-  skills: []
-advisors:
-  security:
-    seat: REV SEC
-    settles: login and permissions
-    harms: [leak]
-    personality: Suspicious.
-    looks_for: Security matters.
-    skills: []
-  database:
-    seat: REV DB
-    settles: schema and migrations
-    harms: [data]
-    personality: Conservative.
-    looks_for: Database matters.
-    skills: []
-  contracts:
-    seat: REV API
-    settles: shared contracts
-    harms: [user_error, broken_service]
-    personality: Literal.
-    looks_for: Contract matters.
-    skills: []
-"#;
 
     fn write(path: &Path, text: &str) {
         if let Some(parent) = path.parent() {
@@ -662,16 +569,15 @@ advisors:
             root.path().join("skills").display()
         );
         let roles = ROLES.replace(
-            "reviewer:\n  personality: Calm.\n  looks_for: Look for whole-change failures.\n  skills: []",
-            "reviewer:\n  personality: Calm.\n  looks_for: Look for whole-change failures.\n  skills: [read-first]",
+            "reviewer:\n  personality: Calm and careful.\n  looks_for: Look for whole-change failures.\n  skills: []",
+            "reviewer:\n  personality: Calm and careful.\n  looks_for: Look for whole-change failures.\n  skills: [read-first]",
         );
-        // One advisor also receives the skill; both roles share its text.
         let roles = roles.replace(
-            "  security:\n    seat: REV SEC\n    settles: login and permissions\n    harms: [leak]\n    personality: Suspicious.\n    looks_for: Security matters.\n    skills: []",
-            "  security:\n    seat: REV SEC\n    settles: login and permissions\n    harms: [leak]\n    personality: Suspicious.\n    looks_for: Security matters.\n    skills: [read-first]",
+            "  security:\n    seat: REV SEC\n    settles: login, permissions, personal data\n    harms: [leak]\n    personality: Suspicious by default.\n    looks_for: Your subject is security and personal data.\n    skills: []",
+            "  security:\n    seat: REV SEC\n    settles: login, permissions, personal data\n    harms: [leak]\n    personality: Suspicious by default.\n    looks_for: Your subject is security and personal data.\n    skills: [read-first]",
         );
         let config = DeskConfig::parse(&settings, &roles).unwrap();
-        assert_eq!(config.book.reviewer.personality, "Calm.");
+        assert_eq!(config.book.reviewer.personality, "Calm and careful.");
         assert_eq!(
             config.book.reviewer.looks_for.as_deref(),
             Some("Look for whole-change failures.")
@@ -679,7 +585,7 @@ advisors:
         assert_eq!(config.book.reviewer.skill_text(), "Read the change first.");
         let security = &config.book.advisors["security"];
         assert_eq!(security.seat, "REV SEC");
-        assert_eq!(security.settles, "login and permissions");
+        assert_eq!(security.settles, "login, permissions, personal data");
         assert_eq!(security.harms, vec![Harm::Leak]);
         assert_eq!(security.skill_text(), "Read the change first.");
         assert_eq!(config.book.seat("security"), "REV SEC");
@@ -707,8 +613,8 @@ advisors:
         write(
             &root.path().join("packs/advisors.yml"),
             &ROLES.replace(
-                "reviewer:\n  personality: Calm.\n  looks_for: Look for whole-change failures.\n  skills: []",
-                "reviewer:\n  personality: Calm.\n  looks_for: Look for whole-change failures.\n  skills: [review]",
+                "reviewer:\n  personality: Calm and careful.\n  looks_for: Look for whole-change failures.\n  skills: []",
+                "reviewer:\n  personality: Calm and careful.\n  looks_for: Look for whole-change failures.\n  skills: [review]",
             ),
         );
         let config = DeskConfig::from_folder(root.path()).unwrap();
@@ -718,15 +624,15 @@ advisors:
     #[test]
     fn role_text_must_be_present_and_short_enough() {
         let config = DeskConfig::parse(SETTINGS, ROLES).unwrap();
-        assert_eq!(config.book.reviewer.personality, "Calm.");
+        assert_eq!(config.book.reviewer.personality, "Calm and careful.");
         for (roles, expected) in [
             (
-                ROLES.replace("personality: Calm.", "personality: '   '"),
+                ROLES.replace("personality: Calm and careful.", "personality: '   '"),
                 "must not be empty",
             ),
             (
                 ROLES.replace(
-                    "personality: Calm.",
+                    "personality: Calm and careful.",
                     &format!("personality: '{}'", "x".repeat(MAX_ROLE_TEXT + 1)),
                 ),
                 "longer than",
@@ -736,7 +642,7 @@ advisors:
                 "`seat` is required",
             ),
             (
-                ROLES.replace("    settles: login and permissions\n", ""),
+                ROLES.replace("    settles: login, permissions, personal data\n", ""),
                 "`settles` is required",
             ),
             (
@@ -744,11 +650,14 @@ advisors:
                 "`harms` is required",
             ),
             (
-                ROLES.replace("    personality: Suspicious.\n", ""),
+                ROLES.replace("    personality: Suspicious by default.\n", ""),
                 "`personality` is required",
             ),
             (
-                ROLES.replace("    looks_for: Security matters.\n", ""),
+                ROLES.replace(
+                    "    looks_for: Your subject is security and personal data.\n",
+                    "",
+                ),
                 "`looks_for` is required",
             ),
             (
@@ -765,7 +674,14 @@ advisors:
             ),
             (
                 ROLES.replace("schema_version: 1", "schema_version: 1\nextra: 1"),
-                "unknown key `extra`",
+                "unknown field `extra`",
+            ),
+            (
+                ROLES.replace(
+                    "    personality: Suspicious by default.",
+                    "    extra: 1\n    personality: Suspicious by default.",
+                ),
+                "unknown field `extra`",
             ),
             (
                 ROLES.replace("    harms: [leak]", "    harms: [leak, leak]"),
@@ -773,16 +689,57 @@ advisors:
             ),
             (
                 ROLES.replace("    harms: [leak]", "    harms: [other]"),
-                "must be leak",
+                "unknown variant `other`",
             ),
         ] {
             let error = DeskConfig::parse(SETTINGS, &roles).unwrap_err();
             assert!(error.contains(expected), "{expected}: {error}");
         }
+        let entry_error =
+            DeskConfig::parse(SETTINGS, &ROLES.replace("    seat: REV SEC\n", "")).unwrap_err();
+        assert!(entry_error.contains("advisor `security`"), "{entry_error}");
+        let unknown_error = DeskConfig::parse(
+            SETTINGS,
+            &ROLES.replace(
+                "    personality: Suspicious by default.",
+                "    extra: 1\n    personality: Suspicious by default.",
+            ),
+        )
+        .unwrap_err();
+        assert!(
+            unknown_error.contains("advisor `security`") && unknown_error.contains("extra"),
+            "{unknown_error}"
+        );
+        let root_error = DeskConfig::parse(
+            SETTINGS,
+            &ROLES.replace("schema_version: 1", "schema_version: 1\nextra: 1"),
+        )
+        .unwrap_err();
+        assert!(
+            root_error.contains("packs/advisors.yml") && root_error.contains("extra"),
+            "{root_error}"
+        );
         // A reviewer's looks_for and skills may be absent; the example omits looks_for.
         let roles = ROLES.replace("  looks_for: Look for whole-change failures.\n", "");
         let config = DeskConfig::parse(SETTINGS, &roles).unwrap();
         assert!(config.book.reviewer.looks_for.is_none());
+        let no_skills = ROLES.replace(
+            "  looks_for: Look for whole-change failures.\n  skills: []\n",
+            "  looks_for: Look for whole-change failures.\n",
+        );
+        assert!(DeskConfig::parse(SETTINGS, &no_skills).is_ok());
+    }
+
+    #[test]
+    fn duplicate_yaml_keys_are_refused_before_a_map_can_drop_one() {
+        let duplicate_root =
+            ROLES.replace("schema_version: 1", "schema_version: 1\nschema_version: 1");
+        let error = DeskConfig::parse(SETTINGS, &duplicate_root).unwrap_err();
+        assert!(error.contains("packs/advisors.yml"), "{error}");
+        let duplicate_advisor = ROLES.replace("  security:\n", "  security:\n  security:\n");
+        let error = DeskConfig::parse(SETTINGS, &duplicate_advisor).unwrap_err();
+        assert!(error.contains("packs/advisors.yml"), "{error}");
+        assert!(error.contains("security"), "{error}");
     }
 
     #[test]
@@ -818,20 +775,17 @@ advisors:
         );
         let with_skill = |name: &str| {
             ROLES.replace(
-                "  security:\n    seat: REV SEC\n    settles: login and permissions\n    harms: [leak]\n    personality: Suspicious.\n    looks_for: Security matters.\n    skills: []",
+                "  security:\n    seat: REV SEC\n    settles: login, permissions, personal data\n    harms: [leak]\n    personality: Suspicious by default.\n    looks_for: Your subject is security and personal data.\n    skills: []",
                 &format!(
-                    "  security:\n    seat: REV SEC\n    settles: login and permissions\n    harms: [leak]\n    personality: Suspicious.\n    looks_for: Security matters.\n    skills: [{name}]"
+                    "  security:\n    seat: REV SEC\n    settles: login, permissions, personal data\n    harms: [leak]\n    personality: Suspicious by default.\n    looks_for: Your subject is security and personal data.\n    skills: [{name}]"
                 ),
             )
         };
-        // Missing skill folder.
         let error = DeskConfig::parse(&settings, &with_skill("missing")).unwrap_err();
         assert!(
             error.contains("advisor `security` skill `missing`"),
             "{error}"
         );
-
-        // A skill name cannot leave the folder or be a path.
         for name in ["../outside", "a/b", "/tmp/x", "Upper"] {
             assert!(
                 DeskConfig::parse(&settings, &with_skill(name)).is_err(),
@@ -847,11 +801,9 @@ advisors:
             config.book.advisors["security"].skill_text(),
             "Visible body."
         );
-        // A file without front matter is all text.
         write(&root.path().join("skills/plain/SKILL.md"), "Plain text.\n");
         let config = DeskConfig::parse(&settings, &with_skill("plain")).unwrap();
         assert_eq!(config.book.advisors["security"].skill_text(), "Plain text.");
-        // Missing closing front matter is refused.
         write(
             &root.path().join("skills/unclosed/SKILL.md"),
             "---\ntitle: x\n",
@@ -861,7 +813,6 @@ advisors:
                 .unwrap_err()
                 .contains("no closing")
         );
-        // Too long, counting characters.
         write(
             &root.path().join("skills/long/SKILL.md"),
             &"ä".repeat(MAX_SKILL_CHARS + 1),
@@ -871,7 +822,6 @@ advisors:
                 .unwrap_err()
                 .contains("longer than")
         );
-        // A linked folder or file is refused.
         let outside = root.path().join("outside");
         write(&outside.join("SKILL.md"), "Outside.\n");
         symlink(&outside, root.path().join("skills/linked")).unwrap();
@@ -903,10 +853,8 @@ advisors:
                 .unwrap_err()
                 .contains("not a regular file")
         );
-        // A skill needs the folder setting.
-        let without_folder = SETTINGS;
         assert!(
-            DeskConfig::parse(without_folder, &with_skill("good"))
+            DeskConfig::parse(SETTINGS, &with_skill("good"))
                 .unwrap_err()
                 .contains("no skills_folder")
         );
@@ -915,7 +863,7 @@ advisors:
     #[test]
     fn settings_and_roles_must_agree() {
         let missing_definition = ROLES.replace(
-            "  database:\n    seat: REV DB\n    settles: schema and migrations\n    harms: [data]\n    personality: Conservative.\n    looks_for: Database matters.\n    skills: []\n",
+            "  database:\n    seat: REV DB\n    settles: schema, migrations, stored data\n    harms: [data]\n    personality: Conservative and concrete.\n    looks_for: Your subject is the database and stored data.\n    skills: []\n",
             "",
         );
         let error = DeskConfig::parse(SETTINGS, &missing_definition).unwrap_err();
@@ -925,8 +873,8 @@ advisors:
         );
 
         let undefined_rule = SETTINGS.replace(
-            "  - {advisor: database, reason: db, code: 'SELECT'}",
-            "  - {advisor: other, reason: db, code: 'SELECT'}",
+            "  - {advisor: security, reason: auth, path: 'auth'}",
+            "  - {advisor: other, reason: auth, path: 'auth'}",
         );
         let error = DeskConfig::parse(&undefined_rule, ROLES).unwrap_err();
         assert!(error.contains("not defined"), "{error}");
@@ -938,13 +886,12 @@ advisors:
                 "advisors: [security, database]",
             )
             .replace(
-                "  - {advisor: database, reason: db, code: 'SELECT'}",
-                "  - {advisor: contracts, reason: contracts, code: 'SELECT'}",
+                "  - {advisor: security, reason: auth, path: 'auth'}",
+                "  - {advisor: contracts, reason: auth, path: 'auth'}",
             );
         let error = DeskConfig::parse(&unlisted_rule, ROLES).unwrap_err();
         assert!(error.contains("not listed"), "{error}");
 
-        // Every one of the four harms must have exactly one listed owner.
         let without_owner = ROLES.replace("harms: [leak]", "harms: []");
         let error = DeskConfig::parse(SETTINGS, &without_owner).unwrap_err();
         assert!(
@@ -957,12 +904,10 @@ advisors:
             error.contains("more than one") && error.contains("leak"),
             "{error}"
         );
-        // An advisor defined but not listed does not own harms.
         let extra = format!(
             "{ROLES}  billing:\n    seat: REV BILL\n    settles: bills\n    harms: [leak]\n    personality: Exact.\n    looks_for: Bills.\n    skills: []\n"
         );
         assert!(DeskConfig::parse(SETTINGS, &extra).is_ok());
-        // Listing the extra advisor without moving the harm makes two owners.
         let listed = SETTINGS.replace(
             "advisors: [security, database, contracts]",
             "advisors: [security, database, contracts, billing]",
@@ -1007,7 +952,10 @@ advisors:
                 "needs a reviewer",
             ),
             (
-                SETTINGS.replace("companies: [a, b]", "companies: []"),
+                SETTINGS.replace(
+                    "companies: [deepseek, meta, openai, anthropic]",
+                    "companies: []",
+                ),
                 "at least one company",
             ),
             (
@@ -1022,10 +970,8 @@ advisors:
             let error = Settings::parse(&text).unwrap_err();
             assert!(error.contains(expect), "{expect}: {error}");
         }
-        let live_without_rules = SETTINGS.replace(
-            "rules:\n  - {advisor: security, reason: auth, path: 'auth'}\n  - {advisor: database, reason: db, code: 'SELECT'}\n",
-            "rules: []\n",
-        );
+        let live_without_rules =
+            format!("{}rules: []\n", SETTINGS.split("rules:\n").next().unwrap());
         assert!(
             Settings::parse(&live_without_rules).is_ok(),
             "{live_without_rules:?}"

@@ -1373,13 +1373,23 @@ def test_desk_settings_and_roles_are_shown_and_copied_without_restart(kontor):
     add_desk(kontor)
     before = kontor.project.selected()
     settings = DESK_SETTINGS.replace("max_advisors: 2", "max_advisors: 3")
-    roles = DESK_ROLES.replace("Calm.", "Calm and careful.")
+    roles = DESK_ROLES.replace("Suspicious.", "Suspicious and thorough.").replace(
+        "looks_for: Security.", "looks_for: Security and privacy."
+    )
     (kontor.config / "orchestration/review-desk.yml").write_text(settings)
     (kontor.config / "packs/advisors.yml").write_text(roles)
     result, text = change(kontor, answer=False)
     assert result["status"] == "cancelled"
     assert "max_advisors: changed, 2 becomes 3" in text
-    assert "packs/advisors.yml changed." in text
+    assert "advisors.security.personality: changed" in text
+    assert "advisors.security.looks_for: changed" in text
+    assert "Suspicious and thorough." not in text
+    assert "Security and privacy." not in text
+    assert (
+        "The review desk reads orchestration/review-desk.yml and packs/advisors.yml "
+        "within a minute; it starts no review when it cannot use them, and the reason "
+        "is in the daemon log."
+    ) in text
     result, text = change(kontor)
     assert result["status"] == "applied" and not result["restarted"]
     assert "restarts once" not in text
@@ -1390,7 +1400,7 @@ def test_desk_settings_and_roles_are_shown_and_copied_without_restart(kontor):
     assert kontor.project.selected() != before
 
 
-def test_desk_files_can_be_added_and_removed(kontor):
+def test_desk_files_can_be_added_and_removal_is_refused(kontor):
     (kontor.config / "orchestration/review-desk.yml").write_text(DESK_SETTINGS)
     kontor.project.current(force=True)
     result, text = change(kontor)
@@ -1403,13 +1413,95 @@ def test_desk_files_can_be_added_and_removed(kontor):
     (kontor.config / "packs/advisors.yml").write_text(DESK_ROLES)
     result, text = change(kontor)
     assert result["status"] == "applied" and "packs/advisors.yml: added." in text
+    assert "advisors.security.looks_for: added" in text
     assert (kontor.folder / "packs/advisors.yml").read_text() == DESK_ROLES
 
+    before = kontor.project.selected()
     (kontor.config / "orchestration/review-desk.yml").unlink()
-    result, text = change(kontor)
-    assert result["status"] == "applied" and "orchestration/review-desk.yml: removed." in text
-    assert not (kontor.folder / "orchestration/review-desk.yml").exists()
+    with pytest.raises(apply.ApplyError, match="orchestration/review-desk.yml") as reason:
+        change(kontor)
+    assert "Refusing to remove it" in str(reason.value)
+    assert "STOP" in str(reason.value)
+    assert (kontor.folder / "orchestration/review-desk.yml").read_text() == DESK_SETTINGS
     assert (kontor.folder / "packs/advisors.yml").exists()
+    assert not (kontor.config / "orchestration/review-desk.yml").exists()
+    assert kontor.runs(kontor.original)
+    assert not kontor.events
+    assert kontor.project.selected() == before
+
+
+@pytest.mark.parametrize(
+    "name, content",
+    [
+        ("orchestration/review-desk.yml", DESK_SETTINGS),
+        ("packs/advisors.yml", DESK_ROLES),
+    ],
+)
+def test_desk_file_only_in_the_service_folder_is_refused(kontor, name, content):
+    before = kontor.project.selected()
+    path = kontor.folder / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content)
+    with pytest.raises(apply.ApplyError, match=name) as reason:
+        change(kontor)
+    assert "Refusing to remove it" in str(reason.value)
+    assert path.read_text() == content
+    assert not (kontor.config / name).exists()
+    assert kontor.runs(kontor.original)
+    assert not kontor.events
+    assert kontor.project.selected() == before
+
+
+def test_role_file_changed_again_during_update_stays_as_it_is_now(kontor, monkeypatch):
+    add_desk(kontor)
+    changed = DESK_ROLES.replace("Suspicious.", "Suspicious and thorough.")
+    (kontor.config / "packs/advisors.yml").write_text(changed)
+    later = changed + "# typed during the update\n"
+    text = during(
+        kontor,
+        monkeypatch,
+        lambda: (kontor.config / "packs/advisors.yml").write_text(later),
+    )
+    assert (kontor.config / "packs/advisors.yml").read_text() == later
+    assert (kontor.folder / "packs/advisors.yml").read_text() == DESK_ROLES
+    assert "stay as they are now: packs/advisors.yml." in text
+
+
+def test_interrupted_after_copy_removes_a_new_desk_file_from_service(kontor, monkeypatch):
+    before = kontor.project.selected()
+    (kontor.config / "orchestration/review-desk.yml").write_text(DESK_SETTINGS)
+    original_copy = apply._copy
+
+    def interrupt_after_copy(plan, files):
+        original_copy(plan, files)
+        if files == plan.files:
+            raise KeyboardInterrupt()
+
+    monkeypatch.setattr(apply, "_copy", interrupt_after_copy)
+    with pytest.raises(apply.ApplyError, match="previous fleet is back") as reason:
+        change(kontor)
+    assert "Stopped." in str(reason.value)
+    assert not (kontor.folder / "orchestration/review-desk.yml").exists()
+    assert not (kontor.config / "orchestration/review-desk.yml").exists()
+    assert kontor.runs(kontor.original)
+    assert not kontor.events
+    assert kontor.project.selected() == before
+    aside = Path(str(reason.value).split("Your edits are in ")[1])
+    assert (aside / "orchestration/review-desk.yml").read_text() == DESK_SETTINGS
+
+
+def test_project_without_the_two_desk_files_applies_without_desk_notice(kontor):
+    assert not (kontor.config / "orchestration/review-desk.yml").exists()
+    assert not (kontor.config / "packs/advisors.yml").exists()
+    fleet = kontor.edit()
+    result, text = change(kontor, answer=False)
+    assert result["status"] == "cancelled"
+    assert "review-desk.yml" not in text and "packs/advisors.yml" not in text
+    result, text = change(kontor)
+    assert result["status"] == "applied" and kontor.runs(fleet)
+    assert "review-desk.yml" not in text and "packs/advisors.yml" not in text
+    assert not (kontor.folder / "orchestration/review-desk.yml").exists()
+    assert not (kontor.folder / "packs/advisors.yml").exists()
 
 
 def test_failed_desk_update_restores_service_and_folder(kontor):

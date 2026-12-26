@@ -88,7 +88,7 @@ fn folder(path: &Path) -> Result<Folder, String> {
     let config = DeskConfig::from_folder(path)?;
     let policy = plan::load_policy(path, None)?;
     let host = plan::load_host(path)?;
-    let plan = plan::models(&config.settings, &policy, &host);
+    let plan = plan::models(&config.settings, &policy, &host, jiff::Timestamp::now());
     Ok(Folder { config, plan })
 }
 

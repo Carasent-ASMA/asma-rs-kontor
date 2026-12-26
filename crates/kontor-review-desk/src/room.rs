@@ -461,18 +461,7 @@ pub fn risks(files: &[ChangedFile], settings: &Settings) -> Vec<Risk> {
 mod tests {
     use super::*;
 
-    const SETTINGS: &str = r"
-reviewer: team/pr-review-desk/reviewer
-advisors: [security, database, contracts]
-max_advisors: 2
-companies: [a]
-timeout_minutes: 1
-rules_skip: '\.md$|(^|/)tests?/'
-no_text: '\.png$'
-rules:
-  - {advisor: security, reason: permissions, code: '(?i)\bpermissions?\b'}
-  - {advisor: database, reason: stored data, path: '(^|/)migrations/'}
-";
+    use crate::test_support::SETTINGS;
 
     fn file(path: &str, line: &str) -> ChangedFile {
         ChangedFile {

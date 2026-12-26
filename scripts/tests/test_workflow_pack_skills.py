@@ -256,6 +256,8 @@ def desk_slots() -> dict[str, str]:
             slots["swe"] = "SWE"
         else:
             slots[label.lower().replace(" ", "-")] = "AUD"
+    # The review desk inside kontord binds its reviewer by this role key.
+    slots["reviewer"] = "AUD"
     return slots
 
 
@@ -486,6 +488,9 @@ def naming_label_errors(
         elif placement == "desk seat":
             if desk_labels.get(label) != role:
                 errors.append(f"{row['seed']} label {label} is not a desk seat")
+        elif placement == "desk role file":
+            if not label or not role:
+                errors.append(f"{row['seed']} desk role file row needs a label and role")
         elif placement == "desk persona":
             if label not in DESK_PERSONA_LABELS:
                 errors.append(f"{row['seed']} desk persona label is {label}")
@@ -738,8 +743,14 @@ class SeatCardTests(unittest.TestCase):
         self.assertEqual(fleet_slot_errors(self.rows), [])
         for slot_id in NON_SEAT_FLEET_SLOTS:
             with self.subTest(slot=slot_id):
-                self.assertIn(slot_id, fleet_team_slots())
-                self.assertIn(slot_id, self.text)
+                self.assertFalse(
+                    any(
+                        slot.endswith(f"/{slot_id}")
+                        for row in self.rows
+                        for slot in row["slots"]
+                    ),
+                    f"{slot_id} is a named route and has no crosswalk row",
+                )
 
     def test_every_crosswalk_role_matches_the_authoritative_binding(self) -> None:
         self.assertEqual(
@@ -965,6 +976,51 @@ class SeatCardTests(unittest.TestCase):
         self.assertTrue(any("reviewer-b" in slot for slot in reviewer_slots))
         self.assertTrue(any("rev-sec" in slot for slot in reviewer_slots))
         self.assertTrue(any("rev-db" in slot for slot in reviewer_slots))
+
+    def test_the_review_desk_advisor_slots_have_crosswalk_rows(self) -> None:
+        for slot in ("advisor/security", "advisor/database", "advisor/contracts"):
+            with self.subTest(slot=slot):
+                rows = [
+                    row
+                    for row in self.rows
+                    if slot in row["slots"]
+                    and row["placement"] == "desk role file"
+                ]
+                self.assertEqual(len(rows), 1)
+
+    def test_the_three_desk_cards_use_the_example_role_personalities(self) -> None:
+        roles = REPO_ROOT / "config" / "examples" / "packs" / "advisors.yml"
+        personalities = {}
+        advisor = None
+        in_advisors = False
+        for line in read(roles).splitlines():
+            if line == "advisors:":
+                in_advisors = True
+                continue
+            if not in_advisors:
+                continue
+            name = re.match(r"^  ([a-z0-9-]+):\s*$", line)
+            if name:
+                advisor = name.group(1)
+                continue
+            value = re.match(r"^    personality: (.+)$", line)
+            if value and advisor:
+                personalities[advisor] = value.group(1).strip()
+        sections = card_sections(self.text)[0]
+        for name, card in (
+            ("security", "Security reviewer"),
+            ("database", "Database reviewer"),
+            ("contracts", "Contracts reviewer"),
+        ):
+            with self.subTest(advisor=name):
+                match = re.search(
+                    r"- \*\*Personality:\*\* (.*?)(?=\n- \*\*|\Z)",
+                    sections[card],
+                    re.DOTALL,
+                )
+                self.assertIsNotNone(match)
+                sentence = " ".join(match.group(1).split())
+                self.assertEqual(sentence, personalities[name])
 
 def read(path: Path) -> str:
     return path.read_text(encoding="utf-8")

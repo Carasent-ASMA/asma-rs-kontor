@@ -281,6 +281,14 @@ pub struct ReviewCreate<'a> {
     pub prompt: &'a str,
 }
 
+/// Whether review sessions on this provider can be limited to reading files.
+///
+/// This asks [`review_containment`], so there is only one list of providers.
+#[must_use]
+pub fn review_containment_supported(provider: &str) -> bool {
+    review_containment(provider).is_ok()
+}
+
 /// The mode and provider options that leave a review session nothing but
 /// reading files in its own folder.
 ///
@@ -290,14 +298,6 @@ pub struct ReviewCreate<'a> {
 /// `toolPolicy` the caller sends with these options. A provider that is not
 /// listed has not been proved and is refused: Codex, for one, keeps a shell
 /// that can read the whole disk.
-/// Whether review sessions on this provider can be limited to reading files.
-///
-/// This asks [`review_containment`], so there is only one list of providers.
-#[must_use]
-pub fn review_containment_supported(provider: &str) -> bool {
-    review_containment(provider).is_ok()
-}
-
 fn review_containment(provider: &str) -> RuntimeResult<(&'static str, serde_json::Value)> {
     match built_in_provider(provider) {
         "claude" => Ok((
@@ -4367,5 +4367,18 @@ mod tests {
                 .parse::<crate::wire::PaseoCliAgentStarted>("x")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn review_containment_description_stays_above_its_function() {
+        let source: &str = include_str!("client.rs");
+        assert!(
+            source.contains(
+                "/// that can read the whole disk.\nfn review_containment(provider: &str)"
+            )
+        );
+        assert!(review_containment_supported("claude"));
+        assert!(review_containment_supported("opencode"));
+        assert!(!review_containment_supported("codex"));
     }
 }

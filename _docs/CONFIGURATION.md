@@ -1138,16 +1138,17 @@ must each belong to exactly one listed advisor. The role file never names a
 model. The normal fleet binds `team/pr-review-desk/reviewer` and each listed
 `advisor/<name>` to a chain; the active fleet policy is read again every round,
 so a changed chain takes effect without a restart or a code change. A route of
-a company not in `companies`, an account missing from `host.yml`, and a
-provider other than `claude` or `opencode` that cannot be limited to reading
-are left out and named in the daemon log. A new speciality is added in the
-settings and role file alone.
+a company not in `companies`, a model name of the form `service/...` whose
+service is not in `companies`, a route the host or the project runtime matrix
+does not allow, and a provider that cannot be limited to reading are left out
+and named in the daemon log. A new advisor is added in the settings and role
+file alone.
 
 | Key | Meaning |
 | --- | --- |
 | `reviewer` | The fleet binding key of the reviewer, normally `team/pr-review-desk/reviewer`. |
 | `advisors`, `max_advisors` | The advisor names the reviewer may call, in calling order, and the most advisors for one commit. Each names `advisor/<name>` in the fleet and an entry in `packs/advisors.yml`. |
-| `companies` | The vendors that may receive code. An advisor always runs on another company than the reviewer. |
+| `companies` | The companies that may receive code: the model maker in the fleet and, for a model name of the form `service/...`, the service too. An advisor always runs on another company than the reviewer. |
 | `skills_folder` | Optional folder of skill files named by a role. A relative path resolves from the config folder. |
 | `timeout_minutes` | The total time one session gets for all its answers, waits and corrections together. |
 | `rules` | What needs an advisor: a `path` or a changed line of `code`, as patterns, the `advisor` name and the `reason`. |
@@ -1177,9 +1178,9 @@ The mark on a commit is `success` for Passed, `failure` for ChangesNeeded,
 `error` for NotReviewed, and `pending` for a review in progress or a result that
 needs a person. A yellow result says `A person must look` with the reason and
 the files, and is posted even when nothing else was found: it names a file
-nobody could read, a specialist the limit left out, or an open question about a
-leak or lost data. A proven problem always gives ChangesNeeded, also when a
-specialist is missing or a file could not be read. A missing specialist gives
+nobody could read, an advisor the limit left out, or an open question about a
+leak or lost data. A proven problem always gives ChangesNeeded, also when an
+advisor is missing or a file could not be read. A missing advisor gives
 NotReviewed. The post names what was not checked. A yellow commit is not
 reviewed again by itself; an explicit `/desk review` asks again.
 
@@ -1187,8 +1188,8 @@ Before its first review, after a change of Paseo or of the models, and once a
 day, the desk tries to break out of a session with each model, one after
 another. Each model has its own result and its own hour of rest, so one failed
 model does not stop the others. A model without a passed test gets no session.
-A checker is kept only while a working advisor from another company remains
-for every listed advisor; when no checker is left the desk starts no review,
+A reviewer is kept only while a working advisor from another company remains
+for every listed advisor; when no reviewer is left the desk starts no review,
 still updates the overview and closes old rooms, returns why, and logs it. A
 refusal during a review rests only the refused model when the result names it. When the result does not name
 it, the whole desk rests for an hour only if the review was incomplete, and the

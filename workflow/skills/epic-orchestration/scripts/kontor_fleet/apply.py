@@ -315,25 +315,43 @@ def _changed_settings(
         return [general], [(shown,)], False
 
 
+def _role_lines(old: object, new: object) -> list[str]:
+    """Show role-file keys by name only, never their long text."""
+    before = _flatten(old) if isinstance(old, dict) else {}
+    after = _flatten(new) if isinstance(new, dict) else {}
+    lines = []
+    for path in sorted(before.keys() | after.keys(), key=_key_order):
+        key = _key_name(path) or "<root>"
+        if path not in before:
+            lines.append(f"{key}: added")
+        elif path not in after:
+            lines.append(f"{key}: removed")
+        elif not _same(before[path], after[path]):
+            lines.append(f"{key}: changed")
+    return lines
+
+
 def _desk_changes(
     old: bytes | None, new: bytes | None, name: Path
 ) -> list[str]:
-    """Show changed optional desk files, including their additions and removals."""
+    """Show changed optional desk files; a role file stays key by key."""
     if old == new:
         return []
+    role_file = name == _DESK[1]
     if old is None or new is None:
         if new is not None:
             try:
-                _yaml(new)
+                after = _yaml(new)
             except (ValueError, TypeError):
                 raise ApplyError(
                     f"{name} is not valid YAML; nothing was changed."
                 ) from None
+            if role_file:
+                return [f"{name}: added."] + _role_lines({}, after)
             lines, _, _ = _changed_settings(b"{}\n", new, name)
             return [f"{name}: added."] + lines
         return [f"{name}: removed."]
-    if name in _DESK and name != _DESK[0]:
-        # A role file is shown as changed, not as a wall of role text.
+    if role_file:
         try:
             before, after = _yaml(old), _yaml(new)
         except (ValueError, TypeError):
@@ -346,7 +364,7 @@ def _desk_changes(
             return [f"The old {name} cannot be read, so the role changes cannot be shown."]
         if _same(before, after):
             return [f"Only comments or layout changed in {name}."]
-        return [f"{name} changed."]
+        return _role_lines(before, after)
     lines, _, _ = _changed_settings(old, new, name)
     return lines
 
@@ -374,6 +392,7 @@ class Plan:
     folder: dict[Path, bytes]
     roles: dict[str, dict]
     changes: list[str]
+    desk: bool
     restart: bool
     accounts_restart: bool
     settings_restart: bool
@@ -414,6 +433,12 @@ class Plan:
         if not self.roles:
             text.append("No role gets another model.")
         text += self.changes
+        if self.desk:
+            text.append(
+                "The review desk reads orchestration/review-desk.yml and "
+                "packs/advisors.yml within a minute; it starts no review when it "
+                "cannot use them, and the reason is in the daemon log."
+            )
         if self.restart:
             if self.accounts_restart and self.settings_restart:
                 text.append("The accounts and project settings changed, so the Kontor "
@@ -487,6 +512,14 @@ def prepare(config: Path) -> Plan:
     service = Service.read(guidance._text(labels.get("daemon")))
     _require(service.folder != project.config, "The service must keep its own copy of the fleet.")
     copies = _load(service.folder)
+    removed = [str(name) for name in _DESK if name in copies and name not in files]
+    _require(
+        not removed,
+        f"{', '.join(removed)} {'is' if len(removed) == 1 else 'are'} in the service "
+        f"folder but not in the edited folder. Refusing to remove "
+        f"{'it' if len(removed) == 1 else 'them'}; nothing was changed. "
+        "Use live or the STOP file to switch the desk off.",
+    )
     required_files = {name for name in files if name not in _DESK}
     required_copies = {name for name in copies if name not in _DESK}
     _require(required_copies == required_files, "The service folder has another set of files.")
@@ -556,9 +589,10 @@ def prepare(config: Path) -> Plan:
             now = checked[key] = checked.get(key) or _route(project.config, role)
         roles[role] = dict(before=" > ".join(old[0]) or "none", after=" > ".join(new[0]) or "none",
                            settings=_settings(old[1], new[1]), now=now)
+    desk = any(copies.get(name) != files.get(name) for name in _DESK)
     plan = Plan(project, service, realm, files, copies, running, active_entry,
                 guidance._text(active["source_bundle_hash"]), folder, roles, changes,
-                restart, accounts_restart, settings_restart, activate)
+                desk, restart, accounts_restart, settings_restart, activate)
     _require(plan.current(), "The files changed during the check. Run it again.")
     return plan
 
@@ -580,10 +614,6 @@ def _copy(plan: Plan, files: dict[Path, bytes]) -> None:
         if not path.exists() or _regular(path) != data:
             path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             _put(path, data)
-    for name in _DESK:
-        path = plan.service.folder / name
-        if name not in files and os.path.lexists(path):
-            path.unlink()
 
 
 def _undo(plan: Plan, *, restarted: bool) -> str:
@@ -592,6 +622,11 @@ def _undo(plan: Plan, *, restarted: bool) -> str:
     New work follows the folder, so a failed edit must not stay there. Keep it
     aside for the person, and never replace a file that they changed again.
     """
+    for name in plan.files:
+        if name not in plan.copies:
+            path = plan.service.folder / name
+            if os.path.lexists(path):
+                path.unlink()
     before = {**plan.copies, _FLEET: plan.active, _ENTRY: plan.entry}
     _copy(plan, before)
     if restarted:

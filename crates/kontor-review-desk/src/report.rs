@@ -178,7 +178,8 @@ impl Report {
     /// them. A leak or lost data needs no second opinion.
     #[must_use]
     pub fn claims(&self, rules: &AdvisorRules) -> Vec<Question> {
-        self.blocking
+        let mut claims: Vec<Question> = self
+            .blocking
             .iter()
             .filter(|f| f.needs_confirming())
             .map(|f| Question {
@@ -188,7 +189,9 @@ impl Report {
                 harm: f.harm,
                 ask: rules.owner(f.harm).unwrap_or_default().to_owned(),
             })
-            .collect()
+            .collect();
+        claims.sort_by_key(|claim| claim.harm);
+        claims
     }
 
     /// Find and check the report in a reviewer's last message.
