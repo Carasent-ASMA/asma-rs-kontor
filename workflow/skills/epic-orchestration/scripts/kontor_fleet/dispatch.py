@@ -18,7 +18,7 @@ import sys
 import tempfile
 import time
 import uuid
-from contextlib import closing
+from contextlib import closing, contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
 from datetime import datetime, timezone
@@ -67,6 +67,14 @@ _WORKER_BUSY = (
 _WORKER_LIMIT = (
     "This worker reached a usage limit. Archive this worker and run the command again. "
     "A fresh worker starts then."
+)
+_CHECKS_EXPIRED = (
+    f"The checks took longer than {direct.MAX_AGE} seconds; nothing was sent. "
+    "Run the same command again."
+)
+_SEAT_FALLBACK = (
+    "The checks could not be completed; nothing was sent. "
+    "Run the same command again."
 )
 
 
@@ -126,6 +134,45 @@ def _fresh_listing() -> None:
     """A restart or a send never reads the round's shared lists."""
     if _listing.get() is not None:
         _listing.set({})
+
+
+@contextmanager
+def _fresh_lists():
+    """One check reads new project and workspace lists once, then drops them."""
+    token = _listing.set({})
+    try:
+        yield
+    finally:
+        _listing.reset(token)
+
+
+def _checked(function):
+    def run():
+        with _fresh_lists():
+            return function()
+    return run
+
+
+_SEAT_ID = re.compile(
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.IGNORECASE
+)
+
+
+def _seat_reason(error: BaseException, hidden: tuple[object, ...] = ()) -> str:
+    """Keep a real refusal reason, without ids, paths or account names."""
+    message = str(error).strip()
+    secrets = tuple(item for item in hidden if isinstance(item, str) and len(item) > 3)
+    if (
+        not isinstance(error, ValueError)
+        or not message
+        or "/" in message
+        or "\\" in message
+        or _SEAT_ID.search(message)
+        or any(item in message for item in secrets)
+        or any(ord(char) < 32 for char in message)
+    ):
+        return _SEAT_FALLBACK
+    return message
 
 
 def _session_key(key: str) -> None:
@@ -298,11 +345,11 @@ def _checkout(place: dict) -> None:
     )
 
 
-def _deadline(place: dict) -> None:
+def _deadline(place: dict, reason: str = "Placement window expired.") -> None:
     expiry = datetime.strptime(place["expires_at"], "%Y-%m-%dT%H:%M:%SZ").replace(
         tzinfo=timezone.utc
     )
-    require(datetime.now(timezone.utc) < expiry, "Placement window expired.")
+    require(datetime.now(timezone.utc) < expiry, reason)
 
 
 def _has_reservation(project: str, goal: str) -> bool:
@@ -1866,8 +1913,8 @@ def _supervise(
             failure_text = last["text"]
             failed = {a["agent_id"] for a in state["attempts"][:-1]}
 
+            @_checked
             def recheck():
-                _fresh_listing()
                 require(
                     {s["id"] for s in _native(goal)}
                     == (
@@ -2892,9 +2939,9 @@ def _dispatch(
     def correction_ready(attempt_value, route_value, closed=False):
         release_error = None
 
+        @_checked
         def ready_release():
             nonlocal release_error
-            _fresh_listing()
             try:
                 check_handoff(path, host, route_value)
                 guard()
@@ -3337,10 +3384,11 @@ def _dispatch(
         issued = False
         sent = False
         lead_subscribed = None
+        release_error = None
 
+        @_checked
         def release():
             nonlocal issued, lead_subscribed
-            _fresh_listing()
             require(not needs_watch or enrolled, _ENROLLMENT_FAILED)
             check_handoff(path, host, fresh)
             guard()
@@ -3395,9 +3443,33 @@ def _dispatch(
                 _check_pending(db, goal, slot, state)
             if initiator is not None:
                 _release_guarded(project, goal, state, authorize)
-            _deadline({"expires_at": fresh["receipt"]["body"]["selected_validity"]["valid_until"]})
+            _deadline(
+                {"expires_at": fresh["receipt"]["body"]["selected_validity"]["valid_until"]},
+                _CHECKS_EXPIRED,
+            )
             _deadline(place)
             issued = True
+
+        def checked_release():
+            nonlocal release_error
+            try:
+                release()
+            except Exception as error:
+                release_error = error
+                raise
+
+        def refusal(error):
+            hidden = (
+                fresh.get("account"),
+                info.get("Id"),
+                attempt.get("agent_id"),
+                place.get("project_id"),
+                place.get("workspace_id"),
+                place.get("cwd"),
+                str(path),
+                str(host),
+            )
+            return _seat_reason(error, hidden)
 
         try:
             try:
@@ -3413,27 +3485,36 @@ def _dispatch(
                         info["Name"] if "correction" in attempt else title,
                         rows[-1],
                         guide["prompt"],
-                        release,
+                        checked_release,
                     )
                     # Only the native pre-call refusal can undo a release.
                     # Lost replies and process exits remain reserved.
                     if result == {"withheld": True}:
                         issued = False
-                        raise DispatchError("Seat no longer ready.")
+                        reason = refusal(release_error) if release_error else ""
+                        raise DispatchError(
+                            "Seat no longer ready." + (" " + reason if reason else "")
+                        )
                     sent = True
                     if bind_review is not None and "send_response_sha256" in result:
                         state["review_send_sha256"] = guidance._sha(result["send_response_sha256"])
                         _save(project, goal, state, "sending")
                 elif "reuse" in attempt:
-                    result = _send_reused(place, attempt, info["Name"], guide["prompt"], release)
+                    result = _send_reused(
+                        place, attempt, info["Name"], guide["prompt"], checked_release
+                    )
                     if result == {"withheld": True}:
                         # The native gate positively ruled out the call. Keep
                         # this reservation and message ID for renewed preflight.
                         issued = False
-                        raise DispatchError("Retained seat changed before release.")
+                        reason = refusal(release_error) if release_error else ""
+                        raise DispatchError(
+                            "Retained seat changed before release."
+                            + (" " + reason if reason else "")
+                        )
                     sent = True
                 else:
-                    _send(info["Id"], guide["prompt"], release)
+                    _send(info["Id"], guide["prompt"], checked_release)
                     sent = True
             except direct.DirectRouteError:
                 if not issued:
