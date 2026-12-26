@@ -1,7 +1,7 @@
 //! What reviewers answer, and what the desk makes of it.
 //!
 //! Reviewers never state a result. They list problems and questions, and
-//! [`decide`] turns those into one of three results.
+//! [`decide`] turns those into one of four results.
 
 use serde::{Deserialize, Serialize};
 
@@ -328,6 +328,10 @@ pub struct Consultation {
     pub report: Result<Report, String>,
 }
 
+/// The start of every mark that needs a person, so a pending mark can tell
+/// this result from a review that is still running.
+pub const PERSON: &str = "A person must look";
+
 /// The mark on the reviewed commit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -336,6 +340,8 @@ pub enum Mark {
     Passed,
     /// At least one blocking problem.
     ChangesNeeded,
+    /// A person must look, with the reason in plain words.
+    NeedsPerson(String),
     /// The review is incomplete, with the reason.
     NotReviewed(String),
 }
@@ -356,15 +362,6 @@ pub struct Outcome {
     pub left_out: Vec<Specialist>,
 }
 
-impl Outcome {
-    /// Whether a possible leak or loss of data is still unanswered, or a
-    /// specialist was not asked. It blocks nothing, but it must not look settled.
-    #[must_use]
-    pub fn doubts(&self) -> bool {
-        !self.left_out.is_empty() || self.open_questions.iter().any(|q| q.harm.is_grave())
-    }
-}
-
 /// The checker's seat name.
 pub const CHECKER: &str = "REV A";
 
@@ -373,7 +370,10 @@ pub const CHECKER: &str = "REV A";
 /// Nobody overrules a leak, lost data or what a specialist found. Any other problem
 /// of the checker is one of its [`Report::claims`] and needs a specialist's yes.
 /// A specialist settles only what the checker asked or claimed, and only with
-/// proof. A change with `unreadable` files is never called reviewed.
+/// proof. A proven problem always comes first. A missing specialist is not
+/// reviewed; an unreadable file, a specialist the limit left out and an open
+/// question about a leak or lost data need a person. A change with `unreadable`
+/// files is never called reviewed.
 #[must_use]
 pub fn decide(
     checker: &Report,
@@ -452,12 +452,34 @@ pub fn decide(
     if !unreadable.is_empty() {
         gaps.push(format!("nobody can read: {}", unreadable.join(", ")));
     }
-    let mark = if !gaps.is_empty() {
-        Mark::NotReviewed(gaps.join("; "))
-    } else if blocking.is_empty() {
-        Mark::Passed
-    } else {
+    let mut person = Vec::new();
+    if missing.is_empty() && !unreadable.is_empty() {
+        person.push(format!("nobody can read: {}", unreadable.join(", ")));
+    }
+    if !left_out.is_empty() {
+        let seats: Vec<_> = left_out.iter().map(|who| who.seat()).collect();
+        person.push(format!("not asked: {}", seats.join(", ")));
+    }
+    let mut worried: Vec<&str> = Vec::new();
+    for question in open_questions.iter().filter(|q| q.harm.is_grave()) {
+        if !worried.contains(&question.file.as_str()) {
+            worried.push(&question.file);
+        }
+    }
+    if !worried.is_empty() {
+        person.push(format!(
+            "open question about a leak or lost data: {}",
+            worried.join(", ")
+        ));
+    }
+    let mark = if !blocking.is_empty() {
         Mark::ChangesNeeded
+    } else if !missing.is_empty() {
+        Mark::NotReviewed(gaps.join("; "))
+    } else if !person.is_empty() {
+        Mark::NeedsPerson(person.join("; "))
+    } else {
+        Mark::Passed
     };
     Outcome {
         mark,
@@ -781,12 +803,11 @@ mod tests {
             (Mark::Passed, 0)
         );
         let unsure = decide(&checker, &[answered(&q, Verdict::CannotTell)]);
-        assert_eq!(
-            (unsure.mark, unsure.open_questions.len()),
-            (Mark::Passed, 1)
-        );
+        assert_eq!(unsure.open_questions.len(), 1);
+        assert!(matches!(unsure.mark, Mark::NeedsPerson(_)));
         let left_out = decide(&checker, &[]);
         assert_eq!(left_out.open_questions.len(), 1);
+        assert!(matches!(left_out.mark, Mark::NeedsPerson(_)));
         // A specialist cannot settle what it brings up itself, in any words.
         let mut own = answered(&q, Verdict::NoProblem);
         own.report.as_mut().unwrap().questions = vec![q.clone()];
@@ -807,12 +828,18 @@ mod tests {
             questions: vec![],
             report: Err("no answer".to_owned()),
         };
-        let outcome = decide(&report(vec![grave("a")], vec![], vec![]), &[lost]);
+        // A proven problem always wins over the gap.
+        let outcome = decide(
+            &report(vec![grave("a")], vec![], vec![]),
+            std::slice::from_ref(&lost),
+        );
+        assert_eq!(outcome.mark, Mark::ChangesNeeded);
+        assert_eq!(outcome.blocking.len(), 1);
+        let empty = decide(&report(vec![], vec![], vec![]), std::slice::from_ref(&lost));
         assert_eq!(
-            outcome.mark,
+            empty.mark,
             Mark::NotReviewed("specialist missing: REV DB".to_owned())
         );
-        assert_eq!(outcome.blocking.len(), 1);
     }
 
     #[test]
@@ -820,8 +847,97 @@ mod tests {
         let outcome = super::decide(&report(vec![], vec![], vec![]), &[], vec![], &["a.bin"]);
         assert_eq!(
             outcome.mark,
-            Mark::NotReviewed("nobody can read: a.bin".to_owned())
+            Mark::NeedsPerson("nobody can read: a.bin".to_owned())
         );
+    }
+
+    #[test]
+    fn one_result_covers_every_row_in_order_and_several_at_once() {
+        let lost = |who| Consultation {
+            specialist: who,
+            questions: vec![],
+            report: Err("no answer".to_owned()),
+        };
+        let leak = question("leak.rs", Harm::Leak, Specialist::Security);
+        let data = question("data.rs", Harm::Data, Specialist::Database);
+        let ordinary = question("small.rs", Harm::UserError, Specialist::Contracts);
+        let marked = |blocking, questions, left_out, unreadable| {
+            super::decide(
+                &report(blocking, questions, vec![]),
+                &[lost(Specialist::Database)],
+                left_out,
+                unreadable,
+            )
+            .mark
+        };
+        // A proven problem gives ChangesNeeded, also with every gap at once.
+        assert_eq!(
+            marked(vec![grave("p.rs")], vec![], vec![], &[]),
+            Mark::ChangesNeeded
+        );
+        assert_eq!(
+            marked(
+                vec![grave("p.rs"), finding("q.rs")],
+                vec![leak.clone(), data.clone()],
+                vec![Specialist::Security],
+                &["a.bin", "b.bin"],
+            ),
+            Mark::ChangesNeeded
+        );
+        // Then a missing specialist gives NotReviewed, with the old reason.
+        assert_eq!(
+            marked(vec![], vec![], vec![], &[]),
+            Mark::NotReviewed("specialist missing: REV DB".to_owned())
+        );
+        assert_eq!(
+            marked(vec![], vec![], vec![], &["a.bin"]),
+            Mark::NotReviewed("specialist missing: REV DB; nobody can read: a.bin".to_owned())
+        );
+        // Then what was not checked needs a person, with files by name.
+        let no_missing = |blocking, questions, left_out, unreadable| {
+            super::decide(
+                &report(blocking, questions, vec![]),
+                &[],
+                left_out,
+                unreadable,
+            )
+            .mark
+        };
+        assert_eq!(
+            no_missing(vec![], vec![], vec![], &["a.bin", "b.bin"]),
+            Mark::NeedsPerson("nobody can read: a.bin, b.bin".to_owned())
+        );
+        assert_eq!(
+            no_missing(vec![], vec![], vec![Specialist::Contracts], &[]),
+            Mark::NeedsPerson("not asked: REV API".to_owned())
+        );
+        assert_eq!(
+            no_missing(vec![], vec![leak.clone(), leak.clone()], vec![], &[]),
+            Mark::NeedsPerson("open question about a leak or lost data: leak.rs".to_owned())
+        );
+        assert_eq!(
+            no_missing(
+                vec![],
+                vec![leak, data, ordinary],
+                vec![Specialist::Contracts],
+                &["dir/a.bin"],
+            ),
+            Mark::NeedsPerson(
+                "nobody can read: dir/a.bin; not asked: REV API; open question about a leak or lost data: leak.rs, data.rs"
+                    .to_owned()
+            )
+        );
+        // Ordinary questions do not keep a complete review from passing.
+        assert_eq!(
+            no_missing(
+                vec![],
+                vec![question("q.rs", Harm::UserError, Specialist::Contracts)],
+                vec![],
+                &[]
+            ),
+            Mark::Passed
+        );
+        assert_eq!(no_missing(vec![], vec![], vec![], &[]), Mark::Passed);
     }
 
     #[test]

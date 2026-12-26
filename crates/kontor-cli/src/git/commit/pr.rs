@@ -398,6 +398,7 @@ mod tests {
             branch_types: None,
             branch_display_order: None,
             branch_rules: None,
+            commit_message: Default::default(),
         };
         let options = Options::default();
         let context = PrContext {

@@ -27,6 +27,43 @@ pub(crate) struct Settings {
     pub base_branch: Option<String>,
 }
 
+/// Optional commit-message service settings from `project.commit_message`.
+///
+/// Every key is optional. Missing `service` or login falls back to the simple
+/// heuristic message, and missing `prompt_file` uses the built-in prompt.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CommitMessageSettings {
+    pub service: Option<String>,
+    pub prompt_file: Option<String>,
+    pub user_env: Option<String>,
+    pub token_env: Option<String>,
+}
+
+pub(crate) const DEFAULT_USER_ENV: &str = "JIRA_EMAIL";
+
+impl CommitMessageSettings {
+    /// The environment variable holding the user name or e-mail; the part
+    /// before `@` is sent to the service.
+    pub(crate) fn user_env_name(&self) -> &str {
+        self.user_env.as_deref().unwrap_or(DEFAULT_USER_ENV)
+    }
+
+    /// The configured environment variable holding the service token.
+    pub(crate) fn token_env_name(&self) -> Option<&str> {
+        self.token_env.as_deref().filter(|name| !name.is_empty())
+    }
+
+    /// Both configured environment variable names, so Git children and hooks
+    /// never inherit the login.
+    pub(crate) fn secret_env_names(&self) -> Vec<String> {
+        let mut names = vec![self.user_env_name().to_owned()];
+        if let Some(token) = self.token_env_name() {
+            names.push(token.to_owned());
+        }
+        names
+    }
+}
+
 /// Branch-creation-only values from `project.tracker` and `project.branch`.
 #[derive(Debug, Clone)]
 pub(crate) struct BranchSettings {
@@ -40,6 +77,8 @@ pub(crate) struct BranchSettings {
     pub branch_display_order: Option<Vec<BranchType>>,
     /// The validated project branch rules when `project.branch` is present.
     pub branch_rules: Option<ProjectBranchRules>,
+    /// Optional AI commit-message service settings.
+    pub commit_message: CommitMessageSettings,
 }
 
 pub(crate) fn load(config_dir: Option<&str>) -> Result<Settings, String> {
@@ -141,6 +180,40 @@ fn base_settings(project: &serde_yaml_ng::Mapping) -> Result<Settings, String> {
     })
 }
 
+fn commit_message_settings(
+    project: &serde_yaml_ng::Mapping,
+) -> Result<CommitMessageSettings, String> {
+    let Some(value) = project
+        .get("commit_message")
+        .filter(|value| !value.is_null())
+    else {
+        return Ok(CommitMessageSettings::default());
+    };
+    let mapping = value
+        .as_mapping()
+        .ok_or_else(|| "invalid project.commit_message".to_owned())?;
+    let read = |name: &str| -> Result<Option<String>, String> {
+        match mapping.get(name) {
+            None | Some(Yaml::Null) => Ok(None),
+            Some(value) => {
+                let text = value
+                    .as_str()
+                    .ok_or_else(|| format!("invalid project.commit_message.{name}"))?;
+                if text.chars().any(char::is_control) {
+                    return Err(format!("invalid project.commit_message.{name}"));
+                }
+                Ok(Some(text.trim().to_owned()))
+            }
+        }
+    };
+    Ok(CommitMessageSettings {
+        service: read("service")?,
+        prompt_file: read("prompt_file")?,
+        user_env: read("user_env")?,
+        token_env: read("token_env")?,
+    })
+}
+
 fn branch_settings(project: &serde_yaml_ng::Mapping) -> Result<BranchSettings, String> {
     let tracker = tracker_settings(project)?;
     let tracker_site = tracker.site;
@@ -213,6 +286,7 @@ fn branch_settings(project: &serde_yaml_ng::Mapping) -> Result<BranchSettings, S
         branch_types,
         branch_display_order,
         branch_rules,
+        commit_message: commit_message_settings(project)?,
     })
 }
 
