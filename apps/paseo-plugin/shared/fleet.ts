@@ -3,38 +3,52 @@ import { z } from "zod";
 
 /** One step holds one model, or alternatives of equal rank. Each is `alias@effort`, or a bare alias without effort levels. */
 const step = z.array(z.string().min(1)).min(1);
-const chains = z.record(z.string(), z.array(step));
-export const atLimitSchema = z.enum(["wait", "move", "ask"]);
-export type AtLimit = z.infer<typeof atLimitSchema>;
+export const fleetChainsSchema = z.record(z.string(), z.array(step));
+const roomState = z.enum(["ready", "limited", "unknown"]);
+/** `unknown` means that no source reports this vendor's limit. It is not the same as ready. */
+export const vendorRoomSchema = z.object({ vendor: z.string(), label: z.string(), state: roomState, until: z.string().nullable() });
+export type VendorRoom = z.infer<typeof vendorRoomSchema>;
+/** The prototype's labels for vendors ZeroSub does not manage; Claude and ChatGPT come from limit-switch.ts. */
+export const OTHER_VENDOR_LABELS: Readonly<Record<string, string>> = { deepseek: "DeepSeek", xai: "xAI" };
+
+const model = z.object({ alias: z.string(), id: z.string(), vendor: z.string(), efforts: z.array(z.string()), free: z.boolean(), usable: z.boolean() });
+export type FleetModel = z.infer<typeof model>;
 
 /** The project's fleet as the page shows it: the configuration file joined with the room each vendor reports. */
 export const fleetViewSchema = z.object({
-  revision: z.string(), activeSince: z.string().nullable(), folder: z.string(),
-  models: z.array(z.object({ alias: z.string(), id: z.string(), vendor: z.string(), efforts: z.array(z.string()), free: z.boolean() })),
-  chains,
+  revision: z.string(), active: z.boolean(), activeSince: z.string().nullable(), folder: z.string(),
+  models: z.array(model),
+  chains: fleetChainsSchema,
   roles: z.array(z.object({ ref: z.string(), team: z.string(), name: z.string(), chain: z.string(), avoids: z.string().nullable() })),
-  /** `unknown` means that no source reports this vendor's limit. It is not the same as ready. */
-  room: z.array(z.object({ vendor: z.string(), label: z.string(), state: z.enum(["ready", "limited", "unknown"]), until: z.string().nullable() })),
-  chats: z.object({ follows: z.string(), atLimit: atLimitSchema }),
+  room: z.array(vendorRoomSchema),
 });
 export type FleetView = z.infer<typeof fleetViewSchema>;
 export type FleetRole = FleetView["roles"][number];
-export type FleetModel = FleetView["models"][number];
 
-export const fleetDraftSchema = z.object({ chains, bindings: z.record(z.string(), z.string()), atLimit: atLimitSchema });
+export const fleetDraftSchema = z.object({ chains: fleetChainsSchema, bindings: z.record(z.string(), z.string()) });
 export type FleetDraft = z.infer<typeof fleetDraftSchema>;
 
-const change = z.object({ ref: z.string(), before: z.array(step), after: z.array(step) });
+const change = z.object({
+  ref: z.string(), before: z.array(step), after: z.array(step),
+  settings: z.array(z.string()).optional(), now: z.string().nullable().optional(),
+});
 export const readFleet = defineRpc({ name: "fleet.read", input: z.object({}), output: fleetViewSchema });
 /** Writes nothing. `approval` names exactly the change that was shown. */
 export const checkFleet = defineRpc({ name: "fleet.check", input: z.object({ revision: z.string(), draft: fleetDraftSchema }),
-  output: z.object({ approval: z.string().nullable(), changes: z.array(change), atLimit: atLimitSchema.nullable(), restart: z.boolean(), problems: z.array(z.string()) }) });
+  output: z.object({ approval: z.string().nullable(), changes: z.array(change), restart: z.boolean(), problems: z.array(z.string()), unchanged: z.boolean().optional() }) });
 export type FleetCheck = z.infer<typeof checkFleet.output>;
-export const applyFleet = defineRpc({ name: "fleet.apply", input: z.object({ approval: z.string() }),
-  output: z.object({ state: z.enum(["applied", "restored", "uncertain"]), message: z.string() }) });
-export type FleetApplied = z.infer<typeof applyFleet.output>;
+export const fleetAppliedSchema = z.object({ state: z.enum(["applied", "restored", "uncertain"]), message: z.string() });
+export type FleetApplied = z.infer<typeof fleetAppliedSchema>;
+export const fleetApplyResultSchema = z.union([z.object({ state: z.literal("running") }), fleetAppliedSchema]);
+export type FleetApplyResult = z.infer<typeof fleetApplyResultSchema>;
+/** Applying runs once; a call that is still busy answers running and is asked again with the same approval. */
+export const applyFleet = defineRpc({ name: "fleet.apply", input: z.object({ approval: z.string() }), output: fleetApplyResultSchema });
+/** One host read shared by concurrent callers; a call that is still busy answers running. */
+export const readFleetRoom = defineRpc({ name: "fleet.room", input: z.object({ hostId: z.string().min(1), vendors: z.array(z.string().min(1)).max(64) }),
+  output: z.union([z.object({ state: z.literal("running") }), z.object({ room: z.array(vendorRoomSchema) })]) });
+export type FleetRoomResult = z.infer<typeof readFleetRoom.output>;
 
-export const draftOf = (view: FleetView): FleetDraft => ({ chains: view.chains, atLimit: view.chats.atLimit,
+export const draftOf = (view: FleetView): FleetDraft => ({ chains: view.chains,
   bindings: Object.fromEntries(view.roles.map((role) => [role.ref, role.chain])) });
 export const stepsOf = (draft: FleetDraft, ref: string): readonly string[][] => draft.chains[draft.bindings[ref] ?? ""] ?? [];
 export const sharedWith = (view: FleetView, draft: FleetDraft, ref: string): FleetRole[] =>
@@ -46,7 +60,7 @@ export const changedRoles = (view: FleetView, draft: FleetDraft): FleetRole[] =>
   const before = draftOf(view);
   return view.roles.filter((role) => !same(stepsOf(before, role.ref), stepsOf(draft, role.ref)));
 };
-export const isChanged = (view: FleetView, draft: FleetDraft) => draft.atLimit !== view.chats.atLimit || changedRoles(view, draft).length > 0;
+export const isChanged = (view: FleetView, draft: FleetDraft) => changedRoles(view, draft).length > 0;
 
 /** Replaces the steps of one role. `only` first gives it a chain of its own, so the roles it shared with stay as they are. */
 export function editSteps(view: FleetView, draft: FleetDraft, role: FleetRole, steps: string[][], only: boolean): FleetDraft {
@@ -61,8 +75,8 @@ export function editSteps(view: FleetView, draft: FleetDraft, role: FleetRole, s
 /** The room a step has: its best alternative counts. */
 export function stepRoom(view: FleetView, names: readonly string[]): "ready" | "limited" | "unknown" {
   const states = names.map((name) => {
-    const vendor = view.models.find((model) => model.alias === parseStep(name).alias)?.vendor;
-    return view.room.find((room) => room.vendor === vendor)?.state ?? "unknown";
+    const vendor = view.models.find((entry) => entry.alias === parseStep(name).alias)?.vendor;
+    return view.room.find((entry) => entry.vendor === vendor)?.state ?? "unknown";
   });
   return states.includes("ready") ? "ready" : states.includes("unknown") ? "unknown" : "limited";
 }

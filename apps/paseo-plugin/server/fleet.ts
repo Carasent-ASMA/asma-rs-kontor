@@ -1,0 +1,372 @@
+import { spawn } from "node:child_process";
+import { dirname, join } from "node:path";
+import type { PluginServerContext } from "@getpaseo/plugin/server";
+import { z } from "zod";
+import {
+  applyFleet, checkFleet, fleetChainsSchema, OTHER_VENDOR_LABELS, readFleet, readFleetRoom,
+  type FleetApplied, type FleetView, type VendorRoom,
+} from "../shared/fleet";
+import { teamsSourceBindings } from "../shared/teams-source-bindings";
+import type { TeamsTemplatesData } from "../shared/teams-source-snapshot";
+import { readConfig, type KontorPluginConfig } from "./config";
+import { sourceCatalog } from "./read-sources";
+import { createTeamsSourceAdapter } from "./teams-source-adapter";
+import { connected, openLocal, type Open } from "./capacity-host";
+import { VENDORS, zerosubAccountReady, zerosubState, type ZeroSubAccount } from "./limit-switch";
+
+export const FLEET_OUTPUT_LIMIT = 256 * 1024;
+export const FLEET_CALL_WAIT_MS = 20_000;
+/** The program is local; a read or check that hangs is stopped well inside one plugin call. */
+export const FLEET_COMMAND_BUDGET_MS = 20_000;
+export const FLEET_ROOM_TIMEOUT_MS = 50_000;
+
+export const FLEET_MISSING_MESSAGE = "The kontor-fleet program could not be found. Update Kontor or its plugin configuration.";
+export const OLD_PROGRAM_MESSAGE = "This kontor-fleet program cannot edit the fleet. Update Kontor to change the fleet here.";
+export const APPLY_UNCLEAR_MESSAGE = "Kontor did not answer clearly. Check what is active before you change anything again.";
+export const CHECK_UNCLEAR_MESSAGE = "The fleet editor did not answer clearly. Nothing was changed.";
+export const READ_UNCLEAR_MESSAGE = "The fleet could not be read.";
+const MAX_TRACKED = 64;
+const RUNNING = Symbol("running");
+
+export type EditFailure = "missing" | "timeout" | "size" | "spawn" | null;
+export type EditOutcome = { stdout: string; stderr: string; code: number | null; failure: EditFailure };
+export type ApplyOutcome = { stdout: string; code: number | null; failure: "missing" | "spawn" | "size" | null };
+export type RunEdit = (command: string, args: string[], stdin: string) => Promise<EditOutcome>;
+export type SpawnApply = (command: string, args: string[], stdin: string) => Promise<ApplyOutcome>;
+
+type Templates = TeamsTemplatesData["templates"];
+export type FleetDependencies = {
+  config?: KontorPluginConfig;
+  runEdit?: RunEdit;
+  spawnApply?: SpawnApply;
+  readTemplates?: () => Promise<Templates>;
+  open?: Open;
+  waitMs?: number;
+  now?: () => number;
+};
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+const messageOf = (reason: unknown, fallback: string) =>
+  typeof reason === "string" && reason.trim() ? reason.trim() : fallback;
+
+/** `kontor-fleet` lives beside the configured `kontor`; a bare command is looked up on PATH. */
+export function fleetCommand(config: Pick<KontorPluginConfig, "cliCommand">): string {
+  const command = config.cliCommand;
+  return command.includes("/") || command.includes("\\") ? join(dirname(command), "kontor-fleet") : "kontor-fleet";
+}
+
+export function editEnvironment(): NodeJS.ProcessEnv {
+  return {
+    PATH: process.env.PATH ?? "",
+    HOME: process.env.HOME ?? "",
+    ...(process.env.XDG_STATE_HOME ? { XDG_STATE_HOME: process.env.XDG_STATE_HOME } : {}),
+  };
+}
+
+export const runEditCommand: RunEdit = (command, args, stdin) => new Promise((resolve) => {
+  const child = spawn(command, args, { env: editEnvironment(), stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
+  let stdout = "", stderr = "", size = 0, code: number | null = null, failure: EditFailure = null, done = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const finish = () => {
+    if (done) return;
+    done = true;
+    if (timer) clearTimeout(timer);
+    resolve({ stdout, stderr, code, failure });
+  };
+  timer = setTimeout(() => { if (done) return; failure = "timeout"; child.kill("SIGKILL"); finish(); }, FLEET_COMMAND_BUDGET_MS);
+  child.stdout?.on("data", (chunk: Buffer) => {
+    if (done) return;
+    size += chunk.length;
+    if (size > FLEET_OUTPUT_LIMIT) { failure = "size"; child.kill("SIGKILL"); finish(); return; }
+    stdout += chunk.toString("utf8");
+  });
+  child.stderr?.on("data", (chunk: Buffer) => { if (stderr.length < 64 * 1024) stderr += chunk.toString("utf8"); });
+  child.on("error", (error) => {
+    failure = (error as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : "spawn";
+    finish();
+  });
+  child.on("close", (exitCode) => { code = exitCode; finish(); });
+  child.stdin?.on("error", () => {});
+  child.stdin?.end(stdin);
+});
+
+export const spawnApplyCommand: SpawnApply = (command, args, stdin) => new Promise((resolve) => {
+  const child = spawn(command, args, { detached: true, env: editEnvironment(), stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
+  let stdout = "", size = 0, code: number | null = null, failure: "missing" | "spawn" | "size" | null = null, done = false;
+  const finish = () => {
+    if (done) return;
+    done = true;
+    resolve({ stdout, code, failure });
+  };
+  child.stdout?.on("data", (chunk: Buffer) => {
+    if (done) return;
+    size += chunk.length;
+    if (size > FLEET_OUTPUT_LIMIT) { failure = "size"; child.kill("SIGTERM"); finish(); return; }
+    stdout += chunk.toString("utf8");
+  });
+  child.on("error", (error) => {
+    failure = (error as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : "spawn";
+    finish();
+  });
+  child.on("close", (exitCode) => { code = exitCode; finish(); });
+  child.stdin?.on("error", () => {});
+  child.stdin?.end(stdin);
+  // Detached: a plugin reload or worker exit never kills a running update.
+  child.unref();
+});
+
+const fileModelSchema = z.object({
+  alias: z.string(), id: z.string(), vendor: z.string(), efforts: z.array(z.string()), free: z.boolean(), usable: z.boolean(),
+});
+const policySchema = z.object({
+  revision: z.string(), active: z.boolean(), folder: z.string(),
+  models: z.array(fileModelSchema), chains: fleetChainsSchema,
+  bindings: z.record(z.string(), z.string()), independent_of: z.record(z.string(), z.string()),
+});
+type PolicyView = z.infer<typeof policySchema>;
+
+const approvalSchema = z.object({
+  status: z.literal("approval_required"), approval: z.string().min(1),
+  roles: z.record(z.string(), z.object({
+    before: z.array(z.array(z.string().min(1))), after: z.array(z.array(z.string().min(1))),
+    settings: z.array(z.string()), now: z.string().nullable(),
+  })),
+  changes: z.array(z.string()), restart: z.boolean(),
+});
+
+type ProgramDocument = { document: Record<string, unknown> } | { problem: string };
+
+function programDocument(outcome: EditOutcome, requireStatus = true): ProgramDocument {
+  if (outcome.failure === "missing") return { problem: FLEET_MISSING_MESSAGE };
+  try {
+    const parsed: unknown = JSON.parse(outcome.stdout.trim());
+    if (isRecord(parsed) && (!requireStatus || typeof parsed.status === "string")) return { document: parsed };
+  } catch { /* fall through to the failure sentence */ }
+  if (outcome.failure === "size") return { problem: "The fleet editor answered with too much output." };
+  if (outcome.failure === "timeout") return { problem: "The fleet editor did not answer in time." };
+  if (outcome.code === 2 || /invalid choice|unrecognized arguments|usage:/i.test(outcome.stderr)) return { problem: OLD_PROGRAM_MESSAGE };
+  return { problem: READ_UNCLEAR_MESSAGE };
+}
+
+function applyDocument(outcome: ApplyOutcome): FleetApplied {
+  if (outcome.failure === "missing") return { state: "uncertain", message: FLEET_MISSING_MESSAGE };
+  if (outcome.failure === "size") return { state: "uncertain", message: "The fleet editor answered with too much output." };
+  if (outcome.failure === "spawn") return { state: "uncertain", message: APPLY_UNCLEAR_MESSAGE };
+  let parsed: unknown;
+  try { parsed = JSON.parse(outcome.stdout.trim()); } catch { parsed = null; }
+  if (!isRecord(parsed) || typeof parsed.status !== "string") {
+    if (outcome.code === 2 || /invalid choice|unrecognized arguments|usage:/i.test(outcome.stdout)) return { state: "uncertain", message: OLD_PROGRAM_MESSAGE };
+    return { state: "uncertain", message: APPLY_UNCLEAR_MESSAGE };
+  }
+  const status = parsed.status;
+  const reason = typeof parsed.reason === "string" && parsed.reason.trim() ? parsed.reason.trim() : null;
+  if (status === "applied") {
+    const roles = typeof parsed.roles === "number" && Number.isInteger(parsed.roles) && parsed.roles > 0 ? parsed.roles : 0;
+    return { state: "applied", message: `Applied${roles ? ` to ${roles} ${roles === 1 ? "role" : "roles"}` : ""}. New work uses it, and the file is saved.` };
+  }
+  if (status === "unchanged") return { state: "applied", message: "Kontor already runs this fleet." };
+  if (status === "restored") return { state: "restored", message: reason ?? "The previous fleet is back, and your edits are still here." };
+  if (status === "held") return { state: "restored", message: reason ?? "Nothing was changed." };
+  if (status === "uncertain") return { state: "uncertain", message: reason ?? APPLY_UNCLEAR_MESSAGE };
+  return { state: "uncertain", message: reason ?? APPLY_UNCLEAR_MESSAGE };
+}
+
+/** Team names come from the existing team-templates source; no separate list is kept here. */
+export async function readTeamTemplates(): Promise<Templates> {
+  try {
+    const catalog = sourceCatalog();
+    const { formats } = teamsSourceBindings(catalog.sources);
+    if (!formats.templates) return [];
+    const snapshot = await createTeamsSourceAdapter(catalog, formats).read({ sourceId: "templates" });
+    return snapshot.data?.kind === "templates" ? snapshot.data.templates : [];
+  } catch {
+    return [];
+  }
+}
+
+const displayRole = (value: string) => value.split(/[-_\s]+/).filter(Boolean)
+  .map((word) => word[0]!.toUpperCase() + word.slice(1)).join(" ");
+
+/** Every configured binding becomes one page role; team names join only the already-read templates. */
+export function rolesFromBindings(
+  bindings: Readonly<Record<string, string>>, independentOf: Readonly<Record<string, string>>, templates: Templates,
+): FleetView["roles"] {
+  const ordered = [...templates].sort((a, b) => b.version - a.version);
+  return Object.entries(bindings).map(([ref, chain]) => {
+    const parts = ref.split("/");
+    let team: string, name: string;
+    if ((parts[0] === "team" || parts[0] === "committee") && parts.length === 3) {
+      const [, groupId, slotId] = parts as [string, string, string];
+      const template = ordered.find((item) => item.id === groupId);
+      team = template?.name ?? (parts[0] === "committee" ? "Committee" : groupId);
+      name = displayRole(slotId);
+    } else if (parts[0] === "leadership" && parts.length === 3) {
+      const template = ordered.find((item) => item.id === parts[1]);
+      team = template?.name ?? "Leadership";
+      name = displayRole(parts[2]!);
+    } else if (parts[0] === "advisor" && parts.length === 2) {
+      const template = ordered.find((item) => item.id === parts[1]);
+      team = template?.name ?? "Advisor";
+      name = displayRole(parts[1]!);
+    } else {
+      team = "Other";
+      name = ref;
+    }
+    return { ref, team, name, chain, avoids: independentOf[ref] ?? null };
+  });
+}
+
+function familyForVendor(vendor: string): string | null {
+  if (vendor === "anthropic" || vendor === "claude") return "claude";
+  if (vendor === "openai" || vendor === "codex") return "codex";
+  return null;
+}
+
+function labelForVendor(vendor: string, family: string | null): string {
+  if (family === "claude" && VENDORS.claude) return VENDORS.claude;
+  if (family === "codex" && VENDORS.codex) return VENDORS.codex;
+  return OTHER_VENDOR_LABELS[vendor] ?? vendor;
+}
+
+function accountAtLimit(account: ZeroSubAccount): boolean {
+  if (account.disabled || account.auth !== "subscription") return false;
+  return account.limitedUntil !== null || account.ceilingHit === true || /^(?:limited|exhausted)$/i.test(account.status);
+}
+
+function earliestUntil(accounts: readonly ZeroSubAccount[]): string | null {
+  const times = accounts.map((account) => account.limitedUntil).filter((value): value is string => typeof value === "string" && value.length > 0);
+  if (!times.length) return null;
+  const dated = times.map((value) => [Date.parse(value), value] as const).filter(([parsed]) => Number.isFinite(parsed));
+  if (!dated.length) return times[0]!;
+  dated.sort((left, right) => left[0] - right[0]);
+  return dated[0]![1];
+}
+
+/** Room for one vendor: ready only under Limit switch's account rule; limited with earliest reset; else unknown. */
+export function roomsForVendors(vendors: readonly string[], accounts: readonly ZeroSubAccount[] | null): Record<string, VendorRoom> {
+  const result: Record<string, VendorRoom> = {};
+  for (const vendor of new Set(vendors)) {
+    const family = familyForVendor(vendor);
+    const label = labelForVendor(vendor, family);
+    if (accounts === null || family === null) { result[vendor] = { vendor, label, state: "unknown", until: null }; continue; }
+    const mine = accounts.filter((account) => account.family === family);
+    if (!mine.length) { result[vendor] = { vendor, label, state: "unknown", until: null }; continue; }
+    if (mine.some(zerosubAccountReady)) { result[vendor] = { vendor, label, state: "ready", until: null }; continue; }
+    const limited = mine.filter(accountAtLimit);
+    if (limited.length) { result[vendor] = { vendor, label, state: "limited", until: earliestUntil(limited) }; continue; }
+    result[vendor] = { vendor, label, state: "unknown", until: null };
+  }
+  return result;
+}
+
+function remember<K, V>(map: Map<K, V>, key: K, value: V) {
+  map.set(key, value);
+  if (map.size > MAX_TRACKED) map.delete(map.keys().next().value as K);
+}
+
+async function waitOrRunning<T>(promise: Promise<T>, ms: number): Promise<T | typeof RUNNING> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<typeof RUNNING>((resolve) => { timer = setTimeout(() => resolve(RUNNING), ms); }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function zerosubAccounts(hostId: string, open: Open): Promise<ZeroSubAccount[] | null> {
+  try {
+    const raw = await connected(hostId, open, FLEET_ROOM_TIMEOUT_MS, (client) => client.invokePluginRpc("zerosub", "zerosub.state", {}));
+    const parsed = zerosubState.safeParse(raw);
+    return parsed.success ? parsed.data.accounts : null;
+  } catch {
+    return null;
+  }
+}
+
+export function contributeFleet(server: PluginServerContext, deps: FleetDependencies = {}): () => void {
+  const config = deps.config ?? readConfig();
+  const runEdit = deps.runEdit ?? runEditCommand;
+  const spawnApply = deps.spawnApply ?? spawnApplyCommand;
+  const templates = deps.readTemplates ?? readTeamTemplates;
+  const open = deps.open ?? openLocal;
+  const waitMs = deps.waitMs ?? FLEET_CALL_WAIT_MS;
+  const command = fleetCommand(config);
+  const checked = new Map<string, { revision: string; chains: Record<string, string[][]>; bindings: Record<string, string> }>();
+  const jobs = new Map<string, Promise<FleetApplied>>();
+  const roomJobs = new Map<string, Promise<Record<string, VendorRoom>>>();
+
+  async function readView(): Promise<FleetView> {
+    const outcome = await runEdit(command, ["edit"], "");
+    const result = programDocument(outcome, false);
+    if ("problem" in result) throw new Error(result.problem);
+    const document = result.document;
+    if (document.status === "held") throw new Error(messageOf(document.reason, READ_UNCLEAR_MESSAGE));
+    const parsed = policySchema.safeParse(document);
+    if (!parsed.success) throw new Error(READ_UNCLEAR_MESSAGE);
+    const policy: PolicyView = parsed.data;
+    return {
+      revision: policy.revision, active: policy.active, activeSince: null, folder: policy.folder,
+      models: policy.models, chains: policy.chains,
+      roles: rolesFromBindings(policy.bindings, policy.independent_of, await templates()), room: [],
+    };
+  }
+
+  server.handle(readFleet, async () => readView());
+  server.handle(checkFleet, async (input) => {
+    const outcome = await runEdit(command, ["edit", "--draft", "-"], JSON.stringify({
+      revision: input.revision, chains: input.draft.chains, bindings: input.draft.bindings,
+    }));
+    const result = programDocument(outcome);
+    if ("problem" in result) return { approval: null, changes: [], restart: false, problems: [result.problem], unchanged: false };
+    const document = result.document;
+    if (document.status === "held") {
+      return { approval: null, changes: [], restart: false, problems: [messageOf(document.reason, CHECK_UNCLEAR_MESSAGE)], unchanged: false };
+    }
+    if (document.status === "unchanged") return { approval: null, changes: [], restart: false, problems: [], unchanged: true };
+    const parsed = approvalSchema.safeParse(document);
+    if (!parsed.success) return { approval: null, changes: [], restart: false, problems: [CHECK_UNCLEAR_MESSAGE], unchanged: false };
+    const approval = parsed.data;
+    remember(checked, approval.approval, {
+      revision: input.revision,
+      chains: JSON.parse(JSON.stringify(input.draft.chains)),
+      bindings: JSON.parse(JSON.stringify(input.draft.bindings)),
+    });
+    return {
+      approval: approval.approval,
+      changes: Object.entries(approval.roles).sort(([left], [right]) => left.localeCompare(right)).map(([ref, role]) => ({
+        ref, before: role.before, after: role.after, settings: role.settings, now: role.now,
+      })),
+      restart: approval.restart, problems: [], unchanged: false,
+    };
+  });
+  server.handle(applyFleet, async (input) => {
+    const draft = checked.get(input.approval);
+    if (!draft) throw new Error("Review the change again.");
+    let job = jobs.get(input.approval);
+    if (!job) {
+      job = spawnApply(command, ["edit", "--draft", "-", "--yes", input.approval], JSON.stringify(draft))
+        .then(applyDocument).catch(() => ({ state: "uncertain", message: APPLY_UNCLEAR_MESSAGE } as FleetApplied));
+      jobs.set(input.approval, job);
+    }
+    const result = await waitOrRunning(job, waitMs);
+    return result === RUNNING ? { state: "running" as const } : result;
+  });
+  server.handle(readFleetRoom, async (input) => {
+    if (!input.vendors.length) return { room: [] };
+    const unique = [...new Set(input.vendors)];
+    const key = `${input.hostId}\0${[...unique].sort().join("\0")}`;
+    let job = roomJobs.get(key);
+    if (!job) {
+      job = zerosubAccounts(input.hostId, open).then((accounts) => roomsForVendors(unique, accounts));
+      remember(roomJobs, key, job);
+    }
+    const result = await waitOrRunning(job, waitMs);
+    if (result === RUNNING) return { state: "running" as const };
+    return { room: input.vendors.map((vendor) => result[vendor]!) };
+  });
+  return () => {};
+}

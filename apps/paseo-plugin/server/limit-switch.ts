@@ -8,7 +8,7 @@ import { hasKontorLabels } from "./labels";
 import type { SwitchSession } from "./session-switch";
 
 /** The vendors whose accounts ZeroSub manages, by Paseo provider. Only their limits end in a ZeroSub row. */
-const VENDORS: Readonly<Record<string, string>> = { claude: "Claude", codex: "ChatGPT" };
+export const VENDORS: Readonly<Record<string, string>> = { claude: "Claude", codex: "ChatGPT" };
 /** The words of Claude's and ChatGPT's limit messages, wide enough for all of ZeroSub's patterns. Other turn ends cost one read. */
 const LIMIT_WORDS = /(?:hit|reached) your|usage[ _]limit|out of (?:[\w-]+ )?(?:usage|credits)|(?:usage|extra) (?:credits|usage|allocation)|spend(?:ing)? (?:limit|cap)|include usage/i;
 const LIMIT_TEXT_MAX = 1_000;
@@ -39,12 +39,18 @@ const stayedRow = z.object({
   }).refine((row) => row.from === row.to),
 });
 
-const zerosubState = z.object({
+export const zerosubState = z.object({
   version: z.literal(1), autoSwitch: z.literal(true),
   accounts: z.array(z.object({
     family: z.string(), status: z.string(), auth: z.string(), disabled: z.boolean(), limitedUntil: z.string().nullable(), ceilingHit: z.boolean().optional(),
   })),
 });
+export type ZeroSubAccount = z.infer<typeof zerosubState>["accounts"][number];
+/** One ZeroSub account has room exactly under Limit switch's rule. */
+export function zerosubAccountReady(account: ZeroSubAccount): boolean {
+  return account.status === "ready" && account.auth === "subscription" && !account.disabled
+    && !account.limitedUntil && !account.ceilingHit;
+}
 
 type Entry = { item: { type: string; [key: string]: unknown }; turnId?: string; timestamp: string };
 type Deps = {
@@ -57,8 +63,7 @@ type Deps = {
 async function zerosubReady(hostId: string): Promise<ReadonlySet<string> | null> {
   try {
     const state = zerosubState.parse(await connected(hostId, openLocal, 50_000, (client) => client.invokePluginRpc("zerosub", "zerosub.state", {})));
-    return new Set(state.accounts.filter((account) => account.status === "ready" && account.auth === "subscription" && !account.disabled
-      && !account.limitedUntil && !account.ceilingHit).map((account) => account.family));
+    return new Set(state.accounts.filter(zerosubAccountReady).map((account) => account.family));
   } catch { return null; }
 }
 

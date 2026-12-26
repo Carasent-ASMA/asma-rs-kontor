@@ -1,0 +1,239 @@
+import { describe, expect, it, vi } from "vitest";
+import type { PluginServerContext } from "@getpaseo/plugin/server";
+import type { KontorPluginConfig } from "../server/config";
+import {
+  APPLY_UNCLEAR_MESSAGE, FLEET_MISSING_MESSAGE, OLD_PROGRAM_MESSAGE, contributeFleet, editEnvironment,
+  fleetCommand, readTeamTemplates, rolesFromBindings, roomsForVendors, type ApplyOutcome, type EditOutcome,
+} from "../server/fleet";
+import type { ZeroSubAccount } from "../server/limit-switch";
+
+const CONFIG = { cliCommand: "/opt/kontor" } as KontorPluginConfig;
+const REVISION = "a".repeat(64);
+const POLICY = {
+  revision: REVISION, active: true, folder: "/tmp/config",
+  models: [
+    { alias: "opus", id: "claude-opus", vendor: "anthropic", efforts: ["high"], free: false, usable: true },
+    { alias: "sol", id: "gpt", vendor: "openai", efforts: [], free: false, usable: true },
+    { alias: "flash", id: "deepseek/flash", vendor: "deepseek", efforts: ["max"], free: false, usable: false },
+  ],
+  chains: { lead: [["opus@high"], ["sol"]], review: [["sol"], ["opus@high"]] },
+  bindings: {
+    "team/01936f5a-0000-7000-8000-000000000001/builder": "lead",
+    "leadership/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/lsa": "review",
+  },
+  independent_of: { "leadership/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/lsa": "team/01936f5a-0000-7000-8000-000000000001/builder" },
+};
+const TEMPLATES = [{
+  id: "01936f5a-0000-7000-8000-000000000001", version: 2, name: "Plan, build and verify",
+  slots: [{ id: "builder", role: { role: "builder", version: 1 } }],
+}] as unknown as Awaited<ReturnType<typeof readTeamTemplates>>;
+const DRAFT = { chains: { lead: [["opus@high"]], review: [["sol"], ["opus@high"]] },
+  bindings: { "team/01936f5a-0000-7000-8000-000000000001/builder": "lead",
+    "leadership/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/lsa": "review" } };
+
+function editOutcome(document: unknown, code = 0): EditOutcome {
+  return { stdout: JSON.stringify(document), stderr: "", code, failure: null };
+}
+
+function setup(overrides: Partial<Parameters<typeof contributeFleet>[1]> = {}) {
+  const handlers = new Map<string, (input: unknown, context: unknown) => Promise<unknown>>();
+  const server = {
+    handle: (contract: { name: string }, handler: (input: unknown, context: unknown) => Promise<unknown>) => {
+      handlers.set(contract.name, handler);
+      return () => {};
+    },
+  } as unknown as PluginServerContext;
+  const deps = {
+    config: CONFIG,
+    readTemplates: async () => TEMPLATES,
+    runEdit: vi.fn(async (): Promise<EditOutcome> => editOutcome(POLICY)),
+    spawnApply: vi.fn(async (): Promise<ApplyOutcome> => ({ stdout: JSON.stringify({ status: "applied", roles: 1 }), code: 0, failure: null })),
+    waitMs: 50,
+    ...overrides,
+  };
+  contributeFleet(server, deps);
+  const call = async (name: string, input: unknown = {}) => {
+    const handler = handlers.get(name);
+    if (!handler) throw new Error(`Missing handler ${name}`);
+    return await handler(input, { paseo: { hosts: { list: async () => ({ self: { serverId: "host-1" } }) } } });
+  };
+  return { call, deps, handlers };
+}
+
+const approvalDocument = (approval = "digest-1") => ({
+  status: "approval_required", approval,
+  roles: {
+    "team/01936f5a-0000-7000-8000-000000000001/builder": {
+      before: [["opus@high"], ["sol"]], after: [["opus@high"]], settings: ["opus@high: other settings"], now: "gpt (high)",
+    },
+  },
+  changes: ["orchestration/orchestration.yml changed"], restart: true,
+});
+
+describe("fleet server program and view", () => {
+  it("finds kontor-fleet beside a configured path and on PATH for a bare command", () => {
+    expect(fleetCommand({ cliCommand: "/opt/kontor/bin/kontor" })).toBe("/opt/kontor/bin/kontor-fleet");
+    expect(fleetCommand({ cliCommand: "kontor" })).toBe("kontor-fleet");
+    expect(editEnvironment()).toMatchObject({ PATH: expect.any(String), HOME: expect.any(String) });
+  });
+
+  it("joins team names from the existing team templates and keeps other labels from the shared map", () => {
+    const roles = rolesFromBindings(POLICY.bindings, POLICY.independent_of, TEMPLATES);
+    expect(roles).toEqual([
+      { ref: "team/01936f5a-0000-7000-8000-000000000001/builder", team: "Plan, build and verify", name: "Builder", chain: "lead", avoids: null },
+      { ref: "leadership/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/lsa", team: "Leadership", name: "Lsa", chain: "review",
+        avoids: "team/01936f5a-0000-7000-8000-000000000001/builder" },
+    ]);
+    const fallback = rolesFromBindings({ "committee/t/rev-a": "review", "advisor/helper": "lead" }, {}, TEMPLATES);
+    expect(fallback.map((role) => [role.team, role.name])).toEqual([["Committee", "Rev A"], ["Advisor", "Helper"]]);
+  });
+
+  it("reads the policy view from the configured program without extra environment", async () => {
+    const { call, deps } = setup();
+    const view = await call("fleet.read", {});
+    expect(deps.runEdit).toHaveBeenCalledWith("/opt/kontor-fleet", ["edit"], "");
+    expect(view).toMatchObject({ revision: REVISION, active: true, folder: "/tmp/config", room: [] });
+    expect(view.roles[0]).toMatchObject({ team: "Plan, build and verify", avoids: null });
+    expect(view.models[2]).toMatchObject({ alias: "flash", usable: false, vendor: "deepseek" });
+    expect(JSON.stringify(view)).not.toContain("accounts");
+  });
+
+  it("reports a missing program, an older program and one or two folders in clear sentences", async () => {
+    const missing = setup({ runEdit: async () => ({ stdout: "", stderr: "", code: null, failure: "missing" }) });
+    await expect(missing.call("fleet.read", {})).rejects.toThrow(FLEET_MISSING_MESSAGE);
+    const old = setup({ runEdit: async () => ({ stdout: "", stderr: "usage: kontor-fleet\ninvalid choice: 'edit'", code: 2, failure: null }) });
+    await expect(old.call("fleet.read", {})).rejects.toThrow(OLD_PROGRAM_MESSAGE);
+    const folders = setup({ runEdit: async () => editOutcome({ status: "held", reason: "This computer has 2 registered private folders. Choose one with --config-dir." }, 1) });
+    await expect(folders.call("fleet.read", {})).rejects.toThrow("This computer has 2 registered private folders. Choose one with --config-dir.");
+  });
+});
+
+describe("fleet server check and apply", () => {
+  it("keeps the checked draft under its approval and maps every role change", async () => {
+    const runEdit = vi.fn(async (): Promise<EditOutcome> => editOutcome(approvalDocument()));
+    const { call } = setup({ runEdit });
+    const result = await call("fleet.check", { revision: REVISION, draft: DRAFT });
+    expect(runEdit).toHaveBeenCalledWith("/opt/kontor-fleet", ["edit", "--draft", "-"],
+      JSON.stringify({ revision: REVISION, chains: DRAFT.chains, bindings: DRAFT.bindings }));
+    expect(result).toEqual({
+      approval: "digest-1", restart: true, problems: [], unchanged: false,
+      changes: [{ ref: "team/01936f5a-0000-7000-8000-000000000001/builder", before: [["opus@high"], ["sol"]], after: [["opus@high"]],
+        settings: ["opus@high: other settings"], now: "gpt (high)" }],
+    });
+  });
+
+  it("turns held, unchanged, bad and old-program checks into problems or unchanged", async () => {
+    const held = setup({ runEdit: async () => editOutcome({ status: "held", reason: "The fleet file changed since this page read it." }, 1) });
+    expect(await held.call("fleet.check", { revision: REVISION, draft: DRAFT })).toEqual({
+      approval: null, changes: [], restart: false, problems: ["The fleet file changed since this page read it."], unchanged: false });
+    const unchanged = setup({ runEdit: async () => editOutcome({ status: "unchanged" }) });
+    expect(await unchanged.call("fleet.check", { revision: REVISION, draft: DRAFT })).toEqual({
+      approval: null, changes: [], restart: false, problems: [], unchanged: true });
+    const old = setup({ runEdit: async () => ({ stdout: "", stderr: "unrecognized arguments", code: 2, failure: null }) });
+    expect((await old.call("fleet.check", { revision: REVISION, draft: DRAFT }) as { problems: string[] }).problems).toEqual([OLD_PROGRAM_MESSAGE]);
+    const unclear = setup({ runEdit: async () => editOutcome({ status: "approval_required", approval: "" }) });
+    expect((await unclear.call("fleet.check", { revision: REVISION, draft: DRAFT }) as { problems: string[] }).problems).toHaveLength(1);
+  });
+
+  it("starts one detached apply, answers running while busy, and joins it on the next call", async () => {
+    let settle!: (outcome: ApplyOutcome) => void;
+    const spawnApply = vi.fn(() => new Promise<ApplyOutcome>((resolve) => { settle = resolve; }));
+    const { call } = setup({ waitMs: 5, spawnApply, runEdit: async () => editOutcome(approvalDocument()) });
+    await expect(call("fleet.apply", { approval: "unknown" })).rejects.toThrow("Review the change again.");
+    await call("fleet.check", { revision: REVISION, draft: DRAFT });
+    expect(await call("fleet.apply", { approval: "digest-1" })).toEqual({ state: "running" });
+    expect(await call("fleet.apply", { approval: "digest-1" })).toEqual({ state: "running" });
+    expect(spawnApply).toHaveBeenCalledOnce();
+    expect(spawnApply).toHaveBeenCalledWith("/opt/kontor-fleet", ["edit", "--draft", "-", "--yes", "digest-1"],
+      JSON.stringify({ revision: REVISION, chains: DRAFT.chains, bindings: DRAFT.bindings }));
+    settle({ stdout: JSON.stringify({ status: "applied", roles: 2 }), code: 0, failure: null });
+    expect(await call("fleet.apply", { approval: "digest-1" })).toEqual({
+      state: "applied", message: "Applied to 2 roles. New work uses it, and the file is saved." });
+    expect(spawnApply).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    [{ status: "restored", reason: "Kontor said no." }, { state: "restored", message: "Kontor said no." }],
+    [{ status: "held", reason: "The approval belongs to another change." }, { state: "restored", message: "The approval belongs to another change." }],
+    [{ status: "uncertain", reason: "Could not restore." }, { state: "uncertain", message: "Could not restore." }],
+    [{ status: "unchanged" }, { state: "applied", message: "Kontor already runs this fleet." }],
+    [{ status: "something else", reason: "maybe" }, { state: "uncertain", message: "maybe" }],
+  ])("maps %j to %j", async (program, expected) => {
+    const spawnApply = vi.fn(async (): Promise<ApplyOutcome> => ({ stdout: JSON.stringify(program), code: 0, failure: null }));
+    const { call } = setup({ spawnApply, runEdit: async () => editOutcome(approvalDocument()) });
+    await call("fleet.check", { revision: REVISION, draft: DRAFT });
+    expect(await call("fleet.apply", { approval: "digest-1" })).toEqual(expected);
+  });
+
+  it("never calls an unclear or missing apply answer applied", async () => {
+    const unclear = setup({ spawnApply: async () => ({ stdout: "not json", code: 0, failure: null }), runEdit: async () => editOutcome(approvalDocument()) });
+    await unclear.call("fleet.check", { revision: REVISION, draft: DRAFT });
+    expect(await unclear.call("fleet.apply", { approval: "digest-1" })).toEqual({ state: "uncertain", message: APPLY_UNCLEAR_MESSAGE });
+    const missing = setup({ spawnApply: async () => ({ stdout: "", code: null, failure: "missing" }), runEdit: async () => editOutcome(approvalDocument()) });
+    await missing.call("fleet.check", { revision: REVISION, draft: DRAFT });
+    const result = await missing.call("fleet.apply", { approval: "digest-1" }) as { state: string; message: string };
+    expect(result).toEqual({ state: "uncertain", message: FLEET_MISSING_MESSAGE });
+    expect(result.state).not.toBe("applied");
+  });
+});
+
+const ACCOUNT: ZeroSubAccount = { family: "claude", status: "ready", auth: "subscription", disabled: false, limitedUntil: null };
+
+describe("fleet room", () => {
+  it("derives ready, limited with earliest reset, and unknown for unmanaged or unavailable accounts", () => {
+    const accounts: ZeroSubAccount[] = [
+      ACCOUNT,
+      { ...ACCOUNT, family: "codex", status: "limited", limitedUntil: "2030-01-03T21:00:00.000Z" },
+      { ...ACCOUNT, family: "codex", status: "limited", limitedUntil: "2030-01-02T21:00:00.000Z" },
+      { ...ACCOUNT, family: "gemini", status: "signed_out" },
+      { ...ACCOUNT, family: "claude", auth: "api", status: "ready" },
+      { ...ACCOUNT, family: "claude", disabled: true, status: "ready" },
+    ];
+    const rooms = roomsForVendors(["anthropic", "openai", "deepseek", "xai", "acme"], accounts);
+    expect(rooms.anthropic).toEqual({ vendor: "anthropic", label: "Claude", state: "ready", until: null });
+    expect(rooms.openai).toEqual({ vendor: "openai", label: "ChatGPT", state: "limited", until: "2030-01-02T21:00:00.000Z" });
+    expect(rooms.deepseek).toEqual({ vendor: "deepseek", label: "DeepSeek", state: "unknown", until: null });
+    expect(rooms.xai).toEqual({ vendor: "xai", label: "xAI", state: "unknown", until: null });
+    expect(rooms.acme).toEqual({ vendor: "acme", label: "acme", state: "unknown", until: null });
+    // No answer, signed out and disabled accounts never become ready.
+    expect(roomsForVendors(["anthropic"], null).anthropic.state).toBe("unknown");
+    expect(roomsForVendors(["anthropic"], [{ ...ACCOUNT, status: "signed_out" }]).anthropic.state).toBe("unknown");
+    expect(roomsForVendors(["anthropic"], [{ ...ACCOUNT, disabled: true }]).anthropic.state).toBe("unknown");
+    expect(roomsForVendors(["anthropic"], [{ ...ACCOUNT, auth: "api" }]).anthropic.state).toBe("unknown");
+    expect(roomsForVendors(["anthropic"], [{ ...ACCOUNT, status: "ready", ceilingHit: true }]).anthropic)
+      .toEqual({ vendor: "anthropic", label: "Claude", state: "limited", until: null });
+    expect(roomsForVendors(["anthropic"], [{ ...ACCOUNT, status: "ready", limitedUntil: "2030-01-01T00:00:00.000Z" }]).anthropic.state).toBe("limited");
+    expect(roomsForVendors(["anthropic"], [ACCOUNT, { ...ACCOUNT, status: "limited", limitedUntil: "2030-01-01T00:00:00.000Z" }]).anthropic.state).toBe("ready");
+  });
+
+  it("starts one ZeroSub read, answers running until it settles, and shows unknown on failure", async () => {
+    let settle!: (value: unknown) => void;
+    const invokePluginRpc = vi.fn(() => new Promise<unknown>((resolve) => { settle = resolve; }));
+    const client = {
+      connect: vi.fn(async () => {}), getLastServerInfoMessage: () => ({ serverId: "host-1" }),
+      invokePluginRpc, close: vi.fn(async () => {}),
+    };
+    const open = vi.fn(() => client as never);
+    const { call } = setup({ open, waitMs: 5 });
+    const input = { hostId: "host-1", vendors: ["anthropic", "openai"] };
+    expect(await call("fleet.room", input)).toEqual({ state: "running" });
+    expect(await call("fleet.room", input)).toEqual({ state: "running" });
+    expect(invokePluginRpc).toHaveBeenCalledOnce();
+    expect(invokePluginRpc).toHaveBeenCalledWith("zerosub", "zerosub.state", {});
+    settle({ version: 1, autoSwitch: true, accounts: [
+      { family: "claude", status: "ready", auth: "subscription", disabled: false, limitedUntil: null },
+      { family: "codex", status: "limited", auth: "subscription", disabled: false, limitedUntil: "2030-01-03T21:00:00.000Z" },
+    ] });
+    expect(await call("fleet.room", input)).toEqual({ room: [
+      { vendor: "anthropic", label: "Claude", state: "ready", until: null },
+      { vendor: "openai", label: "ChatGPT", state: "limited", until: "2030-01-03T21:00:00.000Z" },
+    ] });
+    expect(invokePluginRpc).toHaveBeenCalledOnce();
+    // A rejected or malformed answer leaves everything unknown, never ready.
+    const failingOpen = vi.fn(() => ({ ...client, invokePluginRpc: vi.fn(async () => { throw new Error("no answer"); }) }) as never);
+    const failing = setup({ open: failingOpen, waitMs: 50 });
+    expect(await failing.call("fleet.room", { hostId: "host-1", vendors: ["anthropic"] })).toEqual({ room: [
+      { vendor: "anthropic", label: "Claude", state: "unknown", until: null },
+    ] });
+  });
+});

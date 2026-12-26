@@ -3,12 +3,13 @@ import { changedRoles, draftOf, editSteps, firstOpen, isChanged, stepRoom, steps
 
 const role = (ref: string, name: string, chain: string) => ({ ref, team: "Team", name, chain, avoids: null });
 const VIEW: FleetView = {
-  revision: "r1", activeSince: null, folder: "fleet.yml",
-  models: [{ alias: "a", id: "a-1", vendor: "one", efforts: ["high"], free: false }, { alias: "b", id: "b-1", vendor: "two", efforts: [], free: false }, { alias: "c", id: "c-1", vendor: "three", efforts: [], free: true }],
+  revision: "r1", active: true, activeSince: null, folder: "fleet.yml",
+  models: [{ alias: "a", id: "a-1", vendor: "one", efforts: ["high"], free: false, usable: true },
+    { alias: "b", id: "b-1", vendor: "two", efforts: [], free: false, usable: true },
+    { alias: "c", id: "c-1", vendor: "three", efforts: [], free: true, usable: true }],
   chains: { check: [["a@high"], ["b"], ["c"]], build: [["b"]] },
   roles: [role("x/verify", "Verify", "check"), role("y/verify", "Verify", "check"), role("x/build", "Build", "build")],
   room: [{ vendor: "one", label: "One", state: "limited", until: null }, { vendor: "two", label: "Two", state: "ready", until: null }],
-  chats: { follows: "x/build", atLimit: "wait" },
 };
 
 describe("fleet draft", () => {
@@ -28,7 +29,7 @@ describe("fleet draft", () => {
     const changed = editSteps(VIEW, draftOf(VIEW), VIEW.roles[2]!, [["c"]], false);
     expect(isChanged(VIEW, changed)).toBe(true);
     expect(isChanged(VIEW, editSteps(VIEW, changed, VIEW.roles[2]!, [["b"]], false))).toBe(false);
-    expect(isChanged(VIEW, { ...draftOf(VIEW), atLimit: "ask" })).toBe(true);
+    expect(draftOf(VIEW)).not.toHaveProperty("atLimit");
   });
   it("skips a step at its limit and never calls an unreported vendor ready", () => {
     expect(firstOpen(VIEW, VIEW.chains.check!)).toBe(1);
