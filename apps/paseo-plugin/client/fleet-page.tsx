@@ -296,8 +296,8 @@ export function FleetPage({ colors, compact, hostId }: { colors: Colors; compact
       <ScrollView style={{ flex: 1, minWidth: 0 }} contentContainerStyle={{ padding: 12, gap: 10 }}>{alert}{list}</ScrollView>
       {compact ? null : <ScrollView key={replacing ? "replace" : selected ?? "none"} style={{ flexGrow: 0, flexShrink: 0, width: 400 }} contentContainerStyle={{ paddingVertical: 12, paddingRight: 12, gap: 10 }}>{detail ?? <Copy colors={colors} muted>Choose a role to change its steps.</Copy>}</ScrollView>}
     </View>
-    {review ? <View testID="fleet-review" style={{ flexDirection: "row", alignItems: "center", gap: 6, padding: 10, borderTopWidth: 1, borderColor: colors.border, backgroundColor: colors.surface1 }}>
-      <View style={{ flex: 1, minWidth: 0 }}><Copy colors={colors}>{reviewSummary(review)}</Copy></View>
+    {review ? <View testID="fleet-review" style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6, padding: 10, borderTopWidth: 1, borderColor: colors.border, backgroundColor: colors.surface1 }}>
+      <View style={{ flexGrow: 1, flexShrink: 1 }}><Copy colors={colors}>{reviewSummary(review)}</Copy></View>
       <Action small label="Back to editing" colors={colors} disabled={busy} onPress={() => setReview(null)} />
       {review.approval ? <Action small selected label={busy ? "Applying…" : "Apply"} colors={colors} disabled={busy} onPress={commit} /> : null}
     </View> : pending ? <View testID="fleet-pending" style={{ flexDirection: "row", alignItems: "center", gap: 6, padding: 10, borderTopWidth: 1, borderColor: colors.border, backgroundColor: colors.surface1 }}>
