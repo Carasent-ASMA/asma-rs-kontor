@@ -305,11 +305,13 @@ describe("compact Overview source evidence", () => {
   });
   it("opens a pending permission ahead of routine activity without answering it", () => {
     const onOpen = vi.fn();
-    const question = sessionEntry("question", { needsInput: true, pendingPermissionCount: 0 });
-    const permission = sessionEntry("permission", { needsInput: true, pendingPermissionCount: 1 });
+    const question = sessionEntry("question", { needsInput: true, pendingPermissionCount: 0, projectKey: "A" });
+    const permission = sessionEntry("permission", { needsInput: true, pendingPermissionCount: 1, projectKey: "A" });
     const tree = overview({}, { onOpen, entries: [question, permission], scoped: false });
-    const target = elements(tree).find(e => String(e.props.accessibilityLabel).startsWith("Open session waiting for input"))!;
-    expect(text(tree)).toContain("1 more waiting in Inbox");
+    const target = elements(tree).find(e => String(e.props.accessibilityLabel).startsWith("Open session that needs input"))!;
+    expect(text(tree)).toContain("1 more in Inbox");
+    // The project row, in the summary line's words.
+    expect(text(tree)).toContain("2 need input · 2 idle");
     (target.props.onPress as () => void)();
     expect(onOpen).toHaveBeenCalledWith(permission);
   });

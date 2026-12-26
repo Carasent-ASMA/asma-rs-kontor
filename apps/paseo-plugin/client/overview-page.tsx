@@ -85,7 +85,7 @@ function ProjectSessions({ entries, directory, epicScoped, colors, compact, onPr
       {rows.slice(0, limit).map(({ projectId, name, sessions: s, initializing, missingWorkspace, finished }, index) => {
         const attention = s.attention - finished;
         const detail = [count(s.total, "session"), s.running && `${s.running} running`, s.waiting && `${s.waiting} waiting`, initializing && `${initializing} initializing`,
-          s.needsInput && `${s.needsInput} awaiting input`, attention && `${attention} attention`, s.errors && count(s.errors, "error"),
+          s.needsInput && `${s.needsInput} need input`, attention && `${attention} attention`, s.errors && count(s.errors, "error"),
           s.idle && `${s.idle} idle`, s.closed && `${s.closed} closed`, finished && `${count(finished, "turn")} finished`,
           missingWorkspace && `${missingWorkspace} without workspace ID`].filter(Boolean).join(" · ");
         return <View key={projectId} style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 12, paddingVertical: 7, borderTopWidth: index ? 1 : 0, borderColor: colors.border }}>
@@ -154,13 +154,13 @@ export function OverviewPage(props: Props) {
     </View>
     {props.capacity}
     {!props.scoped ? <>
-      {first ? <Pressable accessibilityRole="button" accessibilityLabel={`Open session waiting for input: ${first.title}`}
+      {first ? <Pressable accessibilityRole="button" accessibilityLabel={`Open session that needs input: ${first.title}`}
         onPress={() => props.onOpen(first)} style={{ gap: 3, minHeight: 48, justifyContent: "center", paddingLeft: 12,
           borderLeftWidth: 3, borderColor: readableInk("#90baff", colors) }}>
         <Text style={{ color: colors.foreground, fontSize: 15, fontWeight: "600" }}>
           {first.pendingPermissionCount ? "Permission requested" : "Input requested"} · {first.title} ›
         </Text>
-        {waiting.length > 1 ? <Copy colors={colors} small muted>{waiting.length - 1} more waiting in Inbox</Copy> : null}
+        {waiting.length > 1 ? <Copy colors={colors} small muted>{waiting.length - 1} more in Inbox</Copy> : null}
       </Pressable> : null}
       <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
         <Action small label={`Inbox · ${inboxKnown ? inbox : inbox ? inbox + "+" : "Unknown"}`} accessibilityLabel="Open inbox" colors={colors} onPress={() => props.onTab("Inbox")} />
