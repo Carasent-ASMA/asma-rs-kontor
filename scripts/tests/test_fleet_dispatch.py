@@ -4299,8 +4299,8 @@ class SessionKeyTransport(unittest.TestCase):
         self.run_with_path(bin_dir)
         self.assertEqual(calls.read_text().splitlines(), ["caller-chat", "session", "key", "TEST-1", "--as-given"])
 
-    def test_timeout_is_sixty_seconds(self):
-        self.assertEqual(d._SESSION_KEY_TIMEOUT, 60)
+    def test_timeout_is_one_hundred_eighty_seconds(self):
+        self.assertEqual(d._SESSION_KEY_TIMEOUT, 180)
 
     def test_prints_the_command_line_to_stderr_only(self):
         success = self.script('printf "Chat key set to TEST-1.\\n"\n')
