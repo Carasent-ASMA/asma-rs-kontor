@@ -54,6 +54,19 @@ export function leadTitle(role: CreateRole, key: string | null, topic: string): 
   return [role, key ?? CREATE_SCOPE, topic].join(TITLE_SEPARATOR);
 }
 
+/** The Jira key a visible `LSA • KEY • topic` lead title carries; null for every other title. */
+export function leadKeyFromTitle(visible: string | null | undefined): string | null {
+  if (typeof visible !== "string") return null;
+  const prefix = `LSA${TITLE_SEPARATOR}`;
+  if (!visible.startsWith(prefix)) return null;
+  const rest = visible.slice(prefix.length);
+  const split = rest.indexOf(TITLE_SEPARATOR);
+  if (split <= 0) return null;
+  const key = rest.slice(0, split);
+  const topic = rest.slice(split + TITLE_SEPARATOR.length);
+  return topic.length > 0 && ISSUE_KEY.test(key) ? key : null;
+}
+
 /** Which lead workspace a role and start belong in. */
 export function leadWorkspaceName(role: CreateRole, start: CreateStart): LeadWorkspace {
   return start === "ad-hoc" ? "ADHOC" : role;

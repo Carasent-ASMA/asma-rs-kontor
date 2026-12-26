@@ -925,6 +925,12 @@ server's chats, whichever server draws the sidebar. A row opens its native
 session while the view stays in place at desktop width. On a phone the drawer
 closes for the session, and reopening it shows Kontor again.
 
+**Hide chat tabs.** **More → Settings → Hide chat tabs** is saved per device
+and off by default. When on, Paseo's workspace page hides its tab row while a
+chat is open and the Kontor sidebar view is shown; the row returns for a file or
+terminal, and when the sidebar is collapsed or another view is chosen. This
+works in the desktop and web app.
+
 **If the sidebar fails.** Kontor shows **Kontor’s sidebar stopped working** with
 the error, where it happened and **Try again**, instead of Paseo’s “Sidebar view
 failed to load”, which names no reason. Opening another session also draws the
@@ -1486,7 +1492,8 @@ use synthetic data; session-specific readback evidence stays outside the tree.
   no usable proposal or missing tool support the original title stays.
   Kontor applies a proposal during the tool call so the topic is visible while
   the reply is still in progress. It validates the topic, rechecks the same
-  non-keyed interactive LSA session and its workspace and checkout, serializes
+  interactive LSA session with no `epic`, `ticket` or `task` label and its
+  workspace and checkout, serializes
   the write with manual renames, then sends the name and label together and
   confirms by exact title and label readback. Each confirmed rename atomically
   replaces the confirmation receipt bound to the exact creation, so creation
@@ -2761,10 +2768,15 @@ off with `floor.json` (see [Installation mode](#installation-mode-floorjson)).
 The placement guard and detection are registered whatever the floor, and each
 creation reads `placement.json` (see [Placement switch](#placement-switch-placementjson)).
 While creation is enabled, `agent.open.before` attaches `propose_chat_topic`
-to interactive non-keyed LSA chats and `offer_new_lsa` to fresh Adam chats.
-The topic tool can rename the chat through the configured Paseo CLI at any
-time during the chat. Only an offer waits for `agent.turn.after` to report a successful turn
-before appearing on the timeline. Neither tool creates a session. Only an
+and `set_chat_key` to interactive LSA chats with no `epic`, `ticket` or `task`
+label (including a chat whose visible name already carries a key), and
+`offer_new_lsa` to fresh Adam chats. The topic tool can rename the chat through the configured
+Paseo CLI at any time during the chat. `set_chat_key` runs the installed `asma`
+executable's `session key` command with the tool context's agent id, optionally
+with `correct` when the person says an existing key is wrong, inside the title
+lock and with a time limit; it returns the command's line. Only an offer waits
+for `agent.turn.after` to report a successful turn
+before appearing on the timeline. Neither chat tool creates a session. Only an
 operator choosing **Start new LSA** sends the offer to the creation service.
 
 The navigator adds the
@@ -3083,7 +3095,7 @@ All values are optional and read from the daemon environment:
 | `KONTOR_PLUGIN_STATE_ROOT` | `~/.local/state/kontor/asma` | State root argument passed to `kontor-mcp`. |
 | `KONTOR_PLUGIN_MCP_COMMAND` | `kontor-mcp` | Command used for the composed server. |
 | `KONTOR_PLUGIN_CLI_COMMAND` | `kontor` | Local fleet selection command for New chat fallback and native takeover (`fleet-policy-resolve`); the Fleet page runs `kontor-fleet` beside it. |
-| `KONTOR_PLUGIN_ASMA_COMMAND` | none | Absolute installed `asma` executable for Jira and plan-export reads. When absent, the plugin resolves `~/.local/bin/asma`, the configured workspace's `.venv/bin/asma`, and standard absolute install locations; it never runs a shell or a caller-supplied command. |
+| `KONTOR_PLUGIN_ASMA_COMMAND` | none | Absolute installed `asma` executable for Jira and plan-export reads and the chat-key command. When absent, the plugin resolves `~/.local/bin/asma`, the configured workspace's `.venv/bin/asma`, and standard absolute install locations; it never runs a shell or a caller-supplied command. |
 | `KONTOR_PLUGIN_PASEO_COMMAND` | `paseo`; on Windows, the running desktop `Paseo.exe` | Installed public Paseo CLI used for naming a new chat, the archived-session title and the bounded exact-source stop. On Windows these need the Paseo desktop app, because a `.cmd`/`.ps1` shim cannot be started; set the absolute path to `Paseo.exe` when the daemon does not run from it. |
 | `KONTOR_PLUGIN_PASEO_HOME` | `PASEO_HOME`, else none | Optional `--home` passed to that public CLI, which takes one daemon selector, so the home wins over the host; never from a review or UI caller. |
 | `KONTOR_PLUGIN_PASEO_HOST` | `daemon.listen` from `<Paseo home>/config.json` when it is `host:port` (every all-zero IPv4/IPv6 wildcard spelling mapped to loopback), else none | Optional `--host` passed to that public CLI only when no Paseo home is configured (the CLI refuses `--home` with `--host`), and always the paired host connection for the complete schedule inventory; required for live wake proof when `schedules.forAgent` is absent. The variable always wins; the Paseo home is the configured one, else `~/.paseo`; a socket or unreadable listen leaves none. Never read from a review or UI caller. |

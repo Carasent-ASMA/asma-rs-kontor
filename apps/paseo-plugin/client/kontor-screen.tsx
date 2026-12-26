@@ -19,6 +19,7 @@ import { useHostMonitorSettings } from "./use-host-monitor-settings";
 import { HostMonitorSettingsCard } from "./host-monitor-settings-card";
 import { LimitSwitchSettingsCard } from "./limit-switch";
 import { FleetPage } from "./fleet-page";
+import { HideChatTabsCard } from "./hide-chat-tabs";
 import { useReadSources } from "./use-read-sources";
 import { useResponsibility } from "./use-responsibility";
 import { useKontorStatus } from "./use-kontor-status";
@@ -408,6 +409,7 @@ function HostScreen(props: PluginScreenProps) {
     onOpenTeams={() => visit({ tab: "AI teams & sessions", ...tabScope(host.id, "AI teams & sessions") }, undefined, (next) => writePageView(host.id, next, { ...readPageView(host.id, next, DEFAULT_TEAMS_VIEW), configured: true }))}
     projects={<ProjectSettings hostId={host.id} hostLabel={host.label} online={hostStatus === "online"} colors={colors} state={presentation.state} />}
     keyboard={<KeyboardSettingsCard state={keyboard.state} save={keyboard.save} colors={colors} web={layout.platform === "web"} root={rootRef} copy={copy} />}
+    hideChatTabs={<HideChatTabsCard colors={colors} />}
     limitSwitch={<LimitSwitchSettingsCard colors={colors} compact={layout.compact} />}
     hostMonitor={<HostMonitorSettingsCard state={hostMonitor.state} save={hostMonitor.save} colors={colors} />} />;
   else if (route.tab === "Fleet") page = <FleetPage key={host.id} colors={colors} compact={layout.compact} hostId={host.id} />;

@@ -14,6 +14,7 @@ import { Icon, useToast } from "@getpaseo/plugin/client/react-native";
 import { ServerChoices, selectSessionServer, serverName, useSessionServer } from "./session-server";
 import { AnchoredMenu } from "./anchored-menu";
 import { ControlHelpProvider } from "./control-help";
+import { useHideChatTabs } from "./hide-chat-tabs";
 import { drawSidebarFor, useInstallations, type Installation } from "./installations";
 import { recordVisit } from "./recent-sessions";
 import { SidebarFailureBoundary } from "./sidebar-failure";
@@ -82,6 +83,8 @@ export function sidebarHost(active: PluginSidebarViewProps["active"], hosts: rea
 
 export function KontorSidebarView(props: PluginSidebarViewProps & { onOpenKontor: OpenKontor; installation: Installation }) {
   const hosts = useHosts();
+  const [shown, setShown] = useState(true);
+  useHideChatTabs(shown);
   const host = sidebarHost(props.active, hosts, useSessionServer());
   const hostId = host?.hostId, installations = useInstallations();
   useEffect(() => { if (hostId) drawSidebarFor(hostId); }, [hostId, installations]);
@@ -92,7 +95,8 @@ export function KontorSidebarView(props: PluginSidebarViewProps & { onOpenKontor
   if (drawer && drawer !== props.installation && [...installations.values()].includes(props.installation)) return null;
   // Inside the hand-over above: a list that fails must not keep another server's own Kontor from taking the sidebar.
   return <SidebarFailureBoundary colors={props.theme.colors} resetKey={JSON.stringify([host.hostId, props.active.agent?.id])}>
-    <HostSidebar key={host.hostId} {...props} hosts={hosts} hostId={host.hostId} hostLabel={host.label} hostStatus={host.status} />
+    <HostSidebar key={host.hostId} {...props} hosts={hosts} hostId={host.hostId} hostLabel={host.label} hostStatus={host.status}
+      onViewLayout={(width, height) => setShown(width > 0 && height > 0)} />
   </SidebarFailureBoundary>;
 }
 
@@ -105,8 +109,9 @@ export function KontorSidebarView(props: PluginSidebarViewProps & { onOpenKontor
  * that session changes, whatever opened it. While another sidebar view is selected or the sidebar is collapsed this
  * view is not mounted, so nothing is recorded.
  */
-function HostSidebar({ theme, layout, active, navigation, dismiss, onOpenKontor, hosts, hostId, hostLabel, hostStatus }: PluginSidebarViewProps & {
+function HostSidebar({ theme, layout, active, navigation, dismiss, onOpenKontor, hosts, hostId, hostLabel, hostStatus, onViewLayout }: PluginSidebarViewProps & {
   onOpenKontor: OpenKontor; hosts: readonly PluginHostSummary[]; hostId: string; hostLabel: string; hostStatus: PluginHostSummary["status"];
+  onViewLayout?: (width: number, height: number) => void;
 }) {
   const directory = useSessionDirectory({ hostId, hostStatus, claimOwner: false });
   const toast = useToast();
@@ -146,7 +151,7 @@ function HostSidebar({ theme, layout, active, navigation, dismiss, onOpenKontor,
     onClose: dismiss,
   });
   return <ControlHelpProvider colors={theme.colors}>
-    <View ref={root} collapsable={false} testID="kontor-sidebar-view" onLayout={({ nativeEvent: { layout: { width, height } } }) => setSize({ width, height })}
+    <View ref={root} collapsable={false} testID="kontor-sidebar-view" onLayout={({ nativeEvent: { layout: { width, height } } }) => { setSize({ width, height }); onViewLayout?.(width, height); }}
       style={{ flex: 1, minHeight: 0, gap: 4, paddingHorizontal: 8, paddingTop: 8, backgroundColor: theme.colors.surface0 }}>
       {selectable ? <Pressable ref={trigger} testID="kontor-server-switch" accessibilityRole="button"
         accessibilityLabel={`Switch server, ${serverName(hosts, hostId, hostLabel)}, ${hostStatus}`} accessibilityState={{ expanded: choosing }}

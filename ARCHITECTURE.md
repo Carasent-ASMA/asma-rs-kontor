@@ -638,10 +638,14 @@ commands and the registry are the same list.
 
 Hand-written command groups for people live beside those generated commands in
 the same clap tree when a command is local plain text with no MCP tool, route,
-realm or credential; `git` is the first. Such a group is declared once in the
-CLI, completion is derived from the same command tree, and a test refuses a
-group name that collides with a generated command. The registry comparison keeps
-covering every generated command.
+realm or credential; `git`, `jira` and `session` are those groups. Such a group
+is declared once in the CLI, completion is derived from the same command tree,
+and a test refuses a group name that collides with a generated command. The
+registry comparison keeps covering every generated command. `kontor session
+key` sets the calling ad hoc lead chat's visible Jira key through Paseo;
+`--as-given` skips Jira, config folder and login, and `--correct` replaces a
+key. The Paseo plugin's `set_chat_key` tool invokes the same command for the
+chat's own agent id.
 
 Each registry row is one tool: name, minimum caller tier, execution, operation
 kind and argument schema. Execution is one `/v1` route (method and path

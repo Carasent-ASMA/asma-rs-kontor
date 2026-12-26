@@ -407,7 +407,7 @@ def prepare(config: Path) -> Plan:
         entry_data = None
     if entry_data is not None:
         try:
-            loaded = direct.yaml.load(entry_data, Loader=direct._UniqueKeyLoader)
+            loaded = direct.load_settings(entry_data)
         except direct.yaml.YAMLError:
             raise ApplyError(
                 "orchestration/orchestration.yml is not valid YAML; nothing was changed."

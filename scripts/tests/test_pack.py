@@ -1226,6 +1226,7 @@ class ConfigRefusalRenderTests(PackCase):
                         "direct.py", "dispatch.py", "follow.py", "foreground.py", "guidance.py", "project.py",
                         "notice.py", "release.py",
                         "replica.py", "reply.py", "review.py", "supervision.py", "tracking.py", "watcher.py",
+                        "plan_graph.py", "plan_graph_scope.py",
                     )
                 }
                 additions = {
@@ -2380,14 +2381,25 @@ class CheckTests(PackCase):
             relative="_docs/plans/plan-example.md",
         )
         self.router(project, [("Example plan", "plans/plan-example.md")])
+        marker = self.tmp / "asma-validator-args.txt"
+        validator = self.tmp / "asma-validator.py"
+        validator.write_text(
+            "import sys\n"
+            "from pathlib import Path\n"
+            f"Path({str(marker)!r}).write_text('\\n'.join(sys.argv[1:]), encoding='utf-8')\n",
+            encoding="utf-8",
+        )
         result = self.run_pack(
             "--config-dir",
             str(config),
             "check",
             str(project),
-            env=clean_env(ASMA_PLAN_GRAPH_VALIDATOR=str(PACK)),
+            env=clean_env(ASMA_PLAN_GRAPH_VALIDATOR=str(validator)),
         )
         self.assertEqual(result.returncode, 0, result.stderr)
+        arguments = marker.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(arguments[:3], ["--project-key", "EXM", "validate"])
+        self.assertTrue(arguments[-1].endswith("plan-example.md"), arguments)
 
     def test_a_neutral_validator_name_is_supported(self) -> None:
         config = self.config()
