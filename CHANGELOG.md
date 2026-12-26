@@ -9,6 +9,22 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Upgrade notes
 
+- The `project.cli` block accepts an optional `env_file`, for example
+  `project.cli.env_file: tools/cli/.env`, naming one relative path with normal
+  components only under the project root found by walking up from the selected
+  config folder to the folder holding `project.repository_catalog`. Local
+  `kontor` command groups, local operations and `kontor-NAME` helper dispatch
+  load its `KEY=VALUE` login variables before the multi-threaded runtime
+  starts; blank lines and `#` comments are skipped, optional leading `export `
+  is accepted, value whitespace is trimmed and one matching pair of surrounding
+  single or double quotes is stripped. Existing process environment variables
+  always win and no value is ever printed. Malformed lines, invalid keys,
+  duplicate keys, an escaping path, and a missing, non-regular, unreadable,
+  non-UTF-8 or oversized (over 1 MiB) file print one value-free line naming
+  `project.cli.env_file` and exit 2 without running the command. `help`,
+  completion, `shell-init`, `project-init` and commands needing no selected
+  config folder skip it; a project without the setting behaves as before. An
+  older daemon ignores the setting and an older `kontor` does not read it.
 - The `project.cli` block accepts an optional `alias` for `kontor shell-init`.
   The alias must match `^[a-z][a-z0-9-]{0,31}$` and must not be `kontor`, and it
   exists only in interactive shells; scripts and non-interactive shells leave

@@ -687,6 +687,9 @@ def test_comments_or_layout_only_are_shown_and_applied(kontor):
     (lambda project: project.update(
         cli={"command": "kontor", "verbs": ["git"], "alias": "example"}),
      "project.cli.alias"),
+    (lambda project: project.update(
+        cli={"command": "kontor", "verbs": ["git"], "env_file": "tools/cli/.env"}),
+     "project.cli.env_file"),
     (lambda project: project.update(repository_catalog="modules.yml"),
      "project.repository_catalog"),
 ])
@@ -1323,6 +1326,7 @@ def test_random_documents_show_layout_and_restart_consistently():
         elif index % 5 == 1:
             new_document = copy.deepcopy(old_document)
             new_document["project"]["cli"]["alias"] = f"cli-{index}"
+            new_document["project"]["cli"]["env_file"] = f"tools/cli-{index}.env"
         elif index % 5 == 2:
             new_document = copy.deepcopy(old_document)
             new_document["project"]["repository_catalog"] = f"catalog-{index}.yml"

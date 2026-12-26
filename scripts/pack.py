@@ -128,6 +128,17 @@ NESTED_REQUIRED = {
 CLI_ALIAS_RE = re.compile(r"^[a-z][a-z0-9-]{0,31}\Z")
 
 
+def _valid_cli_env_file(value: object) -> bool:
+    """One relative path with normal components only, no backslash/control."""
+    if not isinstance(value, str) or not value:
+        return False
+    if value.startswith("/") or "\\" in value:
+        return False
+    if any(ord(character) < 32 or ord(character) == 127 for character in value):
+        return False
+    return all(part not in ("", ".", "..") for part in value.split("/"))
+
+
 def _file_refusals(path: str, content: bytes):
     """Import the public-tree check only where it is used.
 
@@ -657,6 +668,13 @@ def load_config(folder: Path) -> Config:
             raise PackError(
                 f"{orchestration}: project.cli.alias must match "
                 "^[a-z][a-z0-9-]{0,31}$ and must not be kontor"
+            )
+    if isinstance(cli, dict) and "env_file" in cli:
+        if not _valid_cli_env_file(cli["env_file"]):
+            raise PackError(
+                f"{orchestration}: project.cli.env_file must be one relative "
+                "path with normal components only and no backslash or control "
+                "characters"
             )
 
     key = project.get("key")

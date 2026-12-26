@@ -401,6 +401,43 @@ class RenderTests(PackCase):
         with self.assertRaisesRegex(pack.PackError, "project.cli.alias"):
             pack.load_config(config)
 
+    def test_cli_env_file_is_validated_as_a_normal_relative_path(self) -> None:
+        config = self.config()
+        orchestration = config / "orchestration" / "orchestration.yml"
+        original = orchestration.read_text(encoding="utf-8")
+        # Satisfy the unrelated optional nested blocks required by load_config
+        # until the pre-existing schema/loader mismatch is resolved.
+        original = original.replace(
+            "  owner: Platform Owner\n",
+            "  owner: Platform Owner\n  commit_message: {}\n  work_prompt: {}\n",
+        )
+        verbs = "    verbs: [status, epic, task, git, fleet]\n"
+        self.assertIn(verbs, original)
+        orchestration.write_text(
+            original.replace(verbs, verbs + "    env_file: tools/cli/.env\n"),
+            encoding="utf-8",
+        )
+        pack.load_config(config)
+        for refused in [
+            "''",
+            "'/etc/login.env'",
+            "'../login.env'",
+            "'tools/../login.env'",
+            "'tools/./login.env'",
+            "'tools/login.env/'",
+            "'tools//login.env'",
+            "'tools\\\\login.env'",
+            '"tools/\\tlogin.env"',
+            "[tools/cli/.env]",
+            "null",
+        ]:
+            orchestration.write_text(
+                original.replace(verbs, verbs + f"    env_file: {refused}\n"),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(pack.PackError, "project.cli.env_file"):
+                pack.load_config(config)
+
     def test_an_unclosed_flow_sequence_is_refused(self) -> None:
         config = self.config()
         orchestration = config / "orchestration" / "orchestration.yml"

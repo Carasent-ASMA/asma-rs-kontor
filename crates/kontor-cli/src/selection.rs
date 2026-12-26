@@ -215,8 +215,7 @@ fn read_record(record: &Path) -> Result<Option<PathBuf>, String> {
     Ok(Some(root))
 }
 
-fn catalogs_at(folder: &Path) -> Option<String> {
-    let project = crate::jira::config::read_project_at(folder).ok()?;
+fn catalog_name(project: &serde_yaml_ng::Mapping) -> Option<String> {
     let catalog = project.get("repository_catalog")?.as_str()?.trim();
     if catalog.is_empty()
         || catalog.starts_with('/')
@@ -230,6 +229,21 @@ fn catalogs_at(folder: &Path) -> Option<String> {
         return None;
     }
     Some(catalog.to_owned())
+}
+
+/// The project root for one config folder and its project mapping.
+///
+/// The root is the nearest ancestor of `folder` that holds the configured
+/// `project.repository_catalog`; `None` when the catalog is absent or invalid
+/// or no ancestor holds it.
+pub(crate) fn project_root_at(folder: &Path, project: &serde_yaml_ng::Mapping) -> Option<PathBuf> {
+    let catalog = catalog_name(project)?;
+    crate::git::workspace_root_upward(folder, &catalog)
+}
+
+fn project_root_for_folder(folder: &Path) -> Option<PathBuf> {
+    let project = crate::jira::config::read_project_at(folder).ok()?;
+    project_root_at(folder, &project)
 }
 
 fn choice_list(folders: &[PathBuf]) -> String {
@@ -252,10 +266,7 @@ fn choose_registered(folders: &[PathBuf]) -> Result<SelectedConfig, String> {
     };
     let mut matches = Vec::new();
     for folder in folders {
-        let Some(catalog) = catalogs_at(folder) else {
-            continue;
-        };
-        let Some(root) = crate::git::workspace_root_upward(folder, &catalog) else {
+        let Some(root) = project_root_for_folder(folder) else {
             continue;
         };
         if cwd.starts_with(&root) {
