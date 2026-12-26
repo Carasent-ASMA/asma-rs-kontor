@@ -432,6 +432,17 @@ fn plain(text: &str) -> String {
         .replace("![", "!\u{200b}[")
 }
 
+/// A reason cut to fit a heading.
+fn shorten(text: &str, limit: usize) -> String {
+    let one = plain(text);
+    if one.chars().count() <= limit {
+        return one;
+    }
+    let mut cut: String = one.chars().take(limit.saturating_sub(3)).collect();
+    cut.push_str("...");
+    cut
+}
+
 fn fold(indent: &str, title: &str, entries: &[String]) -> String {
     let (many, all) = (entries.len(), entries.concat());
     format!("{indent}<details><summary>{title} ({many})</summary>\n\n{all}\n{indent}</details>\n")
@@ -467,7 +478,7 @@ pub fn post(outcome: &Outcome, head: &str, not_checked: &[String]) -> Option<Str
         Mark::Passed => ("passed", "Passed".to_owned()),
         Mark::ChangesNeeded => ("changes", "Changes needed".to_owned()),
         Mark::NeedsPerson(_) => ("look", PERSON.to_owned()),
-        Mark::NotReviewed(reason) => ("none", format!("Not reviewed ({})", plain(reason))),
+        Mark::NotReviewed(reason) => ("none", format!("Not reviewed ({})", shorten(reason, 200))),
     };
     let person = match &outcome.mark {
         Mark::NeedsPerson(reason) => format!("\n**{PERSON}**\n\n{}\n", plain(reason)),
@@ -519,13 +530,18 @@ pub fn post(outcome: &Outcome, head: &str, not_checked: &[String]) -> Option<Str
     if found.is_empty() && !matches!(outcome.mark, Mark::NeedsPerson(_)) {
         return None;
     }
-    // GitHub refuses a longer post.
-    let found: String = found.chars().take(60_000).collect();
-    Some(format!(
-        "### PR desk: {title}\n\nAn automatic review of the whole pull request at {head}. It is advice: you decide about the merge.\n{found}\n\
-         Answer here if something is wrong. A new commit is checked by itself. To have this one checked again, write `/desk review` on a line of its own.\n\n\
+    let start = format!(
+        "### PR desk: {title}\n\nAn automatic review of the whole pull request at {head}. It is advice: you decide about the merge.\n"
+    );
+    let end = format!(
+        "\nAnswer here if something is wrong. A new commit is checked by itself. To have this one checked again, write `/desk review` on a line of its own.\n\n\
          <!-- {NAME} {head} {word} -->"
-    ))
+    );
+    // GitHub refuses a longer post, and the hidden note at its end must stay.
+    const MOST: usize = 65_535;
+    let room = MOST.saturating_sub(start.chars().count() + end.chars().count());
+    let found: String = found.chars().take(room).collect();
+    Some(format!("{start}{found}{end}"))
 }
 
 #[cfg(test)]
@@ -745,6 +761,7 @@ mod tests {
     fn yellow_always_has_a_post_and_names_what_was_not_checked() {
         let result = outcome(Mark::NeedsPerson("nobody can read: a.bin".to_owned()));
         let text = post(&result, "h", &[]).unwrap();
+        assert_eq!(text.lines().next(), Some("### PR desk: A person must look"));
         assert!(text.contains("a.bin") && text.contains("<!-- kontor-pr-desk h look -->"));
         // After a restart the yellow mark is not reviewed again; when the mark
         // is lost the post reads it back as yellow.
@@ -776,6 +793,37 @@ mod tests {
         )
         .unwrap();
         assert!(text.contains("REV API") && text.contains("REV DB") && text.contains("b.bin"));
+    }
+
+    #[test]
+    fn a_long_heading_is_cut_and_the_hidden_note_always_stays() {
+        for count in [1_500, 3_000] {
+            let files: Vec<String> = (0..count)
+                .map(|n| format!("fixtures/binary/sample-{n:05}.dat"))
+                .collect();
+            let reason = format!("nobody can read: {}", files.join(", "));
+            let yellow = post(
+                &outcome(Mark::NeedsPerson(reason.clone())),
+                "h",
+                std::slice::from_ref(&reason),
+            )
+            .unwrap();
+            let none = post(
+                &outcome(Mark::NotReviewed(format!(
+                    "specialist missing: REV DB; {reason}"
+                ))),
+                "h",
+                &["specialist missing: REV DB".to_owned(), reason],
+            )
+            .unwrap();
+            assert!(yellow.chars().count() < 65_536, "{count}");
+            assert!(none.chars().count() < 65_536, "{count}");
+            assert!(yellow.ends_with("<!-- kontor-pr-desk h look -->"));
+            assert!(none.ends_with("<!-- kontor-pr-desk h none -->"));
+            let heading = none.lines().next().unwrap();
+            assert!(heading.chars().count() <= 240, "{heading}");
+            assert!(heading.ends_with("...)"), "{heading}");
+        }
     }
 
     #[test]

@@ -8,7 +8,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use futures::future::join_all;
 use jiff::{Timestamp, ToSpan};
 use kontor_runtime_paseo::client::{PaseoCommand, PaseoTransport};
 use tracing::warn;
@@ -149,9 +148,8 @@ impl Safety {
             .iter()
             .filter(|model| self.needs_test(model, now))
             .collect();
-        let tried = join_all(due.iter().map(|model| held(paseo, project, model, work))).await;
-        for (model, result) in due.into_iter().zip(tried) {
-            match result {
+        for model in due {
+            match held(paseo, project, model, work).await {
                 Ok(_) => self.record_pass(model, now),
                 Err(reason) => {
                     warn!(model = %model.model, detail = %reason, "the limits test failed");

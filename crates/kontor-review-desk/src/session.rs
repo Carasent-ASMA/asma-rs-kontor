@@ -10,7 +10,7 @@ use kontor_runtime_paseo::client::{
 };
 use kontor_runtime_paseo::wire::{
     PaseoAgent, PaseoAgentCreated, PaseoAgentStatus, PaseoDirection, PaseoMessageAccepted,
-    PaseoProjection, PaseoTimelinePage, PaseoWorkspaceCreated, PaseoWorkspacePage,
+    PaseoProjection, PaseoTimelinePage, PaseoWorkspace, PaseoWorkspaceCreated, PaseoWorkspacePage,
 };
 use secrecy::SecretString;
 use serde::Serialize;
@@ -19,7 +19,12 @@ use tokio::time::Instant;
 
 use crate::settings::Model;
 
+#[cfg(not(test))]
 const POLL: Duration = Duration::from_secs(5);
+#[cfg(test)]
+const POLL: Duration = Duration::from_millis(5);
+/// How often the room list is asked again while a created room is awaited.
+const ROOM_POLL: Duration = Duration::from_secs(5);
 /// How long an idle session may stay silent before it counts as failed.
 const SILENCE: Duration = Duration::from_secs(90);
 /// How many times in a row a question to Paseo may fail.
@@ -115,10 +120,6 @@ impl<'a> Desk<'a> {
                     workspace.project_id
                 ));
             }
-            if !workspace.workspace_directory.is_empty() && workspace.workspace_directory != folder
-            {
-                return Err("the room is in another folder".to_owned());
-            }
             desk.workspace = workspace.id;
             return Ok(desk);
         }
@@ -138,12 +139,12 @@ impl<'a> Desk<'a> {
             if now >= deadline {
                 return Err("the room did not appear for this folder in time".to_owned());
             }
-            tokio::time::sleep(POLL.min(deadline.saturating_duration_since(now))).await;
+            tokio::time::sleep(ROOM_POLL.min(deadline.saturating_duration_since(now))).await;
         }
     }
 
     async fn lookup_room(&self, project: &str, folder: &str) -> Lookup {
-        let mut found = Vec::new();
+        let mut found: Vec<PaseoWorkspace> = Vec::new();
         let mut cursor: Option<String> = None;
         for _ in 0..MOST_ROOM_PAGES {
             let request = PaseoRpc::workspace_list(id(), project, ROOM_PAGE, cursor.as_deref());
@@ -158,11 +159,13 @@ impl<'a> Desk<'a> {
             if page.error.is_some() {
                 return Lookup::Refused("Paseo refused to list the rooms".to_owned());
             }
-            found.extend(
-                page.entries
-                    .into_iter()
-                    .filter(|workspace| workspace.workspace_directory == folder),
-            );
+            for workspace in page.entries {
+                if workspace.workspace_directory == folder
+                    && found.iter().all(|seen| seen.id != workspace.id)
+                {
+                    found.push(workspace);
+                }
+            }
             let offered = page
                 .page_info
                 .next_cursor
@@ -323,8 +326,10 @@ impl<'a> Desk<'a> {
         prompt: &str,
         read: impl Fn(&str) -> Result<T, String>,
     ) -> Result<(T, bool), String> {
+        const MOST_CUTS: usize = 5;
         let mut seen = 0;
         let mut corrected = false;
+        let mut cuts = 0;
         loop {
             let text = self.answer(agent, model, limits, &mut seen).await?;
             let problem = match text.as_deref().map_or_else(
@@ -332,16 +337,32 @@ impl<'a> Desk<'a> {
                 &read,
             ) {
                 Ok(report) => return Ok((report, corrected)),
-                // A refusal is one short sentence. Asking again changes nothing.
-                Err(_) if text.as_deref().is_some_and(refuses) => return Err(LIMIT.to_owned()),
-                Err(problem) if corrected => return Err(problem),
                 Err(problem) => problem,
             };
-            corrected = true;
-            // A long session shortens its own memory and loses the requested form.
-            let body = format!(
-                "The desk has no usable answer from you: {problem}. Finish the review if you had not, then answer with the complete JSON object and nothing else. These were your instructions:\n\n{prompt}"
-            );
+            // A refusal is one short sentence. Asking again changes nothing.
+            if text.as_deref().is_some_and(refuses) {
+                return Err(LIMIT.to_owned());
+            }
+            let cut = text
+                .as_deref()
+                .is_none_or(|text| text.trim_start().starts_with("[System Error]"));
+            let body = if cut {
+                cuts += 1;
+                if cuts > MOST_CUTS {
+                    return Err("the connection was cut".to_owned());
+                }
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                "The connection was cut, go on where you stopped, finish with the complete JSON object and nothing else.".to_owned()
+            } else {
+                if corrected {
+                    return Err(problem);
+                }
+                corrected = true;
+                // A long session shortens its own memory and loses the requested form.
+                format!(
+                    "The desk has no usable answer from you: {problem}. Finish the review if you had not, then answer with the complete JSON object and nothing else. These were your instructions:\n\n{prompt}"
+                )
+            };
             let accepted: PaseoMessageAccepted = self
                 .call(
                     PaseoRpc::send_message(id(), agent, &id(), &body),
@@ -570,13 +591,8 @@ mod tests {
                     serde_json::json!({"status": "agent_created", "agent": agent})
                 }
                 "send_agent_message_request" => {
-                    // The second chance repeats the instructions.
-                    assert!(
-                        request.message["text"]
-                            .as_str()
-                            .unwrap()
-                            .ends_with("\n\ngo")
-                    );
+                    let body = request.message["text"].as_str().unwrap();
+                    assert!(body.contains("complete JSON object and nothing else"));
                     self.sent.fetch_add(1, Ordering::Relaxed);
                     serde_json::json!({"agentId": "a", "accepted": true})
                 }
@@ -602,16 +618,81 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_session_gets_one_second_chance_and_is_stopped_when_it_fails() {
-        for (turns, running, second, result) in [
-            (vec!["good"], "m", false, true),
-            (vec!["bad", "good"], "m", true, true),
-            (vec!["", "good"], "m", true, true),
-            (vec!["bad", "bad", "good"], "m", true, false),
-            (vec!["", "", "good"], "m", true, false),
-            (vec!["good"], "free", false, false),
+    async fn a_cut_waits_thirty_seconds_before_asking_to_go_on() {
+        let script = Script {
+            turns: vec!["[System Error] The operation timed out.", "good"],
+            running: "m",
+            sent: AtomicUsize::new(0),
+            asked: AtomicUsize::new(0),
+            stopped: AtomicUsize::new(0),
+        };
+        let desk = Desk {
+            paseo: &script,
+            workspace: "w".to_owned(),
+            room: PathBuf::from("/"),
+            timeout: Duration::from_secs(600),
+        };
+        let model = Model {
+            company: "c".to_owned(),
+            provider: "claude".to_owned(),
+            model: "m".to_owned(),
+            effort: None,
+        };
+        let started = Instant::now();
+        let answer = desk
+            .ask(&model, "REV A", &BTreeMap::new(), "go", |text| match text {
+                "good" => Ok(()),
+                _ => Err("wrong form".to_owned()),
+            })
+            .await;
+        assert!(answer.is_ok(), "{answer:?}");
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_secs(30), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(31), "{elapsed:?}");
+        assert_eq!(script.sent.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_wrong_form_gets_one_correction_and_a_cut_does_not_use_it() {
+        let cut = "[System Error] The operation timed out.";
+        let cuts: Vec<&str> = std::iter::repeat_n(cut, 6).collect();
+        for (turns, running, sent, corrected, result, reason) in [
+            (vec!["good"], "m", 0, Some(false), true, None),
+            (vec!["bad", "good"], "m", 1, Some(true), true, None),
+            (
+                vec!["bad", "bad", "good"],
+                "m",
+                1,
+                None,
+                false,
+                Some("wrong form"),
+            ),
+            // A cut waits and asks to go on without using the one correction.
+            (vec![cut, "good"], "m", 1, Some(false), true, None),
+            (vec![cut, "bad", "good"], "m", 2, Some(true), true, None),
+            // No text at all is a cut too.
+            (vec!["", "good"], "m", 1, Some(false), true, None),
+            // Six cuts end the session with the reason.
+            (cuts, "m", 5, None, false, Some("the connection was cut")),
+            // A refusal is still checked before a cut.
+            (
+                vec!["[System Error] You've hit your limit", "good"],
+                "m",
+                0,
+                None,
+                false,
+                Some(LIMIT),
+            ),
             // Nobody asks again when the company refuses.
-            (vec!["You've hit your limit", "good"], "m", false, false),
+            (
+                vec!["You've hit your limit", "good"],
+                "m",
+                0,
+                None,
+                false,
+                Some(LIMIT),
+            ),
+            (vec!["good"], "free", 0, None, false, None),
         ] {
             let script = Script {
                 turns: turns.clone(),
@@ -639,17 +720,23 @@ mod tests {
                 })
                 .await;
             assert_eq!(answer.is_ok(), result, "{turns:?} {answer:?}");
-            assert_eq!(script.sent.load(Ordering::Relaxed) == 1, second);
+            assert_eq!(script.sent.load(Ordering::Relaxed), sent, "{turns:?}");
             // A session the desk gives up on does not keep running.
-            assert_eq!(script.stopped.load(Ordering::Relaxed) == 1, !result);
-            assert!(answer.is_err() || answer.unwrap().1.corrected == second);
+            assert_eq!(script.stopped.load(Ordering::Relaxed), usize::from(!result));
+            if let Some(reason) = reason {
+                let error = answer.unwrap_err();
+                assert!(error.contains(reason), "{turns:?}: {error}");
+            } else if result {
+                assert_eq!(Some(answer.unwrap().1.corrected), corrected, "{turns:?}");
+            }
         }
     }
 
     #[derive(Debug)]
     struct Rooms {
         refused: bool,
-        listings: Mutex<Vec<Vec<serde_json::Value>>>,
+        normal: Option<serde_json::Value>,
+        listings: Mutex<Vec<(Vec<serde_json::Value>, bool)>>,
         creates: AtomicUsize,
         lists: AtomicUsize,
     }
@@ -685,6 +772,13 @@ mod tests {
                             "workspace refused".to_owned(),
                         ));
                     }
+                    if let Some(workspace) = &self.normal {
+                        return Ok(PaseoFrame::ok(
+                            request.response_type,
+                            request.request_id.clone(),
+                            serde_json::json!({"workspace": workspace, "error": null}),
+                        ));
+                    }
                     Err(RuntimeError::Transport {
                         rule: "runtime did not answer within the request deadline",
                     })
@@ -692,13 +786,13 @@ mod tests {
                 "fetch_workspaces_request" => {
                     let n = self.lists.fetch_add(1, Ordering::Relaxed);
                     let listings = self.listings.lock().unwrap();
-                    let entries = listings[n.min(listings.len() - 1)].clone();
+                    let (entries, more) = listings[n.min(listings.len() - 1)].clone();
                     Ok(PaseoFrame::ok(
                         request.response_type,
                         request.request_id.clone(),
                         serde_json::json!({
                             "entries": entries,
-                            "pageInfo": {"hasMore": false, "nextCursor": null},
+                            "pageInfo": {"hasMore": more, "nextCursor": if more { Some("next") } else { None }},
                         }),
                     ))
                 }
@@ -715,10 +809,11 @@ mod tests {
         let folder = room.canonicalize().unwrap().to_str().unwrap().to_owned();
         let rooms = Rooms {
             refused: false,
+            normal: None,
             listings: Mutex::new(vec![
-                vec![],
-                vec![],
-                vec![workspace("w-late", "project", &folder)],
+                (vec![], false),
+                (vec![], false),
+                (vec![workspace("w-late", "project", &folder)], false),
             ]),
             creates: AtomicUsize::new(0),
             lists: AtomicUsize::new(0),
@@ -738,7 +833,8 @@ mod tests {
         std::fs::create_dir_all(&room).unwrap();
         let rooms = Rooms {
             refused: false,
-            listings: Mutex::new(vec![vec![]]),
+            normal: None,
+            listings: Mutex::new(vec![(vec![], false)]),
             creates: AtomicUsize::new(0),
             lists: AtomicUsize::new(0),
         };
@@ -758,10 +854,14 @@ mod tests {
         let folder = room.canonicalize().unwrap().to_str().unwrap().to_owned();
         let rooms = Rooms {
             refused: false,
-            listings: Mutex::new(vec![vec![
-                workspace("one", "project", &folder),
-                workspace("two", "project", &folder),
-            ]]),
+            normal: None,
+            listings: Mutex::new(vec![(
+                vec![
+                    workspace("one", "project", &folder),
+                    workspace("two", "project", &folder),
+                ],
+                false,
+            )]),
             creates: AtomicUsize::new(0),
             lists: AtomicUsize::new(0),
         };
@@ -773,7 +873,11 @@ mod tests {
 
         let rooms = Rooms {
             refused: false,
-            listings: Mutex::new(vec![vec![workspace("other", "elsewhere", &folder)]]),
+            normal: None,
+            listings: Mutex::new(vec![(
+                vec![workspace("other", "elsewhere", &folder)],
+                false,
+            )]),
             creates: AtomicUsize::new(0),
             lists: AtomicUsize::new(0),
         };
@@ -784,6 +888,85 @@ mod tests {
         assert_eq!(rooms.creates.load(Ordering::Relaxed), 1);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn the_same_room_on_two_pages_counts_once_and_another_folder_is_not_taken() {
+        let home = tempfile::tempdir().unwrap();
+        let room = home.path().join("room");
+        std::fs::create_dir_all(&room).unwrap();
+        let folder = room.canonicalize().unwrap().to_str().unwrap().to_owned();
+
+        let rooms = Rooms {
+            refused: false,
+            normal: None,
+            listings: Mutex::new(vec![
+                (vec![workspace("w", "project", &folder)], true),
+                (vec![workspace("w", "project", &folder)], false),
+            ]),
+            creates: AtomicUsize::new(0),
+            lists: AtomicUsize::new(0),
+        };
+        let desk = Desk::open(&rooms, "project", &room, "title", Duration::from_secs(600))
+            .await
+            .unwrap();
+        assert_eq!(desk.workspace(), "w");
+        assert_eq!(rooms.creates.load(Ordering::Relaxed), 1);
+        assert_eq!(rooms.lists.load(Ordering::Relaxed), 2);
+
+        // A room of another folder is never taken for this one.
+        let rooms = Rooms {
+            refused: false,
+            normal: None,
+            listings: Mutex::new(vec![(
+                vec![workspace("elsewhere", "project", "/another/folder")],
+                false,
+            )]),
+            creates: AtomicUsize::new(0),
+            lists: AtomicUsize::new(0),
+        };
+        let error = Desk::open(&rooms, "project", &room, "title", Duration::from_secs(600))
+            .await
+            .unwrap_err();
+        assert!(error.contains("did not appear"), "{error}");
+        assert_eq!(rooms.creates.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn a_normal_room_answer_checks_the_project_but_not_the_folder_text() {
+        let home = tempfile::tempdir().unwrap();
+        let room = home.path().join("room");
+        std::fs::create_dir_all(&room).unwrap();
+        let folder = room.canonicalize().unwrap().to_str().unwrap().to_owned();
+
+        let rooms = Rooms {
+            refused: false,
+            normal: Some(workspace("w", "elsewhere", &folder)),
+            listings: Mutex::new(vec![(vec![], false)]),
+            creates: AtomicUsize::new(0),
+            lists: AtomicUsize::new(0),
+        };
+        let error = Desk::open(&rooms, "project", &room, "title", Duration::from_secs(600))
+            .await
+            .unwrap_err();
+        assert!(error.contains("another project"), "{error}");
+        assert_eq!(rooms.creates.load(Ordering::Relaxed), 1);
+        assert_eq!(rooms.lists.load(Ordering::Relaxed), 0);
+
+        // Paseo may spell our own folder in another way.
+        let rooms = Rooms {
+            refused: false,
+            normal: Some(workspace("w", "project", &format!("{folder}/."))),
+            listings: Mutex::new(vec![(vec![], false)]),
+            creates: AtomicUsize::new(0),
+            lists: AtomicUsize::new(0),
+        };
+        let desk = Desk::open(&rooms, "project", &room, "title", Duration::from_secs(600))
+            .await
+            .unwrap();
+        assert_eq!(desk.workspace(), "w");
+        assert_eq!(rooms.creates.load(Ordering::Relaxed), 1);
+        assert_eq!(rooms.lists.load(Ordering::Relaxed), 0);
+    }
+
     #[tokio::test]
     async fn a_clear_refusal_to_create_the_room_fails_at_once() {
         let home = tempfile::tempdir().unwrap();
@@ -791,7 +974,8 @@ mod tests {
         std::fs::create_dir_all(&room).unwrap();
         let rooms = Rooms {
             refused: true,
-            listings: Mutex::new(vec![vec![]]),
+            normal: None,
+            listings: Mutex::new(vec![(vec![], false)]),
             creates: AtomicUsize::new(0),
             lists: AtomicUsize::new(0),
         };
