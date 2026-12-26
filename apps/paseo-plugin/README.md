@@ -1514,12 +1514,13 @@ use synthetic data; session-specific readback evidence stays outside the tree.
   read and the update can still race the write. Jira and handoff starts keep
   their existing names.
 - **A separate topic.** Side topics may be discussed in the lead chat, but
-  nothing outside its goal is built there except tiny work. Tiny work (a
-  question or a few minutes) stays here; small side work (one ticket, one pull
-  request, no plan) goes to a builder and QA on the tickets desk, started with
-  `--side-work` so this chat keeps its key; big work (several tickets, a plan
-  or a design decision) gets the card. When a side discussion goes deeper or
-  turns into a plan, the chat offers it with `offer_new_lsa` once with a
+  nothing outside its goal is built there except tiny work (a question, or a
+  few minutes without program logic), which stays here; small side work (one
+  ticket, one pull request, no plan) goes to a builder and QA on the tickets
+  desk, started with `--side-work` so this chat keeps its key; big work
+  (several tickets, a plan or a design decision) gets the card. When a side
+  discussion goes deeper or turns into a plan, the chat offers it with
+  `offer_new_lsa` once with a
   proposed topic, an optional key and a short handoff covering decisions,
   constraints, open questions and next step; no secrets. If the ticket belongs
   to an epic, pass the epic's key. The card offers **Open now** and **Keep it

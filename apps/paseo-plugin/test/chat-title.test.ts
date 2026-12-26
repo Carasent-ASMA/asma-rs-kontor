@@ -257,7 +257,7 @@ describe("chat topic naming", () => {
       const prompt = open.appendSystemPrompt.join("\n");
       expect(prompt.split(goal), name).toHaveLength(2);
       expect(prompt.indexOf(goal), name).toBeLessThan(prompt.indexOf("Side topics may be discussed here"));
-      expect(prompt, name).toContain("Side topics may be discussed here, but build nothing outside this chat's goal here, except tiny work (a question or a few minutes).");
+      expect(prompt, name).toContain("Side topics may be discussed here, but build nothing outside this chat's goal here, except tiny work (a question, or a few minutes without program logic).");
       expect(prompt, name).toContain("Big work (several tickets, a plan or a design decision), or a side discussion that goes deeper or turns into a plan, gets offer_new_lsa once");
       expect(prompt, name).toContain("Small side work (one ticket, one pull request, no plan) goes to a builder and QA on the tickets desk");
       expect(prompt, name).toContain("Work this chat cannot continue without is done here.");
