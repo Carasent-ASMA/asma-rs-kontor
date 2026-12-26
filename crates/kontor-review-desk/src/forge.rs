@@ -17,6 +17,22 @@ use crate::room::{PullRequest, quoted};
 
 /// The name of the desk's mark, and how it knows its own posts.
 const NAME: &str = "kontor-pr-desk";
+/// The hidden line that starts the desk's note.
+pub(crate) const MARK: &str = "<!-- kontor-pr-desk ";
+
+/// The desk's hidden note line of a post, when its last non-empty line is one.
+pub(crate) fn desk_line(body: &str) -> Option<&str> {
+    let line = body.lines().rev().find(|line| !line.trim().is_empty())?;
+    line.starts_with(MARK).then_some(line)
+}
+
+/// The commit and decision word of the desk's hidden note.
+pub(crate) fn desk_marker(body: &str) -> Option<(&str, &str)> {
+    let rest = desk_line(body)?.strip_prefix(MARK)?;
+    let mut words = rest[..rest.find("-->")?].split_whitespace();
+    let (commit, word) = (words.next()?, words.next()?);
+    words.next().is_none().then_some((commit, word))
+}
 /// A pull request without a new commit for this long is left alone.
 const QUIET_DAYS: i64 = 14;
 /// Ends the text of a mark that is tried again by itself.
@@ -52,13 +68,7 @@ pub struct Post {
 
 impl Post {
     pub(crate) fn by_desk(&self) -> bool {
-        self.own
-            && self
-                .body
-                .lines()
-                .rev()
-                .find(|l| !l.trim().is_empty())
-                .is_some_and(|l| l.starts_with(&format!("<!-- {NAME} ")))
+        self.own && desk_line(&self.body).is_some()
     }
 
     /// A command stands alone on a line. Text in a quote, in code or in the
@@ -259,17 +269,25 @@ impl Forge {
         let answer = tokio::time::timeout(Duration::from_secs(60), work)
             .await
             .map_err(|_| "GitHub did not answer in time".to_owned())?
-            .map_err(|e| format!("gh could not run: {e}"))?;
+            .map_err(|_| "gh could not run".to_owned())?;
         if !answer.status.success() {
             let detail = String::from_utf8_lossy(&answer.stderr);
-            // What GitHub said comes first. `gh` may add a link for logging in.
-            let said = detail.lines().find(|line| line.starts_with("gh: "));
-            return Err(format!(
-                "the GitHub call {path} failed: {}",
-                said.or(detail.lines().last()).unwrap_or("no reason")
-            ));
+            // Classify what GitHub said, but never keep its raw text: it can
+            // quote paths, hosts or a login link.
+            let busy = detail.contains("rate limit") || detail.contains("(HTTP 429)");
+            let no =
+                !busy && (detail.contains("(HTTP 4") || detail.contains("Could not resolve to"));
+            let code = if busy {
+                "rate limit"
+            } else if no {
+                "refused"
+            } else {
+                "failed"
+            };
+            return Err(format!("the GitHub call {path} failed ({code})"));
         }
-        serde_json::from_slice(&answer.stdout).map_err(|e| e.to_string())
+        serde_json::from_slice(&answer.stdout)
+            .map_err(|_| "GitHub's answer was not JSON".to_owned())
     }
 
     /// Ask until GitHub answers. Only for what may arrive twice. A finished
@@ -423,8 +441,8 @@ impl Forge {
 /// Whether GitHub gave a clear no, so that asking again would not help. In doubt
 /// it did not: asking once too often costs minutes, giving up costs a review.
 fn refused(reason: &str) -> bool {
-    let busy = reason.contains("rate limit") || reason.contains("(HTTP 429)");
-    !busy && (reason.contains("(HTTP 4") || reason.contains("Could not resolve to"))
+    let busy = reason.contains("rate limit");
+    !busy && reason.contains("(refused)")
 }
 
 /// Text from a model, made harmless: one line that mentions nobody, loads no

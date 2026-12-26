@@ -17,6 +17,7 @@ kontor-core = { path = "../kontor-core", version = "=0.3.0" }
 kontor-runtime-paseo = { path = "../kontor-runtime-paseo", version = "=0.3.0" }
 clap = { workspace = true }
 futures = { workspace = true }
+fs4 = { workspace = true }
 jiff = { workspace = true }
 # Risk rules are the project's own patterns, read from its settings file.
 regex = { workspace = true }

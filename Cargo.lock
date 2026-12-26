@@ -2981,6 +2981,7 @@ version = "0.3.0"
 dependencies = [
  "async-trait",
  "clap",
+ "fs4",
  "futures",
  "jiff",
  "kontor-core",
