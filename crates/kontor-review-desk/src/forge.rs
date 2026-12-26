@@ -52,7 +52,13 @@ pub struct Post {
 
 impl Post {
     pub(crate) fn by_desk(&self) -> bool {
-        self.own && self.body.contains(&format!("<!-- {NAME} "))
+        self.own
+            && self
+                .body
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .is_some_and(|l| l.starts_with(&format!("<!-- {NAME} ")))
     }
 
     /// A command stands alone on a line. Text in a quote, in code or in the

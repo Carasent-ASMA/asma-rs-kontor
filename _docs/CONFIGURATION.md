@@ -975,21 +975,44 @@ limit gives way. `kontor-review-desk probe` does the same by hand.
 ### The PR keeper inside kontord
 
 `orchestration/pr-keeper.yml` selects the optional PR keeper that `kontord` runs
-next to the review desk. The file is optional and read again every minute.
+next to the review desk. The file is optional and read again every three
+minutes; it asks GitHub for the open pull requests every three minutes.
 Without it, or with a `STOP` file in its `folder`, the keeper does nothing.
 
 | Key | Meaning |
 | --- | --- |
 | `server`, `paseo`, `gh`, `folder`, `repositories` | The Paseo server id, the `paseo` and `gh` commands, the keeper's folder, and the repositories as `owner/name`. |
-| `send` | `false` writes only what it would do to the log; no message is sent and no chat is started. |
+| `send` | `false` writes only what it would do to the log; no message is sent and no chat is started. The trial has no two-pull-request limit and shows every hand-over it would make. |
 | `only` | Optional trial list of `owner/name#number`; only those pull requests are watched, with the comments they already have. |
 | `start` | Optional `project`, `cwd`, `provider`, `model` and `effort` for a new lead chat when no lead is found. Without it the owner is asked instead. |
 | `desk` | Optional name of a separate desk account; today the desk shares the logged-in account. |
 
 The keeper keeps `keeper.json` and `keeper.jsonl` in its `folder`: decisions,
-handed-over comments, chat and message ids, reminders and owner requests. It
-writes no code, approves nothing and merges nothing. A lost or broken
-`keeper.json` starts from now instead of handing over old comments again.
+handed-over comments, chat and message ids, reminders and owner requests. When
+both live files are absent and a trial left `state-trial.json`, each pull request
+keeps the time the trial first saw it; nothing else is carried over. The first
+time a pull request enters the state file, comments that already have a person's
+answer or a resolved thread are marked `answered_before` and never handed over.
+A lost or broken `keeper.json` starts from now instead of handing over old
+comments again.
+
+A desk post counts only when its last non-empty line begins with the hidden desk
+note, and the note is left out of the text sent to the lead. A reminder names
+only the links of unanswered comments. The ticket key is taken from the start of
+the last branch part, or else from the first title word (also after `fix:`);
+otherwise the owner is asked. A pull request gets at most one new lead chat ever,
+and the keeper starts a new lead chat only for a ticket key it can read. The
+text of all comments in one message is at most 40,000 characters; invisible
+formatting characters are removed.
+
+A chat gets one reminder after ten quiet minutes with unanswered comments; then
+the owner is asked. Five clear refusals (`accepted: false`) or five failed
+`agent run` starts in a row ask the owner once and free the slot; transport
+errors and deadlines do not count, and a new person comment tries again with the
+comments still open. Every question to the owner is written to the state, the
+log and the server warning; a fixed message is sent only to a known, unarchived
+chat with no message already waiting. The keeper writes no code, approves
+nothing and merges nothing.
 
 ### The PR desk contract
 
