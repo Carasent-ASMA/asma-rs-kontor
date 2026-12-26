@@ -69,6 +69,17 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `kontor NAME ...` starts the program `kontor-NAME` found on `PATH` when
+  `kontor` has no command or group called `NAME`, with the arguments after
+  `NAME` unchanged, no shell, and standard input, output, error, environment
+  and exit status passed through (a signal ending returns 128 plus the signal).
+  A real `kontor` command always wins. Helper names match
+  `^[a-z][a-z0-9-]*$`; empty `PATH` entries and the current folder are never
+  searched, and a non-executable or ambiguous helper prints one line on
+  standard error and exits 2 without running. For example, an executable
+  `kontor-hello` on `PATH` makes `kontor hello world` run `kontor-hello world`.
+  `kontor help --all` lists executable helper names found on `PATH`, and Tab
+  completion offers them in zsh and fish. No configuration key is needed.
 - `kontor git`, `kontor jira`, `kontor fleet`, `kontor plan`, `kontor worktree`,
   `kontor sync`, `kontor acp`, `kontor acpupr`, completion and `kontor shell-init`
   now select the private project folder registered on this computer when neither

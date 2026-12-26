@@ -22,6 +22,7 @@ mod commands;
 mod confluence;
 mod fleet;
 mod git;
+mod helper;
 mod jira;
 mod local;
 mod output;
@@ -48,9 +49,13 @@ fn main() -> std::process::ExitCode {
         git::capture_completion_context();
         jira::capture_completion_context();
     }
-    CompleteEnv::with_factory(commands::build)
+    CompleteEnv::with_factory(commands::completion_build)
         .var(KONTOR_COMPLETE)
         .complete();
+
+    if let Some(code) = helper::dispatch_request() {
+        return code;
+    }
 
     if let Some(code) = help_request() {
         return code;
