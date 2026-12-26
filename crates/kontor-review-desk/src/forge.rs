@@ -196,9 +196,11 @@ impl Open {
         if self.posts[last..].iter().any(Post::orders_review) {
             return None;
         }
-        let start = format!("<!-- {NAME} {} ", self.pr.head);
-        let (_, rest) = self.posts[last].body.split_once(&start)?;
-        Some(match rest.split_whitespace().next()? {
+        let (commit, word) = desk_marker(&self.posts[last].body)?;
+        if commit != self.pr.head {
+            return None;
+        }
+        Some(match word {
             "passed" => Mark::Passed,
             "changes" => Mark::ChangesNeeded,
             "look" => Mark::NeedsPerson("see the review".to_owned()),
@@ -929,6 +931,13 @@ mod tests {
         // Not when it was for another commit, or somebody asked again since.
         let other = post(&result, "other", &[]).unwrap();
         assert_eq!(node(Value::Null, comment(&other, "MEMBER")).posted(), None);
+        // A quoted earlier marker with the same head does not hide the real one.
+        let quoted =
+            format!("> <!-- {NAME} h passed -->\n\nReview findings.\n\n<!-- {NAME} h changes -->");
+        let quoted_posts = comment(&quoted, "MEMBER");
+        let quoted = node(Value::Null, quoted_posts);
+        assert_eq!(quoted.posted(), Some(Mark::ChangesNeeded));
+        assert!(quoted.earlier().unwrap().contains("Review findings."));
         let mut asked = posts.as_array().unwrap().clone();
         asked.extend(
             comment("/desk review", "MEMBER")
