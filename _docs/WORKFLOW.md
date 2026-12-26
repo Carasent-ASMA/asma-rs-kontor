@@ -232,8 +232,9 @@ and installation the owner has approved, or when the team cannot start and the
 work is urgent. The lead says which reason applies. A plan or a question is not
 a go-ahead; the team starts after the owner agrees.
 
-A correction goes to the same worker with `fleet dispatch` and a new goal ID.
-A chat message is only for a hint while the job is open.
+On Paseo-direct work, send a correction to the same worker with `fleet dispatch`
+and a new goal ID; a chat message is only for a hint while the job is open. On
+a Kontor-governed epic, a correction goes through the TPM and the gates.
 
 The operator's own explicit request in that session is sufficient task
 authority for the LSA to deliver the agreed work, including the merging, release

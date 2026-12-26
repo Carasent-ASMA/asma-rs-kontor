@@ -300,6 +300,21 @@ class ContentContractTests(unittest.TestCase):
             text.index("<!-- template-part: project -->"),
         )
 
+    def test_the_agents_template_pins_the_team_default_and_lsa_only_exception(self) -> None:
+        text = re.sub(r"\s+", " ", read(TEMPLATES / "AGENTS.md"))
+        for phrase in (
+            "Agreed work goes to a Kontor team by default",
+            "the lead architect (LSA) does it personally only when the owner "
+            "asks in the same session",
+            "for merging, release or installation that the owner has approved",
+            "This gives no other role any authority.",
+            "On Paseo-direct work, send a correction to the same worker with "
+            "`{{ project.cli.command }} fleet dispatch` and a new goal ID",
+            "On a Kontor-governed epic, a correction goes through the TPM and "
+            "the gates.",
+        ):
+            self.assertIn(phrase, text)
+
     def test_the_index_router_has_one_row_per_routed_document(self) -> None:
         text = read(TEMPLATES / "index-router.md")
         self.assertIn("| Document | Summary | Status | When to load |", text)

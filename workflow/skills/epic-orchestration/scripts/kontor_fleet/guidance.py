@@ -305,11 +305,16 @@ def prepare(config_dir: Path, route: dict, assignment: Path) -> dict:
 
 
 def _lead_note(db: sqlite3.Connection, goal: str) -> dict:
-    if not goal or not db.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='dispatch'"
-    ).fetchone():
+    if not goal:
         return {}
-    job = db.execute("SELECT body FROM dispatch WHERE goal=?", (goal,)).fetchone()
+    try:
+        if not db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='dispatch'"
+        ).fetchone():
+            return {}
+        job = db.execute("SELECT body FROM dispatch WHERE goal=?", (goal,)).fetchone()
+    except sqlite3.Error:
+        return {}
     if not job:
         return {}
     try:

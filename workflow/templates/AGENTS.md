@@ -43,12 +43,15 @@ deliver a scoped epic. Keep scope, dependencies, holds and evidence in
 the owning plan or tracker item.
 
 Agreed work goes to a Kontor team by default: a builder makes the change and
-an independent tester checks it; the lead does it personally only when the
-owner asks in the same session, for a very small change without program logic,
-for approved merge, release or installation, or when the team cannot start and
-the work is urgent, and says which reason applies. Send a correction to the
-same worker with `fleet dispatch` and a new goal ID; a chat message is only for
-a hint while the job is open.
+an independent tester checks it; the lead architect (LSA) does it personally
+only when the owner asks in the same session, for a very small change without
+program logic, for merging, release or installation that the owner has
+approved, or when the team cannot start and the work is urgent, and says which
+reason applies. This gives no other role any authority. On Paseo-direct work,
+send a correction to the same worker with
+`{{ project.cli.command }} fleet dispatch` and a new goal ID; a chat message
+is only for a hint while the job is open. On a Kontor-governed epic, a
+correction goes through the TPM and the gates.
 
 ## Checkout and change ownership
 

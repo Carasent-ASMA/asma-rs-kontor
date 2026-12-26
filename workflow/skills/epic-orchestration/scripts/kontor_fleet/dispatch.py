@@ -2214,7 +2214,7 @@ def _policy(path: Path, binding: str, role: str, *, live: bool = True) -> dict:
         raise DispatchError("Invalid direct delivery settings.") from None
 
 
-def dispatch(
+def _run_dispatch(
     path,
     host,
     binding,
@@ -2346,6 +2346,44 @@ def dispatch(
             with guidance._history(project, wait=False) as db:
                 _check_watch(db, goal, request)
         return receipt
+
+
+def dispatch(
+    path,
+    host,
+    binding,
+    assignment,
+    placement,
+    unavailable,
+    excluded,
+    check_handoff,
+    *,
+    observe=False,
+    supervise=False,
+    watch_grant=None,
+    require_watch=False,
+    bind_review=None,
+    review_target=None,
+):
+    receipt = _run_dispatch(
+        path,
+        host,
+        binding,
+        assignment,
+        placement,
+        unavailable,
+        excluded,
+        check_handoff,
+        observe=observe,
+        supervise=supervise,
+        watch_grant=watch_grant,
+        require_watch=require_watch,
+        bind_review=bind_review,
+        review_target=review_target,
+    )
+    if os.environ.get("PASEO_AGENT_ID") and "note" not in receipt:
+        receipt = {**receipt, "note": _LEAD_RESTART_NOTE}
+    return receipt
 
 
 def _check_pending(db, goal, slot, state):

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -146,6 +147,12 @@ class GuidanceTests(unittest.TestCase):
         amended = guidance.record(self.root, self.adverse(lead, result))
         self.assertEqual(amended["note"], guidance._LEAD_CORRECTION_NOTE)
         self.assertNotIn("note", self.record(plain))
+
+    def test_lead_note_returns_empty_on_damaged_dispatch_table(self):
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.execute("CREATE TABLE dispatch (goal TEXT PRIMARY KEY)")
+        self.assertEqual(guidance._lead_note(db, "lead"), {})
 
     def test_adverse_reassessment_preserves_settlement_and_both_pin_cutoffs(self):
         one = self.prepare("one")

@@ -517,10 +517,14 @@ class Dispatch(unittest.TestCase):
         self.reject = False
         with self.from_parent():
             receipt = self.deliver(supervise=True, watch_grant=lambda *_: DIGEST)
+            repeated = self.deliver(supervise=True, watch_grant=lambda *_: DIGEST)
+            observed = self.deliver(observe=True)
         self.assertEqual(receipt["status"], "accepted")
-        self.assertIn(d._LEAD_CORRECTION_NOTE, receipt["note"])
-        self.assertIn("fleet dispatch", receipt["note"])
-        self.assertIn("new goal ID", receipt["note"])
+        for name, result in (("first", receipt), ("repeat", repeated), ("observe", observed)):
+            with self.subTest(case=name):
+                self.assertIn(d._LEAD_CORRECTION_NOTE, result["note"])
+                self.assertIn("fleet dispatch", result["note"])
+                self.assertIn("new goal ID", result["note"])
 
     def test_parent_uncertain_after_send_reads_until_accepted_once(self):
         self.reject = False

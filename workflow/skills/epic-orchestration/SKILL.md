@@ -34,12 +34,14 @@ governance marker.
 
 The baton is the tracker epic with its plan. Agreed work goes to a Kontor team
 by default: a builder makes the change and an independent tester checks it.
-The lead designs, gives the orders, checks the results and reports, and does
-the work personally only under the
+The lead designs, gives the orders, checks the results and reports, and the
+lead architect (LSA) does the work personally only under the
 [direct LSA delivery](../../../_docs/WORKFLOW.md#direct-lsa-delivery)
-exceptions, naming the reason. A plan or a question is not a go-ahead. Send a
-correction to the same worker with `fleet dispatch` and a new goal ID; use a
-chat message only for a hint while the job is open.
+exceptions, naming the reason. This gives no other role any authority. A plan
+or a question is not a go-ahead. On Paseo-direct work, send a correction to the
+same worker with `fleet dispatch` and a new goal ID; a chat message is only for
+a hint while the job is open. On a Kontor-governed epic, a correction goes
+through the TPM and the gates.
 
 The coordinator (Adam on new work, the TPM seat on existing work):
 
