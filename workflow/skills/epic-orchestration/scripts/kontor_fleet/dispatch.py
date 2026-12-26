@@ -2155,6 +2155,11 @@ def _supervise(
                     == (recovery["checkout"], work),
                     "Work changed.",
                 )
+                if _verified_qa(place):
+                    require(
+                        time.monotonic() - slow_started <= _SLOW_READS_LIMIT,
+                        _SLOW_CHECKS_EXPIRED,
+                    )
                 _release_guarded(project, goal, state, authorize)
                 require(datetime.now(timezone.utc) < deadline, "Continuation expired.")
 
@@ -2687,7 +2692,7 @@ def _dispatch(
                 "Original parent changed.",
             )
         check_owner = authorize()
-        if require_watch or orphan is not None or checkpoint_watch or observing:
+        if qa or require_watch or orphan is not None or checkpoint_watch or observing:
             if orphan is None:
                 require(eligible(), "Watch authorization changed.")
                 require(
@@ -3091,6 +3096,11 @@ def _dispatch(
                     and candidate.get("id") == attempt_value["agent_id"],
                     "The worker changed. Run the command again.",
                 )
+                if qa:
+                    check_handoff(path, host, route_value)
+                    guard()
+                    check_inputs()
+                    _deadline(place)
             except Exception as error:
                 release_error = error
                 raise

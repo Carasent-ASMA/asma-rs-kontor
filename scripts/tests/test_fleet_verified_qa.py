@@ -8,6 +8,7 @@ import sys
 import tempfile
 import time
 import unittest
+from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -941,6 +942,335 @@ class WatchedQARecovery(unittest.TestCase):
             current[0] = datetime(2100, 1, 1, tzinfo=timezone.utc)
 
         return Clock, advance
+
+    def confirm_event(self, kind, read_at, change, *, recover=False):
+        case = self.__class__()
+        case.setUp()
+        try:
+            case.start()
+            if kind == "resume":
+                case.a["rows"][-1]["text"] = (
+                    "[System Error] Codex app-server exited with code 1 and signal null"
+                )
+            resumed = []
+            fired = []
+            extra = [0.0]
+            seen = [0]
+            real_read = dispatch.continuation.snapshot
+            real_clock = dispatch.time.monotonic
+
+            def read(place, *args, **kwargs):
+                evidence = real_read(place, *args, **kwargs)
+                if sys._getframe(1).f_code.co_name == "confirm":
+                    seen[0] += 1
+                    if seen[0] == read_at and not fired:
+                        fired.append(seen[0])
+                        change(case, extra)
+                return evidence
+
+            def mocked_resume(attempt, place, title, record, *, reserve=None):
+                if reserve is None:
+                    return dict(first=record["seq"] + 1, turn=DIGEST, session=case.session)
+                confirm = reserve()
+                try:
+                    confirm()
+                except ValueError:
+                    return {"withheld": True}
+                resumed.append("resume")
+                message = dispatch.continuation.instruction(
+                    {"message_id": attempt["accepted_id"]}, record["nonce"]
+                )
+                case.sent.append(message)
+                case.a["rows"].extend(
+                    [
+                        dict(
+                            type="user_message",
+                            text=message,
+                            messageId=record["resume"]["id"],
+                        ),
+                        dict(type="assistant_message", text="Done.", messageId="reply"),
+                    ]
+                )
+                case.a["info"]["Status"] = case.a["seat"]["status"] = "idle"
+                return None
+
+            patches = [
+                patch.object(dispatch.continuation, "snapshot", read),
+                patch.object(
+                    dispatch.time, "monotonic", lambda: real_clock() + extra[0]
+                ),
+            ]
+            if kind == "resume":
+                patches.append(
+                    patch.object(dispatch.continuation, "native_resume", mocked_resume)
+                )
+            with ExitStack() as stack:
+                for item in patches:
+                    stack.enter_context(item)
+
+                def deliver():
+                    try:
+                        result = case._deliver(supervise=True)
+                    except ValueError as error:
+                        return dict(kind="error", message=str(error))
+                    return dict(
+                        kind="result",
+                        status=result.get("status"),
+                        reason=result.get("reason"),
+                    )
+
+                first = deliver()
+                first_state = dispatch._read_state(case.project, GOAL, observe=True)
+                captured = dict(
+                    prompt=case.qa_prompt,
+                    fired=list(fired),
+                    first=first,
+                    first_transport=len(resumed) + case.calls.count("switch"),
+                    phase=first_state.get("phase"),
+                    pending=(first_state.get("recovery") or {}).get("attempts", []),
+                    sends=list(case.sends),
+                    agents=len(case.agents),
+                )
+                if recover:
+                    case.grant = DIGEST
+                    second = deliver()
+                    second_state = dispatch._read_state(case.project, GOAL, observe=True)
+                    captured.update(
+                        second=second,
+                        final_transport=len(resumed) + case.calls.count("switch"),
+                        phase2=second_state.get("phase"),
+                        pending2=(second_state.get("recovery") or {}).get("attempts", []),
+                        sends2=list(case.sends),
+                        agents2=len(case.agents),
+                    )
+                return captured
+        finally:
+            case.doCleanups()
+
+    def correction_event(self, event, clock=None):
+        with (
+            patch.dict(os.environ, PASEO_AGENT_ID="parent"),
+            patch.object(
+                dispatch.supervision, "parent_identity", return_value=DIGEST
+            ),
+            patch.object(dispatch.follow, "subscribe", return_value=True),
+            patch.object(dispatch, "_settled", lambda *args: None),
+        ):
+            self.prepare_config()
+            self.reject = False
+            info = dict(
+                Id="12345678-0000-0000-0000-000000000099",
+                Cwd=str(self.cwd),
+                Name=self.QA_TITLE,
+                Archived=False,
+                ParentAgentId="parent",
+                PendingPermissions=[],
+                Status="idle",
+                Mode="auto-review",
+                Thinking="high",
+                Model="a/b",
+                Provider="codex",
+            )
+            self.agents.append(
+                dict(
+                    seat=dict(
+                        id=info["Id"],
+                        labels=dict(role="QA", task="TEST-1"),
+                        status="idle",
+                        workspaceId="w",
+                    ),
+                    info=info,
+                    rows=[],
+                )
+            )
+            ready = []
+            fired = []
+
+            def native(attempt, operation, *, reserve=None):
+                self.assertEqual(operation["step"], "ready")
+                try:
+                    reserve()()
+                except ValueError:
+                    return {"withheld": True}
+                ready.append(operation["text"])
+                raise ValueError("stop after readiness transport")
+
+            real = dispatch._check_verified_qa
+
+            def check(place):
+                real(place)
+                names, frame = set(), sys._getframe()
+                while frame:
+                    names.add(frame.f_code.co_name)
+                    frame = frame.f_back
+                if "ready_release" in names and not fired:
+                    fired.append(1)
+                    event()
+
+            patches = [
+                patch.object(dispatch, "_check_verified_qa", check),
+                patch.object(dispatch.continuation, "_native", native),
+                patch.object(dispatch, "_native", return_value=[]),
+            ]
+            if clock is not None:
+                patches.append(patch.object(dispatch, "datetime", clock))
+            with ExitStack() as stack:
+                for item in patches:
+                    stack.enter_context(item)
+                try:
+                    outcome = self._deliver(supervise=True)
+                except ValueError as error:
+                    outcome = str(error)
+            return dict(fired=fired, ready=ready, outcome=outcome, sends=len(self.sends))
+
+    def test_confirm_grant_withdrawal_during_both_reads_blocks_transport(self):
+        def withdraw(case, _extra):
+            case.grant = None
+
+        for kind in ("resume", "switch"):
+            for read in (1, 2):
+                with self.subTest(kind=kind, read=read):
+                    result = self.confirm_event(kind, read, withdraw)
+                    self.assertEqual(result["fired"], [read])
+                    self.assertEqual(result["first_transport"], 0)
+                    self.assertEqual(result["phase"], "accepted")
+                    self.assertEqual(result["pending"], [])
+                    self.assertEqual(result["sends"], [result["prompt"]])
+                    self.assertEqual(result["agents"], 1)
+                    if read == 1:
+                        self.assertEqual(
+                            result["first"],
+                            dict(kind="error", message="Watch authorization changed."),
+                        )
+                    else:
+                        self.assertEqual(
+                            result["first"],
+                            dict(
+                                kind="result",
+                                status="held",
+                                reason="changed_before_send",
+                            ),
+                        )
+
+    def test_confirm_watch_row_removal_during_both_reads_blocks_transport(self):
+        def remove_watch(case, _extra):
+            with dispatch.guidance._history(case.project) as db:
+                db.execute("DELETE FROM supervised")
+
+        for kind in ("resume", "switch"):
+            for read in (1, 2):
+                with self.subTest(kind=kind, read=read):
+                    result = self.confirm_event(kind, read, remove_watch)
+                    self.assertEqual(result["fired"], [read])
+                    self.assertEqual(result["first_transport"], 0)
+                    self.assertEqual(result["phase"], "accepted")
+                    self.assertEqual(result["pending"], [])
+                    self.assertEqual(result["sends"], [result["prompt"]])
+                    self.assertEqual(result["agents"], 1)
+                    if read == 1:
+                        self.assertEqual(
+                            result["first"],
+                            dict(kind="error", message="Watch registration changed."),
+                        )
+                    else:
+                        self.assertEqual(
+                            result["first"],
+                            dict(
+                                kind="result",
+                                status="held",
+                                reason="changed_before_send",
+                            ),
+                        )
+
+    def test_confirm_slow_read_during_both_reads_blocks_transport(self):
+        def slow(_case, extra):
+            extra[0] = 181.0
+
+        for kind in ("resume", "switch"):
+            for read in (1, 2):
+                with self.subTest(kind=kind, read=read):
+                    result = self.confirm_event(kind, read, slow)
+                    self.assertEqual(result["fired"], [read])
+                    self.assertEqual(result["first_transport"], 0)
+                    self.assertEqual(result["phase"], "accepted")
+                    self.assertEqual(result["pending"], [])
+                    self.assertEqual(result["sends"], [result["prompt"]])
+                    self.assertEqual(result["agents"], 1)
+                    if read == 1:
+                        self.assertEqual(
+                            result["first"],
+                            dict(kind="error", message=dispatch._SLOW_CHECKS_EXPIRED),
+                        )
+                    else:
+                        self.assertEqual(
+                            result["first"],
+                            dict(
+                                kind="result",
+                                status="held",
+                                reason="changed_before_send",
+                            ),
+                        )
+
+    def test_confirm_restoration_after_withdrawal_recovers_once(self):
+        def withdraw(case, _extra):
+            case.grant = None
+
+        for kind in ("resume", "switch"):
+            for read in (1, 2):
+                with self.subTest(kind=kind, read=read):
+                    result = self.confirm_event(kind, read, withdraw, recover=True)
+                    self.assertEqual(result["fired"], [read])
+                    self.assertEqual(result["first_transport"], 0)
+                    self.assertEqual(result["phase"], "accepted")
+                    self.assertEqual(result["pending"], [])
+                    self.assertEqual(result["second"]["kind"], "result")
+                    self.assertEqual(result["second"]["status"], "reply_observed")
+                    self.assertEqual(result["final_transport"], 1)
+                    self.assertEqual(result["phase2"], "accepted")
+                    self.assertTrue(
+                        all("accepted_id" in item for item in result["pending2"])
+                    )
+                    self.assertEqual(result["sends2"], [result["prompt"]])
+                    self.assertEqual(result["agents2"], 1)
+
+    def test_qa_correction_read_rechecks_before_readiness_input(self):
+        for name, expected in (
+            ("grant", "Watch authorization changed."),
+            ("placement", "Original assignment changed."),
+            ("expiry", "Placement window expired."),
+        ):
+            with self.subTest(name=name):
+                case = self.__class__()
+                case.setUp()
+                try:
+                    clock = None
+                    if name == "grant":
+
+                        def event(case=case):
+                            case.grant = None
+
+                    elif name == "placement":
+
+                        def event(case=case):
+                            case.placement["task"] = "TEST-77"
+                            case.place.write_text(
+                                json.dumps(case.placement), encoding="utf-8"
+                            )
+
+                    else:
+                        Clock, advance = case.advancing_clock()
+                        clock = Clock
+
+                        def event(advance=advance):
+                            advance(None)
+
+                    result = case.correction_event(event, clock)
+                    self.assertEqual(result["fired"], [1])
+                    self.assertEqual(result["ready"], [])
+                    self.assertEqual(result["sends"], 0)
+                    self.assertEqual(result["outcome"], expected)
+                finally:
+                    case.doCleanups()
 
     def test_placing_expiry_during_qa_check_stops_before_seat(self):
         Clock, advance = self.advancing_clock()
