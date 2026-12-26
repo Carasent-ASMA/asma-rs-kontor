@@ -2214,7 +2214,7 @@ def _policy(path: Path, binding: str, role: str, *, live: bool = True) -> dict:
         raise DispatchError("Invalid direct delivery settings.") from None
 
 
-def _run_dispatch(
+def dispatch(
     path,
     host,
     binding,
@@ -2348,41 +2348,10 @@ def _run_dispatch(
         return receipt
 
 
-def dispatch(
-    path,
-    host,
-    binding,
-    assignment,
-    placement,
-    unavailable,
-    excluded,
-    check_handoff,
-    *,
-    observe=False,
-    supervise=False,
-    watch_grant=None,
-    require_watch=False,
-    bind_review=None,
-    review_target=None,
-):
-    receipt = _run_dispatch(
-        path,
-        host,
-        binding,
-        assignment,
-        placement,
-        unavailable,
-        excluded,
-        check_handoff,
-        observe=observe,
-        supervise=supervise,
-        watch_grant=watch_grant,
-        require_watch=require_watch,
-        bind_review=bind_review,
-        review_target=review_target,
-    )
-    if os.environ.get("PASEO_AGENT_ID") and "note" not in receipt:
-        receipt = {**receipt, "note": _LEAD_RESTART_NOTE}
+def _correction_receipt(receipt: dict) -> dict:
+    """Add only the correction sentence to a lead receipt that has no note."""
+    if receipt.get("parent_delivery") is True and "note" not in receipt:
+        return {**receipt, "note": _LEAD_CORRECTION_NOTE}
     return receipt
 
 
@@ -3005,7 +2974,7 @@ def _dispatch(
             placing = True
         allow_correction = False
         if observe and state.get("phase") == "capacity":
-            return {**state, "status": "capacity"}
+            return _correction_receipt({**state, "status": "capacity"})
         if placing:
             require(not observe, "No pending effect to observe.")
             _deadline(place)
@@ -3080,25 +3049,27 @@ def _dispatch(
                 require(observed == sealed_review, "Recorded review changed.")
                 return dict(status="review_rechecked", reply_proof=observed)
             if state["phase"] in ("sending", "accepted", "checking", "resuming"):
-                return _supervise(
-                    project,
-                    fields,
-                    place,
-                    state,
-                    labels,
-                    check,
-                    info,
-                    rows,
-                    supervise,
-                    renew,
-                    retain,
-                    single=orphan is not None,
-                    scan_until=scan_until,
-                    owner=owner,
-                    observe=observe,
-                    authorize=guard,
-                    terminal=terminal,
-                    parent_watched=watched_by_parent(),
+                return _correction_receipt(
+                    _supervise(
+                        project,
+                        fields,
+                        place,
+                        state,
+                        labels,
+                        check,
+                        info,
+                        rows,
+                        supervise,
+                        renew,
+                        retain,
+                        single=orphan is not None,
+                        scan_until=scan_until,
+                        owner=owner,
+                        observe=observe,
+                        authorize=guard,
+                        terminal=terminal,
+                        parent_watched=watched_by_parent(),
+                    )
                 )
             while (
                 supervise and info.get("Status") == "running"
@@ -3110,7 +3081,7 @@ def _dispatch(
             status = (_reuse_ready(info, rows, attempt) if "reuse" in attempt
                       else _probe(info, rows, check, attempt.get("provider")))
             if observe:
-                return {**state, "status": status}
+                return _correction_receipt({**state, "status": status})
             if status == "capacity":
                 check_refusal(attempt)
                 attempt.update(agent_id=info["Id"], refusal_id=rows[0]["messageId"])
@@ -3521,4 +3492,4 @@ def _dispatch(
             if "note" not in receipt:
                 receipt["note"] = _LEAD_RESTART_NOTE
             return {**receipt, "lead_subscribed": lead_subscribed is True}
-        return receipt
+        return _correction_receipt(receipt)
