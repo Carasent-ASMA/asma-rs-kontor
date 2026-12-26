@@ -9,8 +9,9 @@
 //!
 //! Hand-written command groups live beside the generated commands in the same
 //! clap tree when a human-facing command has no tool, route, realm or credential.
-//! `confluence`, `git`, `jira`, `plan`, `session`, `worktree` and `fleet` are declared and
-//! dispatched locally without a second command or completion list.
+//! `confluence`, `fleet`, `git`, `jira`, `plan`, `prompt`, `session`, `worktree`
+//! and `workspace` are declared and dispatched locally without a second command
+//! or completion list.
 //!
 //! The process holds exactly one credential tier, defaulting to `observer`: a
 //! command that mutates has to be asked for with `--tier operator` or
@@ -24,9 +25,13 @@ mod git;
 mod jira;
 mod local;
 mod output;
+mod prompt;
+mod screen;
 mod selection;
 mod session;
 mod surface;
+mod work_settings;
+mod workspace;
 
 pub(crate) const KONTOR_COMPLETE: &str = "KONTOR_COMPLETE";
 
@@ -107,8 +112,8 @@ fn run_help(arguments: &[String]) -> std::process::ExitCode {
 async fn run() -> ExitClass {
     let matches = commands::build().get_matches();
     if let Some((
-        group @ ("confluence" | "fleet" | "git" | "jira" | "plan" | "session" | "sync" | "worktree"
-        | "acp" | "acpupr"),
+        group @ ("confluence" | "fleet" | "git" | "jira" | "plan" | "prompt" | "session" | "sync"
+        | "worktree" | "workspace" | "acp" | "acpupr"),
         group_matches,
     )) = matches.subcommand()
     {
@@ -135,7 +140,9 @@ async fn run() -> ExitClass {
             "fleet" => fleet::run(group_matches),
             "plan" => fleet::run_plan(group_matches),
             "jira" => jira::run(group_matches),
+            "prompt" => prompt::run(group_matches),
             "session" => session::run(group_matches),
+            "workspace" => workspace::run(group_matches),
             "worktree" => git::run_worktree(group_matches),
             "acp" => git::run_acp(group_matches, false),
             "acpupr" => git::run_acp(group_matches, true),

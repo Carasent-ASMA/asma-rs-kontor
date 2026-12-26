@@ -953,6 +953,174 @@ impl JiraReadOnly {
         ))
     }
 
+    /// Read one issue's complete REST payload, addressed by key or numeric id.
+    ///
+    /// # Errors
+    /// A refused address or any request refusal.
+    pub async fn issue_payload_value(&self, key: &str) -> Result<Value, JiraReadError> {
+        let encoded = encode_issue_address(key)?;
+        let (value, _stats) = self
+            .get_json(&format!("rest/api/3/issue/{encoded}"), &[])
+            .await?;
+        Ok(value)
+    }
+
+    /// Read one attachment from the configured Jira origin, bounded in bytes.
+    ///
+    /// Redirects are never followed, credentials in the URL are refused and an
+    /// address on another origin is refused before any request is sent.
+    ///
+    /// # Errors
+    /// A refused address, a non-success answer, a redirect or an oversized body.
+    pub async fn attachment_bytes(
+        &self,
+        raw_url: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, JiraReadError> {
+        let refused = |detail: &'static str| {
+            JiraReadError::new(
+                JiraReadFailure::Configuration,
+                JiraReadStats::default(),
+                detail,
+            )
+        };
+        if max_bytes == 0 {
+            return Err(refused("the attachment byte bound is empty"));
+        }
+        let mut url = Url::parse(raw_url.trim())
+            .map_err(|_| refused("the attachment URL is not an absolute http or https URL"))?;
+        if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+            return Err(refused(
+                "the attachment URL is not an absolute http or https URL",
+            ));
+        }
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(refused("the attachment URL must not contain credentials"));
+        }
+        if url.scheme() != self.endpoint.scheme()
+            || url.host_str() != self.endpoint.host_str()
+            || url.port_or_known_default() != self.endpoint.port_or_known_default()
+        {
+            return Err(refused(
+                "the attachment URL is not on the configured Jira site",
+            ));
+        }
+        url.set_fragment(None);
+        let credentials = self.credentials().await?;
+        let mut stats = JiraReadStats {
+            requests: 1,
+            ..JiraReadStats::default()
+        };
+        let response = self
+            .client
+            .get(url)
+            .basic_auth(
+                credentials.email.expose_secret(),
+                Some(credentials.api_token.expose_secret()),
+            )
+            .header(ACCEPT, "application/json")
+            .send()
+            .await
+            .map_err(|error| {
+                let failure = if error.is_timeout() {
+                    JiraReadFailure::Timeout
+                } else {
+                    JiraReadFailure::Transport
+                };
+                JiraReadError::new(
+                    failure,
+                    stats.clone(),
+                    if failure == JiraReadFailure::Timeout {
+                        "the Jira attachment read exceeded its request bound"
+                    } else {
+                        "the Jira attachment transport failed"
+                    },
+                )
+            })?;
+        let status = response.status();
+        stats.last_status = Some(status.as_u16());
+        if status.is_redirection() {
+            return Err(JiraReadError::with_status(
+                JiraReadFailure::Rejected,
+                status.as_u16(),
+                stats,
+                "Jira redirects are not followed",
+            ));
+        }
+        if !status.is_success() {
+            let (failure, detail) = match status {
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => (
+                    JiraReadFailure::Permission,
+                    "Jira refused this credential the attachment permission",
+                ),
+                StatusCode::NOT_FOUND => (
+                    JiraReadFailure::NotFound,
+                    "Jira does not answer for this attachment address",
+                ),
+                StatusCode::BAD_REQUEST => (
+                    JiraReadFailure::Rejected,
+                    "Jira rejected the attachment request",
+                ),
+                StatusCode::TOO_MANY_REQUESTS => (
+                    JiraReadFailure::RateLimited,
+                    "Jira is rate limiting the attachment request",
+                ),
+                _ if status.is_server_error() => (
+                    JiraReadFailure::RateLimited,
+                    "Jira failed while processing the attachment request",
+                ),
+                _ => (
+                    JiraReadFailure::Transport,
+                    "Jira returned a non-success attachment status",
+                ),
+            };
+            return Err(JiraReadError::with_status(
+                failure,
+                status.as_u16(),
+                stats,
+                detail,
+            ));
+        }
+        if response
+            .content_length()
+            .is_some_and(|length| length > max_bytes as u64)
+        {
+            return Err(JiraReadError::with_status(
+                JiraReadFailure::Oversized,
+                status.as_u16(),
+                stats,
+                "Jira returned an oversized attachment",
+            ));
+        }
+        let mut stream = response.bytes_stream();
+        let mut bytes = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|error| {
+                let failure = if error.is_timeout() {
+                    JiraReadFailure::Timeout
+                } else {
+                    JiraReadFailure::Transport
+                };
+                JiraReadError::with_status(
+                    failure,
+                    status.as_u16(),
+                    stats.clone(),
+                    "the Jira attachment body failed",
+                )
+            })?;
+            if bytes.len().saturating_add(chunk.len()) > max_bytes {
+                return Err(JiraReadError::with_status(
+                    JiraReadFailure::Oversized,
+                    status.as_u16(),
+                    stats,
+                    "Jira returned an oversized attachment",
+                ));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(bytes)
+    }
+
     /// Read selected fields of one issue, addressed by key or numeric id.
     ///
     /// # Errors

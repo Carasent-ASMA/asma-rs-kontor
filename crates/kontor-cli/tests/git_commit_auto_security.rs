@@ -73,7 +73,7 @@ fn answer_controls_quotes_fences_and_hooks_are_data_not_commands() {
 }
 
 #[test]
-fn service_failure_reasons_never_print_the_jira_login_or_token() {
+fn service_failure_reasons_keep_user_readable_and_never_print_the_token() {
     let fixture = Fixture::new(&["shared/one"]);
     let service = MessageService::start();
     configure_commit_message(
@@ -111,12 +111,20 @@ fn service_failure_reasons_never_print_the_jira_login_or_token() {
             1,
             "{text}"
         );
-        for secret in [JIRA_EMAIL, JIRA_TOKEN] {
-            assert!(!stdout.contains(secret), "stdout leaked {secret}: {stdout}");
-            assert!(!stderr.contains(secret), "stderr leaked {secret}: {stderr}");
-        }
+        assert!(
+            !stdout.contains(JIRA_TOKEN),
+            "stdout leaked token: {stdout}"
+        );
+        assert!(
+            !stderr.contains(JIRA_TOKEN),
+            "stderr leaked token: {stderr}"
+        );
         if status == 500 {
             assert!(text.contains("HTTP 500"), "{text}");
+            assert!(
+                text.contains(JIRA_EMAIL),
+                "user e-mail must be readable: {text}"
+            );
             assert!(text.contains("[redacted]"), "{text}");
         }
     }
@@ -182,17 +190,19 @@ except Exception:
     assert_eq!(output.status.code(), Some(0), "{text}");
     assert!(text.contains("HTTP 500"), "{text}");
     assert!(text.contains("Reason:"), "{text}");
-    for secret in [
-        AI_USER_EMAIL,
-        AI_USER_NAME,
-        AI_TOKEN,
-        AI_BASIC,
-        AI_HEADER,
-        "jira-secret@example.invalid",
-        "jira-secret-token",
-    ] {
+    for readable in [AI_USER_EMAIL, AI_USER_NAME] {
+        assert!(
+            text.contains(readable),
+            "output must keep {readable} readable: {text}"
+        );
+    }
+    for secret in [AI_TOKEN, AI_BASIC, AI_HEADER, "jira-secret-token"] {
         assert!(!text.contains(secret), "output leaked {secret}: {text}");
     }
+    assert!(
+        !text.contains("jira-secret@example.invalid"),
+        "unrelated Jira e-mail should not appear in this output: {text}"
+    );
     let hook_text = fs::read_to_string(&hook_log).unwrap();
     assert!(hook_text.contains("hook ran"), "{hook_text}");
     for name in [
@@ -254,6 +264,10 @@ fn token_value_under_another_name_is_removed_from_hook_environment() {
     command
         .env("KONTOR_TEST_SECOND_TOKEN", AI_TOKEN)
         .env("KONTOR_TEST_TRAILING_TOKEN", format!("{AI_TOKEN}\n"))
+        .env(
+            "KONTOR_TEST_PREFIX_TOKEN",
+            format!("prefix-{AI_TOKEN}-suffix"),
+        )
         .env("KONTOR_TEST_UNRELATED", "kept")
         .env("KONTOR_TEST_USER_COPY", AI_USER_EMAIL);
     let output = command.output().unwrap();
@@ -266,6 +280,7 @@ fn token_value_under_another_name_is_removed_from_hook_environment() {
         AI_USER_ENV,
         "KONTOR_TEST_SECOND_TOKEN",
         "KONTOR_TEST_TRAILING_TOKEN",
+        "KONTOR_TEST_PREFIX_TOKEN",
         "JIRA_EMAIL",
         "JIRA_API_TOKEN",
     ] {

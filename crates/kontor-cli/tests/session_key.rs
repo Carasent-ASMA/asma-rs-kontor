@@ -1317,7 +1317,7 @@ fn paseo_does_not_receive_the_jira_login_and_its_error_is_sanitized() {
     assert!(!output.status.success(), "{text}");
     assert!(text.contains("Paseo command failed"), "{text}");
     assert!(text.contains("[redacted]"), "{text}");
-    assert!(!text.contains(JIRA_EMAIL), "{text}");
+    assert!(text.contains(JIRA_EMAIL), "{text}");
     assert!(!text.contains(JIRA_TOKEN), "{text}");
     assert!(!text.contains('\u{1b}'), "{text:?}");
     let calls = fixture.calls();

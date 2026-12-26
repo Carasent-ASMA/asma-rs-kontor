@@ -3,8 +3,9 @@
 //!
 //! The tracker site and project key come only from the selected project's
 //! `project.tracker` block; the person's credentials come only from
-//! `JIRA_EMAIL` and `JIRA_API_TOKEN`. Values are never printed, passed to Git
-//! or written to any file.
+//! `JIRA_EMAIL` and `JIRA_API_TOKEN`. Tokens and encoded login forms are never
+//! printed, passed to Git or written to any file; user names and e-mail
+//! addresses stay readable in diagnostics.
 
 use std::time::Duration;
 
@@ -43,30 +44,55 @@ pub(crate) fn sanitize(text: &str) -> String {
         .collect()
 }
 
-/// Remove the configured login and any Authorization token form from one
-/// server-supplied plain or JSON value. Static command text is not passed
+/// Remove tokens and any joined or encoded login form from one server-supplied
+/// plain or JSON value while keeping Jira user names and e-mail addresses
+/// readable; Confluence logins stay redacted. Static command text is not passed
 /// through this.
 pub(crate) fn redact_secrets(text: &str) -> String {
-    let mut encoded = Vec::new();
-    let mut tokens = vec![env_nonempty("JIRA_TOKEN").unwrap_or_default()];
-    let mut emails = Vec::new();
-    for (email_var, token_var) in [
-        ("JIRA_EMAIL", "JIRA_API_TOKEN"),
-        ("CONFLUENCE_API_EMAIL", "CONFLUENCE_API_TOKEN"),
+    let mut secrets: Vec<String> = Vec::new();
+    let mut add = |value: String| {
+        if !value.is_empty() && !secrets.iter().any(|existing| existing == &value) {
+            secrets.push(value);
+        }
+    };
+    add(env_nonempty("JIRA_TOKEN").unwrap_or_default());
+    for (email_var, token_var, hide_user) in [
+        ("JIRA_EMAIL", "JIRA_API_TOKEN", false),
+        ("CONFLUENCE_API_EMAIL", "CONFLUENCE_API_TOKEN", true),
     ] {
         let email = env_nonempty(email_var).unwrap_or_default();
         let token = env_nonempty(token_var).unwrap_or_default();
-        if !email.is_empty() && !token.is_empty() {
-            encoded.push(base64(format!("{email}:{token}").as_bytes()));
+        let normalized = email
+            .split_once('@')
+            .map(|(before, _)| before.trim())
+            .unwrap_or(email.as_str());
+        if !token.is_empty() {
+            add(token.clone());
+            if !normalized.is_empty() {
+                for user in [normalized, email.as_str()] {
+                    if user.is_empty() {
+                        continue;
+                    }
+                    let joined = format!("{user}:{token}");
+                    let encoded = base64(joined.as_bytes());
+                    add(format!("Bearer {encoded}"));
+                    add(format!("Basic {encoded}"));
+                    add(encoded);
+                    add(joined);
+                }
+            }
         }
-        tokens.push(token);
-        emails.push(email);
+        if hide_user {
+            add(email.clone());
+            if normalized != email {
+                add(normalized.to_owned());
+            }
+        }
     }
+    secrets.sort_by_key(|secret| std::cmp::Reverse(secret.chars().count()));
     let mut result = text.to_owned();
-    for secret in encoded.iter().chain(&tokens).chain(&emails) {
-        if !secret.is_empty() {
-            result = result.replace(secret.as_str(), "[redacted]");
-        }
+    for secret in &secrets {
+        result = result.replace(secret.as_str(), "[redacted]");
     }
     result
 }
@@ -240,7 +266,7 @@ pub(crate) fn build_client(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SearchMode {
+pub(crate) enum SearchMode {
     Recent,
     Key,
     Summary,
@@ -248,9 +274,9 @@ enum SearchMode {
 
 #[derive(Debug, Clone)]
 pub(crate) struct SearchQuery {
-    mode: SearchMode,
-    term: String,
-    tokens: Vec<String>,
+    pub(crate) mode: SearchMode,
+    pub(crate) term: String,
+    pub(crate) tokens: Vec<String>,
 }
 
 /// The same newest / key-prefix / word searches the present completion and

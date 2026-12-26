@@ -217,15 +217,24 @@ pub(crate) fn issue_candidates(current: &OsStr) -> Vec<CompletionCandidate> {
     let Ok((_, settings)) = config::load_branch(context.config_dir.as_deref()) else {
         return Vec::new();
     };
+    let secret_set = crate::jira::config::read_project(context.config_dir.as_deref())
+        .map(|project| crate::screen::SecretSet::for_project(&project))
+        .unwrap_or_default();
     let Some(issues) = completion_issues(&settings, current) else {
         return Vec::new();
     };
     issues
         .into_iter()
         .map(|issue| {
-            let summary: String = issue.summary.chars().take(80).collect();
-            let help = format!("{}: {}", safe_text(&issue.issue_type), safe_text(&summary));
-            CompletionCandidate::new(issue.key).help(Some(help.into()))
+            let summary = secret_set.line(&safe_text(&issue.summary));
+            let summary: String = summary.chars().take(80).collect();
+            let help = format!(
+                "{}: {}",
+                secret_set.line(&safe_text(&issue.issue_type)),
+                summary
+            );
+            CompletionCandidate::new(issue.key)
+                .help(Some(secret_set.line(&safe_text(&help)).into()))
         })
         .collect()
 }

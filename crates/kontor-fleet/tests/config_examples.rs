@@ -597,6 +597,8 @@ fn publication_is_an_optional_explicit_project_policy_in_the_same_schema() {
             "repository_catalog",
             "commit_message",
             "repository_scopes",
+            "workspaces",
+            "work_prompt",
         ]
     );
     assert_eq!(
@@ -606,6 +608,37 @@ fn publication_is_an_optional_explicit_project_policy_in_the_same_schema() {
         ),
         ["service", "prompt_file", "user_env", "token_env"]
     );
+    assert_eq!(
+        schema_keys(
+            &schema["project"]["nested"]["work_prompt"]["optional"],
+            "project.nested.work_prompt.optional"
+        ),
+        [
+            "service",
+            "prompt_file",
+            "user_env",
+            "token_env",
+            "field",
+            "field_title",
+            "design_note",
+            "leave_out",
+        ]
+    );
+    let work_prompt_rule = string(
+        &schema["project"]["nested"]["work_prompt"]["rule"],
+        "project.nested.work_prompt.rule",
+    );
+    assert!(work_prompt_rule.contains("project.commit_message"));
+    assert!(work_prompt_rule.contains("Start text"));
+    assert!(work_prompt_rule.contains("design_note"));
+    assert!(work_prompt_rule.contains("leave_out"));
+    assert!(work_prompt_rule.contains("--force"));
+    assert!(work_prompt_rule.contains("redirects"));
+    assert!(work_prompt_rule.contains("project.work_prompt.service is not configured"));
+    assert!(work_prompt_rule.contains("project.work_prompt.token_env is not configured"));
+    assert!(work_prompt_rule.contains("project.work_prompt.field is not configured"));
+    assert!(work_prompt_rule.contains("marker the command recognises"));
+    assert!(work_prompt_rule.contains("user names and e-mail addresses stay readable"));
     let commit_message_rule = string(
         &schema["project"]["nested"]["commit_message"]["rule"],
         "project.nested.commit_message.rule",
@@ -702,6 +735,8 @@ fn the_schema_file_and_both_examples_agree() {
     assert!(cli_rule.contains("verify-pointer"));
     assert!(cli_rule.contains("git sync-check"));
     assert!(cli_rule.contains("one setting"));
+    assert!(cli_rule.contains("workspace"));
+    assert!(cli_rule.contains("prompt"));
     assert!(cli_rule.contains("confluence"));
     assert!(cli_rule.contains("kontor"));
     assert!(cli_rule.contains("interactive shells"));
@@ -750,6 +785,7 @@ fn the_schema_file_and_both_examples_agree() {
             "project.tracker.spec",
             "project.pr_desk.settings",
             "project.commit_message.prompt_file",
+            "project.work_prompt.prompt_file",
         ]
     );
     assert_eq!(
@@ -766,7 +802,11 @@ fn the_schema_file_and_both_examples_agree() {
             &paths["workspace_root_relative_paths"]["keys"],
             "workspace-root paths"
         ),
-        ["project.repository_catalog", "project.repository_scopes"]
+        [
+            "project.repository_catalog",
+            "project.repository_scopes",
+            "project.workspaces"
+        ]
     );
     assert_eq!(
         schema_keys(
