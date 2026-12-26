@@ -279,7 +279,7 @@ describe("separate work offers", () => {
     const prompt = result.appendSystemPrompt.join("\n");
     expect(prompt).toContain("--side-work");
     expect(prompt).toContain("tiny work");
-    expect(prompt).toContain("Small work (one ticket, one pull request, no plan)");
+    expect(prompt).toContain("Small side work (one ticket, one pull request, no plan)");
     expect(prompt).toContain("Big work (several tickets, a plan or a design decision)");
     expect(prompt).toContain("Small work that grows becomes big");
     expect(prompt).toContain("Work this chat cannot continue without is done here");

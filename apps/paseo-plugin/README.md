@@ -1485,34 +1485,54 @@ use synthetic data; session-specific readback evidence stays outside the tree.
   consequence and confirms before any effect, with no silent fallback
   between the two.
 - **Automatic topics.** New chat and fresh ad hoc leads with a blank topic
-  start as `LSA • ADHOC • NEW CONVERSATION <short ID>`. The session's own
-  model can wait for clarification and propose the purpose in three to six
-  uppercase words at any time during the chat, as often as needed: as soon as
-  the topic is clear, before lengthy work, and again whenever the purpose
-  changes. On Adam it may also improve a typed opening topic when a shorter
-  name conveys the intent more clearly. There is no separate model job. With
-  no usable proposal or missing tool support the original title stays.
-  Kontor applies a proposal during the tool call so the topic is visible while
-  the reply is still in progress. It validates the topic, rechecks the same
-  interactive LSA session with no `epic`, `ticket` or `task` label and its
-  workspace and checkout, serializes
-  the write with manual renames, then sends the name and label together and
-  confirms by exact title and label readback. Each confirmed rename atomically
-  replaces the confirmation receipt bound to the exact creation, so creation
-  reconciliation and takeover read the latest confirmed title. A failed or
-  unconfirmed write leaves the previous title and receipt unchanged. A later
-  manual title can be renamed again through the tool. Paseo has no atomic
-  conditional rename, so an edit between the final read and the update can
-  still race the write. Jira and handoff starts keep their existing names.
-- **A separate topic.** Refining the original goal stays in this chat.
-  For an independent goal without an owner or issue, the Adam LSA can
-  offer a new topic with the decisions, constraints, open questions and next
-  step. **Continue here** keeps this chat. **Start new LSA** uses the New
-  lead default and the existing Adam ADHOC workspace, with the displayed
-  handoff as context. The original conversation remains available. Repeated
-  clicks use the same creation request. **Check** reads an uncertain result.
-  Existing work follows the canonical lead and handoff rules. Keep secrets
-  out of titles and summaries.
+  start as `LSA • ADHOC • NEW CONVERSATION <short ID>`. Every lead chat gets
+  one goal, the final result the person wants: the goal comes from the ticket
+  or epic's Goal section, a ticket has its own goal and key also without an
+  epic, and when the chat owns only one part of an epic its goal is the result
+  of that part. A new task, step, check or blocker is not a new goal; the
+  person can change the goal and the lead then says the new goal in one
+  sentence, proposes the same change for the ticket when it owns it, and asks
+  first when it thinks the goal should change. If the ticket names no goal or
+  the goal is not clear after the first exchange, the lead asks. The session's
+  own model names the chat after that goal in three to six uppercase words as
+  soon as the goal is clear and before lengthy work, and calls the rename tool
+  again in the same turn only when the person changes the goal. Never rename
+  for a new task, step, check or blocker. On Adam it may also improve a typed
+  opening topic when a shorter name conveys the intent more clearly. There is
+  no separate model job. With no usable proposal or missing tool support the
+  original title stays. Kontor applies a proposal during the tool call so the
+  topic is visible while the reply is still in progress. It validates the
+  topic, rechecks the same interactive LSA session with no `epic`, `ticket` or
+  `task` label and its workspace and checkout, serializes the write with
+  manual renames, then sends the name and label together and confirms by exact
+  title and label readback. A visible Jira key stays when the title changes.
+  Each confirmed rename atomically replaces the confirmation receipt bound to
+  the exact creation, so creation reconciliation and takeover read the latest
+  confirmed title. A failed or unconfirmed write leaves the previous title and
+  receipt unchanged. A later manual title can be renamed again through the
+  tool. Paseo has no atomic conditional rename, so an edit between the final
+  read and the update can still race the write. Jira and handoff starts keep
+  their existing names.
+- **A separate topic.** Side topics may be discussed in the lead chat, but
+  nothing outside its goal is built there except tiny work. Tiny work (a
+  question or a few minutes) stays here; small side work (one ticket, one pull
+  request, no plan) goes to a builder and QA on the tickets desk, started with
+  `--side-work` so this chat keeps its key; big work (several tickets, a plan
+  or a design decision) gets the card. When a side discussion goes deeper or
+  turns into a plan, the chat offers it with `offer_new_lsa` once with a
+  proposed topic, an optional key and a short handoff covering decisions,
+  constraints, open questions and next step; no secrets. If the ticket belongs
+  to an epic, pass the epic's key. The card offers **Open now** and **Keep it
+  here** while the chat keeps working; without an answer Kontor opens a new
+  lead after the **Separate-work time** (default 10 minutes), at once after the
+  person told the chat to work on its own, or sends the summary to an existing
+  open lead for that key. **Bring back here** returns the new lead's last
+  answer to the source chat and archives the new lead only after the send is
+  confirmed; the ticket stays. Work this chat cannot continue without is done
+  here. Small work that grows becomes big and then gets the card. Repeated
+  clicks and restarts use one fixed creation id, so a click and the timer
+  never open two leads. Existing work follows the canonical lead and handoff
+  rules. Keep secrets out of titles and summaries.
 - **New lead (bounded create).** Available by default when
   `$PASEO_HOME/plugin-config/kontor/create.json`
   (default `~/.paseo/plugin-config/kontor/create.json`) is absent on the host
@@ -2833,9 +2853,12 @@ The placement guard and detection are registered whatever the floor, and each
 creation reads `placement.json` (see [Placement switch](#placement-switch-placementjson)).
 While creation is enabled, `agent.open.before` attaches `propose_chat_topic`
 and `set_chat_key` to interactive LSA chats with no `epic`, `ticket` or `task`
-label, and `offer_new_lsa` to every active LSA lead chat (keyed or not). The topic
-tool can rename the chat through the configured Paseo CLI at any time during the
-chat. `set_chat_key` runs the installed `asma` executable's `session key` command
+label, and `offer_new_lsa` to every active LSA lead chat (keyed or not). Every
+lead chat receives the goal rule before the separate-work sizes; only chats
+with the rename tool receive the naming rule. The topic tool names the chat
+after its goal through the configured Paseo CLI: as soon as the goal is clear,
+before lengthy work, and again in the same turn only when the person changes
+the goal, never for a new task, step, check or blocker. `set_chat_key` runs the installed `asma` executable's `session key` command
 with the tool context's agent id, optionally with `correct` when the person says
 an existing key is wrong, inside the title lock and with a time limit; it returns
 the command's line. After a successful turn, an offer appears on the timeline as a

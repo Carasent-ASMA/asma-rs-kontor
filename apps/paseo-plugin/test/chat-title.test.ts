@@ -243,6 +243,58 @@ describe("chat topic naming", () => {
     }
   });
 
+  it("gives every lead chat the goal rule once and only rename chats the naming rule", async () => {
+    const goal = "This chat always has one goal: the final result the person wants. When the chat works on a ticket or an epic, take the goal from its Goal section; a ticket has its own goal, also without an epic. When this chat owns only one part of an epic, its goal is the result of that part. If the ticket names no goal, propose one sentence and ask. A new task, step, check or blocker is not a new goal. The person can change the goal at any time; then say the new goal in one sentence, and propose the same change for the ticket when this chat owns it. If you think the goal should change, ask first. If the goal is not clear after the first exchange, ask the person for it.";
+    const cases: Array<[string, Record<string, string> | null]> = [
+      ["plain", null],
+      ["epic", { epic: "ASMA-100" }],
+      ["ticket", { ticket: "ASMA-100" }],
+      ["task", { task: "ASMA-100" }],
+    ];
+    for (const [name, label] of cases) {
+      const s = await setup();
+      const open = await s.open(label ? { labels: { ...s.agent.labels, ...label } } : {});
+      const prompt = open.appendSystemPrompt.join("\n");
+      expect(prompt.split(goal), name).toHaveLength(2);
+      expect(prompt.indexOf(goal), name).toBeLessThan(prompt.indexOf("Side topics may be discussed here"));
+      expect(prompt, name).toContain("Side topics may be discussed here, but build nothing outside this chat's goal here, except tiny work.");
+      expect(prompt, name).toContain("When a side discussion goes deeper or turns into a plan, offer it with offer_new_lsa.");
+      expect(prompt, name).toContain("Small side work (one ticket, one pull request, no plan) goes to a builder and QA on the tickets desk");
+      expect(prompt, name).toContain("Big work (several tickets, a plan or a design decision) gets the card.");
+      expect(prompt, name).toContain("Work this chat cannot continue without is done here.");
+      expect(prompt, name).not.toContain("Call propose_chat_topic as soon as the topic is clear");
+      expect(prompt, name).not.toContain("whenever the chat's purpose changes");
+      expect(prompt, name).not.toContain("Call at any time");
+      expect(prompt, name).not.toContain("at any time during the chat");
+      const names = open.tools.map((t: { name: string }) => t.name);
+      const descriptions = open.tools.map((t: { description?: string }) => t.description ?? "").join("\n");
+      expect(descriptions, name).not.toContain("at any time");
+      if (name === "plain") {
+        expect(names).toEqual(["propose_chat_topic", "set_chat_key", "offer_new_lsa"]);
+        expect(prompt).toContain("The title names the goal. Call propose_chat_topic as soon as the goal is clear, before lengthy work, and again in the same turn only when the person changes the goal. Never rename for a new task, step, check or blocker.");
+        expect(descriptions).toContain("Name this chat after its goal through Kontor.");
+        expect(descriptions).toContain("Call it again only when the person changes the goal.");
+      } else {
+        expect(names, name).toEqual(["offer_new_lsa"]);
+        expect(prompt, name).not.toContain("The title names the goal.");
+        expect(prompt, name).not.toContain("propose_chat_topic");
+        expect(descriptions, name).toContain("Offer a side discussion that goes deeper or turns into a plan");
+      }
+    }
+  });
+
+  it("keeps the key on a goal rename", async () => {
+    const s = await setup();
+    await s.propose();
+    s.agent.title = "LSA • ASMA-321 • TEST ONE-CLICK CHAT";
+    await s.propose({ topic: "new goal name" });
+    expect(s.update).toHaveBeenLastCalledWith("paseo", ["agent", "update", id, "--name", "LSA • ASMA-321 • NEW GOAL NAME",
+      "--label", "title.auto=LSA • ADHOC • NEW GOAL NAME", "--json", "--home", "/fixture"]);
+    expect(s.agent.title).toBe("LSA • ASMA-321 • NEW GOAL NAME");
+    expect(await confirmedTitleRequest(s.root, s.record as never, s.agent as never))
+      .toMatchObject({ title: "LSA • ASMA-321 • NEW GOAL NAME", labels: { "title.auto": "LSA • ADHOC • NEW GOAL NAME", "jira.issue": "ASMA-321" } });
+  });
+
   it("does not rename a promoted, archived, foreign or backgrounded chat or a failed write", async () => {
     const s = await setup();
     const open = await s.open();

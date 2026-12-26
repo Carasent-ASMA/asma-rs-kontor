@@ -111,9 +111,13 @@ While an epic runs outside `kontord`, a seat's session title is
 - A lead chat is named `LSA • ADHOC • <topic>` until real work starts. Kontor
   then sets the key in the visible name and in the label `jira.issue`.
   `title.auto` keeps the `ADHOC` title.
+- For a lead chat, `<topic>` is its goal: set as soon as it is clear and
+  changed only when the operator changes the goal. The goal comes from the
+  ticket or epic the lead works on; a ticket without an epic has its own goal
+  and its own key. Current activity and blockers do not belong in a title.
 - Several lead chats may show the same key with different topics. The `epic`
   label says who leads, not the name.
-- TSW delivery seat: the confirmed task key and a short task summary.
+- Workers keep the task key and a short task summary.
 - ECP leadership seat: the confirmed epic key and a short epic description.
 - Advisor seat: the ASW's own scope key and topic.
 - The label always comes first. Never use a draft or inferred key, and never

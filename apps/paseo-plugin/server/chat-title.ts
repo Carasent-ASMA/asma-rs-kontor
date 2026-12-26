@@ -30,12 +30,13 @@ const KONTOR_NOTICE_PREFIX = "Automatic Kontor notice, not from a person.";
 
 const naming = [
   "For this conversation only, propose_chat_topic renames this chat through Kontor. Never rename the session directly.",
-  "Call propose_chat_topic as soon as the topic is clear, before lengthy work, and again whenever the chat's purpose changes. Use 3–6 specific words, no prefix or sensitive details. Improve an operator's initial topic only if shorter, clearer and more informative. Respect a request to keep a name. A verified proposal names the chat immediately.",
+  "The title names the goal. Call propose_chat_topic as soon as the goal is clear, before lengthy work, and again in the same turn only when the person changes the goal. Never rename for a new task, step, check or blocker. Use 3–6 specific words, no prefix or sensitive details. Improve an operator's initial topic only if shorter, clearer and more informative. Respect a request to keep a name. A verified proposal names the chat immediately.",
   "Search Jira as soon as the topic is clear and before creating a ticket.",
   "Use set_chat_key (not a shell command) when the person names a ticket or the discussion shows a ticket already exists, and after creating a ticket for this chat's own work. Tell the person which key is set. Jira may resolve the ticket to its epic, so the key that is set can be the ticket's epic. If several tickets fit, ask before setting one. If the ticket is closed, report that instead of using it. If set_chat_key refuses, tell the person the refusal and do not repeat the attempt. When the tool says that Paseo or Jira did not answer in time or that the command timed out, continue the work and call it once more after the next step. A ticket that is only mentioned, related, or for side work does not set this chat's key. One chat keeps one key. Pass correct only when the person says the existing key is wrong and should be replaced.",
 ].join("\n");
+const goal = "This chat always has one goal: the final result the person wants. When the chat works on a ticket or an epic, take the goal from its Goal section; a ticket has its own goal, also without an epic. When this chat owns only one part of an epic, its goal is the result of that part. If the ticket names no goal, propose one sentence and ask. A new task, step, check or blocker is not a new goal. The person can change the goal at any time; then say the new goal in one sentence, and propose the same change for the ticket when this chat owns it. If you think the goal should change, ask first. If the goal is not clear after the first exchange, ask the person for it.";
 const splitting = [
-  "Sizes for separate work: tiny work (a question or a few minutes) is done here. Small work (one ticket, one pull request, no plan) goes to a builder and QA on the tickets desk, started with --side-work so this chat keeps its key. Big work (several tickets, a plan or a design decision) gets offer_new_lsa once with a proposed topic, an optional key and a short handoff covering decisions, constraints, open questions and next step; no secrets. If the ticket belongs to an epic, pass the epic's key. If the person told this chat to work on its own, pass now: true so offer_new_lsa opens a new chat at once and the card reports it. Work this chat cannot continue without is done here. Small work that grows becomes big and then gets the card. After offering, keep working. Do not wait for the choice; never start, reassign or archive a session yourself.",
+  "Side topics may be discussed here, but build nothing outside this chat's goal here, except tiny work. Tiny work means a question or a few minutes. Small side work (one ticket, one pull request, no plan) goes to a builder and QA on the tickets desk, started with --side-work so this chat keeps its key. Big work (several tickets, a plan or a design decision) gets the card. When a side discussion goes deeper or turns into a plan, offer it with offer_new_lsa. Offer it once with a proposed topic, an optional key and a short handoff covering decisions, constraints, open questions and next step; no secrets. If the ticket belongs to an epic, pass the epic's key. If the person told this chat to work on its own, pass now: true so offer_new_lsa opens a new chat at once and the card reports it. Work this chat cannot continue without is done here. Small work that grows becomes big. After offering, keep working. Do not wait for the choice; never start, reassign or archive a session yourself.",
   "If an owner or issue exists, use the canonical lead and confirmed handoff rules instead. Resolve uncertain ownership first. If these tools are unavailable, ask in plain language and leave names and sessions unchanged.",
 ].join("\n");
 
@@ -1063,15 +1064,15 @@ export function contributeChatTitles(server: PluginServerContext, root: string, 
       runSetChatKey(input, agent.id, signal, sessionKey.execute, sessionKey.command);
     const tools = [
       ...(namingChat ? [
-        defineAgentTool({ name: "propose_chat_topic", description: "Rename this chat to a short topic through Kontor. Call at any time. No direct rename.",
+        defineAgentTool({ name: "propose_chat_topic", description: "Name this chat after its goal through Kontor. Call it again only when the person changes the goal. No direct rename.",
           input: topicInput, execute: propose }),
         defineAgentTool({ name: "set_chat_key", description: "Set this chat's visible Jira key through Kontor. Call with the person's ticket key; pass correct only when the person says the existing key is wrong. No direct rename.",
           input: keyInput, execute: setChatKey }),
       ] : []),
-      defineAgentTool({ name: "offer_new_lsa", description: "Offer a distinct unowned objective with a short handoff for the operator to review. A timer can open a new chat after the host wait time unless the operator chooses Keep it here; pass now: true only when the person told this chat to work on its own so it opens at once.",
+      defineAgentTool({ name: "offer_new_lsa", description: "Offer a side discussion that goes deeper or turns into a plan, or other distinct unowned work, with a short handoff for the operator to review. A timer can open a new chat after the host wait time unless the operator chooses Keep it here; pass now: true only when the person told this chat to work on its own so it opens at once.",
         input: offerInput, execute: propose }),
     ];
-    return { ...request, tools, appendSystemPrompt: [...(request.appendSystemPrompt ?? []), ...(namingChat ? [naming] : []), splitting, ...context] };
+    return { ...request, tools, appendSystemPrompt: [...(request.appendSystemPrompt ?? []), ...(namingChat ? [naming] : []), goal, splitting, ...context] };
   });
   const stopAfter = server.addHook("agent.turn.after", async ({ agent, outcome, turnId }, { paseo, signal }) => {
     remember(paseo);
