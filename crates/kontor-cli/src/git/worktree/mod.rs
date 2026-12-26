@@ -67,12 +67,20 @@ pub(super) struct Workspace {
 pub(super) fn load_settings(
     config_dir: Option<&str>,
     project_root: Option<&str>,
+    change: super::WorkspaceChange<'_>,
 ) -> Result<(Settings, PathBuf, String), String> {
     super::repo::current_dir()
         .map_err(str::to_owned)
         .and_then(|cwd| {
-            let settings = config::load(config_dir)?;
-            let root = resolve_workspace_root(&cwd, project_root, &settings.repository_catalog)?;
+            let selected = crate::selection::selected_config(config_dir.map(Path::new))?;
+            let settings = config::load_from_root(&selected.root)?;
+            let root = resolve_workspace_root(
+                &cwd,
+                project_root,
+                &selected.root,
+                &settings.repository_catalog,
+                change,
+            )?;
             let root_alias = selection::root_alias(&root, &settings);
             Ok((settings, root, root_alias))
         })
@@ -81,8 +89,9 @@ pub(super) fn load_settings(
 pub(super) fn load_workspace(
     config_dir: Option<&str>,
     project_root: Option<&str>,
+    change: super::WorkspaceChange<'_>,
 ) -> Result<Workspace, String> {
-    let (settings, root, root_alias) = load_settings(config_dir, project_root)?;
+    let (settings, root, root_alias) = load_settings(config_dir, project_root, change)?;
     let mut entries = catalog::load(&root, &settings.repository_catalog)
         .map_err(|problem| problem.to_string())?;
     entries.sort_by(|left, right| left.path.cmp(&right.path));

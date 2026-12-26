@@ -214,6 +214,89 @@ fn completion_offers_sorted_workspace_names() {
 }
 
 #[test]
+fn list_and_open_completion_use_a_registered_config_folder_without_flag() {
+    let fixture = WorkspaceFixture::new("");
+    fixture.add_workspace("alpha");
+    fixture.add_workspace("alpine");
+    let state = TempDir::new().unwrap();
+    let home = TempDir::new().unwrap();
+    let record_dir = state.path().join("kontor/projects/asma-9807");
+    fs::create_dir_all(&record_dir).unwrap();
+    let record = record_dir.join("source.json");
+    fs::write(
+        &record,
+        format!(
+            "{{\"config_dir\":\"{}\",\"project\":\"asma-9807\",\"source\":\"local\"}}",
+            fixture.config.display()
+        ),
+    )
+    .unwrap();
+    let mut permissions = fs::metadata(&record).unwrap().permissions();
+    permissions.set_mode(0o600);
+    fs::set_permissions(&record, permissions).unwrap();
+
+    let mut list = clean_command();
+    list.arg("workspace")
+        .arg("list")
+        .arg("--project-root")
+        .arg(&fixture.root)
+        .env("HOME", home.path())
+        .env("XDG_STATE_HOME", state.path())
+        .current_dir(&fixture.root);
+    let listed = output(&mut list);
+    assert!(
+        listed.status.success(),
+        "{listed:?} {}",
+        String::from_utf8_lossy(&listed.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&listed.stdout);
+    assert!(
+        stdout.contains("alpha") && stdout.contains("alpine"),
+        "{stdout}"
+    );
+
+    for shell in ["zsh", "fish"] {
+        let root_arg = fixture.root.display().to_string();
+        let words = [
+            "kontor",
+            "workspace",
+            "open",
+            "--project-root",
+            root_arg.as_str(),
+            "al",
+        ];
+        let mut command = clean_command();
+        command
+            .env("KONTOR_COMPLETE", shell)
+            .env("HOME", home.path())
+            .env("XDG_STATE_HOME", state.path())
+            .current_dir(&fixture.root)
+            .arg("--")
+            .args(words);
+        if shell == "zsh" {
+            command.env("_CLAP_COMPLETE_INDEX", (words.len() - 1).to_string());
+            command.env("_CLAP_IFS", "\n");
+        }
+        let result = output(&mut command);
+        assert!(result.status.success(), "{shell}: {result:?}");
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        let mut values: Vec<&str> = stdout
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(|line| {
+                if shell == "zsh" {
+                    line.split(':').next().unwrap_or(line)
+                } else {
+                    line.split('\t').next().unwrap_or(line)
+                }
+            })
+            .collect();
+        values.sort_unstable();
+        assert_eq!(values, ["alpha", "alpine"], "{shell}: {stdout}");
+    }
+}
+
+#[test]
 fn open_invokes_code_directly_with_full_path_and_child_env_scrubbed() {
     let fixture = WorkspaceFixture::new(
         "  work_prompt:\n    token_env: CUSTOM_TOKEN\n    user_env: CUSTOM_USER\n",

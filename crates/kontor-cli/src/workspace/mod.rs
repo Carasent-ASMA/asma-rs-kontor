@@ -252,13 +252,11 @@ pub(crate) fn open_candidates(current: &OsStr) -> Vec<CompletionCandidate> {
     let Some(current) = current.to_str() else {
         return Vec::new();
     };
-    let Some(config_dir) = crate::jira::captured_config_dir() else {
-        return Vec::new();
-    };
+    let config_dir = crate::jira::captured_config_dir();
     let Some(project_root) = crate::jira::captured_project_root() else {
         return Vec::new();
     };
-    let Ok(project) = read_project(Some(&config_dir)) else {
+    let Ok(project) = read_project(config_dir.as_deref()) else {
         return Vec::new();
     };
     let Ok(folder) = workspaces_folder(&project) else {

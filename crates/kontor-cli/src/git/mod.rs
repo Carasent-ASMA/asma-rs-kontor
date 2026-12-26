@@ -268,7 +268,14 @@ pub(crate) fn run(git_matches: &ArgMatches) -> ExitClass {
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty());
 
-    let settings = match config::load(config_dir) {
+    let selected = match crate::selection::selected_config(config_dir.map(Path::new)) {
+        Ok(selected) => selected,
+        Err(problem) => {
+            output::note(problem);
+            return ExitClass::Local;
+        }
+    };
+    let settings = match config::load_from_root(&selected.root) {
         Ok(settings) => settings,
         Err(problem) => {
             output::note(problem);
@@ -282,7 +289,13 @@ pub(crate) fn run(git_matches: &ArgMatches) -> ExitClass {
             return ExitClass::Local;
         }
     };
-    let root = match resolve_workspace_root(&cwd, project_root, &settings.repository_catalog) {
+    let root = match resolve_workspace_root(
+        &cwd,
+        project_root,
+        &selected.root,
+        &settings.repository_catalog,
+        WorkspaceChange::Read,
+    ) {
         Ok(root) => root,
         Err(problem) => {
             output::note(problem);
@@ -402,10 +415,28 @@ fn watch_loop(
     }
 }
 
+/// What a command does to the workspace it selects.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum WorkspaceChange<'a> {
+    Read,
+    WholeWorkspace,
+    Change(Option<&'a str>),
+}
+
+/// The nearest ancestor of `start` that holds the workspace repository catalog.
+pub(crate) fn workspace_root_upward(start: &Path, repository_catalog: &str) -> Option<PathBuf> {
+    start
+        .ancestors()
+        .find(|candidate| candidate.join(repository_catalog).is_file())
+        .map(Path::to_path_buf)
+}
+
 pub(crate) fn resolve_workspace_root(
     cwd: &Path,
     project_root: Option<&str>,
+    settings_root: &Path,
     repository_catalog: &str,
+    change: WorkspaceChange<'_>,
 ) -> Result<PathBuf, String> {
     if let Some(project_root) = project_root {
         let path = Path::new(project_root);
@@ -428,10 +459,21 @@ pub(crate) fn resolve_workspace_root(
         }
         return Ok(resolved);
     }
-    for candidate in cwd.ancestors() {
-        if candidate.join(repository_catalog).is_file() {
-            return Ok(candidate.to_path_buf());
+    if let Some(root) = workspace_root_upward(cwd, repository_catalog) {
+        return Ok(root);
+    }
+    if let Some(root) = workspace_root_upward(settings_root, repository_catalog) {
+        let allowed = match change {
+            WorkspaceChange::Read | WorkspaceChange::WholeWorkspace => true,
+            WorkspaceChange::Change(target) => target.is_some_and(|value| !value.trim().is_empty()),
+        };
+        if !allowed {
+            return Err(
+                "the workspace comes from the selected config folder; pass --repo or a scope to choose the repository"
+                    .to_owned(),
+            );
         }
+        return Ok(root);
     }
     Err(format!(
         "no folder with {repository_catalog} found from {}",

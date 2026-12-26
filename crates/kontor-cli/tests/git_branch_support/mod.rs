@@ -340,7 +340,8 @@ impl Fixture {
         command
             .current_dir(cwd)
             .env("HOME", &self.home)
-            .env("XDG_CONFIG_HOME", &self.xdg);
+            .env("XDG_CONFIG_HOME", &self.xdg)
+            .env("XDG_STATE_HOME", self.temp.path().join("state"));
         command
     }
 

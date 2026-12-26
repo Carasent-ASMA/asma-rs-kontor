@@ -40,8 +40,15 @@ pub(crate) const EXPLICIT_GROUPS: &[&str] = &[
     "acpupr",
 ];
 
+/// Registry-backed local commands a person types by name.
+const HUMAN_LOCAL_COMMANDS: &[&str] = &["project-init", "shell-init"];
+
 /// The only spellings `str::parse::<bool>` accepts.
 const BOOL_VALUES: &[&str] = &["true", "false"];
+
+fn visible_command(name: &str) -> bool {
+    EXPLICIT_GROUPS.contains(&name) || HUMAN_LOCAL_COMMANDS.contains(&name)
+}
 
 fn closed_values(values: &'static [&'static str]) -> ArgValueCandidates {
     ArgValueCandidates::new(move || {
@@ -79,14 +86,38 @@ fn flag_name(argument: &str) -> String {
     argument.replace('_', "-")
 }
 
-/// The whole command tree.
+/// The whole command tree with the human-facing commands in the short help.
 #[must_use]
 pub(crate) fn build() -> Command {
-    let root = Command::new("kontor")
+    build_tree(true)
+}
+
+/// The whole command tree with every command visible, for `kontor help --all`.
+#[must_use]
+pub(crate) fn all_help() -> String {
+    let mut command = build_tree(false);
+    command.build();
+    command.render_long_help().to_string()
+}
+
+/// Render the help that `kontor help [TOPIC...]` asks for, as clap would
+/// render `--help` on the root or on the named command path.
+pub(crate) fn help(arguments: &[String]) -> Option<clap::Error> {
+    let mut argv = vec!["kontor".to_owned()];
+    let short = arguments.is_empty();
+    argv.extend(arguments.iter().cloned());
+    argv.push("--help".to_owned());
+    let mut command = build_tree(short);
+    command.try_get_matches_from_mut(argv).err()
+}
+
+fn build_tree(short: bool) -> Command {
+    let mut root = Command::new("kontor")
         .version(env!("CARGO_PKG_VERSION"))
         .about("Set up a Kontor project or operate one realm.")
         .subcommand_required(true)
         .arg_required_else_help(true)
+        .disable_help_subcommand(true)
         .arg(
             Arg::new("state_root")
                 .long("state-root")
@@ -121,13 +152,25 @@ pub(crate) fn build() -> Command {
                 .global(true)
                 .help("Where the realm listens, when it is not on its default loopback port."),
         );
+    if short {
+        root = root.after_help("Run `kontor help --all` to list every command.");
+    }
 
-    let root = REGISTRY
-        .iter()
-        .fold(root, |root, tool| root.subcommand(subcommand(tool)));
-    EXPLICIT_GROUPS
-        .iter()
-        .fold(root, |root, name| root.subcommand(explicit_command(name)))
+    let root = REGISTRY.iter().fold(root, |root, tool| {
+        let name = command_name(tool.name);
+        let mut command = subcommand(tool);
+        if short && !visible_command(&name) {
+            command = command.hide(true);
+        }
+        root.subcommand(command)
+    });
+    EXPLICIT_GROUPS.iter().fold(root, |root, name| {
+        let mut command = explicit_command(name);
+        if short && !visible_command(name) {
+            command = command.hide(true);
+        }
+        root.subcommand(command)
+    })
 }
 
 /// One hand-written command group with no tool, route, realm or credential.
@@ -1925,6 +1968,24 @@ mod tests {
             ]
         );
         assert!(names.contains("fleet-policy-resolve"));
+    }
+
+    #[test]
+    fn every_explicit_group_is_in_the_short_help_without_a_second_list() {
+        let command = build();
+        for group in EXPLICIT_GROUPS {
+            assert!(visible_command(group), "{group} is not visible");
+            let subcommand = command
+                .find_subcommand(group)
+                .unwrap_or_else(|| panic!("{group} has no command"));
+            assert!(!subcommand.is_hide_set(), "{group} is hidden");
+        }
+        for group in HUMAN_LOCAL_COMMANDS {
+            assert!(visible_command(group), "{group} is not visible");
+            assert!(!command.find_subcommand(group).unwrap().is_hide_set());
+        }
+        assert!(!visible_command("realm-get"));
+        assert!(!visible_command("epic-apply"));
     }
 
     #[test]

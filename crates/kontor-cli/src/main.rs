@@ -52,6 +52,10 @@ fn main() -> std::process::ExitCode {
         .var(KONTOR_COMPLETE)
         .complete();
 
+    if let Some(code) = help_request() {
+        return code;
+    }
+
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -63,6 +67,45 @@ fn main() -> std::process::ExitCode {
         }
     };
     std::process::ExitCode::from(runtime.block_on(run()).code())
+}
+
+fn help_request() -> Option<std::process::ExitCode> {
+    let arguments: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let mut index = 0;
+    while index < arguments.len() {
+        let argument = arguments[index].to_str()?;
+        match argument {
+            "--tier" | "--state-root" | "--base-url" => index += 2,
+            _ if ["--tier=", "--state-root=", "--base-url="]
+                .iter()
+                .any(|prefix| argument.starts_with(prefix)) =>
+            {
+                index += 1;
+            }
+            "help" => {
+                let rest = arguments[index + 1..]
+                    .iter()
+                    .map(|value| value.to_str().map(str::to_owned))
+                    .collect::<Option<Vec<_>>>()?;
+                return Some(run_help(&rest));
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn run_help(arguments: &[String]) -> std::process::ExitCode {
+    if arguments.len() == 1 && arguments[0] == "--all" {
+        return std::process::ExitCode::from(output::emit_plain(&commands::all_help()).code());
+    }
+    let Some(error) = commands::help(arguments) else {
+        output::note("help could not be rendered");
+        return std::process::ExitCode::from(ExitClass::Unexpected.code());
+    };
+    let code = error.exit_code();
+    let _ = error.print();
+    std::process::ExitCode::from(u8::try_from(code).unwrap_or(2))
 }
 
 /// Parse, connect, dispatch one tool and print exactly one document.

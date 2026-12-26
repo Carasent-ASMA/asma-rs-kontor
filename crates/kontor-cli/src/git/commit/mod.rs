@@ -152,25 +152,20 @@ fn run_with_options(options: target::Options) -> ExitClass {
             return ExitClass::Local;
         }
     };
-    let config_root =
-        match crate::selection::selected_config_dir(options.config_dir.as_deref().map(Path::new)) {
-            Ok(Some(root)) => root,
-            Ok(None) => {
-                error(
-                    "config folder selection missing: pass --config-dir or set KONTOR_CONFIG_DIR",
-                );
-                return ExitClass::Local;
-            }
+    let selected =
+        match crate::selection::selected_config(options.config_dir.as_deref().map(Path::new)) {
+            Ok(selected) => selected,
             Err(problem) => {
                 error(problem);
                 return ExitClass::Local;
             }
         };
     let (settings, branch_settings, root, entries, root_alias) =
-        match selection::load_branch_workspace(
-            options.config_dir.as_deref(),
+        match selection::load_branch_workspace_from(
+            &selected,
             options.project_root.as_deref(),
             &cwd,
+            super::WorkspaceChange::Change(options.repo.as_deref()),
         ) {
             Ok(loaded) => loaded,
             Err(problem) => {
@@ -188,7 +183,7 @@ fn run_with_options(options: target::Options) -> ExitClass {
         &branch_settings.commit_message.secret_env_names(),
         token_value.as_deref(),
     );
-    let rules = match message::load_rules(&config_root) {
+    let rules = match message::load_rules(&selected.root) {
         Ok(rules) => rules,
         Err(problem) => {
             error(problem);
@@ -484,7 +479,7 @@ fn run_with_options(options: target::Options) -> ExitClass {
                 include_unstaged: options.include_unstaged,
                 old_head: old_head.as_deref(),
                 settings: &branch_settings.commit_message,
-                config_root: &config_root,
+                config_root: &selected.root,
                 provider: &options.auto_provider,
                 print_prompt: options.print_prompt,
                 label: &target.label,

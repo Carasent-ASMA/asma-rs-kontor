@@ -102,6 +102,7 @@ pub(super) fn run(git_matches: &ArgMatches, matches: &ArgMatches) -> ExitClass {
         options.config_dir.as_deref(),
         options.project_root.as_deref(),
         &cwd,
+        super::WorkspaceChange::Change(options.repo.as_deref()),
     ) {
         Ok(loaded) => loaded,
         Err(problem) => {
