@@ -1234,6 +1234,16 @@ question does not hold back undelivered current work: as soon as a slot frees,
 the keeper hands the current work to a replacement without waiting for the old
 obligation's answer.
 
+When both slots are occupied and the previous lead is gone, the keeper can
+also ask an existing replacement to tell the owner about the unanswered
+earlier request. It verifies the lead and ticket again and sends only an
+informational notice. It never starts a chat for this notice, assigns work
+or tells the replacement to stop. Without a verified lead, the question
+remains in the saved state and log. The keeper saves the notice ID and
+destination on the question before sending. A lost reply remains unconfirmed.
+The keeper never repeats the notice or makes the waiting comments depend
+on its receipt. Observation mode sends no notices.
+
 The same two-pull-request admission rule governs every transition into work:
 initial handover, pending reconciliation and resends, replacement of a gone
 chat, start attempts, retries and reminders; read-only timeline and content

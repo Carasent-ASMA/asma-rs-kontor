@@ -276,6 +276,17 @@ struct Ask {
     /// The pending message this question is about, when there is one.
     #[serde(default)]
     message: Option<String>,
+    /// A one-shot informational notice. It never occupies the work queue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    relay: Option<OwnerRelay>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct OwnerRelay {
+    chat: String,
+    id: String,
+    /// No reply is not evidence that the notice was refused.
+    accepted: Option<bool>,
 }
 
 impl Ask {
@@ -2223,6 +2234,7 @@ impl<'a> Keeper<'a> {
             follow_active,
             covered,
             message,
+            relay: None,
         };
         let notice = chat.as_ref().map(|chat| {
             Pending::owner(
@@ -2259,6 +2271,70 @@ impl<'a> Keeper<'a> {
             self.deliver_owner_notice(key, &chat, &notice_id).await?;
         }
         Ok(())
+    }
+
+    // A gone lead left an unanswered obligation, but the replacement is
+    // waiting for a work slot. Never start or pause a lead for this notice.
+    async fn relay_waiting_question(&mut self, key: &str, pr: &Pull) -> Res<()> {
+        let state = self.ps_or_default(key);
+        let Some(mut ask) = state.owner_ask else {
+            return Ok(());
+        };
+        if !self.cfg.send
+            || ask.relay.is_some()
+            || state.start_unconfirmed
+            || state.creation.is_some_and(|c| c.unresolved)
+        {
+            return Ok(());
+        }
+        let Some(ticket) = ticket_key(pr, &self.cfg.ticket) else {
+            return Ok(());
+        };
+        let folder = &self.cfg.folder;
+        let (chat, _) = match find_lead(self.paseo, &ticket, None, folder).await {
+            Ok(Some(found)) => found,
+            Err(error) if error == STOP_MSG => return Err(error),
+            _ => return ev!(self, "owner_relay_unavailable", pr: key),
+        };
+        let Some(lead) = fetch_agent(self.paseo, &chat, folder).await? else {
+            return Ok(());
+        };
+        if !["task", "epic"]
+            .iter()
+            .any(|label| lead.labels.get(*label) == Some(&ticket))
+            || !lead.labels.contains_key("role")
+        {
+            return Ok(());
+        }
+        let notice = Pending::owner(
+            new_message_id(),
+            chat.clone(),
+            format!(
+                "{} Tell the owner here about the unanswered earlier request. This notice assigns no work or GitHub reply. The keeper will send current comments separately.",
+                ask.sentence
+            ),
+            self.now,
+        );
+        let id = notice.id.clone();
+        ask.relay = Some(OwnerRelay {
+            chat: chat.clone(),
+            id: id.clone(),
+            accepted: None,
+        });
+        self.set(key, |p| p.owner_ask = Some(ask))?;
+        ev!(self, "owner_relay_attempt", pr: key, chat: chat, message: id)?;
+        let accepted = match send_queue(self.paseo, &notice, folder).await {
+            Ok(SendResult::Sent) => Some(true),
+            Ok(SendResult::Refused) => Some(false),
+            Err(error) if error == STOP_MSG => return Err(error),
+            Err(_) => None,
+        };
+        self.set(key, |p| {
+            if let Some(relay) = p.owner_ask.as_mut().and_then(|a| a.relay.as_mut()) {
+                relay.accepted = accepted;
+            }
+        })?;
+        ev!(self, "owner_relay_result", pr: key, chat: chat, message: id, accepted: accepted)
     }
 
     async fn deliver_owner_notice(&mut self, key: &str, chat: &str, notice_id: &str) -> Res<()> {
@@ -2598,6 +2674,7 @@ impl<'a> Keeper<'a> {
             follow_active: false,
             covered,
             message: None,
+            relay: None,
         };
         self.set(key, |p| {
             if let Some(pending) = pending
@@ -3439,6 +3516,7 @@ impl<'a> Keeper<'a> {
                     |_| {},
                 )
                 .await?;
+                self.relay_waiting_question(key, pr).await?;
             }
             return Ok(());
         }
@@ -13656,8 +13734,7 @@ mod tests {
         assert_eq!(ps.owner_ask.as_ref().map(|a| a.at), Some(asked_at));
     }
 
-    #[tokio::test]
-    async fn rev_7_lost_chat_no_slot_delivers_person_comment_despite_obsolete_desk_question() {
+    async fn waiting_for_replacement() -> (Rig, Value, Value, Value) {
         let r = rig(true);
         for n in 1..=3 {
             qa_lead(&r, &format!("lead{n}"), &format!("KEY-{n}"));
@@ -13677,6 +13754,74 @@ mod tests {
         r.write(vec![draft, b.clone(), c.clone()]);
         r.cyc(6).await.unwrap();
         r.paseo.archive("lead1");
+        (r, a, b, c)
+    }
+
+    #[tokio::test]
+    async fn waiting_owner_notice_is_not_work_and_an_uncertain_reply_cannot_delay_work() {
+        let (r, mut a, mut b, c) = waiting_for_replacement().await;
+        qa_lead(&r, "new1", "KEY-1");
+        a["headRefOid"] = json!("h2");
+        r.write(vec![a.clone(), b.clone(), c.clone()]);
+        r.paseo.push_outcome(Outcome::StoreLose);
+        for minute in [9, 10] {
+            r.cyc(minute).await.unwrap();
+        }
+        let state = r.state();
+        let waiting = &state.prs["example/demo#1"];
+        assert!(!waiting.admitted && waiting.pending.is_none());
+        assert!(waiting.undelivered.iter().any(|id| id == "c1"));
+        assert_eq!(state.prs.values().filter(|p| p.admitted).count(), 2);
+        let calls = r.paseo.calls();
+        let alerts: Vec<_> = calls.iter().filter(|m| m.chat == "new1").collect();
+        assert_eq!(alerts.len(), 1);
+        let alert = alerts[0];
+        let relay = waiting.owner_ask.as_ref().unwrap().relay.as_ref().unwrap();
+        assert_eq!(relay.id, alert.id);
+        assert_eq!(relay.accepted, None);
+        assert!(alert.text.contains("needs the owner for example/demo#1"));
+        assert!(!alert.text.contains(HANDS_OFF) && !alert.text.contains("#comment-"));
+        assert!(r.paseo.run_commands().is_empty());
+        add_comment(&mut b, entry("ab", VIEWER, at(11), "done", "MEMBER"));
+        r.write(vec![a, b, c]);
+        for minute in [12, 13] {
+            r.cyc(minute).await.unwrap();
+        }
+        let calls = r.paseo.calls();
+        let new: Vec<_> = calls.iter().filter(|m| m.chat == "new1").collect();
+        assert_eq!(new.len(), 2);
+        assert!(new[1].text.contains("#comment-c1"));
+        assert!(!new[1].text.contains("#comment-d1"));
+    }
+
+    #[tokio::test]
+    async fn waiting_owner_notice_never_starts_a_chat_or_contacts_a_consultation() {
+        let (mut r, mut a, b, c) = waiting_for_replacement().await;
+        qa_start(&mut r);
+        r.paseo.agent(
+            "consultation",
+            "idle",
+            &[
+                ("task", "KEY-1"),
+                ("role", "LSA"),
+                ("paseo.parent-agent-id", "lead1"),
+            ],
+            Some("lead1"),
+            Some("2026-01-20T11:10:00Z"),
+            false,
+        );
+        a["headRefOid"] = json!("h2");
+        r.write(vec![a, b, c]);
+        let before = r.paseo.calls().len();
+        r.cyc(9).await.unwrap();
+        assert_eq!(r.paseo.calls().len(), before);
+        assert!(r.paseo.run_commands().is_empty());
+        assert!(r.state().prs["example/demo#1"].owner_ask.is_some());
+    }
+
+    #[tokio::test]
+    async fn rev_7_lost_chat_no_slot_delivers_person_comment_despite_obsolete_desk_question() {
+        let (r, mut a, b, c) = waiting_for_replacement().await;
         qa_lead(&r, "new1", "KEY-1");
         a["headRefOid"] = json!("h2");
         r.write(vec![a.clone(), b.clone(), c.clone()]);
@@ -13688,6 +13833,9 @@ mod tests {
             "the obsolete desk obligation was not reported: {ps:?}"
         );
         assert!(ps.undelivered.iter().any(|id| id == "c1"));
+        let relay = ps.owner_ask.as_ref().unwrap().relay.as_ref().unwrap();
+        assert_eq!(relay.chat, "new1");
+        assert_eq!(relay.accepted, Some(true));
         let mut b2 = b;
         let mut c2 = c;
         add_comment(&mut b2, entry("ab", VIEWER, at(10), "done", "MEMBER"));
