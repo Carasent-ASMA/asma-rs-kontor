@@ -22,11 +22,11 @@ const EFFORTS = [{ id: "low", label: "Low" }, { id: "medium", label: "Medium" },
 /** Fictional providers for a build without a captured catalog: Codex flags its own default; OpenCode routes other vendors' models. */
 const SYNTHETIC: ProviderSnapshotEntry[] = [
   { provider: "codex", label: "Codex", enabled: true, status: "ready", defaultModeId: "fixture-mode",
-    modes: [{ id: "fixture-mode", label: "Default permissions" }, { id: "fixture-full-access", label: "Full access", colorTier: "dangerous" }],
+    modes: [{ id: "fixture-mode", label: "Default permissions", colorTier: "moderate" }, { id: "fixture-full-access", label: "Full access", colorTier: "dangerous" }],
     models: [{ id: "gpt-6-astra", label: "GPT-6 Astra", isDefault: true, defaultThinkingOptionId: "xhigh", thinkingOptions: EFFORTS },
       { id: "gpt-6.1-sol", label: "GPT-6.1 Sol", defaultThinkingOptionId: "xhigh", thinkingOptions: EFFORTS }] },
   { provider: "claude", label: "Claude Code", enabled: true, status: "ready", defaultModeId: "default",
-    modes: [{ id: "default", label: "Default" }, { id: "bypassPermissions", label: "Bypass permissions", colorTier: "dangerous" }],
+    modes: [{ id: "default", label: "Default", colorTier: "safe" }, { id: "bypassPermissions", label: "Bypass permissions", colorTier: "dangerous" }],
     models: [{ id: "claude-opus-5-5", label: "Claude Opus 5.5", isDefault: true, defaultThinkingOptionId: "high", thinkingOptions: [{ id: "high", label: "High" }, { id: "max", label: "Max" }] }] },
   { provider: "opencode", label: "OpenCode", enabled: true, status: "ready",
     models: [{ id: "deepseek/deepseek-flash", label: "DeepSeek Flash" }, { id: "zai-coding-plan/glm-5.3", label: "GLM 5.3" }] },

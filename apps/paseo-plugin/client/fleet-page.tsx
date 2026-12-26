@@ -1,15 +1,24 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import { Icon, TextInput } from "@getpaseo/plugin/client/react-native";
-import { useRpc } from "@getpaseo/plugin/client";
+import { useRpc, useSettings } from "@getpaseo/plugin/client";
 import { applyErrorResult, applyFleet, changedRoles, checkFleet, draftOf, editSteps, firstOpen, isChanged, orderedTeams, parseStep, pollCheck, readFleet, readFleetRoom, replaceModel, rolesWith, roomVendors, sharedWith, stepRoom, stepsOf, stepWith, vendorLabel,
   type FleetApplied, type FleetApplyResult, type FleetCheck, type FleetDraft, type FleetModel, type FleetRole, type FleetRoomResult, type FleetView } from "../shared/fleet";
-import { Choices } from "./model-picker";
+import { Choices, modeLabel } from "./model-picker";
 import { Action, Card, CONTROL_HEIGHT, Copy, IconButton, pressFeedback, type Colors } from "./page-controls";
+import { limitSwitchSettings, permissionLevel, providerLabel, type AtLimit } from "../shared/limit-switch";
+import { readCreateOptions, type CreateProvider } from "../shared/session-create";
 import { modelAlias, modelVendor } from "./session-usage";
 import { VendorMark } from "./vendor-mark";
 
 const day = (iso: string) => new Date(iso).toLocaleString(undefined, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+/** The approved texts of the three choices for what happens when every account of a chat's vendor is used up. */
+const AT_LIMIT: Record<AtLimit, { label: string; text: string }> = {
+  wait: { label: "Wait 30 min, then move", text: "Stays on its vendor when an account frees up within 30 minutes." },
+  move: { label: "Move at once", text: "Continues on the next step right away." },
+  ask: { label: "Ask me", text: "Stops and shows a button for the next step." },
+};
+const AT_LIMIT_ORDER: readonly AtLimit[] = ["wait", "move", "ask"];
 const problemOf = (error: unknown, fallback: string) => error instanceof Error && error.message.trim() ? error.message : fallback;
 const NOT_ACTIVE = "The file has changes that are not active yet";
 
@@ -163,6 +172,74 @@ export function Review({ view, check, wide, colors }: { view: FleetView; check: 
   </Card>;
 }
 
+/** The host setting for chats at a limit; saved directly, without fleet review or apply. */
+export function YourChatsCard({ view, compact, colors }: { view: FleetView; compact: boolean; colors: Colors }) {
+  const settingsState = useSettings(limitSwitchSettings), readOptions = useRpc(readCreateOptions);
+  const [picking, setPicking] = useState<string | null>(null);
+  const [hostProviders, setHostProviders] = useState<readonly CreateProvider[] | null>(null);
+  const [problem, setProblem] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const ready = settingsState.status === "ready";
+  const saved = ready ? settingsState.values : { atLimit: "wait" as AtLimit, modes: {} as Record<string, string> };
+  const missing = ready ? [...new Set(view.models.filter((model) => !model.free && model.usable && model.provider).map((model) => model.provider!))]
+    .filter((provider) => !(provider in saved.modes)) : [];
+  const labelFor = (provider: string) => providerLabel(provider, hostProviders?.find((entry) => entry.id === provider)?.label);
+  const saveMode = async (provider: string, mode: string) => {
+    if (!ready || busy) return;
+    const entry = hostProviders?.find((item) => item.id === provider);
+    if (permissionLevel(entry, mode) < 0) {
+      setProblem("Not saved. Paseo does not rank this mode's permissions, so Kontor would never move a chat to it.");
+      return;
+    }
+    setBusy(true);
+    try {
+      const ok = await settingsState.save({ atLimit: saved.atLimit, modes: { ...saved.modes, [provider]: mode } }, settingsState.revision);
+      setProblem(ok ? null : "Your chat setting was not saved. Try again.");
+      if (ok) { setPicking(null); setHostProviders(null); }
+    } finally { setBusy(false); }
+  };
+  const chooseAtLimit = async (atLimit: AtLimit) => {
+    if (!ready || busy || atLimit === saved.atLimit) return;
+    setBusy(true);
+    try {
+      const ok = await settingsState.save({ atLimit, modes: { ...saved.modes } }, settingsState.revision);
+      setProblem(ok ? null : "Your chat setting was not saved. Try again.");
+    } finally { setBusy(false); }
+  };
+  const openPicker = async (provider: string) => {
+    setPicking(provider); setHostProviders(null); setProblem(null);
+    try { setHostProviders((await readOptions({})).providers); }
+    catch { setProblem("This host's permission modes could not be read. Try again."); setHostProviders(null); }
+  };
+  const chosenProvider = picking ? hostProviders?.find((entry) => entry.id === picking) : undefined;
+  return <Card title="Your chats" colors={colors}>
+    {!ready ? <Copy colors={colors} muted small>{settingsState.status === "loading" ? "Reading your chat setting…" : "Your chat setting could not be read."}</Copy>
+      : <>
+        <Choices bare label="When every account is used up" options={AT_LIMIT_ORDER.map((id) => ({ id, label: AT_LIMIT[id].label, note: AT_LIMIT[id].text }))}
+          selected={saved.atLimit} layout={compact ? "wrap" : "segmented"} dense tall={false} colors={colors}
+          onSelect={(id) => { void chooseAtLimit(id as AtLimit); }} />
+        {compact ? null : <Copy colors={colors} muted small>{AT_LIMIT[saved.atLimit].text}</Copy>}
+        {missing.map((provider) => {
+          const label = labelFor(provider);
+          return <View key={provider} style={{ gap: 4 }}>
+            {picking === provider ? <View style={{ gap: 4 }}>
+              <Copy colors={colors} small>{`Choose a permission mode for ${label}`}</Copy>
+              {hostProviders === null ? <Copy colors={colors} muted small>{problem ?? "Reading permission modes…"}</Copy>
+                : chosenProvider && chosenProvider.modes.length ? <Choices bare label={`Permission mode for ${label}`} dense layout="wrap" tall={false} colors={colors}
+                    options={chosenProvider.modes.map((mode) => ({ id: mode.id, label: modeLabel(mode) }))} selected={saved.modes[provider] ?? null}
+                    onSelect={(id) => { void saveMode(provider, id); }} />
+                : <Copy colors={colors} muted small>{problem ?? `This host lists no permission modes for ${label}.`}</Copy>}
+              {problem && hostProviders !== null && chosenProvider?.modes.length ? <Copy colors={colors} small>{problem}</Copy> : null}
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4 }}><Action small label="Close" colors={colors} disabled={busy} onPress={() => { setPicking(null); setHostProviders(null); setProblem(null); }} /></View>
+            </View> : <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4 }}>
+              <Action small label={`Choose a permission mode for ${label}`} colors={colors} disabled={busy} onPress={() => { void openPicker(provider); }} />
+            </View>}
+          </View>;
+        })}
+        {problem && picking === null ? <Copy colors={colors} small>{problem}</Copy> : null}
+      </>}
+  </Card>;
+}
 /** Roles, their model steps and the room each step has. An edit changes nothing until the reviewed change is applied. */
 export function FleetPage({ colors, compact, hostId }: { colors: Colors; compact: boolean; hostId: string }) {
   const read = useRpc(readFleet), readRoom = useRpc(readFleetRoom), check = useRpc(checkFleet), apply = useRpc(applyFleet);
@@ -270,6 +347,7 @@ export function FleetPage({ colors, compact, hostId }: { colors: Colors; compact
         {room.label} {room.state === "ready" ? "has room" : `full${room.until ? ` until ${day(room.until)}` : ""}`}</Text>)}
         {silent.length ? <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>Limit not reported: {silent.map((room) => room.label).join(", ")}</Text> : null}</View>
     </View>
+    <YourChatsCard view={view} compact={compact} colors={colors} />
     {teams.map((team) => <Card key={team} title={team} colors={colors}>{view.roles.filter((item) => item.team === team).map((item) => row(item))}</Card>)}
     <Copy colors={colors} muted small>File: {view.folder}{view.activeSince ? ` · active since ${day(view.activeSince)}` : ""}</Copy>
   </View>;

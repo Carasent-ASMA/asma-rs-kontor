@@ -97,6 +97,17 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The Kontor Paseo plugin's **More → Settings → Hide chat tabs** device setting
   hides Paseo's workspace tab row while a chat is open and the Kontor sidebar
   view is shown; the row stays for a file or terminal (ASMA-9792).
+- When every account of a chat's vendor is used up, the chat follows the active
+  fleet steps of its own role instead of a separate Settings list. The Fleet
+  page card **Your chats** chooses **Wait 30 min, then move** (default), **Move
+  at once** or **Ask me**, saved directly as host setting version 2; a version 1
+  list migrates once (empty to Ask me, filled to Wait with one mode per
+  provider). A missing provider mode is named on the card with its picker and
+  never guessed. Wait writes one note, looks again after 30 minutes and
+  recovers a recent wait after reload; Ask shows **Continue on &lt;model&gt;**
+  and **Stay**; a Kontor-moved chat offers once at turn end to go **Back to
+  &lt;Vendor&gt;** when its first vendor has room again. Workers and `kontor.*`
+  chats stay untouched (ASMA-9810).
 - **More → Fleet** shows each team and role with ordered model steps, free
   fallbacks and each vendor's room, and lets a person edit steps or replace one
   model in every role without hand-editing YAML. Wide screens show full model

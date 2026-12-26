@@ -1,7 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { contributeLimitSwitch } from "../server/limit-switch";
-import { limitNoteKind, limitSwitchSettingsSchema, type NextVendor } from "../shared/limit-switch";
+import type { ActiveFleetPolicy } from "../server/fleet";
+import {
+  limitAskKind, limitBackKind, limitNoteKind, limitSwitchSettings, limitSwitchSettingsSchema, limitWaitKind, migrateLimitSwitch,
+  type AtLimit, type LimitSwitchSettings,
+} from "../shared/limit-switch";
 import type { SwitchInput, SwitchOptions, SwitchSession } from "../server/session-switch";
 
 const AGENT = "538b2b51-e681-4f12-a1ae-1ed3644518ca", TURN = "turn-1", AT = Date.parse("2030-01-01T10:00:00.000Z");
@@ -11,57 +15,139 @@ const provider = (id: string, defaultModeId: string | null, modes: [string, stri
   models: models.map((model) => ({ id: model, label: model, thinkingOptions: [{ id: "high", label: "High" }] })) });
 const ENTRIES = [
   provider("claude", "auto", [["plan", "planning"], ["default", "safe"], ["acceptEdits", "moderate"], ["auto", "moderate"], ["bypassPermissions", "dangerous"]], ["opus"]),
-  provider("codex", "auto-review", [["auto", "moderate"], ["auto-review", "moderate"], ["full-access", "dangerous"]], ["gpt"]),
-  provider("opencode", null, [["build", "moderate"], ["plan", "planning"]], ["deepseek/flash"]),
+  provider("codex", "auto-review", [["readonly", "safe"], ["auto", "moderate"], ["auto-review", "moderate"], ["full-access", "dangerous"]], ["gpt"]),
+  provider("opencode", null, [["build", "moderate"], ["plan", "planning"]], ["deepseek/flash", "tiny:free"]),
 ];
-const NEXT: NextVendor[] = [{ provider: "codex", model: "gpt", effort: "high", mode: "auto-review" }, { provider: "claude", model: "opus", effort: "high", mode: "auto" }, { provider: "opencode", model: "deepseek/flash", effort: "high", mode: "build" }];
+const MODES = { claude: "auto", codex: "auto-review", opencode: "build" };
+const MODEL = (alias: string, id: string, vendor: string, domain: string, providerId: string, patch: Partial<ActiveFleetPolicy["models"][number]> = {}) =>
+  ({ alias, id, vendor, domain, provider: providerId, efforts: ["high"], free: false, usable: true, ...patch });
+const FLEET: ActiveFleetPolicy = {
+  models: [
+    MODEL("opus", "opus", "anthropic", "claude", "claude", { efforts: ["high", "xhigh"] }),
+    MODEL("sol", "gpt", "openai", "codex", "codex"),
+    MODEL("flash", "deepseek/flash", "deepseek", "opencode", "opencode"),
+    MODEL("tiny", "tiny:free", "example", "opencode", "opencode", { free: true, efforts: [] }),
+    MODEL("old", "old", "xai", "retired", "cursor", { usable: false, efforts: [] }),
+    MODEL("muse", "muse", "meta", "meta", "meta", { efforts: [] }),
+  ],
+  chains: {
+    lead: [["opus@high"], ["sol@high"], ["flash@high"]],
+    tpm: [["flash@high"], ["sol@high"]],
+    withFree: [["tiny"], ["sol@high"]],
+    withOld: [["old"], ["sol@high"]],
+    alternatives: [["flash@high", "sol@high"], ["opencode-free", "opus@xhigh"]],
+  },
+  bindings: {
+    "leadership/core/lsa": "lead",
+    "leadership/core/tpm": "tpm",
+    "team/t/verify": "withFree",
+    "team/t/unavailable": "withOld",
+    "team/t/alternatives": "alternatives",
+  },
+};
+const cloneFleet = (fleet: ActiveFleetPolicy = FLEET): ActiveFleetPolicy => structuredClone(fleet);
+
 type Entry = { item: Record<string, unknown> & { type: string }; turnId?: string; timestamp: string };
+type Appended = { type: string; kind?: string; data?: any; [key: string]: unknown };
 const says = (type: string, text: string, turnId = TURN): Entry => ({ item: { type, text }, turnId, timestamp: iso(AT - 1000) });
-const zerosubRow = (patch: Record<string, unknown> = {}): Entry => ({ timestamp: iso(AT), item: { type: "plugin", pluginId: "zerosub", id: `switch-${AT}`, kind: "zerosub-switch", version: 1,
-  data: { family: "claude", from: "A", to: "A", reason: "exhausted", resetsAt: iso(AT + 3_600_000), continued: false, continuedIn: null, toFamily: null, toProvider: null, outcome: "stayed", detail: null, at: iso(AT), ...patch } } });
+const zerosubRow = (patch: Record<string, unknown> = {}, at = AT): Entry => ({ timestamp: iso(at), item: { type: "plugin", pluginId: "zerosub", id: `switch-${at}`, kind: "zerosub-switch", version: 1,
+  data: { family: "claude", from: "A", to: "A", reason: "exhausted", resetsAt: iso(at + 3_600_000), continued: false, continuedIn: null, toFamily: null, toProvider: null, outcome: "stayed", detail: null, at: iso(at), ...patch } } });
 
 const stops: (() => void)[] = [];
 afterEach(() => { for (const stop of stops.splice(0)) stop(); });
 
-function fixture({ next = NEXT, ready = new Set(["codex", "claude"]) as ReadonlySet<string> | null, provider: from = "claude", mode = "auto", labels = {} as Record<string, string>, options = {} as Record<string, unknown> | null } = {}) {
+type FixtureOptions = {
+  atLimit?: AtLimit; modes?: Record<string, string>; ready?: ReadonlySet<string> | null; provider?: string; mode?: string;
+  labels?: Record<string, string>; title?: string; options?: Record<string, unknown> | null; model?: string | null;
+  fleet?: ActiveFleetPolicy; readFleet?: () => Promise<ActiveFleetPolicy>; agentId?: string;
+  openRecovery?: () => Promise<{ paseo: unknown; close: () => void } | null>;
+};
+function fixture({ atLimit = "move", modes = MODES, ready = new Set(["codex", "claude"]) as ReadonlySet<string> | null,
+  provider: from = "claude", mode = "auto", labels = {} as Record<string, string>, title = "A chat with no role",
+  options = {} as Record<string, unknown> | null, model = "opus", fleet = cloneFleet(),
+  readFleet = async () => cloneFleet(fleet), agentId = AGENT, openRecovery = async () => null }: FixtureOptions = {}) {
   const entries: Entry[] = [says("user_message", "Fix the bug"), says("assistant_message", "You've hit your limit · resets 3pm")];
-  const agent = { id: AGENT, provider: from, model: "opus", workspaceId: "wks", currentModeId: mode, labels, ...(options ? { options } : {}), archivedAt: null as string | null, activeTurn: null as { turnId: string } | null };
-  const appended: Entry["item"][] = [];
-  const onWait: (() => void)[] = [];
-  let clock = AT;
-  const switchSession = vi.fn(async (input: SwitchInput, _paseo: unknown, options?: SwitchOptions) => {
-    const refusal = await options?.recheck?.();
+  const agent = { id: agentId, provider: from, model: model as string | null, title, workspaceId: "wks", currentModeId: mode as string | null, labels, ...(options ? { options } : {}),
+    archivedAt: null as string | null, activeTurn: null as { turnId: string } | null, updatedAt: iso(AT) };
+  const appended: Appended[] = [];
+  const onWait: (() => void)[] = [], waits: number[] = [];
+  let clock = AT, readyNow = ready;
+  let settings: LimitSwitchSettings = { atLimit, modes: { ...modes } };
+  const setReady = (next: ReadonlySet<string> | null) => { readyNow = next; };
+  const setSettings = (next: Partial<LimitSwitchSettings>) => { settings = { ...settings, ...next, modes: next.modes ? { ...next.modes } : settings.modes }; };
+  const switchSession = vi.fn(async (input: SwitchInput, _paseo: unknown, switchOptions?: SwitchOptions) => {
+    const refusal = await switchOptions?.recheck?.();
     if (refusal) return { state: "refused" as const, message: refusal, agentId: AGENT, provider: null, model: null };
-    entries.push({ item: { type: "provider_switch", fromProvider: agent.provider, toProvider: input.provider }, timestamp: iso(clock) }, says("user_message", input.text, "turn-2"));
-    agent.provider = input.provider;
+    entries.push({ item: { type: "provider_switch", fromProvider: agent.provider, toProvider: input.provider, fromModel: agent.model, toModel: input.model }, timestamp: iso(clock) },
+      says("user_message", input.text, "turn-2"));
+    agent.provider = input.provider; agent.model = input.model ?? null; agent.currentModeId = input.modeId ?? null; agent.updatedAt = iso(clock);
     return { state: "switched" as const, message: "Switched.", agentId: AGENT, provider: input.provider, model: input.model ?? null };
   });
   const loading = { entries: ENTRIES.map((entry) => ({ ...entry, status: "loading" })) };
   const providers = { snapshot: vi.fn(async () => loading), waitForReady: vi.fn(async () => ({ entries: ENTRIES })) };
+  const handle = () => ({ refresh: async () => ({ agent: { ...agent } }), timeline: {
+    refetch: async () => ({ entries: [...entries] }),
+    append: async (item: Entry["item"]) => { appended.push(item); entries.push({ item: { ...item, pluginId: "kontor" }, timestamp: iso(clock) }); },
+  } });
+  const create = vi.fn();
   const paseo = {
     hosts: { list: async () => ({ self: { serverId: "host" } }) }, providers,
-    agents: { ref: () => ({ refresh: async () => ({ agent: { ...agent } }), timeline: {
-      refetch: async () => ({ entries: [...entries] }),
-      append: async (item: Entry["item"]) => { appended.push(item); entries.push({ item: { ...item, pluginId: "kontor" }, timestamp: iso(clock) }); },
-    } }) },
+    agents: { ref: () => handle(), create, list: async () => ({ entries: [{ agent }], pageInfo: { hasMore: false } }) },
   };
-  const create = vi.fn();
   Object.assign(paseo.agents, { create });
-  const registerSettings = () => ({ read: async () => ({ status: "ready", values: limitSwitchSettingsSchema.parse({ next }) }) });
   let hook!: (event: unknown, context: unknown) => Promise<void>;
-  const stop = contributeLimitSwitch({ registerSettings, addHook: (_name: string, handler: typeof hook) => { hook = handler; return () => {}; } } as unknown as PluginServerContext,
-    switchSession as unknown as SwitchSession, { readyVendors: async () => ready, now: () => clock, wait: async (ms) => { clock += ms; onWait.shift()?.(); await new Promise((done) => setImmediate(done)); } });
+  const handlers = new Map<string, (input: unknown, context: unknown) => Promise<unknown>>();
+  const server = {
+    registerSettings: () => ({ read: async () => ({ status: "ready" as const, revision: "r1", values: structuredClone(settings) }) }),
+    addHook: (_name: string, handler: typeof hook) => { hook = handler; return () => {}; },
+    handle: (contract: { name: string }, handler: (input: unknown, context: unknown) => Promise<unknown>) => { handlers.set(contract.name, handler); },
+  };
+  const stop = contributeLimitSwitch(server as unknown as PluginServerContext, switchSession as unknown as SwitchSession, {
+    readyVendors: async () => readyNow, now: () => clock,
+    wait: async (ms) => { waits.push(ms); clock += ms; onWait.shift()?.(); await new Promise((done) => setImmediate(done)); },
+    readFleet, openRecovery: openRecovery as never,
+  });
   stops.push(stop);
-  const settle = async () => { for (let i = 0; i < 400; i += 1) await new Promise((done) => setImmediate(done)); };
-  const ended = (turnId: string) => hook({ agent: { id: AGENT, provider: agent.provider, background: false }, turnId, outcome: { kind: "completed" } }, { paseo });
-  const end = async (outcome: Record<string, unknown> = { kind: "completed" }, patch = {}) => {
-    await hook({ agent: { id: AGENT, provider: agent.provider, background: false, ...patch }, turnId: TURN, outcome }, { paseo });
+  const settle = async () => { for (let i = 0; i < 1200; i += 1) await new Promise((done) => setImmediate(done)); };
+  const rpc = (name: string, input: unknown): Promise<any> => handlers.get(name)!(input, { paseo });
+  const hookTurn = (turnId: string, patch: Record<string, unknown> = {}) =>
+    hook({ agent: { id: agent.id, provider: agent.provider, background: false, ...patch }, turnId, outcome: { kind: "completed" } }, { paseo });
+  const end = async (outcome: Record<string, unknown> = { kind: "completed" }, patch: Record<string, unknown> = {}, turnId = TURN) => {
+    await hook({ agent: { id: agent.id, provider: agent.provider, background: false, ...patch }, turnId, outcome }, { paseo });
     await settle();
   };
-  return { entries, agent, appended, onWait, providers, switchSession, create, end, hook: ended, stop };
+  return { entries, agent, appended, onWait, waits, providers, switchSession, create, paseo, end, hook: hookTurn, rpc, stop, settle, clock: () => clock, setReady, setSettings, settings: () => settings };
 }
 
-describe("contributeLimitSwitch", () => {
+describe("limit switch settings v2", () => {
+  it("declares settings version 2 with a migration", () => {
+    expect(limitSwitchSettings.version).toBe(2);
+    expect(typeof limitSwitchSettings.migrate).toBe("function");
+  });
+  it("seeded defect: a version 1 empty list migrates to ask, not to moving", async () => {
+    expect(migrateLimitSwitch({ next: [] }, 1)).toEqual({ atLimit: "ask", modes: {} });
+    expect(limitSwitchSettingsSchema.parse(migrateLimitSwitch({ next: [] }, 1))).toEqual({ atLimit: "ask", modes: {} });
+    const f = fixture({ atLimit: "ask", modes: {} });
+    f.entries.push(zerosubRow());
+    await f.end();
+    expect(f.switchSession).not.toHaveBeenCalled();
+  });
+  it("carries a version 1 list to wait with one mode per provider", () => {
+    expect(migrateLimitSwitch({ next: [
+      { provider: "codex", model: "gpt", effort: "high", mode: null },
+      { provider: "codex", model: "gpt2", effort: null, mode: "auto-review" },
+      { provider: "opencode", model: "flash", effort: null, mode: "build" },
+    ] }, 1)).toEqual({ atLimit: "wait", modes: { codex: "auto-review", opencode: "build" } });
+    expect(migrateLimitSwitch({ atLimit: "ask", modes: { codex: "auto" } }, 2)).toEqual({ atLimit: "ask", modes: { codex: "auto" } });
+    expect(migrateLimitSwitch({ next: "broken" }, 1)).toEqual({ next: "broken" });
+  });
+  it("defaults a missing document to wait with no guessed modes", () => {
+    expect(limitSwitchSettingsSchema.parse({})).toEqual({ atLimit: "wait", modes: {} });
+    expect(limitSwitchSettingsSchema.safeParse({ next: [] }).success).toBe(false);
+  });
+});
+
+describe("limit switch fleet order", () => {
   it("moves the same chat once to the first vendor with room, after ZeroSub's late row", async () => {
     const f = fixture();
     f.onWait.push(() => {}, () => { f.entries.push(zerosubRow({ detail: "Or continue on ChatGPT in a new agent from the account button." })); });
@@ -77,27 +163,99 @@ describe("contributeLimitSwitch", () => {
     expect(f.switchSession).toHaveBeenCalledOnce();
   });
 
-  it.each([
-    ["an empty list", { next: [] }],
-    ["a worker's fleet label", { labels: { fleet: "policy" } }],
-    ["a kontord seat's label", { labels: { "kontor.seat_binding_id": "seat" } }],
-    ["a vendor ZeroSub does not manage", { provider: "opencode" }],
-  ])("leaves the chat alone with %s", async (_name, options) => {
-    const f = fixture(options);
-    f.entries.push(zerosubRow());
-    await f.end();
-    expect(f.switchSession).not.toHaveBeenCalled();
-    expect(f.appended).toEqual([]);
+  it("follows the chat's own role steps, from its role label or title, and defaults to LSA", async () => {
+    const tpm = fixture({ labels: { role: "TPM" } });
+    tpm.entries.push(zerosubRow());
+    await tpm.end();
+    expect(tpm.switchSession.mock.calls[0]![0]).toMatchObject({ provider: "opencode", model: "deepseek/flash", modeId: "build" });
+
+    const titled = fixture({ title: "TPM • ASMA-1 • Follow the fleet" });
+    titled.entries.push(zerosubRow());
+    await titled.end();
+    expect(titled.switchSession.mock.calls[0]![0]).toMatchObject({ provider: "opencode" });
+
+    const unlabelled = fixture({ title: "No role prefix" });
+    unlabelled.entries.push(zerosubRow());
+    await unlabelled.end();
+    expect(unlabelled.switchSession.mock.calls[0]![0]).toMatchObject({ provider: "codex" });
   });
 
-  it("does not wait for a row after a canceled turn, a background helper or an ordinary reply", async () => {
-    const f = fixture();
+  it("leaves a chat with an unknown role in place with one note", async () => {
+    const f = fixture({ labels: { role: "SWE" } });
     f.entries.push(zerosubRow());
-    await f.end({ kind: "canceled", reason: "user" });
-    await f.end({ kind: "completed" }, { background: true });
-    f.entries.splice(1, 2, says("assistant_message", "I raised the limit to 20 and all tests pass."), zerosubRow());
     await f.end();
     expect(f.switchSession).not.toHaveBeenCalled();
+    expect(f.appended).toMatchObject([{ kind: limitNoteKind, data: { message: expect.stringContaining("no steps for role SWE") } }]);
+  });
+
+  it("seeded defect: an unreadable fleet leaves the chat with a note and never moves it", async () => {
+    const f = fixture({ readFleet: async () => { throw new Error("held"); } });
+    f.entries.push(zerosubRow());
+    await f.end();
+    expect(f.switchSession).not.toHaveBeenCalled();
+    expect(f.appended).toMatchObject([{ kind: limitNoteKind, data: { message: expect.stringContaining("fleet could not be read") } }]);
+  });
+
+  it("seeded defect: a free step is skipped, never used", async () => {
+    const fleet = cloneFleet();
+    fleet.chains.lead = [["tiny@high"], ["sol@high"]];
+    const f = fixture({ fleet });
+    f.entries.push(zerosubRow());
+    await f.end();
+    expect(f.switchSession).toHaveBeenCalledOnce();
+    expect(f.switchSession.mock.calls[0]![0]).toMatchObject({ provider: "codex", model: "gpt" });
+  });
+
+  it("skips unavailable models, own-provider steps and tries alternatives in their listed order", async () => {
+    const fleet = cloneFleet();
+    fleet.chains.lead = [["old"], ["opus@high"], ["flash@high", "sol@high"]];
+    const f = fixture({ fleet });
+    f.entries.push(zerosubRow());
+    await f.end();
+    expect(f.switchSession.mock.calls[0]![0]).toMatchObject({ provider: "opencode", model: "deepseek/flash" });
+
+    const unavailable = fixture({ fleet });
+    unavailable.entries.push(zerosubRow());
+    unavailable.providers.waitForReady.mockResolvedValueOnce({ entries: ENTRIES.map((entry) => entry.provider === "opencode" ? { ...entry, status: "unavailable" } : entry) });
+    await unavailable.end();
+    expect(unavailable.switchSession.mock.calls[0]![0]).toMatchObject({ provider: "codex" });
+  });
+
+  it("seeded defect: a chat with a missing target mode skips that provider and names it", async () => {
+    const f = fixture({ modes: { claude: "auto", codex: "auto-review" } });
+    f.entries.push(zerosubRow());
+    await f.end();
+    expect(f.switchSession).toHaveBeenCalledOnce();
+    expect(f.switchSession.mock.calls[0]![0]).toMatchObject({ provider: "codex" });
+
+    const none = fixture({ modes: { claude: "auto" } });
+    none.entries.push(zerosubRow());
+    await none.end();
+    expect(none.switchSession).not.toHaveBeenCalled();
+    expect(none.appended).toMatchObject([{ kind: limitNoteKind, data: { message: expect.stringContaining("permission mode is not chosen") } }]);
+  });
+
+  it("seeded defect: a looser target permission mode never receives a chat", async () => {
+    const f = fixture({ modes: { ...MODES, codex: "full-access", opencode: "build" } });
+    f.entries.push(zerosubRow());
+    await f.end();
+    expect(f.switchSession).toHaveBeenCalledOnce();
+    expect(f.switchSession.mock.calls[0]![0]).toMatchObject({ provider: "opencode" });
+    const none = fixture({ modes: { claude: "auto", codex: "full-access", opencode: "build" }, fleet: { ...cloneFleet(), chains: { lead: [["sol@high"]] } } });
+    none.entries.push(zerosubRow());
+    await none.end();
+    expect(none.switchSession).not.toHaveBeenCalled();
+    expect(none.appended).toMatchObject([{ data: { message: expect.stringContaining("not known to be as strict") } }]);
+  });
+
+  it("seeded defect: a worker or kontord chat is never moved or noted", async () => {
+    for (const labels of [{ fleet: "policy" }, { "kontor.seat_binding_id": "seat" }] as Record<string, string>[]) {
+      const f = fixture({ labels });
+      f.entries.push(zerosubRow());
+      await f.end();
+      expect(f.switchSession).not.toHaveBeenCalled();
+      expect(f.appended).toEqual([]);
+    }
   });
 
   it.each([
@@ -117,7 +275,17 @@ describe("contributeLimitSwitch", () => {
     expect(f.appended).toHaveLength(notes);
   });
 
-  it("stops when a person writes before the row, or between the check and the switch", async () => {
+  it("does not wait for a row after a canceled turn, a background helper or an ordinary reply", async () => {
+    const f = fixture();
+    f.entries.push(zerosubRow());
+    await f.end({ kind: "canceled", reason: "user" });
+    await f.end({ kind: "completed" }, { background: true });
+    f.entries.splice(1, 2, says("assistant_message", "I raised the limit to 20 and all tests pass."), zerosubRow());
+    await f.end();
+    expect(f.switchSession).not.toHaveBeenCalled();
+  });
+
+  it("stops when a person writes before the row, or between the check and the switch; ZeroSub action wins too", async () => {
     const f = fixture();
     f.onWait.push(() => { f.entries.push(zerosubRow(), says("user_message", "Stop here", "turn-2")); });
     await f.end();
@@ -129,7 +297,6 @@ describe("contributeLimitSwitch", () => {
     await g.end();
     expect(g.agent.provider).toBe("claude");
     expect(g.appended).toEqual([]);
-    // Somebody picks another account at ZeroSub's button in that moment.
     const h = fixture();
     h.entries.push(zerosubRow());
     const thenSwitch = h.switchSession.getMockImplementation()!;
@@ -165,13 +332,13 @@ describe("contributeLimitSwitch", () => {
   });
 
   it("leaves one note when no vendor fits, and none is repeated for the same row", async () => {
-    const f = fixture({ next: [{ ...NEXT[0]!, mode: "full-access" }, { ...NEXT[2]!, mode: null }] });
+    const f = fixture({ modes: { claude: "auto", codex: "full-access" } });
     f.entries.push(zerosubRow());
     await f.end();
     await f.end();
     expect(f.switchSession).not.toHaveBeenCalled();
     expect(f.appended).toHaveLength(1);
-    expect(f.appended[0]).toMatchObject({ kind: limitNoteKind, data: { message: expect.stringMatching(/ChatGPT: its permission mode .*opencode: its permission mode/) } });
+    expect(f.appended[0]).toMatchObject({ kind: limitNoteKind, data: { message: expect.stringMatching(/ChatGPT: its permission mode .*OpenCode: its permission mode/) } });
   });
 
   it.each(["refused", "uncertain"] as const)("tries one vendor only when the answer is %s, and says so", async (state) => {
@@ -235,5 +402,270 @@ describe("contributeLimitSwitch", () => {
     f.onWait.push(() => { f.entries.push(zerosubRow()); f.stop(); });
     await f.end();
     expect(f.switchSession).not.toHaveBeenCalled();
+  });
+});
+
+describe("limit switch wait", () => {
+  it("seeded defect: wait writes one note and moves only when the vendor still has no room after 30 minutes", async () => {
+    const f = fixture({ atLimit: "wait", ready: new Set(["codex"]) });
+    f.onWait.push(() => {}, () => { f.entries.push(zerosubRow()); });
+    // The first follow wait finds no row; the second finds the row.
+    await f.end();
+    expect(f.waits.some((ms) => ms >= 29 * 60_000)).toBe(true);
+    expect(f.appended.filter((item) => item.kind === limitWaitKind)).toHaveLength(1);
+    const note = f.appended.find((item) => item.kind === limitWaitKind)!;
+    expect(note.data).toMatchObject({ rowId: `switch-${AT}`, provider: "claude", message: expect.stringMatching(/^Every Claude account is used up\. Kontor waits until \d\d:\d\d, then moves this chat to ChatGPT\.$/) });
+    expect(note.data.until).toBe(iso(AT + 30 * 60_000));
+    expect(f.switchSession).toHaveBeenCalledOnce();
+    expect(f.switchSession.mock.calls[0]![0]).toMatchObject({ provider: "codex" });
+  });
+
+  it("seeded defect: wait does not move when the vendor has room again after 30 minutes", async () => {
+    const f = fixture({ atLimit: "wait", ready: new Set(["codex"]) });
+    f.onWait.push(() => {}, () => { f.entries.push(zerosubRow()); }, () => f.setReady(new Set(["claude", "codex"])));
+    await f.end();
+    expect(f.appended.filter((item) => item.kind === limitWaitKind)).toHaveLength(1);
+    expect(f.switchSession).not.toHaveBeenCalled();
+    expect(f.appended.filter((item) => item.kind === limitNoteKind)).toHaveLength(0);
+  });
+
+  it("wait does nothing when ZeroSub or a person acted during the wait", async () => {
+    const f = fixture({ atLimit: "wait", ready: new Set(["codex"]) });
+    f.onWait.push(() => {}, () => { f.entries.push(zerosubRow()); }, () => f.entries.push(says("user_message", "Stop here", "turn-2")));
+    await f.end();
+    expect(f.switchSession).not.toHaveBeenCalled();
+  });
+
+  it("seeded defect: a reload after a move does not move the same chat twice", async () => {
+    const first = fixture({ atLimit: "wait", ready: new Set(["codex"]) });
+    first.onWait.push(() => {}, () => { first.entries.push(zerosubRow()); });
+    await first.end();
+    expect(first.switchSession).toHaveBeenCalledOnce();
+    // A new plugin start sees the same recently updated chat, now already switched; its first vendor is no longer ready.
+    const connection = { close: vi.fn(), paseo: first.paseo };
+    const second = fixture({ atLimit: "wait", ready: new Set(["claude"]), openRecovery: async () => connection });
+    await second.settle();
+    expect(second.switchSession).not.toHaveBeenCalled();
+    expect(second.appended).toEqual([]);
+    expect(second.waits.filter((ms) => ms >= 29 * 60_000)).toEqual([]);
+    expect(connection.close).toHaveBeenCalled();
+  });
+
+  it("a reload resumes a recent wait once, reads few chats and moves at the remaining time", async () => {
+    const targetEntries: Entry[] = [says("user_message", "Fix"), says("assistant_message", "You've hit your limit"), zerosubRow({}, AT - 20 * 60_000)];
+    const otherEntries: Entry[] = [says("user_message", "Hello"), says("assistant_message", "Done")];
+    const recent = { id: AGENT, provider: "claude", model: "opus", title: "LSA • A", currentModeId: "auto", options: {}, labels: {}, updatedAt: iso(AT) };
+    const old = { ...recent, id: "old-agent", updatedAt: iso(AT - 46 * 60_000) };
+    const worker = { ...recent, id: "worker-agent", labels: { fleet: "x" }, updatedAt: iso(AT) };
+    const ordinary = { ...recent, id: "ordinary-agent", updatedAt: iso(AT) };
+    const sessions: Record<string, { agent: Record<string, unknown>; entries: Entry[] }> = {
+      [AGENT]: { agent: recent, entries: targetEntries },
+      "old-agent": { agent: old, entries: targetEntries },
+      "worker-agent": { agent: worker, entries: targetEntries },
+      "ordinary-agent": { agent: ordinary, entries: otherEntries },
+    };
+    const reads: string[] = [];
+    const appended: Appended[] = [];
+    const switched: unknown[] = [];
+    const recoveryPaseo = {
+      hosts: { list: async () => ({ self: { serverId: "host" } }) },
+      providers: { snapshot: async () => ({ entries: ENTRIES }), waitForReady: async () => ({ entries: ENTRIES }) },
+      agents: {
+        list: async () => ({ entries: Object.values(sessions).map(({ agent }) => ({ agent, project: null })), pageInfo: { hasMore: false } }),
+        ref: (id: string) => ({
+          refresh: async () => ({ agent: { ...sessions[id]!.agent } }),
+          timeline: {
+            refetch: async () => { reads.push(id); return { entries: [...sessions[id]!.entries] }; },
+            append: async (item: Entry["item"]) => {
+              appended.push(item);
+              sessions[id]!.entries.push({ item: { ...item, pluginId: "kontor" }, timestamp: iso(AT + 10 * 60_000) });
+            },
+          },
+        }),
+      },
+    };
+    let clock = AT;
+    const server = {
+      registerSettings: () => ({ read: async () => ({ status: "ready" as const, revision: "r1", values: { atLimit: "wait" as const, modes: { ...MODES } } }) }),
+      addHook: () => () => {},
+      handle: () => {},
+    };
+    const switchSession = vi.fn(async (input: SwitchInput, _paseo: unknown, options?: SwitchOptions) => {
+      const refusal = await options?.recheck?.();
+      if (refusal) return { state: "refused" as const, message: refusal, agentId: input.agentId, provider: null, model: null };
+      switched.push(sessions[input.agentId]!.entries.push(
+        { item: { type: "provider_switch", fromProvider: "claude", toProvider: input.provider }, timestamp: iso(clock) },
+        { item: { type: "user_message", text: input.text }, timestamp: iso(clock) },
+      ));
+      return { state: "switched" as const, message: "Switched.", agentId: input.agentId, provider: input.provider, model: input.model ?? null };
+    });
+    const waits: number[] = [];
+    const stop = contributeLimitSwitch(server as unknown as PluginServerContext, switchSession as unknown as SwitchSession, {
+      readyVendors: async () => new Set(["codex"]), now: () => clock,
+      wait: async (ms) => { waits.push(ms); clock += ms; await new Promise((done) => setImmediate(done)); },
+      readFleet: async () => cloneFleet(),
+      openRecovery: async () => ({ paseo: recoveryPaseo as never, close: vi.fn() }),
+    });
+    stops.push(stop);
+    for (let i = 0; i < 400; i += 1) await new Promise((done) => setImmediate(done));
+    expect(reads).toContain(AGENT);
+    expect(reads).not.toContain("old-agent");
+    expect(reads).not.toContain("worker-agent");
+    expect(appended.filter((item) => item.kind === limitWaitKind)).toHaveLength(1);
+    expect(appended.filter((item) => item.kind === limitWaitKind)[0]!.data.message).toContain("Kontor waits until");
+    expect(waits).toEqual([10 * 60_000]);
+    expect(switched).toHaveLength(1);
+  });
+});
+
+describe("limit switch ask", () => {
+  it("writes one question at the limit and does not move until the person presses Continue", async () => {
+    const f = fixture({ atLimit: "ask" });
+    f.entries.push(zerosubRow());
+    await f.end();
+    expect(f.switchSession).not.toHaveBeenCalled();
+    const ask = f.appended.find((item) => item.kind === limitAskKind)!;
+    expect(ask.data).toMatchObject({ rowId: `switch-${AT}`, fromProvider: "claude", toProvider: "codex", alias: "sol", model: "gpt", effort: "high" });
+    expect(ask.data.message).toContain("Every Claude account is used up");
+    const id = ask.data.id as string;
+    const result = await f.rpc("limit-switch.ask", { agentId: AGENT, id, action: "continue" });
+    expect(result).toMatchObject({ state: "moved", message: "Continued on sol." });
+    expect(f.switchSession).toHaveBeenCalledOnce();
+    expect(f.switchSession.mock.calls[0]![0]).toMatchObject({ provider: "codex", model: "gpt", thinkingOptionId: "high", modeId: "auto-review" });
+  });
+
+  it("seeded defect: pressing Continue twice moves once", async () => {
+    const f = fixture({ atLimit: "ask" });
+    f.entries.push(zerosubRow());
+    await f.end();
+    const id = f.appended.find((item) => item.kind === limitAskKind)!.data.id as string;
+    const [first, second] = await Promise.all([
+      f.rpc("limit-switch.ask", { agentId: AGENT, id, action: "continue" }),
+      f.rpc("limit-switch.ask", { agentId: AGENT, id, action: "continue" }),
+    ]);
+    expect(f.switchSession).toHaveBeenCalledOnce();
+    expect([first, second].some((result) => (result as { state: string }).state === "moved")).toBe(true);
+    const third = await f.rpc("limit-switch.ask", { agentId: AGENT, id, action: "continue" });
+    expect(third).toMatchObject({ state: "moved" });
+    expect(f.switchSession).toHaveBeenCalledOnce();
+  });
+
+  it("a person may move a permission-asking chat from Ask if the target is not looser", async () => {
+    const f = fixture({ atLimit: "ask", mode: "default", modes: { ...MODES, codex: "readonly" }, fleet: { ...cloneFleet(), chains: { lead: [["sol@high"]] } } });
+    f.entries.push(zerosubRow());
+    await f.end();
+    const ask = f.appended.find((item) => item.kind === limitAskKind)!;
+    expect(ask).toBeTruthy();
+    const result = await f.rpc("limit-switch.ask", { agentId: AGENT, id: ask.data.id, action: "continue" });
+    expect(result).toMatchObject({ state: "moved" });
+    expect(f.switchSession.mock.calls[0]![0]).toMatchObject({ provider: "codex", modeId: "readonly" });
+  });
+
+  it("Stay closes the question and the chat stays; a continued chat closes it too", async () => {
+    const f = fixture({ atLimit: "ask" });
+    f.entries.push(zerosubRow());
+    await f.end();
+    const id = f.appended.find((item) => item.kind === limitAskKind)!.data.id as string;
+    expect(await f.rpc("limit-switch.ask", { agentId: AGENT, id, action: "stay" })).toMatchObject({ state: "stayed" });
+    expect(await f.rpc("limit-switch.ask", { agentId: AGENT, id, action: "read" })).toMatchObject({ state: "stayed" });
+    expect(f.switchSession).not.toHaveBeenCalled();
+
+    const g = fixture({ atLimit: "ask" });
+    g.entries.push(zerosubRow());
+    await g.end();
+    const gid = g.appended.find((item) => item.kind === limitAskKind)!.data.id as string;
+    g.entries.push(says("user_message", "Never mind", "turn-2"));
+    expect(await g.rpc("limit-switch.ask", { agentId: AGENT, id: gid, action: "read" })).toMatchObject({ state: "continued", message: expect.stringContaining("went on") });
+    expect(await g.rpc("limit-switch.ask", { agentId: AGENT, id: gid, action: "continue" })).toMatchObject({ state: "continued" });
+    expect(g.switchSession).not.toHaveBeenCalled();
+  });
+
+  it("the Ask button checks the target again at press time", async () => {
+    const f = fixture({ atLimit: "ask" });
+    f.entries.push(zerosubRow());
+    await f.end();
+    const id = f.appended.find((item) => item.kind === limitAskKind)!.data.id as string;
+    f.setReady(new Set(["claude"]));
+    const result = await f.rpc("limit-switch.ask", { agentId: AGENT, id, action: "continue" });
+    expect(result).toMatchObject({ state: "refused", message: expect.stringContaining("used up") });
+    expect(f.switchSession).not.toHaveBeenCalled();
+  });
+});
+
+describe("limit switch back", () => {
+  const afterMove = (f: ReturnType<typeof fixture>, from = "claude", to = "codex", handoff = true) => {
+    f.entries.splice(0, f.entries.length, says("user_message", "Fix the bug"));
+    f.entries.push(
+      { item: { type: "provider_switch", fromProvider: from, toProvider: to, fromModel: "opus", toModel: "gpt" }, timestamp: iso(AT - 60_000) },
+      says("user_message", handoff ? `Kontor moved this chat from Claude to ChatGPT, because every Claude account has reached its usage limit. Run paseo logs ${AGENT}` : "Please continue on ChatGPT", "turn-2"),
+      says("assistant_message", "Done", "turn-2"),
+    );
+    f.agent.provider = to; f.agent.model = "gpt"; f.agent.currentModeId = "auto-review";
+  };
+
+  it("offers once at the end of a turn when the first vendor has room again, and never moves by itself", async () => {
+    const f = fixture();
+    afterMove(f);
+    await f.end();
+    expect(f.switchSession).not.toHaveBeenCalled();
+    const offers = f.appended.filter((item) => item.kind === limitBackKind);
+    expect(offers).toHaveLength(1);
+    expect(offers[0]!.data).toMatchObject({ provider: "claude", label: "Claude", message: "Claude has room again" });
+    await f.end();
+    expect(f.appended.filter((item) => item.kind === limitBackKind)).toHaveLength(1);
+  });
+
+  it("seeded defect: no back offer in a chat a person moved", async () => {
+    const f = fixture();
+    afterMove(f, "claude", "codex", false);
+    await f.end();
+    expect(f.appended.filter((item) => item.kind === limitBackKind)).toHaveLength(0);
+    expect(f.switchSession).not.toHaveBeenCalled();
+  });
+
+  it("seeded defect: Back moves once and never bounces back and forth", async () => {
+    const f = fixture();
+    afterMove(f);
+    await f.end();
+    const id = f.appended.find((item) => item.kind === limitBackKind)!.data.id as string;
+    const first = await f.rpc("limit-switch.back", { agentId: AGENT, id, action: "back" });
+    expect(first).toMatchObject({ state: "moved", message: "Moved back to Claude." });
+    expect(f.switchSession).toHaveBeenCalledOnce();
+    expect(f.switchSession.mock.calls[0]![0]).toMatchObject({ provider: "claude", model: "opus", modeId: "auto" });
+    expect(f.switchSession.mock.calls[0]![0].text.startsWith("Kontor returned this chat to Claude")).toBe(true);
+    const second = await f.rpc("limit-switch.back", { agentId: AGENT, id, action: "back" });
+    expect(second).toMatchObject({ state: "moved" });
+    expect(f.switchSession).toHaveBeenCalledOnce();
+    await f.end();
+    expect(f.appended.filter((item) => item.kind === limitBackKind)).toHaveLength(1);
+  });
+
+  it("Stay closes the back offer without moving, and a continued chat closes it too", async () => {
+    const f = fixture();
+    afterMove(f);
+    await f.end();
+    const id = f.appended.find((item) => item.kind === limitBackKind)!.data.id as string;
+    expect(await f.rpc("limit-switch.back", { agentId: AGENT, id, action: "stay" })).toMatchObject({ state: "stayed" });
+    expect(f.switchSession).not.toHaveBeenCalled();
+    const g = fixture();
+    afterMove(g);
+    await g.end();
+    const gid = g.appended.find((item) => item.kind === limitBackKind)!.data.id as string;
+    g.entries.push(says("user_message", "Next task", "turn-3"));
+    expect(await g.rpc("limit-switch.back", { agentId: AGENT, id: gid, action: "read" })).toMatchObject({ state: "continued" });
+    expect(await g.rpc("limit-switch.back", { agentId: AGENT, id: gid, action: "back" })).toMatchObject({ state: "continued" });
+    expect(g.switchSession).not.toHaveBeenCalled();
+  });
+
+  it("offers no back when the first vendor still has no room and leaves workers alone", async () => {
+    const noRoom = fixture();
+    afterMove(noRoom);
+    noRoom.setReady(new Set(["codex"]));
+    await noRoom.end();
+    expect(noRoom.appended.filter((item) => item.kind === limitBackKind)).toHaveLength(0);
+    const worker = fixture({ labels: { fleet: "x" } });
+    afterMove(worker);
+    await worker.end();
+    expect(worker.appended).toEqual([]);
   });
 });

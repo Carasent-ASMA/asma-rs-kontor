@@ -3,26 +3,28 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import type { KontorPluginConfig } from "../server/config";
 import {
   APPLY_UNCLEAR_MESSAGE, FLEET_MISSING_MESSAGE, OLD_PROGRAM_MESSAGE, contributeFleet, editEnvironment,
-  fleetCommand, readTeamTemplates, rolesFromBindings, roomsForVendors, type ApplyOutcome, type EditOutcome,
+  fleetCommand, readActiveFleetPolicy, readTeamTemplates, rolesFromBindings, roomsForVendors, type ApplyOutcome, type EditOutcome,
 } from "../server/fleet";
-import type { ZeroSubAccount } from "../server/limit-switch";
+import type { ZeroSubAccount } from "../server/zerosub";
 import type { FleetView } from "../shared/fleet";
 
 const CONFIG = { cliCommand: "/opt/kontor" } as KontorPluginConfig;
 const REVISION = "a".repeat(64);
+const POLICY_MODELS = [
+  { alias: "opus", id: "claude-opus", vendor: "anthropic", domain: "claude", provider: "claude", efforts: ["high"], free: false, usable: true },
+  { alias: "sol", id: "gpt", vendor: "openai", domain: "codex", provider: "codex", efforts: [], free: false, usable: true },
+  { alias: "flash", id: "deepseek/flash", vendor: "deepseek", domain: "opencode", provider: "opencode", efforts: ["max"], free: false, usable: false },
+];
+const POLICY_CHAINS = { lead: [["opus@high"], ["sol"]], review: [["sol"], ["opus@high"]] };
+const POLICY_BINDINGS = {
+  "team/01936f5a-0000-7000-8000-000000000001/builder": "lead",
+  "leadership/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/lsa": "review",
+};
 const POLICY = {
   revision: REVISION, active: true, folder: "/tmp/config",
-  models: [
-    { alias: "opus", id: "claude-opus", vendor: "anthropic", efforts: ["high"], free: false, usable: true },
-    { alias: "sol", id: "gpt", vendor: "openai", efforts: [], free: false, usable: true },
-    { alias: "flash", id: "deepseek/flash", vendor: "deepseek", efforts: ["max"], free: false, usable: false },
-  ],
-  chains: { lead: [["opus@high"], ["sol"]], review: [["sol"], ["opus@high"]] },
-  bindings: {
-    "team/01936f5a-0000-7000-8000-000000000001/builder": "lead",
-    "leadership/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/lsa": "review",
-  },
+  models: POLICY_MODELS, chains: POLICY_CHAINS, bindings: POLICY_BINDINGS,
   independent_of: { "leadership/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/lsa": "team/01936f5a-0000-7000-8000-000000000001/builder" },
+  active_policy: { models: POLICY_MODELS, chains: POLICY_CHAINS, bindings: POLICY_BINDINGS },
 };
 const TEMPLATES = [{
   id: "01936f5a-0000-7000-8000-000000000001", version: 2, name: "Plan, build and verify",
@@ -151,6 +153,25 @@ describe("fleet server program and view", () => {
     expect(view.roles[0]).toMatchObject({ team: "Plan, build and verify", avoids: null });
     expect(view.models[2]).toMatchObject({ alias: "flash", usable: false, vendor: "deepseek" });
     expect(JSON.stringify(view)).not.toContain("accounts");
+  });
+
+  it("reads the active fleet projection separately from local file edits and never exposes accounts", async () => {
+    const edited = {
+      ...POLICY, active: false,
+      models: POLICY_MODELS.map((model) => model.alias === "opus" ? { ...model, id: "edited-opus" } : model),
+      chains: { ...POLICY_CHAINS, lead: [["flash"]] },
+      active_policy: { models: POLICY_MODELS, chains: POLICY_CHAINS, bindings: POLICY_BINDINGS },
+    };
+    const runEdit = vi.fn(async () => editOutcome(edited));
+    const active = await readActiveFleetPolicy(CONFIG, runEdit);
+    expect(runEdit).toHaveBeenCalledWith("/opt/kontor-fleet", ["edit"], "");
+    expect(active.models.find((model) => model.alias === "opus")).toMatchObject({ provider: "claude", domain: "claude", id: "claude-opus" });
+    expect(active.chains.lead).toEqual([["opus@high"], ["sol"]]);
+    expect(JSON.stringify(active)).not.toContain("accounts");
+    // A held, missing or unclear read is never treated as an active fleet.
+    await expect(readActiveFleetPolicy(CONFIG, async () => editOutcome({ status: "held", reason: "changed" }, 1))).rejects.toThrow("changed");
+    await expect(readActiveFleetPolicy(CONFIG, async () => ({ stdout: "", stderr: "", code: null, failure: "missing" }))).rejects.toThrow(FLEET_MISSING_MESSAGE);
+    await expect(readActiveFleetPolicy(CONFIG, async () => editOutcome({ ...POLICY, active: false, active_policy: undefined }))).rejects.toThrow("The fleet could not be read.");
   });
 
   it("reports a missing program, an older program and one or two folders in clear sentences", async () => {

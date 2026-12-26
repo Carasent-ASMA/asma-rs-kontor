@@ -1,62 +1,103 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Text, View } from "react-native";
-import { useRpc, useSettings, type PluginClientContext } from "@getpaseo/plugin/client";
-import { limitNote, limitNoteKind, limitSwitchSettings, permissionLevel, type NextVendor } from "../shared/limit-switch";
-import { readCreateOptions, type CreateProvider } from "../shared/session-create";
-import { ModelPicker } from "./model-picker";
-import { Action, Card, Copy, type Colors } from "./page-controls";
-import { modelAlias } from "./session-usage";
+import { useAgent, useRpc, type PluginClientContext, type PluginTimelineItemProps } from "@getpaseo/plugin/client";
+import {
+  limitAnswer, limitAnswerKind, limitAsk, limitAskChoice, limitAskKind, limitBack, limitBackChoice, limitBackKind,
+  limitNote, limitNoteKind, limitWait, limitWaitKind, type LimitAskData, type LimitBackData, type LimitChoiceResult,
+} from "../shared/limit-switch";
+import { Action } from "./page-controls";
 
-const same = (a: NextVendor, b: NextVendor) => a.provider === b.provider && a.model === b.model && a.effort === b.effort && a.mode === b.mode;
+type Theme = PluginTimelineItemProps["theme"];
 
-/** Where a chat goes, in order, once every account of its vendor is used up. An empty list is the off state. */
-export function LimitSwitchSettingsCard({ colors, compact }: { colors: Colors; compact: boolean }) {
-  const state = useSettings(limitSwitchSettings);
-  const read = useRpc(readCreateOptions);
-  const [providers, setProviders] = useState<readonly CreateProvider[] | "loading" | "closed">("closed");
-  const [message, setMessage] = useState<string | null>(null);
-  const ready = state.status === "ready", next = ready ? state.values.next : [];
-  const save = async (list: readonly NextVendor[]) => {
-    if (!ready) return;
-    setMessage(await state.save({ next: [...list] }, state.revision) ? null : "The list was not saved. Try again.");
-  };
-  const open = async () => {
-    setProviders("loading");
-    try { setProviders((await read({})).providers); setMessage(null); }
-    catch { setProviders("closed"); setMessage("This host's models could not be read. Try again."); }
-  };
-  return <Card title="When a vendor runs out" colors={colors}>
-    <Copy colors={colors}>{!ready ? state.status === "loading" ? "Reading the list…" : "The list could not be read."
-      : next.length ? "The same chat continues on the first vendor here that has room."
-      : "Off. A chat stops when every account of its vendor is used up."}</Copy>
-    {next.map((entry, index) => <View key={JSON.stringify(entry)} style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-      <View style={{ flex: 1, minWidth: 0 }}>
-        <Copy colors={colors}>{`${index + 1}. ${modelAlias(entry.model)} · ${entry.provider}${entry.effort ? ` · ${entry.effort}` : ""}${entry.mode ? ` · ${entry.mode} mode` : ""}`}</Copy>
-      </View>
-      {index ? <Action small colors={colors} label="Move up" accessibilityLabel={`Move ${entry.model} up`} disabled={state.saving}
-        onPress={() => save(next.flatMap((other, at) => at === index - 1 ? [entry, other] : at === index ? [] : [other]))} /> : null}
-      <Action small colors={colors} label="Remove" accessibilityLabel={`Remove ${entry.model}`} disabled={state.saving} onPress={() => save(next.filter((other) => other !== entry))} />
-    </View>)}
-    {message ? <Copy colors={colors}>{message}</Copy> : null}
-    {typeof providers === "string"
-      ? <View style={{ flexDirection: "row" }}><Action small colors={colors} label={providers === "loading" ? "Reading models…" : "Add vendor"} disabled={!ready || state.saving || providers === "loading" || next.length >= 8} onPress={open} /></View>
-      : <ModelPicker hostScrolls colors={colors} compact={compact} providers={providers} projectId={null} value={null} codex={null}
-          subtitle="Next vendor" note="A moved chat runs in this mode, under that vendor's own rules." action={() => "Add"} onCancel={() => setProviders("closed")}
-          onUse={({ provider, model, effort, modeId }) => {
-            const added = { provider, model, effort, mode: modeId };
-            setProviders("closed");
-            if (permissionLevel(providers.find((entry) => entry.id === provider), modeId) < 0)
-              setMessage("Not added. Paseo does not rank this mode's permissions, so Kontor would never move a chat to it.");
-            else if (!next.some((entry) => same(entry, added))) void save([...next, added]);
-          }} />}
-    <Copy colors={colors} muted small>Chats that ask you before they run commands stay where they are.</Copy>
-    <Copy colors={colors} muted small>ZeroSub still switches accounts within one vendor. Keep its option to continue on another provider off.</Copy>
-  </Card>;
+function Note({ item, theme, testID }: { item: { data: { message: string } }; theme: Theme; testID: string }) {
+  return <Text selectable testID={testID} style={{ color: theme.colors.foregroundMuted }}>{item.data.message}</Text>;
 }
 
+/** Re-reads the offer whenever the chat's provider, model, status or update time changes, so a continued chat closes it. */
+function useChatSignal(agentId: string): string {
+  return useAgent(agentId, (agent) => `${agent.provider}\n${agent.model ?? ""}\n${agent.status}\n${agent.updatedAt}`) ?? "";
+}
+
+function ChoiceCard({ agentId, message, chooseLabel, stayLabel, run, theme, testID }: {
+  agentId: string; message: string; chooseLabel: string; stayLabel: string;
+  run: (action: "read" | "choose" | "stay") => Promise<LimitChoiceResult>;
+  theme: Theme; testID: string;
+}) {
+  const signal = useChatSignal(agentId);
+  const [result, setResult] = useState<LimitChoiceResult | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const busy = useRef(false), active = useRef(true);
+  const colors = theme.colors;
+
+  useEffect(() => {
+    active.current = true;
+    void (async () => {
+      try {
+        const next = await run("read");
+        if (active.current) { setResult(next); setError(null); }
+      } catch { if (active.current) setError("Could not check this offer."); }
+    })();
+    return () => { active.current = false; };
+  }, [agentId, signal]);
+
+  async function press(action: "choose" | "stay") {
+    if (busy.current) return;
+    busy.current = true;
+    setError(null);
+    try {
+      const next = await run(action);
+      if (active.current) setResult(next);
+    } catch {
+      if (active.current) setError("Could not confirm this choice.");
+    } finally { busy.current = false; }
+  }
+
+  const open = !result || result.state === "open";
+  const shown = open ? message : result.message ?? message;
+  return <View testID={testID} style={{ backgroundColor: colors.surface1, padding: 12, borderRadius: 10, gap: 8 }}>
+    <Text selectable style={{ color: colors.foreground }}>{shown}</Text>
+    {error ? <Text accessibilityLiveRegion="polite" style={{ color: colors.statusWarning }}>{error}</Text> : null}
+    {open ? <View style={{ flexDirection: "row", gap: 8, flexWrap: "wrap" }}>
+      <Action label={chooseLabel} colors={colors} onPress={() => press("choose")} />
+      <Action label={stayLabel} colors={colors} onPress={() => press("stay")} />
+    </View> : null}
+  </View>;
+}
+
+function AskOffer({ agentId, item, theme }: PluginTimelineItemProps<LimitAskData>) {
+  const call = useRpc(limitAskChoice);
+  const run = (action: "read" | "choose" | "stay") => call({
+    agentId, id: item.data.id, action: action === "choose" ? "continue" : action,
+  });
+  return <ChoiceCard agentId={agentId} message={item.data.message} chooseLabel={`Continue on ${item.data.alias}`} stayLabel="Stay"
+    run={run} theme={theme} testID="kontor-limit-ask" />;
+}
+
+function BackOffer({ agentId, item, theme }: PluginTimelineItemProps<LimitBackData>) {
+  const call = useRpc(limitBackChoice);
+  const run = (action: "read" | "choose" | "stay") => call({
+    agentId, id: item.data.id, action: action === "choose" ? "back" : action,
+  });
+  return <ChoiceCard agentId={agentId} message={item.data.message} chooseLabel={`Back to ${item.data.label}`} stayLabel="Stay here"
+    run={run} theme={theme} testID="kontor-limit-back" />;
+}
+
+/**
+ * The note Kontor leaves in a chat it could not move, the wait note, the ask and back offers and the hidden answer marker.
+ * The old Settings card is gone; the choices live on the Fleet page, saved in the host's own `limit-switch` document.
+ */
 export function registerLimitNote(client: PluginClientContext) {
-  return client.addTimelineRenderer?.({
-    kind: limitNoteKind, version: 1, schema: limitNote,
-    Component: ({ item, theme }) => <Text selectable testID="kontor-limit-note" style={{ color: theme.colors.foregroundMuted }}>{item.data.message}</Text>,
-  }) ?? (() => {});
+  const cleanups = [
+    client.addTimelineRenderer?.({ kind: limitNoteKind, version: 1, schema: limitNote,
+      Component: ({ item, theme }) => <Note item={item} theme={theme} testID="kontor-limit-note" /> }) ?? (() => {}),
+    client.addTimelineRenderer?.({ kind: limitWaitKind, version: 1, schema: limitWait,
+      Component: ({ item, theme }) => <Note item={item} theme={theme} testID="kontor-limit-wait" /> }) ?? (() => {}),
+    client.addTimelineRenderer?.({ kind: limitAskKind, version: 1, schema: limitAsk,
+      Component: (props) => <AskOffer {...props} /> }) ?? (() => {}),
+    client.addTimelineRenderer?.({ kind: limitBackKind, version: 1, schema: limitBack,
+      Component: (props) => <BackOffer {...props} /> }) ?? (() => {}),
+    client.addTimelineRenderer?.({ kind: limitAnswerKind, version: 1, schema: limitAnswer,
+      Component: () => null }) ?? (() => {}),
+  ];
+  return () => { for (const cleanup of cleanups) cleanup(); };
 }

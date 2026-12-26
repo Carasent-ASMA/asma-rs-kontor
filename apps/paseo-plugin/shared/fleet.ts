@@ -1,6 +1,7 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 import { VENDORS } from "./limit-switch";
+export { atLimitSchema, type AtLimit } from "./limit-switch";
 
 /** One step holds one model, or alternatives of equal rank. Each is `alias@effort`, or a bare alias without effort levels. */
 const step = z.array(z.string().min(1)).min(1);
@@ -20,7 +21,12 @@ export const vendorLabel = (vendor: string): string => {
   return family ? VENDORS[family]! : (OTHER_VENDOR_LABELS[vendor] ?? vendor);
 };
 
-const model = z.object({ alias: z.string(), id: z.string(), vendor: z.string(), efforts: z.array(z.string()), free: z.boolean(), usable: z.boolean() });
+const model = z.object({
+  alias: z.string(), id: z.string(), vendor: z.string(),
+  /** The fleet domain and its plain Paseo provider, when the fleet reader supplies them. */
+  domain: z.string().optional(), provider: z.string().optional(),
+  efforts: z.array(z.string()), free: z.boolean(), usable: z.boolean(),
+});
 export type FleetModel = z.infer<typeof model>;
 
 /** The project's fleet as the page shows it: the configuration file joined with the room each vendor reports. */

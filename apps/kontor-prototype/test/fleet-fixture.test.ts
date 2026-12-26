@@ -80,6 +80,10 @@ describe("Fleet page fixture", () => {
     expect(vendors).not.toContain("unknown");
     expect(vendors).not.toContain("zhipu");
     expect(vendors).not.toContain("example");
+    expect(view.models.find((model) => model.alias === "opus")).toMatchObject({ domain: "claude", provider: "claude" });
+    expect(view.models.find((model) => model.alias === "sol")).toMatchObject({ domain: "codex", provider: "codex" });
+    expect([...new Set(view.models.filter((model) => !model.free && model.usable && model.provider).map((model) => model.provider))].sort())
+      .toEqual(["claude", "codex", "cursor", "opencode"]);
   });
 
   it("offers a model used by several roles and groups the replacement review by the same change", async () => {

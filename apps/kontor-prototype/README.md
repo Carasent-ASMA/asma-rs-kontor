@@ -47,6 +47,27 @@ review before apply. The Kontor answers are simulated in page memory and never
 write files. Append `&fleet=not-active`, `&fleet=refuse`, `&fleet=timeout`,
 `&fleet=room-unknown` or `&fleet=slow` to exercise those states.
 
+The real **Your chats** card below the room line shows the host `limit-switch`
+setting. On an embed (`?embed=1&scenario=fleet`), add `&limit=wait`,
+`&limit=move` or `&limit=ask` to open with that choice selected, and
+`&modes=saved` to start with a mode saved for Claude and ChatGPT; without it the
+fictional card names the providers whose permission mode is still missing and
+opens the real picker. Choosing a radio button or a
+permission mode saves to the simulated host setting and logs
+`limit-switch.save`.
+
+The chat scenarios draw the real plugin timeline renderers in the host chat
+shim:
+
+- `?scenario=limit-chat-wait` shows the waiting note.
+- `?scenario=limit-chat-ask` shows **Continue on sol** and **Stay**; pressing
+  either changes fixture memory only and drops the buttons.
+- `?scenario=limit-chat-back` shows **Claude has room again** with **Back to
+  Claude** and **Stay here**; pressing either changes fixture memory only.
+
+`limit-switch.ask` and `limit-switch.back` are simulated fixture answers, never
+a real vendor or chat move.
+
 ## Tokenomics report preview
 
 The candidate targets Paseo 0.13.2 or later, matching the SDK used for the native
@@ -121,8 +142,9 @@ scenarios and light/dark appearance. Query parameters:
 
 ## Host substitutions
 
-- `sdk-client.ts`: fixture host discovery and settings; reuses real SDK hooks/RPC
-  validation, supplied with an in-memory Paseo API.
+- `sdk-client.ts`: fixture host discovery and settings; reuses real SDK
+  hooks/RPC validation, supplied with an in-memory Paseo API, and replaces
+  `useAgent` with a fixture chat reader so timeline choice cards update.
 - `sdk-react-native.tsx`, `sdk-ui.tsx`, `theme.ts`: approximate host chrome,
   icons, modals, toasts and palette. Clipboard and links only enter the host log.
 - `react-native.ts`: React Native Web, a web-only hardware Back no-op, the unused
@@ -137,8 +159,10 @@ scenarios and light/dark appearance. Query parameters:
 - `task-team-source.ts`: delegates to the production reader except for explicitly
   marked simulated team scenarios. Those declarations are not an authoritative
   production assignment source.
-- `shell.tsx`, `plugin-host.ts`: call the real contribution entry and render its
-  screen. Opening a session/workspace shows a host shim instead of a conversation.
+- `shell.tsx`, `plugin-host.ts`: call the real contribution entry, render its
+  screen and registered timeline renderers. Opening a session/workspace shows a
+  host shim instead of a conversation; the limit chat scenarios render their
+  fixture timeline items through the real renderers.
 
 ## Project switch and host selection
 
@@ -190,7 +214,10 @@ All reference scenario IDs remain available. Each uses fictional data only.
 
 | ID | Scenario |
 | --- | --- |
-| `fleet` | Fleet: fictional roles, full names, replace a model and grouped review (simulated) |
+| `fleet` | Fleet: fictional roles, full names, replace a model, grouped review and Your chats choices (simulated) |
+| `limit-chat-wait` | Limit chat: fictional waiting note (simulated) |
+| `limit-chat-ask` | Limit chat: fictional Continue on sol / Stay question (simulated) |
+| `limit-chat-back` | Limit chat: fictional Claude has room again back offer (simulated) |
 | `tokenomics` | Native Tokenomics: all 19 report pages, synthetic usage/review/delivery data |
 | `tokenomics-scroll` | 73 synthetic delivery rows, continuous bounded reads and complete CSV |
 | `tokenomics-local` | The same native client over the explicit bounded server-side local report source |

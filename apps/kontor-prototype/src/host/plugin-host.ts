@@ -1,5 +1,5 @@
 import type { ComponentType } from "react";
-import type { PluginButton } from "paseo-sdk/client";
+import type { PluginButton, PluginTimelineRendererContribution } from "paseo-sdk/client";
 import { callPluginRpc } from "paseo-sdk/host";
 import contribute from "../../../paseo-plugin/index.client";
 import { logHostEvent } from "./event-log";
@@ -23,6 +23,7 @@ const screens = new Map<string, Screen>();
 const sidebar: SidebarItem[] = [];
 let sidebarViews: Array<SidebarItem & { serverId: string }> = [];
 const pills = new Map<string, Pill>();
+const timelineRenderers = new Map<string, PluginTimelineRendererContribution>();
 const listeners = new Set<() => void>();
 let version = 0;
 function changed() { version += 1; for (const listener of listeners) listener(); }
@@ -36,6 +37,10 @@ export function contributedSidebarView() {
 }
 export function pillsFor(agentId: string): Pill[] {
   return [...pills.values()].filter((pill) => pill.agentId === agentId && pill.button.visible !== false);
+}
+/** The plugin timeline renderer registered for one item kind on a server. */
+export function contributedTimelineRenderer(kind: string, serverId = HOST_ID): PluginTimelineRendererContribution | undefined {
+  return timelineRenderers.get(`${serverId}\u0000${kind}`);
 }
 
 let openScreenHandler: (route: HostRoute) => void = () => undefined;
@@ -68,7 +73,12 @@ const createClient = (serverId: string) => { const main = serverId === HOST_ID, 
   addAttachmentSource: () => cleanup,
   addTheme: () => cleanup,
   addTimelineTransformer: () => cleanup,
-  addTimelineRenderer: () => cleanup,
+  addTimelineRenderer(contribution: PluginTimelineRendererContribution) {
+    const key = `${serverId}\u0000${contribution.kind}`;
+    timelineRenderers.set(key, contribution);
+    changed();
+    return () => { if (timelineRenderers.get(key) === contribution) { timelineRenderers.delete(key); changed(); } };
+  },
   addSurface: () => cleanup,
   addSidebarItem: () => cleanup,
   openPanel: () => undefined,

@@ -2,6 +2,7 @@ import type { OrganizationSettings } from "../../paseo-plugin/shared/organizatio
 import type { KeyboardSettings } from "../../paseo-plugin/shared/keyboard";
 import type { SessionGrouping } from "../../paseo-plugin/client/session-view-store";
 import type { TakeoverSimMode } from "./host/session-takeover";
+import type { LimitChatState } from "./fixtures/limit-chat";
 
 /**
  * Review scenarios. Each opens the same plugin source on a deterministic
@@ -12,7 +13,7 @@ export type Scenario = {
   readonly id: string;
   readonly title: string;
   readonly summary: string;
-  readonly inventory: "base" | "large" | "long" | "roles" | "times" | "none" | "usage" | "desks" | "lifecycle" | "integration" | "recovery" | "captured";
+  readonly inventory: "base" | "large" | "long" | "roles" | "times" | "none" | "usage" | "desks" | "lifecycle" | "integration" | "recovery" | "captured" | "limit";
   readonly sources: boolean;
   readonly tokenomicsSource?: "local";
   readonly settings?: Partial<OrganizationSettings>;
@@ -27,6 +28,8 @@ export type Scenario = {
     readonly grouping?: SessionGrouping;
     /** A Kontor screen param the first screen opens with, such as the start-or-switch sheet. */
     readonly sheet?: "switch";
+    /** Opens one fictional limit-switch chat instead of the Kontor Sessions page. */
+    readonly chat?: LimitChatState;
   };
   /** Scripted native changes, applied in order and labelled simulated. */
   readonly script?: readonly { readonly afterMs: number; readonly agentId: string; readonly patch: Record<string, unknown>; readonly note: string }[];
@@ -63,6 +66,9 @@ export const SCENARIOS: readonly Scenario[] = [
   { id: "compact-icons", title: "Compact controls: combined review", summary: "Fictional combined inventory: configured/reported/missing/custom models, absent/zero token reports, stale cases, roles and long titles. Hover or focus controls for help; touch opens exact Details. Source and status semantics remain unchanged.", inventory: "integration", sources: true, start: { grouping: "flat", query: "Model report" } },
   { id: "compact-icons-stale", title: "Compact controls: stale inventory", summary: "The combined fixture host goes offline at 3 seconds; model and counter report age remains unknown. Details preserves all source limits.", inventory: "integration", sources: true, start: { grouping: "flat", query: "Model report" }, hostOfflineAfterMs: 3000 },
   { id: "fleet", title: "Fleet: roles and steps", summary: "Roles, their model steps, room and what changes before it applies. The Kontor answers are SIMULATED; append `&fleet=not-active`, `&fleet=refuse`, `&fleet=timeout` or `&fleet=room-unknown`.", inventory: "base", sources: true, start: { tab: "Fleet" } },
+  { id: "limit-chat-wait", title: "Limit chat: waiting note", summary: "Fictional LSA chat at Claude's limit. Kontor waits until 09:16, then moves this chat to ChatGPT. The chat is fixture data only; no Paseo host or account is contacted.", inventory: "limit", sources: false, start: { chat: "wait" } },
+  { id: "limit-chat-ask", title: "Limit chat: question", summary: "Fictional LSA chat at Claude's limit with the ask offer: Continue on sol or Stay. Pressing a button changes fixture memory only.", inventory: "limit", sources: false, start: { chat: "ask" } },
+  { id: "limit-chat-back", title: "Limit chat: back offer", summary: "Fictional LSA chat moved by Kontor from Claude to ChatGPT; Claude has room again and the chat offers Back to Claude or Stay here. Fixture memory only.", inventory: "limit", sources: false, start: { chat: "back" } },
   { id: "baseline", title: "Baseline", summary: "Default inventory in a plain list; Grouped view opens with one epic open.", inventory: "base", sources: true, settings: EXPANDED },
   { id: "desk-review", title: "PR desk", summary: "Synthetic PRs, evidence, limits and blockers.", inventory: "base", sources: true, start: { tab: "Overview" } },
   { id: "source-health", title: "Source health", summary: "Large synthetic plan catalog with incomplete reads.", inventory: "base", sources: true, start: { tab: "Settings" } },

@@ -117,6 +117,8 @@ const clientFiles = [
   "../client/host-monitor/stats-ui.tsx",
   "../client/host-monitor-settings-card.tsx",
   "../client/use-host-monitor-settings.ts",
+  "../client/limit-switch.tsx",
+  "../client/fleet-page.tsx",
 ] as const;
 
 describe("client navigation stays on the borrowed host connection", () => {

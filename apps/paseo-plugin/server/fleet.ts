@@ -12,7 +12,7 @@ import { readConfig, type KontorPluginConfig } from "./config";
 import { sourceCatalog } from "./read-sources";
 import { createTeamsSourceAdapter } from "./teams-source-adapter";
 import { connected, openLocal, type Open } from "./capacity-host";
-import { zerosubAccountReady, zerosubState, type ZeroSubAccount } from "./limit-switch";
+import { zerosubAccountReady, zerosubState, type ZeroSubAccount } from "./zerosub";
 
 export const FLEET_OUTPUT_LIMIT = 256 * 1024;
 export const FLEET_CALL_WAIT_MS = 20_000;
@@ -127,13 +127,21 @@ export const spawnApplyCommand: SpawnApply = (command, args, stdin) => new Promi
 });
 
 const fileModelSchema = z.object({
-  alias: z.string(), id: z.string(), vendor: z.string(), efforts: z.array(z.string()), free: z.boolean(), usable: z.boolean(),
+  alias: z.string(), id: z.string(), vendor: z.string(),
+  domain: z.string().optional(), provider: z.string().optional(),
+  efforts: z.array(z.string()), free: z.boolean(), usable: z.boolean(),
 });
+const activeModelSchema = fileModelSchema.extend({ domain: z.string(), provider: z.string() });
+const activePolicySchema = z.object({
+  models: z.array(activeModelSchema), chains: fleetChainsSchema, bindings: z.record(z.string(), z.string()),
+});
+export type ActiveFleetPolicy = z.infer<typeof activePolicySchema>;
 const policySchema = z.object({
   revision: z.string(), active: z.boolean(), folder: z.string(),
   models: z.array(fileModelSchema), chains: fleetChainsSchema,
   bindings: z.record(z.string(), z.string()), independent_of: z.record(z.string(), z.string()),
   groups: z.record(z.string(), z.string()).optional(),
+  active_policy: activePolicySchema.optional(),
 });
 type PolicyView = z.infer<typeof policySchema>;
 
@@ -330,6 +338,25 @@ async function zerosubAccounts(hostId: string, open: Open): Promise<ZeroSubAccou
   } catch {
     return null;
   }
+}
+
+/** Reads the active fleet's plain steps and model providers fresh, for a chat that reached a usage limit. */
+export async function readActiveFleetPolicy(config: Pick<KontorPluginConfig, "cliCommand">, runEdit: RunEdit = runEditCommand): Promise<ActiveFleetPolicy> {
+  const outcome = await runEdit(fleetCommand(config), ["edit"], "");
+  const result = programDocument(outcome, false);
+  if ("problem" in result) throw new Error(result.problem);
+  if (result.document.status === "held") throw new Error(messageOf(result.document.reason, READ_UNCLEAR_MESSAGE));
+  const parsed = policySchema.safeParse(result.document);
+  if (!parsed.success) throw new Error(READ_UNCLEAR_MESSAGE);
+  if (parsed.data.active_policy) return parsed.data.active_policy;
+  // An older reader has no separate active projection; its file fields represent the active fleet only while fresh.
+  if (parsed.data.active) {
+    const fallback = activePolicySchema.safeParse({
+      models: parsed.data.models, chains: parsed.data.chains, bindings: parsed.data.bindings,
+    });
+    if (fallback.success) return fallback.data;
+  }
+  throw new Error(READ_UNCLEAR_MESSAGE);
 }
 
 export function contributeFleet(server: PluginServerContext, deps: FleetDependencies = {}): () => void {
