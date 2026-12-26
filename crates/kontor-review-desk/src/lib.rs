@@ -14,6 +14,7 @@
 pub mod check;
 pub mod forge;
 pub mod live;
+pub mod pending;
 pub mod probe;
 pub mod report;
 pub mod room;

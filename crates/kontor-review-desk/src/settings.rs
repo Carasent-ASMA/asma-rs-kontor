@@ -6,14 +6,15 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 /// Everything a project selects for its desk.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
     /// Models for the checker, in the order they are tried.
     pub checkers: Vec<Model>,
     /// Models for specialists, in the order they are tried.
     pub specialists: Vec<Model>,
-    /// The most specialists one reviewed commit may get.
+    /// The most specialist sessions that may run at the same time. Every
+    /// selected specialist still runs, in batches of this size.
     pub max_specialists: usize,
     /// How long one session may work before the desk gives up on it.
     pub timeout_minutes: u64,
@@ -64,8 +65,14 @@ impl Settings {
     /// Names what is wrong with the document.
     pub fn parse(text: &str) -> Result<Self, String> {
         let settings: Self = serde_yaml_ng::from_str(text).map_err(|e| e.to_string())?;
-        if settings.checkers.is_empty() || settings.timeout_minutes == 0 {
-            return Err("the desk needs a checker and a time limit".to_owned());
+        if settings.checkers.is_empty()
+            || settings.max_specialists == 0
+            || settings.timeout_minutes == 0
+        {
+            return Err(
+                "the desk needs a checker, at least one specialist at a time and a time limit"
+                    .to_owned(),
+            );
         }
         for rule in &settings.rules {
             if rule.path.is_none() && rule.code.is_none() {
@@ -117,7 +124,7 @@ impl Specialist {
 }
 
 /// One fixed risk rule. It fires on a path, on a changed line, or on either.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Rule {
     /// Who must look.
@@ -133,7 +140,7 @@ pub struct Rule {
 }
 
 /// A regular expression that was compiled when the settings were read.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(try_from = "String")]
 pub struct Pattern(pub Regex);
 
@@ -142,5 +149,38 @@ impl TryFrom<String> for Pattern {
 
     fn try_from(text: String) -> Result<Self, Self::Error> {
         Regex::new(&text).map(Self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SETTINGS: &str = r"
+checkers: [{company: a, provider: p, model: m}]
+specialists: [{company: b, provider: p, model: s}]
+max_specialists: 2
+timeout_minutes: 1
+rules_skip: 'a^'
+no_text: '\.png$'
+rules: []
+";
+
+    #[test]
+    fn the_desk_needs_a_checker_a_concurrency_ceiling_and_a_time_limit() {
+        assert!(Settings::parse(SETTINGS).is_ok());
+        assert!(
+            Settings::parse(&SETTINGS.replace("max_specialists: 2", "max_specialists: 0")).is_err()
+        );
+        assert!(
+            Settings::parse(&SETTINGS.replace("timeout_minutes: 1", "timeout_minutes: 0")).is_err()
+        );
+        assert!(
+            Settings::parse(&SETTINGS.replace(
+                "checkers: [{company: a, provider: p, model: m}]",
+                "checkers: []"
+            ))
+            .is_err()
+        );
     }
 }

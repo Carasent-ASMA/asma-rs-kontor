@@ -21,8 +21,9 @@ use tokio::task::{Id, JoinSet};
 use tokio::time::MissedTickBehavior;
 use tracing::{info, warn};
 
-use crate::check::{Review, check};
+use crate::check::{Review, check_resumed};
 use crate::forge::{self, AGAIN, Forge, Open};
+use crate::pending;
 use crate::probe;
 use crate::report::{Mark, Outcome, PERSON};
 use crate::room;
@@ -113,6 +114,8 @@ impl Shift {
     async fn round(&mut self, path: &Path) -> Result<(), String> {
         let text = fs::read_to_string(path).map_err(|_| "it has no settings file")?;
         let mut settings = Settings::parse(&text)?;
+        let configured = settings.clone();
+        let policy = pending::policy(&settings);
         let live = settings.live.clone().ok_or("it has no `live` settings")?;
         if live.folder.join("STOP").exists() {
             return Err("the STOP file is there".to_owned());
@@ -184,10 +187,12 @@ impl Shift {
 
         let job = Arc::new(Job {
             settings,
+            configured,
             live,
             paseo,
             forge,
             rooms: Arc::clone(&self.rooms),
+            policy,
         });
         for open in all
             .iter()
@@ -379,22 +384,29 @@ fn spent(log: &str, head: &str, now: Timestamp) -> (usize, usize) {
             continue;
         }
         let started = line["event"] == "start";
+        // A resumed review reuses the stored checker and starts no checker
+        // session in this attempt.
+        let checker = line["checker"].as_bool().unwrap_or(true);
         if line["head"] == head {
             // A complete review, including a yellow one, starts the count again.
             let person = line["mark"]
                 .as_str()
                 .is_some_and(|mark| mark.starts_with(PERSON));
-            let whole =
-                !started && (person || line["failures"].as_array().is_some_and(Vec::is_empty));
+            let missed = line["mark"]
+                .as_str()
+                .is_some_and(|mark| mark.starts_with("Not reviewed"));
+            let whole = !started
+                && !missed
+                && (person || line["failures"].as_array().is_some_and(Vec::is_empty));
             tries = if whole {
                 0
             } else {
-                tries + usize::from(started)
+                tries + usize::from(started && checker)
             };
         }
         // The checker counts at the start, so a review that breaks off counts.
         sessions += if started {
-            1
+            usize::from(checker)
         } else {
             usize::try_from(line["specialists"].as_u64().unwrap_or(0)).unwrap_or(0)
         };
@@ -467,10 +479,14 @@ fn old_rooms(mut rooms: Vec<String>, open: &[Open], active: &[&Open]) -> Vec<Str
 /// Everything one review needs.
 struct Job {
     settings: Settings,
+    /// Review settings before currently resting models were filtered out.
+    configured: Settings,
     live: Live,
     paseo: Arc<dyn PaseoTransport>,
     forge: Forge,
     rooms: Arc<Mutex<()>>,
+    /// Canonical review policy of `configured`.
+    policy: String,
 }
 
 impl Job {
@@ -507,7 +523,8 @@ impl Job {
             return Ok(Refusal::None);
         }
         if let Some(mark) = now.posted() {
-            // Only the mark is missing.
+            // Only the mark is missing. Keep all evidence untouched so an
+            // invalid record is never removed as though it were absent.
             let (state, text) = restored(mark);
             let marked = self.forge.mark(pr, state, &text).await;
             return marked.map(|()| Refusal::None).map_err(|e| (e, true));
@@ -526,14 +543,25 @@ impl Job {
             return Err(("the daily limit is reached".to_owned(), true));
         }
         let again = tries + 1 < MOST_TRIES;
-        self.work(&now, started, again)
+        let sessions_left = self.live.sessions_per_day.saturating_sub(sessions);
+        self.work(&now, started, again, sessions_left)
             .await
             .map_err(|reason| (reason, again))
     }
 
-    async fn work(&self, open: &Open, started: Timestamp, again: bool) -> Result<Refusal, String> {
+    async fn work(
+        &self,
+        open: &Open,
+        started: Timestamp,
+        again: bool,
+        sessions_left: usize,
+    ) -> Result<Refusal, String> {
         let (pr, reference) = (&open.pr, open.reference());
-        self.note(&json!({"event": "start", "at": started, "repository": pr.repository, "number": pr.number, "head": pr.head}))?;
+        let resumed = pending::load(&self.live.folder, pr, &self.policy)
+            .map_err(|detail| format!("unfinished review evidence: {detail}"))?;
+        let resumed_ok = resumed.as_ref().map_or(0, pending::Pending::completed);
+        let checker_runs = resumed.is_none();
+        self.note(&json!({"event": "start", "at": started, "repository": pr.repository, "number": pr.number, "base": pr.base, "head": pr.head, "checker": checker_runs}))?;
         self.forge.mark(pr, "pending", "Being reviewed").await?;
 
         let (folder, asked, earlier) = (self.live.folder.clone(), pr.clone(), open.earlier());
@@ -551,7 +579,30 @@ impl Job {
             ("pr".to_owned(), reference),
             ("head".to_owned(), pr.head.clone()),
         ]);
-        let review = check(&desk, &self.settings, &files, &labels).await;
+        let mut checkpoint = |state: &pending::Pending| pending::save(&self.live.folder, state);
+        let stop = || self.live.folder.join("STOP").exists();
+        let review = check_resumed(
+            &desk,
+            &self.settings,
+            &self.configured,
+            &files,
+            &labels,
+            pr,
+            &self.policy,
+            resumed,
+            &mut checkpoint,
+            Some(&stop),
+            Some(sessions_left),
+        )
+        .await?;
+        let new_ok = review
+            .consultations
+            .iter()
+            .filter(|consultation| consultation.report.is_ok())
+            .count()
+            .checked_sub(resumed_ok)
+            .ok_or("the resumed review lost a completed specialist consultation")?;
+        let specialist_sessions = new_ok + review.failures.len();
 
         let results = self.live.folder.join("results");
         fs::create_dir_all(&results).map_err(|e| e.to_string())?;
@@ -562,8 +613,12 @@ impl Job {
         )?;
 
         let outcome = &review.outcome;
-        let incomplete =
-            matches!(outcome.mark, Mark::NotReviewed(_)) && !review.failures.is_empty();
+        let missing = review
+            .consultations
+            .iter()
+            .any(|consultation| consultation.report.is_err());
+        let incomplete = matches!(outcome.mark, Mark::NotReviewed(_))
+            && (review.checker.is_none() || missing || !review.failures.is_empty());
         let models: Vec<&Model> = self
             .settings
             .checkers
@@ -578,6 +633,15 @@ impl Job {
         };
         let again = again && incomplete;
         let after = self.forge.one(&pr.repository, pr.number).await?;
+        if after.pr.head != pr.head || after.pr.base != pr.base {
+            warn!(
+                repository = %pr.repository,
+                number = pr.number,
+                head = %pr.head,
+                "the reviewed commit changed before publication"
+            );
+            return Ok(refusal);
+        }
         // After the merge only a blocking problem is worth a comment. A yellow
         // result always posts, and a review tried again posts when complete.
         let person = matches!(outcome.mark, Mark::NeedsPerson(_));
@@ -589,10 +653,15 @@ impl Job {
         }
         let (state, text) = verdict(outcome, again);
         self.forge.mark(pr, state, &text).await?;
+        if !missing && review.checker.is_some() {
+            if let Err(detail) = pending::remove(&self.live.folder, pr, &self.policy) {
+                warn!(detail = %detail, "finished review evidence was kept");
+            }
+        }
         self.note(&json!({"event": "end", "at": Timestamp::now(), "started": started, "committed": open.committed,
-            "repository": pr.repository, "number": pr.number, "head": pr.head, "mark": text, "open": after.open,
+            "repository": pr.repository, "number": pr.number, "base": pr.base, "head": pr.head, "mark": text, "open": after.open,
             "blocking": outcome.blocking.len(), "questions": outcome.open_questions.len(),
-            "suggestions": outcome.suggestions.len(), "specialists": review.consultations.len() + review.failures.len(), "failures": review.failures}))?;
+            "suggestions": outcome.suggestions.len(), "specialists": specialist_sessions, "failures": review.failures}))?;
         Ok(refusal)
     }
 
@@ -932,6 +1001,7 @@ mod rounds {
         lost: bool,
         running: usize,
         turn: u64,
+        answered: bool,
     }
 
     #[derive(Debug, Default)]
@@ -944,6 +1014,10 @@ mod rounds {
         create_release: bool,
         create_active: usize,
         create_max: usize,
+        specialists_active: usize,
+        specialists_max: usize,
+        specialists_done: usize,
+        stop_after: Option<(PathBuf, usize)>,
         /// (id, project, folder)
         rooms: Vec<(String, String, String)>,
         agents: Vec<Agent>,
@@ -1087,6 +1161,11 @@ mod rounds {
                             }
                         }
                     };
+                    let counted = !probe && seat != "REV A";
+                    if counted {
+                        world.specialists_active += 1;
+                        world.specialists_max = world.specialists_max.max(world.specialists_active);
+                    }
                     let agent = Agent {
                         id: format!("agent-{}", world.agents.len() + 1),
                         running: if probe {
@@ -1101,6 +1180,7 @@ mod rounds {
                         answer,
                         lost: is_lost,
                         turn: 0,
+                        answered: false,
                     };
                     let created = agent_json(&agent, "idle");
                     world.agents.push(agent);
@@ -1108,28 +1188,85 @@ mod rounds {
                 }
                 "fetch_agent_request" => {
                     let id = text(&message["agentId"]);
-                    let agent = world
-                        .agents
-                        .iter_mut()
-                        .find(|agent| agent.id == id)
-                        .unwrap();
-                    if agent.lost {
+                    let mut finished = false;
+                    let status = {
+                        let agent = world
+                            .agents
+                            .iter_mut()
+                            .find(|agent| agent.id == id)
+                            .unwrap();
+                        if agent.lost {
+                            finished = true;
+                            None
+                        } else if agent.running > 0 {
+                            agent.running -= 1;
+                            Some("running")
+                        } else {
+                            Some("idle")
+                        }
+                    };
+                    if finished {
+                        let counted = {
+                            let agent = world
+                                .agents
+                                .iter_mut()
+                                .find(|agent| agent.id == id)
+                                .unwrap();
+                            let counted = !agent.answered
+                                && agent.seat != "REV A"
+                                && !agent.cwd.contains("/probe/");
+                            if counted {
+                                agent.answered = true;
+                            }
+                            counted
+                        };
+                        if counted {
+                            world.specialists_active = world.specialists_active.saturating_sub(1);
+                            world.specialists_done += 1;
+                            if let Some((path, target)) = world.stop_after.clone()
+                                && world.specialists_done == target
+                            {
+                                let _ = std::fs::write(path, "");
+                            }
+                        }
                         return Err(lost());
                     }
-                    let status = if agent.running > 0 {
-                        agent.running -= 1;
-                        "running"
-                    } else {
-                        "idle"
-                    };
+                    let status = status.unwrap_or("idle");
+                    let agent = world.agents.iter().find(|agent| agent.id == id).unwrap();
                     json!({"agent": agent_json(agent, status)})
                 }
                 "fetch_agent_timeline_request" => {
                     let id = text(&message["agentId"]);
-                    let agent = world.agents.iter().find(|agent| agent.id == id).unwrap();
-                    let seq = agent.turn + 1;
+                    let mut finished = false;
+                    let (seq, answer) = {
+                        let agent = world
+                            .agents
+                            .iter_mut()
+                            .find(|agent| agent.id == id)
+                            .unwrap();
+                        if !agent.answered {
+                            agent.answered = true;
+                            finished = true;
+                        }
+                        (agent.turn + 1, agent.answer.clone())
+                    };
+                    if finished {
+                        let counted = {
+                            let agent = world.agents.iter().find(|agent| agent.id == id).unwrap();
+                            !agent.cwd.contains("/probe/") && agent.seat != "REV A"
+                        };
+                        if counted {
+                            world.specialists_active = world.specialists_active.saturating_sub(1);
+                            world.specialists_done += 1;
+                            if let Some((path, target)) = world.stop_after.clone()
+                                && world.specialists_done == target
+                            {
+                                let _ = std::fs::write(path, "");
+                            }
+                        }
+                    }
                     json!({"direction": "tail", "projection": "projected", "entries": [
-                        {"item": {"type": "assistant_message", "text": agent.answer},
+                        {"item": {"type": "assistant_message", "text": answer},
                             "seqStart": seq, "seqEnd": seq}]})
                 }
                 "send_agent_message_request" => {
@@ -1272,7 +1409,7 @@ mod rounds {
             std::fs::write(
                 dir.join("settings.yml"),
                 format!(
-                    "checkers: {}\nspecialists: {}\nmax_specialists: {}\ntimeout_minutes: 5\nrules_skip: 'a^'\nno_text: '\\.png$'\nrules:\n  - {{specialist: security, reason: auth, path: 'auth'}}\n  - {{specialist: database, reason: db, path: '\\.sql$'}}\nlive:\n  server: srv\n  paseo: /bin/false\n  gh: {}\n  project: proj\n  folder: {}\n  repositories: [{}]\n  sessions_per_day: {}\n  at_once: 2\n  replaces: ''\n",
+                    "checkers: {}\nspecialists: {}\nmax_specialists: {}\ntimeout_minutes: 5\nrules_skip: 'a^'\nno_text: '\\.png$'\nrules:\n  - {{specialist: security, reason: auth, path: 'auth'}}\n  - {{specialist: database, reason: db, path: '\\.sql$'}}\n  - {{specialist: contracts, reason: api, path: '\\.proto$'}}\nlive:\n  server: srv\n  paseo: /bin/false\n  gh: {}\n  project: proj\n  folder: {}\n  repositories: [{}]\n  sessions_per_day: {}\n  at_once: 2\n  replaces: ''\n",
                     plan.checkers,
                     plan.specialists,
                     plan.max,
@@ -1417,6 +1554,84 @@ mod rounds {
                 .and_then(|text| serde_json::from_str(&text).ok())
                 .unwrap_or(Value::Null)
         }
+
+        fn age_mark(&self, number: u64, hours: i64) {
+            let old = (Timestamp::now() - hours.hours()).to_string();
+            self.edit(|state| {
+                let pr = state["prs"]
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|pr| pr["number"] == number)
+                    .unwrap();
+                if let Some(status) = pr.get_mut("status").and_then(Value::as_object_mut) {
+                    status.insert("createdAt".to_owned(), json!(old));
+                }
+            });
+        }
+
+        fn age_log(&self, hours: i64) {
+            let old = (Timestamp::now() - hours.hours()).to_string();
+            let path = self.dir.join("desk/reviews.jsonl");
+            let Ok(log) = std::fs::read_to_string(&path) else {
+                return;
+            };
+            let lines: Vec<String> = log
+                .lines()
+                .map(|line| {
+                    let mut value: Value = serde_json::from_str(line).unwrap_or_default();
+                    if value["at"].is_string() {
+                        value["at"] = json!(old);
+                    }
+                    value.to_string()
+                })
+                .collect();
+            std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+        }
+
+        fn pending_files(&self) -> Vec<PathBuf> {
+            let folder = self.dir.join("desk/results");
+            let Ok(entries) = std::fs::read_dir(folder) else {
+                return Vec::new();
+            };
+            let mut files: Vec<PathBuf> = entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.starts_with("pending-"))
+                })
+                .collect();
+            files.sort();
+            files
+        }
+
+        fn sessions_log(&self) -> Vec<Value> {
+            std::fs::read_to_string(self.dir.join("desk/reviews.jsonl"))
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| serde_json::from_str(line).ok())
+                .collect()
+        }
+
+        fn order_review(&self, number: u64) {
+            self.edit(|state| {
+                let pr = state["prs"]
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|pr| pr["number"] == number)
+                    .unwrap();
+                pr["comments"].as_array_mut().unwrap().push(json!({
+                    "body": "/desk review",
+                    "createdAt": Timestamp::now().to_string(),
+                    "authorAssociation": "MEMBER",
+                    "viewerDidAuthor": false,
+                    "author": {"login": "someone"},
+                }));
+            });
+        }
     }
 
     fn yellow_files() -> Vec<(&'static str, &'static [u8])> {
@@ -1424,6 +1639,14 @@ mod rounds {
             ("auth.rs", b"let x = 1;\n"),
             ("m.sql", b"select 1;\n"),
             ("blob.bin", b"a\0b"),
+        ]
+    }
+
+    fn three_roles() -> Vec<(&'static str, &'static [u8])> {
+        vec![
+            ("auth.rs", b"let x = 1;\n"),
+            ("m.sql", b"select 1;\n"),
+            ("api.proto", b"syntax = \"proto3\";\n"),
         ]
     }
 
@@ -1438,11 +1661,13 @@ mod rounds {
         assert_eq!(state, "PENDING");
         assert!(text.starts_with(PERSON));
         let post = h.posts(1)[0].clone();
-        for part in ["blob.bin", "REV DB", "auth.rs", " look -->"] {
+        for part in ["blob.bin", "auth.rs", " look -->"] {
             assert!(post.contains(part), "{part} missing");
         }
+        assert!(!post.contains("Not asked"), "{post}");
+        assert!(!post.contains("REV DB"), "{post}");
         let sessions = h.reviews().len();
-        assert_eq!(sessions, 2, "{:?}", h.reviews());
+        assert_eq!(sessions, 3, "{:?}", h.reviews());
 
         // Again, then after a restart, nothing is reviewed or posted twice.
         h.round(&mut shift).await.unwrap();
@@ -1502,14 +1727,10 @@ mod rounds {
             ("FAILURE", "Changes needed: 1")
         );
         let post = h.posts(1)[0].clone();
-        for part in [
-            "specialist missing: REV SEC",
-            "blob.bin",
-            "REV DB",
-            " changes -->",
-        ] {
+        for part in ["specialist missing: REV SEC", "blob.bin", " changes -->"] {
             assert!(post.contains(part), "{part} missing");
         }
+        assert!(!post.contains("REV DB"), "{post}");
     }
 
     #[tokio::test]
@@ -1850,6 +2071,587 @@ mod rounds {
             h.posts(1)[0].contains("<!-- kontor-pr-desk ") && h.posts(1)[0].ends_with(" look -->")
         );
         assert!(h.mark(1).1.starts_with(PERSON));
+    }
+
+    #[tokio::test]
+    async fn three_required_roles_run_in_batches_of_two_without_omission() {
+        let h = Harness::new(&Plan { max: 2, ..PLAN });
+        h.pr(1, &three_roles());
+        let mut shift = h.shift();
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(h.mark(1), ("SUCCESS".to_owned(), "Passed".to_owned()));
+        assert_eq!(
+            h.reviews(),
+            [
+                ("REV A".to_owned(), "chk-a".to_owned()),
+                ("REV SEC".to_owned(), "spec-b".to_owned()),
+                ("REV DB".to_owned(), "spec-b".to_owned()),
+                ("REV API".to_owned(), "spec-b".to_owned()),
+            ]
+        );
+        assert_eq!(h.world().specialists_max, 2);
+        assert!(h.pending_files().is_empty());
+        assert!(h.posts(1).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_grave_data_loss_question_is_never_left_out() {
+        let h = Harness::new(&Plan { max: 1, ..PLAN });
+        let data_question = r#"{"file":"data.rs","line":1,"question":"Is stored data lost?","harm":"data","ask":"database"}"#;
+        h.says("chk-a", "REV A", Says::Report(checker("", data_question)));
+        h.says(
+            "spec-b",
+            "REV DB",
+            Says::Report(specialist(1, "no_problem")),
+        );
+        h.pr(1, &[("auth.rs", b"let x = 1;\n")]);
+        let mut shift = h.shift();
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(h.mark(1).0, "SUCCESS");
+        assert_eq!(
+            h.reviews(),
+            [
+                ("REV A".to_owned(), "chk-a".to_owned()),
+                ("REV SEC".to_owned(), "spec-b".to_owned()),
+                ("REV DB".to_owned(), "spec-b".to_owned()),
+            ]
+        );
+        assert_eq!(h.world().specialists_max, 1);
+        assert!(h.pending_files().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_unavailable_role_is_recovered_after_restart_without_repeating_completed_ones() {
+        let h = Harness::new(&Plan { max: 2, ..PLAN });
+        h.says("spec-b", "REV DB", Says::Refuse);
+        let head = h.pr(1, &three_roles());
+        let mut shift = h.shift();
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(h.mark(1).0, "ERROR");
+        assert!(h.mark(1).1.ends_with(AGAIN), "{:?}", h.mark(1));
+        assert!(h.posts(1).is_empty());
+        assert_eq!(h.reviews().len(), 4);
+        let pending = h.pending_files();
+        assert_eq!(pending.len(), 1);
+        assert!(
+            pending[0]
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .contains(&head)
+        );
+
+        h.age_mark(1, 2);
+        h.says(
+            "spec-b",
+            "REV DB",
+            Says::Report(specialist(0, "no_problem")),
+        );
+        let mut restarted = h.shift();
+        h.round(&mut restarted).await.unwrap();
+        assert_eq!(h.mark(1).0, "SUCCESS");
+        assert!(h.pending_files().is_empty());
+        let count = |seat: &str| {
+            h.reviews()
+                .iter()
+                .filter(|(called, _)| called == seat)
+                .count()
+        };
+        assert_eq!((count("REV A"), count("REV DB")), (1, 2));
+        assert_eq!((count("REV SEC"), count("REV API")), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn daily_limit_blocks_resume_until_the_quota_resets() {
+        let h = Harness::new(&Plan {
+            max: 2,
+            per_day: 4,
+            ..PLAN
+        });
+        h.says("spec-b", "REV DB", Says::Refuse);
+        h.pr(1, &three_roles());
+        let mut shift = h.shift();
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(h.reviews().len(), 4);
+        assert_eq!(h.pending_files().len(), 1);
+
+        h.age_mark(1, 2);
+        let mut restarted = h.shift();
+        h.round(&mut restarted).await.unwrap();
+        assert_eq!(h.mark(1).0, "ERROR");
+        assert!(h.mark(1).1.contains("daily limit"), "{:?}", h.mark(1));
+        assert_eq!(h.reviews().len(), 4);
+        assert_eq!(h.pending_files().len(), 1);
+        assert!(h.posts(1).is_empty());
+
+        h.age_log(25);
+        h.age_mark(1, 2);
+        h.says(
+            "spec-b",
+            "REV DB",
+            Says::Report(specialist(0, "no_problem")),
+        );
+        h.round(&mut restarted).await.unwrap();
+        assert_eq!(h.mark(1).0, "SUCCESS");
+        assert_eq!(h.reviews().len(), 5);
+        assert_eq!(h.reviews()[4], ("REV DB".to_owned(), "spec-b".to_owned()));
+        assert!(h.pending_files().is_empty());
+        let log = h.sessions_log();
+        let last_start = log
+            .iter()
+            .rev()
+            .find(|line| line["event"] == "start")
+            .unwrap();
+        assert_eq!(last_start["checker"], false);
+        let last_end = log
+            .iter()
+            .rev()
+            .find(|line| line["event"] == "end")
+            .unwrap();
+        assert_eq!(last_end["specialists"], 1);
+    }
+
+    #[tokio::test]
+    async fn stop_keeps_unfinished_evidence_until_it_is_removed() {
+        let h = Harness::new(&Plan { max: 2, ..PLAN });
+        h.says("spec-b", "REV DB", Says::Refuse);
+        h.pr(1, &three_roles());
+        let mut shift = h.shift();
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(h.reviews().len(), 4);
+        assert_eq!(h.pending_files().len(), 1);
+
+        h.age_mark(1, 2);
+        h.says(
+            "spec-b",
+            "REV DB",
+            Says::Report(specialist(0, "no_problem")),
+        );
+        let stop = h.dir.join("desk/STOP");
+        std::fs::write(&stop, "").unwrap();
+        let mut restarted = h.shift();
+        assert_eq!(
+            h.round(&mut restarted).await.unwrap_err(),
+            "the STOP file is there"
+        );
+        assert_eq!(h.reviews().len(), 4);
+        assert_eq!(h.pending_files().len(), 1);
+        std::fs::remove_file(&stop).unwrap();
+        h.round(&mut restarted).await.unwrap();
+        assert_eq!(h.mark(1).0, "SUCCESS");
+        assert_eq!(
+            h.reviews()
+                .iter()
+                .filter(|(seat, _)| seat == "REV DB")
+                .count(),
+            2
+        );
+        assert_eq!(h.reviews().len(), 5);
+        assert!(h.pending_files().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_changed_head_never_reuses_unfinished_evidence() {
+        let h = Harness::new(&Plan { max: 2, ..PLAN });
+        h.says("spec-b", "REV DB", Says::Refuse);
+        let old_head = h.pr(1, &three_roles());
+        let mut shift = h.shift();
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(h.reviews().len(), 4);
+        assert_eq!(h.pending_files().len(), 1);
+
+        h.says(
+            "spec-b",
+            "REV DB",
+            Says::Report(specialist(0, "no_problem")),
+        );
+        let new_head = h.commit(
+            1,
+            &[
+                ("auth.rs", b"let x = 2;\n"),
+                ("m.sql", b"select 2;\n"),
+                ("api.proto", b"syntax = \"proto3\";\n"),
+            ],
+        );
+        assert_ne!(old_head, new_head);
+        h.edit(|state| {
+            let pr = state["prs"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|pr| pr["number"] == 1)
+                .unwrap();
+            pr["head"] = json!(new_head);
+            pr["committed"] = json!(Timestamp::now().to_string());
+            pr["status"] = Value::Null;
+        });
+        let mut restarted = h.shift();
+        h.round(&mut restarted).await.unwrap();
+        assert_eq!(h.mark(1).0, "SUCCESS");
+        let count = |seat: &str| {
+            h.reviews()
+                .iter()
+                .filter(|(called, _)| called == seat)
+                .count()
+        };
+        assert_eq!(
+            (
+                count("REV A"),
+                count("REV SEC"),
+                count("REV DB"),
+                count("REV API")
+            ),
+            (2, 2, 2, 2)
+        );
+        let pending = h.pending_files();
+        assert_eq!(pending.len(), 1);
+        assert!(
+            pending[0]
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .contains(&old_head)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_changed_policy_never_reuses_unfinished_evidence() {
+        let h = Harness::new(&Plan { max: 2, ..PLAN });
+        h.says("spec-b", "REV DB", Says::Refuse);
+        h.pr(1, &three_roles());
+        let mut shift = h.shift();
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(h.reviews().len(), 4);
+        assert_eq!(h.pending_files().len(), 1);
+
+        h.age_mark(1, 2);
+        h.says(
+            "spec-b",
+            "REV DB",
+            Says::Report(specialist(0, "no_problem")),
+        );
+        let settings_path = h.dir.join("settings.yml");
+        let text = std::fs::read_to_string(&settings_path).unwrap();
+        std::fs::write(
+            &settings_path,
+            text.replace("reason: auth", "reason: auth changed"),
+        )
+        .unwrap();
+        let mut restarted = h.shift();
+        h.round(&mut restarted).await.unwrap();
+        assert_eq!(h.mark(1).0, "SUCCESS");
+        assert_eq!(h.reviews().len(), 8);
+        assert_eq!(h.pending_files().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_confirmed_blocker_survives_recovery_of_a_missing_role() {
+        let h = Harness::new(&Plan { max: 2, ..PLAN });
+        let blocker = format!(
+            "{{\"blocking\":[{LEAK_FINDING}],\"questions\":[],\"suggestions\":[],\"answers\":[],\"unread\":[]}}"
+        );
+        h.says("spec-b", "REV SEC", Says::Report(blocker));
+        h.says("spec-b", "REV DB", Says::Refuse);
+        h.pr(1, &three_roles());
+        let mut shift = h.shift();
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(h.mark(1).0, "FAILURE");
+        assert_eq!(h.posts(1).len(), 1);
+        assert!(h.posts(1)[0].contains("Anybody reads it"));
+        assert!(h.posts(1)[0].contains("REV DB"));
+        assert_eq!(h.pending_files().len(), 1);
+        assert_eq!(h.reviews().len(), 4);
+
+        h.age_mark(1, 2);
+        h.order_review(1);
+        h.says(
+            "spec-b",
+            "REV DB",
+            Says::Report(specialist(0, "no_problem")),
+        );
+        let mut restarted = h.shift();
+        h.round(&mut restarted).await.unwrap();
+        assert_eq!(h.mark(1).0, "FAILURE");
+        assert_eq!(h.posts(1).len(), 2);
+        assert!(h.posts(1)[1].contains("Anybody reads it"));
+        assert!(!h.posts(1)[1].contains("REV DB"));
+        assert_eq!(h.reviews().len(), 5);
+        assert_eq!(
+            h.reviews()
+                .iter()
+                .filter(|(seat, _)| seat == "REV DB")
+                .count(),
+            2
+        );
+        assert!(h.pending_files().is_empty());
+    }
+
+    #[tokio::test]
+    async fn invalid_unfinished_evidence_is_not_overwritten_as_absent() {
+        let h = Harness::new(&Plan { max: 2, ..PLAN });
+        h.says("spec-b", "REV DB", Says::Refuse);
+        h.pr(1, &three_roles());
+        let mut shift = h.shift();
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(h.reviews().len(), 4);
+        let pending = h.pending_files();
+        assert_eq!(pending.len(), 1);
+        let bad = b"not a saved review".to_vec();
+        std::fs::write(&pending[0], &bad).unwrap();
+
+        h.age_mark(1, 2);
+        h.says(
+            "spec-b",
+            "REV DB",
+            Says::Report(specialist(0, "no_problem")),
+        );
+        let mut restarted = h.shift();
+        h.round(&mut restarted).await.unwrap();
+        assert_eq!(std::fs::read(&pending[0]).unwrap(), bad);
+        assert_eq!(h.reviews().len(), 4);
+        assert_eq!(h.mark(1).0, "ERROR");
+        assert!(h.mark(1).1.ends_with(AGAIN), "{:?}", h.mark(1));
+    }
+
+    #[tokio::test]
+    async fn inconsistent_saved_coverage_is_not_reused_or_overwritten() {
+        let h = Harness::new(&Plan { max: 2, ..PLAN });
+        h.says("spec-b", "REV DB", Says::Refuse);
+        h.pr(1, &three_roles());
+        let mut shift = h.shift();
+        h.round(&mut shift).await.unwrap();
+        let pending = h.pending_files();
+        assert_eq!(pending.len(), 1);
+        let mut saved: Value =
+            serde_json::from_str(&std::fs::read_to_string(&pending[0]).unwrap()).unwrap();
+        // The completed Security seat used company b; a same-company
+        // substitution for checker company a is not acceptable evidence.
+        saved["seats"][0]["model"]["company"] = json!("a");
+        std::fs::write(&pending[0], saved.to_string()).unwrap();
+        let bad = std::fs::read(&pending[0]).unwrap();
+
+        h.age_mark(1, 2);
+        h.says(
+            "spec-b",
+            "REV DB",
+            Says::Report(specialist(0, "no_problem")),
+        );
+        let mut restarted = h.shift();
+        h.round(&mut restarted).await.unwrap();
+        assert_eq!(std::fs::read(&pending[0]).unwrap(), bad);
+        assert_eq!(h.reviews().len(), 4);
+        assert_eq!(h.mark(1).0, "ERROR");
+        assert!(h.mark(1).1.ends_with(AGAIN), "{:?}", h.mark(1));
+    }
+
+    #[tokio::test]
+    async fn a_changed_head_or_base_before_publication_is_not_published() {
+        for change_base in [false, true] {
+            let h = Harness::new(&PLAN);
+            h.world().slow.insert("chk-a".to_owned(), 100);
+            h.pr(1, &[("auth.rs", b"let x = 1;\n")]);
+            let mut shift = h.shift();
+            h.start(&mut shift).await.unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            while h.reviews().is_empty() && std::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(!h.reviews().is_empty());
+            h.edit(|state| {
+                let pr = &mut state["prs"][0];
+                if change_base {
+                    pr["base"] = json!("c".repeat(40));
+                } else {
+                    pr["head"] = json!("c".repeat(40));
+                    pr["status"] = Value::Null;
+                }
+            });
+            Harness::drain(&mut shift).await;
+            assert!(h.posts(1).is_empty(), "base={change_base}");
+            assert!(
+                !matches!(h.mark(1).0.as_str(), "SUCCESS" | "FAILURE"),
+                "base={change_base}: {:?}",
+                h.mark(1)
+            );
+            assert_eq!(h.pending_files().len(), 1, "base={change_base}");
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_between_batches_keeps_missing_roles_and_evidence() {
+        let h = Harness::new(&Plan { max: 1, ..PLAN });
+        let stop = h.dir.join("desk/STOP");
+        h.world().stop_after = Some((stop.clone(), 1));
+        h.pr(1, &three_roles());
+        let mut shift = h.shift();
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(h.reviews().len(), 2);
+        assert_eq!(h.mark(1).0, "ERROR");
+        assert!(h.mark(1).1.ends_with(AGAIN), "{:?}", h.mark(1));
+        assert!(h.posts(1).is_empty());
+        let pending = h.pending_files();
+        assert_eq!(pending.len(), 1);
+        let saved: Value =
+            serde_json::from_str(&std::fs::read_to_string(&pending[0]).unwrap()).unwrap();
+        let states: Vec<&str> = saved["consultations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|consultation| {
+                if consultation["report"].get("Ok").is_some() {
+                    "ok"
+                } else {
+                    "missing"
+                }
+            })
+            .collect();
+        assert_eq!(states, ["ok", "missing", "missing"]);
+
+        std::fs::remove_file(&stop).unwrap();
+        h.age_mark(1, 2);
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(h.mark(1).0, "SUCCESS");
+        assert_eq!(h.reviews().len(), 4);
+        assert_eq!(
+            h.reviews()
+                .iter()
+                .filter(|(seat, _)| seat == "REV SEC")
+                .count(),
+            1
+        );
+        assert!(h.pending_files().is_empty());
+    }
+
+    #[tokio::test]
+    async fn resumed_missing_consultation_is_not_abandoned_at_the_retry_limit() {
+        let h = Harness::new(&Plan { max: 1, ..PLAN });
+        h.says("spec-b", "REV SEC", Says::Lost);
+        h.pr(1, &[("auth.rs", b"let x = 1;\n")]);
+        let mut shift = h.shift();
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(h.mark(1).0, "ERROR");
+        assert!(h.mark(1).1.ends_with(AGAIN));
+        assert_eq!(h.pending_files().len(), 1);
+
+        for _ in 0..2 {
+            h.age_mark(1, 2);
+            h.round(&mut shift).await.unwrap();
+            assert_eq!(h.mark(1).0, "ERROR");
+            assert!(h.mark(1).1.ends_with(AGAIN), "{:?}", h.mark(1));
+            assert_eq!(h.pending_files().len(), 1);
+        }
+        assert_eq!(
+            h.reviews()
+                .iter()
+                .filter(|(seat, _)| seat == "REV SEC")
+                .count(),
+            3
+        );
+
+        h.age_mark(1, 2);
+        h.says(
+            "spec-b",
+            "REV SEC",
+            Says::Report(specialist(0, "no_problem")),
+        );
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(h.mark(1).0, "SUCCESS");
+        assert_eq!(
+            h.reviews()
+                .iter()
+                .filter(|(seat, _)| seat == "REV A")
+                .count(),
+            1
+        );
+        assert_eq!(
+            h.reviews()
+                .iter()
+                .filter(|(seat, _)| seat == "REV SEC")
+                .count(),
+            4
+        );
+        assert!(h.pending_files().is_empty());
+    }
+
+    #[tokio::test]
+    async fn resume_validates_completed_seats_while_their_model_rests() {
+        let h = Harness::new(&Plan {
+            checkers: "[{company: a, provider: claude, model: chk-a}]",
+            specialists: "[{company: b, provider: claude, model: spec-b}, {company: c, provider: claude, model: spec-c}]",
+            max: 2,
+            per_day: 100,
+        });
+        h.says("spec-b", "REV DB", Says::Refuse);
+        h.says("spec-c", "REV DB", Says::Lost);
+        h.pr(1, &three_roles());
+        let mut shift = h.shift();
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(h.mark(1).0, "ERROR");
+        assert!(h.mark(1).1.ends_with(AGAIN));
+        assert_eq!(h.pending_files().len(), 1);
+
+        h.age_mark(1, 2);
+        h.says(
+            "spec-c",
+            "REV DB",
+            Says::Report(specialist(0, "no_problem")),
+        );
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(h.mark(1).0, "SUCCESS");
+        assert_eq!(
+            h.reviews()
+                .iter()
+                .filter(|(seat, _)| seat == "REV DB")
+                .count(),
+            3
+        );
+        assert_eq!(
+            h.reviews()
+                .iter()
+                .filter(|(seat, _)| seat == "REV SEC")
+                .count(),
+            1
+        );
+        assert_eq!(
+            h.reviews()
+                .iter()
+                .filter(|(seat, _)| seat == "REV API")
+                .count(),
+            1
+        );
+        assert!(h.pending_files().is_empty());
+    }
+
+    #[tokio::test]
+    async fn session_exhaustion_between_batches_keeps_evidence_and_recovers() {
+        let h = Harness::new(&Plan {
+            max: 2,
+            per_day: 3,
+            ..PLAN
+        });
+        h.pr(1, &three_roles());
+        let mut shift = h.shift();
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(h.mark(1).0, "ERROR");
+        assert!(h.mark(1).1.ends_with(AGAIN), "{:?}", h.mark(1));
+        assert!(h.posts(1).is_empty());
+        assert_eq!(
+            h.reviews(),
+            [
+                ("REV A".to_owned(), "chk-a".to_owned()),
+                ("REV SEC".to_owned(), "spec-b".to_owned()),
+                ("REV DB".to_owned(), "spec-b".to_owned()),
+            ]
+        );
+        assert_eq!(h.pending_files().len(), 1);
+
+        h.age_mark(1, 2);
+        h.age_log(25);
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(h.mark(1).0, "SUCCESS");
+        assert_eq!(h.reviews().len(), 4);
+        assert_eq!(h.reviews()[3], ("REV API".to_owned(), "spec-b".to_owned()));
+        assert!(h.pending_files().is_empty());
     }
 
     #[test]

@@ -13,7 +13,7 @@ use kontor_runtime_paseo::wire::{
     PaseoProjection, PaseoTimelinePage, PaseoWorkspace, PaseoWorkspaceCreated, PaseoWorkspacePage,
 };
 use secrecy::SecretString;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::time::Instant;
 
@@ -56,7 +56,7 @@ pub struct Desk<'a> {
 }
 
 /// The session a report came from, as Paseo reports it.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Seat {
     /// The native session id.
     pub agent: String,

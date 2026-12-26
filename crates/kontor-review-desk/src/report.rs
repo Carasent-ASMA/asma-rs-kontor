@@ -283,16 +283,14 @@ impl Report {
     }
 }
 
-/// Which specialists are called, and which are left out by the limit.
+/// Every specialist that is required, in deterministic order.
 ///
-/// The fixed rules come first. The checker's questions about a leak or lost data
-/// come after them, worst harm first, and can only add.
+/// The fixed rules come first, sorted by role. The checker's questions about a
+/// leak or lost data come after them, worst harm first, and can only add. A
+/// concurrency limit never removes anyone from this list; the caller runs these
+/// roles in bounded batches instead.
 #[must_use]
-pub fn specialists(
-    risks: &[Risk],
-    questions: &[Question],
-    limit: usize,
-) -> (Vec<Specialist>, Vec<Specialist>) {
+pub fn specialists(risks: &[Risk], questions: &[Question]) -> Vec<Specialist> {
     let mut fixed: Vec<Specialist> = risks.iter().map(|risk| risk.specialist).collect();
     fixed.sort_unstable();
     let mut asked: Vec<&Question> = questions.iter().filter(|q| q.harm.is_grave()).collect();
@@ -303,8 +301,7 @@ pub fn specialists(
             called.push(who);
         }
     }
-    let left_out = called.split_off(limit.min(called.len()));
-    (called, left_out)
+    called
 }
 
 /// The questions one specialist gets, in the order they are numbered.
@@ -318,7 +315,7 @@ pub fn questions_for(who: Specialist, questions: &[Question]) -> Vec<Question> {
 }
 
 /// What one called specialist came back with.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Consultation {
     /// Who was called.
     pub specialist: Specialist,
@@ -620,7 +617,7 @@ mod tests {
     }
 
     #[test]
-    fn rules_come_first_and_questions_only_add_up_to_the_limit() {
+    fn every_required_specialist_is_selected_in_order_including_grave_data() {
         let risk = Risk {
             specialist: Specialist::Contracts,
             reason: String::new(),
@@ -632,18 +629,25 @@ mod tests {
             question("c", Harm::Leak, Specialist::Security),
             question("d", Harm::UserError, Specialist::Contracts),
         ];
-        assert_eq!(specialists(&[], &[], 2), (vec![], vec![]));
-        assert_eq!(specialists(&[], &asks[..1], 2), (vec![], vec![]));
+        assert_eq!(specialists(&[], &[]), Vec::<Specialist>::new());
+        assert_eq!(specialists(&[], &asks[..1]), Vec::<Specialist>::new());
         // Smaller harm calls nobody, and a specialist called by a rule is not asked.
-        assert_eq!(specialists(&[], &asks[3..], 2), (vec![], vec![]));
+        assert_eq!(specialists(&[], &asks[3..]), Vec::<Specialist>::new());
         assert_eq!(questions_for(Specialist::Contracts, &asks), vec![]);
         assert_eq!(questions_for(Specialist::Security, &asks).len(), 1);
+        // Fixed rules first, then worst harm first. Nothing is dropped.
         assert_eq!(
-            specialists(&[risk], &asks, 2),
-            (
-                vec![Specialist::Contracts, Specialist::Security],
-                vec![Specialist::Database]
-            )
+            specialists(std::slice::from_ref(&risk), &asks),
+            vec![
+                Specialist::Contracts,
+                Specialist::Security,
+                Specialist::Database
+            ]
+        );
+        // The order is deterministic for the same inputs.
+        assert_eq!(
+            specialists(std::slice::from_ref(&risk), &asks),
+            specialists(&[risk], &asks)
         );
     }
 
@@ -708,7 +712,7 @@ mod tests {
             );
             assert_eq!(q.ask, ask);
             // It calls the specialist, and stays open when nobody settles it.
-            assert_eq!(specialists(&[], &report.questions, 2).0, vec![ask]);
+            assert_eq!(specialists(&[], &report.questions), vec![ask]);
             assert_eq!(decide(&report, &[]).open_questions.len(), 1);
         }
         for harm in ["user_error", "broken_service", "none"] {

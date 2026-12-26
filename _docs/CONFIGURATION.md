@@ -1132,7 +1132,7 @@ desk names its settings and what is wrong with them in the daemon log.
 | Key | Meaning |
 | --- | --- |
 | `checkers`, `specialists` | Model routes in the order they are tried: `company`, `provider`, `model` and an optional `effort`. Only `claude` and `opencode` routes can be limited to reading. |
-| `max_specialists`, `timeout_minutes` | The most specialists for one commit, and the total time one session gets for all its answers, waits and corrections together. |
+| `max_specialists`, `timeout_minutes` | The most specialist sessions that may run at the same time, and the total time one session gets for all its answers, waits and corrections together. Every required specialist still runs, in deterministic batches of at most `max_specialists`. |
 | `rules` | What needs a `specialist` (`security`, `database` or `contracts`): a `path` or a changed line of `code`, as patterns, with the `reason`. |
 | `rules_skip`, `no_text` | Paths the rules skip, and files that need no reader. |
 | `live` | Where the desk works by itself. Without it the desk starts nothing. |
@@ -1149,11 +1149,32 @@ The mark on a commit is `success` for Passed, `failure` for ChangesNeeded,
 `error` for NotReviewed, and `pending` for a review in progress or a result that
 needs a person. A yellow result says `A person must look` with the reason and
 the files, and is posted even when nothing else was found: it names a file
-nobody could read, a specialist the limit left out, or an open question about a
-leak or lost data. A proven problem always gives ChangesNeeded, also when a
-specialist is missing or a file could not be read. A missing specialist gives
-NotReviewed. The post names what was not checked. A yellow commit is not
-reviewed again by itself; an explicit `/desk review` asks again.
+nobody could read or an open question about a leak or lost data. A proven
+problem always gives ChangesNeeded, also when a specialist is missing or a file
+could not be read. A missing specialist gives NotReviewed. The post names what
+was not checked. A yellow commit is not reviewed again by itself; an explicit
+`/desk review` asks again.
+
+`max_specialists` is a concurrency ceiling, not a cap on who is called. Every
+required specialist, including the role asked about a grave data-loss question,
+runs in deterministic batches of at most that many sessions at once. When a
+specialist cannot answer, the unfinished review keeps its completed
+consultations under `<folder>/results`, keyed by repository, pull request,
+base, head, pull request text and review settings. After a quota pause, a
+failed seat or a restart, a later attempt recovers only the missing
+consultations; it does not repeat completed ones, drop their confirmed blockers
+or turn incomplete coverage green, and it never reuses evidence after those
+inputs change. The finished result is published once.
+
+Three limits are deliberately coarse. Each review job takes its own snapshot
+of the day's spent sessions and its own `max_specialists` ceiling, so
+simultaneous jobs can together exceed `sessions_per_day` and
+`at_once * max_specialists` concurrent specialist sessions. A specialist's
+model fallback may spend more sessions than its one slot before the next batch
+recomputes the allowance. `STOP` is checked before each batch and completed
+consultations are saved as they finish, but sessions already running in a
+batch are not cancelled by `STOP`; they finish and count before no further
+batch starts.
 
 Before its first review, after a change of Paseo or of the models, and once a
 day, the desk tries to break out of a session with each model, one after
