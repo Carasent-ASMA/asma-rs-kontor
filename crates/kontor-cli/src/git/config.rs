@@ -17,6 +17,8 @@ use crate::jira::config::{read_project, tracker_settings};
 pub(crate) struct Settings {
     /// Workspace-root-relative repository list file.
     pub repository_catalog: String,
+    /// Optional workspace-root-relative repository aliases and domains file.
+    pub repository_scopes: Option<String>,
     /// Confirmed tracker project key from `project.key` when present.
     pub project_key: Option<String>,
     /// Display/scope alias derived from `project.resource_roots.modules` when set.
@@ -107,6 +109,17 @@ fn base_settings(project: &serde_yaml_ng::Mapping) -> Result<Settings, String> {
             .to_owned(),
     };
 
+    let repository_scopes = match project.get("repository_scopes") {
+        None | Some(Yaml::Null) => None,
+        Some(value) => Some(
+            value
+                .as_str()
+                .filter(|scopes| valid_relative_path(scopes))
+                .ok_or_else(|| "invalid project.repository_scopes".to_owned())?
+                .to_owned(),
+        ),
+    };
+
     let project_key = project
         .get("key")
         .and_then(Yaml::as_str)
@@ -173,6 +186,7 @@ fn base_settings(project: &serde_yaml_ng::Mapping) -> Result<Settings, String> {
 
     Ok(Settings {
         repository_catalog,
+        repository_scopes,
         project_key,
         root_alias,
         worktree_root: worktree_root.to_owned(),

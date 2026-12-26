@@ -26,7 +26,7 @@ use kontor_mcp::{ArgType, CallerTier, REGISTRY, ToolSpec};
 
 /// Command groups declared directly in the CLI beside the registry commands.
 pub(crate) const EXPLICIT_GROUPS: &[&str] = &[
-    "fleet", "git", "jira", "plan", "session", "worktree", "acp", "acpupr",
+    "fleet", "git", "jira", "plan", "session", "sync", "worktree", "acp", "acpupr",
 ];
 
 /// The only spellings `str::parse::<bool>` accepts.
@@ -130,6 +130,7 @@ fn explicit_command(name: &str) -> Command {
         "jira" => jira_group(),
         "plan" => crate::fleet::plan_group(),
         "session" => session_group(),
+        "sync" => sync_command(),
         "worktree" => worktree_group(),
         "acp" => acp_command(false),
         "acpupr" => acp_command(true),
@@ -624,6 +625,259 @@ fn acp_command(upr: bool) -> Command {
     command
 }
 
+fn workspace_config_dir_arg() -> Arg {
+    Arg::new("config_dir")
+        .long("config-dir")
+        .value_name("PATH")
+        .action(ArgAction::Set)
+        .help("Selected project config folder; overrides KONTOR_CONFIG_DIR")
+}
+
+fn workspace_project_root_arg() -> Arg {
+    Arg::new("project_root")
+        .long("project-root")
+        .value_name("PATH")
+        .action(ArgAction::Set)
+        .help("Workspace root; defaults to walking up to the repository catalog")
+}
+
+fn jobs_arg(default: &'static str, help: &'static str) -> Arg {
+    Arg::new("jobs")
+        .long("jobs")
+        .value_name("N")
+        .default_value(default)
+        .value_parser(clap::value_parser!(u64).range(1..))
+        .action(ArgAction::Set)
+        .help(help)
+}
+
+fn scoped_scope_arg(required: bool) -> Arg {
+    Arg::new("scope")
+        .value_name("SCOPE")
+        .required(required)
+        .action(ArgAction::Set)
+        .add(ArgValueCompleter::new(|current: &std::ffi::OsStr| {
+            crate::git::scope_completion(current)
+        }))
+        .help("Repository, module name, domain, alias or workspace root")
+}
+
+fn remote_arg() -> Arg {
+    Arg::new("remote")
+        .long("remote")
+        .value_name("REMOTE")
+        .default_value("origin")
+        .action(ArgAction::Set)
+        .add(ArgValueCompleter::new(|current: &std::ffi::OsStr| {
+            crate::git::remote_completion(current)
+        }))
+        .help("Git remote name")
+}
+
+fn pull_command() -> Command {
+    Command::new("pull")
+        .about("Pull selected repositories with fast-forward only.")
+        .arg(
+            Arg::new("with_dependents")
+                .long("with-dependents")
+                .action(ArgAction::SetTrue)
+                .help("Refused: name repositories with --repo instead"),
+        )
+        .arg(
+            Arg::new("target_only")
+                .long("target-only")
+                .action(ArgAction::SetTrue)
+                .help("Accepted compatibility flag; no dependents are expanded"),
+        )
+        .arg(jobs_arg("40", "Repositories to pull in parallel"))
+        .arg(
+            Arg::new("dry_run")
+                .long("dry-run")
+                .action(ArgAction::SetTrue)
+                .help("Show planned pull commands without executing"),
+        )
+        .arg(workspace_config_dir_arg())
+        .arg(workspace_project_root_arg())
+}
+
+fn prune_branches_command() -> Command {
+    Command::new("prune-branches")
+        .about("Delete local branches whose remote branch is gone.")
+        .arg(remote_arg())
+        .arg(
+            Arg::new("force")
+                .long("force")
+                .action(ArgAction::SetTrue)
+                .help("Force-delete local branches (uses git branch -D)"),
+        )
+        .arg(
+            Arg::new("dry_run")
+                .long("dry-run")
+                .action(ArgAction::SetTrue)
+                .help("Show branches that would be deleted without changing refs"),
+        )
+        .arg(workspace_config_dir_arg())
+        .arg(workspace_project_root_arg())
+}
+
+fn verify_pointers_command(name: &'static str) -> Command {
+    Command::new(name)
+        .about("Verify module checkouts against their catalog branch.")
+        .arg(remote_arg())
+        .arg(
+            Arg::new("branch")
+                .long("branch")
+                .value_name("BRANCH")
+                .action(ArgAction::Set)
+                .help("Branch to verify against (default: configured base branch)"),
+        )
+        .arg(
+            Arg::new("no_fetch")
+                .long("no-fetch")
+                .action(ArgAction::SetTrue)
+                .help("Skip fetching module remotes before verification"),
+        )
+        .arg(
+            Arg::new("fix")
+                .long("fix")
+                .action(ArgAction::SetTrue)
+                .help("Fast-forward eligible clean, on-branch checkouts"),
+        )
+        .arg(
+            Arg::new("strict")
+                .long("strict")
+                .action(ArgAction::SetTrue)
+                .help("Fail verification on a dirty checkout instead of skipping it"),
+        )
+        .arg(
+            Arg::new("registry_fallback")
+                .long("registry-fallback")
+                .action(ArgAction::SetTrue)
+                .help("Include registry-linked dependencies when package.json has no link: deps"),
+        )
+        .arg(jobs_arg("40", "Repositories to verify in parallel"))
+        .arg(
+            Arg::new("verbose_results")
+                .long("verbose-results")
+                .action(ArgAction::SetTrue)
+                .help("Show per-repo verification results during execution"),
+        )
+        .arg(workspace_config_dir_arg())
+        .arg(workspace_project_root_arg())
+}
+
+fn sync_check_command() -> Command {
+    Command::new("sync-check")
+        .about("Check ahead/behind sync state across selected repositories.")
+        .arg(remote_arg())
+        .arg(
+            Arg::new("branch")
+                .long("branch")
+                .value_name("BRANCH")
+                .action(ArgAction::Set)
+                .help("Remote branch to compare against (default: configured base branch)"),
+        )
+        .arg(
+            Arg::new("fetch")
+                .long("fetch")
+                .action(ArgAction::SetTrue)
+                .help("Fetch remote refs before checking ahead/behind (default)"),
+        )
+        .arg(
+            Arg::new("no_fetch")
+                .long("no-fetch")
+                .action(ArgAction::SetTrue)
+                .help("Do not fetch remote refs before checking ahead/behind"),
+        )
+        .arg(jobs_arg("40", "Repositories to check in parallel"))
+        .arg(
+            Arg::new("verbose")
+                .long("verbose")
+                .action(ArgAction::SetTrue)
+                .help("Show underlying Git commands and detailed errors"),
+        )
+        .arg(workspace_config_dir_arg())
+        .arg(workspace_project_root_arg())
+}
+
+fn git_init_command() -> Command {
+    Command::new("init")
+        .about("Sync catalog modules; compatibility alias of kontor sync.")
+        .arg(scoped_scope_arg(false))
+        .arg(
+            Arg::new("remote")
+                .long("remote")
+                .action(ArgAction::SetTrue)
+                .help("Legacy compatibility flag; sync behavior is unchanged"),
+        )
+        .arg(
+            Arg::new("recursive")
+                .long("recursive")
+                .action(ArgAction::SetTrue)
+                .help("Legacy compatibility flag; sync behavior is unchanged"),
+        )
+        .arg(
+            Arg::new("no_recursive")
+                .long("no-recursive")
+                .action(ArgAction::SetTrue)
+                .help("Legacy compatibility flag; catalog has no nested modules"),
+        )
+        .arg(jobs_arg("4", "Catalog modules to sync in parallel"))
+        .arg(
+            Arg::new("interactive")
+                .long("interactive")
+                .action(ArgAction::SetTrue)
+                .help("Legacy compatibility flag; sync behavior is unchanged"),
+        )
+        .arg(
+            Arg::new("no_interactive")
+                .long("no-interactive")
+                .action(ArgAction::SetTrue)
+                .help("Legacy compatibility flag; sync behavior is unchanged"),
+        )
+        .arg(
+            Arg::new("force_drop")
+                .long("force-drop")
+                .action(ArgAction::SetTrue)
+                .help("Discard local blockers in scoped modules before sync"),
+        )
+        .arg(
+            Arg::new("verbose")
+                .long("verbose")
+                .action(ArgAction::SetTrue)
+                .help("Legacy compatibility flag; sync behavior is unchanged"),
+        )
+        .arg(
+            Arg::new("dry_run")
+                .long("dry-run")
+                .action(ArgAction::SetTrue)
+                .help("Show planned catalog sync without executing"),
+        )
+        .arg(workspace_config_dir_arg())
+        .arg(workspace_project_root_arg())
+}
+
+fn sync_command() -> Command {
+    Command::new("sync")
+        .about("Clone missing workspace modules and fast-forward clean ones.")
+        .arg(scoped_scope_arg(false))
+        .arg(jobs_arg("4", "Modules to sync in parallel"))
+        .arg(
+            Arg::new("dry_run")
+                .long("dry-run")
+                .action(ArgAction::SetTrue)
+                .help("Show planned clone/fast-forward actions without running them"),
+        )
+        .arg(
+            Arg::new("force_drop")
+                .long("force-drop")
+                .action(ArgAction::SetTrue)
+                .help("Discard local blockers in scoped modules before sync"),
+        )
+        .arg(workspace_config_dir_arg())
+        .arg(workspace_project_root_arg())
+}
+
 /// The `git` group: local Git inspection with no route or credential.
 fn git_group() -> Command {
     Command::new("git")
@@ -637,7 +891,7 @@ fn git_group() -> Command {
                 .global(true)
                 .action(ArgAction::Set)
                 .add(ArgValueCompleter::new(|current: &std::ffi::OsStr| {
-                    crate::git::repo_completion(current)
+                    crate::git::scope_completion(current)
                 }))
                 .help("Target repository, path or workspace root alias"),
         )
@@ -1044,6 +1298,12 @@ fn git_group() -> Command {
                         .help("Workspace root; defaults to walking up to the repository catalog"),
                 ),
         )
+        .subcommand(git_init_command())
+        .subcommand(pull_command())
+        .subcommand(prune_branches_command())
+        .subcommand(verify_pointers_command("verify-pointers"))
+        .subcommand(verify_pointers_command("verify-pointer"))
+        .subcommand(sync_check_command())
 }
 
 /// The `worktree` group: child-repo worktrees below `.worktrees`.

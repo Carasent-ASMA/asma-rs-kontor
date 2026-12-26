@@ -596,6 +596,7 @@ fn publication_is_an_optional_explicit_project_policy_in_the_same_schema() {
             "consultation_layout",
             "repository_catalog",
             "commit_message",
+            "repository_scopes",
         ]
     );
     assert_eq!(
@@ -694,6 +695,13 @@ fn the_schema_file_and_both_examples_agree() {
     assert!(cli_rule.contains("jira-assign"));
     assert!(cli_rule.contains("plan"));
     assert!(cli_rule.contains("kontor plan"));
+    assert!(cli_rule.contains("sync"));
+    assert!(cli_rule.contains("git init"));
+    assert!(cli_rule.contains("git pull"));
+    assert!(cli_rule.contains("prune-branches"));
+    assert!(cli_rule.contains("verify-pointer"));
+    assert!(cli_rule.contains("git sync-check"));
+    assert!(cli_rule.contains("one setting"));
     assert!(cli_rule.contains("kontor"));
     assert!(cli_rule.contains("interactive shells"));
     assert!(cli_rule.contains("older daemon ignores"));
@@ -757,7 +765,7 @@ fn the_schema_file_and_both_examples_agree() {
             &paths["workspace_root_relative_paths"]["keys"],
             "workspace-root paths"
         ),
-        ["project.repository_catalog"]
+        ["project.repository_catalog", "project.repository_scopes"]
     );
     assert_eq!(
         schema_keys(
@@ -2727,6 +2735,17 @@ fn path_classes_are_distinct() {
             .join(project["repository_catalog"].as_str().unwrap())
             .exists(),
         "repository_catalog is not captured inside the config folder"
+    );
+    assert_eq!(
+        project["repository_scopes"].as_str(),
+        Some(".kontor/scopes.json"),
+        "the repository scopes file is workspace-root-relative"
+    );
+    assert!(
+        !root
+            .join(project["repository_scopes"].as_str().unwrap())
+            .exists(),
+        "repository_scopes is not captured inside the config folder"
     );
 
     // Host paths are absolute and validated as host state, not as config refs.

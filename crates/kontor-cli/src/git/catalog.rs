@@ -9,6 +9,7 @@ use serde_yaml_ng::Value as Yaml;
 pub(crate) struct RepoEntry {
     pub path: String,
     pub url: String,
+    pub branch: String,
 }
 
 impl RepoEntry {
@@ -31,6 +32,14 @@ impl std::fmt::Display for CatalogError {
 }
 
 pub(crate) fn load(workspace_root: &Path, catalog: &str) -> Result<Vec<RepoEntry>, CatalogError> {
+    load_with_default(workspace_root, catalog, None)
+}
+
+pub(crate) fn load_with_default(
+    workspace_root: &Path,
+    catalog: &str,
+    fallback_branch: Option<&str>,
+) -> Result<Vec<RepoEntry>, CatalogError> {
     let path = workspace_root.join(catalog);
     let display = path.display();
     let text = std::fs::read_to_string(&path)
@@ -40,17 +49,24 @@ pub(crate) fn load(workspace_root: &Path, catalog: &str) -> Result<Vec<RepoEntry
     if value.as_mapping().is_none() || value.get("version").and_then(Yaml::as_u64) != Some(1) {
         return Err(CatalogError(format!("{display}: expected version: 1")));
     }
+    let mut default_branch: Option<String> = None;
     if let Some(defaults) = value.get("defaults") {
         let defaults = defaults
             .as_mapping()
             .ok_or_else(|| CatalogError(format!("{display}: defaults must be a mapping")))?;
-        if let Some(branch) = defaults.get("branch")
-            && !valid_branch(branch)
-        {
-            return Err(CatalogError(format!(
-                "{display}: defaults.branch must be a valid Git branch name"
-            )));
+        if let Some(branch) = defaults.get("branch") {
+            if !valid_branch(branch) {
+                return Err(CatalogError(format!(
+                    "{display}: defaults.branch must be a valid Git branch name"
+                )));
+            }
+            default_branch = branch.as_str().map(str::to_owned);
         }
+    }
+    if default_branch.is_none() {
+        default_branch = fallback_branch
+            .filter(|branch| branch_name_ok(branch))
+            .map(str::to_owned);
     }
     let modules = value
         .get("modules")
@@ -80,6 +96,12 @@ pub(crate) fn load(workspace_root: &Path, catalog: &str) -> Result<Vec<RepoEntry
                 "{display}: module {index}.branch must be a valid Git branch name"
             )));
         }
+        let branch = mapping
+            .get("branch")
+            .and_then(Yaml::as_str)
+            .map(str::to_owned)
+            .or_else(|| default_branch.clone())
+            .unwrap_or_default();
         if !seen.insert(module_path.to_owned()) {
             return Err(CatalogError(format!(
                 "{display}: duplicate module path: {module_path}"
@@ -88,6 +110,7 @@ pub(crate) fn load(workspace_root: &Path, catalog: &str) -> Result<Vec<RepoEntry
         records.push(RepoEntry {
             path: module_path.to_owned(),
             url: module_url.to_owned(),
+            branch,
         });
     }
     Ok(records)
