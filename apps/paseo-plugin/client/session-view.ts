@@ -135,7 +135,8 @@ export function matchesStatus(
     case "running":
       return isSessionRunning(entry);
     case "waiting":
-      return isSessionWaiting(entry);
+      // The rows that read Waiting: a question or an error with unfinished work has its own filter.
+      return sessionState(entry) === "waiting";
     case "idle":
       return entry.status === "idle" && !isSessionWaiting(entry);
     case "background":

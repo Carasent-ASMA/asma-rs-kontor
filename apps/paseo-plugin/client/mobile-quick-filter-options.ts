@@ -13,7 +13,7 @@ export const QUICK_FILTER_MEANINGS: Record<StatusFilter, string> = {
   current: "Native-state visibility: running, waiting, starting, idle and input-waiting sessions. Provider history is not verified. All includes closed and error sessions; unknown availability stays visible.",
   all: "All sessions in the current search and scope.",
   running: "Sessions with a turn in progress. A chat that waits for background tasks or other chats is Waiting.",
-  waiting: "Sessions not running a turn that wait for background tasks or other chats to finish. Paseo's waiting count; an older host counts running background tasks instead.",
+  waiting: "Sessions that show Waiting: no turn is running, and background tasks or other chats are still unfinished. A question or an error is listed under its own state. Paseo's waiting count; an older host counts running background tasks instead.",
   idle: "Sessions currently idle, not waiting for background tasks or other chats.",
   error: "Sessions currently in error. Earlier errors are separate.",
   needs_input: "Sessions waiting for input or permission.",

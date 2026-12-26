@@ -25,7 +25,8 @@ export function backgroundUnavailable(state: Pick<DirectoryState, "source" | "en
 /** Why Waiting cannot show a count or an empty list as zero, or null when it can: the waiting count is live direct data, or an older host's running background tasks stand in for it. */
 export function waitingUnavailable(state: Pick<DirectoryState, "source" | "entries">): string | null {
   if (state.source !== undefined && state.source !== "direct") return "waiting is reported only by the live direct read, not the shared catalog";
-  if (state.entries.every((entry) => entry.waitingOn === undefined && entry.backgroundWork === undefined)) return "no session in this read carries a waiting count, so this host may not report it";
+  // No rows is not a silent host: an unread list shows "reading", and a complete empty one is a true zero.
+  if (state.entries.length > 0 && state.entries.every((entry) => entry.waitingOn === undefined && entry.backgroundWork === undefined)) return "no session in this read carries a waiting count, so this host may not report it";
   return null;
 }
 

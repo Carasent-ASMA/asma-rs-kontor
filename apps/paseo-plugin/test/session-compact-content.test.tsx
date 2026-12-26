@@ -41,6 +41,8 @@ describe("compact session row content", () => {
     expect(sessionRowDetails(value)).toContainEqual({ label: "Archive membership", value: "Not archived" });
     expect(sessionRowDetails(value)).toContainEqual({ label: "Background work", value: "Not reported" });
     expect(sessionRowDetails({ ...value, backgroundWork: { count: 2, runningCount: 1 } })).toContainEqual({ label: "Background work", value: "2 reported, 1 running" });
+    expect(sessionRowDetails(value)).toContainEqual({ label: "State", value: "Idle" });
+    expect(sessionRowDetails({ ...value, waitingOn: 1 })).toContainEqual({ label: "State", value: "Waiting" });
     expect(sessionRowDetails({ ...value, archivedAt: "2026-10-25T10:00:00Z" })).toContainEqual({ label: "Archive membership", value: "Archived · 2026-10-25T10:00:00Z" });
   });
 });

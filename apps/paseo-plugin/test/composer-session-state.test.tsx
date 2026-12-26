@@ -36,6 +36,7 @@ describe("composer exact-session state presentation", () => {
     { patch: { status: "error" }, state: "failed" },
     { patch: { status: "running", requiresAttention: true, attentionReason: "finished" }, state: "running" },
     { patch: { requiresAttention: true, attentionReason: "finished" }, state: "attention" },
+    { patch: { waitingOn: 1, requiresAttention: true, attentionReason: "finished" }, state: "waiting" },
     { patch: {}, state: "idle" },
     { patch: { status: "initializing" }, state: "initializing" },
     { patch: { status: "closed" }, state: "closed" },

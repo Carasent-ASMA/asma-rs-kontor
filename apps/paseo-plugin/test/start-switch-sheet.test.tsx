@@ -795,11 +795,11 @@ describe("Start or switch sheet", () => {
     expect(s.props.directory.entries[0]!.archivedAt).toBeNull();
   });
 
-  const STATES = ["recent", "activity", "running", "needs_input", "error", "all", "idle", "attention", "favorites"];
+  const STATES = ["recent", "activity", "running", "waiting", "needs_input", "error", "all", "idle", "attention", "favorites"];
   const tiles = (s: ReturnType<typeof sheet>) => within(s.tree, "kontor-switch-states").filter((node) => String(node.props.testID).startsWith("kontor-switch-state-"));
   const ids = (s: ReturnType<typeof sheet>) => tiles(s).map((node) => String(node.props.testID).slice("kontor-switch-state-".length));
 
-  it.each([[296, 4], [366, 6], [524, 9], [600, 9]] as const)("fits whole 40pt state tiles in a %ipx row, with More and Kontor pinned after them", (width, shown) => {
+  it.each([[296, 4], [366, 6], [524, 10], [600, 10]] as const)("fits whole 40pt state tiles in a %ipx row, with More and Kontor pinned after them", (width, shown) => {
     const s = sheet();
     measure(s, width);
     const strip = stateRow(s.tree), [states, more, kontor] = strip.props.children as Element[];
@@ -820,7 +820,7 @@ describe("Start or switch sheet", () => {
     const s = sheet();
     measure(s, 600);
     expect(tiles(s).map((node) => [String(node.props.label).split(",")[0], node.props.icon, node.props.selected])).toEqual([
-      ["Last visited", "Clock", true], ["Last activity", "Activity", false], ["Running", "Play", false], ["Questions", "MessageCircleQuestion", false], ["Errors", "CircleAlert", false],
+      ["Last visited", "Clock", true], ["Last activity", "Activity", false], ["Running", "Play", false], ["Waiting", "CircleDashed", false], ["Questions", "MessageCircleQuestion", false], ["Errors", "CircleAlert", false],
       ["All", "LayoutGrid", false], ["Idle", "Pause", false], ["Attention", "Bell", false], ["Favorites", "Star", false]]);
   });
 
@@ -886,7 +886,7 @@ describe("Start or switch sheet", () => {
     const style = (stateRow(s.tree).props.children as Element[])[0]!.props.style as { width?: number; minWidth: number };
     return Math.max(style.width ?? tiles(s).length * 44 - 4, style.minWidth) + 2 * 44;
   };
-  it.each(["recent", "activity", "running", "needs_input"])("ASMA-8851-D3: a %s pick from Filter's popover closes it, takes focus to that state and leaves the width and tiles as they were", async (state) => {
+  it.each(["recent", "activity", "running", "waiting"])("ASMA-8851-D3: a %s pick from Filter's popover closes it, takes focus to that state and leaves the width and tiles as they were", async (state) => {
     const s = sheet();
     measure(s, intrinsic(s));
     expect([intrinsic(s), ids(s)]).toEqual([260, STATES.slice(0, 4)]);
@@ -912,7 +912,7 @@ describe("Start or switch sheet", () => {
     expect(byTestId(s.tree, "kontor-switch-more")?.props).toMatchObject({ label: "Filter: Current", icon: "ListFilter", caption: "Filter" });
     expect(byTestId(s.tree, "kontor-switch-more")!.props).not.toHaveProperty("selected");
     expect(byTestId(s.tree, "kontor-switch-view-name")?.props.children).toBe("Current");
-    expect(ids(s)).toEqual(["recent", "activity", "running", "needs_input"]);
+    expect(ids(s)).toEqual(["recent", "activity", "running", "waiting"]);
     expect(tiles(s).some((node) => node.props.selected)).toBe(false);
     // ASMA-8851-D3: a state without a tile takes focus back to Filter once the popover closes.
     const node = {};
@@ -962,6 +962,21 @@ describe("Start or switch sheet", () => {
     // One reported zero shows the host reports summaries, so the empty list is a fact.
     const reported = pick([...RUNNING, sessionEntry("bg-none", { backgroundWork: { count: 0 } })]);
     expect(byTestId(reported.tree, "kontor-switch-empty")?.props.children).toBe("No Background tasks sessions on this host.");
+    expect(byTestId(reported.tree, "kontor-switch-count")?.props.children).toBe("0 of 0");
+  });
+
+  it("never shows Waiting as an empty zero on a read that cannot know what a session waits for", () => {
+    const pick = (entries: DirectoryEntry[]) => {
+      const s = sheet({ directory: complete(entries) });
+      choose(s, "kontor-switch-state-waiting");
+      return s;
+    };
+    const silent = pick(RUNNING);
+    expect(byTestId(silent.tree, "kontor-switch-state-waiting")?.props.count).toMatchObject({ text: "—" });
+    expect(byTestId(silent.tree, "kontor-switch-empty")?.props.children).toBe("No Waiting shown: no session in this read carries a waiting count, so this host may not report it.");
+    expect(byTestId(silent.tree, "kontor-switch-count")?.props.children).toBe("0 shown · total unavailable");
+    const reported = pick([...RUNNING, sessionEntry("none-waiting", { waitingOn: 0 })]);
+    expect(byTestId(reported.tree, "kontor-switch-empty")?.props.children).toBe("No Waiting sessions on this host.");
     expect(byTestId(reported.tree, "kontor-switch-count")?.props.children).toBe("0 of 0");
   });
 
@@ -1038,7 +1053,7 @@ describe("Start or switch sheet", () => {
     expect(byTestId(s.tree, "kontor-switch-more")?.props).toMatchObject({ label: "Filter", caption: "Filter", icon: "ListFilter" });
     choose(s, "kontor-switch-more");
     expect(byTestId(s.tree, "kontor-switch-more")?.props.expanded).toBe(true);
-    expect(within(s.tree, "kontor-switch-more-panel").filter((node) => node.props.onPress).map((node) => node.props.label)).toEqual(["Last visited", "Last activity", "Running", "Questions",
+    expect(within(s.tree, "kontor-switch-more-panel").filter((node) => node.props.onPress).map((node) => node.props.label)).toEqual(["Last visited", "Last activity", "Running", "Waiting", "Questions",
       "Errors", "All", "Idle", "Attention", "Favorites", "Current", "Background tasks", "Starting", "Closed", "Earlier errors", "Provider blocked (observed)", "Open in Sessions", "Archived sessions"]);
     expect(within(s.tree, "kontor-switch-more-panel").filter((node) => node.props.role === "group").map((node) => node.props.accessibilityLabel)).toEqual(["All states", "More states"]);
     expect(byTestId(s.tree, "kontor-switch-more-recent")?.props).toMatchObject({ selected: true, icon: "Clock" });

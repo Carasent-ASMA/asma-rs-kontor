@@ -1058,14 +1058,17 @@ reconcile any late workspace with the operator before trying another start.
   chats" or "Waiting for 1 background task and 2 other chats". Running keeps
   the reported task total ("2 background tasks"); a heartbeat between runs
   stays Idle and says "1 background task · none running". **Waiting** is a state
-  shortcut directly after **Running**; **More → Background tasks** still lists
-  every session with reported work, including ones that show Needs input or
-  Error. **Idle** does not list waiting chats, while **Attention** still
-  includes a finished unread chat that waits. Waiting and background counts are
-  live runtime state from the direct directory only. On a shared-catalog read,
-  or a read in which no session carries a waiting or background-work count, the
-  state count, the matching count and an empty list say unavailable rather than
-  zero, in Sessions and in the switcher. Each counter is read as strictly as
+  shortcut directly after **Running**. It and its count hold the rows that show
+  Waiting: a chat with unfinished work that shows Needs input or Error is listed
+  under that state instead. **More → Background tasks** still lists every
+  session with reported work, whatever state it shows. **Idle** lists no chat
+  with unfinished work, also not one that shows Needs input, while **Attention**
+  still includes a finished unread chat that waits. Waiting and background
+  counts are live runtime state from the direct directory only. On a
+  shared-catalog read,
+  or a read whose sessions carry neither a waiting nor a background-work count,
+  the state count, the matching count and an empty list say unavailable rather
+  than zero, in Sessions and in the switcher. Each counter is read as strictly as
   Paseo validates it: a malformed one, or one the host stops reporting, shows
   as not reported and is never carried forward. Switching models or taking over
   stays blocked while a background task runs. The manifest requires Paseo

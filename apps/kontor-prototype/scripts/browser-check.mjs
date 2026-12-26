@@ -58,7 +58,7 @@ async function pickState(page, state) {
   await page.getByTestId("kontor-switch-more").click();
   await page.getByTestId(`kontor-switch-more-${state}`).click();
 }
-const NINE = ["recent", "activity", "running", "needs_input", "error", "all", "idle", "attention", "favorites"];
+const TEN = ["recent", "activity", "running", "waiting", "needs_input", "error", "all", "idle", "attention", "favorites"];
 /** A state row as drawn: its tiles, which are pressed, its last two controls, and whether any control is clipped, wrapped or scrolled. */
 async function stateRow(page, id, prefix, label, pinned) {
   const row = await page.getByTestId(id).evaluate((node, prefix) => {
@@ -69,8 +69,8 @@ async function stateRow(page, id, prefix, label, pinned) {
       whole: rects.every(rect => rect.left >= box.left - 0.5 && rect.right <= box.right + 0.5 && rect.width >= 43.5), oneLine: rects.every(rect => Math.abs(rect.top - rects[0].top) < 1),
       scrolls: [node, ...node.querySelectorAll("div")].some(element => element.scrollWidth > element.clientWidth + 1 && element.contains(buttons[0])) };
   }, prefix);
-  // Tiles of 44 with gaps of 4, less the two pinned controls, from one to nine.
-  const slots = Math.max(1, Math.min(9, Math.floor((row.width + 4) / 48) - 2));
+  // Tiles of 44 with gaps of 4, less the two pinned controls, from one to ten.
+  const slots = Math.max(1, Math.min(10, Math.floor((row.width + 4) / 48) - 2));
   assert.equal(row.tiles.length, slots, `${label}: ${row.tiles.length} whole tiles in ${row.width}, expected ${slots}`);
   assert(row.whole && row.oneLine && !row.scrolls, `${label}: a control is clipped, wrapped or scrolled`);
   assert.deepEqual(row.last, pinned, `${label}: More and the trailing control are pinned last`);
@@ -651,15 +651,15 @@ try {
   }
   for (const width of [320, 390, 1440]) for (const theme of ["light", "dark"]) {
     // One shared state toolbar in Start or switch and in Sessions: whole tiles from the row's measured width, More and the trailing
-    // control pinned; More reaches all nine; a chosen state stays visible through a resize; Sessions gets the state and the search.
+    // control pinned; More reaches all ten; a chosen state stays visible through a resize; Sessions gets the state and the search.
     const { context, page } = await open(width, theme, "unified-switcher");
     const label = `${width}-${theme}`;
     const first = await stateRow(page, "kontor-switch-states", "kontor-switch-state-", `${label} switcher`, SWITCH_PINNED);
-    assert.deepEqual(first.tiles, NINE.slice(0, first.tiles.length), `${label}: the agreed order`);
+    assert.deepEqual(first.tiles, TEN.slice(0, first.tiles.length), `${label}: the agreed order`);
     await page.screenshot({ path: join(values.output, `${label}-toolbar-switcher.png`) });
     await page.getByTestId("kontor-switch-more").click();
     const panel = page.getByTestId("kontor-switch-more-panel");
-    assert.deepEqual(await panel.getByRole("group", { name: "All states", exact: true }).evaluate(group => [...group.querySelectorAll('[role="button"]')].map(node => node.dataset.testid.slice(19))), NINE, `${label}: More lists all nine`);
+    assert.deepEqual(await panel.getByRole("group", { name: "All states", exact: true }).evaluate(group => [...group.querySelectorAll('[role="button"]')].map(node => node.dataset.testid.slice(19))), TEN, `${label}: More lists all ten`);
     await page.screenshot({ path: join(values.output, `${label}-toolbar-more.png`) });
     await page.getByTestId("kontor-switch-more-favorites").click();
     await panel.waitFor({ state: "detached" });
@@ -685,7 +685,7 @@ try {
       assert.deepEqual([sessions.tiles.length, sessions.pressed], [first.tiles.length, ["favorites"]], `${label}: Sessions draws as many tiles and gets the state`);
       await page.screenshot({ path: join(values.output, `${label}-toolbar-sessions.png`) });
     } else assert.equal(await page.getByTestId("sessions-filter-favorites").getAttribute("aria-pressed"), "true", `${label}: Sessions gets the state`);
-    results.push({ width, theme, stateToolbar: `${first.tiles.length} whole tiles in ${Math.round(first.width)}; More lists nine; Favorites promoted and kept through resize; Sessions gets state and search` });
+    results.push({ width, theme, stateToolbar: `${first.tiles.length} whole tiles in ${Math.round(first.width)}; More lists ten; Favorites promoted and kept through resize; Sessions gets state and search` });
     await context.close();
   }
   for (const [width, theme] of [[320, "light"], [320, "dark"], [390, "light"], [390, "dark"], [1440, "light"]]) {

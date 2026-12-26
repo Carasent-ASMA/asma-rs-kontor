@@ -259,6 +259,17 @@ describe("state ratios and applied-filter readback", () => {
     expect(empty).toContain("No Background tasks shown: no session in this read carries a background-work summary, so this host may not report it.");
   });
 
+  it("reads Waiting back as unavailable, not 0, when no row carries a waiting count", () => {
+    fake.state = ready();
+    patchSessionView("host-a", { status: "waiting", work: "all" });
+    mount({ projectId: "prj_1" });
+    expect(counts().waiting!.text).toBe("—");
+    expect(summary()!.props.accessibilityLabel).toContain("Matching sessions unavailable: no session in this read carries a waiting count");
+    const empty = walk(all().find((element) => element.props.ListEmptyComponent)!.props.ListEmptyComponent)
+      .filter((element) => element.type === "Text").map((element) => String(element.props.children));
+    expect(empty).toContain("No Waiting shown: no session in this read carries a waiting count, so this host may not report it.");
+  });
+
   it("combines search, person, association, task, desk and epic with one membership/route universe", () => {
     const labels = { workstream: "alpha", epic: "DEMO-1", "asma.task": "DEMO-2" };
     fake.state = ready({ entries: [sessionEntry("match", { title: "Review topic", status: "running", labels }),

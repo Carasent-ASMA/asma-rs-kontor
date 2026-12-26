@@ -133,15 +133,15 @@ describe("stateSinceLine", () => {
       .toEqual({ label: "Running since", value: "Not recorded: Paseo reported no start for this turn, as after a Paseo restart" });
   });
 
-  it("names background work only when it alone keeps a session Running", () => {
+  it("claims no start time for waiting, whatever a running turn beside background work reports", () => {
     const work = { backgroundWork: { count: 2, runningCount: 1 } };
     expect(stateSinceLine(entry("bg", { status: "idle", ...work }), OSLO))
-      .toEqual({ label: "Running since", value: "Not recorded: Paseo keeps no session-level start for background work" });
+      .toEqual({ label: "Waiting since", value: "Not recorded: Paseo keeps no time for a session starting to wait" });
     // A native turn without a start keeps its own reason; its turn start still wins when reported.
     expect(stateSinceLine(entry("turn", { status: "running", activeTurnStartedAt: null, ...work }), OSLO))
       .toEqual({ label: "Running since", value: "Not recorded: Paseo reported no start for this turn, as after a Paseo restart" });
     expect(stateSinceLine(entry("turn-started", { status: "running", activeTurnStartedAt: ago(12 * MINUTE), ...work }), OSLO).value).toMatch(/^At least /);
-    // A waiting heartbeat is not running work: the session keeps its native state.
+    // A sleeping heartbeat is nothing to wait for: the session keeps its native state.
     expect(stateSinceLine(entry("heartbeat", { status: "idle", backgroundWork: { count: 1, runningCount: 0 } }), OSLO).label).toBe("Idle since");
   });
 
