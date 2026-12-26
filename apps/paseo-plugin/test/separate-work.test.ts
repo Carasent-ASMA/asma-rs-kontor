@@ -32,6 +32,7 @@ async function flush() {
   for (let i = 0; i < 120; i++) {
     for (let j = 0; j < 8; j++) await Promise.resolve();
     await readFile(SELF);
+    await new Promise<void>((resolve) => setImmediate(resolve));
   }
 }
 
