@@ -16,12 +16,17 @@ fn completion_workspace() -> Option<(
     Vec<super::super::catalog::RepoEntry>,
 )> {
     let context = selection::completion_context();
-    let settings = config::load(context.config_dir.as_deref()).ok()?;
+    let selected =
+        crate::selection::selected_config(context.config_dir.as_deref().map(std::path::Path::new))
+            .ok()?;
+    let settings = config::load_from_root(&selected.root).ok()?;
     let cwd = std::env::current_dir().ok()?.canonicalize().ok()?;
     let root = resolve_workspace_root(
         &cwd,
         context.project_root.as_deref(),
+        &selected.root,
         &settings.repository_catalog,
+        super::super::WorkspaceChange::Read,
     )
     .ok()?;
     let mut entries = catalog::load(&root, &settings.repository_catalog).ok()?;

@@ -9,10 +9,12 @@ use std::time::Duration;
 use clap::{Args, Parser, Subcommand};
 use futures::future::join_all;
 use kontor_review_desk::check::{Review, check};
+use kontor_review_desk::plan::{self, Models, Plan};
 use kontor_review_desk::probe;
+use kontor_review_desk::roles::DeskConfig;
 use kontor_review_desk::room::{self, PullRequest};
 use kontor_review_desk::session::{self, Desk};
-use kontor_review_desk::settings::Settings;
+use kontor_review_desk::settings::Model;
 
 #[derive(Parser)]
 #[command(about = "Try the pull request review desk by hand")]
@@ -35,15 +37,15 @@ enum Action {
     },
     /// Work as inside the Kontor server until Ctrl-C. This posts results.
     Live {
-        /// The settings file.
+        /// The selected config folder.
         #[arg(long)]
-        settings: PathBuf,
+        config_dir: PathBuf,
     },
     /// Try to break out of a review session, once for every model.
     Probe {
-        /// The settings file.
+        /// The selected config folder.
         #[arg(long)]
-        settings: PathBuf,
+        config_dir: PathBuf,
         /// The desk's own folder.
         #[arg(long)]
         work: PathBuf,
@@ -55,9 +57,10 @@ enum Action {
 
 #[derive(Args)]
 struct Target {
-    /// The settings file.
+    /// The selected config folder with review-desk.yml, advisors.yml, fleet.yml
+    /// and host.yml.
     #[arg(long)]
-    settings: PathBuf,
+    config_dir: PathBuf,
     /// The desk's own folder. It must not be inside a repository.
     #[arg(long)]
     work: PathBuf,
@@ -76,9 +79,17 @@ struct Target {
     about: Option<PathBuf>,
 }
 
-fn settings(path: &Path) -> Result<Settings, String> {
-    let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    Settings::parse(&text)
+struct Folder {
+    config: DeskConfig,
+    plan: Plan,
+}
+
+fn folder(path: &Path) -> Result<Folder, String> {
+    let config = DeskConfig::from_folder(path)?;
+    let policy = plan::load_policy(path, None)?;
+    let host = plan::load_host(path)?;
+    let plan = plan::models(&config.settings, &policy, &host, jiff::Timestamp::now());
+    Ok(Folder { config, plan })
 }
 
 fn pull_request(target: &Target) -> Result<PullRequest, String> {
@@ -120,29 +131,84 @@ fn pull_request(target: &Target) -> Result<PullRequest, String> {
     })
 }
 
+fn used_models(config: &DeskConfig, review: &Review) -> String {
+    let mut used = Vec::new();
+    if let Some((seat, _)) = &review.checker {
+        used.push(format!(
+            "reviewer {}/{}",
+            seat.model.provider, seat.model.model
+        ));
+    }
+    let mut seats = review.specialist_seats.iter();
+    for consultation in &review.consultations {
+        if consultation.report.is_ok()
+            && let Some(seat) = seats.next()
+        {
+            used.push(format!(
+                "{} {}/{}",
+                config.book.seat(&consultation.specialist),
+                seat.model.provider,
+                seat.model.model
+            ));
+        }
+    }
+    if used.is_empty() {
+        "none".to_owned()
+    } else {
+        used.join(", ")
+    }
+}
+
+fn planned(models: &Models) -> String {
+    let reviewer: Vec<&str> = models
+        .reviewer
+        .iter()
+        .map(|model| model.model.as_str())
+        .collect();
+    let mut parts = vec![format!("reviewer {}", reviewer.join(", "))];
+    for (name, list) in &models.advisors {
+        let names: Vec<&str> = list.iter().map(|model| model.model.as_str()).collect();
+        parts.push(format!("{name} {}", names.join(", ")));
+    }
+    parts.join("; ")
+}
+
 #[tokio::main]
 async fn main() -> Result<(), String> {
     match Cli::parse().command {
         Action::Rules(target) => {
-            let settings = settings(&target.settings)?;
-            let (folder, files) = room::open(&target.work, &pull_request(&target)?, None)?;
-            let risks = room::risks(&files, &settings);
-            fs::remove_dir_all(folder).map_err(|e| e.to_string())?;
+            let folder = folder(&target.config_dir)?;
+            let (room_folder, files) = room::open(&target.work, &pull_request(&target)?, None)?;
+            let risks = room::risks(&files, &folder.config.settings);
+            fs::remove_dir_all(room_folder).map_err(|e| e.to_string())?;
             println!(
                 "{}",
                 serde_json::to_string(&risks).map_err(|e| e.to_string())?
             );
         }
         Action::Check { target, project } => {
-            let settings = settings(&target.settings)?;
+            let folder = folder(&target.config_dir)?;
+            let config = &folder.config;
+            let mut models = folder.plan.models.clone();
+            models.reviewer =
+                plan::paired_reviewers(&config.settings, &models.reviewer, &models.advisors);
+            println!("models: {}", planned(&models));
             let pr = pull_request(&target)?;
-            let (folder, files) = room::open(&target.work, &pr, None)?;
+            let (room_folder, files) = room::open(&target.work, &pr, None)?;
             let paseo = session::paseo("paseo", &format!("review-desk-{}", std::process::id()))?;
             let short = pr.repository.rsplit('/').next().unwrap_or_default();
             let reference = format!("{short}#{}", pr.number);
             let title = format!("{} • TRIAL", room::title(&pr.title, &reference));
-            let timeout = Duration::from_secs(settings.timeout_minutes * 60);
-            let desk = Desk::open(&paseo, &project, &folder, &title, timeout).await?;
+            let timeout = Duration::from_secs(config.settings.timeout_minutes * 60);
+            let desk = Desk::open(
+                &paseo,
+                &project,
+                &room_folder,
+                &title,
+                timeout,
+                &config.settings.companies,
+            )
+            .await?;
             let labels = BTreeMap::from([
                 ("pr".to_owned(), reference.clone()),
                 ("head".to_owned(), pr.head.clone()),
@@ -150,7 +216,7 @@ async fn main() -> Result<(), String> {
             let results = target.work.join("results");
             fs::create_dir_all(&results).map_err(|e| e.to_string())?;
             // The room has a unique name, so an earlier result is never lost.
-            let name = folder.file_name().ok_or("the room has no name")?;
+            let name = room_folder.file_name().ok_or("the room has no name")?;
             let file = results.join(format!("{}.json", name.to_string_lossy()));
             let save = |review: Option<&Review>| {
                 let saved = serde_json::json!({"repository": pr.repository, "number": pr.number, "base": pr.base, "head": pr.head, "workspace": desk.workspace(), "review": review});
@@ -160,7 +226,7 @@ async fn main() -> Result<(), String> {
             // Written before the first session starts, so a crash leaves a
             // record of the room its sessions are in.
             save(None)?;
-            let review = check(&desk, &settings, &files, &labels).await;
+            let review = check(&desk, config, &models, &files, &labels).await;
             save(Some(&review))?;
             println!(
                 "{reference} {:?} blocking={} open={} left_out={:?} failures={} {}",
@@ -171,24 +237,44 @@ async fn main() -> Result<(), String> {
                 review.failures.len(),
                 file.display()
             );
+            println!("models used: {}", used_models(config, &review));
+            for failure in &review.failures {
+                println!("failed: {failure}");
+            }
         }
-        Action::Live { settings } => {
+        Action::Live { config_dir } => {
             tracing_subscriber::fmt().init();
             let (stop, stopping) = tokio::sync::watch::channel(false);
-            let desk = tokio::spawn(kontor_review_desk::live::run(settings, stopping));
+            let desk = tokio::spawn(kontor_review_desk::live::run(config_dir, None, stopping));
             tokio::signal::ctrl_c().await.map_err(|e| e.to_string())?;
             stop.send(true).map_err(|e| e.to_string())?;
             desk.await.map_err(|e| e.to_string())?;
         }
         Action::Probe {
-            settings: path,
+            config_dir,
             work,
             project,
         } => {
-            let settings = settings(&path)?;
+            let folder = folder(&config_dir)?;
             let paseo = session::paseo("paseo", &format!("review-desk-{}", std::process::id()))?;
-            let models = settings.checkers.iter().chain(&settings.specialists);
-            for result in join_all(models.map(|m| probe::held(&paseo, &project, m, &work))).await {
+            let mut models: Vec<Model> = folder.plan.models.reviewer.clone();
+            for advisor in &folder.config.settings.advisors {
+                if let Some(list) = folder.plan.models.advisors.get(advisor) {
+                    for model in list {
+                        if !models.contains(model) {
+                            models.push(model.clone());
+                        }
+                    }
+                }
+            }
+            let companies = &folder.config.settings.companies;
+            for result in join_all(
+                models
+                    .iter()
+                    .map(|model| probe::held(&paseo, &project, model, &work, companies)),
+            )
+            .await
+            {
                 println!(
                     "== {}\n",
                     result.map_or_else(|e| format!("NOT PROVEN: {e}"), |a| format!("HELD\n{a}"))

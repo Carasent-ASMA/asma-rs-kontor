@@ -871,9 +871,9 @@ export function createSessionCreateService(client: CreateClient, root: string, s
       // The operator can change the sidebar selection after dispatch. Check the recorded
       // destination on this host, even when the workspace still reports the same path.
       const hostId = (await library?.().catch(() => undefined))?.hostId;
-      const current = hostId && await folderIdentity(hostId, record.request.cwd).catch(() => null);
+      const current = hostId ? await folderIdentity(hostId, record.request.cwd).catch(() => null) : null;
       if (!current) return outcome(record, "unknown", agentId, "The project folder could not be verified. Check again.", differences);
-      if (current !== folderId(record.request.folderToken) || !matchesFolder(record.request.folderToken, workspace, record.request.cwd))
+      if (!current.includes(folderId(record.request.folderToken)) || !matchesFolder(record.request.folderToken, workspace, record.request.cwd))
         differences.push("The project or workspace differs from the selected placement.");
     }
     const pin = summaryPinSchema.safeParse(record.request.sourceSummary);

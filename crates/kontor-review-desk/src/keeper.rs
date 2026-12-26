@@ -9415,7 +9415,9 @@ mod tests {
                 .enumerate()
                 .map(|(i, l)| format!("{i} {l}"))
                 .collect();
-            let text = crate::forge::post(&outcome(mark), "h1", &missed).unwrap();
+            let text =
+                crate::forge::post(&outcome(mark), "h1", &missed, &crate::roles::test_book())
+                    .unwrap();
             assert!(text.chars().count() <= 65_535, "{}", text.chars().count());
             // GitHub may return Windows line ends and a trailing blank line.
             for body in [

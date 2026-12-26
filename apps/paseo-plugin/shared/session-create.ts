@@ -1,5 +1,5 @@
 import { ISSUE_KEY } from "./tracker-key";
-import { defineRpc } from "@getpaseo/plugin";
+import { defineRpc, defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
 import { summaryPinSchema } from "./session-navigator";
 
@@ -400,14 +400,35 @@ export const readCreateFeatures = defineRpc({ name: "sessions.create-features", 
 export const checkCreate = defineRpc({ name: "sessions.create-check", input: z.object({ requestId: z.string().uuid() }).strict(), output: createOutcomeSchema });
 
 export const topicOffer = z.object({
-  id: z.string().uuid(), topic: z.string().min(3).max(96), handoff: z.string().trim().min(5).max(1200),
+  id: z.string().uuid(), topic: z.string().min(3).max(96), handoff: z.string().trim().min(5).max(6000),
+  /** The confirmed Jira key the new lead gets after it is created. */
+  key: z.string().regex(JIRA_KEY_PATTERN).optional(),
+  /** When a timer opens the lead by itself; null when only a click opens it. */
+  dueAt: z.iso.datetime().nullable().optional(),
 }).strict();
+export const topicOfferSettingsSchema = z.object({
+  /** Minutes before a separate-work card opens a new lead by itself; 0 means only by click. */
+  waitMinutes: z.number().int().min(0).max(24 * 60).default(10),
+}).strict();
+export type TopicOfferSettings = z.infer<typeof topicOfferSettingsSchema>;
+export const topicOfferSettings = defineSettings({ id: "topic-offer", scope: "host", version: 1, schema: topicOfferSettingsSchema });
 export const topicKind = "kontor-new-topic";
 export const topicChoice = defineRpc({
   name: "sessions.topic-choice",
   input: z.object({
-    agentId: id, offer: topicOffer, action: z.enum(["read", "stay", "start", "check"]),
-    selection: createRequestSchema.pick({ projectId: true, provider: true, model: true, effort: true, modeId: true, featureValues: true }).optional(),
+    agentId: id, offer: topicOffer, action: z.enum(["read", "stay", "start", "check", "bringback"]),
   }).strict(),
-  output: z.object({ state: z.enum(["offered", "stayed", "started"]), outcome: createOutcomeSchema.optional() }),
+  output: z.object({
+    state: z.enum(["offered", "stayed", "started", "sent", "ambiguous", "refused"]),
+    trigger: z.enum(["click", "auto"]).optional(),
+    outcome: createOutcomeSchema.optional(),
+    message: z.string().optional(),
+    dueAt: z.iso.datetime().nullable().optional(),
+    title: z.string().optional(),
+    keyFailed: z.boolean().optional(),
+    keyMessage: z.string().optional(),
+    broughtBack: z.boolean().optional(),
+    names: z.array(z.string()).optional(),
+    retryAt: z.iso.datetime().optional(),
+  }),
 });

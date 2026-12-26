@@ -19,7 +19,7 @@ use std::process::{Command, Stdio};
 
 use serde::Serialize;
 
-use crate::settings::{Settings, Specialist};
+use crate::settings::Settings;
 
 /// A room larger than this is refused before anything is unpacked. A few small
 /// Git objects can unpack to millions of files.
@@ -70,7 +70,7 @@ pub struct ChangedFile {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Risk {
     /// Who must look.
-    pub specialist: Specialist,
+    pub advisor: String,
     /// The rule's own reason.
     pub reason: String,
     /// The first file it fired on.
@@ -448,7 +448,7 @@ pub fn risks(files: &[ChangedFile], settings: &Settings) -> Vec<Risk> {
         });
         if let Some(file) = hit {
             found.push(Risk {
-                specialist: rule.specialist,
+                advisor: rule.advisor.clone(),
                 reason: rule.reason.clone(),
                 file: file.path.clone(),
             });
@@ -461,17 +461,7 @@ pub fn risks(files: &[ChangedFile], settings: &Settings) -> Vec<Risk> {
 mod tests {
     use super::*;
 
-    const SETTINGS: &str = r"
-checkers: [{company: a, provider: p, model: m}]
-specialists: []
-max_specialists: 2
-timeout_minutes: 1
-rules_skip: '\.md$|(^|/)tests?/'
-no_text: '\.png$'
-rules:
-  - {specialist: security, reason: permissions, code: '(?i)\bpermissions?\b'}
-  - {specialist: database, reason: stored data, path: '(^|/)migrations/'}
-";
+    use crate::test_support::SETTINGS;
 
     fn file(path: &str, line: &str) -> ChangedFile {
         ChangedFile {
@@ -484,19 +474,19 @@ rules:
     #[test]
     fn rules_fire_on_paths_and_changed_code_but_not_on_skipped_files() {
         let settings = Settings::parse(SETTINGS).unwrap();
-        let who = |files: &[ChangedFile]| -> Vec<Specialist> {
+        let who = |files: &[ChangedFile]| -> Vec<String> {
             risks(files, &settings)
                 .iter()
-                .map(|r| r.specialist)
+                .map(|r| r.advisor.clone())
                 .collect()
         };
         assert_eq!(
             who(&[file("src/a.ts", "if (permission) {")]),
-            [Specialist::Security]
+            ["security".to_owned()]
         );
         assert_eq!(
             who(&[file("db/migrations/1.up", "x")]),
-            [Specialist::Database]
+            ["database".to_owned()]
         );
         assert!(who(&[file("notes.md", "permission")]).is_empty());
         assert!(who(&[file("tests/a.ts", "permission")]).is_empty());

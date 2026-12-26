@@ -534,7 +534,7 @@ tokens name them:
 | --- | --- | --- |
 | Adam seat | `ROLE_CODE`, `SCOPE_JIRA_KEY`, `PULL_REQUEST` | `TPM • ASMA-8449 • asma-rs-kontor#101` |
 | room workspace | `PREFIX`, `SCOPE_JIRA_KEY`, `PULL_REQUEST` | `RSW • ASMA-8449 • asma-rs-kontor#101` |
-| room seats | `SLOT_DISPLAY_NAME` | `REV A`, `REV B`, `JUDGE` |
+| room seats | `SLOT_DISPLAY_NAME` | `REV A`, plus `REV SEC` or `REV DB` when required |
 
 - Only the declared Adam and room kinds may render `PULL_REQUEST`, and among
   seat templates only the Adam's may render `SCOPE_JIRA_KEY` (the room's own

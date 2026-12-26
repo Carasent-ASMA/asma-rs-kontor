@@ -21,7 +21,7 @@ if __name__ == "__main__" and not __package__:
 
     raise SystemExit(entry())
 
-from . import direct, dispatch, guidance, watcher  # noqa: E402
+from . import direct, dispatch, edit, guidance, watcher  # noqa: E402
 from .apply import _reason, command, watcher_setting  # noqa: E402
 from .project import (  # noqa: E402
     OtherConfiguration,
@@ -67,6 +67,9 @@ def _commands() -> argparse.ArgumentParser:
     change = commands.add_parser("apply", help="Activate the edited fleet in the local Kontor service.")
     change.add_argument("--yes", metavar="DIGEST", help="Approve exactly the change that an earlier run showed.")
     change.add_argument("--label", help="Also count the roles that this watcher still covers.")
+    page = commands.add_parser("edit", help="Read the fleet or check and apply a Fleet page draft.")
+    page.add_argument("--draft", metavar="-", help="Read one JSON draft from standard input.")
+    page.add_argument("--yes", metavar="DIGEST", help="Apply exactly the checked draft with this approval.")
     tick = commands.add_parser("tick", help="Observe enrolled orphans from an existing watcher.")
     tick.add_argument("--label", help="Name the authorized watcher job.")
     authorize = commands.add_parser("authorize-recovery", help="Amend an existing stopped watcher.")
@@ -86,6 +89,7 @@ def _commands() -> argparse.ArgumentParser:
     run.add_argument("--assignment", type=Path, required=True)
     run.add_argument("--placement", type=Path, required=True)
     run.add_argument("--observe", action="store_true")
+    run.add_argument("--side-work", action="store_true", help="Small side work: do not set this chat's Jira key")
     run.add_argument("--supervise", action=argparse.BooleanOptionalAction, default=None)
     run.add_argument(
         "--guard-dispatch",
@@ -211,6 +215,9 @@ def _run_plan(args: argparse.Namespace) -> int:
 def _target(config: Path) -> tuple[Project | None, bool, Path]:
     """Recognise the registered machine folder; every other chosen folder is one-off."""
     folder = _folder(config)
+    owner = Project.snapshot_owner(folder)
+    if owner is not None:
+        return owner, False, folder
     try:
         project = Project(folder, create_state=False)
     except FileNotFoundError:
@@ -333,6 +340,19 @@ def run(args: argparse.Namespace):
     guessed = args.config_dir is None
     if guessed:
         args.config_dir = enrolled()
+    if args.action == "edit":
+        if args.yes is not None and args.draft is None:
+            raise ValueError("A draft is required with --yes.")
+        if args.draft is not None:
+            if args.draft != "-":
+                return {"status": "held", "operation": "edit",
+                        "reason": "Read the draft from standard input with --draft -."}
+            try:
+                payload = json.load(sys.stdin)
+            except (ValueError, OSError):
+                return {"status": "held", "operation": "edit", "reason": "Expected a fleet draft."}
+            return edit.command(args.config_dir, payload, approval=args.yes)
+        return edit.read(args.config_dir)
     if args.action == "apply":
         project = Project(args.config_dir, create_state=False)
         if guessed:
@@ -369,8 +389,9 @@ def run(args: argparse.Namespace):
         return update(project.config, project.state / "defaults.json", apply=args.apply)
 
     machine, own, folder = _target(args.config_dir)
+    snapshot = machine is not None and not own
     target = machine if own else None
-    config = target.config if target is not None else folder
+    config = machine.config if machine is not None else folder
     if args.action == "show":
         if args.worktree:
             if target is not None:
@@ -399,17 +420,17 @@ def run(args: argparse.Namespace):
                 result["replicas"] = report["replicas"]
         return result
     if args.action in ("recover", "tick", "authorize-recovery"):
-        if target is None:
+        if target is None and (not snapshot or args.action == "tick"):
             raise ValueError("This folder is not a registered project.")
         setting = watcher_setting(config)
         named_label, schema = setting if setting is not None else (None, None)
         label = args.label if args.label is not None else named_label
         if label is None:
             raise ValueError("The project settings name no watcher label.")
-        owner = _watch_owner(target, label, schema)
+        owner = _watch_owner(machine, label, schema)
         if args.action == "tick":
             return owner.tick()
-        pin = target.selected()
+        pin = folder if snapshot else target.selected()
         if args.action == "recover":
             return owner.recover(pin, args.digest)
         return owner.authorize(pin, args.standing_sha256, tuple(args.binding_key))
@@ -489,6 +510,7 @@ def run(args: argparse.Namespace):
             args.placement,
             unavailable,
             excluded,
+            **({"side_work": True} if args.side_work else {}),
         )
         return dict(result, snapshot=pin.name)
 
@@ -511,7 +533,7 @@ def run(args: argparse.Namespace):
                 selection = _selection(target, pin, require_sync=True)
             else:
                 pin = folder
-            setting = watcher_setting(config) if target is not None else None
+            setting = watcher_setting(config) if machine is not None else None
             named_label, schema = setting if setting is not None else (None, None)
             label = args.label if args.label is not None else named_label
             if args.supervise is not None:
@@ -524,8 +546,8 @@ def run(args: argparse.Namespace):
         grant_seen = False
         if not args.observe and supervise and label is None:
             watch_reason = watcher.NO_WATCHER
-        if not args.observe and supervise and label is not None and target is not None:
-            owner = _watch_owner(target, label, schema)
+        if not args.observe and supervise and label is not None and machine is not None:
+            owner = _watch_owner(machine, label, schema)
         if owner is not None:
             def registration(selected, binding):
                 nonlocal grant_seen, watch_reason
@@ -559,6 +581,7 @@ def run(args: argparse.Namespace):
                 supervise=supervise,
                 watch_grant=registration,
                 require_watch=require_watch,
+                side_work=args.side_work,
             )
         except ValueError as error:
             if (
@@ -601,7 +624,11 @@ def main() -> int:
     args = parser.parse_args()
     # Only a person who can answer reads plain text. Anything else gets the result.
     person = args.action == "apply" and sys.stdin.isatty() and sys.stdout.isatty()
-    if args.config_dir is None and args.action not in ("apply", "plan"):
+    if args.config_dir is None and args.action != "plan":
+        selected = os.environ.get("KONTOR_CONFIG_DIR", "").strip()
+        if selected:
+            args.config_dir = Path(selected)
+    if args.config_dir is None and args.action not in ("apply", "edit", "plan"):
         parser.error("the following arguments are required: --config-dir")
     if args.action == "plan":
         try:
@@ -619,7 +646,7 @@ def main() -> int:
     except (ValueError, KeyError, OSError, sqlite3.Error, direct.yaml.YAMLError) as error:
         reason = _reason(error)
         held = {"status": "held", "operation": args.action}
-        if args.action == "apply":
+        if args.action in ("apply", "edit"):
             held["reason"] = reason
         print(reason, file=sys.stderr)
         if person:
@@ -630,7 +657,7 @@ def main() -> int:
         if result["status"] == "cancelled":
             print("Nothing was changed.", file=sys.stderr)
         return 0
-    print(json.dumps(result, sort_keys=True))
+    print(json.dumps(result, sort_keys=args.action != "edit"))
     rows = result if isinstance(result, list) else [result]
     return int(any(isinstance(row, dict) and row.get("status") == "held" for row in rows))
 

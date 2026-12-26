@@ -9,6 +9,22 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Upgrade notes
 
+- The `project.cli` block accepts an optional `env_file`, for example
+  `project.cli.env_file: tools/cli/.env`, naming one relative path with normal
+  components only under the project root found by walking up from the selected
+  config folder to the folder holding `project.repository_catalog`. Local
+  `kontor` command groups, local operations and `kontor-NAME` helper dispatch
+  load its `KEY=VALUE` login variables before the multi-threaded runtime
+  starts; blank lines and `#` comments are skipped, optional leading `export `
+  is accepted, value whitespace is trimmed and one matching pair of surrounding
+  single or double quotes is stripped. Existing process environment variables
+  always win and no value is ever printed. Malformed lines, invalid keys,
+  duplicate keys, an escaping path, and a missing, non-regular, unreadable,
+  non-UTF-8 or oversized (over 1 MiB) file print one value-free line naming
+  `project.cli.env_file` and exit 2 without running the command. `help`,
+  completion, `shell-init`, `project-init` and commands needing no selected
+  config folder skip it; a project without the setting behaves as before. An
+  older daemon ignores the setting and an older `kontor` does not read it.
 - The `project.cli` block accepts an optional `alias` for `kontor shell-init`.
   The alias must match `^[a-z][a-z0-9-]{0,31}$` and must not be `kontor`, and it
   exists only in interactive shells; scripts and non-interactive shells leave
@@ -17,6 +33,13 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   word is left unchanged with a warning. An older daemon ignores the setting,
   and an older `kontor` has no `shell-init`; without the setting or a selected
   folder, completion is still emitted without an alias.
+- Agreed work goes to a Kontor team by default in the lead prompts, the
+  workflow guide and the seat cards; the lead works personally only for the
+  named exceptions and sends corrections with `fleet dispatch` and a new goal
+  ID. Lead dispatch and guidance-result receipts carry the correction hint.
+  Existing sessions keep their prompt until a supported successor; rerun
+  `install.mjs`, `project-governed` and the bundle publish path for the new
+  default (ASMA-9804).
 - **Install and upgrade the Paseo plugin with `apps/paseo-plugin/scripts/install.mjs
   --config-dir "$CONFIG" --paseo-project <id>`.** It plans and validates first,
   installs through `paseo plugin install`, then seeds, activates and binds the
@@ -31,7 +54,9 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Every LSA role card (desk chat, ad hoc, ticket, epic and the governed LSA)
   now treats the operator's own explicit request in that session as sufficient
   task authority to implement, merge, release and install it, with no
-  delivery-seat handoff or PR review desk. The TPM cards, the project chat and
+  delivery-seat handoff or PR review desk (ASMA-9804 later makes a Kontor team
+  the default and keeps personal delivery for its named exceptions). The TPM
+  cards, the project chat and
   the governed TPM prompt are byte-identical. A session pinned to the ASMA-9561
   default is recognised only with the exact template that default issued for
   its kind, and takeover reissues it as the current default. Existing sessions
@@ -69,9 +94,69 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `kontor NAME ...` starts the program `kontor-NAME` found on `PATH` when
+  `kontor` has no command or group called `NAME`, with the arguments after
+  `NAME` unchanged, no shell, and standard input, output, error, environment
+  and exit status passed through (a signal ending returns 128 plus the signal).
+  A real `kontor` command always wins. Helper names match
+  `^[a-z][a-z0-9-]*$`; empty `PATH` entries and the current folder are never
+  searched, and a non-executable or ambiguous helper prints one line on
+  standard error and exits 2 without running. For example, an executable
+  `kontor-hello` on `PATH` makes `kontor hello world` run `kontor-hello world`.
+  `kontor help --all` lists executable helper names found on `PATH`, and Tab
+  completion offers them in zsh and fish. No configuration key is needed.
+- `kontor git`, `kontor jira`, `kontor fleet`, `kontor plan`, `kontor worktree`,
+  `kontor sync`, `kontor acp`, `kontor acpupr`, completion and `kontor shell-init`
+  now select the private project folder registered on this computer when neither
+  `--config-dir` nor `KONTOR_CONFIG_DIR` is given. `kontor fleet bind` starts the
+  workflow program's `bind` to register one. With several registered folders a
+  command chooses the deepest workspace containing the current folder, or names
+  the choices and asks for `--config-dir`. A workspace may also be resolved
+  upward from the selected folder; changing commands then require `--repo` or a
+  scope, while `sync` and reading commands remain usable. Registered records
+  must be regular files owned by the user and not writable by group or others.
+  `kontor --help` lists the commands people type, `kontor help <command>` prints
+  one command's help, and `kontor help --all` lists every command; hidden
+  commands still run and complete, and `shell-init` stays safe when no folder or
+  drive is available.
 - The Kontor Paseo plugin's **More → Settings → Hide chat tabs** device setting
   hides Paseo's workspace tab row while a chat is open and the Kontor sidebar
   view is shown; the row stays for a file or terminal (ASMA-9792).
+- **More → Fleet** shows each team and role with ordered model steps, free
+  fallbacks and each vendor's room, and lets a person edit steps or replace one
+  model in every role without hand-editing YAML. Wide screens show full model
+  names and aligned steps; phones show compact chips. Review groups roles that
+  get the same change once with all their names before **Apply**, which uses
+  an exact approval digest, enrollment and selection locks. A check writes
+  nothing. The YAML rewrite touches only changed chains, bindings and name
+  comments, preserves comments, alternatives, effort-less models and shared
+  anchors, refuses any strict-parse mismatch, keeps a hand edit saved during
+  a replacement, and restores the previous fleet on failure or `SIGTERM`.
+  Replacement keeps a model already present once at its first place, leaves
+  no empty step and changes shared chains once (ASMA-9809).
+- `kontor workspace list|open|doctor` and `kontor prompt` replace the present
+  project commands, with values read from the selected config folder:
+  `project.workspaces` (default `workspaces`) and optional `project.work_prompt`
+  keys `service`, `prompt_file`, `user_env`, `token_env` (falling back to
+  `project.commit_message`), `field`, `field_title` (default `Start text`),
+  `design_note` and `leave_out`, each documented with its omission behavior.
+  Workspace name completion is case-insensitive (including non-ASCII names),
+  symlink/name refusals protect `workspace open`, and a symlinked workspaces
+  folder is refused consistently by `list`, `open`, `doctor` and `--fix` with
+  exit 2. `workspace doctor [--fix]` accepts JSONC comments/trailing commas and
+  big-integer numbers, blocks overly deep nesting, counts and reports a
+  duplicate fix only after a successful write, and removes only duplicate
+  folder entries byte-preservingly through a temporary file. `prompt` renders
+  the same comments, linked designs, attachment insights and sanitized issue
+  sections, now as compact JSON with single-pass placeholders, bounded
+  same-origin OCR, a `--write-field` guard that recognises the configured
+  heading marker (or `--force` replaces anything else), and read-back
+  verification that always reports an unclear write answer as unverified even
+  when the read-back matches. Tokens, joined login forms and encoded credential
+  forms are redacted from output, errors, completion help, redirects and child
+  environments, while user names and e-mail addresses stay readable.
+  `project.cli.operations` may name `workspace` and `prompt` to hand the
+  commands to kontor; an older `kontor` has neither.
 - `kontor git commit --auto [--auto-provider ai|heuristic]`, `kontor acp` and
   `kontor acpupr` can write the commit message through
   `project.commit_message` (`service`, `prompt_file`, `user_env`, `token_env`)
@@ -116,6 +201,73 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   any folder, using only the Python standard library. `project.cli.operations`
   may name `plan` to hand `validate`, `sync`, `render` and `export` to
   `kontor plan`. An older `kontor` has no `plan` command.
+- `kontor sync` (`--dry-run` plans without changes) clones missing or empty
+  modules, fast-forwards clean ones on their catalog branch, skips every other
+  state with a reason, retries temporary fetch failures, and with `--force-drop`
+  discards work only on a module's own catalog branch. `kontor git init` is
+  the same command and warns that `--remote` and `--no-recursive` do nothing.
+  `kontor git pull` fast-forwards only and refuses `--with-dependents`;
+  `kontor git prune-branches` removes gone-upstream branches and prints a
+  `git branch NAME SHA` recovery line; `kontor git verify-pointers`
+  (`verify-pointer`) and `kontor git sync-check` keep their facts and exit
+  codes. Scope, `--repo` and `--remote` complete in shells, and one
+  `project.cli.operations.sync` setting hands `sync`, `git init`, `git pull`,
+  `git prune-branches`, `git verify-pointers`/`verify-pointer` and `git sync-check` to `kontor`.
+- `kontor confluence publish`, `pull`, `sync` and `spaces` do the work of the
+  present Confluence commands locally with no daemon using the current
+  Confluence v2 page and space addresses: publish handles a Markdown file or
+  folder with the selected space/title rules, guards replacement by
+  `confluence_version` when present and reports a 409 conflict, reads every
+  write back before claiming it, never resends a lost create, and refuses
+  malformed raw HTML with its line, duplicate attachment names, oversized
+  images and empty or blank titles before any request (also when the title is
+  derived from an empty file or folder name); text and code are escaped
+  so Markdown cannot close a code block or add a macro; front matter is not
+  published. A page or parent title matches exactly first, otherwise apart from
+  capital letters, spaces, dashes and underscores, with two candidates refused
+  by name; top-level pages and folders are both those below the space home page
+  and those with no parent in publish, folder publish, pull and sync, naming the
+  home page as the first path part means the same place and messages and advice
+  leave it out; the target page must be directly below the parent named by
+  `--to` (otherwise nothing is written or created and its real place is named),
+  parent parts are searched below the previous part, a page or folder part
+  elsewhere is refused naming its real place, an existing page or folder on the
+  way is used without changing it, a differing title is reported in one line,
+  and without a named parent the page is updated where it is and its place is
+  printed. Folder scans skip linked files and folders with a note, the link
+  check runs again when each file is read, and a single named file reached
+  through a link outside its Git checkout is never read. Two
+  files of a folder whose titles map to the same page are refused before the
+  first write, naming both files. Pictures stay allowed anywhere in the same Git
+  checkout (`../assets/up.png` is normal); pictures outside the checkout are
+  refused, and without a checkout the Markdown folder is the limit. A missing
+  local picture still publishes the page and names the file and picture on
+  standard error. Ctrl+C installs the Jira commands' interrupt handling, exits
+  130 and prints one line with pages already created or changed or that the
+  current change is under way, the file in work, and that an in-flight write is
+  unclear. Lists keep nesting and numbers,
+  `<br>` stays inside table cells and `---` is published as a horizontal line,
+  so publish → pull → publish sends the same storage text. `pull` accepts a
+  page path, content number or browser address on the configured site, requires
+  every path part to match the real place (naming it otherwise), never overwrites
+  a locally changed pulled file or another page's file (exit 1), and keeps
+  unknown macros visible as named notes with a final count; a page title with
+  `/` is pulled by its number. `sync` builds one read-only plan first, finds
+  pages by `confluence_id` then title, refuses duplicate local titles (also when
+  equal only by the title rule) or files with unresolved conflict markers before
+  writing, and stamps the local head after a verified push; `--dry-run` prints
+  it without creating parents or writing conflict files, and a conflict leaves
+  the page unchanged and writes the present conflict text locally only without
+  `--dry-run`, after which the run still finishes its remaining actions and
+  exits 1 like `git merge` (different from `asma`, which exited 0). `spaces`
+  lists spaces as before. The site and space come from
+  `orchestration/tooling.yml` (`services.confluence_base_url`,
+  `services.confluence_space`); a non-empty `CONFLUENCE_BASE_URL` wins after the
+  same HTTPS/loopback/no-login validation and a bad value is refused before any
+  request; login falls back from `CONFLUENCE_API_EMAIL`/`CONFLUENCE_API_TOKEN`
+  to `JIRA_EMAIL`/`JIRA_API_TOKEN`. `--to` completes spaces and pages with a
+  two-second bound and stays silent on failure. `project.cli.operations` may
+  name `confluence` to delegate to these commands.
 - `kontor jira create`, `kontor jira describe` and `kontor jira assign` are
   local Jira write commands with no daemon, credential file or MCP tool. Their
   closed Markdown-to-ADF converter lives in `kontor-jira` and accepts headings,
@@ -332,6 +484,44 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Every lead chat always has one goal, the final result the person wants, and
+  its title names that goal. The goal comes from the ticket or epic's Goal
+  section; a ticket has its own goal and key also without an epic, and a lead
+  that owns only one part of an epic takes the result of that part. A ticket
+  with no goal gets a proposed sentence and a question; an unclear goal after
+  the first exchange is asked for. A new task, step, check or blocker is not a
+  new goal; when the person changes the goal, the lead says the new goal in
+  one sentence and proposes the same change for the ticket when it owns it.
+  The title is set as soon as the goal is clear and changes only when the
+  person changes the goal, with the Jira key kept; the rename tool and the
+  shared naming guide say the same. Side topics may be discussed in the lead
+  chat, but nothing outside its goal is built there except tiny work; small
+  side work goes to a builder and QA on the tickets desk with `--side-work`,
+  and a side discussion that goes deeper or turns into a plan is offered with
+  `offer_new_lsa` (ASMA-9837, with the separate-work card in ASMA-9795).
+- The separate-work card appears after every completed lead turn, including a
+  turn started by an agent notice and a turn with more than 200 rows after its
+  user message; `now: true` from an agent-started turn opens at once while the
+  brake still stops the fourth automatic open in 24 hours. A lead title that
+  differs from `title.auto` only in the Jira key is not an operator rename, so
+  the lead still changes its goal title (ASMA-9795, ASMA-9837).
+- **Bring back here** sends the new lead's last answer as an Automatic Kontor
+  notice that names the new chat and says it is information, not a new goal,
+  task or approval, keeping the source chat's goal, name and Jira key; it does
+  not count as a person's message for the automatic-open brake. It writes a
+  minimal temporary pending flag (no answer text) before sending; an uncertain
+  send or restart checks the source canonical timeline for the fixed message id
+  on retry, never resends, keeps both chats and retry actions with an
+  uncertainty message until visible, then reconciles and archives without
+  resending. Incomplete lead or source timeline reads (error, gap, reset, stale
+  cursor, newer entries) are rejected for retry instead of bringing back an old
+  answer. The pending flag is removed on confirmation; recovery stays on this
+  version or newer while delivery is uncertain (ASMA-9795).
+- The pull request review desk takes its reviewer and advisors from the active
+  fleet and `packs/advisors.yml`; `orchestration/review-desk.yml` names roles,
+  companies and limits, falls through chains automatically, retries at once
+  while a working pair remains, and `kontor fleet apply` shows and copies the
+  desk settings and role file (ASMA-9822).
 - The pull request review desk shows "A person must look" as pending when a file
   nobody can read, a specialist left out or an open question about a leak or
   lost data remains. It tests each model's limits alone with its own hour of
@@ -363,6 +553,11 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Paseo's list of sidebar views (Settings → Sidebar) shows **Kontor** once.
+  A view saved with an older Kontor still opens Kontor (ASMA-9816).
+- The fleet commands accept an unchanged saved settings snapshot as
+  `--config-dir` or `KONTOR_CONFIG_DIR`, without refreshing it or moving the
+  saved selection (ASMA-9797).
 - The plugin prototype loads again. It had tried to run a server-only file in the
   browser (ASMA-8353).
 - A watcher keeps its permission for a lead role when the fleet changes. Before,

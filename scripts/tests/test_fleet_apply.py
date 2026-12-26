@@ -1,11 +1,15 @@
 """One edited fleet moves a synthetic Kontor service forward, or back."""
 
+import contextlib
 import copy
 import json
 import os
 import random
 import re
+import signal
 import subprocess
+import sys
+import time
 from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
@@ -214,6 +218,22 @@ def kontor(tmp_path, monkeypatch):
     monkeypatch.setattr(direct, "resolve_direct", service.resolve)
     monkeypatch.setattr(subprocess, "run", service.run)
     return service
+
+
+@contextlib.contextmanager
+def signals_as_stops():
+    """Treat SIGINT and SIGTERM as stops that raise KeyboardInterrupt."""
+    def stop(_signum, _frame):
+        raise KeyboardInterrupt()
+
+    previous = [(number, signal.getsignal(number)) for number in (signal.SIGINT, signal.SIGTERM)]
+    try:
+        for number, _ in previous:
+            signal.signal(number, stop)
+        yield
+    finally:
+        for number, handler in previous:
+            signal.signal(number, handler)
 
 
 def change(kontor, answer=True, **options):
@@ -667,6 +687,9 @@ def test_comments_or_layout_only_are_shown_and_applied(kontor):
     (lambda project: project.update(
         cli={"command": "kontor", "verbs": ["git"], "alias": "example"}),
      "project.cli.alias"),
+    (lambda project: project.update(
+        cli={"command": "kontor", "verbs": ["git"], "env_file": "tools/cli/.env"}),
+     "project.cli.env_file"),
     (lambda project: project.update(repository_catalog="modules.yml"),
      "project.repository_catalog"),
 ])
@@ -1303,6 +1326,7 @@ def test_random_documents_show_layout_and_restart_consistently():
         elif index % 5 == 1:
             new_document = copy.deepcopy(old_document)
             new_document["project"]["cli"]["alias"] = f"cli-{index}"
+            new_document["project"]["cli"]["env_file"] = f"tools/cli-{index}.env"
         elif index % 5 == 2:
             new_document = copy.deepcopy(old_document)
             new_document["project"]["repository_catalog"] = f"catalog-{index}.yml"
@@ -1334,3 +1358,519 @@ def test_random_documents_show_layout_and_restart_consistently():
             assert keys
             restart = any(not apply._cli_only(path) for path in keys)
             assert restart == expected_restart
+
+
+DESK_SETTINGS = (
+    "reviewer: team/pr-review-desk/reviewer\n"
+    "advisors: [security]\n"
+    "max_advisors: 2\n"
+    "companies: [a]\n"
+    "timeout_minutes: 5\n"
+    "rules_skip: 'a^'\n"
+    "no_text: '\\.png$'\n"
+    "rules: []\n"
+)
+DESK_ROLES = (
+    "schema_version: 1\n"
+    "reviewer:\n"
+    "  personality: Calm.\n"
+    "  skills: []\n"
+    "advisors:\n"
+    "  security:\n"
+    "    seat: REV SEC\n"
+    "    settles: login\n"
+    "    harms: [leak, data, user_error, broken_service]\n"
+    "    personality: Suspicious.\n"
+    "    looks_for: Security.\n"
+    "    skills: []\n"
+)
+
+
+def add_desk(kontor, settings=DESK_SETTINGS, roles=DESK_ROLES):
+    for root in (kontor.config, kontor.folder):
+        (root / "orchestration/review-desk.yml").write_text(settings)
+        (root / "packs/advisors.yml").write_text(roles)
+    kontor.project.current(force=True)
+
+
+def test_desk_settings_and_roles_are_shown_and_copied_without_restart(kontor):
+    add_desk(kontor)
+    before = kontor.project.selected()
+    settings = DESK_SETTINGS.replace("max_advisors: 2", "max_advisors: 3")
+    roles = DESK_ROLES.replace("Suspicious.", "Suspicious and thorough.").replace(
+        "looks_for: Security.", "looks_for: Security and privacy."
+    )
+    (kontor.config / "orchestration/review-desk.yml").write_text(settings)
+    (kontor.config / "packs/advisors.yml").write_text(roles)
+    plan = apply.prepare(kontor.config)
+    assert plan.changes[:2] == [
+        "orchestration/review-desk.yml: changed.",
+        "max_advisors: changed, 2 becomes 3",
+    ]
+    assert plan.changes[2] == "packs/advisors.yml: changed."
+    assert "advisors.security.personality: changed" in plan.changes[3:]
+    assert "advisors.security.looks_for: changed" in plan.changes[3:]
+    result, text = change(kontor, answer=False)
+    assert result["status"] == "cancelled"
+    assert 0 <= text.index("orchestration/review-desk.yml: changed.") < text.index(
+        "max_advisors: changed, 2 becomes 3"
+    )
+    assert 0 <= text.index("packs/advisors.yml: changed.") < text.index(
+        "advisors.security.personality: changed"
+    )
+    assert "max_advisors: changed, 2 becomes 3" in text
+    assert "advisors.security.personality: changed" in text
+    assert "advisors.security.looks_for: changed" in text
+    assert "Suspicious and thorough." not in text
+    assert "Security and privacy." not in text
+    assert (
+        "The review desk reads orchestration/review-desk.yml and packs/advisors.yml "
+        "within a minute; it starts no review when it cannot use them, and the reason "
+        "is in the daemon log."
+    ) in text
+    result, text = change(kontor)
+    assert result["status"] == "applied" and not result["restarted"]
+    assert "restarts once" not in text
+    assert (kontor.folder / "orchestration/review-desk.yml").read_text() == settings
+    assert (kontor.folder / "packs/advisors.yml").read_text() == roles
+    assert kontor.runs(kontor.original)
+    assert not kontor.events
+    assert kontor.project.selected() != before
+
+
+def test_comments_only_desk_edits_are_named_by_file(kontor):
+    add_desk(kontor)
+    for name in ("orchestration/review-desk.yml", "packs/advisors.yml"):
+        path = kontor.config / name
+        path.write_text(path.read_text() + "# note\n")
+    assert apply.prepare(kontor.config).changes == [
+        "orchestration/review-desk.yml: only comments or layout changed.",
+        "packs/advisors.yml: only comments or layout changed.",
+    ]
+    result, text = change(kontor)
+    assert result["status"] == "applied" and not result["restarted"]
+    assert "orchestration/review-desk.yml: only comments or layout changed." in text
+    assert "packs/advisors.yml: only comments or layout changed." in text
+    assert (kontor.folder / "orchestration/review-desk.yml").read_text() == (
+        DESK_SETTINGS + "# note\n"
+    )
+    assert (kontor.folder / "packs/advisors.yml").read_text() == DESK_ROLES + "# note\n"
+
+
+def test_desk_files_can_be_added_and_removal_is_refused(kontor):
+    (kontor.config / "orchestration/review-desk.yml").write_text(DESK_SETTINGS)
+    kontor.project.current(force=True)
+    result, text = change(kontor)
+    assert result["status"] == "applied" and not result["restarted"]
+    assert "orchestration/review-desk.yml: added." in text
+    assert "max_advisors: added, not set becomes 2" in text
+    assert (kontor.folder / "orchestration/review-desk.yml").read_text() == DESK_SETTINGS
+    assert not (kontor.folder / "packs/advisors.yml").exists()
+
+    (kontor.config / "packs/advisors.yml").write_text(DESK_ROLES)
+    result, text = change(kontor)
+    assert result["status"] == "applied" and "packs/advisors.yml: added." in text
+    assert "advisors.security.looks_for: added" in text
+    assert (kontor.folder / "packs/advisors.yml").read_text() == DESK_ROLES
+
+    before = kontor.project.selected()
+    (kontor.config / "orchestration/review-desk.yml").unlink()
+    with pytest.raises(apply.ApplyError, match="orchestration/review-desk.yml") as reason:
+        change(kontor)
+    assert "Refusing to remove it" in str(reason.value)
+    assert "STOP" in str(reason.value)
+    assert (kontor.folder / "orchestration/review-desk.yml").read_text() == DESK_SETTINGS
+    assert (kontor.folder / "packs/advisors.yml").exists()
+    assert not (kontor.config / "orchestration/review-desk.yml").exists()
+    assert kontor.runs(kontor.original)
+    assert not kontor.events
+    assert kontor.project.selected() == before
+
+
+@pytest.mark.parametrize(
+    "name, content",
+    [
+        ("orchestration/review-desk.yml", DESK_SETTINGS),
+        ("packs/advisors.yml", DESK_ROLES),
+    ],
+)
+def test_desk_file_only_in_the_service_folder_is_refused(kontor, name, content):
+    before = kontor.project.selected()
+    path = kontor.folder / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content)
+    with pytest.raises(apply.ApplyError, match=name) as reason:
+        change(kontor)
+    assert "Refusing to remove it" in str(reason.value)
+    assert path.read_text() == content
+    assert not (kontor.config / name).exists()
+    assert kontor.runs(kontor.original)
+    assert not kontor.events
+    assert kontor.project.selected() == before
+
+
+def test_role_file_changed_again_during_update_stays_as_it_is_now(kontor, monkeypatch):
+    add_desk(kontor)
+    changed = DESK_ROLES.replace("Suspicious.", "Suspicious and thorough.")
+    (kontor.config / "packs/advisors.yml").write_text(changed)
+    later = changed + "# typed during the update\n"
+    text = during(
+        kontor,
+        monkeypatch,
+        lambda: (kontor.config / "packs/advisors.yml").write_text(later),
+    )
+    assert (kontor.config / "packs/advisors.yml").read_text() == later
+    assert (kontor.folder / "packs/advisors.yml").read_text() == DESK_ROLES
+    assert "stay as they are now: packs/advisors.yml." in text
+
+
+def test_interrupted_after_copy_removes_a_new_desk_file_from_service(kontor, monkeypatch):
+    before = kontor.project.selected()
+    (kontor.config / "orchestration/review-desk.yml").write_text(DESK_SETTINGS)
+    original_copy = apply._copy
+
+    def interrupt_after_copy(plan, files):
+        original_copy(plan, files)
+        if files == plan.files:
+            raise KeyboardInterrupt()
+
+    monkeypatch.setattr(apply, "_copy", interrupt_after_copy)
+    with pytest.raises(apply.ApplyError, match="previous fleet is back") as reason:
+        change(kontor)
+    assert "Stopped." in str(reason.value)
+    assert not (kontor.folder / "orchestration/review-desk.yml").exists()
+    assert not (kontor.config / "orchestration/review-desk.yml").exists()
+    assert kontor.runs(kontor.original)
+    assert not kontor.events
+    assert kontor.project.selected() == before
+    aside = Path(str(reason.value).split("Your edits are in ")[1])
+    assert (aside / "orchestration/review-desk.yml").read_text() == DESK_SETTINGS
+
+
+def test_project_without_the_two_desk_files_applies_without_desk_notice(kontor):
+    assert not (kontor.config / "orchestration/review-desk.yml").exists()
+    assert not (kontor.config / "packs/advisors.yml").exists()
+    fleet = kontor.edit()
+    result, text = change(kontor, answer=False)
+    assert result["status"] == "cancelled"
+    assert "review-desk.yml" not in text and "packs/advisors.yml" not in text
+    result, text = change(kontor)
+    assert result["status"] == "applied" and kontor.runs(fleet)
+    assert "review-desk.yml" not in text and "packs/advisors.yml" not in text
+    assert not (kontor.folder / "orchestration/review-desk.yml").exists()
+    assert not (kontor.folder / "packs/advisors.yml").exists()
+
+
+def test_failed_desk_update_restores_service_and_folder(kontor):
+    add_desk(kontor)
+    before = kontor.project.selected()
+    settings = DESK_SETTINGS.replace("max_advisors: 2", "max_advisors: 3")
+    roles = DESK_ROLES.replace("Calm.", "Calm and careful.")
+    (kontor.config / "orchestration/review-desk.yml").write_text(settings)
+    (kontor.config / "packs/advisors.yml").write_text(roles)
+    fleet = kontor.edit(LEAD)
+    kontor.fault = LEAD
+    with pytest.raises(apply.ApplyError, match="previous fleet is back") as reason:
+        change(kontor)
+    assert kontor.fleet.read_bytes() == kontor.original
+    assert (kontor.config / "orchestration/review-desk.yml").read_text() == DESK_SETTINGS
+    assert (kontor.config / "packs/advisors.yml").read_text() == DESK_ROLES
+    assert (kontor.folder / "orchestration/review-desk.yml").read_text() == DESK_SETTINGS
+    assert (kontor.folder / "packs/advisors.yml").read_text() == DESK_ROLES
+    assert kontor.project.selected() == before
+    assert kontor.runs(kontor.original)
+    aside = Path(str(reason.value).split("Your edits are in ")[1])
+    assert (aside / "orchestration/review-desk.yml").read_text() == settings
+    assert (aside / "packs/advisors.yml").read_text() == roles
+    assert not any("stay as they are now" in line for line in str(reason.value).splitlines())
+    kontor.fault = ""
+    assert change(kontor)[0]["status"] == "unchanged"
+
+
+def test_failed_added_desk_file_is_removed_from_both_folders(kontor):
+    before = kontor.project.selected()
+    (kontor.config / "orchestration/review-desk.yml").write_text(DESK_SETTINGS)
+    kontor.project.current(force=True)
+    fleet = kontor.edit(LEAD)
+    kontor.fault = LEAD
+    with pytest.raises(apply.ApplyError, match="previous fleet is back") as reason:
+        change(kontor)
+    assert kontor.fleet.read_bytes() == kontor.original
+    assert not (kontor.config / "orchestration/review-desk.yml").exists()
+    assert not (kontor.folder / "orchestration/review-desk.yml").exists()
+    assert kontor.project.selected() == before
+    aside = Path(str(reason.value).split("Your edits are in ")[1])
+    assert (aside / "orchestration/review-desk.yml").read_text() == DESK_SETTINGS
+
+
+def test_copy_writes_a_new_desk_file_with_no_expected_content(kontor, monkeypatch):
+    (kontor.config / "orchestration/review-desk.yml").write_text(DESK_SETTINGS)
+    kontor.project.current(force=True)
+    plan = apply.prepare(kontor.config)
+    seen = []
+    original_put = apply._put
+
+    def record_put(path, data, *args, **kwargs):
+        if path == kontor.folder / "orchestration/review-desk.yml":
+            seen.append((args, kwargs))
+        return original_put(path, data, *args, **kwargs)
+
+    monkeypatch.setattr(apply, "_put", record_put)
+    apply._copy(plan, plan.files)
+    assert seen == [((), {"expected": None})]
+    assert (kontor.folder / "orchestration/review-desk.yml").read_text() == DESK_SETTINGS
+
+
+def test_undo_leaves_a_new_desk_file_changed_after_copy_in_the_service_folder(kontor, monkeypatch):
+    (kontor.config / "orchestration/review-desk.yml").write_text(DESK_SETTINGS)
+    kontor.project.current(force=True)
+    plan = apply.prepare(kontor.config)
+    original_copy = apply._copy
+
+    def copy_then_change_and_fail(plan, files):
+        original_copy(plan, files)
+        if files is plan.files:
+            path = kontor.folder / "orchestration/review-desk.yml"
+            path.write_text(DESK_SETTINGS + "# changed by hand\n")
+            raise apply.ApplyError("copy failed")
+        return original_copy(plan, files)
+
+    monkeypatch.setattr(apply, "_copy", copy_then_change_and_fail)
+    with pytest.raises(apply.ApplyError, match="copy failed") as reason:
+        apply.execute(plan, plan.approval)
+    assert "previous fleet is back" in str(reason.value)
+    assert not (kontor.config / "orchestration/review-desk.yml").exists()
+    assert (kontor.folder / "orchestration/review-desk.yml").read_text() == (
+        DESK_SETTINGS + "# changed by hand\n"
+    )
+
+
+# --------------------------------------------------------------------------- round three
+
+@pytest.mark.parametrize("name", ["SIGTERM", "SIGINT"])
+def test_round3_signal_during_undo_after_an_ordinary_failure_is_ignored(
+    kontor, monkeypatch, name
+):
+    kontor.edit()
+    plan = apply.prepare(kontor.config)
+    original_copy = apply._copy
+    calls = []
+
+    def copy_then_signal(plan, files):
+        calls.append(True)
+        if len(calls) == 1:
+            raise apply.ApplyError("copy failed")
+        if len(calls) == 2:
+            os.kill(os.getpid(), getattr(signal, name))
+        return original_copy(plan, files)
+
+    monkeypatch.setattr(apply, "_copy", copy_then_signal)
+    with signals_as_stops():
+        with pytest.raises(apply.ApplyError) as reason:
+            apply.execute(plan, plan.approval)
+    assert len(calls) == 2
+    assert "copy failed" in str(reason.value) and "previous fleet is back" in str(reason.value)
+    assert "could NOT be restored" not in str(reason.value)
+    assert kontor.runs(kontor.original) and kontor.fleet.read_bytes() == kontor.original
+
+
+@pytest.mark.parametrize("first,second", [("SIGINT", "SIGTERM"), ("SIGTERM", "SIGINT")])
+def test_round3_second_signal_after_the_first_is_ignored_in_undo(
+    kontor, monkeypatch, first, second
+):
+    kontor.edit()
+    plan = apply.prepare(kontor.config)
+    original_copy = apply._copy
+    calls = []
+
+    def copy_then_signals(plan, files):
+        calls.append(True)
+        if len(calls) == 1:
+            os.kill(os.getpid(), getattr(signal, first))
+        if len(calls) == 2:
+            os.kill(os.getpid(), getattr(signal, second))
+        return original_copy(plan, files)
+
+    monkeypatch.setattr(apply, "_copy", copy_then_signals)
+    with signals_as_stops():
+        with pytest.raises(apply.ApplyError) as reason:
+            apply.execute(plan, plan.approval)
+    assert len(calls) == 2
+    assert "Stopped." in str(reason.value) and "previous fleet is back" in str(reason.value)
+    assert "could NOT be restored" not in str(reason.value)
+    assert kontor.runs(kontor.original) and kontor.fleet.read_bytes() == kontor.original
+
+
+def test_round3_undo_keeps_a_hand_edit_made_before_the_replacement(
+    kontor, monkeypatch
+):
+    kontor.edit()
+    plan = apply.prepare(kontor.config)
+    hand = kontor.original + b"# typed during the undo\n"
+    original_copy = apply._copy
+    original_put = apply._put
+    handed = []
+
+    def fail_forward(plan, files):
+        if files is plan.files:
+            raise apply.ApplyError("copy failed")
+        return original_copy(plan, files)
+
+    def put_after_hand_edit(path, data, *args, **kwargs):
+        if path == kontor.fleet and data == kontor.original and not handed:
+            handed.append(True)
+            path.write_bytes(hand)
+        return original_put(path, data, *args, **kwargs)
+
+    monkeypatch.setattr(apply, "_copy", fail_forward)
+    monkeypatch.setattr(apply, "_put", put_after_hand_edit)
+    with pytest.raises(apply.ApplyError) as reason:
+        apply.execute(plan, plan.approval)
+    assert handed
+    assert kontor.fleet.read_bytes() == hand
+    assert "stay as they are now: orchestration/fleet.yml" in str(reason.value)
+    assert "could NOT be restored" not in str(reason.value)
+    assert kontor.runs(kontor.original)
+
+
+# --------------------------------------------------------------------------- round four
+
+ROUND4_CHILD = r"""
+import json
+import subprocess
+import sys
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import yaml
+
+from kontor_fleet import apply, direct, watcher
+from kontor_fleet.__main__ import main
+from test_fleet_apply import Kontor
+
+home = Path(sys.argv[1])
+phase = sys.argv[2]
+marker = Path(sys.argv[3])
+original = Path(sys.argv[4]).read_bytes()
+approval = sys.argv[5]
+
+service = Kontor.__new__(Kontor)
+service.config = home / "config"
+service.host = yaml.safe_load((service.config / "host.yml").read_text())
+service.folder = home / "service"
+service.state = home / "state"
+service.program = home / "bin/kontor-daemon"
+service.pid, service.events, service.fault, service.bundles = 7, [], "", {}
+service.now = service.ready = 0.0
+service.fleet = service.config / "orchestration/fleet.yml"
+service.original = original
+service.entry = service.config / "orchestration/orchestration.yml"
+service.original_entry = service.entry.read_bytes()
+service.accounts = (service.folder / "host.yml").read_bytes()
+active = home / "round4-active.json"
+
+def stand(bundle):
+    service.current = bundle
+    active.write_text(json.dumps(bundle))
+
+service.stand = stand
+stand(service.manifest(original))
+service.record(original)
+(service.state / "endpoint.json").write_text("{}")
+
+clock = SimpleNamespace(monotonic=lambda: service.now, sleep=service.sleep)
+apply.time = clock
+watcher._job_report = service.report
+direct.resolve_direct = service.resolve
+subprocess.run = service.run
+
+fired = []
+if phase == "after_activate":
+    original_activate = apply._activate
+
+    def activate_then_wait(plan, root, policy, entry):
+        original_activate(plan, root, policy, entry)
+        if not fired and root == plan.project.config:
+            fired.append(True)
+            marker.write_text("ready")
+            time.sleep(120)
+
+    apply._activate = activate_then_wait
+elif phase == "during_copy":
+    original_put = apply._put
+
+    def put_then_wait(path, data, *args, **kwargs):
+        if not fired and path.parent == service.folder / "orchestration":
+            fired.append(True)
+            marker.write_text("ready")
+            time.sleep(120)
+        return original_put(path, data, *args, **kwargs)
+
+    apply._put = put_then_wait
+else:
+    raise SystemExit("unknown phase")
+
+sys.argv = ["kontor_fleet", "--config-dir", str(service.config), "apply", "--yes", approval]
+raise SystemExit(main())
+"""
+
+
+@pytest.mark.parametrize("phase", ["after_activate", "during_copy"])
+def test_round4_sigterm_during_ordinary_apply_undoes_and_answers(kontor, tmp_path, phase):
+    kontor.edit()
+    approval = apply.prepare(kontor.config).approval
+    before = kontor.project.selected()
+    initial_bundle = copy.deepcopy(kontor.current)
+    home = kontor.config.parent
+    scratch = home / "round4"
+    scratch.mkdir()
+    original = scratch / "original-fleet.yml"
+    original.write_bytes(kontor.original)
+    marker = scratch / "phase-ready"
+    script = scratch / "run_apply.py"
+    script.write_text(ROUND4_CHILD)
+    root = Path(__file__).resolve().parents[2]
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, [
+        str(root / "scripts/tests"),
+        str(root / "workflow/skills/epic-orchestration/scripts"),
+        env.get("PYTHONPATH", ""),
+    ]))
+    process = subprocess.Popen(
+        [sys.executable, "-B", str(script), str(home), phase, str(marker),
+         str(original), approval],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        env=env, cwd=str(root),
+    )
+    try:
+        deadline = time.monotonic() + 30
+        while not marker.exists():
+            if process.poll() is not None:
+                out, err = process.communicate()
+                pytest.fail(f"child exited before {phase}: {process.returncode} {out!r} {err!r}")
+            if time.monotonic() > deadline:
+                process.kill()
+                out, err = process.communicate()
+                pytest.fail(f"child did not reach {phase}: {process.returncode} {out!r} {err!r}")
+            time.sleep(0.05)
+        process.send_signal(signal.SIGTERM)
+        out, err = process.communicate(timeout=30)
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+    assert process.returncode == 1
+    answer = json.loads(out.decode())
+    assert answer["status"] == "held" and answer["operation"] == "apply"
+    assert answer["reason"].startswith("Stopped. The previous fleet is back in Kontor.")
+    assert "The configuration folder is back too." in answer["reason"]
+    assert "could NOT be restored" not in answer["reason"]
+    assert err.decode().endswith(answer["reason"] + "\n")
+    active = json.loads((home / "round4-active.json").read_text())
+    assert active == initial_bundle
+    assert kontor.fleet.read_bytes() == kontor.original
+    assert (kontor.folder / "orchestration/fleet.yml").read_bytes() == kontor.original
+    assert (kontor.folder / "orchestration/orchestration.yml").read_bytes() == kontor.original_entry
+    assert kontor.project.selected() == before
+    assert kontor.runs(kontor.original)

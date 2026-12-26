@@ -21,6 +21,10 @@ const row = { flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wra
 const leaf = (path: string) => path.slice(path.lastIndexOf("/") + 1);
 const displayName = (path: string) => leaf(path).replace(/[-_]+/g, " ").replace(/^./, c => c.toUpperCase()).slice(0, 64);
 const message = (error: unknown) => error instanceof Error ? error.message : "Could not read this host. Try again.";
+/** The checked folder is the saved project: same alias ID or matchingIds names the saved ID; canonical alone is never an alias. */
+const savedFolder = (checked: FolderListing, original?: FolderProject) =>
+  !!original && (checked.aliasId === original.id ||
+    (original.id !== checked.id && !!checked.matchingIds?.includes(original.id)));
 
 export function ProjectChip({ project, colors, onPress }: { project?: FolderProject; colors: Colors; onPress(): void }) {
   return <Pressable testID="kontor-project-switch" accessibilityRole="button" accessibilityLabel={"Switch project, " + (project?.name ?? "All projects")}
@@ -113,7 +117,7 @@ export function ProjectPanel({ state, hostId, online, colors, initial, onClose, 
         checked = await read({ hostId, path: native, action: "verify" });
         if (generation.current !== id) return;
         if (root.aliasId || !checked.aliasId || root.id !== checked.id || root.path !== checked.path ||
-            (choice === "keep" && checked.aliasId !== original?.id))
+            (choice === "keep" && !savedFolder(checked, original)))
           return setError("The root and Paseo workspace must point to the same folder.");
       }
       const value = { ...details, name: edit.name.trim(), id: checked.aliasId ?? checked.id,
@@ -121,8 +125,11 @@ export function ProjectPanel({ state, hostId, online, colors, initial, onClose, 
       const duplicate = projects.find(p => p.id !== original?.id && (checked.matchingIds?.includes(p.id) || p.id === value.id || p.id === checked.id ||
         [value.path, checked.path, native].some(path => path && (p.path === path || p.workspacePath === path))));
       if (duplicate) return setError("This folder is already saved as " + duplicate.name + ".");
+      const migrated = !!original && savedFolder(checked, original) &&
+        original.workspacePath === value.workspacePath;
       // A name or colour change must not silently approve a replaced folder.
-      if (original && original.path === requested && original.id !== value.id &&
+      // An old-form ID for the same folder and binding is reported in matchingIds and saves as the new form.
+      if (original && original.path === requested && original.id !== value.id && !migrated &&
           (replacement?.id !== checked.id || replacement.aliasId !== checked.aliasId || replacement.path !== checked.path)) {
         if (choice === "root") setEdit(details);
         setReplacement(checked);

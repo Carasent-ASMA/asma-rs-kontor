@@ -1365,7 +1365,7 @@ class LeadCorrections(unittest.TestCase):
         moment = datetime.now(timezone.utc) - timedelta(seconds=seconds)
         return moment.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
 
-    def deliver(self, goal: str):
+    def deliver(self, goal: str, *, side_work: bool = False):
         assignment, placement, binding, role, brief = self.goals[goal]
         excluded = ("red",) if binding == BINDING_CHECK else ()
         self.world.write()
@@ -1380,6 +1380,7 @@ class LeadCorrections(unittest.TestCase):
             lambda *_: None,
             supervise=True,
             watch_grant=lambda *_: self.world.grant,
+            side_work=side_work,
         )
 
     def record(self, goal: str, outcome: str = "verified") -> dict:
@@ -1828,6 +1829,91 @@ class LeadCorrections(unittest.TestCase):
         self.assertIn(resumed["status"], ("accepted", "history_unconfirmed"))
         self.assertIn("accepted_id", self.state("fix-key")["recovery"]["attempts"][-1])
         self.assertEqual(keys, ["SYN-1", "SYN-1"])
+
+    def test_side_work_new_restart_correction_and_recovery_never_set_the_key(self):
+        keys: list[str] = []
+        self.enterContext(patch.object(d, "_session_key", keys.append))
+        self.define_goal("build-side", "DEV", BINDING_BUILD, BUILD_BRIEF)
+        with patch.object(
+            d, "_supervise", side_effect=RuntimeError("process died after send")
+        ):
+            with self.assertRaisesRegex(RuntimeError, "process died after send"):
+                self.deliver("build-side", side_work=True)
+        self.assertEqual(keys, [])
+        self.assertEqual(self.deliver("build-side", side_work=True)["status"], "accepted")
+        self.assertEqual(keys, [])
+        worker = next(iter(self.world.agents))
+        self.world.commit_file("build-side.txt", "built\n")
+        self.world.finish_turn(worker, "Built one change.")
+        self.assertTrue(self.record("build-side")["recorded"])
+
+        self.define_goal("fix-side", "DEV", BINDING_BUILD, FIX_BRIEF)
+        self.assertEqual(self.deliver("fix-side", side_work=True)["status"], "accepted")
+        self.assertEqual(self.state("fix-side")["attempts"][-1]["agent_id"], worker)
+        self.assertEqual(keys, [])
+
+        self.world.commit_file("fix-side.txt", "fixed\n")
+        self.world.fail_turn(
+            worker, "[System Error] Connection reset by peer\n\ncode: unknown"
+        )
+        resumed = self.deliver("fix-side", side_work=True)
+        self.assertIn(resumed["status"], ("accepted", "history_unconfirmed"))
+        self.assertIn("accepted_id", self.state("fix-side")["recovery"]["attempts"][-1])
+        self.assertEqual(keys, [])
+
+    def test_side_work_watcher_sweep_accept_does_not_set_the_key(self):
+        keys: list[str] = []
+        self.enterContext(patch.object(d, "_session_key", keys.append))
+        self.define_goal("sweep-side", "DEV", BINDING_BUILD, BUILD_BRIEF)
+        with patch.object(
+            d, "_supervise", side_effect=RuntimeError("process died after send")
+        ):
+            with self.assertRaisesRegex(RuntimeError, "process died after send"):
+                self.deliver("sweep-side", side_work=True)
+        self.assertEqual(keys, [])
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("PASEO_AGENT_ID", None)
+            results = d.supervision.sweep(
+                self.root,
+                lambda *_: None,
+                lambda *_: GRANT,
+                watch_grant=lambda *_: GRANT,
+            )
+        self.assertEqual(results, [{"goal_id": "sweep-side", "status": "accepted"}])
+        self.assertEqual(keys, [])
+        self.assertEqual(len(self.world.agents), 1)
+
+    def test_master_watcher_record_without_side_work_loads_and_sets_the_key(self):
+        keys: list[str] = []
+        self.enterContext(patch.object(d, "_session_key", keys.append))
+        self.define_goal("sweep-plain", "DEV", BINDING_BUILD, BUILD_BRIEF)
+        with patch.object(
+            d, "_supervise", side_effect=RuntimeError("process died after send")
+        ):
+            with self.assertRaisesRegex(RuntimeError, "process died after send"):
+                self.deliver("sweep-plain")
+        self.assertEqual(keys, [])
+        with closing(
+            sqlite3.connect(
+                (self.root / "state/kontor/guidance" / f"{self.project}.sqlite3").as_uri()
+                + "?mode=ro",
+                uri=True,
+            )
+        ) as db:
+            raw = db.execute(
+                "SELECT request FROM supervised WHERE goal=?", ("sweep-plain",)
+            ).fetchone()[0]
+        self.assertNotIn("side_work", json.loads(raw))
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("PASEO_AGENT_ID", None)
+            results = d.supervision.sweep(
+                self.root,
+                lambda *_: None,
+                lambda *_: GRANT,
+                watch_grant=lambda *_: GRANT,
+            )
+        self.assertEqual(results, [{"goal_id": "sweep-plain", "status": "accepted"}])
+        self.assertEqual(keys, ["SYN-1"])
 
     def chain_correction(
         self,

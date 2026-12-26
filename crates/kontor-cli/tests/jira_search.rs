@@ -439,7 +439,7 @@ fn search_failure_output_is_safe_and_never_contains_the_login() {
 }
 
 #[test]
-fn search_keeps_json_raw_and_redacts_echoed_credentials() {
+fn search_keeps_json_raw_and_redacts_echoed_tokens_but_keeps_user() {
     let server = JiraServer::start(vec![
         jira_issue(
             1,
@@ -467,10 +467,13 @@ fn search_keeps_json_raw_and_redacts_echoed_credentials() {
         "{text}"
     );
     assert!(
-        text.contains("\"summary\": \"echo [redacted] and [redacted]\""),
+        text.contains(&format!(
+            "\"summary\": \"echo {JIRA_EMAIL} and [redacted]\""
+        )),
         "{text}"
     );
-    assert!(!text.contains(JIRA_EMAIL) && !text.contains(JIRA_TOKEN));
+    assert!(text.contains(JIRA_EMAIL), "{text}");
+    assert!(!text.contains(JIRA_TOKEN), "{text}");
 }
 
 #[test]
