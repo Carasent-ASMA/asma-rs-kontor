@@ -164,6 +164,7 @@ export function Review({ view, check, wide, colors }: { view: FleetView; check: 
       <Text style={{ color: colors.foreground, fontSize: 13, lineHeight: 18, fontWeight: "600" }}>Also goes live</Text>
       {check.other.map((line, index) => <Copy key={index} colors={colors}>{line}</Copy>)}
     </View> : null}
+    {check.approval && !check.changes.length ? <Copy colors={colors}>No role gets another model.</Copy> : null}
     {[...groups].map(([key, changes]) => { const change = changes[0]!; return <View key={key} style={{ gap: 4, paddingVertical: 6, borderTopWidth: 1, borderColor: colors.border }}>
       <Text style={{ color: colors.foreground, fontSize: 13, lineHeight: 18, fontWeight: "600" }}>{changes.map((item) => named(item.ref)).join(", ")}</Text>
       {([["Before", change.before], ["After", change.after]] as const).map(([label, steps]) => <View key={label} style={{ flexDirection: "row", gap: 6 }}>

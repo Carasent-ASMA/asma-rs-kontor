@@ -277,6 +277,7 @@ describe("round6 review shows every change that Apply activates", () => {
     expect(shown).toContain("Also goes live");
     expect(shown).toContain(line);
     expect(shown).not.toContain("Before");
+    expect(shown).toContain("No role gets another model.");
     expect(reviewSummary(check)).toBe("Other settings");
   });
 
@@ -284,6 +285,7 @@ describe("round6 review shows every change that Apply activates", () => {
     const check = reviewCheck({ changes: [roleChange] });
     const shown = roleText(Review({ view: VIEW, check, wide: false, colors: {} as never }));
     expect(shown).not.toContain("Also goes live");
+    expect(shown).not.toContain("No role gets another model.");
     expect(shown).toContain("Build (Team)");
     expect(reviewSummary(check)).toBe("1 role");
   });
