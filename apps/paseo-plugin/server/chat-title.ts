@@ -1107,11 +1107,15 @@ export function contributeChatTitles(server: PluginServerContext, root: string, 
       if (action === "bringback") return await bringBack(stored, paseo);
       const selected = path + ".choice";
       if (action === "stay") {
-        await mkdir(dir, { recursive: true, mode: 0o700 });
-        const temp = `${selected}.${randomUUID()}.tmp`;
-        await writeFile(temp, "stay", { mode: 0o600, flush: true });
-        await rename(temp, selected);
-        clearTimer(stored.id);
+        const existing = await readOptional(selected);
+        const result = await readResult(path);
+        if (existing === null || result?.kind === "refused") {
+          await mkdir(dir, { recursive: true, mode: 0o700 });
+          const temp = `${selected}.${randomUUID()}.tmp`;
+          await writeFile(temp, "stay", { mode: 0o600, flush: true });
+          await rename(temp, selected);
+          clearTimer(stored.id);
+        }
         return await readReply(stored, paseo, api);
       }
       if (action === "check") return await checkOffer(stored, paseo, api);

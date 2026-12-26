@@ -211,6 +211,60 @@ describe("separate-work card", () => {
     expect(view.buttons.map(button => button.label)).toEqual(["Open chat", "Bring back here"]);
   });
 
+  it("re-reads at retryAt and moves a refused card to the next time and then the opened lead", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 0, 1, 5, 20, 0));
+    const firstRetryAt = new Date(2026, 0, 1, 5, 20, 5).toISOString();
+    const nextRetryAt = new Date(2026, 0, 1, 5, 21, 5).toISOString();
+    let reads = 0;
+    const h = mount(async input => {
+      expect(input.action).toBe("read");
+      reads += 1;
+      if (reads === 1) return { state: "refused", trigger: "auto", retryAt: firstRetryAt,
+        message: "OpenCode: Provider loading. Nothing was created." };
+      if (reads === 2) return { state: "refused", trigger: "auto", retryAt: nextRetryAt,
+        message: "OpenCode: Provider loading. Nothing was created." };
+      return verified();
+    }, offer, null);
+    let view = await h.settle();
+    expect(view.texts).toContain("OpenCode: Provider loading. Nothing was created.\nKontor tries again at 05:20.");
+    expect(h.calls).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(6_400);
+    await h.settle();
+    expect(h.calls).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(100);
+    view = await h.settle();
+    expect(h.calls).toHaveLength(2);
+    expect(view.texts).toContain("OpenCode: Provider loading. Nothing was created.\nKontor tries again at 05:21.");
+    await vi.advanceTimersByTimeAsync(60_000);
+    view = await h.settle();
+    expect(h.calls).toHaveLength(3);
+    expect(view.texts).toContain("Opened: LSA • EXA-42 • REVIEW STALE PRS");
+    expect(view.buttons.map(button => button.label)).toEqual(["Open chat", "Bring back here"]);
+  });
+
+  it("re-reads at retryAt for an unknown outcome and reports when the lead opens", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 0, 1, 5, 20, 0));
+    const retryAt = new Date(2026, 0, 1, 5, 20, 5).toISOString();
+    let reads = 0;
+    const h = mount(async input => {
+      expect(input.action).toBe("read");
+      reads += 1;
+      return reads === 1 ? { state: "started", trigger: "auto", retryAt,
+        outcome: { requestId: "req", state: "unknown", title: "LSA • ADHOC • REVIEW STALE PRS", agentId: null, workspaceId: null,
+          message: "The creation outcome is unknown.", differences: [], persona: "supported", checkedAt: retryAt },
+        message: "The creation outcome is unknown." } : verified();
+    }, offer, null);
+    let view = await h.settle();
+    expect(view.texts).toContain("The creation outcome is unknown.\nKontor tries again at 05:20.");
+    await vi.advanceTimersByTimeAsync(6_500);
+    view = await h.settle();
+    expect(h.calls).toHaveLength(2);
+    expect(view.texts).toContain("Opened: LSA • EXA-42 • REVIEW STALE PRS");
+    expect(view.buttons.map(button => button.label)).toEqual(["Open chat", "Bring back here"]);
+  });
+
   it("shows Continuing here after Keep it here", async () => {
     const h = mount(async input => input.action === "stay" ? { state: "stayed" } : { state: "offered", dueAt: null }, offer, null);
     await h.settle();

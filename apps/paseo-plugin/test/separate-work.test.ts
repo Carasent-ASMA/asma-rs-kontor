@@ -292,6 +292,28 @@ describe("separate work offers", () => {
     expect(await f.rpc(offer, "read")).toEqual({ state: "stayed" });
   });
 
+  it("Keep it here does not overwrite an opened or unknown chat's choice or state", async () => {
+    const f = await fixture();
+    const openedOffer = await f.offer();
+    expect(await f.rpc(openedOffer, "start")).toMatchObject({ state: "started", outcome: { state: "verified" } });
+    expect(await readFile(join(f.root, "topics", openedOffer.id + ".choice"), "utf8")).toBe("start");
+    expect(await f.rpc(openedOffer, "stay")).toMatchObject({ state: "started", outcome: { state: "verified" }, title: "LSA • ADHOC • REVIEW STALE PRS" });
+    expect(await readFile(join(f.root, "topics", openedOffer.id + ".choice"), "utf8")).toBe("start");
+    expect(await f.rpc(openedOffer, "read")).toMatchObject({ state: "started", outcome: { state: "verified" } });
+
+    const g = await fixture();
+    const unknownOffer = await g.offer();
+    g.createNext(() => outcome({ state: "unknown", agentId: null, requestId: "u", message: "Outcome unknown." }));
+    await g.due(10 * 60_000);
+    expect(await readFile(join(g.root, "topics", unknownOffer.id + ".choice"), "utf8")).toBe("start:auto");
+    expect(await g.rpc(unknownOffer, "stay")).toMatchObject({ state: "started", outcome: { state: "unknown" }, retryAt: expect.any(String) });
+    expect(await readFile(join(g.root, "topics", unknownOffer.id + ".choice"), "utf8")).toBe("start:auto");
+    expect(vi.getTimerCount()).toBeGreaterThan(0);
+    g.onCheck(() => outcome({ requestId: "u", agentId: "lead-1", title: "LSA • ADHOC • REVIEW STALE PRS", message: "Verified." }));
+    await g.due(60_000);
+    expect(g.service.check).toHaveBeenCalledTimes(1);
+  }, 30_000);
+
   it("a retry timer that wakes after a stay choice in its offer files does nothing", async () => {
     const f = await fixture();
     const offer = await f.offer();

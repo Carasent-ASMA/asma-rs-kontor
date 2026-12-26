@@ -54,12 +54,17 @@ export function TopicOffer({ agentId, item: { data: offer }, theme: { colors }, 
   }, []);
 
   useEffect(() => {
-    if (wake.current) clearTimeout(wake.current);
-    if (reply?.state !== "offered" || !reply.dueAt) return;
-    const wait = Math.max(1000, Date.parse(reply.dueAt) - Date.now() + 200);
-    wake.current = setTimeout(() => { void answer("read"); }, Number.isFinite(wait) ? wait : 1000);
-    return () => { if (wake.current) clearTimeout(wake.current); };
-  }, [reply?.state, reply?.dueAt]);
+    if (wake.current) { clearTimeout(wake.current); wake.current = null; }
+    if (loading || message || (reply?.state === "started" && reply.broughtBack)) return;
+    const retryAt = reply?.retryAt ? Date.parse(reply.retryAt) : Number.NaN;
+    const dueAt = reply?.state === "offered" && reply.dueAt ? Date.parse(reply.dueAt) : Number.NaN;
+    const retrying = Number.isFinite(retryAt);
+    const target = retrying ? retryAt : dueAt;
+    if (!Number.isFinite(target)) return;
+    const wait = Math.max(1000, target - Date.now() + (retrying ? 1500 : 200));
+    wake.current = setTimeout(() => { void answer("read"); }, wait);
+    return () => { if (wake.current) { clearTimeout(wake.current); wake.current = null; } };
+  }, [reply, loading, message]);
 
   if (reply?.state === "stayed") return <Text style={{ color: colors.foregroundMuted }}>Continuing here</Text>;
   const outcome = reply?.outcome;
