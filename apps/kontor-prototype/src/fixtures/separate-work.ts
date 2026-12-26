@@ -12,6 +12,7 @@ export type SeparateWorkState =
   | "offer-time"
   | "offer-no-time"
   | "opening"
+  | "could-not-open-yet"
   | "opened-click"
   | "opened-auto"
   | "kept"
@@ -25,6 +26,7 @@ export const SEPARATE_WORK_STATES: readonly { readonly id: Exclude<SeparateWorkS
   { id: "offer-time", label: "Offer with a time" },
   { id: "offer-no-time", label: "Offer without a time (0 minutes)" },
   { id: "opening", label: "Opening" },
+  { id: "could-not-open-yet", label: "Could not open yet" },
   { id: "opened-click", label: "Opened by click" },
   { id: "opened-auto", label: "Opened by itself" },
   { id: "kept", label: "Kept here" },
@@ -85,6 +87,9 @@ export function separateWorkReply(state: SeparateWorkState, action: "read" | "st
     case "opening": return { state, reply: { state: "started" as const, trigger: "click" as const,
       outcome: { ...separateWorkOutcome(null), state: "unknown" as const, agentId: null, workspaceId: null,
         message: "The creation outcome is unknown." } } };
+    case "could-not-open-yet": return { state, reply: { state: "refused" as const, trigger: "auto" as const,
+      message: "OpenCode: Provider loading. Nothing was created.",
+      retryAt: new Date(Date.parse(dueAt) + 60_000).toISOString() } };
     case "opened-click": return { state, reply: opened("click") };
     case "opened-auto": return { state, reply: opened("auto") };
     case "kept": return { state, reply: { state: "stayed" as const } };
@@ -93,7 +98,7 @@ export function separateWorkReply(state: SeparateWorkState, action: "read" | "st
       message: "Sent to LSA • ASMA-99123 • Existing work, which already works on this." } };
     case "several": return { state, reply: { state: "ambiguous" as const, trigger: "click" as const,
       names: ["LSA • ASMA-99124 • First", "LSA • ASMA-99124 • Second"],
-      message: "Several chats already work on ASMA-99124: LSA • ASMA-99124 • First, LSA • ASMA-99124 • Second. Nothing was opened; choose one yourself." } };
+      message: "Several chats already work on ASMA-99124: LSA • ASMA-99124 • First, LSA • ASMA-99124 • Second. Nothing was opened. Open the right chat and give it this summary." } };
     case "key-failed": return { state, reply: { ...opened("click", null), keyFailed: true,
       keyMessage: "Jira issue ASMA-99124 is closed; the chat key was not changed." } };
     case "bringback-working": return { state, reply: { ...opened("click"),

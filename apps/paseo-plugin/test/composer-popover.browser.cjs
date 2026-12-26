@@ -110,7 +110,7 @@ window.fixture={archiveMode:'confirmed',hostStatus:'online',hostListeners:new Se
    if(card==='refused')return {state:'refused',message:'Mode plan cannot be carried. Nothing was created.'};
    if(card==='keyfailed')return {state:'started',title:'LSA • ADHOC • REVIEW STALE PRS',outcome:{...verified(),title:'LSA • ADHOC • REVIEW STALE PRS'},keyFailed:true,keyMessage:'Jira issue EXA-42 is closed; the chat key was not changed.'};
    if(card==='sent')return {state:'sent',title:'LSA • EXA-123 • Existing work',message:'Sent to LSA • EXA-123 • Existing work, which already works on this.'};
-   if(card==='ambiguous')return {state:'ambiguous',names:['LSA • EXA-123 • First','LSA • EXA-123 • Second'],message:'Several chats already work on EXA-123: LSA • EXA-123 • First, LSA • EXA-123 • Second. Nothing was opened; choose one yourself.'};
+   if(card==='ambiguous')return {state:'ambiguous',names:['LSA • EXA-123 • First','LSA • EXA-123 • Second'],message:'Several chats already work on EXA-123: LSA • EXA-123 • First, LSA • EXA-123 • Second. Nothing was opened. Open the right chat and give it this summary.'};
    if(card==='unknown')return {state:'started',outcome:{...verified(),state:'unknown',agentId:null},title,message:'The creation outcome is unknown. Check again.'};
    return {state:'offered',dueAt:new Date(2026,0,1,14,32,0).toISOString()};
   }
@@ -602,7 +602,7 @@ async function run(name, test) {
         } else if (card === 'sent') {
           await says('Sent to LSA • EXA-123 • Existing work, which already works on this.');
         } else if (card === 'ambiguous') {
-          await says('Several chats already work on EXA-123: LSA • EXA-123 • First, LSA • EXA-123 • Second. Nothing was opened; choose one yourself.');
+          await says('Several chats already work on EXA-123: LSA • EXA-123 • First, LSA • EXA-123 • Second. Nothing was opened. Open the right chat and give it this summary.');
         } else if (card === 'unknown') {
           expectedButtons = ['Check'];
           await says('The creation outcome is unknown. Check again.');

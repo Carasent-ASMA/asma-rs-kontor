@@ -38,7 +38,7 @@ const controls = (tree: ReactNode) => {
   return { buttons, texts };
 };
 
-function mount(rpc: (input: Record<string, unknown>) => Promise<Reply>, data = offer, dueAt: string | null = null) {
+function mount(rpc: (input: Record<string, unknown>) => Promise<Reply>, data: typeof offer & { key?: string } = offer, dueAt: string | null = null) {
   const { react, render, unmount } = deferredReact();
   cleanups.push(unmount);
   const calls: Array<Record<string, unknown>> = [];
@@ -54,7 +54,7 @@ function mount(rpc: (input: Record<string, unknown>) => Promise<Reply>, data = o
   };
   const { TopicOffer } = loadHermesScoped<{ TopicOffer: typeof Component }>("../client/topic-offer.tsx", modules);
   const open = vi.fn();
-  const props = { agentId: "agent-1", item: { data: { ...data, dueAt } }, theme: { colors: {} }, open };
+  const props = { agentId: "agent-1", item: { data: { ...data, dueAt } }, theme: { colors: { foregroundMuted: "muted" } }, open };
   let tree: ReactNode = render(() => TopicOffer(props as never));
   const settle = async () => {
     for (let i = 0; i < 12; i++) {
@@ -65,6 +65,7 @@ function mount(rpc: (input: Record<string, unknown>) => Promise<Reply>, data = o
   };
   return {
     calls, open, respond, settle,
+    nodes: () => { const found: Element[] = []; walk(tree, node => { if (node.type === "Text") found.push(node); }); return found; },
     view: () => controls(tree),
     async press(label: string) {
       const button = controls(tree).buttons.find(candidate => candidate.label === label);
@@ -135,7 +136,7 @@ describe("separate-work card", () => {
     const title = "LSA • ADHOC • REVIEW STALE PRS";
     const h = mount(async () => ({ ...verified(title), keyFailed: true, keyMessage: "Jira issue EXA-42 is closed; the chat key was not changed." }), offer, null);
     const view = await h.settle();
-    expect(view.texts).toContain("Opened: LSA • ADHOC • REVIEW STALE PRS The key could not be set: Jira issue EXA-42 is closed; the chat key was not changed.");
+    expect(view.texts).toContain("Opened: LSA • ADHOC • REVIEW STALE PRS\nThe key could not be set: Jira issue EXA-42 is closed; the chat key was not changed.");
     expect(view.buttons.map(button => button.label)).toEqual(["Open chat", "Bring back here"]);
   });
 
@@ -156,7 +157,7 @@ describe("separate-work card", () => {
   });
 
   it("shows several named leads and opens nothing", async () => {
-    const message = "Several chats already work on EXA-123: LSA • EXA-123 • First, LSA • EXA-123 • Second. Nothing was opened; choose one yourself.";
+    const message = "Several chats already work on EXA-123: LSA • EXA-123 • First, LSA • EXA-123 • Second. Nothing was opened. Open the right chat and give it this summary.";
     const h = mount(async () => ({ state: "ambiguous", names: ["LSA • EXA-123 • First", "LSA • EXA-123 • Second"], message }), offer, null);
     const view = await h.settle();
     expect(view.texts).toContain(message);
@@ -169,7 +170,7 @@ describe("separate-work card", () => {
       : verified(), offer, null);
     await h.settle();
     const view = await h.press("Bring back here");
-    expect(view.texts).toContain("Opened: LSA • EXA-42 • REVIEW STALE PRS It is still working. Bring it back here when it has finished; nothing was archived.");
+    expect(view.texts).toContain("Opened: LSA • EXA-42 • REVIEW STALE PRS\nIt is still working. Bring it back here when it has finished; nothing was archived.");
     expect(view.buttons.map(button => button.label)).toEqual(["Open chat", "Bring back here"]);
   });
 
@@ -215,5 +216,33 @@ describe("separate-work card", () => {
     await h.settle();
     const view = await h.press("Keep it here");
     expect(view.texts).toEqual(["Continuing here"]);
+  });
+
+  it("shows the offer's Jira key as its own muted line under the summary", async () => {
+    const h = mount(async () => ({ state: "offered", dueAt: null }), { ...offer, key: "ASMA-99124" }, null);
+    const view = await h.settle();
+    expect(view.texts).toContain("Jira: ASMA-99124");
+    const keyNode = h.nodes().find(node => textOf(node.props.children) === "Jira: ASMA-99124");
+    expect(keyNode?.props.style).toMatchObject({ color: "muted" });
+  });
+
+  it("says when Kontor will try again while a retry is planned, and omits the line after the last try", async () => {
+    const retryAt = new Date(2026, 0, 1, 5, 25, 0).toISOString();
+    const h = mount(async () => ({ state: "refused", trigger: "auto", retryAt,
+      message: "OpenCode: Provider loading. Nothing was created." }), offer, null);
+    let view = await h.settle();
+    expect(view.texts).toContain("OpenCode: Provider loading. Nothing was created.\nKontor tries again at 05:25.");
+    expect(view.buttons.map(button => button.label)).toEqual(["Open now", "Keep it here"]);
+    const g = mount(async () => ({ state: "started", trigger: "auto", retryAt,
+      outcome: { requestId: "req", state: "unknown", title: "LSA • ADHOC • REVIEW STALE PRS", agentId: null, workspaceId: null,
+        message: "The creation outcome is unknown.", differences: [], persona: "supported", checkedAt: retryAt },
+      message: "The creation outcome is unknown." }), offer, null);
+    view = await g.settle();
+    expect(view.texts).toContain("The creation outcome is unknown.\nKontor tries again at 05:25.");
+    const exhausted = mount(async () => ({ state: "refused", trigger: "auto",
+      message: "OpenCode: Provider loading. Nothing was created." }), offer, null);
+    view = await exhausted.settle();
+    expect(view.texts).toContain("OpenCode: Provider loading. Nothing was created.");
+    expect(view.texts.join(" ")).not.toContain("Kontor tries again at");
   });
 });

@@ -2736,8 +2736,14 @@ model, effort and permission mode, never wider; a keyed offer sets the key on th
 new lead through `asma session key` and reports a key failure on the card. An
 existing lead for the key receives the summary as a queued message instead, and
 **Bring back here** queues the new lead's last answer to the source and archives
-the new lead only after that send is confirmed. The bot does not rename, start or
-archive a native session directly.
+the new lead only after that send is confirmed. A timer-started creation refusal
+that left no creation record retries once a minute at most ten times and shows
+the retry time until they are used up; a click keeps its answer and can try
+again, and a stored refused record gets a fresh creation id written before the
+next click creates. Keeping it here clears a planned retry. The card shows the
+offer's Jira key and puts a failed key, a still-working reason and a planned
+retry on their own line. The bot does not rename, start or archive a native
+session directly.
 
 The navigator adds the
 Kontor screen, sidebar row, the **Open Kontor** and **Back to Kontor** Command

@@ -429,5 +429,6 @@ export const topicChoice = defineRpc({
     keyMessage: z.string().optional(),
     broughtBack: z.boolean().optional(),
     names: z.array(z.string()).optional(),
+    retryAt: z.iso.datetime().optional(),
   }),
 });

@@ -277,6 +277,36 @@ describe("separate work offers", () => {
     expect(await f.rpc(offer, "read")).toEqual({ state: "stayed" });
   });
 
+  it("Keep it here stops a planned retry and clears its timer", async () => {
+    const f = await fixture();
+    const offer = await f.offer();
+    f.service.options.mockRejectedValueOnce(new Error("Host busy"));
+    await f.due(10 * 60_000);
+    const raw = await f.result(offer);
+    expect(raw).toMatchObject({ kind: "refused", retryable: true, retries: 0 });
+    expect(raw.retryAt).toBeTruthy();
+    expect(vi.getTimerCount()).toBeGreaterThan(0);
+    expect(await f.rpc(offer, "stay")).toEqual({ state: "stayed" });
+    expect(vi.getTimerCount()).toBe(0);
+    await f.due(60_000);
+    expect(f.value().creates).toHaveLength(0);
+    expect(f.service.options).toHaveBeenCalledTimes(1);
+    expect(await f.rpc(offer, "read")).toEqual({ state: "stayed" });
+  });
+
+  it("a retry timer that wakes after a stay choice in its offer files does nothing", async () => {
+    const f = await fixture();
+    const offer = await f.offer();
+    f.service.options.mockRejectedValueOnce(new Error("Host busy"));
+    await f.due(10 * 60_000);
+    expect((await f.result(offer)).retryAt).toBeTruthy();
+    await writeFile(join(f.root, "topics", offer.id + ".choice"), "stay", { mode: 0o600 });
+    await f.due(60_000);
+    expect(f.value().creates).toHaveLength(0);
+    expect(f.service.options).toHaveBeenCalledTimes(1);
+    expect(await f.rpc(offer, "read")).toEqual({ state: "stayed" });
+  });
+
   it("checks an unknown result after restart without creating again", async () => {
     const f = await fixture();
     const offer = await f.offer();
@@ -395,11 +425,14 @@ describe("separate work offers", () => {
     expect(later.key).toBeUndefined();
   });
 
-  it("a refused mode says why, waits for a click and the click reuses the same values", async () => {
+  it("a stored refused mode says why, waits for a click and the click reuses the same values", async () => {
     const f = await fixture();
     const offer = await f.offer();
-    const refused = outcome({ state: "refused", agentId: null, requestId: "x", message: "Mode plan cannot be carried. Nothing was created." });
-    f.createNext(() => refused);
+    f.createNext(input => {
+      const refused = outcome({ state: "refused", agentId: null, requestId: String(input.requestId), message: "Mode plan cannot be carried. Nothing was created." });
+      f.records.set(String(input.requestId), { request: { ...input }, outcome: refused });
+      return refused;
+    });
     await f.due(10 * 60_000);
     const afterTimer = await f.rpc(offer, "read");
     expect(afterTimer).toMatchObject({ state: "refused" });
@@ -448,11 +481,98 @@ describe("separate work offers", () => {
     const first = await f.rpc(offer, "start");
     expect(first.outcome?.state).toBe("unknown");
     expect(f.value().creates).toHaveLength(1);
+    expect((await f.stored(offer)).createId).toBe(stored.createId);
     f.onCheck(() => outcome({ requestId: stored.createId, agentId: "lead-1", title: "LSA • ADHOC • REVIEW STALE PRS" }));
     const second = await f.rpc(offer, "start");
     expect(f.value().creates).toHaveLength(1);
     expect(f.service.check).toHaveBeenCalledWith(stored.createId);
+    expect((await f.stored(offer)).createId).toBe(stored.createId);
     expect(second).toMatchObject({ state: "started", outcome: { state: "verified" } });
+  });
+
+  it("gives a new click a fresh creation id written before creation when the stored record is refused, but unknown keeps its id", async () => {
+    const f = await fixture();
+    const offer = await f.offer();
+    const originalId = (await f.stored(offer)).createId;
+    f.createNext(input => {
+      const refused = outcome({ state: "refused", agentId: null, requestId: String(input.requestId), message: "Mode plan cannot be carried. Nothing was created." });
+      f.records.set(String(input.requestId), { request: { ...input }, outcome: refused });
+      return refused;
+    });
+    expect(await f.rpc(offer, "start")).toMatchObject({ state: "refused", message: expect.stringContaining("Mode plan cannot be carried") });
+    expect(f.records.get(originalId)?.outcome?.state).toBe("refused");
+    let requestIdDuringCreate: string | undefined, persistedDuringCreate: string | undefined;
+    f.createNext(async input => {
+      requestIdDuringCreate = String(input.requestId);
+      persistedDuringCreate = (await f.stored(offer)).createId;
+      return outcome({ requestId: requestIdDuringCreate, agentId: "lead-2", title: "LSA • ADHOC • REVIEW STALE PRS" });
+    });
+    const second = await f.rpc(offer, "start");
+    expect(second).toMatchObject({ state: "started", outcome: { state: "verified" } });
+    const updated = await f.stored(offer);
+    expect(updated.createId).not.toBe(originalId);
+    expect(requestIdDuringCreate).toBe(updated.createId);
+    expect(persistedDuringCreate).toBe(updated.createId);
+    expect(f.value().creates).toHaveLength(2);
+    expect(f.records.get(originalId)?.outcome?.state).toBe("refused");
+    expect(f.records.get(updated.createId)?.outcome?.state).toBe("verified");
+
+    const g = await fixture();
+    const unknownOffer = await g.offer();
+    const unknownId = (await g.stored(unknownOffer)).createId;
+    g.createNext(input => {
+      const unknown = outcome({ state: "unknown", agentId: null, requestId: String(input.requestId), message: "Outcome unknown." });
+      g.records.set(String(input.requestId), { request: { ...input }, outcome: unknown });
+      return unknown;
+    });
+    expect((await g.rpc(unknownOffer, "start")).outcome?.state).toBe("unknown");
+    expect((await g.stored(unknownOffer)).createId).toBe(unknownId);
+    g.onCheck(() => outcome({ requestId: unknownId, agentId: "lead-1", title: "LSA • ADHOC • REVIEW STALE PRS" }));
+    const checked = await g.rpc(unknownOffer, "start");
+    expect(g.value().creates).toHaveLength(1);
+    expect(g.service.check).toHaveBeenCalledWith(unknownId);
+    expect((await g.stored(unknownOffer)).createId).toBe(unknownId);
+    expect(checked).toMatchObject({ state: "started", outcome: { state: "verified" } });
+  });
+
+  it("retries a timer's pre-dispatch refusal with no record once a minute at most ten times, keeps the reason, and lets a click try again", async () => {
+    const f = await fixture();
+    const offer = await f.offer();
+    const loading = () => outcome({ state: "refused", agentId: null, requestId: "x", message: "OpenCode: Provider loading. Nothing was created." });
+    for (let i = 0; i < 11; i += 1) f.createNext(loading);
+    await f.due(10 * 60_000);
+    let raw = await f.result(offer);
+    expect(raw).toMatchObject({ kind: "refused", trigger: "auto", retryable: true, retries: 0, message: "OpenCode: Provider loading. Nothing was created." });
+    expect(raw.retryAt).toBe(iso(Date.parse(START) + 11 * 60_000));
+    expect(await f.rpc(offer, "read")).toMatchObject({ state: "refused", message: "OpenCode: Provider loading. Nothing was created.", retryAt: raw.retryAt });
+    for (let retry = 1; retry <= 10; retry += 1) {
+      await f.due(60_000);
+      expect(f.value().creates).toHaveLength(1 + retry);
+    }
+    raw = await f.result(offer);
+    expect(raw).toMatchObject({ kind: "refused", trigger: "auto", retries: 10, message: "OpenCode: Provider loading. Nothing was created." });
+    expect(raw.retryAt).toBeUndefined();
+    expect(await f.rpc(offer, "read")).toMatchObject({ state: "refused", message: "OpenCode: Provider loading. Nothing was created." });
+    expect((await f.rpc(offer, "read")).retryAt).toBeUndefined();
+    await f.due(10 * 60_000);
+    expect(f.value().creates).toHaveLength(11);
+    expect(await f.rpc(offer, "start")).toMatchObject({ state: "started", outcome: { state: "verified" } });
+    expect(f.value().creates).toHaveLength(12);
+  }, 30_000);
+
+  it("keeps a click's refused answer without a timer and lets the person click again", async () => {
+    const f = await fixture();
+    const offer = await f.offer();
+    f.createNext(() => outcome({ state: "refused", agentId: null, requestId: "x", message: "OpenCode: Provider loading. Nothing was created." }));
+    const first = await f.rpc(offer, "start");
+    expect(first).toMatchObject({ state: "refused", trigger: "click", message: "OpenCode: Provider loading. Nothing was created." });
+    expect(first.retryAt).toBeUndefined();
+    expect(await f.result(offer)).toMatchObject({ kind: "refused", trigger: "click" });
+    expect((await f.result(offer)).retryable).toBeUndefined();
+    await f.due(10 * 60_000);
+    expect(f.value().creates).toHaveLength(1);
+    expect(await f.rpc(offer, "start")).toMatchObject({ state: "started", outcome: { state: "verified" } });
+    expect(f.value().creates).toHaveLength(2);
   });
 
   it("lets Keep it here dismiss a refused card and still keeps one open card per chat", async () => {
@@ -526,7 +646,7 @@ describe("separate work offers", () => {
     expect(g.value().creates).toHaveLength(1);
     expect(g.service.check).toHaveBeenCalledWith(storedUnknown.createId);
     expect(checked).toMatchObject({ state: "started", outcome: { state: "verified" } });
-  });
+  }, 30_000);
 
   it("resumes a choice written before a crash and checks its record instead of creating twice", async () => {
     const f = await fixture();
@@ -609,6 +729,7 @@ describe("separate work offers", () => {
     expect(after.state).toBe("ambiguous");
     expect(after.message).toContain("LSA • EXA-123 • First");
     expect(after.message).toContain("LSA • EXA-123 • Second");
+    expect(after.message).toContain("Nothing was opened. Open the right chat and give it this summary.");
     expect(f.value().creates).toHaveLength(0);
     expect(f.value().sends).toHaveLength(0);
     f.nextTurn("turn-2");

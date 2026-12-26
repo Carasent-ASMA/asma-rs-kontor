@@ -9,12 +9,18 @@ import { handOffOpen, withdrawHandOff } from "./session-actions";
 type Props = PluginTimelineItemProps<z.infer<typeof topicOffer>> & { open(outcome: CreateOutcome): void };
 type ActionName = "read" | "start" | "stay" | "check" | "bringback";
 
-function dueText(dueAt: string | null | undefined): string {
-  if (!dueAt) return "This looks like separate work. This chat keeps working.";
-  const date = new Date(dueAt);
-  if (Number.isNaN(date.getTime())) return "This looks like separate work. This chat keeps working.";
+function timeText(value: string | null | undefined): string | null {
+  if (!value) return null;
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return null;
   const hh = String(date.getHours()).padStart(2, "0"), mm = String(date.getMinutes()).padStart(2, "0");
-  return `This looks like separate work. A new chat opens at ${hh}:${mm} unless you choose. This chat keeps working.`;
+  return `${hh}:${mm}`;
+}
+
+function dueText(dueAt: string | null | undefined): string {
+  const time = timeText(dueAt);
+  if (!time) return "This looks like separate work. This chat keeps working.";
+  return `This looks like separate work. A new chat opens at ${time} unless you choose. This chat keeps working.`;
 }
 
 export function TopicOffer({ agentId, item: { data: offer }, theme: { colors }, open }: Props) {
@@ -58,24 +64,31 @@ export function TopicOffer({ agentId, item: { data: offer }, theme: { colors }, 
   if (reply?.state === "stayed") return <Text style={{ color: colors.foregroundMuted }}>Continuing here</Text>;
   const outcome = reply?.outcome;
   const opened = reply?.state === "started" && outcome && (outcome.state === "verified" || outcome.state === "differences") && outcome.agentId;
-  let status = "";
-  if (message) status = message;
-  else if (loading) status = "Checking…";
+  const statusLines: string[] = [];
+  if (message) statusLines.push(message);
+  else if (loading) statusLines.push("Checking…");
   else if (reply?.state === "started") {
     if (opened) {
-      status = `Opened: ${reply.title ?? outcome!.title}`;
-      if (reply.keyFailed) status += ` The key could not be set: ${reply.keyMessage ?? "unknown error"}`;
-      if (reply.broughtBack) status = "Brought back here.";
-      else if (reply.message) status += ` ${reply.message}`;
-    } else status = reply.message ?? "Checking the new chat…";
-  } else if (reply?.state === "sent" || reply?.state === "ambiguous") status = reply.message ?? "";
-  else if (reply?.state === "refused") status = reply.message ?? "Nothing was opened.";
-  else status = dueText(reply?.state === "offered" ? reply.dueAt : offer.dueAt);
+      if (reply.broughtBack) statusLines.push("Brought back here.");
+      else {
+        statusLines.push(`Opened: ${reply.title ?? outcome!.title}`);
+        if (reply.keyFailed) statusLines.push(`The key could not be set: ${reply.keyMessage ?? "unknown error"}`);
+        if (reply.message) statusLines.push(reply.message);
+      }
+    } else statusLines.push(reply.message ?? "Checking the new chat…");
+  } else if (reply?.state === "sent" || reply?.state === "ambiguous") statusLines.push(reply.message ?? "");
+  else if (reply?.state === "refused") statusLines.push(reply.message ?? "Nothing was opened.");
+  else statusLines.push(dueText(reply?.state === "offered" ? reply.dueAt : offer.dueAt));
+  if (!loading && !message && !(reply?.state === "started" && reply.broughtBack)) {
+    const retryAt = timeText(reply?.retryAt);
+    if (retryAt) statusLines.push(`Kontor tries again at ${retryAt}.`);
+  }
 
   return <View testID="kontor-topic-offer" style={{ backgroundColor: colors.surface1, padding: 12, borderRadius: 10, gap: 8 }}>
     <Text accessibilityRole="header" style={{ color: colors.foreground, fontWeight: "600" }}>{offer.topic}</Text>
     <Text selectable style={{ color: colors.foreground }}>{offer.handoff}</Text>
-    <Text accessibilityLiveRegion="polite" style={{ color: colors.foregroundMuted }}>{status}</Text>
+    {offer.key ? <Text selectable style={{ color: colors.foregroundMuted }}>Jira: {offer.key}</Text> : null}
+    <Text accessibilityLiveRegion="polite" style={{ color: colors.foregroundMuted }}>{statusLines.join("\n")}</Text>
     {opened && reply?.trigger === "auto" && !reply.broughtBack ? <Text style={{ color: colors.foregroundMuted }}>Opened by itself.</Text> : null}
     <View style={{ flexDirection: "row", gap: 8, flexWrap: "wrap" }}>
       {!reply || reply.state === "offered" || reply.state === "refused" ? <>

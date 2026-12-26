@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { topicChoice, topicOffer } from "../../paseo-plugin/shared/session-create";
 import { SCENARIOS } from "../src/scenarios";
-import { SEPARATE_WORK_AGENT_ID, SEPARATE_WORK_STATE_IDS, separateWorkReply } from "../src/fixtures/separate-work";
+import { SEPARATE_WORK_AGENT_ID, SEPARATE_WORK_STATES, SEPARATE_WORK_STATE_IDS, separateWorkReply } from "../src/fixtures/separate-work";
 
 const DUE = "2026-10-20T09:32:00.000Z";
 const reply = (state: Parameters<typeof separateWorkReply>[0], action: Parameters<typeof separateWorkReply>[1] = "read") =>
@@ -16,17 +16,21 @@ describe("separate-work prototype scenario", () => {
 
   it("offers every required state a visible card reply", () => {
     expect(SEPARATE_WORK_STATE_IDS).toEqual([
-      "offer-time", "offer-no-time", "opening", "opened-click", "opened-auto", "kept",
+      "offer-time", "offer-no-time", "opening", "could-not-open-yet", "opened-click", "opened-auto", "kept",
       "sent", "several", "key-failed", "bringback-working",
     ]);
+    expect(SEPARATE_WORK_STATES.find(state => state.id === "could-not-open-yet")?.label).toBe("Could not open yet");
     expect(reply("offer-time")).toMatchObject({ state: "offered", dueAt: DUE });
     expect(reply("offer-no-time")).toMatchObject({ state: "offered", dueAt: null });
     expect(reply("opening")).toMatchObject({ state: "started", outcome: { state: "unknown", agentId: null } });
+    expect(reply("could-not-open-yet")).toMatchObject({ state: "refused", trigger: "auto",
+      message: "OpenCode: Provider loading. Nothing was created.", retryAt: "2026-10-20T09:33:00.000Z" });
     expect(reply("opened-click")).toMatchObject({ state: "started", trigger: "click", title: "LSA • ASMA-99124 • REVIEW STALE PRS" });
     expect(reply("opened-auto")).toMatchObject({ state: "started", trigger: "auto", title: "LSA • ASMA-99124 • REVIEW STALE PRS" });
     expect(reply("kept")).toEqual({ state: "stayed" });
     expect(reply("sent")).toMatchObject({ state: "sent", message: "Sent to LSA • ASMA-99123 • Existing work, which already works on this." });
-    expect(reply("several")).toMatchObject({ state: "ambiguous", names: ["LSA • ASMA-99124 • First", "LSA • ASMA-99124 • Second"] });
+    expect(reply("several")).toMatchObject({ state: "ambiguous", names: ["LSA • ASMA-99124 • First", "LSA • ASMA-99124 • Second"],
+      message: "Several chats already work on ASMA-99124: LSA • ASMA-99124 • First, LSA • ASMA-99124 • Second. Nothing was opened. Open the right chat and give it this summary." });
     expect(reply("key-failed")).toMatchObject({ state: "started", keyFailed: true, title: "LSA • ADHOC • REVIEW STALE PRS",
       keyMessage: "Jira issue ASMA-99124 is closed; the chat key was not changed." });
     expect(reply("bringback-working")).toMatchObject({ state: "started",
@@ -37,6 +41,7 @@ describe("separate-work prototype scenario", () => {
     expect(separateWorkReply("offer-time", "start", DUE)).toMatchObject({ state: "opened-click" });
     expect(separateWorkReply("offer-no-time", "stay", DUE)).toMatchObject({ state: "kept" });
     expect(separateWorkReply("opening", "check", DUE)).toMatchObject({ state: "opened-click", reply: { state: "started" } });
+    expect(separateWorkReply("could-not-open-yet", "start", DUE)).toMatchObject({ state: "opened-click", reply: { state: "started" } });
     expect(separateWorkReply("opened-auto", "bringback", DUE)).toMatchObject({ state: "brought-back",
       reply: { state: "started", broughtBack: true, message: "Brought back here." } });
     expect(separateWorkReply("bringback-working", "bringback", DUE)).toMatchObject({ state: "bringback-working",
