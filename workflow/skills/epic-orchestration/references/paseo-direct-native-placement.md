@@ -291,9 +291,12 @@ and its desk layout amendment.
   gets one `TSW • <ticket key> • <topic>` workspace in that desk. Routing, the
   tracker duty, the wall protocol and team staffing are in the
   [tickets-desk procedure](tickets-desk.md).
-- The PR review desk is its own durable desk project. Each pull request gets
+- For legacy room-based review only, the PR review desk is its own durable
+  desk project. Each pull request gets
   one PR Adam tab in that project's `TPM` workspace and one RSW review room with
   its declared review seats. `DESK • PR REVIEW` offers ad hoc creation only.
+  Direct review and the advisory desk require no PR Adam. The keeper routes
+  comments to the verified delivery lead under the [PR workflow](../../pr-review/SKILL.md#review-admission).
 
 ## Consultation callers and routing
 
