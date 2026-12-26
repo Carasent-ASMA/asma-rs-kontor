@@ -2366,6 +2366,106 @@ source summaries and empty-workspace snapshots refresh every 30 seconds, and
 pages read their exact sources on demand. A source-service
 failure marks retained data/preferences unavailable or stale and disables editing.
 
+### Fleet page
+
+**More → Fleet** (direct on desktop) reads the registered project's
+`orchestration/fleet.yml` and lets a person review and apply fleet changes
+without editing the file by hand. The page lists each team and role. A role row
+shows its name and its ordered steps. On a wide screen the steps use their full
+model names and have the same width, so the second choice of one role stands
+under the second choice of another. On a phone they stay short chips under the
+role name. The outlined step is the one new work gets now. The next step takes
+over at its limit. A step at its limit is struck through. Free fallbacks show
+**Free**. A vendor with no report is named under **Limit not reported**.
+
+Choosing a role opens its steps beside the list on a wide screen and in place of
+the list on a phone. When other roles share its chain, the editor offers
+**Change all N** or **Only ROLE**. Steps move up or down, can change model, can
+pick an effort when the model has effort levels, can be added as the last step,
+and can be removed while at least one step remains. A changed step keeps its
+effort when the new model has it. Otherwise it gets the usual effort (`xhigh`,
+`max`, `high`, then the model's last effort), or a bare alias when the model has
+no effort levels. In the step editor, model choices show each usable model with
+its vendor and room and leave out models already in the chain. Unavailable
+domains (`usable: false`) are never offered.
+
+**Replace a model** lists each model used by the draft with the number of roles
+that use it, paid models first and then by role count. After a model is chosen,
+the card offers the usable models to put in its place. The replacement covers
+every role at once and changes a shared chain once. It keeps a model already
+present in a chain once at its first place, leaves no empty step, preserves
+step order, and leaves unused chains and every other step alone. Choosing the
+same or an unknown model changes nothing.
+
+Group names prefer the template name, then the `groups` heading, then a readable
+last part, then `Team`, `Committee` or `Leadership`, while every advisor belongs
+to one `Advisors` group; IDs and hashes are never shown, duplicate group names
+are told apart, and leadership comes first. Role names are sentence case with
+known abbreviations (`LSA`, `TPM`, `PR`, `QA`, `UX`) and single letters upper
+case; an advisor with an ID takes its name from its chain. The fleet is shown
+immediately; vendor room arrives later from `fleet.room`, which reads ZeroSub
+through the same schema and account rule as Limit switch. The room line asks
+only for vendors of non-free models that a role's current chain uses, in the
+order Claude, ChatGPT, then as the models appear in the file, using proper
+labels (`Meta`, `Cursor`, `NVIDIA`, `xAI`, `DeepSeek`, `Z.AI`, `Tencent`,
+`Recursive`, with Limit switch's Claude and ChatGPT). It treats an unmanaged
+vendor, a signed-out or disabled account, malformed state or no answer as
+`unknown`, never `ready`. A settled room read is dropped once read so the next
+opening asks again.
+
+`fleet.read`, `fleet.check`, `fleet.apply` and `fleet.room` call
+`kontor-fleet` beside the configured `KONTOR_PLUGIN_CLI_COMMAND` (or
+`kontor-fleet` on `PATH` for a bare command) with a small environment: `PATH`,
+`HOME` and an optional `XDG_STATE_HOME`. The program is never given the
+plugin's state root, credentials or a shell. An older program without `edit`,
+no registered folder, or two registered folders is named in a clear sentence on
+the page instead of guessing.
+
+A check keeps the draft under its approval digest, writes nothing, and lists
+each changed role before and after with changed settings and the first usable
+model now. The review shows roles with the same change once with all their
+names, and keeps roles with different changes, settings or first usable model
+apart. Its footer names the number of changed roles and offers **Back to
+editing** and **Apply**.
+
+Repeated calls with the same revision and draft join that one
+program; a check that is still busy after 20 seconds answers
+`{state: "running"}`, the page asks again with the same draft while showing
+that it is checking, and the answer leaves the map once it has been read.
+Edits made while a check runs are never approved with the old answer. Applying
+sends the same draft and digest; the detached process outlives a plugin reload
+and keeps the exit code's JSON reason. Repeated calls with the same approval
+join that one process; a call that is still busy after 20 seconds answers
+`running`, so the page asks again without holding any single plugin call past
+Paseo's 25-second limit. A new check giving the same approval clears a settled
+apply job, never a running one. A read is stopped after 20 seconds and a check
+after 90 seconds, with `SIGTERM` first and `SIGKILL` a few seconds later so the
+program can remove its private copy. The program's answer maps to `applied` only for `applied` or
+`unchanged`, `restored` for a refusal or restored fleet, and `uncertain` for
+anything unclear; `reason` is shown as given. After `uncertain` the page reads
+the active fleet again; `Review the change again.` is restored only on the
+first apply call and uncertain on a later poll. A restored or refused change
+keeps the edits on the page. The program prints `edit` answers, roles and
+group order in file order, and omits `; before:` when a changed chain had no
+earlier comment.
+
+When the folder's `fleet.yml` differs from the running service, the page shows
+**The file has changes that are not active yet** and allows review and apply
+without another edit. The page and its RPC contract cover only fleet roles,
+steps and vendor room.
+
+The program edits YAML by source marks, not by re-dumping the document:
+untouched chains, comments, name lines, two-alternative steps, models without
+efforts and shared anchors keep their bytes. A changed chain's name comment
+records `# changed in Kontor YYYY-MM-DD; before: ...` (a later change updates
+only the date). The first remaining use of an anchor carries it, so moving or
+removing the carrier keeps other chains valid. The final strict parse must
+equal the old document plus the draft, or the write is refused. Checks happen
+in a private `0700` copy outside the configuration folder, removed afterwards.
+Apply takes the enrollment and selection locks before the draft reaches the
+folder, rechecks the folder, goes through the existing apply path, and restores
+the previous fleet on failure or `SIGTERM`.
+
 ### Historical Jira field projection
 
 The `jira` source reads a bounded projection of the existing Tokenomics
@@ -3047,7 +3147,7 @@ All values are optional and read from the daemon environment:
 | --- | --- | --- |
 | `KONTOR_PLUGIN_STATE_ROOT` | `~/.local/state/kontor/asma` | State root argument passed to `kontor-mcp`. |
 | `KONTOR_PLUGIN_MCP_COMMAND` | `kontor-mcp` | Command used for the composed server. |
-| `KONTOR_PLUGIN_CLI_COMMAND` | `kontor` | Local fleet selection command for New chat fallback and native takeover (`fleet-policy-resolve`). |
+| `KONTOR_PLUGIN_CLI_COMMAND` | `kontor` | Local fleet selection command for New chat fallback and native takeover (`fleet-policy-resolve`); the Fleet page runs `kontor-fleet` beside it. |
 | `KONTOR_PLUGIN_ASMA_COMMAND` | none | Absolute installed `asma` executable for Jira and plan-export reads and the chat-key command. When absent, the plugin resolves `~/.local/bin/asma`, the configured workspace's `.venv/bin/asma`, and standard absolute install locations; it never runs a shell or a caller-supplied command. |
 | `KONTOR_PLUGIN_PASEO_COMMAND` | `paseo`; on Windows, the running desktop `Paseo.exe` | Installed public Paseo CLI used for naming a new chat, the archived-session title and the bounded exact-source stop. On Windows these need the Paseo desktop app, because a `.cmd`/`.ps1` shim cannot be started; set the absolute path to `Paseo.exe` when the daemon does not run from it. |
 | `KONTOR_PLUGIN_PASEO_HOME` | `PASEO_HOME`, else none | Optional `--home` passed to that public CLI, which takes one daemon selector, so the home wins over the host; never from a review or UI caller. |

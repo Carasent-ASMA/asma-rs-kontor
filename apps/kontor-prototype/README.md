@@ -36,6 +36,17 @@ the panel and the next sibling do not overlap. It reports the fixture's missing
 PR desk and shared work catalog projections separately from errors in the
 account flows.
 
+## Fleet page preview
+
+Use `?scenario=fleet` to open the Fleet page with fictional models, roles, chains
+and vendor room. The data has a model used by several roles and shared chains,
+so **Replace a model** and the grouped review have something to show. The page
+draws the real plugin Fleet layout: full model names and aligned step widths on
+wide screens, short chips on phones, role step editing, model replacement and
+review before apply. The Kontor answers are simulated in page memory and never
+write files. Append `&fleet=not-active`, `&fleet=refuse`, `&fleet=timeout`,
+`&fleet=room-unknown` or `&fleet=slow` to exercise those states.
+
 ## Tokenomics report preview
 
 The candidate targets Paseo 0.13.2 or later, matching the SDK used for the native
@@ -179,6 +190,7 @@ All reference scenario IDs remain available. Each uses fictional data only.
 
 | ID | Scenario |
 | --- | --- |
+| `fleet` | Fleet: fictional roles, full names, replace a model and grouped review (simulated) |
 | `tokenomics` | Native Tokenomics: all 19 report pages, synthetic usage/review/delivery data |
 | `tokenomics-scroll` | 73 synthetic delivery rows, continuous bounded reads and complete CSV |
 | `tokenomics-local` | The same native client over the explicit bounded server-side local report source |

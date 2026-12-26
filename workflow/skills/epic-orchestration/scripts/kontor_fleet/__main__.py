@@ -21,7 +21,7 @@ if __name__ == "__main__" and not __package__:
 
     raise SystemExit(entry())
 
-from . import direct, dispatch, guidance, watcher  # noqa: E402
+from . import direct, dispatch, edit, guidance, watcher  # noqa: E402
 from .apply import _reason, command, watcher_setting  # noqa: E402
 from .project import (  # noqa: E402
     OtherConfiguration,
@@ -67,6 +67,9 @@ def _commands() -> argparse.ArgumentParser:
     change = commands.add_parser("apply", help="Activate the edited fleet in the local Kontor service.")
     change.add_argument("--yes", metavar="DIGEST", help="Approve exactly the change that an earlier run showed.")
     change.add_argument("--label", help="Also count the roles that this watcher still covers.")
+    page = commands.add_parser("edit", help="Read the fleet or check and apply a Fleet page draft.")
+    page.add_argument("--draft", metavar="-", help="Read one JSON draft from standard input.")
+    page.add_argument("--yes", metavar="DIGEST", help="Apply exactly the checked draft with this approval.")
     tick = commands.add_parser("tick", help="Observe enrolled orphans from an existing watcher.")
     tick.add_argument("--label", help="Name the authorized watcher job.")
     authorize = commands.add_parser("authorize-recovery", help="Amend an existing stopped watcher.")
@@ -336,6 +339,19 @@ def run(args: argparse.Namespace):
     guessed = args.config_dir is None
     if guessed:
         args.config_dir = enrolled()
+    if args.action == "edit":
+        if args.yes is not None and args.draft is None:
+            raise ValueError("A draft is required with --yes.")
+        if args.draft is not None:
+            if args.draft != "-":
+                return {"status": "held", "operation": "edit",
+                        "reason": "Read the draft from standard input with --draft -."}
+            try:
+                payload = json.load(sys.stdin)
+            except (ValueError, OSError):
+                return {"status": "held", "operation": "edit", "reason": "Expected a fleet draft."}
+            return edit.command(args.config_dir, payload, approval=args.yes)
+        return edit.read(args.config_dir)
     if args.action == "apply":
         project = Project(args.config_dir, create_state=False)
         if guessed:
@@ -609,7 +625,7 @@ def main() -> int:
         selected = os.environ.get("KONTOR_CONFIG_DIR", "").strip()
         if selected:
             args.config_dir = Path(selected)
-    if args.config_dir is None and args.action not in ("apply", "plan"):
+    if args.config_dir is None and args.action not in ("apply", "edit", "plan"):
         parser.error("the following arguments are required: --config-dir")
     if args.action == "plan":
         try:
@@ -627,7 +643,7 @@ def main() -> int:
     except (ValueError, KeyError, OSError, sqlite3.Error, direct.yaml.YAMLError) as error:
         reason = _reason(error)
         held = {"status": "held", "operation": args.action}
-        if args.action == "apply":
+        if args.action in ("apply", "edit"):
             held["reason"] = reason
         print(reason, file=sys.stderr)
         if person:
@@ -638,7 +654,7 @@ def main() -> int:
         if result["status"] == "cancelled":
             print("Nothing was changed.", file=sys.stderr)
         return 0
-    print(json.dumps(result, sort_keys=True))
+    print(json.dumps(result, sort_keys=args.action != "edit"))
     rows = result if isinstance(result, list) else [result]
     return int(any(isinstance(row, dict) and row.get("status") == "held" for row in rows))
 

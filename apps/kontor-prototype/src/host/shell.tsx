@@ -63,7 +63,7 @@ export function HostShell() {
     // With the Kontor sidebar chosen the host opens on a conversation, as Paseo does; the full screen stays one press away on the header item.
     const sessions = KONTOR_SIDEBAR ? fixtureSessions().filter((value) => !value.agent.archivedAt) : [];
     const first = sessions.find((value) => value.agent.status === "running") ?? sessions[0];
-    const start: HostRoute = first ? { kind: "agent", agentId: first.agent.id } : { kind: "screen", screenId: "sessions", params: scenario.start?.sheet ? { sheet: scenario.start.sheet } : scenario.start?.tab === "Settings" ? { tab: "Settings" } : {} };
+    const start: HostRoute = first ? { kind: "agent", agentId: first.agent.id } : { kind: "screen", screenId: "sessions", params: scenario.start?.sheet ? { sheet: scenario.start.sheet } : scenario.start?.tab && scenario.start.tab !== "Sessions" ? { tab: scenario.start.tab } : {} };
     return [start];
   });
   const [logOpen, setLogOpen] = useState(false);

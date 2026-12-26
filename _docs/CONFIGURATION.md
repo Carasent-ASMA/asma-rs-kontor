@@ -3184,6 +3184,81 @@ registered private folders by the one rule (deepest workspace match when
 several contain the current folder; otherwise it refuses and names the
 choices). With none registered, it names `kontor fleet bind`.
 
+### Reading and checking a fleet from the Fleet page
+
+The Fleet page shows each team and role with its ordered steps. On a wide screen
+a role row uses full model names and aligned step widths; on a phone it shows
+short chips under the role name. The outlined step is the one new work gets now,
+a step at its limit is struck through, free fallbacks show **Free**, and a
+vendor with no report is named under **Limit not reported**. Choosing a role
+opens its step editor: steps move up or down, change model, pick an effort, add
+a step or remove one. A role that shares its chain can change all its roles or
+only itself. A changed step keeps its effort when the new model has it, otherwise
+uses `xhigh`, `max`, `high` or the model's last effort, or a bare alias when the
+model has no effort levels.
+
+**Replace a model** lists each model used by the draft with its role count and
+replaces it in every role at once. It keeps a new model already present once at
+its first place, leaves no empty step, preserves order, changes a shared chain
+once for all its roles, and leaves unused chains and every other step alone.
+Choosing the same or an unknown model changes nothing. The review groups roles
+with the same change once with all their names and keeps roles with different
+changes, settings or first usable model apart.
+
+`kontor-fleet edit` prints one JSON policy view from the folder named by
+`--config-dir` or `KONTOR_CONFIG_DIR`, or the registered folder. A saved
+snapshot folder named there is refused and nothing is written. The view has
+`revision` (SHA-256 of its `fleet.yml`), `active` (whether the running service
+holds exactly that file), `folder`, `models` (`alias`, `id`, `vendor`,
+`efforts`, `free`, and `usable: false` when the model's domain is declared
+unavailable; `free` is true when the model's domain name ends in `-free` or
+its id ends in `:free`), `chains`, `bindings`, `independent_of` and `groups`.
+`groups`
+maps `team/<id>`, `committee/<id>` and `leadership/<id>` to the single comment
+line directly above the group's first binding, after removing a trailing
+`(ABC-123)` note, when it is at most 40 characters and does not end with a
+period; other groups are omitted. It writes nothing, moves no saved selection
+and never prints accounts, host mappings or other private values.
+
+`kontor-fleet edit --draft -` reads `{revision, chains, bindings}` as complete
+maps from standard input. It validates every role and chain reference and every
+model and effort against the policy, builds the new YAML in memory, checks it
+with the same `prepare` path in a private `0700` copy outside the configuration
+folder (removed afterwards), and prints either `{status: "unchanged"}`,
+`{status: "approval_required", approval, roles, changes, restart}` with each
+role's before/after steps as lists, changed settings and first usable model now,
+or `{status: "held", reason}`. A stale revision has the exact reason `The fleet
+file changed since this page read it.` Missing or unknown roles, missing or
+empty chains, invalid strict names or steps and deleting a chain are refused.
+Checking writes nothing in the configuration folder and moves no selection.
+
+The rewrite uses source marks: other chains, comments between chains and steps,
+name-line comments, two-alternative steps, models without effort levels and
+shared anchors (`&name [..]` / `*name`) keep their bytes. An unchanged step
+keeps its line and comment even when it moves. When an anchor carrier is moved
+or removed, the first remaining use in document order carries the anchor and
+later uses stay aliases. A changed chain's name-line comment becomes
+`# changed in Kontor YYYY-MM-DD; before: <old comment>`; a later change updates
+only the date. A final strict parse of the new text must equal the old document
+with only `chains` and `bindings` replaced by the draft; any other difference
+refuses the write.
+
+`kontor-fleet edit --draft - --yes DIGEST` rechecks the draft and applies only
+when the digest is still the same. It takes the enrollment and selection locks
+before putting the checked draft in the folder, verifies the folder and files
+still match the checked state, prepares the real folder, and runs the existing
+apply path under those locks. The draft stays in the folder only while that
+update runs. A failure uses the existing restored/uncertain result and keeps the
+failed edits aside; `SIGTERM` triggers the same undo as Ctrl+C. The plugin's
+Fleet page calls these commands through its `fleet.read`, `fleet.check`,
+`fleet.apply` and `fleet.room` RPCs; room reads ZeroSub with Limit switch's
+schema and account rule, while no answer, an unmanaged vendor or a
+signed-out/disabled account stays `unknown`. A check waits at most 20 seconds
+per plugin call and then answers `{state: "running"}`; repeating the same
+revision and draft joins that check, and its answer leaves the map once it has
+been read. The program stops a check after 90 seconds and a read after 20
+seconds.
+
 To see how many approved roles the watcher still covers after the change, name
 the watcher in `orchestration/tooling.yml`. `label` is its launchd label and
 `schema` is needed only when its record uses another one:

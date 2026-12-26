@@ -97,6 +97,18 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The Kontor Paseo plugin's **More → Settings → Hide chat tabs** device setting
   hides Paseo's workspace tab row while a chat is open and the Kontor sidebar
   view is shown; the row stays for a file or terminal (ASMA-9792).
+- **More → Fleet** shows each team and role with ordered model steps, free
+  fallbacks and each vendor's room, and lets a person edit steps or replace one
+  model in every role without hand-editing YAML. Wide screens show full model
+  names and aligned steps; phones show compact chips. Review groups roles that
+  get the same change once with all their names before **Apply**, which uses
+  an exact approval digest, enrollment and selection locks. A check writes
+  nothing. The YAML rewrite touches only changed chains, bindings and name
+  comments, preserves comments, alternatives, effort-less models and shared
+  anchors, refuses any strict-parse mismatch, keeps a hand edit saved during
+  a replacement, and restores the previous fleet on failure or `SIGTERM`.
+  Replacement keeps a model already present once at its first place, leaves
+  no empty step and changes shared chains once (ASMA-9809).
 - `kontor workspace list|open|doctor` and `kontor prompt` replace the present
   project commands, with values read from the selected config folder:
   `project.workspaces` (default `workspaces`) and optional `project.work_prompt`
