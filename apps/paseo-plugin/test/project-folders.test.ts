@@ -1,13 +1,36 @@
-import { mkdir, mkdtemp, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { mkdir, mkdtemp, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, parse } from "node:path";
 import type { PaseoWorkspace } from "@getpaseo/client";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { folderWorkspace, inspectFolder, verifySelection } from "../server/project-folders";
 import { emptyProjects, projectForPath, projectLibrarySchema, readProjectFolder } from "../shared/project-folders";
 
+const statDev = vi.hoisted(() => ({ value: null as bigint | null }));
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const real = await importOriginal<typeof import("node:fs/promises")>();
+  const mockedStat = (async (...args: unknown[]) => {
+    const [path, options] = args as [Parameters<typeof real.stat>[0], { bigint?: boolean } | undefined];
+    const stats = options?.bigint ? await real.stat(path, { bigint: true }) : await real.stat(path);
+    if (statDev.value === null) return stats;
+    const copy = Object.create(Object.getPrototypeOf(stats), Object.getOwnPropertyDescriptors(stats));
+    Object.defineProperty(copy, "dev", { value: options?.bigint ? statDev.value : Number(statDev.value), enumerable: true, configurable: true });
+    return copy;
+  }) as typeof real.stat;
+  return { ...real, stat: mockedStat };
+});
+
+const digest = (parts: string[]) => "folder:" + createHash("sha256").update(JSON.stringify(parts)).digest("hex");
+async function oldFormId(hostId: string, path: string, requested?: string) {
+  const canonical = await realpath(path);
+  const info = await stat(canonical, { bigint: true });
+  return digest([hostId, canonical, String(info.dev), String(info.ino), ...(requested === undefined ? [] : [requested])]);
+}
+
 const roots: string[] = [];
 afterEach(async () => {
+  statDev.value = null;
   for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true });
 });
 async function directory() {
@@ -131,6 +154,99 @@ describe("host folder library", () => {
     await rename(path, path + "-old");
     await mkdir(path);
     await expect(verifySelection(async () => library, id)).rejects.toThrow("selection");
+  });
+
+  it("keeps a folder ID, alias ID and selection when another device number is reported", async () => {
+    const root = await directory(), path = join(root, "physical"), alias = join(root, "logical");
+    await mkdir(path);
+    await symlink(path, alias);
+    statDev.value = 16777244n;
+    const first = await inspectFolder("home", alias, "verify");
+    statDev.value = 16777240n;
+    const second = await inspectFolder("home", alias, "verify");
+    expect(first.aliasId).toBeDefined();
+    expect(second.id).toBe(first.id);
+    expect(second.aliasId).toBe(first.aliasId);
+    const project = { id: first.id, path, name: "Garden", icon: "Leaf", color: "#75bb8b" };
+    const library = projectLibrarySchema.parse({ ...emptyProjects("home"), selected: first.id, projects: [project] });
+    await expect(verifySelection(async () => library, first.id)).resolves.toEqual(project);
+  });
+
+  it("accepts an old-form direct ID, reports it in matchingIds and saves the new form", async () => {
+    const root = await directory(), path = join(root, "garden");
+    await mkdir(path);
+    const oldId = await oldFormId("home", path);
+    const saved = { id: oldId, path, name: "Garden", icon: "Leaf", color: "#75bb8b" } as const;
+    const library = projectLibrarySchema.parse({ ...emptyProjects("home"), selected: oldId, projects: [saved] });
+    const verified = readProjectFolder.output.parse(await inspectFolder("home", path, "verify", library));
+    expect(verified.id).not.toBe(oldId);
+    expect(verified.matchingIds).toEqual([oldId]);
+    await expect(verifySelection(async () => library, oldId)).resolves.toEqual(saved);
+    const migrated = { ...saved, id: verified.id };
+    const savedLibrary = projectLibrarySchema.parse({ ...library, selected: verified.id, projects: [migrated] });
+    await expect(verifySelection(async () => savedLibrary, verified.id)).resolves.toEqual(migrated);
+    expect((await inspectFolder("home", path, "verify", savedLibrary)).matchingIds).toEqual([verified.id]);
+  });
+
+  it("accepts an old-form workspacePath alias ID, reports it in matchingIds and saves the new alias", async () => {
+    const root = await directory(), path = join(root, "physical"), workspacePath = join(root, "original");
+    await mkdir(path);
+    await symlink(path, workspacePath);
+    const oldAlias = await oldFormId("home", workspacePath, workspacePath);
+    const saved = { id: oldAlias, name: "Project", path, workspacePath, icon: "House", color: "#75bb8b" } as const;
+    const library = projectLibrarySchema.parse({ ...emptyProjects("home"), selected: oldAlias, projects: [saved] });
+    const verified = readProjectFolder.output.parse(await inspectFolder("home", workspacePath, "verify", library));
+    expect(verified.path).toBe(path);
+    expect(verified.aliasId).toBeDefined();
+    expect(verified.aliasId).not.toBe(oldAlias);
+    expect(verified.matchingIds).toEqual([oldAlias]);
+    expect((await inspectFolder("home", path, "verify", library)).matchingIds).toEqual([oldAlias]);
+    await expect(verifySelection(async () => library, oldAlias)).resolves.toEqual(saved);
+    const migrated = { ...saved, id: verified.aliasId! };
+    const savedLibrary = projectLibrarySchema.parse({ ...library, selected: migrated.id, projects: [migrated] });
+    await expect(verifySelection(async () => savedLibrary, migrated.id)).resolves.toEqual(migrated);
+    expect((await inspectFolder("home", workspacePath, "verify", savedLibrary)).matchingIds).toEqual([migrated.id]);
+  });
+
+  it("still refuses old-form IDs after replacement, on another host or with a changed alias target", async () => {
+    const root = await directory(), path = join(root, "garden");
+    await mkdir(path);
+    const oldId = await oldFormId("home", path);
+    const saved = { id: oldId, path, name: "Garden", icon: "Leaf", color: "#75bb8b" } as const;
+    const library = projectLibrarySchema.parse({ ...emptyProjects("home"), selected: oldId, projects: [saved] });
+    await expect(verifySelection(async () => ({ ...library, hostId: "away" }), oldId)).rejects.toThrow("selection");
+    const moved = path + "-old";
+    await rename(path, moved);
+    await mkdir(path);
+    await expect(verifySelection(async () => library, oldId)).rejects.toThrow("selection");
+    expect((await inspectFolder("home", path, "verify", library)).matchingIds).toEqual([]);
+    await rm(path, { recursive: true });
+    await rename(moved, path);
+    const workspacePath = join(root, "original"), target = path, other = join(root, "other");
+    await mkdir(other);
+    await symlink(target, workspacePath);
+    const oldAlias = await oldFormId("home", workspacePath, workspacePath);
+    const linked = { id: oldAlias, name: "Project", path: target, workspacePath, icon: "House", color: "#75bb8b" } as const;
+    const aliasLibrary = projectLibrarySchema.parse({ ...emptyProjects("home"), selected: oldAlias, projects: [linked] });
+    await expect(verifySelection(async () => aliasLibrary, oldAlias)).resolves.toEqual(linked);
+    await rm(workspacePath);
+    await symlink(other, workspacePath);
+    await expect(verifySelection(async () => aliasLibrary, oldAlias)).rejects.toThrow("selection");
+    expect((await inspectFolder("home", workspacePath, "verify", aliasLibrary)).matchingIds).toEqual([]);
+  });
+
+  it("does not guess an old device number after a restart", async () => {
+    const root = await directory(), path = join(root, "garden");
+    await mkdir(path);
+    statDev.value = 16777244n;
+    const oldId = await oldFormId("home", path);
+    const saved = { id: oldId, path, name: "Garden", icon: "Leaf", color: "#75bb8b" } as const;
+    const library = projectLibrarySchema.parse({ ...emptyProjects("home"), selected: oldId, projects: [saved] });
+    statDev.value = 16777240n;
+    await expect(verifySelection(async () => library, oldId)).rejects.toThrow("selection");
+    const verified = await inspectFolder("home", path, "verify", library);
+    expect(verified.id).not.toBe(oldId);
+    expect(verified.matchingIds).toEqual([]);
   });
 });
 

@@ -228,6 +228,69 @@ describe("project root editor", () => {
     expect(model.rpc["sessions.create"]).not.toHaveBeenCalled();
   });
 
+  it.each(["direct", "workspacePath"] as const)
+  ("saves an old-form %s project with its new-form ID without treating the folder as replaced", async kind => {
+    const p = panel();
+    const linked = { ...selected, path: "/volume/catalog", workspacePath: selected.path };
+    if (kind === "workspacePath") model.settings.values = { ...DEFAULT_ORGANIZATION_SETTINGS,
+      projectLibrary: { ...library, projects: [linked, other] } };
+    p.edit("ASMA");
+    if (kind === "direct") expect(p.input().props.value).toBe(selected.path);
+    else expect(p.input().props.value).toBe(linked.path);
+    const root = kind === "direct"
+      ? { path: selected.path, id: folder("c"), matchingIds: [selected.id] }
+      : { path: linked.path, id: folder("d"), matchingIds: [selected.id] };
+    const newId = kind === "direct" ? folder("c") : folder("e");
+    const migrated = { ...root, aliasId: newId };
+    p.verify.mockResolvedValue(root);
+    if (kind === "workspacePath") p.verify.mockResolvedValueOnce(root).mockResolvedValueOnce(migrated);
+    await p.save();
+    expect(model.settings.save).toHaveBeenCalledExactlyOnceWith({ ...DEFAULT_ORGANIZATION_SETTINGS,
+      projectLibrary: { ...library, selected: newId,
+        projects: [kind === "direct" ? { ...selected, id: newId } : { ...linked, id: newId }, other] } }, "rev-1");
+    expect(p.onClose).toHaveBeenCalledExactlyOnceWith(undefined);
+  });
+
+  it("keeps the old workspace for an old-form alias project and saves its new alias ID", async () => {
+    const p = panel();
+    p.edit("ASMA");
+    p.change("/volume/catalog");
+    const root = { path: "/volume/catalog", id: folder("d"), matchingIds: [selected.id] };
+    p.verify.mockResolvedValueOnce(root);
+    await p.save();
+    expect(model.settings.save).not.toHaveBeenCalled();
+    expect(p.render().some(n => [n.props.children].flat().includes(selected.path))).toBe(true);
+    const alias = { ...root, aliasId: folder("e") };
+    p.verify.mockResolvedValueOnce(root).mockResolvedValueOnce(alias);
+    await p.save("Keep workspace");
+    expect(text(p.render())).not.toContain("must point to the same folder");
+    expect(model.settings.save).toHaveBeenCalledExactlyOnceWith({ ...DEFAULT_ORGANIZATION_SETTINGS,
+      projectLibrary: { ...library, selected: folder("e"),
+        projects: [{ ...selected, id: folder("e"), path: root.path, workspacePath: selected.path }, other] } }, "rev-1");
+    expect(p.onClose).toHaveBeenCalledExactlyOnceWith(undefined);
+  });
+
+  it("never treats a saved canonical ID alone as the workspace alias", async () => {
+    const p = panel();
+    const saved = { ...selected };
+    model.settings.values = { ...DEFAULT_ORGANIZATION_SETTINGS,
+      projectLibrary: { ...library, projects: [saved, other] } };
+    p.edit("ASMA");
+    p.change("/volume/catalog");
+    const offered = { path: "/volume/catalog", id: folder("d"), matchingIds: [saved.id] };
+    p.verify.mockResolvedValueOnce(offered);
+    await p.save();
+    expect(model.settings.save).not.toHaveBeenCalled();
+    // The saved project now carries the checked folder's canonical ID, not its alias ID.
+    saved.id = offered.id;
+    const root = { path: "/volume/catalog", id: offered.id, matchingIds: [saved.id] };
+    const alias = { ...root, aliasId: folder("e") };
+    p.verify.mockResolvedValueOnce(root).mockResolvedValueOnce(alias);
+    await p.save("Keep workspace");
+    expect(text(p.render())).toContain("must point to the same folder");
+    expect(model.settings.save).not.toHaveBeenCalled();
+  });
+
   it("offers to retain the existing workspace when the operator enters its direct root", async () => {
     const p = panel();
     p.edit("ASMA"); p.change("/volume/catalog");
