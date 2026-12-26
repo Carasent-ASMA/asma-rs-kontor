@@ -954,7 +954,7 @@ desk names its settings and what is wrong with them in the daemon log.
 | Key | Meaning |
 | --- | --- |
 | `checkers`, `specialists` | Model routes in the order they are tried: `company`, `provider`, `model` and an optional `effort`. Only `claude` and `opencode` routes can be limited to reading. |
-| `max_specialists`, `timeout_minutes` | The most specialists for one commit, and the time one session gets. |
+| `max_specialists`, `timeout_minutes` | The most specialists for one commit, and the total time one session gets for all its answers, waits and corrections together. |
 | `rules` | What needs a `specialist` (`security`, `database` or `contracts`): a `path` or a changed line of `code`, as patterns, with the `reason`. |
 | `rules_skip`, `no_text` | Paths the rules skip, and files that need no reader. |
 | `live` | Where the desk works by itself. Without it the desk starts nothing. |

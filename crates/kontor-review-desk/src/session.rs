@@ -37,6 +37,8 @@ const ROOM_PAGE: u32 = 200;
 const MOST_ROOM_PAGES: usize = 64;
 /// Why there is no report when the company refuses more work for now.
 pub const LIMIT: &str = "usage limit reached";
+/// The row Paseo adds when a session's connection is cut.
+const CUT_MARKER: &str = "[System Error]";
 
 enum Lookup {
     Room(String),
@@ -327,11 +329,15 @@ impl<'a> Desk<'a> {
         read: impl Fn(&str) -> Result<T, String>,
     ) -> Result<(T, bool), String> {
         const MOST_CUTS: usize = 5;
+        let started = Instant::now();
+        let deadline = started + self.timeout;
         let mut seen = 0;
         let mut corrected = false;
         let mut cuts = 0;
         loop {
-            let text = self.answer(agent, model, limits, &mut seen).await?;
+            let text = self
+                .answer(agent, model, limits, &mut seen, started)
+                .await?;
             let problem = match text.as_deref().map_or_else(
                 || Err("the session stopped before it answered".to_owned()),
                 &read,
@@ -343,16 +349,22 @@ impl<'a> Desk<'a> {
             if text.as_deref().is_some_and(refuses) {
                 return Err(LIMIT.to_owned());
             }
-            let cut = text
-                .as_deref()
-                .is_none_or(|text| text.trim_start().starts_with("[System Error]"));
+            let cut = text.as_deref().is_none_or(|text| text.contains(CUT_MARKER));
             let body = if cut {
                 cuts += 1;
                 if cuts > MOST_CUTS {
                     return Err("the connection was cut".to_owned());
                 }
-                tokio::time::sleep(Duration::from_secs(30)).await;
-                "The connection was cut, go on where you stopped, finish with the complete JSON object and nothing else.".to_owned()
+                let left = deadline.saturating_duration_since(Instant::now());
+                let wait = Duration::from_secs(30).min(left);
+                if wait.is_zero() {
+                    return Err("the session took too long".to_owned());
+                }
+                tokio::time::sleep(wait).await;
+                if Instant::now() >= deadline {
+                    return Err("the session took too long".to_owned());
+                }
+                "The connection was cut. Go on where you stopped, and finish with the complete answer in the form you were asked for.".to_owned()
             } else {
                 if corrected {
                     return Err(problem);
@@ -363,12 +375,19 @@ impl<'a> Desk<'a> {
                     "The desk has no usable answer from you: {problem}. Finish the review if you had not, then answer with the complete JSON object and nothing else. These were your instructions:\n\n{prompt}"
                 )
             };
-            let accepted: PaseoMessageAccepted = self
-                .call(
+            let left = deadline.saturating_duration_since(Instant::now());
+            let accepted: PaseoMessageAccepted = match tokio::time::timeout(
+                left,
+                self.call(
                     PaseoRpc::send_message(id(), agent, &id(), &body),
                     "PaseoMessageAccepted",
-                )
-                .await?;
+                ),
+            )
+            .await
+            {
+                Ok(result) => result?,
+                Err(_) => return Err("the session took too long".to_owned()),
+            };
             if !accepted.accepted {
                 return Err("the session did not take the correction".to_owned());
             }
@@ -384,11 +403,15 @@ impl<'a> Desk<'a> {
         model: &Model,
         limits: &Value,
         seen: &mut u64,
+        started: Instant,
     ) -> Result<Option<String>, String> {
-        let started = Instant::now();
         let mut resting_since = None;
         while started.elapsed() < self.timeout {
-            tokio::time::sleep(POLL).await;
+            let left = self.timeout.saturating_sub(started.elapsed());
+            tokio::time::sleep(POLL.min(left)).await;
+            if started.elapsed() >= self.timeout {
+                return Err("the session took too long".to_owned());
+            }
             let now: Value = self
                 .read(|| PaseoRpc::agent_fetch(id(), agent), "PaseoAgentAnswer")
                 .await?;
@@ -469,7 +492,12 @@ fn check_session(
 
 /// Whether an answer that holds no report says that the usage limit is reached.
 fn refuses(text: &str) -> bool {
-    text.len() < 300 && text.to_lowercase().contains("limit")
+    let from = match text.rfind(CUT_MARKER) {
+        Some(at) => &text[at..],
+        None if text.len() < 300 => text,
+        None => return false,
+    };
+    from.to_lowercase().contains("limit")
 }
 
 /// The assistant text at the end of the page, if it is newer than `seen`.
@@ -534,16 +562,21 @@ mod tests {
     }
 
     /// A Paseo with one session that rests at once and says, turn by turn, what
-    /// is listed. An empty turn is a session that broke off.
+    /// is listed. Each turn holds its assistant rows. An empty turn is a session
+    /// that broke off without an answer.
     #[derive(Debug)]
     struct Script {
-        turns: Vec<&'static str>,
+        turns: Vec<Vec<&'static str>>,
         /// The model that runs, whatever was asked for.
         running: &'static str,
         sent: AtomicUsize,
         asked: AtomicUsize,
         stopped: AtomicUsize,
+        running_polls: Mutex<Vec<usize>>,
     }
+
+    const CUT: &str = "[System Error] The operation timed out.";
+    const CUT_MESSAGE: &str = "The connection was cut. Go on where you stopped, and finish with the complete answer in the form you were asked for.";
 
     #[async_trait::async_trait]
     impl PaseoTransport for Script {
@@ -592,18 +625,46 @@ mod tests {
                 }
                 "send_agent_message_request" => {
                     let body = request.message["text"].as_str().unwrap();
-                    assert!(body.contains("complete JSON object and nothing else"));
+                    assert!(
+                        body == CUT_MESSAGE
+                            || body.contains("complete JSON object and nothing else"),
+                        "{body}"
+                    );
                     self.sent.fetch_add(1, Ordering::Relaxed);
                     serde_json::json!({"agentId": "a", "accepted": true})
                 }
+                "fetch_agent_request" => {
+                    let busy = {
+                        let mut polls = self.running_polls.lock().unwrap();
+                        polls.get_mut(turn).is_some_and(|left| {
+                            if *left > 0 {
+                                *left -= 1;
+                                true
+                            } else {
+                                false
+                            }
+                        })
+                    };
+                    let mut snapshot = agent.clone();
+                    snapshot["status"] = serde_json::json!(if busy {
+                        "running"
+                    } else if broken {
+                        "error"
+                    } else {
+                        "idle"
+                    });
+                    serde_json::json!({ "agent": snapshot })
+                }
                 "fetch_agent_timeline_request" => {
                     let mut items = vec![("tool_call", "")];
-                    for said in &self.turns[..=turn] {
+                    for rows in &self.turns[..=turn] {
                         items.push(("user_message", "go"));
-                        items.push(match *said {
-                            "" => ("tool_call", ""),
-                            said => ("assistant_message", said),
-                        });
+                        if rows.is_empty() {
+                            items.push(("tool_call", ""));
+                        }
+                        for said in rows {
+                            items.push(("assistant_message", said));
+                        }
                     }
                     serde_json::to_value(page(&items)).unwrap()
                 }
@@ -617,36 +678,56 @@ mod tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn a_cut_waits_thirty_seconds_before_asking_to_go_on() {
-        let script = Script {
-            turns: vec!["[System Error] The operation timed out.", "good"],
-            running: "m",
+    fn script(turns: Vec<Vec<&'static str>>, running: &'static str) -> Script {
+        let polls = vec![0; turns.len()];
+        Script {
+            turns,
+            running,
             sent: AtomicUsize::new(0),
             asked: AtomicUsize::new(0),
             stopped: AtomicUsize::new(0),
-        };
-        let desk = Desk {
-            paseo: &script,
-            workspace: "w".to_owned(),
-            room: PathBuf::from("/"),
-            timeout: Duration::from_secs(600),
-        };
-        let model = Model {
+            running_polls: Mutex::new(polls),
+        }
+    }
+
+    fn model() -> Model {
+        Model {
             company: "c".to_owned(),
             provider: "claude".to_owned(),
             model: "m".to_owned(),
             effort: None,
+        }
+    }
+
+    async fn run_script(
+        script: &Script,
+        timeout: Duration,
+    ) -> (Result<(u32, bool), String>, Duration) {
+        let desk = Desk {
+            paseo: script,
+            workspace: "w".to_owned(),
+            room: PathBuf::from("/"),
+            timeout,
         };
         let started = Instant::now();
         let answer = desk
-            .ask(&model, "REV A", &BTreeMap::new(), "go", |text| match text {
-                "good" => Ok(()),
-                _ => Err("wrong form".to_owned()),
+            .ask(&model(), "REV A", &BTreeMap::new(), "go", |text| {
+                if text.contains("good") {
+                    Ok(42)
+                } else {
+                    Err("wrong form".to_owned())
+                }
             })
-            .await;
-        assert!(answer.is_ok(), "{answer:?}");
-        let elapsed = started.elapsed();
+            .await
+            .map(|(value, seat)| (value, seat.corrected));
+        (answer, started.elapsed())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cut_waits_thirty_seconds_before_asking_to_go_on() {
+        let script = script(vec![vec![CUT], vec!["good"]], "m");
+        let (answer, elapsed) = run_script(&script, Duration::from_secs(600)).await;
+        assert_eq!(answer.unwrap(), (42, false));
         assert!(elapsed >= Duration::from_secs(30), "{elapsed:?}");
         assert!(elapsed < Duration::from_secs(31), "{elapsed:?}");
         assert_eq!(script.sent.load(Ordering::Relaxed), 1);
@@ -654,13 +735,24 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_wrong_form_gets_one_correction_and_a_cut_does_not_use_it() {
-        let cut = "[System Error] The operation timed out.";
-        let cuts: Vec<&str> = std::iter::repeat_n(cut, 6).collect();
-        for (turns, running, sent, corrected, result, reason) in [
-            (vec!["good"], "m", 0, Some(false), true, None),
-            (vec!["bad", "good"], "m", 1, Some(true), true, None),
+        let rate_cut = "I check the rate limit ... [System Error] The operation timed out.";
+        let long_limit: &'static str = Box::leak(
+            format!("[System Error] {} usage limit reached", "x".repeat(320)).into_boxed_str(),
+        );
+        let cuts: Vec<Vec<&'static str>> = std::iter::repeat_n(vec![CUT], 6).collect();
+        // (turns, running, sent, corrected, ok, reason)
+        let cases = [
+            (vec![vec!["good"]], "m", 0, Some(false), true, None),
             (
-                vec!["bad", "bad", "good"],
+                vec![vec!["bad"], vec!["good"]],
+                "m",
+                1,
+                Some(true),
+                true,
+                None,
+            ),
+            (
+                vec![vec!["bad"], vec!["bad"], vec!["good"]],
                 "m",
                 1,
                 None,
@@ -668,15 +760,88 @@ mod tests {
                 Some("wrong form"),
             ),
             // A cut waits and asks to go on without using the one correction.
-            (vec![cut, "good"], "m", 1, Some(false), true, None),
-            (vec![cut, "bad", "good"], "m", 2, Some(true), true, None),
-            // No text at all is a cut too.
-            (vec!["", "good"], "m", 1, Some(false), true, None),
+            (
+                vec![vec![CUT], vec!["good"]],
+                "m",
+                1,
+                Some(false),
+                true,
+                None,
+            ),
+            (
+                vec![vec![CUT], vec!["bad"], vec!["good"]],
+                "m",
+                2,
+                Some(true),
+                true,
+                None,
+            ),
+            // Text written before the error row in one turn is a cut too.
+            (
+                vec![vec!["I started writing.", CUT], vec!["good"]],
+                "m",
+                1,
+                Some(false),
+                true,
+                None,
+            ),
+            (
+                vec![vec!["{\"blocking\":[", CUT], vec!["good"]],
+                "m",
+                1,
+                Some(false),
+                true,
+                None,
+            ),
+            // A readable answer that contains the marker stays accepted.
+            (
+                vec![vec!["good [System Error] tail"]],
+                "m",
+                0,
+                Some(false),
+                true,
+                None,
+            ),
+            // A limit before the last marker is not a refusal; the marker is a cut.
+            (
+                vec![vec![rate_cut], vec!["good"]],
+                "m",
+                1,
+                Some(false),
+                true,
+                None,
+            ),
+            // A long error row from the last marker on that names a limit is a refusal.
+            (
+                vec![vec![long_limit], vec!["good"]],
+                "m",
+                0,
+                None,
+                false,
+                Some(LIMIT),
+            ),
             // Six cuts end the session with the reason.
             (cuts, "m", 5, None, false, Some("the connection was cut")),
+            // After a cut, a wrong form is corrected once, not without end.
+            (
+                vec![vec![CUT], vec!["bad"], vec!["bad"], vec!["good"]],
+                "m",
+                2,
+                None,
+                false,
+                Some("wrong form"),
+            ),
+            (
+                vec![vec!["bad"], vec![CUT], vec!["bad"], vec!["good"]],
+                "m",
+                2,
+                None,
+                false,
+                Some("wrong form"),
+            ),
             // A refusal is still checked before a cut.
             (
-                vec!["[System Error] You've hit your limit", "good"],
+                vec![vec!["[System Error] You've hit your limit"], vec!["good"]],
                 "m",
                 0,
                 None,
@@ -685,51 +850,49 @@ mod tests {
             ),
             // Nobody asks again when the company refuses.
             (
-                vec!["You've hit your limit", "good"],
+                vec![vec!["You've hit your limit"], vec!["good"]],
                 "m",
                 0,
                 None,
                 false,
                 Some(LIMIT),
             ),
-            (vec!["good"], "free", 0, None, false, None),
-        ] {
-            let script = Script {
-                turns: turns.clone(),
-                running,
-                sent: AtomicUsize::new(0),
-                asked: AtomicUsize::new(0),
-                stopped: AtomicUsize::new(0),
-            };
-            let desk = Desk {
-                paseo: &script,
-                workspace: "w".to_owned(),
-                room: PathBuf::from("/"),
-                timeout: Duration::from_secs(600),
-            };
-            let model = Model {
-                company: "c".to_owned(),
-                provider: "claude".to_owned(),
-                model: "m".to_owned(),
-                effort: None,
-            };
-            let answer = desk
-                .ask(&model, "REV A", &BTreeMap::new(), "go", |text| match text {
-                    "good" => Ok(()),
-                    _ => Err("wrong form".to_owned()),
-                })
-                .await;
-            assert_eq!(answer.is_ok(), result, "{turns:?} {answer:?}");
+            (vec![vec!["good"]], "free", 0, None, false, None),
+        ];
+        for (turns, running, sent, corrected, ok, reason) in cases {
+            let script = script(turns.clone(), running);
+            let (answer, _) = run_script(&script, Duration::from_secs(600)).await;
+            assert_eq!(answer.is_ok(), ok, "{turns:?} {answer:?}");
             assert_eq!(script.sent.load(Ordering::Relaxed), sent, "{turns:?}");
-            // A session the desk gives up on does not keep running.
-            assert_eq!(script.stopped.load(Ordering::Relaxed), usize::from(!result));
+            assert_eq!(script.stopped.load(Ordering::Relaxed), usize::from(!ok));
             if let Some(reason) = reason {
                 let error = answer.unwrap_err();
                 assert!(error.contains(reason), "{turns:?}: {error}");
-            } else if result {
-                assert_eq!(Some(answer.unwrap().1.corrected), corrected, "{turns:?}");
+            } else if ok {
+                assert_eq!(answer.unwrap().1, corrected.unwrap(), "{turns:?}");
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_time_limit_covers_all_answers_together() {
+        let script = script(vec![vec!["bad"], vec!["good"]], "m");
+        *script.running_polls.lock().unwrap() = vec![150, 150];
+        let (answer, elapsed) = run_script(&script, Duration::from_secs(2)).await;
+        let error = answer.unwrap_err();
+        assert!(error.contains("took too long"), "{error}");
+        assert!(elapsed <= Duration::from_secs(2), "{elapsed:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn repeated_cuts_end_within_the_one_time_limit() {
+        let cuts: Vec<Vec<&'static str>> = std::iter::repeat_n(vec![CUT], 10).collect();
+        let script = script(cuts, "m");
+        let (answer, elapsed) = run_script(&script, Duration::from_secs(6)).await;
+        let error = answer.unwrap_err();
+        assert!(error.contains("took too long"), "{error}");
+        assert!(elapsed <= Duration::from_secs(6), "{elapsed:?}");
+        assert_eq!(script.stopped.load(Ordering::Relaxed), 1);
     }
 
     #[derive(Debug)]

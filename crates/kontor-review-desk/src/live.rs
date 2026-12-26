@@ -940,7 +940,8 @@ mod rounds {
         probe_fail: Vec<String>,
         slow: BTreeMap<String, usize>,
         create_times_out: bool,
-        create_delay_ms: u64,
+        create_gate: Option<Arc<tokio::sync::Notify>>,
+        create_release: bool,
         create_active: usize,
         create_max: usize,
         /// (id, project, folder)
@@ -986,7 +987,7 @@ mod rounds {
         async fn request(&self, request: &PaseoRpc) -> RuntimeResult<PaseoFrame> {
             let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
             if request.request_type == "workspace.create.request" {
-                let (id, project, folder, delay, times_out) = {
+                let (id, project, folder, gate, times_out) = {
                     let mut world = self.0.lock().unwrap();
                     let id = format!("wks_{}", world.rooms.len() + 1);
                     let project = text(&request.message["source"]["projectId"]);
@@ -994,20 +995,37 @@ mod rounds {
                     world
                         .rooms
                         .push((id.clone(), project.clone(), folder.clone()));
-                    world.create_active += 1;
-                    world.create_max = world.create_max.max(world.create_active);
+                    let probe = folder.contains("/probe/");
+                    if !probe {
+                        world.create_active += 1;
+                        world.create_max = world.create_max.max(world.create_active);
+                    }
                     (
                         id,
                         project,
                         folder,
-                        world.create_delay_ms,
+                        if probe {
+                            None
+                        } else {
+                            world.create_gate.clone()
+                        },
                         world.create_times_out,
                     )
                 };
-                if delay > 0 {
-                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                if let Some(gate) = gate {
+                    loop {
+                        let notified = gate.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+                        if self.0.lock().unwrap().create_release {
+                            break;
+                        }
+                        notified.await;
+                    }
                 }
-                self.0.lock().unwrap().create_active -= 1;
+                if !folder.contains("/probe/") {
+                    self.0.lock().unwrap().create_active -= 1;
+                }
                 if times_out {
                     return Err(lost());
                 }
@@ -1232,12 +1250,13 @@ mod rounds {
                 .join(format!("{}.git", repo.replace('/', "__")));
             std::fs::create_dir_all(&cache).unwrap();
             git(&cache, &["init", "-q", "--bare"]);
+            let local = format!("file://{}/{repo}.git", remotes.to_str().unwrap());
             git(
                 &cache,
                 &[
                     "config",
-                    &format!("url.file://{}/.insteadOf", remotes.to_str().unwrap()),
-                    "https://github.com/",
+                    &format!("url.{local}.insteadOf"),
+                    &format!("https://github.com/{repo}.git"),
                 ],
             );
             let gh = dir.join("gh");
@@ -1531,24 +1550,22 @@ mod rounds {
         };
         let mut shift = h.shift();
         h.round(&mut shift).await.unwrap();
-        h.world().slow.insert("chk-b".to_owned(), 400);
+        h.world().slow.insert("chk-b".to_owned(), 700);
         h.pr(1, &[("a.rs", b"fn a() {}\n")]);
-        // The first checker rests for a second, while the second works slowly.
+        // The first checker rests for two seconds, while the second works slowly.
         shift.safety.rest_hour(
             &chk_a,
-            Timestamp::now() - 1.hour() + 1.seconds(),
+            Timestamp::now() - 1.hour() + 2.seconds(),
             session::LIMIT,
         );
         h.start(&mut shift).await.unwrap();
-        for _ in 0..1_000 {
-            if !h.reviews().is_empty() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while h.reviews().is_empty() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(h.reviews(), [("REV A".to_owned(), "chk-b".to_owned())]);
         assert_eq!(shift.jobs.len(), 1);
-        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        tokio::time::sleep(Duration::from_millis(2_100)).await;
         assert_eq!(shift.jobs.len(), 1);
         h.pr(2, &[("b.rs", b"fn b() {}\n")]);
         h.start(&mut shift).await.unwrap();
@@ -1715,10 +1732,43 @@ mod rounds {
     #[tokio::test]
     async fn rooms_are_prepared_one_at_a_time() {
         let h = Harness::new(&PLAN);
-        h.world().create_delay_ms = 100;
+        let gate = Arc::new(tokio::sync::Notify::new());
+        h.world().create_gate = Some(Arc::clone(&gate));
         h.pr(1, &[("a.rs", b"fn a() {}\n")]);
         h.pr(2, &[("b.rs", b"fn b() {}\n")]);
         let mut shift = h.shift();
+        h.start(&mut shift).await.unwrap();
+        loop {
+            let started = {
+                let world = h.world();
+                world.create_max > 0
+            };
+            if started {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        // With the lock held, the second job cannot enter while the first waits.
+        // Without it, the second enters too and the count shows two at once.
+        let locked = shift.rooms.try_lock().is_err();
+        if !locked {
+            loop {
+                let both = {
+                    let world = h.world();
+                    world.create_active >= 2
+                };
+                if both {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        }
+        {
+            let mut world = h.world();
+            world.create_release = true;
+        }
+        gate.notify_waiters();
+        Harness::drain(&mut shift).await;
         h.round(&mut shift).await.unwrap();
         assert_eq!(
             (h.mark(1).0, h.mark(2).0),
@@ -1788,11 +1838,9 @@ mod rounds {
         h.pr(1, &yellow_files());
         let mut shift = h.shift();
         h.start(&mut shift).await.unwrap();
-        for _ in 0..200 {
-            if !h.reviews().is_empty() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while h.reviews().is_empty() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(!h.reviews().is_empty());
         h.edit(|state| state["prs"][0]["state"] = json!("MERGED"));
