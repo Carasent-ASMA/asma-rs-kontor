@@ -63,6 +63,28 @@ pub struct Live {
     pub replaces: String,
 }
 
+/// Whether a route may receive code: its company and any `service/...` prefix
+/// in the model name must both be allowed.
+///
+/// # Errors
+/// Names the company or service that is not in the settings.
+pub(crate) fn check_companies(
+    companies: &[String],
+    company: &str,
+    model: &str,
+) -> Result<(), String> {
+    let allowed = |name: &str| companies.iter().any(|allowed| allowed == name);
+    if !allowed(company) {
+        return Err(format!("company `{company}` is not in companies"));
+    }
+    if let Some((service, _)) = model.split_once('/')
+        && !allowed(service)
+    {
+        return Err(format!("service `{service}` is not in companies"));
+    }
+    Ok(())
+}
+
 impl Settings {
     /// Read and check one settings document.
     ///

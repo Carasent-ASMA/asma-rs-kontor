@@ -128,6 +128,7 @@ pub async fn check(
         .cloned()
         .or_else(|| claims.first().map(|claim| claim.ask.clone()));
     if let Some(who) = &confirms
+        && called.len() < settings.max_advisors
         && !called.contains(who)
     {
         called.push(who.clone());

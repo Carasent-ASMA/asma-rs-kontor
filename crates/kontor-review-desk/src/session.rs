@@ -17,7 +17,7 @@ use serde::Serialize;
 use serde_json::Value;
 use tokio::time::Instant;
 
-use crate::settings::Model;
+use crate::settings::{Model, check_companies};
 
 #[cfg(not(test))]
 const POLL: Duration = Duration::from_secs(5);
@@ -268,16 +268,7 @@ impl<'a> Desk<'a> {
         prompt: &str,
         read: impl Fn(&str) -> Result<T, String>,
     ) -> Result<(T, Seat), String> {
-        if !self
-            .companies
-            .iter()
-            .any(|company| company == &model.company)
-        {
-            return Err(format!(
-                "company `{}` is not allowed to receive code",
-                model.company
-            ));
-        }
+        check_companies(&self.companies, &model.company, &model.model)?;
         let started = Instant::now();
         let request = PaseoRpc::review_agent_create(ReviewCreate {
             request_id: id(),
@@ -583,9 +574,12 @@ mod tests {
         turns: Vec<Vec<&'static str>>,
         /// The model that runs, whatever was asked for.
         running: &'static str,
+        /// The model id the session reports.
+        name: &'static str,
         sent: AtomicUsize,
         asked: AtomicUsize,
         stopped: AtomicUsize,
+        creates: AtomicUsize,
         running_polls: Mutex<Vec<usize>>,
     }
 
@@ -619,7 +613,7 @@ mod tests {
                 prompt: "",
             });
             let agent = serde_json::json!({
-                "id": "a", "provider": "claude", "model": "m", "cwd": "/",
+                "id": "a", "provider": "claude", "model": self.name, "cwd": "/",
                 "status": if broken { "error" } else { "idle" },
                 "runtimeInfo": {"model": self.running},
                 "options": sent?.message["config"]["providerOptions"],
@@ -635,6 +629,7 @@ mod tests {
             }
             let payload = match request.request_type {
                 "create_agent_request" => {
+                    self.creates.fetch_add(1, Ordering::Relaxed);
                     serde_json::json!({"status": "agent_created", "agent": agent})
                 }
                 "send_agent_message_request" => {
@@ -697,9 +692,11 @@ mod tests {
         Script {
             turns,
             running,
+            name: "m",
             sent: AtomicUsize::new(0),
             asked: AtomicUsize::new(0),
             stopped: AtomicUsize::new(0),
+            creates: AtomicUsize::new(0),
             running_polls: Mutex::new(polls),
         }
     }
@@ -906,12 +903,70 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            error.contains("company `other` is not allowed to receive code"),
+            error.contains("company `other` is not in companies"),
             "{error}"
         );
+        assert_eq!(script.creates.load(Ordering::Relaxed), 0);
         assert_eq!(script.sent.load(Ordering::Relaxed), 0);
         assert_eq!(script.asked.load(Ordering::Relaxed), 0);
         assert_eq!(script.stopped.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_service_not_allowed_refuses_before_starting_a_session_and_an_allowed_one_starts() {
+        let mut refused_script = script(vec![vec!["good"]], "portal/flash");
+        refused_script.name = "portal/flash";
+        let desk = Desk {
+            paseo: &refused_script,
+            workspace: "w".to_owned(),
+            room: PathBuf::from("/"),
+            timeout: Duration::from_secs(600),
+            companies: vec!["north".to_owned()],
+        };
+        let mut refused = model();
+        refused.company = "north".to_owned();
+        refused.model = "portal/flash".to_owned();
+        let error = desk
+            .ask(&refused, "REV A", &BTreeMap::new(), "go", |_| Ok(()))
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains("service `portal` is not in companies"),
+            "{error}"
+        );
+        assert_eq!(refused_script.creates.load(Ordering::Relaxed), 0);
+        assert_eq!(refused_script.sent.load(Ordering::Relaxed), 0);
+        assert_eq!(refused_script.asked.load(Ordering::Relaxed), 0);
+        assert_eq!(refused_script.stopped.load(Ordering::Relaxed), 0);
+
+        // An allowed maker and service create one session.
+        let mut allowed_script = script(vec![vec!["good"]], "north/flash");
+        allowed_script.name = "north/flash";
+        let desk = Desk {
+            paseo: &allowed_script,
+            workspace: "w".to_owned(),
+            room: PathBuf::from("/"),
+            timeout: Duration::from_secs(600),
+            companies: vec!["north".to_owned()],
+        };
+        let mut allowed = model();
+        allowed.company = "north".to_owned();
+        allowed.model = "north/flash".to_owned();
+        let (value, seat) = desk
+            .ask(&allowed, "REV A", &BTreeMap::new(), "go", |text| {
+                if text.contains("good") {
+                    Ok(42)
+                } else {
+                    Err("wrong form".to_owned())
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(value, 42);
+        assert_eq!(seat.model, allowed);
+        assert_eq!(allowed_script.creates.load(Ordering::Relaxed), 1);
+        assert_eq!(allowed_script.sent.load(Ordering::Relaxed), 0);
+        assert_eq!(allowed_script.stopped.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test(start_paused = true)]

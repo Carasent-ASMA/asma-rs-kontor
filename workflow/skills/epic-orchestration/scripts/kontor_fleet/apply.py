@@ -454,12 +454,35 @@ def _desk_changes(
                 raise ApplyError(
                     f"{name} is not valid YAML; nothing was changed."
                 ) from None
-            return [f"The old {name} cannot be read, so the role changes cannot be shown."]
+            return [
+                f"{name}: changed, the old {name} cannot be read, so the role "
+                "changes cannot be shown."
+            ]
         if _same(before, after):
-            return [f"Only comments or layout changed in {name}."]
-        return _role_lines(before, after)
-    lines, _, _ = _changed_settings(old, new, name)
-    return lines
+            return [f"{name}: only comments or layout changed."]
+        return [f"{name}: changed."] + _role_lines(before, after)
+    lines, _, layout = _changed_settings(old, new, name)
+    if layout:
+        return [f"{name}: only comments or layout changed."]
+    if len(lines) == 1:
+        unreadable = (
+            f"The old {name} cannot be read, so the individual settings "
+            "cannot be compared."
+        )
+        if lines[0] == unreadable:
+            return [
+                f"{name}: changed, the old {name} cannot be read, so the "
+                "individual settings cannot be compared."
+            ]
+        general = (
+            f"{name} changed in a way that cannot be "
+            "shown setting by setting."
+        )
+        if lines[0] == general:
+            return [
+                f"{name}: changed in a way that cannot be shown setting by setting."
+            ]
+    return [f"{name}: changed."] + lines
 
 
 def _open_jobs(project: str) -> list[dict]:

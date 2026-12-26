@@ -1398,8 +1398,22 @@ def test_desk_settings_and_roles_are_shown_and_copied_without_restart(kontor):
     )
     (kontor.config / "orchestration/review-desk.yml").write_text(settings)
     (kontor.config / "packs/advisors.yml").write_text(roles)
+    plan = apply.prepare(kontor.config)
+    assert plan.changes[:2] == [
+        "orchestration/review-desk.yml: changed.",
+        "max_advisors: changed, 2 becomes 3",
+    ]
+    assert plan.changes[2] == "packs/advisors.yml: changed."
+    assert "advisors.security.personality: changed" in plan.changes[3:]
+    assert "advisors.security.looks_for: changed" in plan.changes[3:]
     result, text = change(kontor, answer=False)
     assert result["status"] == "cancelled"
+    assert 0 <= text.index("orchestration/review-desk.yml: changed.") < text.index(
+        "max_advisors: changed, 2 becomes 3"
+    )
+    assert 0 <= text.index("packs/advisors.yml: changed.") < text.index(
+        "advisors.security.personality: changed"
+    )
     assert "max_advisors: changed, 2 becomes 3" in text
     assert "advisors.security.personality: changed" in text
     assert "advisors.security.looks_for: changed" in text
@@ -1418,6 +1432,25 @@ def test_desk_settings_and_roles_are_shown_and_copied_without_restart(kontor):
     assert kontor.runs(kontor.original)
     assert not kontor.events
     assert kontor.project.selected() != before
+
+
+def test_comments_only_desk_edits_are_named_by_file(kontor):
+    add_desk(kontor)
+    for name in ("orchestration/review-desk.yml", "packs/advisors.yml"):
+        path = kontor.config / name
+        path.write_text(path.read_text() + "# note\n")
+    assert apply.prepare(kontor.config).changes == [
+        "orchestration/review-desk.yml: only comments or layout changed.",
+        "packs/advisors.yml: only comments or layout changed.",
+    ]
+    result, text = change(kontor)
+    assert result["status"] == "applied" and not result["restarted"]
+    assert "orchestration/review-desk.yml: only comments or layout changed." in text
+    assert "packs/advisors.yml: only comments or layout changed." in text
+    assert (kontor.folder / "orchestration/review-desk.yml").read_text() == (
+        DESK_SETTINGS + "# note\n"
+    )
+    assert (kontor.folder / "packs/advisors.yml").read_text() == DESK_ROLES + "# note\n"
 
 
 def test_desk_files_can_be_added_and_removal_is_refused(kontor):

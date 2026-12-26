@@ -10,7 +10,7 @@ use kontor_fleet::host_routes::{HostRoutes, QualificationSet, RuntimeMatrix};
 use kontor_fleet::{FleetError, FleetSnapshot};
 
 use crate::probe;
-use crate::settings::{Model, Settings};
+use crate::settings::{Model, Settings, check_companies};
 
 /// One route that was left out, and why.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -161,26 +161,6 @@ pub fn models(settings: &Settings, policy: &Policy, host: &HostRoutes, now: Time
     plan
 }
 
-fn allowed(settings: &Settings, company: &str) -> bool {
-    settings.companies.iter().any(|allowed| allowed == company)
-}
-
-fn service_of(model: &str) -> Option<&str> {
-    model.split_once('/').map(|(service, _)| service)
-}
-
-fn check_companies(settings: &Settings, company: &str, model: &str) -> Result<(), String> {
-    if !allowed(settings, company) {
-        return Err(format!("company `{company}` is not in companies"));
-    }
-    if let Some(service) = service_of(model)
-        && !allowed(settings, service)
-    {
-        return Err(format!("service `{service}` is not in companies"));
-    }
-    Ok(())
-}
-
 fn omit(omitted: &mut Vec<Omitted>, role: &str, route: &str, reason: String) {
     omitted.push(Omitted {
         role: role.to_owned(),
@@ -214,7 +194,7 @@ fn list(
         let account = &route.rung.provider.0;
         let canonical_model = &route.rung.model.0;
         let route_name = format!("{company}/{canonical_model} on {account}");
-        if let Err(reason) = check_companies(settings, &company, canonical_model) {
+        if let Err(reason) = check_companies(&settings.companies, &company, canonical_model) {
             omit(omitted, role, &route_name, reason);
             continue;
         }
@@ -236,7 +216,9 @@ fn list(
             }
         };
         let company = resolved.canonical_vendor.clone();
-        if let Err(reason) = check_companies(settings, &company, &resolved.route_model_id) {
+        if let Err(reason) =
+            check_companies(&settings.companies, &company, &resolved.route_model_id)
+        {
             omit(omitted, role, &route_name, reason);
             continue;
         }
@@ -753,6 +735,80 @@ routes:
         assert_eq!(
             described(&both.models.advisors["security"]),
             [("deepseek", "opencode-primary", "gateway/flash", None)]
+        );
+    }
+
+    #[test]
+    fn a_qualified_served_name_service_must_also_be_allowed() {
+        let qualified = HOST
+            .replace(
+                "      flash: deepseek/flash\n      gated: gateway/flash\n",
+                "      flash: gateway/flash-qualified\n      gated: gateway/flash\n",
+            )
+            .replace(
+                "    native_alias: opencode-primary\n    credential: env:EXAMPLE_A\n    serves:",
+                "    native_alias: opencode-primary\n    credential: env:EXAMPLE_A\n    qualification: 'opencode@1'\n    serves:",
+            )
+            .replace(
+                "  deepseek: [opencode-deepseek, opencode-deepseek2]",
+                "  deepseek: [opencode-deepseek]",
+            );
+        let hash = kontor_core::id::ContentHash::of(
+            b"route=opencode\nharness=opencode\nmodel=flash\ncanonical_model_id=deepseek/flash\ncanonical_vendor=deepseek\nroute_model_id=gateway/flash-qualified\nefforts=max\nrevision=1",
+        );
+        let qualification = format!(
+            "schema_version: 1\nrecords:\n  - route: opencode\n    harness: opencode\n    model: flash\n    canonical_model_id: deepseek/flash\n    canonical_vendor: deepseek\n    route_model_id: gateway/flash-qualified\n    efforts: [max]\n    revision: '1'\n    record_hash: '{hash}'\n"
+        );
+        let folder = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(folder.path().join("orchestration")).unwrap();
+        std::fs::write(folder.path().join("orchestration/fleet.yml"), FLEET).unwrap();
+        std::fs::write(
+            folder.path().join("orchestration/orchestration.yml"),
+            ORCHESTRATION,
+        )
+        .unwrap();
+        std::fs::write(
+            folder.path().join("orchestration/route-qualifications.yml"),
+            &qualification,
+        )
+        .unwrap();
+        activate_routes(state.path(), FLEET, ORCHESTRATION, Some(&qualification));
+        let active = load_policy(folder.path(), Some(state.path())).unwrap();
+        let host = HostRoutes::parse(&qualified).unwrap();
+        let settings = Settings::parse(SETTINGS).unwrap();
+        let plan = models(&settings, &active, &host, Timestamp::now());
+        assert!(
+            plan.omitted.iter().any(|omitted| {
+                omitted.role == "reviewer"
+                    && omitted.reason == "service `gateway` is not in companies"
+            }),
+            "{:?}",
+            plan.omitted
+        );
+        assert!(
+            plan.models
+                .reviewer
+                .iter()
+                .all(|model| model.model != "gateway/flash-qualified"),
+            "{:?}",
+            plan.models.reviewer
+        );
+
+        let allowed_settings = SETTINGS.replace(
+            "companies: [deepseek, meta, openai, anthropic]",
+            "companies: [deepseek, meta, openai, anthropic, gateway]",
+        );
+        let settings = Settings::parse(&allowed_settings).unwrap();
+        let plan = models(&settings, &active, &host, Timestamp::now());
+        assert_eq!(
+            described(&plan.models.reviewer)[0],
+            (
+                "deepseek",
+                "opencode-primary",
+                "gateway/flash-qualified",
+                Some("max")
+            )
         );
     }
 

@@ -2356,6 +2356,72 @@ bindings:
     }
 
     #[tokio::test]
+    async fn an_explicit_order_after_three_failed_tries_starts_no_fourth_try() {
+        let h = Harness::new(&PLAN);
+        h.says("chk-a", "REV A", Says::Refuse);
+        h.says("chk-b", "REV A", Says::Refuse);
+        h.pr(1, &[("auth.rs", b"fn a() {}\n")]);
+        for try_number in 1..=3 {
+            let mut shift = h.shift();
+            if try_number > 1 {
+                h.edit(|state| {
+                    state["prs"][0]["status"]["createdAt"] = json!(test_timestamp_old());
+                });
+            }
+            h.round(&mut shift).await.unwrap();
+            assert_eq!(h.mark(1).0, "ERROR");
+        }
+        let before = h.reviews().len();
+        let starts = || {
+            h.log()
+                .iter()
+                .filter(|line| line["event"] == "start")
+                .count()
+        };
+        assert_eq!(starts(), 3);
+        assert_eq!(
+            h.mark(1),
+            (
+                "ERROR".to_owned(),
+                "Not reviewed: no checker available.".to_owned()
+            )
+        );
+
+        h.edit(|state| {
+            state["prs"][0]["status"]["createdAt"] = json!(test_timestamp_old());
+            state["prs"][0]["comments"].as_array_mut().unwrap().push(
+                json!({"body": "/desk review",
+                    "createdAt": Timestamp::now().to_string(), "authorAssociation": "MEMBER",
+                    "viewerDidAuthor": false, "author": {"login": "someone"}}),
+            );
+        });
+        let mut restarted = h.shift();
+        h.round(&mut restarted).await.unwrap();
+        assert_eq!(
+            h.mark(1),
+            (
+                "ERROR".to_owned(),
+                "Not reviewed: it failed too often today.".to_owned()
+            )
+        );
+        assert_eq!(starts(), 3);
+        assert_eq!(h.reviews().len(), before, "no fourth review runs");
+
+        // Another restart does not start it either.
+        let mut restarted = h.shift();
+        h.round(&mut restarted).await.unwrap();
+        assert_eq!(
+            h.mark(1),
+            (
+                "ERROR".to_owned(),
+                "Not reviewed: it failed too often today.".to_owned()
+            )
+        );
+        assert_eq!(starts(), 3);
+        assert_eq!(h.reviews().len(), before, "no review runs after a restart");
+    }
+
+    #[tokio::test]
     async fn an_advisor_uses_its_own_chain_and_another_company() {
         let h = Harness::new(&Plan {
             reviewer: &["chk-a"],
@@ -2453,6 +2519,26 @@ bindings:
         assert_eq!(consultations.len(), 1, "{consultations:?}");
         assert_eq!(consultations[0]["specialist"], "security");
         assert_eq!(consultations[0]["questions"].as_array().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn zero_max_advisors_starts_no_advisor_even_with_a_claim() {
+        let h = Harness::new(&Plan { max: 0, ..PLAN });
+        let claim = r#"{"file":"plain.rs","line":1,"problem":"Wrong total","failure":"user sees wrong total","harm":"user_error","normal_use":true}"#;
+        h.says("chk-a", "REV A", Says::Report(checker(claim, "")));
+        h.pr(1, &[("plain.rs", b"fn plain() {}\n")]);
+        let mut shift = h.shift();
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(h.reviews(), [("REV A".to_owned(), "chk-a".to_owned())]);
+        assert_eq!(
+            h.mark(1),
+            ("SUCCESS".to_owned(), "Passed, open questions: 1".to_owned())
+        );
+        let results = h.results();
+        let last = results.last().unwrap();
+        assert!(!last["review"]["checker"].is_null(), "{last}");
+        let consultations = last["review"]["consultations"].as_array().unwrap();
+        assert!(consultations.is_empty(), "{consultations:?}");
     }
 
     #[tokio::test]
