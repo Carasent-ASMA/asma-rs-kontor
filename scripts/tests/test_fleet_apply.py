@@ -8,6 +8,8 @@ import random
 import re
 import signal
 import subprocess
+import sys
+import time
 from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
@@ -1439,4 +1441,147 @@ def test_round3_undo_keeps_a_hand_edit_made_before_the_replacement(
     assert kontor.fleet.read_bytes() == hand
     assert "stay as they are now: orchestration/fleet.yml" in str(reason.value)
     assert "could NOT be restored" not in str(reason.value)
+    assert kontor.runs(kontor.original)
+
+
+# --------------------------------------------------------------------------- round four
+
+ROUND4_CHILD = r"""
+import json
+import subprocess
+import sys
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import yaml
+
+from kontor_fleet import apply, direct, watcher
+from kontor_fleet.__main__ import main
+from test_fleet_apply import Kontor
+
+home = Path(sys.argv[1])
+phase = sys.argv[2]
+marker = Path(sys.argv[3])
+original = Path(sys.argv[4]).read_bytes()
+approval = sys.argv[5]
+
+service = Kontor.__new__(Kontor)
+service.config = home / "config"
+service.host = yaml.safe_load((service.config / "host.yml").read_text())
+service.folder = home / "service"
+service.state = home / "state"
+service.program = home / "bin/kontor-daemon"
+service.pid, service.events, service.fault, service.bundles = 7, [], "", {}
+service.now = service.ready = 0.0
+service.fleet = service.config / "orchestration/fleet.yml"
+service.original = original
+service.entry = service.config / "orchestration/orchestration.yml"
+service.original_entry = service.entry.read_bytes()
+service.accounts = (service.folder / "host.yml").read_bytes()
+active = home / "round4-active.json"
+
+def stand(bundle):
+    service.current = bundle
+    active.write_text(json.dumps(bundle))
+
+service.stand = stand
+stand(service.manifest(original))
+service.record(original)
+(service.state / "endpoint.json").write_text("{}")
+
+clock = SimpleNamespace(monotonic=lambda: service.now, sleep=service.sleep)
+apply.time = clock
+watcher._job_report = service.report
+direct.resolve_direct = service.resolve
+subprocess.run = service.run
+
+fired = []
+if phase == "after_activate":
+    original_activate = apply._activate
+
+    def activate_then_wait(plan, root, policy, entry):
+        original_activate(plan, root, policy, entry)
+        if not fired and root == plan.project.config:
+            fired.append(True)
+            marker.write_text("ready")
+            time.sleep(120)
+
+    apply._activate = activate_then_wait
+elif phase == "during_copy":
+    original_put = apply._put
+
+    def put_then_wait(path, data, *args, **kwargs):
+        if not fired and path.parent == service.folder / "orchestration":
+            fired.append(True)
+            marker.write_text("ready")
+            time.sleep(120)
+        return original_put(path, data, *args, **kwargs)
+
+    apply._put = put_then_wait
+else:
+    raise SystemExit("unknown phase")
+
+sys.argv = ["kontor_fleet", "--config-dir", str(service.config), "apply", "--yes", approval]
+raise SystemExit(main())
+"""
+
+
+@pytest.mark.parametrize("phase", ["after_activate", "during_copy"])
+def test_round4_sigterm_during_ordinary_apply_undoes_and_answers(kontor, tmp_path, phase):
+    kontor.edit()
+    approval = apply.prepare(kontor.config).approval
+    before = kontor.project.selected()
+    initial_bundle = copy.deepcopy(kontor.current)
+    home = kontor.config.parent
+    scratch = home / "round4"
+    scratch.mkdir()
+    original = scratch / "original-fleet.yml"
+    original.write_bytes(kontor.original)
+    marker = scratch / "phase-ready"
+    script = scratch / "run_apply.py"
+    script.write_text(ROUND4_CHILD)
+    root = Path(__file__).resolve().parents[2]
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, [
+        str(root / "scripts/tests"),
+        str(root / "workflow/skills/epic-orchestration/scripts"),
+        env.get("PYTHONPATH", ""),
+    ]))
+    process = subprocess.Popen(
+        [sys.executable, "-B", str(script), str(home), phase, str(marker),
+         str(original), approval],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        env=env, cwd=str(root),
+    )
+    try:
+        deadline = time.monotonic() + 30
+        while not marker.exists():
+            if process.poll() is not None:
+                out, err = process.communicate()
+                pytest.fail(f"child exited before {phase}: {process.returncode} {out!r} {err!r}")
+            if time.monotonic() > deadline:
+                process.kill()
+                out, err = process.communicate()
+                pytest.fail(f"child did not reach {phase}: {process.returncode} {out!r} {err!r}")
+            time.sleep(0.05)
+        process.send_signal(signal.SIGTERM)
+        out, err = process.communicate(timeout=30)
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+    assert process.returncode == 1
+    answer = json.loads(out.decode())
+    assert answer["status"] == "held" and answer["operation"] == "apply"
+    assert answer["reason"].startswith("Stopped. The previous fleet is back in Kontor.")
+    assert "The configuration folder is back too." in answer["reason"]
+    assert "could NOT be restored" not in answer["reason"]
+    assert err.decode().endswith(answer["reason"] + "\n")
+    active = json.loads((home / "round4-active.json").read_text())
+    assert active == initial_bundle
+    assert kontor.fleet.read_bytes() == kontor.original
+    assert (kontor.folder / "orchestration/fleet.yml").read_bytes() == kontor.original
+    assert (kontor.folder / "orchestration/orchestration.yml").read_bytes() == kontor.original_entry
+    assert kontor.project.selected() == before
     assert kontor.runs(kontor.original)

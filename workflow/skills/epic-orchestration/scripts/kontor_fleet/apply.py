@@ -183,6 +183,52 @@ def _ignore_stops():
             signal.signal(number, handler)
 
 
+@contextlib.contextmanager
+def stops_undo():
+    """Turn the first SIGINT or SIGTERM into a stop, then ignore later stops.
+
+    The first signal starts the way back while later signals are ignored until
+    this context ends, and the earlier handlers are restored after it.
+    """
+    numbers = [getattr(signal, name) for name in ("SIGINT", "SIGTERM") if hasattr(signal, name)]
+    if not numbers:
+        yield
+        return
+    try:
+        previous = [(number, signal.getsignal(number)) for number in numbers]
+    except (ValueError, OSError):
+        yield
+        return
+    stack = contextlib.ExitStack()
+    stopped = False
+
+    def stop(_signum, _frame):
+        nonlocal stopped
+        if stopped:
+            return
+        stopped = True
+        stack.enter_context(_ignore_stops())
+        raise KeyboardInterrupt()
+
+    try:
+        for number, _ in previous:
+            signal.signal(number, stop)
+    except (ValueError, OSError):
+        for number, handler in previous:
+            try:
+                signal.signal(number, handler)
+            except (ValueError, OSError):
+                pass
+        yield
+        return
+    try:
+        yield
+    finally:
+        stack.close()
+        for number, handler in previous:
+            signal.signal(number, handler)
+
+
 class _PutChanged(ApplyError):
     """The target no longer holds the content the caller last compared."""
 
@@ -750,7 +796,8 @@ def command(
             if not ask("Apply this change?"):
                 return dict(status="cancelled")
             approval = plan.approval
-        result = execute(plan, approval)
+        with stops_undo():
+            result = execute(plan, approval)
         show("Done. Kontor runs this fleet now.")
     try:
         owner = owner or observer(plan.project)

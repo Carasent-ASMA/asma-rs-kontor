@@ -14,7 +14,6 @@ import json
 import os
 import re
 import shutil
-import signal
 import tempfile
 from dataclasses import dataclass
 from datetime import date
@@ -637,7 +636,7 @@ def _group_headings(data: bytes) -> dict[str, str]:
 def read(config: Path) -> dict:
     """Return the page view without writing the folder or moving the selection."""
     try:
-        with _sigterm():
+        with apply.stops_undo():
             return _read(config)
     except KeyboardInterrupt:
         return {"status": "held", "operation": "edit", "reason": "Stopped."}
@@ -697,47 +696,6 @@ def _read(config: Path) -> dict:
 
 
 @contextlib.contextmanager
-def _sigterm():
-    numbers = [getattr(signal, name) for name in ("SIGINT", "SIGTERM") if hasattr(signal, name)]
-    if not numbers:
-        yield
-        return
-    try:
-        previous = [(number, signal.getsignal(number)) for number in numbers]
-    except (ValueError, OSError):
-        yield
-        return
-    stack = contextlib.ExitStack()
-    stopped = False
-
-    def stop(_signum, _frame):
-        nonlocal stopped
-        if stopped:
-            return
-        stopped = True
-        stack.enter_context(apply._ignore_stops())
-        raise KeyboardInterrupt()
-
-    try:
-        for number, _ in previous:
-            signal.signal(number, stop)
-    except (ValueError, OSError):
-        for number, handler in previous:
-            try:
-                signal.signal(number, handler)
-            except (ValueError, OSError):
-                pass
-        yield
-        return
-    try:
-        yield
-    finally:
-        stack.close()
-        for number, handler in previous:
-            signal.signal(number, handler)
-
-
-@contextlib.contextmanager
 def _edit_locks(project: Project):
     lock = project.state / "enrollment"
     lock.mkdir(mode=0o700, exist_ok=True)
@@ -747,7 +705,7 @@ def _edit_locks(project: Project):
 
 def command(config: Path, payload: object, *, approval: str | None = None) -> dict:
     try:
-        with _sigterm():
+        with apply.stops_undo():
             try:
                 result, info = _check(config, payload)
             except (ApplyError, SelectionError, OSError) as error:
