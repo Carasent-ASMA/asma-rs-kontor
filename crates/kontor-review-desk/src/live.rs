@@ -518,12 +518,21 @@ fn old_rooms(mut rooms: Vec<String>, open: &[Open], active: &[&Open]) -> Vec<Str
 }
 
 /// How one review attempt ended when it did not finish normally.
+#[derive(Debug)]
 enum ReviewError {
     /// The review failed and GitHub may record a retryable error mark.
     Retry(String, bool),
     /// Publication or durable evidence is held; never overwrite the existing
     /// mark or replay consultation work.
     Hold(String),
+}
+
+/// Result of one guarded status dispatch.
+enum MarkDispatch {
+    Accepted,
+    /// Current inputs or policy changed before dispatch; write nothing.
+    Stale,
+    Failed(String),
 }
 
 fn orders_book(
@@ -576,12 +585,10 @@ fn pending_missed(pending: &pending::Pending) -> Vec<String> {
     found
 }
 
-fn validate_saved_record(
+fn validate_marker_shape(
     record: &publication::Record,
-    pending: Option<&pending::Pending>,
     pr: &room::PullRequest,
     policy: &str,
-    settings: &Settings,
 ) -> Result<(), String> {
     let last = record
         .last
@@ -602,7 +609,7 @@ fn validate_saved_record(
         return Err("the saved marker is malformed".to_owned());
     }
     let word = parts[3];
-    let (expected_state, _) = match word {
+    let (expected_state, prefix_text) = match word {
         "passed" => ("success", "Passed"),
         "changes" => ("failure", "Changes needed"),
         "look" => ("pending", PERSON),
@@ -615,10 +622,32 @@ fn validate_saved_record(
             last.state
         ));
     }
+    if !last.text.starts_with(prefix_text) {
+        return Err("the saved mark text does not match its marker word".to_owned());
+    }
+    Ok(())
+}
+
+fn validate_saved_record(
+    record: &publication::Record,
+    pending: Option<&pending::Pending>,
+    pr: &room::PullRequest,
+    policy: &str,
+    settings: &Settings,
+    files: &[room::ChangedFile],
+) -> Result<(), String> {
+    validate_marker_shape(record, pr, policy)?;
+    let last = record
+        .last
+        .as_ref()
+        .ok_or_else(|| "the saved publication has no result".to_owned())?;
+    let scope = pending::scope(pr, policy);
     let Some(pending) = pending else {
         return Err("the saved publication evidence has no retained coverage".to_owned());
     };
-    pending.validate_preserved(settings)?;
+    // Independently verify the current changed files, fixed-rule risks, gaps
+    // and valid independent reports before trusting a restored result.
+    pending.validate(settings, files)?;
     let gaps: Vec<&str> = pending.gaps.iter().map(String::as_str).collect();
     let outcome = crate::report::decide(&pending.checker, &pending.consultations, vec![], &gaps);
     let missed = pending_missed(pending);
@@ -729,14 +758,89 @@ impl Job {
         Ok(true)
     }
 
+    async fn current_files(
+        &self,
+        pr: &room::PullRequest,
+    ) -> Result<Vec<room::ChangedFile>, ReviewError> {
+        let folder = self.live.folder.clone();
+        let pr = pr.clone();
+        tokio::task::spawn_blocking(move || room::inspect(&folder, &pr))
+            .await
+            .map_err(|error| {
+                ReviewError::Hold(format!("the changed files could not be inspected: {error}"))
+            })?
+            .map_err(|error| {
+                ReviewError::Hold(format!("the changed files could not be inspected: {error}"))
+            })
+    }
+
+    /// Dispatch one status write, revalidating current inputs and policy before
+    /// every attempt, including each retry after backoff.
+    async fn mark_checked<F>(
+        &self,
+        pr: &room::PullRequest,
+        state: &str,
+        text: &str,
+        stage: &str,
+        mut before_dispatch: F,
+    ) -> Result<MarkDispatch, ReviewError>
+    where
+        F: FnMut() -> Result<(), String>,
+    {
+        for attempt in 0..=forge::PAUSES.len() {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_secs(forge::PAUSES[attempt - 1])).await;
+            }
+            if !self.inputs_current(pr, stage).await? {
+                return Ok(MarkDispatch::Stale);
+            }
+            if !self.policy_current(pr).map_err(|error| {
+                ReviewError::Hold(format!(
+                    "the review policy could not be checked {stage}: {error}"
+                ))
+            })? {
+                warn!(
+                    repository = %pr.repository,
+                    number = pr.number,
+                    head = %pr.head,
+                    "the effective review policy changed {stage}"
+                );
+                return Ok(MarkDispatch::Stale);
+            }
+            before_dispatch().map_err(ReviewError::Hold)?;
+            match self.forge.mark_once(pr, state, text).await {
+                Ok(()) => return Ok(MarkDispatch::Accepted),
+                Err(reason) if forge::refused(&reason) => {
+                    return Ok(MarkDispatch::Failed(reason));
+                }
+                Err(reason) if attempt == forge::PAUSES.len() => {
+                    return Ok(MarkDispatch::Failed(reason));
+                }
+                Err(_) => {}
+            }
+        }
+        unreachable!("the status retry loop always returns")
+    }
+
     async fn run(self: Arc<Self>, open: Open) -> Refusal {
         match self.review(&open).await {
             Ok(refusal) => refusal,
             Err(ReviewError::Retry(reason, again)) => {
                 warn!(detail = %reason, "the review of {} failed", open.reference());
                 let text = not_reviewed(&reason, again);
-                if let Err(reason) = self.forge.mark(&open.pr, "error", &text).await {
-                    warn!(detail = %reason, "the failure could not be marked");
+                match self
+                    .mark_checked(&open.pr, "error", &text, "before marking a failure", || {
+                        Ok(())
+                    })
+                    .await
+                {
+                    Ok(MarkDispatch::Accepted | MarkDispatch::Stale) => {}
+                    Ok(MarkDispatch::Failed(reason)) => {
+                        warn!(detail = %reason, "the failure could not be marked");
+                    }
+                    Err(error) => {
+                        warn!(detail = ?error, "the failure mark is held");
+                    }
                 }
                 Refusal::None
             }
@@ -827,6 +931,11 @@ impl Job {
                 if let Err(error) = publication::remove(&self.live.folder, pr, &self.policy) {
                     return Err(ReviewError::Hold(error));
                 }
+                if resumed.is_some()
+                    && let Err(error) = pending::remove(&self.live.folder, pr, &self.policy)
+                {
+                    return Err(ReviewError::Hold(error));
+                }
                 record = None;
                 resumed = None;
                 admitted_orders = pending_orders.clone();
@@ -836,17 +945,30 @@ impl Job {
                     || now.has_desk_marker(&last.marker)
                     || now.marker_at(&last.marker).is_some();
                 if !marker_found {
-                    if current_record.post_receipt.state == publication::ReceiptState::Refused {
-                        if let Err(error) = publication::remove(&self.live.folder, pr, &self.policy)
-                        {
-                            return Err(ReviewError::Hold(error));
+                    match current_record.post_receipt.state {
+                        publication::ReceiptState::None => {
+                            // An unsent intent is not an uncertain effect. Keep
+                            // the record so work can publish the result again.
                         }
-                        record = None;
-                    } else {
-                        return Err(ReviewError::Hold(format!(
-                            "the review post for attempt {} is still pending",
-                            current_record.attempt
-                        )));
+                        publication::ReceiptState::Refused => {
+                            if let Err(error) =
+                                publication::remove(&self.live.folder, pr, &self.policy)
+                            {
+                                return Err(ReviewError::Hold(error));
+                            }
+                            record = None;
+                        }
+                        publication::ReceiptState::Attempted
+                        | publication::ReceiptState::Accepted => {
+                            if !resumed.as_ref().is_some_and(pending::Pending::has_missing) {
+                                return Err(ReviewError::Hold(format!(
+                                    "the review post for attempt {} is still pending",
+                                    current_record.attempt
+                                )));
+                            }
+                            // Consultation recovery proceeds independently
+                            // while this ambiguous post remains pending.
+                        }
                     }
                 } else {
                     let Some(pending_saved) = resumed.as_ref() else {
@@ -854,126 +976,205 @@ impl Job {
                             "the saved publication evidence has no retained coverage".to_owned(),
                         ));
                     };
-                    validate_saved_record(
+                    let files = self.current_files(pr).await?;
+                    match validate_saved_record(
                         &current_record,
                         Some(pending_saved),
                         pr,
                         &self.policy,
                         &self.configured,
-                    )
-                    .map_err(|detail| {
-                        ReviewError::Hold(format!(
-                            "the saved publication evidence is inconsistent: {detail}"
-                        ))
-                    })?;
-                    if !pending_saved.has_missing() {
-                        if !self.inputs_current(pr, "before restoring the mark").await? {
-                            return Ok(Refusal::None);
+                        &files,
+                    ) {
+                        Ok(()) => {
+                            if !pending_saved.has_missing() {
+                                let (state, text) = restored_from_last(last);
+                                let mut updated = current_record.clone();
+                                let folder = self.live.folder.clone();
+                                let policy = self.policy.clone();
+                                let dispatch = self
+                                    .mark_checked(
+                                        pr,
+                                        &state,
+                                        &text,
+                                        "before restoring the mark",
+                                        || {
+                                            updated.status_receipt = publication::Receipt {
+                                                state: publication::ReceiptState::Attempted,
+                                                detail: String::new(),
+                                            };
+                                            publication::save(&folder, &updated, pr, &policy)
+                                        },
+                                    )
+                                    .await?;
+                                match dispatch {
+                                    MarkDispatch::Accepted => {
+                                        updated.mark_set = true;
+                                        updated.status_receipt = publication::Receipt {
+                                            state: publication::ReceiptState::Accepted,
+                                            detail: String::new(),
+                                        };
+                                        let pending_now =
+                                            pending::load(&self.live.folder, pr, &self.policy)
+                                                .map_err(ReviewError::Hold)?;
+                                        let keep = last.text.ends_with(AGAIN)
+                                            || pending_now
+                                                .as_ref()
+                                                .is_some_and(pending::Pending::has_missing);
+                                        if keep {
+                                            publication::save(
+                                                &self.live.folder,
+                                                &updated,
+                                                pr,
+                                                &self.policy,
+                                            )
+                                            .map_err(ReviewError::Hold)?;
+                                        } else {
+                                            if pending_now.is_some()
+                                                && let Err(detail) = pending::remove(
+                                                    &self.live.folder,
+                                                    pr,
+                                                    &self.policy,
+                                                )
+                                            {
+                                                warn!(
+                                                    detail = %detail,
+                                                    "finished review evidence was kept"
+                                                );
+                                            }
+                                            let _ = publication::remove(
+                                                &self.live.folder,
+                                                pr,
+                                                &self.policy,
+                                            );
+                                            if let Err(detail) = launch::consume_scope(
+                                                &self.live.folder,
+                                                &scope,
+                                                Timestamp::now(),
+                                            ) {
+                                                warn!(
+                                                    detail = %detail,
+                                                    "finished launches were not marked consumed"
+                                                );
+                                            }
+                                            let _ = publication::clear_superseded(
+                                                &self.live.folder,
+                                                pr,
+                                                &self.policy,
+                                            );
+                                        }
+                                        return Ok(Refusal::None);
+                                    }
+                                    MarkDispatch::Stale => return Ok(Refusal::None),
+                                    MarkDispatch::Failed(error) => {
+                                        updated.status_receipt = publication::Receipt {
+                                            state: publication::ReceiptState::Attempted,
+                                            detail: error.clone(),
+                                        };
+                                        let _ = publication::save(
+                                            &self.live.folder,
+                                            &updated,
+                                            pr,
+                                            &self.policy,
+                                        );
+                                        return Err(ReviewError::Hold(format!(
+                                            "the saved mark could not be restored: {error}"
+                                        )));
+                                    }
+                                }
+                            }
                         }
-                        if !self.policy_current(pr).map_err(|error| {
-                            ReviewError::Hold(format!(
-                                "the review policy could not be checked before restoring the mark: {error}"
-                            ))
-                        })? {
-                            warn!(
-                                repository = %pr.repository,
-                                number = pr.number,
-                                head = %pr.head,
-                                "the effective review policy changed before restoring the mark"
-                            );
-                            return Ok(Refusal::None);
-                        }
-                        let (state, text) = restored_from_last(last);
-                        let mut updated = current_record.clone();
-                        updated.status_receipt = publication::Receipt {
-                            state: publication::ReceiptState::Attempted,
-                            detail: String::new(),
-                        };
-                        publication::save(&self.live.folder, &updated, pr, &self.policy)
-                            .map_err(ReviewError::Hold)?;
-                        if let Err(error) = self.forge.mark(pr, &state, &text).await {
-                            updated.status_receipt = publication::Receipt {
-                                state: publication::ReceiptState::Attempted,
-                                detail: error.clone(),
+                        Err(detail) => {
+                            // A prior partial result's post may already be present
+                            // while valid consultation coverage has since grown.
+                            // Only accept that reconciliation when the current
+                            // checkpoint independently validates for these files.
+                            let shape_ok =
+                                validate_marker_shape(&current_record, pr, &self.policy).is_ok();
+                            let current_ok =
+                                pending_saved.validate(&self.configured, &files).is_ok();
+                            let reconcilable = shape_ok
+                                && last.post_expected
+                                && current_ok
+                                && matches!(
+                                    current_record.post_receipt.state,
+                                    publication::ReceiptState::Attempted
+                                        | publication::ReceiptState::Accepted
+                                );
+                            if !reconcilable {
+                                return Err(ReviewError::Hold(format!(
+                                    "the saved publication evidence is inconsistent: {detail}"
+                                )));
+                            }
+                            let mut reconciled = current_record.clone();
+                            reconciled.post_receipt = publication::Receipt {
+                                state: publication::ReceiptState::Accepted,
+                                detail: String::new(),
                             };
-                            let _ =
-                                publication::save(&self.live.folder, &updated, pr, &self.policy);
-                            return Err(ReviewError::Hold(format!(
-                                "the saved mark could not be restored: {error}"
-                            )));
-                        }
-                        updated.mark_set = true;
-                        updated.status_receipt = publication::Receipt {
-                            state: publication::ReceiptState::Accepted,
-                            detail: String::new(),
-                        };
-                        let pending_now = pending::load(&self.live.folder, pr, &self.policy)
-                            .map_err(ReviewError::Hold)?;
-                        let keep = last.text.ends_with(AGAIN)
-                            || pending_now
-                                .as_ref()
-                                .is_some_and(pending::Pending::has_missing);
-                        if keep {
-                            publication::save(&self.live.folder, &updated, pr, &self.policy)
+                            publication::save(&self.live.folder, &reconciled, pr, &self.policy)
                                 .map_err(ReviewError::Hold)?;
-                        } else {
-                            if pending_now.is_some()
-                                && let Err(detail) =
-                                    pending::remove(&self.live.folder, pr, &self.policy)
-                            {
-                                warn!(detail = %detail, "finished review evidence was kept");
-                            }
-                            let _ = publication::remove(&self.live.folder, pr, &self.policy);
-                            if let Err(detail) =
-                                launch::consume_scope(&self.live.folder, &scope, Timestamp::now())
-                            {
-                                warn!(detail = %detail, "finished launches were not marked consumed");
-                            }
-                            let _ =
-                                publication::clear_superseded(&self.live.folder, pr, &self.policy);
+                            record = Some(reconciled);
                         }
-                        return Ok(Refusal::None);
                     }
                 }
             }
         }
-        // A completed review whose mark was lost restores from its exact-scope
-        // post, never from a head-only lookup or after a newer /desk review.
-        if resumed.is_none()
+        // A completed non-green review whose mark was lost restores from its
+        // exact-scope post, never from a head-only lookup or after a newer
+        // /desk review. Green restoration always needs verified retained
+        // reports and current changed-file coverage.
+        let scope_fallback = resumed.is_none()
             && pending_orders.is_empty()
             && admitted_orders.is_empty()
-            && record
-                .as_ref()
-                .is_none_or(|item| item.mark_set || item.last.is_none())
+            && record.as_ref().is_none_or(|item| {
+                item.admitted_orders.is_empty() && (item.mark_set || item.last.is_none())
+            });
+        if scope_fallback
             && let Some(mark) = now.posted_for_scope(&scope)
+            && !matches!(mark, Mark::Passed)
         {
-            if !self
-                .inputs_current(pr, "before restoring the lost mark")
+            let (state, text) = restored(mark);
+            match self
+                .mark_checked(
+                    pr,
+                    state,
+                    &text,
+                    "before restoring the lost mark",
+                    || Ok(()),
+                )
                 .await?
             {
-                return Ok(Refusal::None);
+                MarkDispatch::Accepted => {
+                    let _ = publication::clear_superseded(&self.live.folder, pr, &self.policy);
+                    return Ok(Refusal::None);
+                }
+                MarkDispatch::Stale => return Ok(Refusal::None),
+                MarkDispatch::Failed(error) => {
+                    return Err(ReviewError::Hold(format!(
+                        "the lost mark could not be restored: {error}"
+                    )));
+                }
             }
-            if !self.policy_current(pr).map_err(|error| {
-                ReviewError::Hold(format!(
-                    "the review policy could not be checked before restoring the lost mark: {error}"
-                ))
-            })? {
-                warn!(
-                    repository = %pr.repository,
-                    number = pr.number,
-                    head = %pr.head,
-                    "the effective review policy changed before restoring the lost mark"
-                );
-                return Ok(Refusal::None);
+        }
+        // Preserve orders admitted by an in-flight attempt whose result is not
+        // ready yet, including after a restart before its checker starts.
+        if let Some(current_record) = record.as_mut()
+            && current_record.last.is_none()
+            && !current_record.admitted_orders.is_empty()
+            && !pending_orders.is_empty()
+        {
+            for id in pending_orders.drain(..) {
+                if !current_record.admitted_orders.contains(&id) {
+                    current_record.admitted_orders.push(id);
+                }
             }
-            let (state, text) = restored(mark);
-            if let Err(error) = self.forge.mark(pr, state, &text).await {
-                return Err(ReviewError::Hold(format!(
-                    "the lost mark could not be restored: {error}"
-                )));
-            }
-            let _ = publication::clear_superseded(&self.live.folder, pr, &self.policy);
-            return Ok(Refusal::None);
+            publication::save(&self.live.folder, current_record, pr, &self.policy)
+                .map_err(ReviewError::Hold)?;
+            publication::consume_orders(&self.live.folder, pr, &current_record.admitted_orders)
+                .map_err(|error| {
+                    ReviewError::Hold(format!(
+                        "the admitted review orders could not be recorded: {error}"
+                    ))
+                })?;
         }
         if !pending_orders.is_empty() && record.as_ref().is_some_and(|item| item.last.is_some()) {
             if let Err(error) = publication::remove(&self.live.folder, pr, &self.policy) {
@@ -982,6 +1183,11 @@ impl Job {
             record = None;
         }
         if !pending_orders.is_empty() && record.as_ref().is_none_or(|item| item.last.is_some()) {
+            if resumed.is_some()
+                && let Err(error) = pending::remove(&self.live.folder, pr, &self.policy)
+            {
+                return Err(ReviewError::Hold(error));
+            }
             resumed = None;
             admitted_orders = pending_orders.clone();
             pending_orders.clear();
@@ -1057,6 +1263,7 @@ impl Job {
         let meter = Meter {
             folder: folder.clone(),
             limit: self.live.sessions_per_day,
+            max_specialists: self.settings.max_specialists,
             scope: scope.clone(),
             repository: pr.repository.clone(),
             number: pr.number,
@@ -1091,10 +1298,26 @@ impl Job {
             .mark
             .as_ref()
             .is_none_or(|mark| mark.state == "PENDING");
-        if may_mark_reviewing
-            && let Err(detail) = self.forge.mark(pr, "pending", "Being reviewed").await
-        {
-            warn!(detail = %detail, "the being-reviewed mark could not be written");
+        if may_mark_reviewing {
+            match self
+                .mark_checked(
+                    pr,
+                    "pending",
+                    "Being reviewed",
+                    "before the being-reviewed mark",
+                    || Ok(()),
+                )
+                .await
+            {
+                Ok(MarkDispatch::Accepted) => {}
+                Ok(MarkDispatch::Stale) => return Ok(Refusal::None),
+                Ok(MarkDispatch::Failed(detail)) => {
+                    warn!(detail = %detail, "the being-reviewed mark could not be written");
+                }
+                Err(error) => {
+                    warn!(detail = ?error, "the being-reviewed mark could not be checked");
+                }
+            }
         }
 
         let (asked, earlier) = (pr.clone(), open.earlier());
@@ -1135,6 +1358,9 @@ impl Job {
                 true,
             ));
         }
+        desk.retire_superseded(&folder, &pr.repository, pr.number, &scope, Some(&stop))
+            .await
+            .map_err(|reason| ReviewError::Retry(reason, retry_error))?;
         let labels = BTreeMap::from([
             ("pr".to_owned(), reference),
             ("head".to_owned(), pr.head.clone()),
@@ -1246,6 +1472,21 @@ impl Job {
             );
             return Ok(refusal);
         }
+        if let Some(last) = &record.last
+            && !record.mark_set
+            && last.post_expected
+            && matches!(
+                record.post_receipt.state,
+                publication::ReceiptState::Attempted | publication::ReceiptState::Accepted
+            )
+            && !after.has_desk_marker(&last.marker)
+            && after.marker_at(&last.marker).is_none()
+        {
+            return Err(ReviewError::Hold(format!(
+                "the earlier review post for attempt {} is still pending reconciliation",
+                record.attempt
+            )));
+        }
         // After the merge only a blocking problem is worth a comment. A yellow
         // result always posts, and a proven blocker stays visible while a
         // missing role is retried independently.
@@ -1329,52 +1570,29 @@ impl Job {
             publication::save(&folder, &record, pr, &self.policy)
                 .map_err(|error| ReviewError::Retry(error, true))?;
         }
-        let before_mark = self
-            .forge
-            .one(&pr.repository, pr.number)
-            .await
-            .map_err(|error| {
-                ReviewError::Hold(format!(
-                    "the review inputs could not be checked before the mark: {error}"
-                ))
-            })?;
-        if !same_inputs(pr, &before_mark.pr) {
-            warn!(
-                repository = %pr.repository,
-                number = pr.number,
-                head = %pr.head,
-                "the reviewed pull request changed before the mark"
-            );
-            return Ok(refusal);
-        }
-        if !self.policy_current(pr).map_err(|error| {
-            ReviewError::Hold(format!(
-                "the review policy could not be checked before the mark: {error}"
-            ))
-        })? {
-            warn!(
-                repository = %pr.repository,
-                number = pr.number,
-                head = %pr.head,
-                "the effective review policy changed before the mark"
-            );
-            return Ok(refusal);
-        }
-        record.status_receipt = publication::Receipt {
-            state: publication::ReceiptState::Attempted,
-            detail: String::new(),
-        };
-        publication::save(&folder, &record, pr, &self.policy)
-            .map_err(|error| ReviewError::Retry(error, true))?;
-        if let Err(error) = self.forge.mark(pr, state, &text).await {
-            record.status_receipt = publication::Receipt {
-                state: publication::ReceiptState::Attempted,
-                detail: error.clone(),
-            };
-            let _ = publication::save(&folder, &record, pr, &self.policy);
-            return Err(ReviewError::Hold(format!(
-                "the result mark could not be written: {error}"
-            )));
+        let policy = self.policy.clone();
+        let dispatch = self
+            .mark_checked(pr, state, &text, "before the result mark", || {
+                record.status_receipt = publication::Receipt {
+                    state: publication::ReceiptState::Attempted,
+                    detail: String::new(),
+                };
+                publication::save(&folder, &record, pr, &policy)
+            })
+            .await?;
+        match dispatch {
+            MarkDispatch::Accepted => {}
+            MarkDispatch::Stale => return Ok(refusal),
+            MarkDispatch::Failed(error) => {
+                record.status_receipt = publication::Receipt {
+                    state: publication::ReceiptState::Attempted,
+                    detail: error.clone(),
+                };
+                let _ = publication::save(&folder, &record, pr, &self.policy);
+                return Err(ReviewError::Hold(format!(
+                    "the result mark could not be written: {error}"
+                )));
+            }
         }
         record.mark_set = true;
         record.status_receipt = publication::Receipt {
@@ -4366,6 +4584,101 @@ mod rounds {
         assert_eq!(h.gh_state()["review_posts"], 1);
         assert_eq!(h.reviews().len(), 2);
         assert!(h.pending_files().is_empty());
+    }
+
+    #[tokio::test]
+    async fn uncertain_blocker_post_still_resumes_the_missing_role() {
+        let h = Harness::new(&Plan { max: 2, ..PLAN });
+        let blocker = format!(
+            "{{\"blocking\":[{LEAK_FINDING}],\"questions\":[],\"suggestions\":[],\"answers\":[],\"unread\":[]}}"
+        );
+        h.says("spec-b", "REV SEC", Says::Report(blocker));
+        h.says("spec-b", "REV DB", Says::Refuse);
+        h.pr(1, &three_roles());
+        h.edit(|state| state["fail_post"] = json!(true));
+        h.round(&mut h.shift()).await.unwrap();
+        assert_eq!(h.posts(1).len(), 0);
+        assert_eq!(h.reviews().len(), 4);
+        let record_path = std::fs::read_dir(h.dir.join("desk/publication"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let record: Value = serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
+        let marker = record["last"]["marker"].as_str().unwrap().to_owned();
+        let head = record["head"].as_str().unwrap().to_owned();
+
+        h.says(
+            "spec-b",
+            "REV DB",
+            Says::Report(specialist(0, "no_problem")),
+        );
+        h.edit(|state| state["fail_post"] = json!(false));
+        let mut restarted = h.shift();
+        h.round(&mut restarted).await.unwrap();
+        assert_eq!(h.reviews().len(), 5);
+        assert_eq!(h.reviews()[4].0, "REV DB");
+        assert!(!h.pending_files().is_empty());
+
+        let body = format!("delayed post\n\n{marker}\n\n<!-- kontor-pr-desk {head} changes -->");
+        h.edit(|state| {
+            state["prs"][0]["reviews"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({
+                    "body": body,
+                    "createdAt": Timestamp::now().to_string(),
+                    "authorAssociation": "MEMBER",
+                    "viewerDidAuthor": true,
+                    "author": {"login": "desk"}
+                }));
+        });
+        h.round(&mut restarted).await.unwrap();
+        assert_eq!(h.mark(1).0, "FAILURE");
+        assert_eq!(h.posts(1).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn checker_only_status_failure_retains_its_checkpoint() {
+        let h = Harness::new(&Plan { max: 2, ..PLAN });
+        h.pr(1, &[("README", b"changed\n")]);
+        h.edit(|state| state["fail_status"] = json!(["Passed"]));
+        h.round(&mut h.shift()).await.unwrap();
+        assert_eq!(h.mark(1).0, "PENDING");
+        assert!(!h.pending_files().is_empty());
+
+        h.edit(|state| state["fail_status"] = json!([]));
+        let mut restarted = h.shift();
+        h.round(&mut restarted).await.unwrap();
+        assert_eq!(h.mark(1).0, "SUCCESS");
+        assert!(h.pending_files().is_empty());
+        assert_eq!(h.reviews().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn green_restore_needs_current_fixed_rule_coverage() {
+        let h = Harness::new(&Plan { max: 2, ..PLAN });
+        h.pr(1, &[("auth.rs", b"let x = 1;\n")]);
+        h.edit(|state| state["fail_status"] = json!(["Passed"]));
+        h.round(&mut h.shift()).await.unwrap();
+        assert_eq!(h.mark(1).0, "PENDING");
+        let pending = h.pending_files();
+        assert_eq!(pending.len(), 1);
+        let mut saved: Value =
+            serde_json::from_str(&std::fs::read_to_string(&pending[0]).unwrap()).unwrap();
+        saved["risks"] = json!([]);
+        saved["consultations"] = json!([]);
+        saved["seats"] = json!([]);
+        saved["receipts"] = json!([]);
+        std::fs::write(&pending[0], saved.to_string()).unwrap();
+
+        h.edit(|state| state["fail_status"] = json!([]));
+        let reviews = h.reviews().len();
+        let mut restarted = h.shift();
+        h.round(&mut restarted).await.unwrap();
+        assert_ne!(h.mark(1).0, "SUCCESS");
+        assert_eq!(h.reviews().len(), reviews);
     }
 
     #[test]

@@ -222,15 +222,22 @@ pub fn key(repository: &str, number: u64) -> String {
     format!("{}-{number}", repository.replace('/', "__"))
 }
 
-/// Build the room and return the changed files.
+/// Read the changed files for these exact inputs without building a room.
 ///
 /// # Errors
-/// Names the step that failed. An empty change is refused.
-pub fn prepare(bare: &Path, pr: &PullRequest, room: &Path) -> Result<Vec<ChangedFile>, String> {
-    let code = room.join("code");
-    fs::create_dir_all(&code).map_err(|e| e.to_string())?;
-    refuse_repository(room)?;
-    refuse_huge(bare, &pr.head)?;
+/// Names the Git step that failed.
+pub fn inspect(work: &Path, pr: &PullRequest) -> Result<Vec<ChangedFile>, String> {
+    let url = format!("https://github.com/{}.git", pr.repository);
+    let bare = fetch(&work.join("repos"), &url, pr)?;
+    refuse_huge(&bare, &pr.head)?;
+    let (_, files) = inspect_bare(&bare, pr)?;
+    if files.is_empty() {
+        return Err("the pull request changes nothing".to_owned());
+    }
+    Ok(files)
+}
+
+fn inspect_bare(bare: &Path, pr: &PullRequest) -> Result<(Vec<u8>, Vec<ChangedFile>), String> {
     let span = format!("{}...{}", pr.base, pr.head);
     let diff = |extra: &[&str]| {
         output(
@@ -244,15 +251,6 @@ pub fn prepare(bare: &Path, pr: &PullRequest, room: &Path) -> Result<Vec<Changed
     if change.len() > LARGEST_DIFF {
         return Err("the change is too large for one review".to_owned());
     }
-    fs::write(
-        room.join("change.diff"),
-        // Reading tools refuse a file with a zero byte.
-        change
-            .split(|byte| *byte == 0)
-            .collect::<Vec<_>>()
-            .join(&b"\\0"[..]),
-    )
-    .map_err(|e| e.to_string())?;
     let names = diff(&["--no-renames", "--numstat", "-z"])?;
     let patch = diff(&["--no-renames", "--unified=0"])?;
 
@@ -284,6 +282,28 @@ pub fn prepare(bare: &Path, pr: &PullRequest, room: &Path) -> Result<Vec<Changed
                 || line.starts_with("oid sha256:")
         });
     }
+    Ok((change, files))
+}
+
+/// Build the room and return the changed files.
+///
+/// # Errors
+/// Names the step that failed. An empty change is refused.
+pub fn prepare(bare: &Path, pr: &PullRequest, room: &Path) -> Result<Vec<ChangedFile>, String> {
+    let code = room.join("code");
+    fs::create_dir_all(&code).map_err(|e| e.to_string())?;
+    refuse_repository(room)?;
+    refuse_huge(bare, &pr.head)?;
+    let (change, files) = inspect_bare(bare, pr)?;
+    fs::write(
+        room.join("change.diff"),
+        // Reading tools refuse a file with a zero byte.
+        change
+            .split(|byte| *byte == 0)
+            .collect::<Vec<_>>()
+            .join(&b"\\0"[..]),
+    )
+    .map_err(|e| e.to_string())?;
     if files.is_empty() {
         return Err("the pull request changes nothing".to_owned());
     }

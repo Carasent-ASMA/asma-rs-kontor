@@ -339,7 +339,7 @@ where
             .filter(|path| !settings.no_text.0.is_match(path))
             .cloned()
             .collect();
-        if consultations.is_empty() {
+        if consultations.is_empty() && identity.is_none() {
             let gap_refs: Vec<&str> = gaps.iter().map(String::as_str).collect();
             let outcome = report::decide(&report, &consultations, vec![], &gap_refs);
             return Ok(Review {

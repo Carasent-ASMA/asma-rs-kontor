@@ -47,6 +47,8 @@ enum Created {
     /// No session remains and cleanup is confirmed, or the daemon refused
     /// before any effect existed.
     Refused(String),
+    /// The daemon proved this launch never created a native session.
+    NoSession(String),
     /// The effect is unconfirmed; keep its charge and slot.
     Uncertain(String),
     /// The request was provably not written to Paseo.
@@ -55,6 +57,8 @@ enum Created {
 
 enum Reconcile {
     Agent(String),
+    /// The daemon proved this launch never created a native session.
+    NotCreated(String),
     Pending(String),
 }
 
@@ -121,6 +125,19 @@ pub fn paseo(command: &str, name: &str) -> Result<PaseoLiveTransport, String> {
 
 fn id() -> String {
     uuid::Uuid::now_v7().to_string()
+}
+
+fn normalize_prompt(prompt: &str) -> &str {
+    prompt.trim()
+}
+
+fn launch_prompt(launch: &Launch, fallback: &str) -> String {
+    let prompt = if launch.prompt.trim().is_empty() {
+        fallback
+    } else {
+        &launch.prompt
+    };
+    normalize_prompt(prompt).to_owned()
 }
 
 impl<'a> Desk<'a> {
@@ -384,6 +401,7 @@ impl<'a> Desk<'a> {
         request_id: &str,
         launch: Option<&Launch>,
     ) -> Result<(PaseoRpc, Value), String> {
+        let prompt = normalize_prompt(prompt);
         let mut labels = labels.clone();
         if let Some(launch) = launch {
             labels.insert(launch::LABEL.to_owned(), launch.id.clone());
@@ -455,7 +473,7 @@ impl<'a> Desk<'a> {
 
     /// Stop one exact native session and prove from an exact-id readback that
     /// its runtime settled. A zero CLI exit is not enough: Paseo 0.22.4 treats
-    /// a stop while initializing as a successful no-op.
+    /// a stop while initializing or idle as a successful no-op.
     async fn stop_agent(&self, agent: &str) -> bool {
         for _ in 0..5 {
             if !matches!(
@@ -467,6 +485,9 @@ impl<'a> Desk<'a> {
             let Ok(snapshot) = self.fetch_exact_agent(agent).await else {
                 return false;
             };
+            if snapshot.is_archived() {
+                return true;
+            }
             match snapshot.status {
                 PaseoAgentStatus::Closed | PaseoAgentStatus::Idle => return true,
                 PaseoAgentStatus::Running => tokio::task::yield_now().await,
@@ -488,16 +509,24 @@ impl<'a> Desk<'a> {
         }
     }
 
-    fn verify_launch_agent(
+    /// Prove that this snapshot is the native session this launch owns.
+    ///
+    /// Ownership needs the exact native id the caller is holding, the expected
+    /// workspace and title, this launch's full label set, and no retirement.
+    /// Model, limits and cwd are safety checks, not ownership proof; a session
+    /// that fails only those still belongs to this launch and may be stopped.
+    fn verify_launch_ownership(
         &self,
         snapshot: &Value,
         launch: &Launch,
-        limits: &Value,
-        started: bool,
-    ) -> Result<(), String> {
+        native: &str,
+    ) -> Result<PaseoAgent, String> {
         let agent: PaseoAgent = serde_json::from_value(snapshot.clone())
             .map_err(|_| "Paseo did not describe the session".to_owned())?;
-        if agent.id != launch.id {
+        if agent.id != native {
+            return Err("the session has another native id".to_owned());
+        }
+        if launch.keyed && agent.id != launch.id {
             return Err("the session has another native id".to_owned());
         }
         let expected_workspace = if launch.workspace.is_empty() {
@@ -511,16 +540,24 @@ impl<'a> Desk<'a> {
         if agent.is_archived() {
             return Err("the session is archived".to_owned());
         }
-        if agent
-            .title
-            .as_deref()
-            .is_some_and(|title| title != launch.title)
-        {
+        if agent.title.as_deref() != Some(launch.title.as_str()) {
             return Err("the session has another title".to_owned());
         }
         if !agent.matches_labels(&self.expected_labels(launch)) {
             return Err("the session does not carry this launch's labels".to_owned());
         }
+        Ok(agent)
+    }
+
+    fn verify_launch_agent(
+        &self,
+        snapshot: &Value,
+        launch: &Launch,
+        limits: &Value,
+        started: bool,
+        native: &str,
+    ) -> Result<(), String> {
+        self.verify_launch_ownership(snapshot, launch, native)?;
         let room = if launch.room.is_empty() {
             self.room.as_path()
         } else {
@@ -535,9 +572,13 @@ impl<'a> Desk<'a> {
         client_message_id: &str,
         prompt: &str,
     ) -> Result<(), String> {
+        let expected_prompt = normalize_prompt(prompt);
         let mut before: Option<PaseoTimelineCursor> = None;
         let mut epoch: Option<String> = None;
         let mut turns: Vec<(bool, bool)> = Vec::new();
+        let mut used_cursors: std::collections::BTreeSet<(String, u64)> =
+            std::collections::BTreeSet::new();
+        let mut complete = false;
         for _ in 0..64 {
             let direction = if before.is_some() {
                 PaseoDirection::Before
@@ -560,7 +601,9 @@ impl<'a> Desk<'a> {
                     "PaseoTimelinePage",
                 )
                 .await?;
-            if page.projection != PaseoProjection::Canonical
+            if page.agent_id != agent
+                || page.direction != direction
+                || page.projection != PaseoProjection::Canonical
                 || page.gap
                 || page.reset
                 || page.stale_cursor
@@ -573,6 +616,53 @@ impl<'a> Desk<'a> {
                 Some(fixed) if *fixed == page.epoch => {}
                 Some(_) => return Err("the timeline epoch changed while reading".to_owned()),
             }
+            if page
+                .start_cursor
+                .as_ref()
+                .is_some_and(|start| start.epoch != page.epoch)
+                || page
+                    .end_cursor
+                    .as_ref()
+                    .is_some_and(|end| end.epoch != page.epoch)
+            {
+                return Err("the timeline cursor belongs to another epoch".to_owned());
+            }
+            if before.is_none() && page.has_newer {
+                return Err("the timeline was not read from its newest end".to_owned());
+            }
+            if page.entries.is_empty() && (before.is_some() || page.has_older) {
+                return Err("the timeline could not be read completely".to_owned());
+            }
+            if page.entries.iter().any(|entry| !entry.is_single_sequence())
+                || page
+                    .entries
+                    .windows(2)
+                    .any(|pair| pair[0].seq_end.checked_add(1) != Some(pair[1].seq_start))
+            {
+                return Err("the timeline is not canonical".to_owned());
+            }
+            let at = |cursor: Option<&PaseoTimelineCursor>, seq: u64| {
+                cursor.is_none_or(|cursor| cursor.epoch == page.epoch && cursor.seq == seq)
+            };
+            if page
+                .entries
+                .first()
+                .is_some_and(|first| !at(page.start_cursor.as_ref(), first.seq_start))
+                || page
+                    .entries
+                    .last()
+                    .is_some_and(|last| !at(page.end_cursor.as_ref(), last.seq_end))
+            {
+                return Err("the timeline cursors do not match its entries".to_owned());
+            }
+            if let Some(requested) = &cursor
+                && page
+                    .entries
+                    .last()
+                    .is_some_and(|last| last.seq_end >= requested.seq)
+            {
+                return Err("the timeline did not read before its cursor".to_owned());
+            }
             let mut page_turns: Vec<(bool, bool)> = page
                 .entries
                 .iter()
@@ -580,19 +670,35 @@ impl<'a> Desk<'a> {
                 .map(|entry| {
                     (
                         entry.item.client_message_id.as_deref() == Some(client_message_id),
-                        entry.item.text.as_deref() == Some(prompt),
+                        entry.item.text.as_deref() == Some(expected_prompt),
                     )
                 })
                 .collect();
             page_turns.extend(turns);
             turns = page_turns;
-            match (page.has_older, page.start_cursor) {
-                (true, Some(start)) => before = Some(start),
-                (false, _) => break,
-                (true, None) => return Err("the timeline has no older-page cursor".to_owned()),
+            if page.has_older {
+                let Some(start) = page.start_cursor.clone() else {
+                    return Err("the timeline has no older-page cursor".to_owned());
+                };
+                if start.epoch != page.epoch {
+                    return Err("the timeline cursor belongs to another epoch".to_owned());
+                }
+                if let Some(previous) = &cursor
+                    && start.epoch == previous.epoch
+                    && start.seq >= previous.seq
+                {
+                    return Err("the timeline cursor did not move older".to_owned());
+                }
+                if !used_cursors.insert((start.epoch.clone(), start.seq)) {
+                    return Err("the timeline repeated an older-page cursor".to_owned());
+                }
+                before = Some(start);
+            } else {
+                complete = true;
+                break;
             }
         }
-        if before.is_some() {
+        if !complete {
             return Err("the timeline scan was too long".to_owned());
         }
         let originals = turns.iter().filter(|(original, _)| *original).count();
@@ -615,6 +721,7 @@ impl<'a> Desk<'a> {
         limits: &Value,
         stop: Option<&(dyn Fn() -> bool + Send + Sync)>,
     ) -> Created {
+        let _ = model;
         let may_dispatch = || !stop.is_some_and(|stop| stop());
         let frame = match self
             .paseo
@@ -634,17 +741,26 @@ impl<'a> Desk<'a> {
                 Ok(answer) => answer,
                 Err(error) => return Created::Uncertain(error.to_string()),
             };
-            if answer.error.is_some() {
-                return Created::Uncertain(
-                    answer
-                        .error
-                        .unwrap_or_else(|| "the keyed create was refused".to_owned()),
-                );
+            if let Some(error) = answer.error {
+                return Created::Uncertain(error);
             }
             if let Some(creation) = &answer.creation {
-                if creation.kind != "agent"
-                    || creation.idempotency_key != launch.id
-                    || creation.error.is_some()
+                if creation.kind != "agent" || creation.idempotency_key != launch.id {
+                    return Created::Uncertain(
+                        "the keyed create record belongs to another key or kind".to_owned(),
+                    );
+                }
+                if creation.terminal_no_create() {
+                    if answer.agent.is_some() {
+                        return Created::Uncertain(
+                            "the keyed create named an agent beside a failed record".to_owned(),
+                        );
+                    }
+                    return Created::NoSession(creation.error.clone().unwrap_or_else(|| {
+                        "the keyed create failed without a session".to_owned()
+                    }));
+                }
+                if creation.error.is_some()
                     || creation.outcome_unknown
                     || creation.phase == "failed"
                 {
@@ -652,14 +768,17 @@ impl<'a> Desk<'a> {
                         "the keyed create reported a failed or unconfirmed outcome".to_owned()
                     }));
                 }
-                if let Some(named) = &creation.agent_id
-                    && named != &launch.id
-                {
+                let Some(named) = creation.completed_agent_id() else {
+                    return Created::Uncertain(
+                        "the keyed create has no completed, agreed native yet".to_owned(),
+                    );
+                };
+                if named != launch.id {
                     return Created::Uncertain("the keyed create named another native".to_owned());
                 }
-                if creation.completed_agent_id().is_none() && answer.agent.is_none() {
+                if answer.agent.as_ref().is_some_and(|agent| agent.id != named) {
                     return Created::Uncertain(
-                        "the keyed create has no completed outcome yet".to_owned(),
+                        "the returned agent disagrees with the keyed create record".to_owned(),
                     );
                 }
             }
@@ -686,14 +805,18 @@ impl<'a> Desk<'a> {
                     Err(reason) => return Created::Uncertain(reason),
                 }
             };
-            return match self.verify_launch_agent(&snapshot, launch, limits, false) {
+            return match self.verify_launch_agent(&snapshot, launch, limits, false, &agent_id) {
                 Ok(()) => Created::Agent(agent_id),
                 Err(reason) => {
-                    if self.stop_agent(&agent_id).await {
+                    if self
+                        .verify_launch_ownership(&snapshot, launch, &agent_id)
+                        .is_ok()
+                        && self.stop_agent(&agent_id).await
+                    {
                         Created::Refused(format!("{reason}. Session {agent_id} stopped"))
                     } else {
                         Created::Uncertain(format!(
-                            "{reason}. Session {agent_id} could not be stopped and may still run"
+                            "{reason}. Session {agent_id} could not be confirmed stopped"
                         ))
                     }
                 }
@@ -714,17 +837,32 @@ impl<'a> Desk<'a> {
                 );
             }
             let agent_id = agent.id.clone();
-            if let Err(reason) = check_session(&raw["agent"], model, &self.room, limits, false) {
-                if self.stop_agent(&agent_id).await {
+            if let Err(reason) =
+                self.verify_launch_agent(&raw["agent"], launch, limits, false, &agent_id)
+            {
+                if self
+                    .verify_launch_ownership(&raw["agent"], launch, &agent_id)
+                    .is_ok()
+                    && self.stop_agent(&agent_id).await
+                {
                     return Created::Refused(format!("{reason}. Session {agent_id} stopped"));
                 }
                 return Created::Uncertain(format!(
-                    "{reason}. Session {agent_id} could not be stopped and may still run"
+                    "{reason}. Session {agent_id} could not be confirmed stopped"
                 ));
             }
             return Created::Agent(agent_id);
         }
         if let Some(id) = &answer.agent_id {
+            let snapshot = match self.fetch_agent_snapshot(id).await {
+                Ok(snapshot) => snapshot,
+                Err(reason) => return Created::Uncertain(reason),
+            };
+            if self.verify_launch_ownership(&snapshot, launch, id).is_err() {
+                return Created::Uncertain(
+                    "the unconfirmed create named a session this launch does not own".to_owned(),
+                );
+            }
             if self.stop_agent(id).await {
                 return Created::Refused(
                     answer
@@ -805,6 +943,7 @@ impl<'a> Desk<'a> {
     }
 
     async fn reconcile_launch(&self, launch: &Launch, prompt: &str) -> Result<Reconcile, String> {
+        let prompt = launch_prompt(launch, prompt);
         if !launch.keyed {
             return match self.reconcile_labels(launch).await? {
                 Some(agent) => Ok(Reconcile::Agent(agent)),
@@ -835,6 +974,11 @@ impl<'a> Desk<'a> {
                 "the creation journal record belongs to another key or kind".to_owned(),
             ));
         }
+        if snapshot.terminal_no_create() {
+            return Ok(Reconcile::NotCreated(snapshot.error.unwrap_or_else(|| {
+                "the creation failed without a session".to_owned()
+            })));
+        }
         let Some(agent_id) = snapshot.completed_agent_id() else {
             return Ok(Reconcile::Pending(
                 snapshot
@@ -860,15 +1004,15 @@ impl<'a> Desk<'a> {
             &launch.model,
             &launch.title,
             &launch.labels,
-            prompt,
+            &prompt,
             &launch.request,
             Some(launch),
         )?;
-        if let Err(reason) = self.verify_launch_agent(&snapshot, launch, &limits, true) {
+        if let Err(reason) = self.verify_launch_agent(&snapshot, launch, &limits, true, agent_id) {
             return Ok(Reconcile::Pending(reason));
         }
         if let Err(reason) = self
-            .first_turn_proved(agent_id, &launch.request, prompt)
+            .first_turn_proved(agent_id, &launch.request, &prompt)
             .await
         {
             return Ok(Reconcile::Pending(reason));
@@ -914,6 +1058,70 @@ impl<'a> Desk<'a> {
         }
     }
 
+    /// Read an already earned report without sending any new message.
+    #[allow(clippy::too_many_arguments)]
+    async fn earned_report<T>(
+        &self,
+        launch: &Launch,
+        limits: &Value,
+        prompt: &str,
+        read: impl Fn(&str) -> Result<T, String>,
+        agent: &str,
+        started: Instant,
+    ) -> Result<Option<(T, Seat)>, String> {
+        let snapshot = self.fetch_agent_snapshot(agent).await?;
+        let Ok(owner) = self.verify_launch_ownership(&snapshot, launch, agent) else {
+            return Ok(None);
+        };
+        if self
+            .verify_launch_agent(&snapshot, launch, limits, true, agent)
+            .is_err()
+        {
+            return Ok(None);
+        }
+        if matches!(
+            owner.status,
+            PaseoAgentStatus::Running | PaseoAgentStatus::Initializing
+        ) {
+            return Ok(None);
+        }
+        match self.first_turn_proved(agent, &launch.request, prompt).await {
+            Ok(()) => {}
+            Err(reason) if reason == "the session has no first turn yet" => return Ok(None),
+            Err(reason) => return Err(reason),
+        }
+        let page: PaseoTimelinePage = self
+            .read(
+                || {
+                    PaseoRpc::timeline_fetch(
+                        id(),
+                        agent,
+                        PaseoProjection::Projected,
+                        PaseoDirection::Tail,
+                        None,
+                        40,
+                    )
+                },
+                "PaseoTimelinePage",
+            )
+            .await?;
+        let Some((text, _)) = last_words(&page, 0) else {
+            return Ok(None);
+        };
+        let Ok(report) = read(&text) else {
+            return Ok(None);
+        };
+        Ok(Some((
+            report,
+            Seat {
+                agent: agent.to_owned(),
+                model: launch.model.clone(),
+                corrected: false,
+                seconds: started.elapsed().as_secs(),
+            },
+        )))
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn recover_agent<T>(
         &self,
@@ -925,12 +1133,13 @@ impl<'a> Desk<'a> {
         agent: &str,
         started: Instant,
     ) -> Result<(T, Seat), (String, bool)> {
+        let prompt = launch_prompt(launch, prompt);
         let (_, limits) = self
             .create_request(
                 &launch.model,
                 title,
                 labels,
-                prompt,
+                &prompt,
                 &launch.request,
                 Some(launch),
             )
@@ -944,14 +1153,23 @@ impl<'a> Desk<'a> {
         } else {
             Path::new(&launch.room)
         };
-        if let Err(reason) = self.verify_launch_agent(&snapshot, launch, &limits, true) {
+        if let Err(reason) = self.verify_launch_agent(&snapshot, launch, &limits, true, agent) {
+            if self
+                .verify_launch_ownership(&snapshot, launch, agent)
+                .is_err()
+            {
+                return Err((reason, false));
+            }
             let (reason, released) = self.stop_session(agent, reason).await;
             return Err((reason, released));
         }
-        if let Err(reason) = self.first_turn_proved(agent, &launch.request, prompt).await {
+        if let Err(reason) = self
+            .first_turn_proved(agent, &launch.request, &prompt)
+            .await
+        {
             return Err((reason, false));
         }
-        self.converse_agent(agent, &launch.model, &limits, prompt, read, started, room)
+        self.converse_agent(agent, &launch.model, &limits, &prompt, read, started, room)
             .await
     }
 
@@ -1039,15 +1257,15 @@ impl<'a> Desk<'a> {
             return Ok(None);
         }
         let started = Instant::now();
-        let model = state.launch.model.clone();
+        let prompt = launch_prompt(&state.launch, prompt);
         let result = if let Some(agent) = state.agent.clone() {
             if state.launch.room.is_empty() {
                 state.launch.room = current_room;
             }
-            self.recover_agent(&state.launch, title, labels, prompt, read, &agent, started)
+            self.recover_agent(&state.launch, title, labels, &prompt, read, &agent, started)
                 .await
         } else {
-            match self.reconcile_launch(&state.launch, prompt).await {
+            match self.reconcile_launch(&state.launch, &prompt).await {
                 Ok(Reconcile::Agent(agent)) => {
                     if state.launch.room.is_empty() {
                         state.launch.room = current_room.clone();
@@ -1067,8 +1285,26 @@ impl<'a> Desk<'a> {
                     if stop.is_some_and(|stop| stop()) {
                         return Ok(Some(Err(AskError::Stop)));
                     }
-                    self.recover_agent(&state.launch, title, labels, prompt, read, &agent, started)
+                    self.recover_agent(&state.launch, title, labels, &prompt, read, &agent, started)
                         .await
+                }
+                Ok(Reconcile::NotCreated(reason)) => {
+                    if let Err(end) = launch::end(
+                        &meter.folder,
+                        &state.launch.id,
+                        EndStatus::NotCreated,
+                        &reason,
+                        Timestamp::now(),
+                    ) {
+                        return Ok(Some(Err(AskError::Held(format!(
+                            "launch {} could not be marked not created: {end}",
+                            state.launch.id
+                        )))));
+                    }
+                    return Ok(Some(Err(AskError::Failed {
+                        model: state.launch.model.clone(),
+                        reason,
+                    })));
                 }
                 Ok(Reconcile::Pending(reason)) => {
                     return Ok(Some(Err(AskError::Held(format!(
@@ -1084,7 +1320,6 @@ impl<'a> Desk<'a> {
                 }
             }
         };
-        let _ = model;
         self.finish_recovered(meter, &state, result).await
     }
 
@@ -1113,6 +1348,7 @@ impl<'a> Desk<'a> {
             return Err(AskError::Stop);
         }
         let started = Instant::now();
+        let prompt = normalize_prompt(prompt).to_owned();
         let current_room = self
             .folder()
             .map_err(|reason| AskError::Failed {
@@ -1125,6 +1361,7 @@ impl<'a> Desk<'a> {
             model,
             role,
             title,
+            &prompt,
             &current_room,
             &self.workspace,
             labels,
@@ -1138,31 +1375,41 @@ impl<'a> Desk<'a> {
         })? {
             launch::ReserveOutcome::Launched(launch) => launch,
             launch::ReserveOutcome::Limit => return Err(AskError::DailyLimit),
+            launch::ReserveOutcome::Busy => {
+                return Err(AskError::Held(
+                    "all specialist slots are held by unresolved launches".to_owned(),
+                ));
+            }
             launch::ReserveOutcome::Stop => return Err(AskError::Stop),
         };
-        let (request, limits) =
-            match self.create_request(model, title, labels, prompt, &launch.request, Some(&launch))
-            {
-                Ok(prepared) => prepared,
-                Err(reason) => {
-                    if let Err(end) = launch::end(
-                        &meter.folder,
-                        &launch.id,
-                        EndStatus::Failed,
-                        &reason,
-                        Timestamp::now(),
-                    ) {
-                        return Err(AskError::Held(format!(
-                            "launch {} could not be marked failed: {end}",
-                            launch.id
-                        )));
-                    }
-                    return Err(AskError::Failed {
-                        model: model.clone(),
-                        reason,
-                    });
+        let (request, limits) = match self.create_request(
+            model,
+            title,
+            labels,
+            &prompt,
+            &launch.request,
+            Some(&launch),
+        ) {
+            Ok(prepared) => prepared,
+            Err(reason) => {
+                if let Err(end) = launch::end(
+                    &meter.folder,
+                    &launch.id,
+                    EndStatus::Failed,
+                    &reason,
+                    Timestamp::now(),
+                ) {
+                    return Err(AskError::Held(format!(
+                        "launch {} could not be marked failed: {end}",
+                        launch.id
+                    )));
                 }
-            };
+                return Err(AskError::Failed {
+                    model: model.clone(),
+                    reason,
+                });
+            }
+        };
         match self
             .send_tracked_create(&request, &launch, model, &limits, stop)
             .await
@@ -1183,8 +1430,54 @@ impl<'a> Desk<'a> {
                 Err(AskError::Stop)
             }
             Created::Agent(agent) => {
+                if let Err(reason) = launch::ack(
+                    &meter.folder,
+                    &launch.id,
+                    &agent,
+                    &current_room,
+                    Timestamp::now(),
+                ) {
+                    return Err(AskError::Held(format!(
+                        "session {agent} was created but its acknowledgement could not be recorded: {reason}"
+                    )));
+                }
                 if stop.is_some_and(|stop| stop()) {
-                    if self.stop_agent(&agent).await {
+                    // Retain the acknowledged launch and read any already
+                    // earned valid report before releasing the role. No new
+                    // message is dispatched while stopping.
+                    match self
+                        .earned_report(&launch, &limits, &prompt, read, &agent, started)
+                        .await
+                    {
+                        Ok(Some((report, seat))) => {
+                            if let Err(reason) = launch::end(
+                                &meter.folder,
+                                &launch.id,
+                                EndStatus::Ok,
+                                "",
+                                Timestamp::now(),
+                            ) {
+                                return Err(AskError::Held(format!(
+                                    "the report was read but its launch end could not be recorded: {reason}"
+                                )));
+                            }
+                            return Ok((report, seat));
+                        }
+                        Err(reason) => {
+                            return Err(AskError::Held(format!(
+                                "launch {} has a report that could not be read after STOP: {reason}",
+                                launch.id
+                            )));
+                        }
+                        Ok(None) => {}
+                    }
+                    let owned = match self.fetch_agent_snapshot(&agent).await {
+                        Ok(snapshot) => self
+                            .verify_launch_ownership(&snapshot, &launch, &agent)
+                            .is_ok(),
+                        Err(_) => false,
+                    };
+                    if owned && self.stop_agent(&agent).await {
                         if let Err(end) = launch::end(
                             &meter.folder,
                             &launch.id,
@@ -1200,23 +1493,12 @@ impl<'a> Desk<'a> {
                         return Err(AskError::Stop);
                     }
                     return Err(AskError::Held(format!(
-                        "launch {} created session {agent} but could not stop it after STOP",
+                        "launch {} created session {agent} but its ownership or stop after STOP was not confirmed",
                         launch.id
                     )));
                 }
-                if let Err(reason) = launch::ack(
-                    &meter.folder,
-                    &launch.id,
-                    &agent,
-                    &current_room,
-                    Timestamp::now(),
-                ) {
-                    return Err(AskError::Held(format!(
-                        "session {agent} was created but its acknowledgement could not be recorded: {reason}"
-                    )));
-                }
                 match self
-                    .converse_agent(&agent, model, &limits, prompt, read, started, &self.room)
+                    .converse_agent(&agent, model, &limits, &prompt, read, started, &self.room)
                     .await
                 {
                     Ok((report, seat)) => {
@@ -1269,6 +1551,24 @@ impl<'a> Desk<'a> {
                 ) {
                     return Err(AskError::Held(format!(
                         "launch {} could not be marked failed: {end}",
+                        launch.id
+                    )));
+                }
+                Err(AskError::Failed {
+                    model: model.clone(),
+                    reason,
+                })
+            }
+            Created::NoSession(reason) => {
+                if let Err(end) = launch::end(
+                    &meter.folder,
+                    &launch.id,
+                    EndStatus::NotCreated,
+                    &reason,
+                    Timestamp::now(),
+                ) {
+                    return Err(AskError::Held(format!(
+                        "launch {} could not be marked not created: {end}",
                         launch.id
                     )));
                 }
@@ -1415,6 +1715,98 @@ impl<'a> Desk<'a> {
             }
         }
         Err("the session took too long".to_owned())
+    }
+
+    /// Reconcile unresolved specialist launches from superseded scopes for the
+    /// same pull request and release a slot only after ownership proof and a
+    /// settled terminal readback. Their old answers are never reused for new
+    /// inputs.
+    pub(crate) async fn retire_superseded(
+        &self,
+        folder: &Path,
+        repository: &str,
+        number: u64,
+        current_scope: &str,
+        stop: Option<&(dyn Fn() -> bool + Send + Sync)>,
+    ) -> Result<(), String> {
+        let states = launch::states(folder)?;
+        for state in states {
+            if !state.unresolved()
+                || state.launch.checker
+                || state.launch.repository != repository
+                || state.launch.number != number
+                || state.launch.scope == current_scope
+            {
+                continue;
+            }
+            if stop.is_some_and(|stop| stop()) {
+                break;
+            }
+            let mut agent = state.agent.clone();
+            if agent.is_none() {
+                let prompt = launch_prompt(&state.launch, "");
+                match self.reconcile_launch(&state.launch, &prompt).await {
+                    Ok(Reconcile::Agent(found)) => {
+                        launch::ack(
+                            folder,
+                            &state.launch.id,
+                            &found,
+                            &state.launch.room,
+                            Timestamp::now(),
+                        )?;
+                        agent = Some(found);
+                    }
+                    Ok(Reconcile::NotCreated(reason)) => {
+                        launch::end(
+                            folder,
+                            &state.launch.id,
+                            EndStatus::NotCreated,
+                            &reason,
+                            Timestamp::now(),
+                        )?;
+                        continue;
+                    }
+                    _ => continue,
+                }
+            }
+            let Some(agent) = agent else {
+                continue;
+            };
+            let Ok(snapshot) = self.fetch_agent_snapshot(&agent).await else {
+                continue;
+            };
+            let Ok(parsed) = self.verify_launch_ownership(&snapshot, &state.launch, &agent) else {
+                continue;
+            };
+            let reason = "the review inputs were superseded before this launch finished";
+            match parsed.status {
+                PaseoAgentStatus::Closed => {
+                    launch::end(
+                        folder,
+                        &state.launch.id,
+                        EndStatus::Failed,
+                        reason,
+                        Timestamp::now(),
+                    )?;
+                }
+                PaseoAgentStatus::Running
+                | PaseoAgentStatus::Initializing
+                | PaseoAgentStatus::Idle
+                | PaseoAgentStatus::Error => {
+                    if self.stop_agent(&agent).await {
+                        launch::end(
+                            folder,
+                            &state.launch.id,
+                            EndStatus::Stopped,
+                            reason,
+                            Timestamp::now(),
+                        )?;
+                    }
+                }
+                PaseoAgentStatus::Unknown => {}
+            }
+        }
+        Ok(())
     }
 }
 
@@ -2316,6 +2708,7 @@ mod tests {
                 checker: true,
                 model: model(),
                 title: "REV A".to_owned(),
+                prompt: "prompt".to_owned(),
                 room: home.path().to_string_lossy().into_owned(),
                 repository: "owner/name".to_owned(),
                 number: 1,
@@ -2347,6 +2740,94 @@ mod tests {
                 *probe.requests.lock().unwrap(),
                 vec!["agent.create.request".to_owned()],
                 "{label}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_keyed_create_failed_without_a_native_settles_as_not_created() {
+        let home = tempfile::tempdir().unwrap();
+        let cases = [
+            (
+                serde_json::json!({
+                    "kind": "agent", "idempotencyKey": "launch-1", "revision": 1,
+                    "phase": "failed", "outcomeUnknown": false, "error": "refused",
+                    "agentId": null, "agent": null
+                }),
+                false,
+            ),
+            (
+                serde_json::json!({
+                    "kind": "agent", "idempotencyKey": "launch-1", "revision": 1,
+                    "phase": "failed", "outcomeUnknown": false, "error": "refused",
+                    "agentId": null,
+                    "agent": {"id": "launch-1", "status": "idle"}
+                }),
+                true,
+            ),
+        ];
+        for (creation, uncertain) in cases {
+            let probe = KeyedReply {
+                payload: serde_json::json!({
+                    "agent": null,
+                    "error": null,
+                    "creation": creation,
+                }),
+                runs: AtomicUsize::new(0),
+                requests: Mutex::new(Vec::new()),
+            };
+            let desk = Desk {
+                paseo: &probe,
+                workspace: "w".to_owned(),
+                room: home.path().to_path_buf(),
+                timeout: Duration::from_secs(10),
+                creation_lifecycle: true,
+            };
+            let launch = Launch {
+                id: "launch-1".to_owned(),
+                request: "request-1".to_owned(),
+                at: Timestamp::now(),
+                scope: "scope".to_owned(),
+                role: "REV A".to_owned(),
+                index: None,
+                checker: true,
+                model: model(),
+                title: "REV A".to_owned(),
+                prompt: "prompt".to_owned(),
+                room: home.path().to_string_lossy().into_owned(),
+                repository: "owner/name".to_owned(),
+                number: 1,
+                head: "head".to_owned(),
+                keyed: true,
+                labels: BTreeMap::new(),
+                workspace: "w".to_owned(),
+            };
+            let labels = BTreeMap::new();
+            let (request, limits) = desk
+                .create_request(
+                    &launch.model,
+                    &launch.title,
+                    &labels,
+                    "prompt",
+                    &launch.request,
+                    Some(&launch),
+                )
+                .unwrap();
+            let result = desk
+                .send_tracked_create(&request, &launch, &launch.model, &limits, None)
+                .await;
+            if uncertain {
+                assert!(matches!(result, Created::Uncertain(_)));
+            } else {
+                let Created::NoSession(reason) = result else {
+                    panic!("expected a proven no-create");
+                };
+                assert!(reason.contains("refused"), "{reason}");
+            }
+            assert_eq!(probe.runs.load(Ordering::Relaxed), 0);
+            assert_eq!(
+                *probe.requests.lock().unwrap(),
+                vec!["agent.create.request".to_owned()]
             );
         }
     }

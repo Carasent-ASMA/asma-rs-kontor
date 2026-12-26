@@ -32,6 +32,8 @@ pub struct Meter {
     pub folder: PathBuf,
     /// The rolling 24 hour session allowance.
     pub limit: usize,
+    /// The most specialist sessions one pull request may have unresolved.
+    pub max_specialists: usize,
     /// Stable identity of the review inputs and policy.
     pub scope: String,
     /// `owner/name`.
@@ -99,6 +101,9 @@ pub struct Launch {
     pub model: Model,
     /// Session title.
     pub title: String,
+    /// The normalized prompt sent as the launch's first turn.
+    #[serde(default)]
+    pub prompt: String,
     /// The canonical room where this launch's session runs.
     #[serde(default)]
     pub room: String,
@@ -311,6 +316,8 @@ pub enum ReserveOutcome {
     Launched(Launch),
     /// The rolling session allowance is exhausted.
     Limit,
+    /// Every specialist slot for this pull request is held by unresolved work.
+    Busy,
     /// `STOP` was present under the ledger lock.
     Stop,
 }
@@ -329,6 +336,7 @@ pub fn reserve_checked(
     model: &Model,
     role: &Role,
     title: &str,
+    prompt: &str,
     room: &str,
     workspace: &str,
     labels: &BTreeMap<String, String>,
@@ -346,6 +354,15 @@ pub fn reserve_checked(
         if used >= meter.limit {
             return Ok(ReserveOutcome::Limit);
         }
+        if !role.checker {
+            let states = parse(&ledger);
+            if unresolved_specialists_for_pr(&states, &meter.repository, meter.number, &meter.scope)
+                .len()
+                >= meter.max_specialists
+            {
+                return Ok(ReserveOutcome::Busy);
+            }
+        }
         let launch = Launch {
             id: uuid::Uuid::now_v7().to_string(),
             request: uuid::Uuid::now_v7().to_string(),
@@ -356,6 +373,7 @@ pub fn reserve_checked(
             checker: role.checker,
             model: model.clone(),
             title: title.to_owned(),
+            prompt: prompt.trim().to_owned(),
             room: room.to_owned(),
             repository: meter.repository.clone(),
             number: meter.number,
@@ -388,9 +406,11 @@ pub fn reserve(
     _at: Timestamp,
 ) -> Result<Option<Launch>, String> {
     let labels = BTreeMap::new();
-    match reserve_checked(meter, model, role, title, room, "", &labels, false, None)? {
+    match reserve_checked(
+        meter, model, role, title, "", room, "", &labels, false, None,
+    )? {
         ReserveOutcome::Launched(launch) => Ok(Some(launch)),
-        ReserveOutcome::Limit | ReserveOutcome::Stop => Ok(None),
+        ReserveOutcome::Limit | ReserveOutcome::Busy | ReserveOutcome::Stop => Ok(None),
     }
 }
 
@@ -575,6 +595,28 @@ pub fn unresolved_for_scope(states: &[State], scope: &str) -> Vec<State> {
         .collect()
 }
 
+/// Unresolved specialist reservations for one pull request from superseded
+/// scopes; the current scope's batch scheduler already bounds its own work.
+#[must_use]
+pub fn unresolved_specialists_for_pr(
+    states: &[State],
+    repository: &str,
+    number: u64,
+    current_scope: &str,
+) -> Vec<State> {
+    states
+        .iter()
+        .filter(|state| {
+            !state.launch.checker
+                && state.launch.repository == repository
+                && state.launch.number == number
+                && state.launch.scope != current_scope
+                && state.unresolved()
+        })
+        .cloned()
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -604,6 +646,7 @@ mod tests {
         let meter = Meter {
             folder: folder.path().to_path_buf(),
             limit: 4,
+            max_specialists: 2,
             scope: "scope".to_owned(),
             repository: "owner/name".to_owned(),
             number: 1,
@@ -650,6 +693,7 @@ mod tests {
         let meter = Meter {
             folder: folder.path().to_path_buf(),
             limit: 1,
+            max_specialists: 2,
             scope: "scope".to_owned(),
             repository: "owner/name".to_owned(),
             number: 1,
@@ -669,6 +713,7 @@ mod tests {
                 &model(),
                 &Role::checker(),
                 "REV A",
+                "",
                 "/room",
                 "w",
                 &labels,
@@ -704,6 +749,7 @@ mod tests {
         let meter = Meter {
             folder: folder.path().to_path_buf(),
             limit: 1,
+            max_specialists: 2,
             scope: "scope".to_owned(),
             repository: "owner/name".to_owned(),
             number: 1,

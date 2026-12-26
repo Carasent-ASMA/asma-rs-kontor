@@ -1274,6 +1274,12 @@ pub struct PaseoCreationSnapshot {
     /// The daemon's refusal, when the creation failed.
     #[serde(default)]
     pub error: Option<String>,
+    /// The native agent, when the daemon already has one recorded.
+    ///
+    /// Its mere presence prevents a failed creation from being read as a
+    /// proven no-create, even when the identity is incomplete.
+    #[serde(default)]
+    pub agent: Option<PaseoAgent>,
 }
 
 impl PaseoCreationSnapshot {
@@ -1286,11 +1292,31 @@ impl PaseoCreationSnapshot {
     ///
     /// A failed or unresolved creation is never an agent to adopt, even when
     /// it names one: the daemon is saying it could not prove what happened.
+    /// A completed snapshot whose identity fields disagree is not complete.
     #[must_use]
     pub fn completed_agent_id(&self) -> Option<&str> {
-        (self.phase == Self::COMPLETED && !self.outcome_unknown)
-            .then_some(self.agent_id.as_deref())
-            .flatten()
+        if self.phase != Self::COMPLETED || self.outcome_unknown || self.error.is_some() {
+            return None;
+        }
+        match (self.agent_id.as_deref(), self.agent.as_ref()) {
+            (Some(id), Some(agent)) if id == agent.id => Some(id),
+            (Some(id), None) => Some(id),
+            (None, Some(agent)) => Some(agent.id.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Whether the daemon proved this launch never created a native session.
+    ///
+    /// Only a terminal failed phase without an unknown outcome and without any
+    /// native id or agent is proof of no-create. A failed phase that still
+    /// carries an agent, or an unknown outcome, deliberately stays uncertain.
+    #[must_use]
+    pub fn terminal_no_create(&self) -> bool {
+        self.phase == Self::FAILED
+            && !self.outcome_unknown
+            && self.agent_id.is_none()
+            && self.agent.is_none()
     }
 }
 

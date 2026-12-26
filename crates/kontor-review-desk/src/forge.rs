@@ -24,7 +24,7 @@ const QUIET_DAYS: i64 = 14;
 /// Ends the text of a mark that is tried again by itself.
 pub const AGAIN: &str = "Tried again in an hour.";
 /// How long to wait before asking GitHub again.
-const PAUSES: [u64; 5] = if cfg!(test) {
+pub(crate) const PAUSES: [u64; 5] = if cfg!(test) {
     [0; 5]
 } else {
     [5, 15, 30, 60, 120]
@@ -446,16 +446,44 @@ impl Forge {
             .ok_or_else(|| format!("GitHub's answer for {repository} is incomplete"))
     }
 
-    /// Put the desk's mark on the reviewed commit.
+    /// Put the desk's mark on the reviewed commit once, without retrying.
+    ///
+    /// Callers that retry a status dispatch must revalidate the current inputs
+    /// and policy before every attempt and use this single attempt.
     ///
     /// # Errors
     /// Says why GitHub refused it.
-    pub async fn mark(&self, pr: &PullRequest, state: &str, text: &str) -> Result<(), String> {
+    pub(crate) async fn mark_once(
+        &self,
+        pr: &PullRequest,
+        state: &str,
+        text: &str,
+    ) -> Result<(), String> {
         let path = format!("repos/{}/statuses/{}", pr.repository, pr.head);
         // GitHub refuses a longer text.
         let text: String = text.chars().take(140).collect();
         let body = json!({"state": state, "context": NAME, "description": text});
-        self.insist(&path, &body).await.map(drop)
+        self.api(&path, &body).await.map(drop)
+    }
+
+    /// Put the desk's mark on the reviewed commit.
+    ///
+    /// The desk itself revalidates before each retry through its own guarded
+    /// dispatcher. This standalone helper keeps the retry behaviour for callers
+    /// that already hold immutable inputs.
+    ///
+    /// # Errors
+    /// Says why GitHub refused it.
+    pub async fn mark(&self, pr: &PullRequest, state: &str, text: &str) -> Result<(), String> {
+        for pause in PAUSES {
+            match self.mark_once(pr, state, text).await {
+                Err(reason) if !refused(&reason) => {
+                    tokio::time::sleep(Duration::from_secs(pause)).await;
+                }
+                answer => return answer,
+            }
+        }
+        self.mark_once(pr, state, text).await
     }
 
     /// One attempt at a result review post, with an exact readback when the
@@ -573,7 +601,7 @@ pub fn scoped_marker(scope: &str, attempt: &str, result: &str, outcome: &Outcome
 
 /// Whether GitHub gave a clear no, so that asking again would not help. In doubt
 /// it did not: asking once too often costs minutes, giving up costs a review.
-fn refused(reason: &str) -> bool {
+pub(crate) fn refused(reason: &str) -> bool {
     let busy = reason.contains("rate limit") || reason.contains("(HTTP 429)");
     !busy && (reason.contains("(HTTP 4") || reason.contains("Could not resolve to"))
 }
