@@ -1169,7 +1169,7 @@ file alone.
 | Key | Meaning |
 | --- | --- |
 | `reviewer` | The fleet binding key of the reviewer, normally `team/pr-review-desk/reviewer`. |
-| `advisors`, `max_advisors` | The advisor names the reviewer may call, in calling order, and the most advisors for one commit. Each names `advisor/<name>` in the fleet and an entry in `packs/advisors.yml`. |
+| `advisors`, `max_advisors` | The advisor names the reviewer may call, in calling order, and the most advisor sessions running at once for one commit. `0` starts no advisor. Every advisor a fixed rule or a grave question requires is queued and run in order as slots free; no required advisor is skipped because of this limit. Each names `advisor/<name>` in the fleet and an entry in `packs/advisors.yml`. |
 | `companies` | The companies that may receive code: the model maker in the fleet and, for a model name of the form `service/...`, the service too. An advisor always runs on another company than the reviewer. |
 | `skills_folder` | Optional folder of skill files named by a role. A relative path resolves from the config folder. |
 | `timeout_minutes` | The total time one session gets for all its answers, waits and corrections together. |
@@ -1186,7 +1186,88 @@ model in its chain is used in the same review; the failed model is named in the
 review record and rests for an hour. A review that fails for that reason is
 tried again in the next round without waiting an hour while a working reviewer
 and a working advisor of another company for every listed advisor remain; the
-third try is not retried by itself.
+third try is not retried by itself. The daily session allowance is shared by
+all pull requests the desk works on at once and covers the checker and every
+advisor session. Each actual session launch, including a fallback model, is
+recorded durably in `<folder>/spends/` immediately before it starts and counted
+once across restarts; cached answers are not charged again. Old
+`reviews.jsonl` lines remain readable, while new lines are marked as ledger
+lines so restarts do not count them twice. The allowance and folder are not
+reset while jobs are live; a lower configured allowance counts durable spends
+and legacy log entries freshly under the same lock as every launch before it
+lowers the shared live budget, so no launch can slip between the count and the
+cap, while an increase waits until idle and a folder change waits for active
+jobs to finish. A required advisor that cannot start within the remaining
+allowance stays outstanding and the review is not green.
+
+Each pull request has one authoritative attempt record under
+`<folder>/attempts/`. Only one desk works in a folder at a time, protected by a
+file lock held while its jobs run. Before any model availability probe or work,
+a reused lease must still match the exact configured folder: a folder change
+with active old work is refused until that work drains and releases the old
+lease, and the new folder is acquired once. The checker request and every
+advisor request are written before its session starts and settled when its
+answer arrives. A
+completed answer and its question scope are immutable and kept for the same
+inputs and review policy; a retry resumes only missing work, even after an older
+post or a change in model availability. A session whose outcome is unknown, a
+failed receipt save, or an uncertain create or stop sets a hold shared by every
+model chain of that pull request attempt; no further model launch, including
+another active chain's fallback, starts after the hold, while answered results
+are kept and other pull requests continue. The pull request gets a visible
+non-green hold instead. A matching partial attempt still finishes after a
+proven blocker was posted, keeping that blocker visible. An interrupted attempt
+with a proven blocker keeps the blocker visible. Confirmed finished records are
+copied to `<folder>/attempts/history/` without unlinking the current record,
+then atomically replaced only when the current file still matches the old record;
+an unfamiliar or changed file is preserved and held, and a crash in the
+replacement sequence re-evaluates the old scope before continuing. Explicit
+`/desk review` orders survive a running attempt and start a separate attempt.
+
+Unfamiliar or wrong-pull-request attempt records, unfinished records whose
+inputs changed without a newer order, and old draft desk evidence (with `key` =
+`owner__name-<number>`: `records/record-<key>.json`,
+`owners/owner-<key>.json`, `orders/orders-<key>.json`,
+`results/pending-<key>-*.json`, `review-guards/pending-<key>-*.json` and
+`publication/publish-<key>-*.json` for the pull request key) are preserved in
+place and hold only that pull request; normal legacy `results/` files are not a
+blanket hold. A file named `STOP` stops every new session launch, including a
+fallback or queued advisor, while in-flight answers finish.
+
+Before a post or final status has an effect, its full input identity, exact
+status state and text, and the result coverage needed for completion accounting
+are written to the attempt record with a durable publication token. A review
+post carries that token, is sent at most once, and is confirmed by polling for
+the exact token before marking; even after a positive send response the desk
+requires that exact token on the frozen inputs before dispatching the final
+status. A missing receipt leaves the status unresolved, counts no completion,
+does not post again and shows a local hold reason in the overview. The shallow
+all-pull-request scan reads only the newest ten posts; for an outstanding
+publication that lacks its token there, the desk checks that pull request more
+deeply before deciding the post is absent. A post buried beneath newer reviews
+still settles its publication exactly once. The review post body is trimmed by
+Unicode character count before stamping so the complete receipt and final desk
+marker stay within GitHub's limit. The final status carries the same token in
+its target URL, is dispatched at most once per token, and is read back for the
+intended head, token, state and text before recovery retires it. A verified
+acceptance is finalized without a second status write and records its completion
+accounting once; an unconfirmed effect or transient lookup error preserves
+uncertainty and does not resend. A pending publication takes priority over a
+newer `/desk review` order and over changed pull request inputs or review
+policy: recovery never consumes the newer order, and changed inputs keep the
+publication, evidence and order intact with a visible local hold instead of
+marking a stale result, posting repeated hold comments or taking the working
+slot from other pull requests. Recovery that cannot progress from the current
+read is skipped without a worker and reported in the overview. A clearly
+refused status stores a durable retry deadline one hour ahead; that stored
+deadline is the sole clock, checked before admission across restarts, scope
+changes and newer orders, while uncertainty readback remains unresolved without
+a blind retry, re-post or lost answers. When a due retry is dispatched it is
+recorded before the attempt, and another clear refusal stores a fresh hour.
+Before posting or marking, the desk checks again that the frozen base, head,
+title and description still match the pull request, and a changed pull request
+is reviewed again instead of receiving a
+stale result.
 
 `live` holds the Paseo `server` id, the `paseo` and `gh` commands, the Paseo
 `project` that shows the rooms, the desk's `folder`, the `repositories`,
@@ -1194,7 +1275,17 @@ third try is not retried by itself.
 desk, or an empty text when there is none. The desk does nothing while that job
 is loaded. A file named `STOP` in `folder` stops new reviews. The overview in
 Paseo reads `<data home>/kontor/review-desk`, so use that as `folder`. After
-going back to an older desk, remove `state.json` there.
+going back to an older desk, remove `state.json` there. Each held publication
+is shown solely in the overview `failed` map, even when the commit still has a
+stale success mark or a newer order, and is absent from `active` and `queue`;
+`seen` and the top-level `held` entry retain the reason. An unconfirmed
+publication uses the error text `Not reviewed: Waiting for confirmation`, and a
+definitively refused status waiting for its hour uses short retry wording such
+as `Not reviewed: Status refused. Retrying in an hour.`. The read-only
+visibility does not depend on permission to start work and remains while the
+desk is paused or no checker qualifies. This display is local only: the
+underlying review stays pending without a forged failure, completion or changed
+retry counter.
 
 The mark on a commit is `success` for Passed, `failure` for ChangesNeeded,
 `error` for NotReviewed, and `pending` for a review in progress or a result that
