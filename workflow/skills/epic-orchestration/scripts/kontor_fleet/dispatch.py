@@ -24,7 +24,7 @@ from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import continuation, direct, follow, guidance, notice, reply, supervision
+from . import continuation, direct, follow, guidance, notice, reply, supervision, verified_qa
 
 # Only these native adapters provide independent first-turn payload evidence.
 _POOL_PROVIDERS = frozenset({"codex", "claude"})
@@ -216,8 +216,32 @@ def _resolved_place(placement, settings):
         ticket,
         epic | {"instruction_digest"},
         ticket | {"instruction_digest"},
+        epic | {"qa_bundle", "qa_digest"},
+        ticket | {"qa_bundle", "qa_digest"},
     )
     return _named_place(place, settings)
+
+
+def _verified_qa(place: dict) -> bool:
+    return "qa_bundle" in place or "qa_digest" in place
+
+
+def _check_verified_qa(place: dict) -> None:
+    """Recheck the owner pin and clean exact linked checkout before an effect."""
+    if not _verified_qa(place):
+        return
+    try:
+        verified_qa.require_pin(place)
+        verified_qa.checkout(
+            Path(place["cwd"]), place["commit"], timeout=_CHECKOUT_SECONDS
+        )
+    except ValueError as error:
+        reason = str(error)
+        if reason == "Checkout read timed out.":
+            raise DispatchError(_CHECKOUT_TIMEOUT + ".") from None
+        if reason in ("Checkout or branch changed.", "Checkout is not clean."):
+            raise DispatchError("Checkout changed. Preserve work.") from None
+        raise DispatchError(reason) from None
 
 
 def _checkout_changed_reason(place):
@@ -246,6 +270,9 @@ def _checkout_changed_reason(place):
 
 
 def _require_clean_checkout(place):
+    if _verified_qa(place):
+        _check_verified_qa(place)
+        return
     try:
         _, status = continuation.snapshot(place, timeout=_CHECKOUT_SECONDS)
     except Exception as error:
@@ -310,6 +337,9 @@ def _checkout(place: dict) -> None:
         ),
         "Inherited Git checkout override.",
     )
+    if _verified_qa(place):
+        _check_verified_qa(place)
+        return
     command = ["git", "-C", place["cwd"], "--no-optional-locks"]
     try:
         head = subprocess.check_output(
@@ -1385,6 +1415,8 @@ def _wait_turn(info, place, attempt):
 def _guard_work(place, attempt, info, rows, recovery, pool=None, *, allow_descendant=False):
     if not info["placement_unchanged"]:
         raise DispatchError("Seat changed or permission pending.")
+    if _verified_qa(place):
+        allow_descendant = False
     anchor, work = continuation.snapshot(place, allow_descendant=allow_descendant)
     require(anchor == recovery["checkout"], "Checkout identity changed.")
     last_input = next(
@@ -1702,7 +1734,8 @@ def _supervise(
                         and (checkpoint["work"], checkpoint["seq"])
                         == _guard_work(
                             place, attempt, info, rows, recovery,
-                            allow_descendant=_recovery_descendant(recovery),
+                            allow_descendant=False if _verified_qa(place)
+                            else _recovery_descendant(recovery),
                         ),
                         "Checkpoint changed.",
                     )
@@ -1717,7 +1750,8 @@ def _supervise(
             try:
                 work, _ = _guard_work(
                     place, attempt, info, rows, recovery,
-                    allow_descendant=_recovery_descendant(recovery),
+                    allow_descendant=False if _verified_qa(place)
+                    else _recovery_descendant(recovery),
                 )
                 receipt["worktree_changed"] = work != recovery["attempts"][-1]["work"]
             except (OSError, ValueError):
@@ -1851,7 +1885,9 @@ def _supervise(
         if reason == "provider_exit" and attempt["provider"] != "codex":
             return receipt
         previous = recovery["attempts"]
-        allow_descendant = _allows_descendant(reason, state, info, rows)
+        allow_descendant = (
+            False if _verified_qa(place) else _allows_descendant(reason, state, info, rows)
+        )
         restart = False
         try:
             before = guidance._hash(rows)
@@ -2511,7 +2547,13 @@ def _dispatch(
     common = {"project_id", "workspace_id", "cwd", "commit", "task", "expires_at"}
     epic, ticket = common | {"epic"}, common | {"ticket_topic"}
     declared = guidance._fields(
-        placement, epic, ticket, epic | {"instruction_digest"}, ticket | {"instruction_digest"}
+        placement,
+        epic,
+        ticket,
+        epic | {"instruction_digest"},
+        ticket | {"instruction_digest"},
+        epic | {"qa_bundle", "qa_digest"},
+        ticket | {"qa_bundle", "qa_digest"},
     )
     if "instruction_digest" in declared:
         require(
@@ -2541,6 +2583,45 @@ def _dispatch(
         re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}", goal),
         "Invalid operation ID.",
     )
+    qa = _verified_qa(declared)
+    if qa:
+        require(
+            fields["role"] == "QA"
+            and fields["operation"] == "independent-verification",
+            "Verified QA requires the QA independent-verification operation.",
+        )
+        require(
+            observe or (supervise and watch),
+            "Verified QA requires a watched supervised placement.",
+        )
+        require(
+            bind_review is None and sealed_review is None and review_target is None,
+            "Verified QA cannot be combined with a formal review.",
+        )
+        require(
+            isinstance(declared.get("qa_digest"), str)
+            and re.fullmatch("[0-9a-f]{64}", declared["qa_digest"]),
+            "Verified QA requires a lowercase SHA-256 qa_digest.",
+        )
+        try:
+            verified_qa.require_pin(declared)
+            line = verified_qa.directive(
+                Path(declared["qa_bundle"]), declared["qa_digest"]
+            )
+            verified_qa.checkout(
+                Path(declared["cwd"]), declared["commit"], timeout=_CHECKOUT_SECONDS
+            )
+        except ValueError as error:
+            reason = str(error)
+            if reason == "Checkout read timed out.":
+                raise DispatchError(_CHECKOUT_TIMEOUT + ".") from None
+            if reason in ("Checkout or branch changed.", "Checkout is not clean."):
+                raise DispatchError("Checkout changed. Preserve work.") from None
+            raise DispatchError(reason) from None
+        require(
+            fields["brief"].endswith("\n" + line),
+            "Verified QA brief must end with the exact directive line.",
+        )
     title = fields["brief"].splitlines()[0]
     require(
         fields["risk"] == "routine"
@@ -3097,7 +3178,10 @@ def _dispatch(
                 {s.get("id") for s in _native(goal)} == {a["agent_id"] for a in attempts},
                 "Existing operation needs reconciliation.",
             )
-            _checkout(place)
+            if qa:
+                _workspace(place)
+            else:
+                _checkout(place)
             allow_correction = bool(
                 not attempts and correction_allowed() and not skip_correction
             )
@@ -3330,6 +3414,8 @@ def _dispatch(
                 route_window = route["receipt"]["body"]["selected_validity"]
                 _deadline({"expires_at": route_window["valid_until"]})
             if "reuse" not in attempt:
+                if qa:
+                    _check_verified_qa(place)
                 if "correction" in attempt:
                     if correction_ready(
                         attempt, route, closed=seat.get("status") == "closed"
@@ -3425,7 +3511,10 @@ def _dispatch(
             if enrolled and not require_watch:
                 require(eligible(), "Watch authorization changed.")
             slow_started = time.monotonic()
-            _checkout(place)
+            if qa:
+                _workspace(place)
+            else:
+                _checkout(place)
             if "reuse" in attempt:
                 _same_checkout(place, attempt["reuse"])
             expected = {a["agent_id"] for a in attempts}
@@ -3501,6 +3590,8 @@ def _dispatch(
                 time.monotonic() - slow_started <= _SLOW_READS_LIMIT,
                 _SLOW_CHECKS_EXPIRED,
             )
+            if qa:
+                _check_verified_qa(place)
             issued = True
 
         def checked_release():

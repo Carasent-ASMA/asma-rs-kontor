@@ -185,6 +185,35 @@ A changed pin, projection or tracked path blocks launch.
 Only the exact untracked instruction entries are excluded from progress.
 Keep the pin through recovery. Omit it for a clean checkout.
 
+For an ordinary watched QA placement that reviews an externally generated
+instruction bundle, first have the project checker select the eligible sources
+and create the trusted pin. The placement adds exactly the two flat strings
+`qa_bundle` (the absolute canonical external directory) and `qa_digest` (its
+lowercase SHA-256). Both are mutually exclusive with `instruction_digest`
+and a formal review. This option is only for role `QA` and operation
+`independent-verification`.
+
+The bundle is a separate owned real directory outside the checkout containing
+only a regular UTF-8 `QA.md` and a real directory `links`. `QA.md` starts with
+the exact lines `Verified QA v1`, `Checkout: <canonical cwd>` and
+`Commit: <commit>`, followed by nonempty generated instruction text that
+references every link as `links/NNNN`. `links` holds 1 through 4096 flat
+relative symlinks named `0001`, `0002` and so on in contiguous order. Each
+link points directly to a canonical regular file outside the bundle, never a
+chain, using deterministic relative path text. The bundle supplies no
+executables or commands.
+
+Expose `verified_qa.pin(bundle: Path, cwd: Path, commit: str) -> str` for the
+owner to pin and `verified_qa.directive(bundle: Path, digest: str)` for the
+exact final brief line. The original brief must end with that line, which
+instructs reading the absolute `QA.md` and its linked instructions before
+reviewing, read-only, and includes the digest. The dispatcher does not rewrite
+the prompt. Before any effect and throughout interrupted recovery, the fleet
+rechecks the owner pin and requires a genuine linked checkout clean at the
+exact original commit, with no hidden index flags, ignored native instruction
+entries, staged, unstaged or untracked changes. The verified QA option allows
+no descendant commit; ordinary writer progress keeps its existing rules.
+
 The command checks the binding, records intent, asks for readiness and
 verifies the native session before sending the original guided task.
 Only an exact capacity refusal on the readiness exchange with no work or

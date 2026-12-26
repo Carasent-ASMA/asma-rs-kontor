@@ -1,0 +1,782 @@
+"""Owner-pinned external Verified QA instructions through dispatch and recovery."""
+
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(
+    0,
+    str(Path(__file__).resolve().parents[2] / "workflow/skills/epic-orchestration/scripts"),
+)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from kontor_fleet import continuation, dispatch, verified_qa  # noqa: E402
+
+import test_fleet_dispatch as legacy  # noqa: E402
+
+REAL_CHECK_OUTPUT = subprocess.check_output
+REAL_SNAPSHOT = continuation.snapshot
+GOAL = "test-1"
+DIGEST = hashlib.sha256(b"{}").hexdigest()
+
+
+class Fixture(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.base = Path(temp.name).resolve()
+        self.main = self.base / "main"
+        self.main.mkdir(mode=0o700)
+        self.git("init", "-q", "-b", "main", cwd=self.main)
+        self.git("config", "user.name", "Fixture", cwd=self.main)
+        self.git("config", "user.email", "fixture@example.invalid", cwd=self.main)
+        self.git("config", "commit.gpgsign", "false", cwd=self.main)
+        (self.main / "module.txt").write_text("module source\n", encoding="utf-8")
+        (self.main / ".gitignore").write_text(
+            "AGENTS.local.md\nbuild/\n", encoding="utf-8"
+        )
+        self.git("add", "module.txt", ".gitignore", cwd=self.main)
+        self.git("commit", "-qm", "fixture", cwd=self.main)
+        self.commit = self.git("rev-parse", "HEAD", cwd=self.main)
+        self.checkout = self.base / "checkout"
+        self.git("worktree", "add", "-q", "-b", "qa", str(self.checkout), "main", cwd=self.main)
+        self.sources = self.base / "sources"
+        self.sources.mkdir(mode=0o700)
+        self.module = self.sources / "module.txt"
+        self.module.write_text("module source\n", encoding="utf-8")
+        self.extra = self.sources / "workspace.md"
+        self.extra.write_text("workspace instructions\n", encoding="utf-8")
+        self.bundle = self.base / "qa-bundle"
+        self.bundle.mkdir(mode=0o700)
+        self.links = self.bundle / "links"
+        self.links.mkdir(mode=0o700)
+        self.link("0001", self.module)
+        self.link("0002", self.extra)
+        self.qa = self.bundle / "QA.md"
+        self.qa.write_text(
+            "Verified QA v1\n"
+            f"Checkout: {self.checkout}\n"
+            f"Commit: {self.commit}\n"
+            "Review the implementation using links/0001 and links/0002.\n",
+            encoding="utf-8",
+        )
+        self.qa.chmod(0o600)
+        self.digest = verified_qa.pin(self.bundle, self.checkout, self.commit)
+
+    def git(self, *args, cwd=None):
+        return subprocess.check_output(
+            ["git", "--no-optional-locks", "-C", str(cwd or self.checkout), *args],
+            stderr=subprocess.DEVNULL,
+        ).decode().strip()
+
+    def link(self, name, target, text=None):
+        path = self.links / name
+        if path.is_symlink() or path.exists():
+            path.unlink()
+        path.symlink_to(
+            text if text is not None else os.path.relpath(target, self.links)
+        )
+
+    def place(self, **changes):
+        place = {
+            "cwd": str(self.checkout),
+            "commit": self.commit,
+            "qa_bundle": str(self.bundle),
+            "qa_digest": self.digest,
+        }
+        place.update(changes)
+        return place
+
+    def rewrite_qa(self, text, mode=0o600):
+        self.qa.unlink()
+        self.qa.write_text(text, encoding="utf-8")
+        self.qa.chmod(mode)
+
+
+class PinTests(Fixture):
+    def test_pin_is_deterministic_and_binds_the_v1_layout(self):
+        again = verified_qa.pin(self.bundle, self.checkout, self.commit)
+        self.assertEqual(again, self.digest)
+        self.assertRegex(self.digest, r"^[0-9a-f]{64}$")
+        self.assertEqual(verified_qa.require_pin(self.place()), self.digest)
+        line = verified_qa.directive(self.bundle, self.digest)
+        self.assertEqual(line.count("\n"), 0)
+        self.assertIn(str(self.qa), line)
+        self.assertIn("before reviewing", line)
+        self.assertIn("read-only", line)
+        self.assertIn(self.digest, line)
+
+    def test_target_bytes_order_and_modes_change_the_pin(self):
+        original = self.digest
+        self.extra.write_text("changed instructions\n", encoding="utf-8")
+        changed = verified_qa.pin(self.bundle, self.checkout, self.commit)
+        self.assertNotEqual(changed, original)
+        self.extra.write_text("workspace instructions\n", encoding="utf-8")
+        restored = verified_qa.pin(self.bundle, self.checkout, self.commit)
+        self.assertNotEqual(restored, changed)
+
+        self.extra.chmod(0o600)
+        mode_changed = verified_qa.pin(self.bundle, self.checkout, self.commit)
+        self.assertNotEqual(mode_changed, restored)
+        self.extra.chmod(0o644)
+
+        self.link("0001", self.extra)
+        self.link("0002", self.module)
+        swapped = verified_qa.pin(self.bundle, self.checkout, self.commit)
+        self.assertNotEqual(swapped, mode_changed)
+
+    def test_substitution_with_same_bytes_breaks_the_owner_pin(self):
+        raw = self.qa.read_bytes()
+        self.rewrite_qa(raw.decode("utf-8"))
+        self.assertNotEqual(verified_qa.pin(self.bundle, self.checkout, self.commit), self.digest)
+        with self.assertRaises(ValueError):
+            verified_qa.require_pin(self.place())
+
+    def test_rejects_malformed_header_references_and_instruction_text(self):
+        cases = [
+            "Verified QA v2\n",
+            f"Verified QA v1\nCheckout: {self.checkout}/\nCommit: {self.commit}\nBody\n",
+            f"Verified QA v1\nCheckout: {self.checkout}\nCommit: {'a' * 40}\nBody\n",
+            f"Verified QA v1\nCheckout: {self.checkout}\nCommit: {'a' * 40}\n"
+            "Review links/0001 and links/0002.\n",
+            f"Verified QA v1\nCheckout: {self.checkout}\nCommit: {self.commit}\n \n",
+            f"Verified QA v1\nCheckout: {self.checkout}\nCommit: {self.commit}\nOnly links/0001.\n",
+            f"Verified QA v1\nCheckout: {self.checkout}\nCommit: {self.commit}\n"
+            + "links/0001 links/0002 links/0003\n",
+        ]
+        for text in cases:
+            with self.subTest(text=text):
+                self.rewrite_qa(text)
+                with self.assertRaises(ValueError):
+                    verified_qa.pin(self.bundle, self.checkout, self.commit)
+                self.rewrite_qa(
+                    "Verified QA v1\n"
+                    f"Checkout: {self.checkout}\n"
+                    f"Commit: {self.commit}\n"
+                    "Review links/0001 and links/0002.\n"
+                )
+
+    def test_rejects_invalid_utf8_and_insecure_modes(self):
+        self.qa.write_bytes(b"\xff\xfe")
+        with self.assertRaises(ValueError):
+            verified_qa.pin(self.bundle, self.checkout, self.commit)
+        self.rewrite_qa(
+            "Verified QA v1\n"
+            f"Checkout: {self.checkout}\nCommit: {self.commit}\nlinks/0001 links/0002\n"
+        )
+        self.qa.chmod(0o700)
+        with self.assertRaises(ValueError):
+            verified_qa.pin(self.bundle, self.checkout, self.commit)
+        self.qa.chmod(0o620)
+        with self.assertRaises(ValueError):
+            verified_qa.pin(self.bundle, self.checkout, self.commit)
+        self.qa.chmod(0o600)
+        self.links.chmod(0o722)
+        with self.assertRaises(ValueError):
+            verified_qa.pin(self.bundle, self.checkout, self.commit)
+        self.links.chmod(0o700)
+
+    def test_rejects_missing_extra_and_noncontiguous_entries(self):
+        (self.bundle / "notes.txt").write_text("extra\n", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            verified_qa.pin(self.bundle, self.checkout, self.commit)
+        (self.bundle / "notes.txt").unlink()
+        (self.links / "0003").symlink_to(os.path.relpath(self.extra, self.links))
+        with self.assertRaises(ValueError):
+            verified_qa.pin(self.bundle, self.checkout, self.commit)
+        (self.links / "0003").unlink()
+        self.link("0003", self.extra)
+        (self.links / "0002").unlink()
+        with self.assertRaises(ValueError):
+            verified_qa.pin(self.bundle, self.checkout, self.commit)
+
+    def test_rejects_unsafe_and_chained_link_targets(self):
+        self.link("0001", self.module, text="/" + str(self.module).lstrip("/"))
+        with self.assertRaises(ValueError):
+            verified_qa.pin(self.bundle, self.checkout, self.commit)
+        self.link("0001", self.module, text="../sources/./module.txt")
+        with self.assertRaises(ValueError):
+            verified_qa.pin(self.bundle, self.checkout, self.commit)
+        self.link("0001", self.qa)
+        with self.assertRaises(ValueError):
+            verified_qa.pin(self.bundle, self.checkout, self.commit)
+        indirect = self.sources / "indirect"
+        indirect.symlink_to(self.module.name)
+        self.link("0001", indirect)
+        with self.assertRaises(ValueError):
+            verified_qa.pin(self.bundle, self.checkout, self.commit)
+        self.link("0001", self.module)
+        restored = verified_qa.pin(self.bundle, self.checkout, self.commit)
+        self.assertRegex(restored, r"^[0-9a-f]{64}$")
+        self.assertNotEqual(restored, self.digest)
+
+    def test_rejects_bundle_inside_or_aliasing_the_checkout(self):
+        with self.assertRaises(ValueError):
+            verified_qa.pin(self.checkout, self.checkout, self.commit)
+        inside = self.checkout / "qa-bundle"
+        inside.mkdir()
+        try:
+            with self.assertRaises(ValueError):
+                verified_qa.pin(inside, self.checkout, self.commit)
+        finally:
+            inside.rmdir()
+        alias = self.base / "alias"
+        alias.symlink_to(self.bundle)
+        with self.assertRaises(ValueError):
+            verified_qa.pin(alias, self.checkout, self.commit)
+        with self.assertRaises(ValueError):
+            verified_qa.pin(Path("relative"), self.checkout, self.commit)
+
+
+class CheckoutTests(Fixture):
+    def test_clean_exact_linked_checkout_passes_and_dirty_paths_fail(self):
+        anchor, clean = continuation.snapshot(self.place())
+        self.assertEqual(clean, hashlib.sha256(b"").hexdigest())
+        self.assertTrue(anchor)
+
+        tracked = self.checkout / "module.txt"
+        tracked.write_text("changed\n", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            continuation.snapshot(self.place(), allow_descendant=True)
+        with self.assertRaises(ValueError):
+            verified_qa.checkout(self.checkout, self.commit)
+        tracked.write_text("module source\n", encoding="utf-8")
+        continuation.snapshot(self.place())
+
+    def test_staged_untracked_and_hidden_index_changes_fail(self):
+        tracked = self.checkout / "module.txt"
+        tracked.write_text("staged\n", encoding="utf-8")
+        self.git("add", "module.txt")
+        with self.assertRaises(ValueError):
+            continuation.snapshot(self.place())
+        self.git("reset", "-q", "HEAD", "--", "module.txt")
+        tracked.write_text("module source\n", encoding="utf-8")
+        continuation.snapshot(self.place())
+
+        extra = self.checkout / "untracked.txt"
+        extra.write_text("unrelated\n", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            continuation.snapshot(self.place())
+        extra.unlink()
+        continuation.snapshot(self.place())
+
+        tracked.write_text("hidden\n", encoding="utf-8")
+        self.git("update-index", "--assume-unchanged", "module.txt")
+        with self.assertRaises(ValueError):
+            continuation.snapshot(self.place())
+        self.git("update-index", "--no-assume-unchanged", "module.txt")
+        tracked.write_text("module source\n", encoding="utf-8")
+        self.git("update-index", "--skip-worktree", "module.txt")
+        with self.assertRaises(ValueError):
+            continuation.snapshot(self.place())
+        self.git("update-index", "--no-skip-worktree", "module.txt")
+        continuation.snapshot(self.place())
+
+    def test_revision_drift_has_no_descendant_allowance_for_verified_qa(self):
+        tracked = self.checkout / "module.txt"
+        tracked.write_text("new commit\n", encoding="utf-8")
+        self.git("add", "module.txt")
+        self.git("commit", "-qm", "descendant")
+        with self.assertRaises(ValueError):
+            continuation.snapshot(self.place())
+        with self.assertRaises(ValueError):
+            continuation.snapshot(self.place(), allow_descendant=True)
+        ordinary = {"cwd": str(self.checkout), "commit": self.commit}
+        self.assertIsNotNone(continuation.snapshot(ordinary, allow_descendant=True))
+
+    def test_ignored_native_instructions_fail_but_unrelated_ignored_output_passes(self):
+        for name in ("AGENTS.local.md", "CLAUDE.local.md", ".agents/skills/local/SKILL.md"):
+            with self.subTest(name=name):
+                path = self.checkout / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("unqualified instruction\n", encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    continuation.snapshot(self.place())
+                path.unlink()
+                if name == ".agents/skills/local/SKILL.md":
+                    path.parent.rmdir()
+                    path.parent.parent.rmdir()
+                    path.parent.parent.parent.rmdir()
+        unrelated = self.checkout / "build" / "output.txt"
+        unrelated.parent.mkdir()
+        unrelated.write_text("build output\n", encoding="utf-8")
+        try:
+            continuation.snapshot(self.place())
+        finally:
+            unrelated.unlink()
+            unrelated.parent.rmdir()
+
+    def test_rejects_plain_checkout_detached_head_and_changed_bundle(self):
+        plain = self.base / "plain"
+        plain.mkdir()
+        self.git("init", "-q", "-b", "main", cwd=plain)
+        self.git("config", "user.name", "Fixture", cwd=plain)
+        self.git("config", "user.email", "fixture@example.invalid", cwd=plain)
+        self.git("config", "commit.gpgsign", "false", cwd=plain)
+        (plain / "module.txt").write_text("module source\n", encoding="utf-8")
+        self.git("add", "module.txt", cwd=plain)
+        self.git("commit", "-qm", "fixture", cwd=plain)
+        plain_commit = self.git("rev-parse", "HEAD", cwd=plain)
+        with self.assertRaises(ValueError):
+            continuation.snapshot(self.place(cwd=str(plain), commit=plain_commit))
+
+        self.git("checkout", "-q", "--detach", "HEAD")
+        with self.assertRaises(ValueError):
+            continuation.snapshot(self.place())
+        self.git("checkout", "-q", "qa")
+
+        self.extra.write_text("changed\n", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            continuation.snapshot(self.place())
+
+    def test_directive_rejects_invalid_digest_and_path(self):
+        for digest in ("A" * 64, "0" * 63, "z" * 64, ""):
+            with self.assertRaises(ValueError):
+                verified_qa.directive(self.bundle, digest)
+        with self.assertRaises(ValueError):
+            verified_qa.directive(Path("relative"), self.digest)
+        for control in ("\n", "\r", "\t", "\x00", "\x7f", "\x85"):
+            with self.subTest(control=repr(control)):
+                with self.assertRaises(ValueError):
+                    verified_qa.directive(Path(str(self.bundle) + control), self.digest)
+
+
+class DispatchRejectionTests(Fixture):
+    def setUp(self):
+        super().setUp()
+        env = patch.dict(os.environ, {"XDG_STATE_HOME": str(self.base / "state")})
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("PASEO_AGENT_ID", None)
+        self.config = self.base / "config"
+        (self.config / "orchestration").mkdir(parents=True)
+        (self.config / "orchestration/orchestration.yml").write_text(
+            "schema_version: 1\nfleet: orchestration/fleet.yml\nproject:\n"
+            "  key: TEST\n  resource_roots: {a: example/a}\n"
+            "  fleet: orchestration/fleet.yml\n"
+        )
+        (self.config / "orchestration/fleet.yml").write_text("{}")
+        (self.config / "orchestration/tooling.yml").write_text(
+            "direct_delivery:\n"
+            "  roles: {team/example/qa: QA}\n"
+            "  modes: {local: default}\n"
+            "  watch_bindings: [team/example/qa]\n"
+        )
+        self.host = self.base / "host"
+        self.host.write_text("host", encoding="utf-8")
+        self.binding = "team/example/qa"
+        self.goal = "qa-1"
+        self.title = "QA • TEST-1 • Independent verification"
+        self.directive = verified_qa.directive(self.bundle, self.digest)
+        self.assignment = self.base / "assignment.json"
+        self.placement = self.base / "placement.json"
+        self.write(
+            role="QA",
+            operation="independent-verification",
+            brief=self.title + "\nVerify the change read-only.\n" + self.directive,
+        )
+        self.write_place(epic="TEST-2", task="TEST-1")
+        self.sent = []
+        for obj, key, call in [
+            (dispatch, "_paseo", self.paseo),
+            (dispatch, "_session_key", lambda *_: None),
+            (dispatch, "_vacant", lambda *a, **k: None),
+        ]:
+            mock = patch.object(obj, key, call)
+            mock.start()
+            self.addCleanup(mock.stop)
+
+    def write(self, **changes):
+        fields = dict(
+            goal_id=self.goal,
+            role="QA",
+            operation="independent-verification",
+            risk="routine",
+            brief=self.title + "\nVerify the change read-only.\n" + self.directive,
+        )
+        fields.update(changes)
+        self.assignment.write_text(json.dumps(fields), encoding="utf-8")
+
+    def write_place(self, **changes):
+        place = dict(
+            project_id="p",
+            workspace_id="w",
+            cwd=str(self.checkout),
+            commit=self.commit,
+            epic="TEST-2",
+            task="TEST-1",
+            expires_at="2099-01-01T00:00:00Z",
+            qa_bundle=str(self.bundle),
+            qa_digest=self.digest,
+        )
+        place.update(changes)
+        for key in [k for k, value in place.items() if value is None]:
+            del place[key]
+        self.placement.write_text(json.dumps(place), encoding="utf-8")
+
+    def paseo(self, *args):
+        self.sent.append(args)
+        raise AssertionError("Paseo must not be called before validation")
+
+    def deliver(self, **kwargs):
+        return dispatch.dispatch(
+            self.config,
+            self.host,
+            self.binding,
+            self.assignment,
+            self.placement,
+            (),
+            (),
+            lambda *_: None,
+            watch_grant=lambda *_: "grant",
+            **kwargs,
+        )
+
+    def test_rejects_wrong_role_and_operation(self):
+        for changes in (
+            {"role": "DEV"},
+            {"operation": "behavior-test"},
+        ):
+            with self.subTest(changes=changes):
+                self.write(**changes)
+                with self.assertRaises(ValueError):
+                    self.deliver(supervise=True)
+                self.write()
+        self.assertEqual(self.sent, [])
+
+    def test_rejects_non_watched_and_disabled_verified_qa(self):
+        with self.assertRaises(ValueError):
+            self.deliver(supervise=False)
+        tooling = self.config / "orchestration/tooling.yml"
+        text = tooling.read_text()
+        tooling.write_text(text.replace("  watch_bindings: [team/example/qa]\n", ""))
+        try:
+            with self.assertRaises(ValueError):
+                self.deliver(supervise=True)
+        finally:
+            tooling.write_text(text)
+        self.assertEqual(self.sent, [])
+
+    def test_rejects_malformed_or_mixed_placement_fields_and_formal_review(self):
+        cases = [
+            {"qa_digest": None},
+            {"qa_bundle": None},
+            {"instruction_digest": self.digest},
+            {"qa_digest": self.digest.upper()},
+            {"qa_digest": "0" * 64},
+            {"qa_bundle": str(self.base / "alias")},
+        ]
+        alias = self.base / "alias"
+        alias.symlink_to(self.bundle)
+        for changes in cases:
+            with self.subTest(changes=changes):
+                self.write_place(**changes)
+                with self.assertRaises(ValueError):
+                    self.deliver(supervise=True)
+                self.write_place()
+        with self.assertRaises(ValueError):
+            self.deliver(supervise=True, bind_review=lambda *_: "bound", require_watch=True)
+        self.assertEqual(self.sent, [])
+
+    def test_rejects_brief_without_exact_trailing_directive(self):
+        self.write(brief=self.title + "\nVerify.\n" + self.directive + "\n")
+        with self.assertRaises(ValueError):
+            self.deliver(supervise=True)
+        self.write(brief=self.title + "\nVerify.\n" + self.directive + " extra")
+        with self.assertRaises(ValueError):
+            self.deliver(supervise=True)
+        self.assertEqual(self.sent, [])
+
+    def test_rejects_changed_bundle_and_checkout_before_any_effect(self):
+        self.extra.write_text("changed\n", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            self.deliver(supervise=True)
+        self.extra.write_text("workspace instructions\n", encoding="utf-8")
+        (self.checkout / "untracked.txt").write_text("dirty\n", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            self.deliver(supervise=True)
+        (self.checkout / "untracked.txt").unlink()
+        ignored = self.checkout / "AGENTS.local.md"
+        ignored.write_text("unqualified\n", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            self.deliver(supervise=True)
+        ignored.unlink()
+        self.assertEqual(self.sent, [])
+
+
+class WatchedQARecovery(unittest.TestCase):
+    """Mock provider transport with real Git and Verified QA bundle checks."""
+
+    QA_TITLE = "QA • TEST-1 • Independent verification"
+    resolve = legacy.NativeRecovery.resolve
+    paseo = legacy.Dispatch.paseo
+    scan = legacy.NativeRecovery.scan
+
+    def setUp(self):
+        legacy.NativeRecovery.setUp(self)
+        # The shared fixture mocks Git output and the watched start mocks
+        # snapshots. Restore both so QA checks run against the real checkout.
+        subprocess.check_output = REAL_CHECK_OUTPUT
+        continuation.snapshot = REAL_SNAPSHOT
+        self.git_main = self.root / "git-main"
+        self.git_main.mkdir(mode=0o700)
+        self.git("init", "-q", "-b", "main", cwd=self.git_main)
+        self.git("config", "user.name", "Fixture", cwd=self.git_main)
+        self.git("config", "user.email", "fixture@example.invalid", cwd=self.git_main)
+        self.git("config", "commit.gpgsign", "false", cwd=self.git_main)
+        (self.git_main / "module.txt").write_text("module\n", encoding="utf-8")
+        (self.git_main / ".gitignore").write_text("AGENTS.local.md\n", encoding="utf-8")
+        self.git("add", "module.txt", ".gitignore", cwd=self.git_main)
+        self.git("commit", "-qm", "fixture", cwd=self.git_main)
+        self.commit = self.git("rev-parse", "HEAD", cwd=self.git_main)
+        self.cwd = self.root / "linked-checkout"
+        self.git("worktree", "add", "-q", "-b", "qa", str(self.cwd), "main", cwd=self.git_main)
+        source = self.root / "sources"
+        source.mkdir(mode=0o700)
+        (source / "instructions.md").write_text("review notes\n", encoding="utf-8")
+        self.bundle = self.root / "qa-bundle"
+        self.bundle.mkdir(mode=0o700)
+        links = self.bundle / "links"
+        links.mkdir(mode=0o700)
+        (links / "0001").symlink_to(os.path.relpath(source / "instructions.md", links))
+        qa = self.bundle / "QA.md"
+        qa.write_text(
+            "Verified QA v1\n"
+            f"Checkout: {self.cwd}\nCommit: {self.commit}\n"
+            "Read links/0001 before reviewing.\n",
+            encoding="utf-8",
+        )
+        qa.chmod(0o600)
+        self.digest = verified_qa.pin(self.bundle, self.cwd, self.commit)
+        self.qa_brief = (
+            self.QA_TITLE
+            + "\nVerify the change read-only.\n"
+            + verified_qa.directive(self.bundle, self.digest)
+        )
+        self.qa_prompt = self.qa_brief + "\n\nReturn evidence."
+        title = patch.object(legacy, "TITLE", self.QA_TITLE)
+        title.start()
+        self.addCleanup(title.stop)
+        self.assignment.write_text(
+            json.dumps(
+                dict(
+                    goal_id=GOAL,
+                    role="QA",
+                    operation="independent-verification",
+                    risk="routine",
+                    brief=self.qa_brief,
+                )
+            ),
+            encoding="utf-8",
+        )
+        self.placement.update(
+            cwd=str(self.cwd),
+            commit=self.commit,
+            qa_bundle=str(self.bundle),
+            qa_digest=self.digest,
+        )
+        self.place.write_text(json.dumps(self.placement), encoding="utf-8")
+
+    def git(self, *args, cwd=None):
+        return subprocess.check_output(
+            ["git", "--no-optional-locks", "-C", str(cwd or self.cwd), *args],
+            stderr=subprocess.DEVNULL,
+        ).decode().strip()
+
+    def guide(self, path, route, assignment):
+        return dict(
+            goal_id=GOAL,
+            assignment_id=dispatch._sha(route["account"]),
+            prompt=self.qa_prompt,
+            prompt_hash=dispatch._sha(self.qa_prompt),
+            level="guided",
+        )
+
+    def prepare_config(self):
+        self.config = self.root / "orchestration/tooling.yml"
+        self.config.write_text(
+            "direct_delivery:\n"
+            "  roles: {team/example/make: QA}\n"
+            "  modes: {codex: auto-review, claude: auto, other: auto}\n"
+            "  watch_bindings: [team/example/make]\n"
+            "  native_switch_bindings: [team/example/make]\n"
+        )
+        self.host.write_text(
+            "provider_accounts: {one: {native_alias: codex}, "
+            "same-provider: {native_alias: codex}}"
+        )
+
+    def start(self):
+        self.prepare_config()
+        self.reject = False
+        self.session = dispatch._sha("session")
+        self.pending = False
+        self.sent = []
+        for mock in (
+            patch.object(
+                dispatch.reply,
+                "proof",
+                lambda *args, **kwargs: dict(
+                    result_sha256=dispatch._sha(args[-1][-1]["text"])
+                ),
+            ),
+            patch.object(dispatch.reply, "wait", return_value=None),
+            patch.object(
+                dispatch.continuation,
+                "session",
+                lambda *args: (
+                    None if self.pending else self.session,
+                    2 if args[-1] == "probe" else 5 if args[-1] == "task" else 8,
+                ),
+            ),
+            patch.object(dispatch, "_SWITCH_READBACK_SECONDS", 0),
+        ):
+            mock.start()
+            self.addCleanup(mock.stop)
+
+        def resume(attempt, place, title, record, *, reserve=None):
+            if reserve is None:
+                return dict(first=record["seq"] + 1, turn=DIGEST, session=self.session)
+            reserve()
+            self.reserved_id = record["resume"]["id"]
+            message = dispatch.continuation.instruction(
+                {"message_id": attempt["accepted_id"]}, record["nonce"]
+            )
+            self.sent.append(message)
+            self.a["rows"].append(
+                dict(type="user_message", text=message, messageId=self.reserved_id)
+            )
+            self.a["info"]["Status"] = self.a["seat"]["status"] = "idle"
+            self.a["rows"].append(
+                dict(type="assistant_message", text="Done.", messageId="reply")
+            )
+
+        result = self._deliver(supervise=True)
+        self.assertEqual(result["status"], "accepted")
+        self.assertEqual(self.sends, [self.qa_prompt])
+        self.a = self.agents[-1]
+        self.a["info"]["Status"] = self.a["seat"]["status"] = "error"
+        self.a["rows"].extend(
+            [
+                dict(type="tool_call", name="Edit", status="completed", callId="write"),
+                dict(type="assistant_message", text="[System Error] Quota exceeded"),
+            ]
+        )
+        self.project = dispatch.guidance._config(self.root)[0]
+        self.calls = []
+        self.lost = False
+        self.unproven = False
+        self.failed = False
+
+        def native(attempt, operation, *, reserve=None):
+            step = operation["step"]
+            if reserve is not None:
+                self.assertEqual(step, "switch")
+                confirm = reserve()
+                if confirm is not None:
+                    try:
+                        confirm()
+                    except ValueError:
+                        return {"withheld": True}
+            self.calls.append(step)
+            intent = dict.fromkeys(
+                ("history", "composed", "sourceSession", "server", "summary", "blocks"),
+                DIGEST,
+            )
+            if step == "plan":
+                return dict(intent=intent)
+            if step == "proof":
+                if self.unproven:
+                    raise ValueError("No admitted first turn")
+                return dict(
+                    admission=dict(
+                        marker=operation["seq"] + 1,
+                        first=operation["seq"] + 2,
+                        session=DIGEST,
+                        turn=DIGEST,
+                        composed=DIGEST,
+                        destination=dict(
+                            provider=self.destination,
+                            model=operation["target"]["model"],
+                            session=dispatch._sha("destination"),
+                            turn=DIGEST,
+                            blocks=DIGEST,
+                        ),
+                    )
+                )
+            state = dispatch._read_state(self.project, GOAL)
+            self.assertEqual(state["phase"], "resuming")
+            self.session = DIGEST
+            self.a["info"].update(
+                Provider=self.destination, Mode=operation["target"]["mode"], Status="idle"
+            )
+            self.a["seat"]["status"] = "idle"
+            self.a["rows"].extend(
+                [
+                    dict(
+                        type="provider_switch",
+                        fromProvider=self.source,
+                        toProvider=self.destination,
+                        toModel="a/b",
+                    ),
+                    dict(
+                        type="user_message",
+                        text=operation["text"],
+                        messageId=operation["messageId"],
+                    ),
+                    dict(type="assistant_message", text="Verified."),
+                ]
+            )
+            if self.lost or self.failed:
+                raise ValueError("lost acknowledgement")
+            return dict(intent=intent)
+
+        for mock in (
+            patch.object(dispatch.continuation, "native_resume", resume),
+            patch.object(dispatch.continuation, "_native", native),
+        ):
+            mock.start()
+            self.addCleanup(mock.stop)
+
+    def _deliver(self, **kwargs):
+        return dispatch.dispatch(
+            self.root,
+            self.host,
+            "team/example/make",
+            self.assignment,
+            self.place,
+            (),
+            ("excluded",),
+            lambda *_: None,
+            **kwargs,
+        )
+
+    def test_watched_qa_start_and_interrupted_recovery_use_real_git_and_bundle(self):
+        self.start()
+        receipt = self._deliver(supervise=True)
+        self.assertEqual(receipt["status"], "reply_observed")
+        self.assertEqual(self.calls, ["plan", "switch", "proof"])
+        self.assertEqual(self.sends, [self.qa_prompt])
+        self.assertEqual(len(self.agents), 1)
+
+    def test_unrelated_edit_after_acceptance_prevents_any_simulated_switch(self):
+        self.start()
+        (self.cwd / "unrelated.txt").write_text("unrelated edit\n", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            self._deliver(supervise=True)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.sends, [self.qa_prompt])
+        self.assertEqual(self.scan()[0]["status"], "held")
+        self.assertEqual(self.calls, [])
+        state = dispatch._read_state(self.project, GOAL)
+        self.assertEqual(state["phase"], "accepted")
+        self.assertEqual(state["recovery"]["attempts"], [])
+
+
+if __name__ == "__main__":
+    unittest.main()
