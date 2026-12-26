@@ -20,7 +20,14 @@ _VERSION = "Verified QA v1"
 _MAX_LINKS = 4096
 _COMMIT = re.compile(r"[0-9a-f]{40}")
 _DIGEST = re.compile(r"[0-9a-f]{64}")
-_GIT_OVERRIDES = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR")
+_GIT_OVERRIDES = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+)
 _ACTIVE_GIT = (
     "MERGE_HEAD",
     "REBASE_HEAD",
@@ -126,6 +133,54 @@ def _hash_file(path: Path) -> tuple[os.stat_result, int, str]:
     except OSError:
         raise ValueError("Verified QA link target changed.") from None
     return before, total, digest.hexdigest()
+
+
+def _read_registration(path: Path) -> bytes:
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    try:
+        before = path.lstat()
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError("Linked checkout registration is not a regular file.")
+        fd = os.open(path, flags)
+    except (OSError, ValueError):
+        raise ValueError("Linked checkout registration is missing or malformed.") from None
+    try:
+        opened = os.fstat(fd)
+        if _identity(opened) != _identity(before):
+            raise ValueError("Linked checkout registration changed.")
+        raw = _read_fd(fd, opened, limit=65536)
+        if _identity(os.fstat(fd)) != _identity(before):
+            raise ValueError("Linked checkout registration changed.")
+    finally:
+        os.close(fd)
+    try:
+        if _identity(path.lstat()) != _identity(before):
+            raise ValueError("Linked checkout registration changed.")
+    except OSError:
+        raise ValueError("Linked checkout registration changed.") from None
+    return raw
+
+
+def _registered_path(raw: bytes, prefix: str = "") -> str:
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ValueError("Linked checkout registration is malformed.") from None
+    if (
+        not text.endswith("\n")
+        or "\n" in text[:-1]
+        or "\r" in text
+        or "\0" in text
+    ):
+        raise ValueError("Linked checkout registration is malformed.")
+    line = text[:-1]
+    if prefix:
+        if not line.startswith(prefix):
+            raise ValueError("Linked checkout registration is malformed.")
+        line = line[len(prefix) :]
+    if not line or any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in line):
+        raise ValueError("Linked checkout registration is malformed.")
+    return line
 
 
 def _reference(name: str) -> re.Pattern[str]:
@@ -387,13 +442,25 @@ def checkout(cwd: Path, commit: str, timeout: float = 15) -> None:
         except (OSError, subprocess.SubprocessError):
             raise ValueError("Cannot read the owned checkout.") from None
 
+    dot = root / ".git"
     try:
-        dot = root / ".git"
         info = dot.lstat()
     except OSError:
         raise ValueError("Checkout or branch changed.") from None
     if not stat.S_ISREG(info.st_mode):
         raise ValueError("Checkout or branch changed.")
+    marker = _registered_path(_read_registration(dot), "gitdir: ")
+    try:
+        marker_target = Path(marker)
+        if (
+            not marker_target.is_absolute()
+            or Path(os.path.normpath(str(marker_target))) != marker_target
+            or not stat.S_ISDIR(marker_target.lstat().st_mode)
+            or marker_target.resolve(strict=True) != marker_target
+        ):
+            raise ValueError
+    except (OSError, RuntimeError, ValueError):
+        raise ValueError("Linked checkout registration is malformed.") from None
     location = (
         git("rev-parse", "--show-toplevel", "--absolute-git-dir", "--abbrev-ref", "HEAD")
         .decode()
@@ -403,13 +470,38 @@ def checkout(cwd: Path, commit: str, timeout: float = 15) -> None:
         len(location) != 3
         or location[0] != str(root)
         or location[2] == "HEAD"
-        or not stat.S_ISDIR(Path(location[1]).stat().st_mode)
     ):
         raise ValueError("Checkout or branch changed.")
+    git_dir = Path(location[1])
+    try:
+        admin_info = git_dir.lstat()
+        common_lines = (
+            git("rev-parse", "--path-format=absolute", "--git-common-dir")
+            .decode()
+            .splitlines()
+        )
+        if len(common_lines) != 1 or not common_lines[0]:
+            raise ValueError
+        common = Path(common_lines[0])
+        common_info = common.lstat()
+        if (
+            not git_dir.is_absolute()
+            or git_dir.resolve(strict=True) != git_dir
+            or not stat.S_ISDIR(admin_info.st_mode)
+            or not common.is_absolute()
+            or common.resolve(strict=True) != common
+            or not stat.S_ISDIR(common_info.st_mode)
+            or git_dir.parent != common / "worktrees"
+            or marker_target != git_dir
+        ):
+            raise ValueError
+    except (OSError, RuntimeError, ValueError):
+        raise ValueError("Checkout or branch changed.") from None
+    if _registered_path(_read_registration(git_dir / "gitdir")) != str(dot):
+        raise ValueError("Linked checkout registration is malformed.")
     head = git("rev-parse", "HEAD").strip().decode()
     if head != commit:
         raise ValueError("Checkout or branch changed.")
-    git_dir = Path(location[1])
     if any(os.path.lexists(git_dir / name) for name in _ACTIVE_GIT):
         raise ValueError("Active Git operation.")
     entries = git("ls-files", "-v", "-z")

@@ -82,6 +82,14 @@ class Fixture(unittest.TestCase):
             text if text is not None else os.path.relpath(target, self.links)
         )
 
+    def admin_dir(self):
+        return Path(self.git("rev-parse", "--absolute-git-dir")).resolve()
+
+    def common_dir(self):
+        return Path(
+            self.git("rev-parse", "--path-format=absolute", "--git-common-dir")
+        ).resolve()
+
     def place(self, **changes):
         place = {
             "cwd": str(self.checkout),
@@ -247,6 +255,94 @@ class CheckoutTests(Fixture):
             verified_qa.checkout(self.checkout, self.commit)
         tracked.write_text("module source\n", encoding="utf-8")
         continuation.snapshot(self.place())
+
+    def test_linked_admin_backlink_must_point_to_exact_checkout_marker(self):
+        admin = self.admin_dir()
+        common = self.common_dir()
+        self.assertTrue(admin.is_relative_to(common / "worktrees"))
+        registration = admin / "gitdir"
+        original = registration.read_bytes()
+        verified_qa.checkout(self.checkout, self.commit)
+        continuation.snapshot(self.place())
+
+        old = self.base / "old-checkout"
+        self.git(
+            "worktree", "add", "-q", "-b", "old", str(old), "main", cwd=self.main
+        )
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=old), self.commit)
+        registration.write_text(str(old / ".git") + "\n", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            verified_qa.checkout(self.checkout, self.commit)
+        with self.assertRaises(ValueError):
+            continuation.snapshot(self.place())
+        registration.write_bytes(original)
+        verified_qa.checkout(self.checkout, self.commit)
+        continuation.snapshot(self.place())
+
+    def test_linked_registration_failures_and_environment_overrides(self):
+        admin = self.admin_dir()
+        registration = admin / "gitdir"
+        original = registration.read_bytes()
+        marker = self.checkout / ".git"
+        marker_original = marker.read_bytes()
+
+        def rejected():
+            with self.assertRaises(ValueError):
+                verified_qa.checkout(self.checkout, self.commit)
+            with self.assertRaises(ValueError):
+                continuation.snapshot(self.place())
+
+        for content in (
+            b"",
+            b"not a canonical path\n",
+            b"/tmp/../tmp\n",
+            b"\xff\xfe",
+            b"/tmp/marker\n/extra\n",
+        ):
+            with self.subTest(registration=content):
+                registration.write_bytes(content)
+                rejected()
+        registration.unlink()
+        rejected()
+        registration.write_bytes(original)
+
+        real = self.base / "registration"
+        real.write_bytes(original)
+        registration.unlink()
+        registration.symlink_to(real)
+        rejected()
+        registration.unlink()
+        registration.write_bytes(original)
+
+        real_marker = self.base / "marker"
+        real_marker.write_bytes(marker_original)
+        marker.unlink()
+        marker.symlink_to(real_marker)
+        rejected()
+        marker.unlink()
+        marker.write_bytes(marker_original)
+        marker.write_text("malformed\n", encoding="utf-8")
+        rejected()
+        marker.write_bytes(marker_original)
+
+        moved = admin.with_name(admin.name + "-real")
+        admin.rename(moved)
+        admin.symlink_to(moved)
+        rejected()
+        admin.unlink()
+        moved.rename(admin)
+        admin.rename(moved)
+        rejected()
+        moved.rename(admin)
+        verified_qa.checkout(self.checkout, self.commit)
+        continuation.snapshot(self.place())
+
+        for env in (
+            {"GIT_OBJECT_DIRECTORY": str(self.main / ".git" / "objects")},
+            {"GIT_ALTERNATE_OBJECT_DIRECTORIES": str(self.main / ".git" / "objects")},
+        ):
+            with self.subTest(env=env), patch.dict(os.environ, env):
+                rejected()
 
     def test_staged_untracked_and_hidden_index_changes_fail(self):
         tracked = self.checkout / "module.txt"
