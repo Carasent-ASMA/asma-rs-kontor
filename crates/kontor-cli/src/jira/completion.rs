@@ -61,6 +61,12 @@ pub(crate) fn captured_config_dir() -> Option<String> {
     CONTEXT.get().and_then(|context| context.config_dir.clone())
 }
 
+pub(crate) fn captured_project_root() -> Option<String> {
+    CONTEXT
+        .get()
+        .and_then(|context| context.project_root.clone())
+}
+
 pub(crate) fn issue_candidates(current: &OsStr) -> Vec<CompletionCandidate> {
     let Some(current) = current.to_str() else {
         return Vec::new();

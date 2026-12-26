@@ -26,7 +26,17 @@ use kontor_mcp::{ArgType, CallerTier, REGISTRY, ToolSpec};
 
 /// Command groups declared directly in the CLI beside the registry commands.
 pub(crate) const EXPLICIT_GROUPS: &[&str] = &[
-    "fleet", "git", "jira", "plan", "session", "sync", "worktree", "acp", "acpupr",
+    "fleet",
+    "git",
+    "jira",
+    "plan",
+    "prompt",
+    "session",
+    "sync",
+    "worktree",
+    "workspace",
+    "acp",
+    "acpupr",
 ];
 
 /// The only spellings `str::parse::<bool>` accepts.
@@ -129,9 +139,11 @@ fn explicit_command(name: &str) -> Command {
         "git" => git_group(),
         "jira" => jira_group(),
         "plan" => crate::fleet::plan_group(),
+        "prompt" => prompt_command(),
         "session" => session_group(),
         "sync" => sync_command(),
         "worktree" => worktree_group(),
+        "workspace" => workspace_group(),
         "acp" => acp_command(false),
         "acpupr" => acp_command(true),
         other => panic!("explicit command group {other} is not declared"),
@@ -459,6 +471,108 @@ fn jira_group() -> Command {
                         .help("Jira issue key or bare numeric id"),
                 ),
         )
+}
+
+/// The `workspace` group: VS Code workspace shortcuts driven by selected config.
+fn workspace_group() -> Command {
+    Command::new("workspace")
+        .about("List, open and check VS Code workspaces for the selected project.")
+        .subcommand_required(true)
+        .arg_required_else_help(true)
+        .subcommand(
+            Command::new("list")
+                .about("List .code-workspace names in the configured workspace folder.")
+                .arg(jira_config_dir_arg())
+                .arg(jira_project_root_arg()),
+        )
+        .subcommand(
+            Command::new("open")
+                .about("Open one workspace in VS Code with the code command.")
+                .arg(
+                    Arg::new("name")
+                        .value_name("NAME")
+                        .required(true)
+                        .action(ArgAction::Set)
+                        .allow_hyphen_values(true)
+                        .add(ArgValueCompleter::new(|current: &std::ffi::OsStr| {
+                            crate::workspace::open_candidates(current)
+                        }))
+                        .help("Workspace name, with or without .code-workspace"),
+                )
+                .arg(jira_config_dir_arg())
+                .arg(jira_project_root_arg()),
+        )
+        .subcommand(
+            Command::new("doctor")
+                .about("Check .code-workspace files and optionally remove duplicate folders.")
+                .arg(
+                    Arg::new("fix")
+                        .long("fix")
+                        .action(ArgAction::SetTrue)
+                        .help("Remove duplicate folder entries byte-preservingly"),
+                )
+                .arg(jira_config_dir_arg())
+                .arg(jira_project_root_arg()),
+        )
+}
+
+/// The `prompt` command: generate a Jira work-start prompt with no daemon.
+fn prompt_command() -> Command {
+    Command::new("prompt")
+        .about("Generate a work-start prompt from a Jira issue.")
+        .arg(
+            Arg::new("from")
+                .long("from")
+                .value_name("KEY_OR_SEARCH")
+                .required(true)
+                .action(ArgAction::Set)
+                .allow_hyphen_values(true)
+                .add(ArgValueCompleter::new(|current: &std::ffi::OsStr| {
+                    crate::jira::issue_candidates(current)
+                }))
+                .help("Jira issue key or search query"),
+        )
+        .arg(
+            Arg::new("append")
+                .long("append")
+                .value_name("TEXT")
+                .action(ArgAction::Append)
+                .allow_hyphen_values(true)
+                .help("Append custom steering text to the rendered prompt input (repeatable)"),
+        )
+        .arg(
+            Arg::new("print_prompt")
+                .long("print-prompt")
+                .alias("print-input")
+                .action(ArgAction::SetTrue)
+                .help("Print the rendered model input to stderr before generating"),
+        )
+        .arg(
+            Arg::new("write_field")
+                .long("write-field")
+                .alias("write-ai-interpretation")
+                .action(ArgAction::SetTrue)
+                .help("Write the generated prompt into the configured Jira field"),
+        )
+        .arg(
+            Arg::new("force")
+                .long("force")
+                .action(ArgAction::SetTrue)
+                .help("Replace existing field content without a matching top heading"),
+        )
+        .arg(
+            Arg::new("copy")
+                .long("copy")
+                .action(ArgAction::SetTrue)
+                .help("Copy the generated prompt to the system clipboard"),
+        )
+        .arg(
+            Arg::new("stdout")
+                .long("stdout")
+                .action(ArgAction::SetTrue)
+                .help("Print the generated prompt to stdout even when --copy is used"),
+        )
+        .arg(jira_config_dir_arg())
 }
 
 fn jira_config_dir_arg() -> Arg {

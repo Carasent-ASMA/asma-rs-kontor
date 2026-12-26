@@ -10,9 +10,9 @@ mod base;
 mod branch;
 mod catalog;
 pub(crate) mod checkout;
-mod commit;
+pub(crate) mod commit;
 mod completion;
-mod config;
+pub(crate) mod config;
 mod gh;
 mod gitcmd;
 mod jira;
@@ -39,7 +39,9 @@ mod synccheck;
 mod workspace;
 mod worktree;
 
-pub(crate) use config::BranchSettings;
+pub(crate) use config::{
+    BranchSettings, CommitMessageSettings, commit_message_settings, valid_relative_path,
+};
 
 use std::collections::BTreeSet;
 use std::io::IsTerminal as _;

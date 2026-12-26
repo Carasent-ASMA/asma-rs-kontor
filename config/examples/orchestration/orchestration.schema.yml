@@ -40,7 +40,7 @@ project:
     - time_zone
     - holiday_countries
     - currency
-  optional: [project_id, publication, consultation_layout, repository_catalog, commit_message, repository_scopes]
+  optional: [project_id, publication, consultation_layout, repository_catalog, commit_message, repository_scopes, workspaces, work_prompt]
   nested:
     decision_authorities:
       required: [platform, architecture, decision_records_root]
@@ -52,6 +52,10 @@ project:
       required: []
       optional: [service, prompt_file, user_env, token_env]
       rule: Every key is optional. service is an absolute URL using https except http on localhost or 127.0.0.1, credentials in the URL are refused and redirects are never followed; prompt_file is a relative path contained in the selected config folder; user_env names the environment variable holding the user name or e-mail (the part before @ is sent; defaults to JIRA_EMAIL) and token_env names the environment variable holding the token (Bearer base64(user:token)) with no default, so an omitted token_env falls back with reason project.commit_message.token_env is not configured; both configured values stay in the environment and are removed from Git children and hooks; missing service or login and any service or prompt failure fall back to the simple filename-based commit message; on a branch with the project tracker key a generated subject is rewritten with the key and the issue type read once from Jira when available
+    work_prompt:
+      required: []
+      optional: [service, prompt_file, user_env, token_env, field, field_title, design_note, leave_out]
+      rule: Every key is optional. service is an absolute URL using https except http on localhost or 127.0.0.1, credentials in the URL are refused and redirects are never followed; prompt_file is a relative path contained in the selected config folder; user_env and token_env fall back to project.commit_message when omitted (user_env still defaults to JIRA_EMAIL and an omitted token_env fails with project.work_prompt.token_env is not configured), and the login is removed from child processes; field names the Jira field written by --write-field and has no default, so a missing field fails after the prompt is printed; field_title is the level-3 heading title and defaults to Start text, and existing non-empty field content whose top heading differs refuses unless --force; design_note replaces the project guidance lines before Linked Jira designs; leave_out lists site field ids omitted from the sanitized issue payload; image attachments are bounded to three files, 5 MB each and 500 text characters each; videos are not downloaded and are reported as not analyzed
     forge:
       required: [kind, organization, repositories, base_branch]
     runtime:
@@ -59,7 +63,7 @@ project:
     cli:
       required: [command, verbs]
       optional: [operations, alias]
-      rule: External project commands may delegate only git-task-integrate, git-status, git-checkout, git-branch, git-commit, git-merge-pr, jira-search, jira-transition, jira-create, jira-describe, jira-assign, sync, worktree, acp, fleet and plan to kontor with their git verb and checkout admission intact; git-commit hands a single-repository commit and optional push to kontor git commit; acp hands auto-commit and commit-plus-push pull-request shortcuts to the project's program, which starts kontor git commit with the same meaning and also needs git-commit handed over; git-merge-pr hands an attested squash merge to kontor git merge-pr; sync is the one setting that hands sync, git init, git pull, git prune-branches, git verify-pointers/verify-pointer and git sync-check to kontor; fleet hands show, resolve, dispatch, result, recover and authorize-recovery to kontor fleet; plan hands validate, sync, render and export to kontor plan; alias must match ^[a-z][a-z0-9-]{0,31}$, must not be kontor, and exists only in interactive shells; an older daemon ignores it, and an older kontor has no shell-init
+      rule: External project commands may delegate only git-task-integrate, git-status, git-checkout, git-branch, git-commit, git-merge-pr, jira-search, jira-transition, jira-create, jira-describe, jira-assign, sync, worktree, workspace, prompt, acp, fleet and plan to kontor with their git verb and checkout admission intact; git-commit hands a single-repository commit and optional push to kontor git commit; acp hands auto-commit and commit-plus-push pull-request shortcuts to the project's program, which starts kontor git commit with the same meaning and also needs git-commit handed over; git-merge-pr hands an attested squash merge to kontor git merge-pr; sync is the one setting that hands sync, git init, git pull, git prune-branches, git verify-pointers/verify-pointer and git sync-check to kontor; fleet hands show, resolve, dispatch, result, recover and authorize-recovery to kontor fleet; plan hands validate, sync, render and export to kontor plan; workspace hands list, open and doctor to kontor workspace; prompt hands Jira work-start prompt generation to kontor prompt; alias must match ^[a-z][a-z0-9-]{0,31}$, must not be kontor, and exists only in interactive shells; an older daemon ignores it, and an older kontor has no shell-init
     pr_desk:
       required: [command, settings, history_root]
     merge_authority:
@@ -133,6 +137,7 @@ paths:
       - project.tracker.spec
       - project.pr_desk.settings
       - project.commit_message.prompt_file
+      - project.work_prompt.prompt_file
   project_resource_paths:
     base: a declared project.resource_roots entry
     rule: the first path segment is a resource-root key; it maps to a repository in project.forge.repositories, and the rest resolves inside that checkout. Absolute paths and `..` segments are refused.
@@ -153,6 +158,7 @@ paths:
     keys:
       - project.repository_catalog
       - project.repository_scopes
+      - project.workspaces
   host_paths:
     base: host filesystem
     rule: absolute or PATH-resolved host state; not a config reference

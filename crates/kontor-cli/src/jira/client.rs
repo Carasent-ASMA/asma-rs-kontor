@@ -233,7 +233,7 @@ pub(crate) fn build_client(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SearchMode {
+pub(crate) enum SearchMode {
     Recent,
     Key,
     Summary,
@@ -241,9 +241,9 @@ enum SearchMode {
 
 #[derive(Debug, Clone)]
 pub(crate) struct SearchQuery {
-    mode: SearchMode,
-    term: String,
-    tokens: Vec<String>,
+    pub(crate) mode: SearchMode,
+    pub(crate) term: String,
+    pub(crate) tokens: Vec<String>,
 }
 
 /// The same newest / key-prefix / word searches the present completion and

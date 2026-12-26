@@ -72,6 +72,21 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The Kontor Paseo plugin's **More → Settings → Hide chat tabs** device setting
   hides Paseo's workspace tab row while a chat is open and the Kontor sidebar
   view is shown; the row stays for a file or terminal (ASMA-9792).
+- `kontor workspace list|open|doctor` and `kontor prompt` replace the present
+  project commands, with values read from the selected config folder:
+  `project.workspaces` (default `workspaces`) and optional `project.work_prompt`
+  keys `service`, `prompt_file`, `user_env`, `token_env` (falling back to
+  `project.commit_message`), `field`, `field_title` (default `Start text`),
+  `design_note` and `leave_out`. Workspace name completion and symlink/name
+  refusals protect `workspace open`, while `workspace doctor [--fix]` accepts
+  JSONC comments/trailing commas and removes only duplicate folder entries
+  byte-preservingly through a temporary file. `prompt` renders the same
+  comments, linked designs, attachment insights and sanitized issue sections,
+  now as compact JSON with single-pass placeholders, bounded same-origin OCR and
+  write-field read-guard/read-back verification, with screen output stripped of
+  terminal controls and logins removed from output, errors, redirects and child
+  environments. `project.cli.operations` may name `workspace` and `prompt` to
+  hand the commands to kontor; an older `kontor` has neither.
 - `kontor git commit --auto [--auto-provider ai|heuristic]`, `kontor acp` and
   `kontor acpupr` can write the commit message through
   `project.commit_message` (`service`, `prompt_file`, `user_env`, `token_env`)

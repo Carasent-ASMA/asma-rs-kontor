@@ -23,9 +23,13 @@ mod git;
 mod jira;
 mod local;
 mod output;
+mod prompt;
+mod screen;
 mod selection;
 mod session;
 mod surface;
+mod work_settings;
+mod workspace;
 
 pub(crate) const KONTOR_COMPLETE: &str = "KONTOR_COMPLETE";
 
@@ -63,8 +67,8 @@ fn main() -> std::process::ExitCode {
 async fn run() -> ExitClass {
     let matches = commands::build().get_matches();
     if let Some((
-        group @ ("fleet" | "git" | "jira" | "plan" | "session" | "sync" | "worktree" | "acp"
-        | "acpupr"),
+        group @ ("fleet" | "git" | "jira" | "plan" | "prompt" | "session" | "sync" | "worktree"
+        | "workspace" | "acp" | "acpupr"),
         group_matches,
     )) = matches.subcommand()
     {
@@ -90,7 +94,9 @@ async fn run() -> ExitClass {
             "fleet" => fleet::run(group_matches),
             "plan" => fleet::run_plan(group_matches),
             "jira" => jira::run(group_matches),
+            "prompt" => prompt::run(group_matches),
             "session" => session::run(group_matches),
+            "workspace" => workspace::run(group_matches),
             "worktree" => git::run_worktree(group_matches),
             "acp" => git::run_acp(group_matches, false),
             "acpupr" => git::run_acp(group_matches, true),

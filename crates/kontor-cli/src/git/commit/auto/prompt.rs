@@ -55,6 +55,15 @@ pub(super) fn load_template(settings: &Settings, config_root: &Path) -> Result<S
     let Some(relative) = settings.prompt_file.as_deref() else {
         return Ok(DEFAULT_PROMPT.to_owned());
     };
+    load_prompt_file(relative, config_root, "commit message")
+}
+
+/// Shared contained prompt-file loader for commit messages and work prompts.
+pub(crate) fn load_prompt_file(
+    relative: &str,
+    config_root: &Path,
+    label: &str,
+) -> Result<String, String> {
     if relative.is_empty()
         || Path::new(relative).is_absolute()
         || relative.contains('\\')
@@ -63,10 +72,9 @@ pub(super) fn load_template(settings: &Settings, config_root: &Path) -> Result<S
             .split('/')
             .any(|part| part.is_empty() || part == "." || part == "..")
     {
-        return Err(
-            "commit message prompt_file must be a relative path inside the config folder"
-                .to_owned(),
-        );
+        return Err(format!(
+            "{label} prompt_file must be a relative path inside the config folder"
+        ));
     }
     let root = config_root
         .canonicalize()
@@ -74,19 +82,23 @@ pub(super) fn load_template(settings: &Settings, config_root: &Path) -> Result<S
     let resolved = root
         .join(relative)
         .canonicalize()
-        .map_err(|_| format!("commit message prompt_file is missing: {relative}"))?;
+        .map_err(|_| format!("{label} prompt_file is missing: {relative}"))?;
     if !resolved.starts_with(&root) || !resolved.is_file() {
-        return Err("commit message prompt_file must be inside the config folder".to_owned());
+        return Err(format!(
+            "{label} prompt_file must be inside the config folder"
+        ));
     }
-    let metadata = std::fs::metadata(&resolved)
-        .map_err(|_| "commit message prompt_file cannot be read".to_owned())?;
+    let metadata =
+        std::fs::metadata(&resolved).map_err(|_| format!("{label} prompt_file cannot be read"))?;
     if !metadata.is_file() {
-        return Err("commit message prompt_file must be inside the config folder".to_owned());
+        return Err(format!(
+            "{label} prompt_file must be inside the config folder"
+        ));
     }
     let text = std::fs::read_to_string(&resolved)
-        .map_err(|_| "commit message prompt_file cannot be read".to_owned())?;
+        .map_err(|_| format!("{label} prompt_file cannot be read"))?;
     if text.trim().is_empty() {
-        return Err("commit message prompt_file is empty".to_owned());
+        return Err(format!("{label} prompt_file is empty"));
     }
     Ok(text)
 }
