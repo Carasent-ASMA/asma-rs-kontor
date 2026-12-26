@@ -1,4 +1,4 @@
-//! The project's own choices: models, limits and risk rules.
+//! The project's own choices: roles, companies, limits and risk rules.
 
 use std::path::PathBuf;
 
@@ -6,15 +6,21 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 /// Everything a project selects for its desk.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
-    /// Models for the checker, in the order they are tried.
-    pub checkers: Vec<Model>,
-    /// Models for specialists, in the order they are tried.
-    pub specialists: Vec<Model>,
-    /// The most specialists one reviewed commit may get.
-    pub max_specialists: usize,
+    /// The reviewer's role in the fleet.
+    pub reviewer: String,
+    /// The advisors who may be called, first one first. Their roles are
+    /// `advisor/<name>` in the fleet.
+    pub advisors: Vec<String>,
+    /// The most advisors one reviewed commit may get.
+    pub max_advisors: usize,
+    /// Only these companies may receive code.
+    pub companies: Vec<String>,
+    /// Where the skill files are. Needed only when a role names a skill.
+    #[serde(default)]
+    pub skills_folder: Option<PathBuf>,
     /// How long one session may work before the desk gives up on it.
     pub timeout_minutes: u64,
     /// Paths the risk rules skip, such as documentation and tests. They are
@@ -23,7 +29,7 @@ pub struct Settings {
     /// Files without text that need no reader, such as pictures and fonts. Any
     /// other changed file that cannot be read stops the review.
     pub no_text: Pattern,
-    /// What needs a specialist.
+    /// What needs an advisor.
     pub rules: Vec<Rule>,
     /// Where the desk works by itself. Without it the desk only answers to a
     /// command.
@@ -57,6 +63,28 @@ pub struct Live {
     pub replaces: String,
 }
 
+/// Whether a route may receive code: its company and any `service/...` prefix
+/// in the model name must both be allowed.
+///
+/// # Errors
+/// Names the company or service that is not in the settings.
+pub(crate) fn check_companies(
+    companies: &[String],
+    company: &str,
+    model: &str,
+) -> Result<(), String> {
+    let allowed = |name: &str| companies.iter().any(|allowed| allowed == name);
+    if !allowed(company) {
+        return Err(format!("company `{company}` is not in companies"));
+    }
+    if let Some((service, _)) = model.split_once('/')
+        && !allowed(service)
+    {
+        return Err(format!("service `{service}` is not in companies"));
+    }
+    Ok(())
+}
+
 impl Settings {
     /// Read and check one settings document.
     ///
@@ -64,8 +92,23 @@ impl Settings {
     /// Names what is wrong with the document.
     pub fn parse(text: &str) -> Result<Self, String> {
         let settings: Self = serde_yaml_ng::from_str(text).map_err(|e| e.to_string())?;
-        if settings.checkers.is_empty() || settings.timeout_minutes == 0 {
-            return Err("the desk needs a checker and a time limit".to_owned());
+        if settings.reviewer.trim().is_empty()
+            || settings.advisors.is_empty()
+            || settings.timeout_minutes == 0
+        {
+            return Err(
+                "the desk needs a reviewer, at least one advisor and a time limit".to_owned(),
+            );
+        }
+        if settings.companies.is_empty() {
+            return Err("the desk needs at least one company that may receive code".to_owned());
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for name in &settings.advisors {
+            crate::roles::check_name(name, "advisor name")?;
+            if !seen.insert(name.as_str()) {
+                return Err(format!("the advisor `{name}` is listed twice"));
+            }
         }
         for rule in &settings.rules {
             if rule.path.is_none() && rule.code.is_none() {
@@ -91,37 +134,12 @@ pub struct Model {
     pub effort: Option<String>,
 }
 
-/// Which specialist a rule or a question asks for. The order is the order in
-/// which they are called when there are too many.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Specialist {
-    /// Login, permissions and personal data.
-    Security,
-    /// Schema, migrations and stored data.
-    Database,
-    /// Contracts other services depend on.
-    Contracts,
-}
-
-impl Specialist {
-    /// The seat name shown in the review room.
-    #[must_use]
-    pub const fn seat(self) -> &'static str {
-        match self {
-            Self::Security => "REV SEC",
-            Self::Database => "REV DB",
-            Self::Contracts => "REV API",
-        }
-    }
-}
-
 /// One fixed risk rule. It fires on a path, on a changed line, or on either.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Rule {
     /// Who must look.
-    pub specialist: Specialist,
+    pub advisor: String,
     /// Why, in words an author understands.
     pub reason: String,
     /// Fires when a changed path matches.
@@ -133,7 +151,7 @@ pub struct Rule {
 }
 
 /// A regular expression that was compiled when the settings were read.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(try_from = "String")]
 pub struct Pattern(pub Regex);
 

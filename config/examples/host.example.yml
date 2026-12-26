@@ -64,14 +64,14 @@ runtime:
 provider_accounts:
   opencode-deepseek:
     provider: opencode
-    native_alias: example-opencode
+    native_alias: opencode-example
     harness: opencode
     credential: keychain:kontor-example/deepseek
     serves: {deepseek-flash: deepseek/deepseek-flash}
     efforts: [max]  # Optional restriction to verified runtime efforts.
   opencode-meta:
     provider: opencode
-    native_alias: example-opencode
+    native_alias: opencode-example
     harness: opencode
     credential: keychain:kontor-example/meta
     serves: {muse-ember: meta/muse-ember-1.1}
@@ -79,7 +79,7 @@ provider_accounts:
   # Optional slot. Also enable its domain, model and chain in fleet.yml.
   # claude-example:
   #   provider: claude
-  #   native_alias: example-claude
+  #   native_alias: claude-example
   #   harness: paseo
   #   credential: keychain:kontor-example/claude
   #   serves: {claude-example: claude-example}

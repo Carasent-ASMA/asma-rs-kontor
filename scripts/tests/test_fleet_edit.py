@@ -18,7 +18,13 @@ from types import SimpleNamespace
 import pytest
 import yaml
 
-from test_fleet_apply import Kontor, signals_as_stops
+from test_fleet_apply import (
+    DESK_ROLES,
+    DESK_SETTINGS,
+    Kontor,
+    add_desk,
+    signals_as_stops,
+)
 from kontor_fleet import apply, direct, edit, tracking, watcher
 from kontor_fleet.apply import ApplyError
 from kontor_fleet.__main__ import main
@@ -270,6 +276,58 @@ def test_unchanged_and_not_active_baseline(kontor):
     same = draft(kontor, lambda chains, bindings: None)
     result = edit.command(kontor.config, same)
     assert result["status"] == "approval_required" and result["approval"]
+
+
+def test_edit_with_desk_files_in_both_folders_checks_and_applies_without_reporting_them(kontor):
+    add_desk(kontor)
+    before = state_of(kontor)
+    payload = draft(kontor, lambda chains, bindings: chains.__setitem__(
+        "review", [chains["review"][2], chains["review"][0], chains["review"][1]])
+    )
+    checked = edit.command(kontor.config, payload)
+    assert checked["status"] == "approval_required"
+    assert checked["changes"] == []
+    assert state_of(kontor) == before
+    applied = edit.command(kontor.config, payload, approval=checked["approval"])
+    assert applied["status"] == "applied"
+    assert (kontor.config / "orchestration/review-desk.yml").read_text() == DESK_SETTINGS
+    assert (kontor.folder / "orchestration/review-desk.yml").read_text() == DESK_SETTINGS
+    assert (kontor.config / "packs/advisors.yml").read_text() == DESK_ROLES
+    assert (kontor.folder / "packs/advisors.yml").read_text() == DESK_ROLES
+
+
+def test_edit_page_review_shows_an_unapplied_desk_edit(kontor):
+    add_desk(kontor)
+    before = state_of(kontor)
+    settings = DESK_SETTINGS.replace("max_advisors: 2", "max_advisors: 3")
+    (kontor.config / "orchestration/review-desk.yml").write_text(settings)
+    payload = draft(kontor, lambda chains, bindings: None)
+    checked = edit.command(kontor.config, payload)
+    assert checked["status"] == "approval_required"
+    assert checked["changes"][0] == "orchestration/review-desk.yml: changed."
+    assert "max_advisors: changed, 2 becomes 3" in checked["changes"][1:]
+    assert state_of(kontor) == before
+    applied = edit.command(kontor.config, payload, approval=checked["approval"])
+    assert applied["status"] == "applied"
+    assert (kontor.config / "orchestration/review-desk.yml").read_text() == settings
+    assert (kontor.folder / "orchestration/review-desk.yml").read_text() == settings
+
+
+def test_edit_page_review_shows_an_unapplied_roles_edit(kontor):
+    add_desk(kontor)
+    before = state_of(kontor)
+    roles = DESK_ROLES.replace("Suspicious.", "Suspicious and thorough.")
+    (kontor.config / "packs/advisors.yml").write_text(roles)
+    payload = draft(kontor, lambda chains, bindings: None)
+    checked = edit.command(kontor.config, payload)
+    assert checked["status"] == "approval_required"
+    assert checked["changes"][0] == "packs/advisors.yml: changed."
+    assert "advisors.security.personality: changed" in checked["changes"][1:]
+    assert state_of(kontor) == before
+    applied = edit.command(kontor.config, payload, approval=checked["approval"])
+    assert applied["status"] == "applied"
+    assert (kontor.config / "packs/advisors.yml").read_text() == roles
+    assert (kontor.folder / "packs/advisors.yml").read_text() == roles
 
 
 def test_reverse_draft_restores_every_byte_except_name_line_comment(kontor, monkeypatch):

@@ -19,8 +19,21 @@ use crate::room::{PullRequest, quoted};
 const NAME: &str = "kontor-pr-desk";
 /// A pull request without a new commit for this long is left alone.
 const QUIET_DAYS: i64 = 14;
-/// Ends the text of a mark that is tried again by itself.
+/// Ends the text of a mark that is tried again by itself after an hour.
 pub const AGAIN: &str = "Tried again in an hour.";
+/// Ends the text of a mark that is tried again in the next round.
+pub const SOON: &str = "Tried again in the next round.";
+
+/// When a failed review is tried again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Retry {
+    /// Not tried again without a new commit or an explicit order.
+    Never,
+    /// Tried again after an hour.
+    Hour,
+    /// Tried again in the next round.
+    Soon,
+}
 /// How long to wait before asking GitHub again.
 const PAUSES: [u64; 5] = if cfg!(test) {
     [0; 5]
@@ -168,6 +181,8 @@ impl Open {
                     Some(mark) if mark.state == "PENDING" && mark.text.starts_with(PERSON) => false,
                     // Left by a desk that was stopped in the middle.
                     Some(mark) if mark.state == "PENDING" => true,
+                    // A working pair is still left, so the next round tries again.
+                    Some(mark) if mark.text.ends_with(SOON) => true,
                     Some(mark) => mark.text.ends_with(AGAIN) && now > mark.at + 1.hour(),
                 })
     }
@@ -473,7 +488,12 @@ fn entries<'a>(found: impl Iterator<Item = (&'a str, u32, String)>) -> Vec<Strin
 /// The post for one result, also naming what was not checked. `None` when
 /// there is nothing to say.
 #[must_use]
-pub fn post(outcome: &Outcome, head: &str, not_checked: &[String]) -> Option<String> {
+pub fn post(
+    outcome: &Outcome,
+    head: &str,
+    not_checked: &[String],
+    book: &crate::roles::Book,
+) -> Option<String> {
     let (word, title) = match &outcome.mark {
         Mark::Passed => ("passed", "Passed".to_owned()),
         Mark::ChangesNeeded => ("changes", "Changes needed".to_owned()),
@@ -495,7 +515,7 @@ pub fn post(outcome: &Outcome, head: &str, not_checked: &[String]) -> Option<Str
     };
     let suggestions = outcome.suggestions.iter();
     let suggestions = suggestions.map(|(_, s)| (s.file.as_str(), s.line, plain(&s.text)));
-    let left_out: Vec<_> = outcome.left_out.iter().map(|who| who.seat()).collect();
+    let left_out: Vec<_> = outcome.left_out.iter().map(|who| book.seat(who)).collect();
     let open = |title: &str, entries: &[String]| match entries {
         [] => String::new(),
         _ => format!("\n**{title}**\n\n{}", entries.concat()),
@@ -548,9 +568,12 @@ pub fn post(outcome: &Outcome, head: &str, not_checked: &[String]) -> Option<Str
 mod tests {
     use super::*;
     use crate::report::{Finding, Harm, Question};
-    use crate::settings::Specialist;
 
     const NOW: &str = "2026-01-20T12:00:00Z";
+
+    fn post(outcome: &Outcome, head: &str, not_checked: &[String]) -> Option<String> {
+        super::post(outcome, head, not_checked, &crate::roles::test_book())
+    }
 
     fn now() -> Timestamp {
         NOW.parse().unwrap()
@@ -728,6 +751,8 @@ mod tests {
         assert!(waits(mark("PENDING", "", NOW), &none));
         assert!(!waits(mark("ERROR", AGAIN, "2026-01-20T11:30:00Z"), &none));
         assert!(waits(mark("ERROR", AGAIN, "2026-01-20T10:30:00Z"), &none));
+        // A working pair is left, so the next round tries again at once.
+        assert!(waits(mark("ERROR", SOON, NOW), &none));
     }
 
     #[test]
@@ -782,7 +807,7 @@ mod tests {
         );
 
         let mut asked = outcome(Mark::ChangesNeeded);
-        asked.left_out.push(Specialist::Contracts);
+        asked.left_out.push("contracts".to_owned());
         let text = post(
             &asked,
             "h",
@@ -867,7 +892,7 @@ mod tests {
             line: 4,
             question: "Who may read it?".to_owned(),
             harm: Harm::Leak,
-            ask: Specialist::Security,
+            ask: "security".to_owned(),
         });
         let text = post(&result, "h", &[]).unwrap();
         assert!(!text.contains("@everyone") && !text.contains("<img") && !text.contains("!["));

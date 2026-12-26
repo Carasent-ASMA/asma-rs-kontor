@@ -20,7 +20,10 @@ most results came after the pull request was already merged.
 - One independent checker reads every whole change. Fixed rules on paths and
   changed lines call a specialist from another company for login, permissions,
   personal data, stored data and shared contracts. The checker can add a
-  specialist and never cancel one. At most two are called for one commit.
+  specialist and never cancel one. Who is asked is a setting: the desk settings
+  name the reviewer, advisors and companies, the role file holds their words,
+  and the normal fleet binds each role to a chain. At most three are called for
+  one commit unless the settings set another limit.
 - There is no JUDGE. Ordinary code decides: a leak or lost data that the change
   brings in always asks for changes, and any other problem only when it happens
   in normal use and a specialist found or confirmed it. A specialist can settle

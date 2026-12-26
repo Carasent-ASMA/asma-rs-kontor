@@ -1,0 +1,13 @@
+# Neutral review desk example. Copy it into a selected config folder and replace
+# the example role, advisor and company values with the project's own.
+reviewer: team/pr-review-desk/reviewer
+advisors: [security, database, contracts]
+max_advisors: 3
+companies: [deepseek, meta]
+timeout_minutes: 15
+rules_skip: '(^|/)(docs?|tests?)/|\.md$'
+no_text: '\.(png|jpe?g|gif|webp|ico|pdf|woff2?|ttf|otf|zip|gz|tar)$'
+rules:
+  - {advisor: security, reason: 'login, permissions or personal data', path: '(^|/)(auth|permissions?|session)/'}
+  - {advisor: database, reason: 'schema or stored data', path: '(^|/)migrations?/|\.sql$'}
+  - {advisor: contracts, reason: 'shared contract', path: '(^|/)(api|openapi|schema|proto)/'}

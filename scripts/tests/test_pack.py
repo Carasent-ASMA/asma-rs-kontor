@@ -1122,6 +1122,47 @@ class ConfigRefusalRenderTests(PackCase):
         ):
             pack.load_config(config)
 
+    def test_optional_nested_schema_keys_are_checked_only_when_present(self) -> None:
+        config = self.copied_config("optional-nested")
+        pack.load_config(config)
+        orchestration = config / "orchestration" / "orchestration.yml"
+        original = orchestration.read_text(encoding="utf-8")
+        marker = "  owner: Platform Owner\n"
+        self.assertIn(marker, original)
+        for key, value in [("commit_message", "null"), ("work_prompt", "[not, mapping]")]:
+            orchestration.write_text(
+                original.replace(marker, marker + f"  {key}: {value}\n"),
+                encoding="utf-8",
+            )
+            with self.subTest(key=key), self.assertRaisesRegex(
+                pack.PackError, rf"project\.{key} must be a mapping"
+            ):
+                pack.load_config(config)
+        orchestration.write_text(
+            original.replace(
+                marker,
+                marker + "  commit_message: {}\n  work_prompt: {}\n",
+            ),
+            encoding="utf-8",
+        )
+        pack.load_config(config)
+        schema = config / "orchestration" / "orchestration.schema.yml"
+        schema.write_text(
+            schema.read_text(encoding="utf-8").replace(
+                "    commit_message:\n      required: []",
+                "    commit_message:\n      required: [prompt_file]",
+            ),
+            encoding="utf-8",
+        )
+        orchestration.write_text(
+            original.replace(marker, marker + "  commit_message: {}\n"),
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(
+            pack.PackError, r"project\.commit_message is missing prompt_file"
+        ):
+            pack.load_config(config)
+
     def test_direct_load_refuses_a_missing_pr_desk_settings_reference(self) -> None:
         config = self.copied_config("missing-pr-desk-settings")
         orchestration = config / "orchestration" / "orchestration.yml"
@@ -1258,7 +1299,8 @@ class ConfigRefusalRenderTests(PackCase):
                 fleet_files = {
                     fleet / name: (REPO_ROOT / "workflow/skills" / fleet / name).read_bytes()
                     for name in (
-                        "__init__.py", "__main__.py", "continuation.py", "defaults.py",
+                        "__init__.py", "__main__.py", "apply.py", "continuation.py", "defaults.py",
+                        "edit.py",
                         "project_checkpoint.py", "tpm_supervision.py",
                         "direct.py", "dispatch.py", "follow.py", "foreground.py", "guidance.py", "project.py",
                         "notice.py", "release.py",

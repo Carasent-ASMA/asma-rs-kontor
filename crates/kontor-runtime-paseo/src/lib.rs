@@ -48,7 +48,9 @@ pub use adapter::{
     PaseoSlotPlan,
 };
 pub use census::{PaseoCensus, PaseoCensusConfig};
-pub use client::{PaseoCommand, PaseoLiveTransport, PaseoRpc, PaseoTransport};
+pub use client::{
+    PaseoCommand, PaseoLiveTransport, PaseoRpc, PaseoTransport, review_containment_supported,
+};
 pub use fixture::RecordedPaseo;
 pub use posture::{
     DESTRUCTIVE_BASH_DENIES, LaunchIntent, PermissionAllowance, SeatPosture, render_posture,
