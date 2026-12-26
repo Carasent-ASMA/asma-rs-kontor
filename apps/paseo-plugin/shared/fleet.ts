@@ -11,7 +11,7 @@ export const vendorRoomSchema = z.object({ vendor: z.string(), label: z.string()
 export type VendorRoom = z.infer<typeof vendorRoomSchema>;
 /** The prototype's labels for vendors ZeroSub does not manage; Claude and ChatGPT come from limit-switch.ts. */
 export const OTHER_VENDOR_LABELS: Readonly<Record<string, string>> = {
-  meta: "Meta", cursor: "Cursor", nvidia: "NVIDIA", deepseek: "DeepSeek", xai: "xAI",
+  meta: "Meta", cursor: "Cursor", nvidia: "NVIDIA", deepseek: "DeepSeek", xai: "xAI", zhipu: "Z.AI", tencent: "Tencent", recursive: "Recursive",
 };
 export const familyForVendor = (vendor: string): "claude" | "codex" | null =>
   vendor === "anthropic" || vendor === "claude" ? "claude" : vendor === "openai" || vendor === "codex" ? "codex" : null;
@@ -143,3 +143,23 @@ export function stepRoom(view: FleetView, names: readonly string[]): "ready" | "
 }
 /** The step that new work gets now: the first one that is not at a limit. */
 export const firstOpen = (view: FleetView, steps: readonly string[][]) => steps.findIndex((names) => stepRoom(view, names) !== "limited");
+
+/** One step for a model: the wanted effort when it has it, otherwise the strongest usual one. */
+export function stepWith(model: FleetModel, wanted: string | null = null): string {
+  const effort = [wanted, "xhigh", "max", "high"].find((level) => level && model.efforts.includes(level)) ?? model.efforts.at(-1);
+  return effort ? `${model.alias}@${effort}` : model.alias;
+}
+/** The roles whose steps name this model in the draft. */
+export const rolesWith = (view: FleetView, draft: FleetDraft, alias: string): FleetRole[] =>
+  view.roles.filter((role) => stepsOf(draft, role.ref).flat().some((name) => parseStep(name).alias === alias));
+/** Puts one model in the place of another in every role. A role that has the new model already keeps only its first place. */
+export function replaceModel(view: FleetView, draft: FleetDraft, from: string, to: string): FleetDraft {
+  const target = view.models.find((model) => model.alias === to), bound = new Set(Object.values(draft.bindings));
+  if (!target || from === to) return draft;
+  return { ...draft, chains: Object.fromEntries(Object.entries(draft.chains).map(([chain, steps]) => {
+    if (!bound.has(chain) || !steps.flat().some((name) => parseStep(name).alias === from)) return [chain, steps];
+    let placed = false;
+    return [chain, steps.map((names) => names.map((name) => parseStep(name).alias === from ? stepWith(target, parseStep(name).effort) : name)
+      .filter((name) => { if (parseStep(name).alias !== to) return true; const first = !placed; placed = true; return first; })).filter((names) => names.length)];
+  })) };
+}
