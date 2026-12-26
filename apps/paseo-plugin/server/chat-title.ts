@@ -457,7 +457,8 @@ export function contributeChatTitles(server: PluginServerContext, root: string, 
     return `kontor-topic-bringback-${offerId}`;
   }
 
-  async function timelineHasMessage(paseo: PaseoApi, agentId: string, clientMessageId: string): Promise<boolean> {
+  async function timelineHasMessage(paseo: PaseoApi, agentId: string, clientMessageId: string, createdAt?: string): Promise<boolean> {
+    const cardAt = createdAt ? Date.parse(createdAt) : Number.NaN;
     let cursor: { epoch: string; seq: number } | undefined;
     const seen = new Set<string>();
     for (let pages = 0; pages < 100; pages += 1) {
@@ -465,6 +466,7 @@ export function contributeChatTitles(server: PluginServerContext, root: string, 
         projection: "canonical", limit: 200, ...(cursor ? { cursor } : {}) });
       if (!page || page.error) throw new Error("The receiver timeline could not be read.");
       if (page.entries.some(entry => entry.item.type === "user_message" && entry.item.clientMessageId === clientMessageId)) return true;
+      if (Number.isFinite(cardAt) && page.entries.some(entry => Date.parse(entry.timestamp) < cardAt)) return false;
       if (!page.hasOlder) return false;
       if (!page.startCursor) throw new Error("The receiver timeline could not be read.");
       const key = `${page.startCursor.epoch}:${page.startCursor.seq}`;
@@ -722,7 +724,7 @@ export function contributeChatTitles(server: PluginServerContext, root: string, 
         if (found.kind === "one") {
           const name = offerMessage(found.agent), messageId = summaryMessageId(stored.id);
           let alreadySent: boolean;
-          try { alreadySent = await timelineHasMessage(paseo, found.agent.id, messageId); }
+          try { alreadySent = await timelineHasMessage(paseo, found.agent.id, messageId, stored.createdAt); }
           catch (error) {
             return await refusal(stored, path, trigger, `Could not send the summary to ${name}: ${errorText(error)}`, { retryable: true, retries });
           }
@@ -905,7 +907,7 @@ export function contributeChatTitles(server: PluginServerContext, root: string, 
       if (!answer) return keep("The new chat has no answer to bring back; nothing was archived.");
       const messageId = bringBackMessageId(stored.id);
       let alreadySent: boolean;
-      try { alreadySent = await timelineHasMessage(paseo, stored.agentId, messageId); }
+      try { alreadySent = await timelineHasMessage(paseo, stored.agentId, messageId, stored.createdAt); }
       catch (error) { return keep(`Could not send the answer back here: ${errorText(error)}. Nothing was archived.`); }
       if (!alreadySent) {
         try {

@@ -1194,6 +1194,64 @@ describe("separate work offers", () => {
     expect(f.value().creates).toHaveLength(0);
   });
 
+  it("stops the summary timeline scan at the first page older than the card without reading further pages", async () => {
+    const f = await fixture();
+    const existing = { id: "existing-lead", title: "LSA • EXA-123 • Existing work", workspaceId: "w2", cwd: "/fixture", provider: "codex",
+      model: "gpt", background: false, archivedAt: null, status: "idle", labels: { role: "LSA", "jira.issue": "EXA-123" } };
+    f.agents.set(existing.id, existing); f.timelines.set(existing.id, []);
+    const offer = await f.offer({ key: "EXA-123" });
+    const stored = await f.stored(offer);
+    expect(stored.createdAt).toBe(START);
+    const pages = [
+      { entries: [{ timestamp: iso(Date.parse(START)), item: { type: "assistant_message", text: "Recent row." } }],
+        hasOlder: true, startCursor: { epoch: "epoch", seq: 200 }, error: null },
+      { entries: [{ timestamp: iso(Date.parse(START) - 1000), item: { type: "assistant_message", text: "Older than the card." } }],
+        hasOlder: true, startCursor: { epoch: "epoch", seq: 100 }, error: null },
+      { entries: [], hasOlder: false, startCursor: null, error: null },
+    ];
+    const refetch = vi.fn(async (_options: Record<string, unknown>) => {
+      const index = refetch.mock.calls.length - 1;
+      if (index >= 2) throw new Error("read past the card's time");
+      return pages[index];
+    });
+    f.paseo.agents.ref(existing.id).timeline.refetch = refetch as never;
+    expect((await f.rpc(offer, "start")).state).toBe("sent");
+    expect(refetch).toHaveBeenCalledTimes(2);
+    expect(refetch.mock.calls[0]?.[0]?.direction).toBe("tail");
+    expect(refetch.mock.calls[1]?.[0]).toMatchObject({ direction: "before", cursor: { epoch: "epoch", seq: 200 } });
+    expect(f.value().sends).toHaveLength(1);
+    expect(f.value().creates).toHaveLength(0);
+  });
+
+  it("finds this card's summary message on the second timeline page", async () => {
+    const f = await fixture();
+    const existing = { id: "existing-lead", title: "LSA • EXA-123 • Existing work", workspaceId: "w2", cwd: "/fixture", provider: "codex",
+      model: "gpt", background: false, archivedAt: null, status: "idle", labels: { role: "LSA", "jira.issue": "EXA-123" } };
+    f.agents.set(existing.id, existing); f.timelines.set(existing.id, []);
+    const offer = await f.offer({ key: "EXA-123" });
+    const summaryId = `kontor-topic-summary-${offer.id}`;
+    const pages = [
+      { entries: [{ timestamp: iso(Date.parse(START) + 1000), item: { type: "assistant_message", text: "Recent row." } }],
+        hasOlder: true, startCursor: { epoch: "epoch", seq: 200 }, error: null },
+      { entries: [
+        { timestamp: iso(Date.parse(START) + 500), item: { type: "user_message", text: "This card's summary.", clientMessageId: summaryId } },
+        { timestamp: iso(Date.parse(START) - 1000), item: { type: "assistant_message", text: "Older than the card." } },
+      ], hasOlder: true, startCursor: { epoch: "epoch", seq: 100 }, error: null },
+      { entries: [], hasOlder: false, startCursor: null, error: null },
+    ];
+    const refetch = vi.fn(async (_options: Record<string, unknown>) => {
+      const index = refetch.mock.calls.length - 1;
+      if (index >= 2) throw new Error("read past the matching page");
+      return pages[index];
+    });
+    f.paseo.agents.ref(existing.id).timeline.refetch = refetch as never;
+    expect((await f.rpc(offer, "start")).state).toBe("sent");
+    expect(refetch).toHaveBeenCalledTimes(2);
+    expect(refetch.mock.calls[1]?.[0]).toMatchObject({ direction: "before", cursor: { epoch: "epoch", seq: 200 } });
+    expect(f.value().sends).toHaveLength(0);
+    expect(f.value().creates).toHaveLength(0);
+  });
+
   it("only archives on a second Bring back here click after the answer was already sent", async () => {
     const f = await fixture();
     const offer = await f.offer();
