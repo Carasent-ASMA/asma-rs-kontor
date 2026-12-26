@@ -174,7 +174,7 @@ The advisor rows follow the ASW slots, not the generic binding, because an
 advisor slot can be an architect or an auditor. `ADAM` is the desk workspace,
 not a seat label; the two desk-persona rows carry the exact epic and pull
 request Adam seat names. The epic Adam routes through the leadership TPM slot;
-the PR Adam routes through the desk team's `adam` slot. A fleet slot absent
+the legacy PR Adam routes through the desk team's `adam` slot. A fleet slot absent
 from the selected fleet cannot be resolved; the seat is blocked and the role
 is not silently rerouted. The fleet's `fallback` and `open` bindings are route
 fallbacks, not seats, and have no card. A project that uses a different team
@@ -316,7 +316,7 @@ definition keeps the role code and changes the slot id, not the card.
 - **Seed role:** `builder`
 - **Seat labels:** `SWE`.
 - **Placement:** the current TSW `implement` slot, an alternative-template
-  `builder` slot or the PR desk fixer.
+  `builder` slot or the legacy PR desk fixer.
 - **Purpose:** Implement one scoped task in its own checkout and produce the
   task evidence; as a fixer, fix the confirmed findings of one review round.
 - **Inputs:** the task contract, the plan, the checkout and branch, the failing
@@ -471,8 +471,8 @@ definition keeps the role code and changes the slot id, not the card.
 - **Role code:** `AUD`
 - **Seed role:** `reviewer`
 - **Seat labels:** `SEAT A`, `SEAT B`, `REV A`, `REV B`.
-- **Placement:** `SEAT A` and `SEAT B` in a committee; `REV A` and `REV B` on
-  the PR desk. The Research Spike `final-reviewer` slot is deliberately
+- **Placement:** `SEAT A` and `SEAT B` in a committee; `REV A` for PR acceptance.
+  `REV B` remains readable in older PR records. The Research Spike `final-reviewer` slot is deliberately
   unregistered in the current Team Definition and needs a future
   `SLOT_DISPLAY_NAME` revision; do not launch it or label it FINAL REVIEWER.
 - **Purpose:** Read the change at the exact revision and report independent
@@ -495,7 +495,8 @@ definition keeps the role code and changes the slot id, not the card.
 - **Role code:** `AUD`
 - **Seed role:** `judge`
 - **Seat labels:** `JUDGE`.
-- **Placement:** a committee or the PR desk. The Research Spike `judge` slot is
+- **Placement:** a committee. Older PR records may name a judge.
+  The Research Spike `judge` slot is
   deliberately unregistered in the current Team Definition and needs a future
   `SLOT_DISPLAY_NAME` revision.
 - **Purpose:** Check each reviewer finding against the exact evidence, keep only

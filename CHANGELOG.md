@@ -483,6 +483,39 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Every lead chat always has one goal, the final result the person wants, and
+  its title names that goal. The goal comes from the ticket or epic's Goal
+  section; a ticket has its own goal and key also without an epic, and a lead
+  that owns only one part of an epic takes the result of that part. A ticket
+  with no goal gets a proposed sentence and a question; an unclear goal after
+  the first exchange is asked for. A new task, step, check or blocker is not a
+  new goal; when the person changes the goal, the lead says the new goal in
+  one sentence and proposes the same change for the ticket when it owns it.
+  The title is set as soon as the goal is clear and changes only when the
+  person changes the goal, with the Jira key kept; the rename tool and the
+  shared naming guide say the same. Side topics may be discussed in the lead
+  chat, but nothing outside its goal is built there except tiny work; small
+  side work goes to a builder and QA on the tickets desk with `--side-work`,
+  and a side discussion that goes deeper or turns into a plan is offered with
+  `offer_new_lsa` (ASMA-9837, with the separate-work card in ASMA-9795).
+- The separate-work card appears after every completed lead turn, including a
+  turn started by an agent notice and a turn with more than 200 rows after its
+  user message; `now: true` from an agent-started turn opens at once while the
+  brake still stops the fourth automatic open in 24 hours. A lead title that
+  differs from `title.auto` only in the Jira key is not an operator rename, so
+  the lead still changes its goal title (ASMA-9795, ASMA-9837).
+- **Bring back here** sends the new lead's last answer as an Automatic Kontor
+  notice that names the new chat and says it is information, not a new goal,
+  task or approval, keeping the source chat's goal, name and Jira key; it does
+  not count as a person's message for the automatic-open brake. It writes a
+  minimal temporary pending flag (no answer text) before sending; an uncertain
+  send or restart checks the source canonical timeline for the fixed message id
+  on retry, never resends, keeps both chats and retry actions with an
+  uncertainty message until visible, then reconciles and archives without
+  resending. Incomplete lead or source timeline reads (error, gap, reset, stale
+  cursor, newer entries) are rejected for retry instead of bringing back an old
+  answer. The pending flag is removed on confirmation; recovery stays on this
+  version or newer while delivery is uncertain (ASMA-9795).
 - The pull request review desk takes its reviewer and advisors from the active
   fleet and `packs/advisors.yml`; `orchestration/review-desk.yml` names roles,
   companies and limits, falls through chains automatically, retries at once
@@ -519,6 +552,10 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- The Fleet page review now shows every other file change that Apply activates,
+  under **Also goes live** above the role changes, and says when accounts or
+  project settings make the Kontor service restart. The footer and applied
+  message name other settings too, and an unclear answer is refused (ASMA-9809).
 - Paseo's list of sidebar views (Settings → Sidebar) shows **Kontor** once.
   A view saved with an older Kontor still opens Kontor (ASMA-9816).
 - The fleet commands accept an unchanged saved settings snapshot as

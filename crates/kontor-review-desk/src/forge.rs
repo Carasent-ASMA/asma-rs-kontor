@@ -44,7 +44,7 @@ const PAUSES: [u64; 5] = if cfg!(test) {
 const MOST_TALK: usize = 30_000;
 
 const FIELDS: &str = r#"number title body state isDraft baseRefOid headRefOid author{__typename}
- commits(last:1){nodes{commit{committedDate status{context(name:"kontor-pr-desk"){state description createdAt}}}}}
+ commits(last:1){nodes{commit{committedDate status{context(name:"kontor-pr-desk"){state description createdAt targetUrl}}}}}
  comments(last:$talk){nodes{body createdAt authorAssociation viewerDidAuthor author{login}}}
  reviews(last:$talk){nodes{body createdAt authorAssociation viewerDidAuthor author{login}}}"#;
 
@@ -90,6 +90,18 @@ pub struct Marked {
     pub text: String,
     /// When it was set.
     pub at: Timestamp,
+    /// The publication token carried by the status target, when it has one.
+    pub token: Option<String>,
+}
+
+/// The token marker carried in a status target URL.
+const STATUS_TOKEN: &str = "#kontor-pr-desk-attempt-";
+
+fn status_token(target: &str) -> Option<String> {
+    target
+        .rsplit_once(STATUS_TOKEN)
+        .map(|(_, token)| token.to_owned())
+        .filter(|token| !token.is_empty())
 }
 
 /// A pull request as GitHub shows it now.
@@ -151,6 +163,7 @@ impl Open {
                     state: text(&mark["state"]),
                     text: text(&mark["description"]),
                     at: time(&mark["createdAt"])?,
+                    token: status_token(&text(&mark["targetUrl"])),
                 }),
                 None => None,
             },
@@ -185,6 +198,35 @@ impl Open {
                     Some(mark) if mark.text.ends_with(SOON) => true,
                     Some(mark) => mark.text.ends_with(AGAIN) && now > mark.at + 1.hour(),
                 })
+    }
+
+    /// Whether this commit already has a desk post, even when a later order
+    /// asked for another review.
+    #[must_use]
+    pub fn has_own_post(&self, head: &str) -> bool {
+        let start = format!("<!-- {NAME} {head} ");
+        self.posts
+            .iter()
+            .any(|post| post.by_desk() && post.body.contains(&start))
+    }
+
+    /// The newest valid explicit review order on this pull request.
+    #[must_use]
+    pub fn latest_order(&self) -> Option<Timestamp> {
+        self.posts
+            .iter()
+            .filter(|post| post.orders_review())
+            .map(|post| post.at)
+            .max()
+    }
+
+    /// Whether a desk post carrying this publication token is already here.
+    #[must_use]
+    pub fn has_attempt_post(&self, token: &str) -> bool {
+        let note = format!("<!-- {NAME}-attempt {token} -->");
+        self.posts
+            .iter()
+            .any(|post| post.by_desk() && post.body.contains(&note))
     }
 
     /// The result the desk already posted for this commit, when nobody asked for
@@ -402,31 +444,154 @@ impl Forge {
         self.insist(&path, &body).await.map(drop)
     }
 
+    /// Dispatch one publication status exactly once, bound to its durable token.
+    ///
+    /// # Errors
+    /// Says why GitHub refused it or why acceptance is unknown.
+    pub async fn mark_tagged_once(
+        &self,
+        pr: &PullRequest,
+        state: &str,
+        text: &str,
+        token: &str,
+    ) -> Result<(), String> {
+        let path = format!("repos/{}/statuses/{}", pr.repository, pr.head);
+        let text: String = text.chars().take(140).collect();
+        let target = format!(
+            "https://github.com/{}/pull/{}#kontor-pr-desk-attempt-{token}",
+            pr.repository, pr.number
+        );
+        let body = json!({
+            "state": state,
+            "context": NAME,
+            "description": text,
+            "target_url": target
+        });
+        self.api(&path, &body).await.map(drop)
+    }
+
+    /// Whether GitHub gave a clear refusal, proving the call had no effect.
+    #[must_use]
+    pub fn clearly_refused(reason: &str) -> bool {
+        refused(reason)
+    }
+
     /// Post the findings as one review that approves and blocks nothing. It is
     /// sent again only when GitHub does not have it.
     ///
     /// # Errors
     /// Says why GitHub refused it.
     pub async fn post(&self, pr: &PullRequest, text: &str) -> Result<(), String> {
+        self.post_with(pr, text, None).await
+    }
+
+    /// Post one attempt's review, identified by a receipt token, and never
+    /// mistake another desk post for this one.
+    ///
+    /// # Errors
+    /// Says why GitHub refused it or why the result could not be confirmed.
+    pub async fn post_tagged(
+        &self,
+        pr: &PullRequest,
+        text: &str,
+        token: &str,
+    ) -> Result<(), String> {
+        self.post_with(pr, text, Some(token)).await
+    }
+
+    async fn post_with(
+        &self,
+        pr: &PullRequest,
+        text: &str,
+        token: Option<&str>,
+    ) -> Result<(), String> {
         let path = format!("repos/{}/pulls/{}/reviews", pr.repository, pr.number);
         let body = json!({"event": "COMMENT", "commit_id": pr.head, "body": text});
+        // Send at most once. An empty or broken read after an uncertain send
+        // never proves the post was refused, so only poll for its exact token.
+        let Err(reason) = self.api(&path, &body).await else {
+            return Ok(());
+        };
+        if refused(&reason) {
+            return Err(reason);
+        }
+        let mut last_error = None;
         for pause in PAUSES {
-            let Err(reason) = self.api(&path, &body).await else {
-                return Ok(());
-            };
             tokio::time::sleep(Duration::from_secs(pause)).await;
-            // GitHub refuses a commit that was replaced. It may also have taken
-            // the post without saying so.
-            let after = self.one(&pr.repository, pr.number).await?;
-            if after.pr.head != pr.head || after.posted().is_some() {
-                return Ok(());
-            }
-            if refused(&reason) {
-                return Err(reason);
+            match self.one(&pr.repository, pr.number).await {
+                Ok(after) => {
+                    last_error = None;
+                    if let Some(token) = token {
+                        if after.has_attempt_post(token) {
+                            return Ok(());
+                        }
+                    } else if same_scope(&after.pr, pr) && after.posted().is_some() {
+                        return Ok(());
+                    }
+                    if !same_scope(&after.pr, pr) {
+                        return Err(
+                            "the pull request changed while the review was being posted".to_owned()
+                        );
+                    }
+                }
+                Err(error) => last_error = Some(error),
             }
         }
-        Err("GitHub did not take the review".to_owned())
+        Err(last_error.unwrap_or_else(|| {
+            if token.is_some() {
+                format!("the review post could not be confirmed: {reason}")
+            } else {
+                "GitHub did not take the review".to_owned()
+            }
+        }))
     }
+}
+
+/// Whether two readings name the same frozen pull request inputs.
+#[must_use]
+pub fn same_scope(a: &PullRequest, b: &PullRequest) -> bool {
+    a.repository == b.repository
+        && a.number == b.number
+        && a.base == b.base
+        && a.head == b.head
+        && a.title == b.title
+        && a.body == b.body
+}
+
+/// Add the attempt receipt token to a review post before its hidden result mark,
+/// trimming only the human-readable section so the complete receipt and final
+/// marker fit within GitHub's character limit.
+#[must_use]
+pub fn stamp(text: String, token: &str) -> String {
+    const MOST: usize = 65_535;
+    let marker = format!("<!-- {NAME} ");
+    let Some(at) = text.rfind(&marker) else {
+        return text;
+    };
+    let receipt = format!("<!-- {NAME}-attempt {token} -->");
+    let existing = text[..at].rfind(&receipt);
+    let (cut_point, note) = match existing {
+        Some(start) => (start, String::new()),
+        None => (at, format!("{receipt}\n")),
+    };
+    let tail = &text[cut_point..];
+    let tail_chars = tail.chars().count() + note.chars().count();
+    let prefix = &text[..cut_point];
+    let keep = MOST.saturating_sub(tail_chars);
+    let mut out = String::with_capacity(MOST.min(text.len() + note.len()));
+    let prefix_chars = prefix.chars().count();
+    if prefix_chars <= keep {
+        out.push_str(prefix);
+    } else {
+        let byte = prefix
+            .char_indices()
+            .nth(keep)
+            .map_or(prefix.len(), |(index, _)| index);
+        out.push_str(&prefix[..byte]);
+    }
+    out.push_str(&note);
+    out.push_str(tail);
+    out
 }
 
 /// Whether GitHub gave a clear no, so that asking again would not help. In doubt
@@ -654,17 +819,19 @@ mod tests {
             assert_eq!(calls(home.path(), "statuses"), asked, "{words}");
         }
 
-        // GitHub took the first post without saying so, or never got it.
+        // GitHub took the first post without saying so, or never got it. An
+        // unconfirmed write is never sent a second time.
         let own = json!([{"body": "<!-- kontor-pr-desk h passed -->", "createdAt": NOW, "authorAssociation": "MEMBER", "viewerDidAuthor": true, "author": {"login": "desk"}}]);
-        for (posts, sent) in [(own, 1), (json!([]), 2)] {
+        for (posts, took) in [(own, true), (json!([]), false)] {
             let home = tempfile::tempdir().unwrap();
             let answer = json!({"data": {"repository": {"pullRequest": raw(Value::Null, posts)}}});
             std::fs::write(home.path().join("answer"), answer.to_string()).unwrap();
             let script = format!(
                 "[ $2 = graphql ] && exec cat answer\n[ $n -ge 2 ] || {BROKEN}\necho '{{}}'"
             );
-            gh(home.path(), &script).post(&pr, "text").await.unwrap();
-            assert_eq!(calls(home.path(), "reviews"), sent);
+            let result = gh(home.path(), &script).post(&pr, "text").await;
+            assert_eq!(result.is_ok(), took);
+            assert_eq!(calls(home.path(), "reviews"), 1);
         }
     }
 
@@ -719,6 +886,35 @@ mod tests {
 
     fn comment(body: &str, who: &str) -> Value {
         json!([{"body": body, "createdAt": "2026-01-20T11:30:00Z", "authorAssociation": who, "viewerDidAuthor": true, "author": {"login": "someone"}}])
+    }
+
+    #[test]
+    fn a_status_target_carries_its_publication_token() {
+        let marked = json!({"state": "SUCCESS", "description": "Passed", "createdAt": NOW,
+            "targetUrl": "https://github.com/owner/name/pull/7#kontor-pr-desk-attempt-token-1"});
+        let found = node(marked, json!([]));
+        assert_eq!(found.mark.unwrap().token.as_deref(), Some("token-1"));
+        assert_eq!(
+            node(mark("SUCCESS", "Passed", NOW), json!([]))
+                .mark
+                .unwrap()
+                .token,
+            None
+        );
+    }
+
+    #[test]
+    fn a_stamped_post_fits_the_limit_and_keeps_its_final_marker() {
+        let suffix = "\n<!-- kontor-pr-desk h1 look -->";
+        let input = format!("{}{}", "x".repeat(65_535 - suffix.len()), suffix);
+        let token = "01952d90-2ec0-74ea-9ab1-7392acb63dff";
+        let stamped = stamp(input, token);
+        assert!(stamped.chars().count() <= 65_535);
+        assert!(stamped.ends_with(suffix));
+        assert!(stamped.contains(token));
+        assert_eq!(stamped.matches("kontor-pr-desk-attempt").count(), 1);
+        let twice = stamp(stamped.clone(), token);
+        assert_eq!(twice, stamped, "stamping twice repeated the receipt");
     }
 
     #[test]

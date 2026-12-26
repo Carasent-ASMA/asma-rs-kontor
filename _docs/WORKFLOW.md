@@ -81,7 +81,7 @@ different source of authority.
 | **SWE** — delivery seat | Implements one scoped task in its own checkout and produces the task evidence |
 | **QA** | Independent task-level verification; a rejection returns rework to the fix owner |
 | **AUD** | Independent audit of a change or delivery evidence beyond ordinary tests |
-| **REV A**, **REV B**, **JUDGE** | Read-only reviewers and the finding checker in a review room; reviewers use contrasting vendors and the judge is fresh |
+| **REV A** | Read-only PR checker who decides acceptance after reviewing the change and all required advisor evidence |
 | **REV SEC**, **REV DB** | Specialist reviewers for security or database risk |
 
 Two personas deserve their own line:
@@ -390,11 +390,14 @@ keep the last forecast visible offline, QA can restart an older phone
 without a connection, even if the author demonstrated a successful
 reconnect.
 
-PR merge acceptance follows the [PR-review profile](https://github.com/Carasent-ASMA/asma-rs-kontor/blob/master/workflow/skills/pr-review/SKILL.md):
-Simple/Medium use one independent reviewer; Complex uses two reviewers and a
-JUDGE with distinct vendors, plus risk specialists. The reviewing side owns
-corrections through SWE commits to the original PR branch and independent delta
-verification. A qualified PR may merge automatically within existing grants.
+PR merge acceptance follows the [PR-review profile](https://github.com/Carasent-ASMA/asma-rs-kontor/blob/master/workflow/skills/pr-review/SKILL.md).
+One independent checker decides every tier, including Complex. Risk determines
+which advisors must contribute. Missing advice keeps acceptance pending.
+Direct review uses the same evidence without starting a desk. A desk comment
+or status alone gives no merge authority. The keeper routes eligible comments
+to the owning lead. The delivery team corrects confirmed issues on the original
+PR branch and obtains independent verification. Neither service merges.
+A qualified PR may merge automatically within existing grants.
 This changes no task/epic gates, completion committees, rejection counters or
 closeout requirements. PR acceptance is not a task or epic completion verdict.
 

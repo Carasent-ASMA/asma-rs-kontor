@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import type { KontorPluginConfig } from "../server/config";
 import {
-  APPLY_UNCLEAR_MESSAGE, FLEET_MISSING_MESSAGE, OLD_PROGRAM_MESSAGE, contributeFleet, editEnvironment,
+  APPLY_UNCLEAR_MESSAGE, CHECK_UNCLEAR_MESSAGE, FLEET_MISSING_MESSAGE, OLD_PROGRAM_MESSAGE, contributeFleet, editEnvironment,
   fleetCommand, readTeamTemplates, rolesFromBindings, roomsForVendors, type ApplyOutcome, type EditOutcome,
 } from "../server/fleet";
 import type { ZeroSubAccount } from "../server/limit-switch";
@@ -174,7 +174,30 @@ describe("fleet server check and apply", () => {
       approval: "digest-1", restart: true, problems: [], unchanged: false,
       changes: [{ ref: "team/01936f5a-0000-7000-8000-000000000001/builder", before: [["opus@high"], ["sol"]], after: [["opus@high"]],
         settings: ["opus@high: other settings"], now: "gpt (high)" }],
+      other: ["orchestration/orchestration.yml changed"],
     });
+  });
+
+  it("round6 passes every other-file line on unchanged and in order, separate from role changes", async () => {
+    const lines = [
+      "project.owner: added, not set becomes platform",
+      "orchestration/orchestration.yml: project.commit_message.prompt_file changed, prompts/commit.md becomes prompts/commit-layout.md, and this made-up line stays in full",
+    ];
+    const { call } = setup({ runEdit: async () => editOutcome({ ...approvalDocument(), changes: lines }) });
+    const result = await call("fleet.check", { revision: REVISION, draft: DRAFT }) as { changes: { ref: string }[]; other: string[] };
+    expect(result.other).toEqual(lines);
+    expect(result.changes).toHaveLength(1);
+    expect(result.changes[0]!.ref).toBe("team/01936f5a-0000-7000-8000-000000000001/builder");
+  });
+
+  it("round6 refuses an older answer without changes or a non-text line", async () => {
+    const { changes: _changes, ...older } = approvalDocument();
+    for (const document of [older, { ...approvalDocument(), changes: ["one line", 7] }, { ...approvalDocument(), changes: "text" }]) {
+      const { call } = setup({ runEdit: async () => editOutcome(document) });
+      expect(await call("fleet.check", { revision: REVISION, draft: DRAFT })).toEqual({
+        approval: null, changes: [], other: [], restart: false, problems: [CHECK_UNCLEAR_MESSAGE], unchanged: false,
+      });
+    }
   });
 
   it("point5 keeps checked role changes in file order instead of sorting them", async () => {
@@ -190,10 +213,10 @@ describe("fleet server check and apply", () => {
   it("turns held, unchanged, bad and old-program checks into problems or unchanged", async () => {
     const held = setup({ runEdit: async () => editOutcome({ status: "held", reason: "The fleet file changed since this page read it." }, 1) });
     expect(await held.call("fleet.check", { revision: REVISION, draft: DRAFT })).toEqual({
-      approval: null, changes: [], restart: false, problems: ["The fleet file changed since this page read it."], unchanged: false });
+      approval: null, changes: [], other: [], restart: false, problems: ["The fleet file changed since this page read it."], unchanged: false });
     const unchanged = setup({ runEdit: async () => editOutcome({ status: "unchanged" }) });
     expect(await unchanged.call("fleet.check", { revision: REVISION, draft: DRAFT })).toEqual({
-      approval: null, changes: [], restart: false, problems: [], unchanged: true });
+      approval: null, changes: [], other: [], restart: false, problems: [], unchanged: true });
     const old = setup({ runEdit: async () => ({ stdout: "", stderr: "unrecognized arguments", code: 2, failure: null }) });
     expect((await old.call("fleet.check", { revision: REVISION, draft: DRAFT }) as { problems: string[] }).problems).toEqual([OLD_PROGRAM_MESSAGE]);
     const unclear = setup({ runEdit: async () => editOutcome({ status: "approval_required", approval: "" }) });
@@ -213,8 +236,26 @@ describe("fleet server check and apply", () => {
       JSON.stringify({ revision: REVISION, chains: DRAFT.chains, bindings: DRAFT.bindings }));
     settle({ stdout: JSON.stringify({ status: "applied", roles: 2 }), code: 0, failure: null });
     expect(await call("fleet.apply", { approval: "digest-1" })).toEqual({
-      state: "applied", message: "Applied to 2 roles. New work uses it, and the file is saved." });
+      state: "applied", message: "Applied to 2 roles and other settings. New work uses it, and the file is saved." });
     expect(spawnApply).toHaveBeenCalledOnce();
+  });
+
+  it("round6 after Apply mentions other settings and never claims only roles changed", async () => {
+    for (const [other, roles, message] of [
+      [true, 2, "Applied to 2 roles and other settings. New work uses it, and the file is saved."],
+      [true, 0, "Applied to other settings. New work uses it, and the file is saved."],
+      [false, 2, "Applied to 2 roles. New work uses it, and the file is saved."],
+    ] as const) {
+      const spawnApply = vi.fn(async (): Promise<ApplyOutcome> => ({
+        stdout: JSON.stringify({ status: "applied", roles }), code: 0, failure: null,
+      }));
+      const { call } = setup({
+        spawnApply,
+        runEdit: async () => editOutcome({ ...approvalDocument(), changes: other ? ["project.owner: added"] : [] }),
+      });
+      await call("fleet.check", { revision: REVISION, draft: DRAFT });
+      expect(await call("fleet.apply", { approval: "digest-1" })).toEqual({ state: "applied", message });
+    }
   });
 
   it.each([

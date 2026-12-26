@@ -260,6 +260,11 @@ const COMMANDS: &[CommandSpec] = &[
                 "Excluded vendor",
             )),
             flag("observe", "observe", "Read back without starting work"),
+            flag(
+                "side_work",
+                "side-work",
+                "Small side work: do not set this chat's Jira key",
+            ),
             flag("supervise", "supervise", "Supervise with the named watcher"),
             flag(
                 "no_supervise",
