@@ -9,13 +9,6 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Upgrade notes
 
-- Agreed work goes to a Kontor team by default in the lead prompts, the
-  workflow guide and the seat cards; the lead works personally only for the
-  named exceptions and sends corrections with `fleet dispatch` and a new goal
-  ID. Lead dispatch and guidance-result receipts carry the correction hint.
-  Existing sessions keep their prompt until a supported successor; rerun
-  `install.mjs`, `project-governed` and the bundle publish path for the new
-  default (ASMA-9804).
 - The `project.cli` block accepts an optional `alias` for `kontor shell-init`.
   The alias must match `^[a-z][a-z0-9-]{0,31}$` and must not be `kontor`, and it
   exists only in interactive shells; scripts and non-interactive shells leave
@@ -24,6 +17,13 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   word is left unchanged with a warning. An older daemon ignores the setting,
   and an older `kontor` has no `shell-init`; without the setting or a selected
   folder, completion is still emitted without an alias.
+- Agreed work goes to a Kontor team by default in the lead prompts, the
+  workflow guide and the seat cards; the lead works personally only for the
+  named exceptions and sends corrections with `fleet dispatch` and a new goal
+  ID. Lead dispatch and guidance-result receipts carry the correction hint.
+  Existing sessions keep their prompt until a supported successor; rerun
+  `install.mjs`, `project-governed` and the bundle publish path for the new
+  default (ASMA-9804).
 - **Install and upgrade the Paseo plugin with `apps/paseo-plugin/scripts/install.mjs
   --config-dir "$CONFIG" --paseo-project <id>`.** It plans and validates first,
   installs through `paseo plugin install`, then seeds, activates and binds the
