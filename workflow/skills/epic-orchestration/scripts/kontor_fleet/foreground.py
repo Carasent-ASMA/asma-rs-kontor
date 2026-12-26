@@ -258,10 +258,11 @@ def _protect(fd, *args, side_work=False):
     # gives a replacement process authority to keep working.
     context = multiprocessing.get_context("spawn")
     control, remote = socket.socketpair()
+    worker_options = {"side_work": True} if side_work else {}
     child = context.Process(
         target=_worker,
         args=(remote, *args),
-        **({"kwargs": {"side_work": True}} if side_work else {}),
+        **({"kwargs": worker_options} if worker_options else {}),
     )
     with control, remote, closing(child):
         child.start()
