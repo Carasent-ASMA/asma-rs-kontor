@@ -3,14 +3,62 @@
 import json
 import shutil
 import subprocess
+import time
 import unittest
-from datetime import timedelta
+from contextlib import ExitStack, contextmanager
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import test_fleet_dispatch as fixture
 import test_fleet_follow as follow_fixture
 import test_fleet_lead_corrections as lead_fixture
 from kontor_fleet import direct, dispatch as d
+
+
+class Clock:
+    """Move wall and monotonic time together for a slow-read test."""
+
+    def __init__(self):
+        self.base = datetime.now(timezone.utc).replace(microsecond=0)
+        self.value = 0.0
+        self.datetime = type(
+            "ClockDatetime",
+            (datetime,),
+            {
+                "now": classmethod(
+                    lambda cls, tz=None: self.base + timedelta(seconds=self.value)
+                )
+            },
+        )
+
+    def monotonic(self):
+        return self.value
+
+    def advance(self, seconds):
+        self.value += seconds
+
+    def enter(self, stack):
+        stack.enter_context(patch.object(d, "datetime", self.datetime))
+        stack.enter_context(patch.object(d.direct, "datetime", self.datetime))
+        stack.enter_context(
+            patch.object(
+                d,
+                "time",
+                SimpleNamespace(monotonic=self.monotonic, sleep=time.sleep),
+            )
+        )
+
+    @staticmethod
+    def window(route):
+        selected = route["receipt"]["body"]["selected_validity"]
+        observed, until = (
+            datetime.strptime(selected[key], "%Y-%m-%dT%H:%M:%SZ").replace(
+                tzinfo=timezone.utc
+            )
+            for key in ("observed_at", "valid_until")
+        )
+        return observed, until
 
 
 class RoundTime(unittest.TestCase):
@@ -158,23 +206,28 @@ class LeadCheckLists(unittest.TestCase):
         locals()[_name] = getattr(lead_fixture.LeadCorrections, _name)
     project = lead_fixture.LeadCorrections.project
 
-    def count_reads(self, brief, run):
+    def trace_reads(self, brief, run):
         world = self.world
-        read = []
-        original_paseo = d._paseo
-        original_resolve = d.direct.resolve_direct
+        events, reads = [], {}
 
         def sent():
             return any(row["text"].startswith(brief) for row in world.requests())
 
+        original_paseo = d._paseo
+        original_resolve = d.direct.resolve_direct
+
         def paseo(*args):
             if args[:2] in (("project", "ls"), ("workspace", "ls")) and not sent():
-                read.append(args[:2])
+                listing = d._listing.get()
+                if listing is not None:
+                    key = id(listing)
+                    reads.setdefault(key, []).append(args[:2])
+                    events.append(("read", key))
             return original_paseo(*args)
 
         def resolve(*args, **kwargs):
             if not sent():
-                read.clear()
+                events.append(("route",))
             return original_resolve(*args, **kwargs)
 
         with (
@@ -183,35 +236,41 @@ class LeadCheckLists(unittest.TestCase):
         ):
             receipt = run()
         self.assertEqual(receipt["status"], "accepted")
-        return read
+        return reads, events
 
-    def test_first_start_reads_both_lists_once_between_new_route_and_send(self):
-        self.define_goal("build-reads", "DEV", lead_fixture.BINDING_BUILD, lead_fixture.BUILD_BRIEF)
-        read = self.count_reads(
-            lead_fixture.BUILD_BRIEF, lambda: self.deliver("build-reads")
-        )
-        self.assertEqual(read.count(("project", "ls")), 1)
-        self.assertEqual(read.count(("workspace", "ls")), 1)
+    def assert_fresh_reads(self, reads, events, checks):
+        self.assertEqual(len(reads), checks)
+        for count in reads.values():
+            self.assertEqual(count.count(("project", "ls")), 1)
+            self.assertEqual(count.count(("workspace", "ls")), 1)
+        self.assertEqual(events[-1], ("route",))
+        self.assertEqual(sum(event == ("route",) for event in events), 2)
         self.assertIsNone(d._listing.get())
 
-    def test_correction_reads_both_lists_once_between_new_route_and_send(self):
+    def test_first_start_reads_both_lists_once_before_new_route_and_send(self):
+        self.define_goal("build-reads", "DEV", lead_fixture.BINDING_BUILD, lead_fixture.BUILD_BRIEF)
+        reads, events = self.trace_reads(
+            lead_fixture.BUILD_BRIEF, lambda: self.deliver("build-reads")
+        )
+        self.assert_fresh_reads(reads, events, 1)
+
+    def test_correction_reads_both_lists_once_before_new_route_and_send(self):
         worker = self.prepare_build("build-reads-correction")
         self.define_goal(
             "fix-reads", "DEV", lead_fixture.BINDING_BUILD, lead_fixture.FIX_BRIEF
         )
-        read = self.count_reads(
+        reads, events = self.trace_reads(
             lead_fixture.FIX_BRIEF, lambda: self.deliver("fix-reads")
         )
-        self.assertEqual(read.count(("project", "ls")), 1)
-        self.assertEqual(read.count(("workspace", "ls")), 1)
+        self.assert_fresh_reads(reads, events, 2)
         self.assertEqual(
             self.state("fix-reads")["attempts"][-1]["agent_id"], worker
         )
-        self.assertIsNone(d._listing.get())
 
-    def refuse_after_new_route(self, close):
+    def refuse_workspace_change_during_slow_reads(self, close):
         self.define_goal("build-workspace", "DEV", lead_fixture.BINDING_BUILD, lead_fixture.BUILD_BRIEF)
         original_paseo = self.world.paseo
+        original_checkout = d._checkout
         changed = {"on": False}
 
         def paseo(args):
@@ -228,19 +287,14 @@ class LeadCheckLists(unittest.TestCase):
                 result.args, result.returncode, json.dumps(rows), result.stderr
             )
 
-        original_resolve = d.direct.resolve_direct
-        routes = []
-
-        def resolve(*args, **kwargs):
-            route = original_resolve(*args, **kwargs)
-            routes.append(route)
-            if len(routes) == 2:
+        def checkout(place):
+            if d._listing.get() is not None and not changed["on"]:
                 changed["on"] = True
-            return route
+            return original_checkout(place)
 
         with (
             patch.object(self.world, "paseo", paseo),
-            patch.object(d.direct, "resolve_direct", resolve),
+            patch.object(d, "_checkout", checkout),
         ):
             with self.assertRaisesRegex(
                 ValueError, r"^Seat no longer ready\. Workspace identity changed\.$"
@@ -252,11 +306,11 @@ class LeadCheckLists(unittest.TestCase):
             ["ready"],
         )
 
-    def test_workspace_renamed_after_new_route_is_refused_before_send(self):
-        self.refuse_after_new_route(close=False)
+    def test_workspace_renamed_during_slow_reads_is_refused_before_send(self):
+        self.refuse_workspace_change_during_slow_reads(close=False)
 
-    def test_workspace_closed_after_new_route_is_refused_before_send(self):
-        self.refuse_after_new_route(close=True)
+    def test_workspace_closed_during_slow_reads_is_refused_before_send(self):
+        self.refuse_workspace_change_during_slow_reads(close=True)
 
     def test_ready_check_refuses_workspace_renamed_after_route(self):
         self.prepare_build("build-ready-rename")
@@ -326,39 +380,294 @@ class LeadCheckLists(unittest.TestCase):
     def test_exception_in_last_check_leaves_no_lists_for_next_command(self):
         self.define_goal("build-last-fail", "DEV", lead_fixture.BINDING_BUILD, lead_fixture.BUILD_BRIEF)
         original_vacant = d._vacant
-        original_resolve = d.direct.resolve_direct
         armed = {"on": False}
 
-        def resolve(*args, **kwargs):
-            route = original_resolve(*args, **kwargs)
-            resolve.calls = getattr(resolve, "calls", 0) + 1
-            if resolve.calls == 2:
-                armed["on"] = True
-            return route
-
         def vacant(*args, **kwargs):
-            if armed["on"]:
-                armed["on"] = False
+            if d._listing.get() is not None and not armed["on"]:
                 raise ValueError("Last check failed.")
             return original_vacant(*args, **kwargs)
 
-        with (
-            patch.object(d.direct, "resolve_direct", resolve),
-            patch.object(d, "_vacant", vacant),
-        ):
+        with patch.object(d, "_vacant", vacant):
             with self.assertRaisesRegex(
                 ValueError, r"^Seat no longer ready\. Last check failed\.$"
             ):
                 self.deliver("build-last-fail")
         self.assertEqual(self.world.requests(), [])
         self.assertIsNone(d._listing.get())
-        read = self.count_reads(
+        reads, events = self.trace_reads(
             lead_fixture.BUILD_BRIEF, lambda: self.deliver("build-last-fail")
         )
-        self.assertEqual(read.count(("project", "ls")), 1)
-        self.assertEqual(read.count(("workspace", "ls")), 1)
+        self.assert_fresh_reads(reads, events, 1)
         self.assertEqual(len(self.world.requests()), 1)
         self.assertIsNone(d._listing.get())
+
+    def slow_goal(self, goal, *, correction=False, seconds, call_index=1, mutate=None):
+        if correction:
+            worker = self.prepare_build(goal + "-build")
+            self.define_goal(goal, "DEV", lead_fixture.BINDING_BUILD, lead_fixture.FIX_BRIEF)
+        else:
+            worker = None
+            self.define_goal(goal, "DEV", lead_fixture.BINDING_BUILD, lead_fixture.BUILD_BRIEF)
+        clock = Clock()
+        original_vacant = d._vacant
+        original_resolve = d.direct.resolve_direct
+        state = {"calls": 0, "routes": 0, "slow": False}
+        routes = []
+
+        def vacant(*args, **kwargs):
+            if d._listing.get() is not None and not state["slow"]:
+                state["calls"] += 1
+                if state["calls"] == call_index:
+                    state["slow"] = True
+                    clock.advance(seconds)
+            return original_vacant(*args, **kwargs)
+
+        def resolve(*args, **kwargs):
+            route = original_resolve(*args, **kwargs)
+            state["routes"] += 1
+            if mutate is not None and state["routes"] == 2:
+                route = mutate(route)
+            routes.append((clock.value, route))
+            return route
+
+        return clock, routes, worker, state, vacant, resolve
+
+    @contextmanager
+    def run_slow(self, goal, *, correction=False, seconds, call_index=1, mutate=None):
+        clock, routes, worker, state, vacant, resolve = self.slow_goal(
+            goal, correction=correction, seconds=seconds,
+            call_index=call_index, mutate=mutate,
+        )
+        with ExitStack() as stack:
+            clock.enter(stack)
+            stack.enter_context(patch.object(d, "_vacant", vacant))
+            stack.enter_context(patch.object(d.direct, "resolve_direct", resolve))
+            yield clock, routes, worker, state
+            # Keep the context open for the caller's retry; the slow read fires once.
+
+    @staticmethod
+    def orders(brief, world):
+        return [row for row in world.requests() if row["text"].startswith(brief)]
+
+    def assert_fresh_route(self, clock, routes, seconds):
+        first_at, first = routes[0]
+        last_at, last = routes[-1]
+        self.assertEqual(first_at, 0)
+        self.assertEqual(last_at, seconds)
+        self.assertLess(clock.value - last_at, direct.MAX_AGE)
+        observed, until = Clock.window(last)
+        self.assertEqual(observed, clock.base + timedelta(seconds=seconds))
+        self.assertEqual(until - observed, timedelta(seconds=direct.MAX_AGE))
+        self.assertLess(Clock.window(first)[0], observed)
+
+    def test_first_start_115_seconds_sends_once_on_fresh_route(self):
+        with self.run_slow("build-115", seconds=115) as (clock, routes, _, _):
+            receipt = self.deliver("build-115")
+            self.assertEqual(receipt["status"], "accepted")
+            self.assertEqual(
+                len(self.orders(lead_fixture.BUILD_BRIEF, self.world)), 1
+            )
+            self.assert_fresh_route(clock, routes, 115)
+
+    def test_correction_115_seconds_sends_once_on_fresh_route(self):
+        with self.run_slow(
+            "fix-115", correction=True, seconds=115, call_index=2
+        ) as (clock, routes, worker, _):
+            receipt = self.deliver("fix-115")
+            self.assertEqual(receipt["status"], "accepted")
+            self.assertEqual(len(self.world.agents), 1)
+            self.assertEqual(
+                self.state("fix-115")["attempts"][-1]["agent_id"], worker
+            )
+            self.assertEqual(
+                len(self.orders(lead_fixture.FIX_BRIEF, self.world)), 1
+            )
+            self.assert_fresh_route(clock, routes, 115)
+
+    def test_first_start_181_seconds_refuses_with_limit_then_retry(self):
+        with self.run_slow("build-181", seconds=181) as (clock, routes, _, _):
+            with self.assertRaises(ValueError) as caught:
+                self.deliver("build-181")
+            self.assertEqual(
+                str(caught.exception),
+                "Seat no longer ready. The checks took longer than 180 seconds; "
+                "nothing was sent. Run the same command again.",
+            )
+            self.assertEqual(self.orders(lead_fixture.BUILD_BRIEF, self.world), [])
+            self.assertEqual(self.state("build-181")["phase"], "placing")
+            self.assertEqual(self.deliver("build-181")["status"], "accepted")
+            self.assertEqual(
+                len(self.orders(lead_fixture.BUILD_BRIEF, self.world)), 1
+            )
+            self.assertLess(clock.value - routes[-1][0], direct.MAX_AGE)
+
+    def test_correction_181_seconds_refuses_with_limit_then_retry(self):
+        with self.run_slow(
+            "fix-181", correction=True, seconds=181, call_index=2
+        ) as (clock, routes, worker, _):
+            with self.assertRaises(ValueError) as caught:
+                self.deliver("fix-181")
+            self.assertEqual(
+                str(caught.exception),
+                "Seat no longer ready. The checks took longer than 180 seconds; "
+                "nothing was sent. Run the same command again.",
+            )
+            self.assertEqual(self.orders(lead_fixture.FIX_BRIEF, self.world), [])
+            self.assertEqual(self.state("fix-181")["phase"], "placing")
+            self.assertEqual(self.deliver("fix-181")["status"], "accepted")
+            self.assertEqual(len(self.world.agents), 1)
+            self.assertEqual(
+                self.state("fix-181")["attempts"][-1]["agent_id"], worker
+            )
+            self.assertEqual(
+                len(self.orders(lead_fixture.FIX_BRIEF, self.world)), 1
+            )
+            self.assertLess(clock.value - routes[-1][0], direct.MAX_AGE)
+
+    def test_correction_second_route_change_is_refused_before_send(self):
+        def changed(route):
+            return {**route, "model": "changed-model", "effort": "low"}
+
+        with self.run_slow(
+            "fix-route-change", correction=True, seconds=0, call_index=2,
+            mutate=changed,
+        ) as (clock, routes, worker, _):
+            with self.assertRaisesRegex(
+                ValueError, r"^Seat no longer ready\. Placement changed before delivery\.$"
+            ):
+                self.deliver("fix-route-change")
+            self.assertEqual(
+                self.orders(lead_fixture.FIX_BRIEF, self.world), []
+            )
+            self.assertEqual(self.state("fix-route-change")["phase"], "placing")
+            self.assertEqual(self.deliver("fix-route-change")["status"], "accepted")
+            self.assertEqual(len(self.world.agents), 1)
+            self.assertEqual(
+                self.state("fix-route-change")["attempts"][-1]["agent_id"], worker
+            )
+            self.assertEqual(
+                len(self.orders(lead_fixture.FIX_BRIEF, self.world)), 1
+            )
+
+    def test_enrollment_over_sixty_seconds_still_sends_on_new_route(self):
+        self.define_goal("build-enroll", "DEV", lead_fixture.BINDING_BUILD, lead_fixture.BUILD_BRIEF)
+        clock = Clock()
+        original_enroll = d.continuation.enroll
+        original_resolve = d.direct.resolve_direct
+        routes = []
+        enrolled = {"done": False}
+
+        def enroll(*args):
+            result = original_enroll(*args)
+            if not enrolled["done"]:
+                enrolled["done"] = True
+                clock.advance(61)
+            return result
+
+        def resolve(*args, **kwargs):
+            route = original_resolve(*args, **kwargs)
+            routes.append((clock.value, route))
+            return route
+
+        with ExitStack() as stack:
+            clock.enter(stack)
+            stack.enter_context(patch.object(d.continuation, "enroll", enroll))
+            stack.enter_context(patch.object(d.direct, "resolve_direct", resolve))
+            self.assertEqual(self.deliver("build-enroll")["status"], "accepted")
+        self.assertEqual(
+            len(self.orders(lead_fixture.BUILD_BRIEF, self.world)), 1
+        )
+        self.assertEqual(routes[-1][0], 61)
+        observed, _ = Clock.window(routes[-1][1])
+        self.assertEqual(observed, clock.base + timedelta(seconds=61))
+        self.assertLess(clock.value - routes[-1][0], direct.MAX_AGE)
+
+    def test_worker_message_during_slow_reads_is_refused_before_send(self):
+        self.define_goal("build-message", "DEV", lead_fixture.BINDING_BUILD, lead_fixture.BUILD_BRIEF)
+        original_vacant = d._vacant
+        changed = {"on": False}
+
+        def vacant(*args, **kwargs):
+            if d._listing.get() is not None and not changed["on"]:
+                changed["on"] = True
+                worker = next(iter(self.world.agents))
+                self.world.add_entry(
+                    self.world.agents[worker],
+                    dict(type="user_message", messageId="another-message", text="Another task."),
+                    None,
+                )
+                self.world.write()
+            return original_vacant(*args, **kwargs)
+
+        with patch.object(d, "_vacant", vacant):
+            with self.assertRaisesRegex(ValueError, r"^Seat no longer ready\. "):
+                self.deliver("build-message")
+        self.assertEqual(self.orders(lead_fixture.BUILD_BRIEF, self.world), [])
+        self.assertEqual(self.state("build-message")["phase"], "placing")
+
+    def test_checkout_change_after_enrollment_is_refused_before_send(self):
+        self.define_goal("build-checkout", "DEV", lead_fixture.BINDING_BUILD, lead_fixture.BUILD_BRIEF)
+        original_enroll = d.continuation.enroll
+        armed = {"on": True}
+
+        def enroll(*args):
+            result = original_enroll(*args)
+            if armed["on"]:
+                armed["on"] = False
+                self.world.dirty_before_checkout = True
+            return result
+
+        with patch.object(d.continuation, "enroll", enroll):
+            with self.assertRaisesRegex(
+                ValueError,
+                r"^Seat no longer ready\. Checkout changed\. Preserve work\.$",
+            ):
+                self.deliver("build-checkout")
+        self.assertEqual(self.orders(lead_fixture.BUILD_BRIEF, self.world), [])
+        self.assertEqual(self.state("build-checkout")["phase"], "placing")
+        (self.cwd / "checkout-race.txt").unlink()
+        self.assertEqual(self.deliver("build-checkout")["status"], "accepted")
+        self.assertEqual(
+            len(self.orders(lead_fixture.BUILD_BRIEF, self.world)), 1
+        )
+
+
+class RouteChange(unittest.TestCase):
+    def owner(self):
+        owner = fixture.Dispatch()
+        owner.setUp()
+        self.addCleanup(owner.doCleanups)
+        return owner
+
+    def test_each_changed_route_value_refuses_before_send_then_retry_works(self):
+        mutations = {
+            "account": lambda route: {**route, "account": "changed"},
+            "provider": lambda route: {**route, "provider": "changed"},
+            "model": lambda route: {**route, "model": "changed"},
+            "effort": lambda route: {**route, "effort": "low"},
+            "policy_hash": lambda route: {**route, "policy_hash": d._sha("changed")},
+            "host_hash": lambda route: {**route, "host_hash": d._sha("changed")},
+        }
+        for field, mutate in mutations.items():
+            with self.subTest(field=field):
+                owner = self.owner()
+                owner.reject = False
+                original = owner.resolve
+                calls = {"n": 0}
+
+                def resolve(*args, **kwargs):
+                    route = original(*args, **kwargs)
+                    calls["n"] += 1
+                    if calls["n"] == 2:
+                        route = mutate(route)
+                    return route
+
+                with patch.object(d.direct, "resolve_direct", resolve):
+                    with self.assertRaisesRegex(ValueError, "before delivery"):
+                        owner.deliver()
+                    self.assertEqual(owner.sends, [])
+                    self.assertEqual(owner.deliver()["status"], "accepted")
+                self.assertEqual(owner.sends, [fixture.PROMPT])
 
 
 if __name__ == "__main__":

@@ -68,8 +68,13 @@ _WORKER_LIMIT = (
     "This worker reached a usage limit. Archive this worker and run the command again. "
     "A fresh worker starts then."
 )
+_SLOW_READS_LIMIT = 180
 _CHECKS_EXPIRED = (
     f"The checks took longer than {direct.MAX_AGE} seconds; nothing was sent. "
+    "Run the same command again."
+)
+_SLOW_CHECKS_EXPIRED = (
+    f"The checks took longer than {_SLOW_READS_LIMIT} seconds; nothing was sent. "
     "Run the same command again."
 )
 _SEAT_FALLBACK = (
@@ -1956,11 +1961,15 @@ def _supervise(
                 lead_follow=lead_follow,
             )
             skipped = set()
+            slow_started = time.monotonic()
             while True:
-                route, target, valid_until = renew(reason, failure_text, skipped)
                 recheck()
+                route, target, renewed, refresh_route = renew(
+                    reason, failure_text, skipped
+                )
                 route()
                 require(_remaining(place, attempt) > 0, "Expired continuation.")
+                valid_until = renewed["receipt"]["body"]["selected_validity"]["valid_until"]
                 record = dict(
                     nonce=nonce,
                     reason=reason,
@@ -2057,6 +2066,21 @@ def _supervise(
             recheck()
             authorize()
             require(_remaining(place, attempt) > 0, "Expired continuation.")
+            latest = refresh_route()
+            valid_until = latest["receipt"]["body"]["selected_validity"]["valid_until"]
+            until = min(place["expires_at"], attempt["send_expiry"], valid_until)
+            deadline = datetime.strptime(until, "%Y-%m-%dT%H:%M:%SZ").replace(
+                tzinfo=timezone.utc
+            )
+            expiry = int(deadline.timestamp() * 1000)
+            if switching:
+                record["switch"]["expiry"] = expiry
+            else:
+                record["resume"]["expiry"] = expiry
+            require(
+                time.monotonic() - slow_started <= _SLOW_READS_LIMIT,
+                _SLOW_CHECKS_EXPIRED,
+            )
         except Exception:
             _save(project, goal, state, "accepted")
             raise
@@ -2087,6 +2111,10 @@ def _supervise(
             nonlocal reserved
             authorize()
             require(
+                time.monotonic() - slow_started <= _SLOW_READS_LIMIT,
+                _SLOW_CHECKS_EXPIRED,
+            )
+            require(
                 not reserved
                 and datetime.now(timezone.utc) < deadline
                 and continuation.snapshot(place, allow_descendant=allow_descendant)
@@ -2098,6 +2126,10 @@ def _supervise(
             _save(project, goal, state, "resuming")
 
             def confirm():
+                require(
+                    time.monotonic() - slow_started <= _SLOW_READS_LIMIT,
+                    _SLOW_CHECKS_EXPIRED,
+                )
                 require(
                     continuation.snapshot(place, allow_descendant=allow_descendant)
                     == (recovery["checkout"], work),
@@ -2890,11 +2922,12 @@ def _dispatch(
                         rejected.add(key)
                 elif alias not in destinations:
                     rejected.add(key)
+        excluded_accounts = tuple(sorted(rejected))
         route = direct.resolve_direct(
             path,
             host,
             binding,
-            unavailable_accounts=tuple(sorted(rejected)),
+            unavailable_accounts=excluded_accounts,
             excluded_vendors=excluded,
         )
         require(
@@ -2912,6 +2945,33 @@ def _dispatch(
             check_handoff(path, host, route)
             check_inputs()
 
+        def refresh_route():
+            # Choose the route again after slow checks, never transfer the pin.
+            latest = direct.resolve_direct(
+                path,
+                host,
+                binding,
+                unavailable_accounts=excluded_accounts,
+                excluded_vendors=excluded,
+            )
+            require(
+                all(
+                    latest[k] == route[k]
+                    for k in (
+                        "account",
+                        "provider",
+                        "model",
+                        "effort",
+                        "policy_hash",
+                        "host_hash",
+                    )
+                ),
+                "Placement changed before delivery.",
+            )
+            check_handoff(path, host, latest)
+            check_inputs()
+            return latest
+
         target = None
         if switching:
             mode = modes.get(route["provider"])
@@ -2923,7 +2983,7 @@ def _dispatch(
             )
             target = {k: route[k] for k in ("account", "provider", "model", "effort")}
             target["mode"] = mode
-        return check_route, target, route["receipt"]["body"]["selected_validity"]["valid_until"]
+        return check_route, target, route, refresh_route
 
     def correction_allowed():
         return bool(
@@ -3315,25 +3375,6 @@ def _dispatch(
             allow_correction="correction" in attempt,
             project=project,
         )
-        # Readiness may span a route validity window. Renew the same route,
-        # never silently transfer a reservation to a different account.
-        fresh = direct.resolve_direct(
-            path,
-            host,
-            binding,
-            unavailable_accounts=unavailable + failed,
-            excluded_vendors=excluded,
-        )
-        for key in (
-            "account",
-            "provider",
-            "model",
-            "effort",
-            "policy_hash",
-            "host_hash",
-        ):
-            require(route[key] == fresh[key], "Placement changed before delivery.")
-        check_handoff(path, host, fresh)
         require(_policy(path, binding, role) == settings, "Permission settings changed.")
         _deadline(place)
         attempt["send_expiry"] = place["expires_at"]
@@ -3351,7 +3392,6 @@ def _dispatch(
                     if binding in settings.get("zerosub_exhaustion_bindings", []):
                         state["recovery"]["zerosub"] = True
             require(_policy(path, binding, role) == settings, "Delivery settings changed.")
-            check_handoff(path, host, fresh)
             _deadline(place)
         enrolled = (state.get("recovery") or {}).get("watch")
         if "reuse" in attempt:
@@ -3390,10 +3430,10 @@ def _dispatch(
         def release():
             nonlocal issued, lead_subscribed
             require(not needs_watch or enrolled, _ENROLLMENT_FAILED)
-            check_handoff(path, host, fresh)
             guard()
             if enrolled and not require_watch:
                 require(eligible(), "Watch authorization changed.")
+            slow_started = time.monotonic()
             _checkout(place)
             if "reuse" in attempt:
                 _same_checkout(place, attempt["reuse"])
@@ -3424,6 +3464,24 @@ def _dispatch(
                 and guidance._hash(events) == readiness["history"],
                 "Readiness or placement changed before work input.",
             )
+            # The route choice is quick to repeat; slow placement reads go first.
+            fresh = direct.resolve_direct(
+                path,
+                host,
+                binding,
+                unavailable_accounts=unavailable + failed,
+                excluded_vendors=excluded,
+            )
+            for key in (
+                "account",
+                "provider",
+                "model",
+                "effort",
+                "policy_hash",
+                "host_hash",
+            ):
+                require(route[key] == fresh[key], "Placement changed before delivery.")
+            check_handoff(path, host, fresh)
             if enrolled:
                 guard()
                 if not require_watch:
@@ -3448,6 +3506,10 @@ def _dispatch(
                 _CHECKS_EXPIRED,
             )
             _deadline(place)
+            require(
+                time.monotonic() - slow_started <= _SLOW_READS_LIMIT,
+                _SLOW_CHECKS_EXPIRED,
+            )
             issued = True
 
         def checked_release():
@@ -3460,7 +3522,8 @@ def _dispatch(
 
         def refusal(error):
             hidden = (
-                fresh.get("account"),
+                route.get("account"),
+                attempt.get("account"),
                 info.get("Id"),
                 attempt.get("agent_id"),
                 place.get("project_id"),

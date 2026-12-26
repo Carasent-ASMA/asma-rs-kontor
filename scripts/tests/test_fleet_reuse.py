@@ -2,8 +2,12 @@
 
 import json
 import shutil
+import time
 import unittest
+from contextlib import ExitStack, contextmanager
 from copy import deepcopy
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import UUID
 
@@ -171,6 +175,148 @@ class SettledSeat(unittest.TestCase):
         self.assertEqual(self.owner.sends, [fixture.PROMPT])
         self.assertEqual(len(self.owner.agents), 1)
         self.assertEqual(json.loads(self.requests.read_bytes()), send)
+
+    class Clock:
+        def __init__(self):
+            self.base = datetime.now(timezone.utc).replace(microsecond=0)
+            self.value = 0.0
+            self.datetime = type(
+                "ClockDatetime",
+                (datetime,),
+                {
+                    "now": classmethod(
+                        lambda cls, tz=None: self.base + timedelta(seconds=self.value)
+                    )
+                },
+            )
+
+        def monotonic(self):
+            return self.value
+
+        def advance(self, seconds):
+            self.value += seconds
+
+        def enter(self, stack):
+            stack.enter_context(patch.object(d, "datetime", self.datetime))
+            stack.enter_context(patch.object(d.direct, "datetime", self.datetime))
+            stack.enter_context(
+                patch.object(
+                    d,
+                    "time",
+                    SimpleNamespace(monotonic=self.monotonic, sleep=time.sleep),
+                )
+            )
+
+        @staticmethod
+        def window(route):
+            selected = route["receipt"]["body"]["selected_validity"]
+            observed, until = (
+                datetime.strptime(selected[key], "%Y-%m-%dT%H:%M:%SZ").replace(
+                    tzinfo=timezone.utc
+                )
+                for key in ("observed_at", "valid_until")
+            )
+            return observed, until
+
+    @contextmanager
+    def timed(self, seconds, *, call_index=1, mutate=None):
+        clock = self.Clock()
+        original_vacant = d._vacant
+        original_resolve = d.direct.resolve_direct
+        state = {"calls": 0, "routes": 0, "slow": False}
+        routes = []
+
+        def vacant(*args, **kwargs):
+            if d._listing.get() is not None and not state["slow"]:
+                state["calls"] += 1
+                if state["calls"] == call_index:
+                    state["slow"] = True
+                    clock.advance(seconds)
+            return original_vacant(*args, **kwargs)
+
+        def resolve(*args, **kwargs):
+            route = deepcopy(original_resolve(*args, **kwargs))
+            state["routes"] += 1
+            if mutate is not None and state["routes"] == 2:
+                route = mutate(route)
+            start = clock.base + timedelta(seconds=clock.value)
+            route["receipt"]["body"]["selected_validity"] = {
+                "observed_at": start.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "valid_until": (start + timedelta(seconds=d.direct.MAX_AGE)).strftime(
+                    "%Y-%m-%dT%H:%M:%SZ"
+                ),
+            }
+            routes.append((clock.value, route))
+            return route
+
+        with ExitStack() as stack:
+            clock.enter(stack)
+            stack.enter_context(patch.object(d, "_vacant", vacant))
+            stack.enter_context(patch.object(d.direct, "resolve_direct", resolve))
+            yield clock, routes, state
+
+    def request_rows(self):
+        if not self.requests.exists():
+            return []
+        return [
+            json.loads(line)
+            for line in self.requests.read_text().splitlines()
+            if line.strip()
+        ]
+
+    def test_reused_seat_slow_reads_115_seconds_send_once_on_fresh_route(self):
+        self.prepare()
+        with self.timed(115) as (clock, routes, _):
+            self.seat.deliver()
+            state = self.next_state()
+            attempt = state["attempts"][-1]
+            self.assertIn("reuse", attempt)
+            sent = self.request_rows()
+            self.assertEqual(len(sent), 1)
+            self.assertEqual(sent[0]["id"], attempt["reuse"]["agent_id"])
+            self.assertEqual(sent[0]["options"]["messageId"], attempt["reuse"]["message_id"])
+            self.assertEqual(sent[0]["text"], BRIEF + "\n\nReturn evidence.")
+            self.assertEqual(routes[-1][0], 115)
+            self.assertLess(clock.value - routes[-1][0], d.direct.MAX_AGE)
+            observed, until = self.Clock.window(routes[-1][1])
+            self.assertEqual(observed, clock.base + timedelta(seconds=115))
+            self.assertEqual(until - observed, timedelta(seconds=d.direct.MAX_AGE))
+            self.assertLess(self.Clock.window(routes[0][1])[0], observed)
+
+    def test_reused_seat_slow_reads_181_seconds_refuse_with_limit_then_retry(self):
+        self.prepare()
+        with self.timed(181) as (clock, routes, _):
+            with self.assertRaisesRegex(
+                ValueError,
+                r"^Retained seat changed before release\. The checks took longer than 180 seconds; "
+                r"nothing was sent\. Run the same command again\.$",
+            ):
+                self.seat.deliver()
+            self.assertEqual(self.request_rows(), [])
+            self.assertEqual(self.next_state()["phase"], "placing")
+            self.seat.deliver()
+            sent = self.request_rows()
+            self.assertEqual(len(sent), 1)
+            self.assertIn("reuse", self.next_state()["attempts"][-1])
+            self.assertLess(clock.value - routes[-1][0], d.direct.MAX_AGE)
+
+    def test_reused_seat_second_route_change_refuses_before_send_then_retry_works(self):
+        self.prepare()
+
+        def changed(route):
+            return {**route, "model": "changed", "effort": "low"}
+
+        with self.timed(0, mutate=changed) as (clock, routes, _):
+            with self.assertRaisesRegex(
+                ValueError,
+                r"^Retained seat changed before release\. Placement changed before delivery\.$",
+            ):
+                self.seat.deliver()
+            self.assertEqual(self.request_rows(), [])
+            self.assertEqual(self.next_state()["phase"], "placing")
+            self.seat.deliver()
+            self.assertEqual(len(self.request_rows()), 1)
+            self.assertIn("reuse", self.next_state()["attempts"][-1])
 
     def test_lost_ack_never_releases_another_input(self):
         self.prepare()
