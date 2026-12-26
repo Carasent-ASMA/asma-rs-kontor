@@ -653,7 +653,7 @@ and ASMA's concrete values are the test case in
 | `branch` | mapping | `types`, `pattern`, `commit_pattern`; the grammar, not a copy of one branch. Optional `display_order` is a permutation of `types`, the order a project CLI lists them in. kontord checks it at startup and in the bundle reader, then ignores it: `types` keeps its authored order and stays the grammar. kontord refuses any other key, and a daemon older than ASMA-9561 refuses `display_order` too. |
 | `forge` | mapping | `kind`, `organization`, `repositories`, `base_branch`. |
 | `runtime` | mapping | `matrix` of `{name, harness, provider}` launch combinations. |
-| `cli` | mapping | `command` and `verbs` for text and checks that must not hard-code one tool; `host.project_cli.<command>` binds the executable. Optional `operations` delegates `git-task-integrate` to `kontor`; it may also name `git-status` to hand `git status` to `kontor git status`, `git-checkout` to hand `git checkout` to `kontor git checkout`, `git-branch` to hand branch creation to `kontor git branch create` (or `kontor git checkout -b`), `git-commit` to hand a single-repository commit and optional push to `kontor git commit`, `git-merge-pr` to hand an attested squash merge to `kontor git merge-pr`, `jira-search` to hand issue search to `kontor jira search`, `jira-transition` to hand an issue status change to `kontor jira transition`, `jira-create` to hand issue creation to `kontor jira create`, `jira-describe` to hand description replacement to `kontor jira describe`, `jira-assign` to hand assignee changes to `kontor jira assign`, `worktree` to hand child worktree creation, listing and removal to `kontor worktree`, or `fleet` to hand `show`, `resolve`, `dispatch`, `result`, `recover` and `authorize-recovery` to `kontor fleet`. Optional `alias` names one shell alias for `kontor`: it must match `^[a-z][a-z0-9-]{0,31}$` and must not be `kontor`; without it `kontor shell-init` emits no alias. The alias exists only in interactive shells; scripts and non-interactive shells leave any program of that name alone, and the alias runs `kontor` from `PATH`. A name already defined as a function, alias, shell builtin, global alias or reserved word is left unchanged with a warning. `shell-init` reads only `alias` and ignores other `cli` keys; an older daemon ignores the setting, and an older `kontor` has no `shell-init`. See [Shell completion and alias](SETUP-A-PROJECT.md#shell-completion-and-alias). |
+| `cli` | mapping | `command` and `verbs` for text and checks that must not hard-code one tool; `host.project_cli.<command>` binds the executable. Optional `operations` delegates `git-task-integrate` to `kontor`; it may also name `git-status` to hand `git status` to `kontor git status`, `git-checkout` to hand `git checkout` to `kontor git checkout`, `git-branch` to hand branch creation to `kontor git branch create` (or `kontor git checkout -b`), `git-commit` to hand a single-repository commit and optional push to `kontor git commit`, `git-merge-pr` to hand an attested squash merge to `kontor git merge-pr`, `jira-search` to hand issue search to `kontor jira search`, `jira-transition` to hand an issue status change to `kontor jira transition`, `jira-create` to hand issue creation to `kontor jira create`, `jira-describe` to hand description replacement to `kontor jira describe`, `jira-assign` to hand assignee changes to `kontor jira assign`, `worktree` to hand child worktree creation, listing and removal to `kontor worktree`, `fleet` to hand `show`, `resolve`, `dispatch`, `result`, `recover` and `authorize-recovery` to `kontor fleet`, or `plan` to hand `validate`, `sync`, `render` and `export` to `kontor plan`. Optional `alias` names one shell alias for `kontor`: it must match `^[a-z][a-z0-9-]{0,31}$` and must not be `kontor`; without it `kontor shell-init` emits no alias. The alias exists only in interactive shells; scripts and non-interactive shells leave any program of that name alone, and the alias runs `kontor` from `PATH`. A name already defined as a function, alias, shell builtin, global alias or reserved word is left unchanged with a warning. `shell-init` reads only `alias` and ignores other `cli` keys; an older daemon ignores the setting, and an older `kontor` has no `shell-init`. See [Shell completion and alias](SETUP-A-PROJECT.md#shell-completion-and-alias). |
 | `team_pack` | path | Folder-relative YAML manifest selecting profile/team, operational-domain and committee candidates; see the selected-pack contract below. |
 | `fleet` | path | Folder-relative fleet policy; must agree with the bundle selector. |
 | `supervision` | path | Folder-relative `autonomous_tpm_v1` cadence profile. The separate watchdog policy is `paseo-supervision.yml` in the selected folder. |
@@ -2921,6 +2921,30 @@ registered project folder's `orchestration/tooling.yml`; an explicit `--label`
 wins. Without a watcher label dispatch behaves as `--no-supervise`, and
 `--supervise`/`--no-supervise` choose explicitly. A dispatch refuses a followed
 release whose replicas are held.
+
+### Checking and updating plan graphs
+
+`kontor plan` hands the plan-graph commands to the same `kontor-fleet` program
+and `plan_graph.py` validator that the commit hook and pull request check run,
+passing each explicit option on and returning its exit code:
+
+```sh
+kontor plan validate [--for-launch] [--tasks IDS] PLANS...
+kontor plan sync PLAN
+kontor plan export PLAN
+kontor plan render PLAN
+kontor plan check-changes --staged | --head REV [--base REV]
+```
+
+`--for-launch` passes `--require-bindings` to the validator; `--tasks` scopes a
+milestone launch check. Each command takes `--config-dir PATH` or
+`KONTOR_CONFIG_DIR`; the project key is `project.tracker.project_key` of that
+folder, and `--project-key KEY` overrides it. Only that key is read, so a
+missing fleet, an unfinished snapshot or a stopped service does not hinder a
+plan check. Only `sync` writes the plan file; `check-changes` is the hook and pull
+request check. Tab completes Markdown files. The standalone validator still runs as
+`python3 path/plan_graph.py --project-key KEY check-changes --staged` from any
+folder with only the Python standard library.
 
 ### Applying an edited private fleet
 

@@ -14,6 +14,7 @@ import pytest
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "workflow/skills/epic-orchestration/scripts"))
+from kontor_fleet import direct  # noqa: E402
 from kontor_fleet.direct import DirectRouteError, Document, resolve_direct  # noqa: E402
 
 KEY = "team/01900000-0000-7000-8000-000000000001/implement"
@@ -42,6 +43,34 @@ provider_accounts:
   opencode-other: {provider: opencode, native_alias: opencode, serves: {plain: other/plain}}
 routes: {code: [codex-primary], deep: [opencode-deep], other: [opencode-other]}
 """
+
+
+def test_the_same_settings_text_is_read_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each caller gets an own copy, and a refused text is refused every time."""
+    direct._parsed.cache_clear()
+    reads: list[object] = []
+    real = yaml.load
+    monkeypatch.setattr(yaml, "load", lambda data, Loader: reads.append(data) or real(data, Loader=Loader))
+    first = direct.load_settings(b"a: {b: [1]}")
+    assert first == {"a": {"b": [1]}}
+    cast(dict[str, dict[str, list[int]]], first)["a"]["b"].append(2)
+    assert direct.load_settings(b"a: {b: [1]}") == {"a": {"b": [1]}}
+    assert direct.load_settings(b"a: {b: [3]}") == {"a": {"b": [3]}}
+    assert len(reads) == 2
+    for _ in range(2):
+        with pytest.raises(DirectRouteError, match="Duplicate"):
+            direct.load_settings(b"a: 1\na: 2")
+
+
+def test_no_other_part_of_the_package_reads_settings_itself() -> None:
+    """A caller that parses again brings the slow start back without a wrong answer."""
+    package = Path(direct.__file__).parent
+    readers = {
+        path.name: path.read_text().count("yaml.load(") + path.read_text().count("_UniqueKeyLoader")
+        for path in package.rglob("*.py")
+    }
+    assert {name for name, count in readers.items() if count} == {"direct.py"}
+    assert readers["direct.py"] == 3
 
 
 class Catalog:

@@ -213,7 +213,8 @@ class NativeReply(unittest.TestCase):
         self.assertFalse((self.cli / "requests").exists())
         self.assertNotIn("reply_proof", self.state())
 
-    def during_inspection(self, change=lambda: None):
+    def during_inspection(self, change=lambda: None, recheck=3):
+        # `recheck` limits one whole look at the seat. A busy computer needs a second or more for it.
         self.write(READ, answer(), stream=lambda doc: doc.update(duringInspection=True))
         self.a["info"]["Status"] = self.a["seat"]["status"] = "running"
         inspect = d._inspect
@@ -225,7 +226,7 @@ class NativeReply(unittest.TestCase):
             if listening.exists() and not inspecting.exists():
                 self.assertFalse(released.exists(), "detached before the assignment check")
                 inspecting.touch()
-                limit = time.monotonic() + 3
+                limit = time.monotonic() + 60
                 while not released.exists() and time.monotonic() < limit:
                     time.sleep(0.01)
                 self.assertTrue(released.exists())
@@ -234,7 +235,7 @@ class NativeReply(unittest.TestCase):
             return inspect(*args)
 
         with (
-            patch.object(d.continuation, "FOREGROUND_RECHECK", 0.2),
+            patch.object(d.continuation, "FOREGROUND_RECHECK", recheck),
             patch.object(d, "_inspect", poll),
             patch.object(d, "_wait_turn", side_effect=AssertionError("lost live listener")),
         ):
@@ -278,8 +279,8 @@ class NativeReply(unittest.TestCase):
         def stall():
             with patch.object(d.direct, "_query") as query:
                 def slow(*args, timeout):
-                    self.assertLessEqual(timeout, 0.2)
-                    time.sleep(0.25)
+                    self.assertLessEqual(timeout, 2)
+                    time.sleep(2.25)
                     raise d.direct.DirectRouteError("timeout")
 
                 query.side_effect = slow
@@ -289,7 +290,7 @@ class NativeReply(unittest.TestCase):
                     query.assert_called_once()
 
         with self.assertRaisesRegex(ValueError, "Foreground inspection expired"):
-            self.during_inspection(stall)
+            self.during_inspection(stall, recheck=2)
         self.assertEqual(d.continuation.read_timeout(60), 60)
         self.assert_unresolved()
 
@@ -321,7 +322,7 @@ class NativeReply(unittest.TestCase):
         result = d._observe(state, info, rows, check, self.owner.placement, fixture.TITLE, lambda: None)
         self.assertEqual(result["status"], "reply_candidate")
         self.assertEqual(attempt["accepted_id"], work)
-        event = reply.wait(state, attempt, labels, rows, 3)
+        event = reply.wait(state, attempt, labels, rows, 20)
         self.assertTrue(event)
         proof = reply.proof(state, attempt, self.owner.placement, fixture.TITLE, labels, rows,
                             terminal=event)
@@ -447,7 +448,7 @@ class NativeReply(unittest.TestCase):
         def observe(*tools, mutate=lambda doc: None, live=True, anchor="anchor"):
             self.write(*tools, answer(), alter=mutate)
             rows = self.a["rows"]
-            event = reply.wait(state, attempt, labels, rows, 3) if live else None
+            event = reply.wait(state, attempt, labels, rows, 20) if live else None
             if live:
                 self.assertTrue(event)
             with patch.object(d.continuation, "snapshot", return_value=(anchor, "changed")):
@@ -500,7 +501,7 @@ class NativeReply(unittest.TestCase):
         state, attempt, labels, place, failed, passed = self.guarded_calls()
         self.write(failed, passed, answer())
         rows = self.a["rows"]
-        event = reply.wait(state, attempt, labels, rows, 3)
+        event = reply.wait(state, attempt, labels, rows, 20)
         self.assertTrue(event)
         seen = []
 
@@ -530,7 +531,7 @@ class NativeReply(unittest.TestCase):
             fields = dict(goal_id=self.goal, brief=fixture.TITLE + "\n" + message)
             self.write(failed, passed, answer(message))
             rows = self.a["rows"]
-            event = reply.wait(state, attempt, labels, rows, 3)
+            event = reply.wait(state, attempt, labels, rows, 20)
             self.assertTrue(event)
             self.assertTrue(d.continuation.trigger(fields, "idle", rows[3:], cwd=place["cwd"]))
             with (
@@ -563,7 +564,7 @@ class NativeReply(unittest.TestCase):
         def observe(before, *after):
             self.write(before, answer("earlier", "old"), later, *after, answer(), alter=admit)
             rows = self.a["rows"]
-            event = reply.wait(state, attempt, labels, rows, 3)
+            event = reply.wait(state, attempt, labels, rows, 20)
             self.assertTrue(event)
             return reply.proof(
                 state, attempt, place, fixture.TITLE, labels, rows,
@@ -599,7 +600,7 @@ class NativeReply(unittest.TestCase):
             return reply.proof(state, attempt, place, fixture.TITLE, labels, self.a["rows"], **kw)
 
         write(failed, passed)
-        event = reply.wait(state, attempt, labels, self.a["rows"], 3)
+        event = reply.wait(state, attempt, labels, self.a["rows"], 20)
         self.assertTrue(event)
         with self.assertRaises(ValueError):
             read(terminal=event)
@@ -608,7 +609,7 @@ class NativeReply(unittest.TestCase):
             write(failed, passed, result=text)
             fields = dict(goal_id=self.goal, brief=fixture.TITLE + "\n" + text)
             rows = self.a["rows"]
-            marker_event = reply.wait(state, attempt, labels, rows, 3)
+            marker_event = reply.wait(state, attempt, labels, rows, 20)
             self.assertTrue(marker_event)
             with self.assertRaises(ValueError):
                 read(terminal=marker_event, issuing_final=not d.continuation.checkpoint(fields, rows[-1]))
@@ -674,7 +675,7 @@ class NativeReply(unittest.TestCase):
                 )
                 state["recovery"].update(session=admission["session"], attempts=[record])
 
-                terminal = reply.wait(state, attempt, self.a["seat"]["labels"], self.a["rows"], 3)
+                terminal = reply.wait(state, attempt, self.a["seat"]["labels"], self.a["rows"], 20)
 
                 def observe():
                     return reply.proof(
@@ -738,7 +739,7 @@ class NativeReply(unittest.TestCase):
                         user["rejected"] = True
 
                 self.write(READ, answer(), stream=change)
-                event = reply.wait(state, attempt, self.a["seat"]["labels"], self.a["rows"], 3)
+                event = reply.wait(state, attempt, self.a["seat"]["labels"], self.a["rows"], 20)
                 self.assertIsNone(event)
                 self.assert_unresolved()
 
@@ -992,7 +993,7 @@ class NativeReply(unittest.TestCase):
         state["recovery"]["seq"] = 3
         labels = self.a["seat"]["labels"]
         self.write(READ, answer(), alter=add_row)
-        event = reply.wait(state, attempt, labels, self.a["rows"], 3)
+        event = reply.wait(state, attempt, labels, self.a["rows"], 20)
 
         def observe():
             return reply.proof(

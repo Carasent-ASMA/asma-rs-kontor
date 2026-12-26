@@ -55,7 +55,7 @@ def _config(config_dir: Path, *, include_settings: bool = False) -> tuple[str, d
     try:
         root = config_dir.resolve(strict=True)
         path = direct._reference(root, "orchestration/orchestration.yml")
-        data = direct._mapping(direct.yaml.load(path.read_bytes(), Loader=direct._UniqueKeyLoader))
+        data = direct._mapping(direct.load_settings(path.read_bytes()))
         project = direct._mapping(data.get("project"))
         roots = direct._mapping(project.get("resource_roots"))
         if data.get("schema_version") != 1 or not roots:
@@ -74,7 +74,7 @@ def _config(config_dir: Path, *, include_settings: bool = False) -> tuple[str, d
                 return identity, settings
             path = direct._reference(root, "orchestration/tooling.yml")
             tooling = direct._mapping(
-                direct.yaml.load(path.read_bytes(), Loader=direct._UniqueKeyLoader)
+                direct.load_settings(path.read_bytes())
             )
             # Keep existing empty-settings pins. Never hide a type error such
             # as 2.0 in place of 2 from the native evaluator.

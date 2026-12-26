@@ -269,11 +269,21 @@ class ContentContractTests(unittest.TestCase):
         validator = canonical_plan_graph()
         if validator is None:
             self.skipTest("set ASMA_PLAN_GRAPH_VALIDATOR to run canonical validation")
+        text = filled_plan_template()
+        key = re.search(r'"jira": "([A-Z][A-Z0-9]*)-', text).group(1)
         with tempfile.TemporaryDirectory() as directory:
             plan = Path(directory) / "plan.md"
-            plan.write_text(filled_plan_template(), encoding="utf-8")
+            plan.write_text(text, encoding="utf-8")
             sync = subprocess.run(
-                [sys.executable, str(validator), "sync", str(plan)],
+                [
+                    sys.executable,
+                    "-B",
+                    str(validator),
+                    "--project-key",
+                    key,
+                    "sync",
+                    str(plan),
+                ],
                 cwd=REPO_ROOT,
                 capture_output=True,
                 text=True,
@@ -281,7 +291,15 @@ class ContentContractTests(unittest.TestCase):
             )
             self.assertEqual(sync.returncode, 0, sync.stderr)
             validated = subprocess.run(
-                [sys.executable, str(validator), "validate", str(plan)],
+                [
+                    sys.executable,
+                    "-B",
+                    str(validator),
+                    "--project-key",
+                    key,
+                    "validate",
+                    str(plan),
+                ],
                 cwd=REPO_ROOT,
                 capture_output=True,
                 text=True,

@@ -2447,7 +2447,15 @@ def _plan_graph_errors(
             child_env = os.environ.copy()
             child_env["KONTOR_CONFIG_DIR"] = str(config.folder)
             result = subprocess.run(
-                [sys.executable, str(validator), "validate", str(path)],
+                [
+                    sys.executable,
+                    "-B",
+                    str(validator),
+                    "--project-key",
+                    str(config.project["key"]),
+                    "validate",
+                    str(path),
+                ],
                 env=child_env,
                 capture_output=True,
                 text=True,
