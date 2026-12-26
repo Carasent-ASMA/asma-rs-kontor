@@ -2,7 +2,7 @@
 
 mod assign;
 pub(crate) mod client;
-mod common;
+pub(crate) mod common;
 mod completion;
 pub(crate) mod config;
 mod create;
@@ -26,6 +26,10 @@ use crate::output::{self, ExitClass};
 
 pub(crate) fn capture_completion_context() {
     completion::capture_completion_context();
+}
+
+pub(crate) fn captured_config_dir() -> Option<String> {
+    completion::captured_config_dir()
 }
 
 pub(crate) fn issue_candidates(current: &OsStr) -> Vec<CompletionCandidate> {
