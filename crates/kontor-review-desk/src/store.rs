@@ -414,6 +414,27 @@ impl Record {
                 && marker.policy == policy)
         });
     }
+
+    /// Whether the last clean terminal proof belongs to these exact inputs and
+    /// policy, not merely to the same head commit.
+    #[must_use]
+    pub fn terminal_matches(&self, pr: &PullRequest, policy: &str) -> bool {
+        self.last_terminal.as_ref().is_some_and(|terminal| {
+            terminal.base == pr.base
+                && terminal.head == pr.head
+                && terminal.title == pr.title
+                && terminal.body == pr.body
+                && terminal.policy == policy
+                && terminal.scope == pending::scope(pr, policy)
+        })
+    }
+
+    /// Whether an old terminal proof covers another input or policy and must
+    /// not suppress a review for the current scope.
+    #[must_use]
+    pub fn terminal_stale(&self, pr: &PullRequest, policy: &str) -> bool {
+        self.last_terminal.is_some() && !self.terminal_matches(pr, policy)
+    }
 }
 
 fn records_dir(folder: &Path) -> PathBuf {
@@ -541,6 +562,33 @@ fn load_proof(folder: &Path, hash: &str) -> Result<Pending, String> {
     })
 }
 
+fn legacy_dispatch_id(target_url: &str, at: Timestamp) -> String {
+    format!(
+        "legacy-{}",
+        pending::stable_hash(&format!("{target_url}\u{1f}{at}"))
+    )
+}
+
+fn valid_dispatch_identity(pr: &PullRequest, attempt: &str, dispatch: &StatusDispatch) -> bool {
+    if dispatch.id.starts_with("legacy-") {
+        if dispatch.id != legacy_dispatch_id(&dispatch.target_url, dispatch.at) {
+            return false;
+        }
+        let attempt_url = crate::forge::status_target_url(pr, attempt);
+        let unique = crate::forge::is_unique_status_target_url(pr, attempt, &dispatch.target_url);
+        if dispatch.target_url == attempt_url {
+            !matches!(
+                dispatch.receipt,
+                ReceiptState::None | ReceiptState::Attempted
+            )
+        } else {
+            unique
+        }
+    } else {
+        dispatch.target_url == crate::forge::status_target_url_for(pr, attempt, &dispatch.id)
+    }
+}
+
 fn valid_marker(marker: &Superseded) -> bool {
     !marker.base.is_empty()
         && !marker.head.is_empty()
@@ -661,10 +709,7 @@ fn validate_record(folder: &Path, record: &Record) -> Result<(), String> {
                 return Err("the saved marker belongs to another scope or attempt".to_owned());
             }
         }
-        let expected_url_prefix = format!(
-            "https://github.com/{}/pull/{}#kontor-review-attempt-{}",
-            record.repository, record.number, attempt.attempt
-        );
+        let pr = record.attempt_pr(attempt);
         let mut ids = BTreeSet::new();
         let mut urls = BTreeSet::new();
         for dispatch in &publication.statuses {
@@ -683,7 +728,7 @@ fn validate_record(folder: &Path, record: &Record) -> Result<(), String> {
                     "a saved status dispatch belongs to another commit or attempt".to_owned(),
                 );
             }
-            if !dispatch.target_url.starts_with(&expected_url_prefix) {
+            if !valid_dispatch_identity(&pr, &attempt.attempt, dispatch) {
                 return Err("a saved status dispatch has another attempt identity".to_owned());
             }
             if !ids.insert(dispatch.id.clone()) || !urls.insert(dispatch.target_url.clone()) {
@@ -723,6 +768,16 @@ fn validate_record(folder: &Path, record: &Record) -> Result<(), String> {
         {
             return Err("the pending terminal proof names another scope or attempt".to_owned());
         }
+        for dispatch in &final_proof.statuses {
+            if dispatch.head != attempt.head
+                || dispatch.attempt != attempt.attempt
+                || !valid_dispatch_identity(&pr, &attempt.attempt, dispatch)
+            {
+                return Err(
+                    "the pending terminal proof has inconsistent status dispatch".to_owned(),
+                );
+            }
+        }
         let _ = load_proof(folder, &final_proof.proof)?;
     }
     if let Some(terminal) = &record.last_terminal {
@@ -750,6 +805,14 @@ fn validate_record(folder: &Path, record: &Record) -> Result<(), String> {
         if !terminal.last.marker.starts_with(&prefix) || !terminal.last.marker.ends_with(" -->") {
             return Err("the terminal review proof names another scope or attempt".to_owned());
         }
+        for dispatch in &terminal.statuses {
+            if dispatch.head != terminal.head
+                || dispatch.attempt != terminal.attempt
+                || !valid_dispatch_identity(&pr, &terminal.attempt, dispatch)
+            {
+                return Err("the terminal review proof has inconsistent status dispatch".to_owned());
+            }
+        }
         let _ = load_proof(folder, &terminal.proof)?;
     }
     Ok(())
@@ -767,13 +830,27 @@ fn read_unlocked(folder: &Path, repository: &str, number: u64) -> Result<Option<
             ));
         }
     };
-    let record: Record = serde_json::from_str(&text)
+    let mut record: Record = serde_json::from_str(&text)
         .map_err(|error| format!("the review record {} is not valid: {error}", file.display()))?;
     if record.repository != repository || record.number != number {
         return Err(format!(
             "the review record {} belongs to another pull request",
             file.display()
         ));
+    }
+    if let (Some(attempt), Some(coverage)) = (&record.attempt, &mut record.coverage)
+        && attempt.evidence.as_deref() == Some(coverage.proof.as_str())
+    {
+        let proof = load_proof(folder, &coverage.proof)?;
+        coverage
+            .pending
+            .hydrate_from_proof(&proof)
+            .map_err(|error| {
+                format!(
+                    "the review record {} cannot be trusted: {error}",
+                    file.display()
+                )
+            })?;
     }
     validate_record(folder, &record).map_err(|error| {
         format!(
@@ -905,30 +982,31 @@ pub fn save_coverage(
             return Err("the review checkpoint belongs to other inputs or attempt".to_owned());
         }
         pending.check_integrity()?;
-        let proof = if let Some(coverage) = &record.coverage {
+        if let Some(coverage) = &record.coverage {
             let proof = load_proof(folder, &coverage.proof)?;
-            pending.matches_proof(&proof)?;
-            coverage.proof.clone()
-        } else {
-            if let Some(publication) = &mut record.publication
-                && publication.proof.is_empty()
-                && publication.last.is_some()
-            {
-                // A checker-only retry result had no coverage to bind. When
-                // this attempt finally retains coverage, that earlier result
-                // is no longer the current publication; its status history
-                // stays, and work prepares the new result from this proof.
-                publication.last = None;
-                publication.mark_set = false;
-                publication.final_result = false;
-                publication.post = PostReceipt::default();
-            }
-            let proof = ensure_proof(folder, pending)?;
-            if let Some(attempt) = &mut record.attempt {
-                attempt.evidence = Some(proof.clone());
-            }
-            proof
-        };
+            pending.compatible_with_proof(&proof)?;
+        } else if let Some(publication) = &mut record.publication
+            && publication.proof.is_empty()
+            && publication.last.is_some()
+        {
+            // A checker-only retry result had no coverage to bind. When this
+            // attempt finally retains coverage, that earlier result is no
+            // longer the current publication; its status history stays, and
+            // work prepares the new result from this proof.
+            publication.last = None;
+            publication.mark_set = false;
+            publication.final_result = false;
+            publication.post = PostReceipt::default();
+        }
+        // Every newly completed answer gets a fresh immutable proof before its
+        // launch is consumed. The previous proof files stay untouched.
+        let proof = ensure_proof(folder, pending)?;
+        if let Some(attempt) = &mut record.attempt {
+            attempt.evidence = Some(proof.clone());
+        }
+        if let Some(publication) = &mut record.publication {
+            publication.proof = proof.clone();
+        }
         record.coverage = Some(Coverage {
             proof,
             pending: pending.clone(),
@@ -991,18 +1069,50 @@ pub fn settle_dispatch(record: &mut Record, id: &str, receipt: ReceiptState, det
     }
 }
 
+/// Whether an accepted final status dispatch and complete valid coverage make
+/// this attempt ready to finalize without another status write.
+///
+/// # Errors
+/// Refuses malformed terminal evidence.
+pub fn terminal_ready(record: &Record) -> Result<bool, String> {
+    let Some(attempt) = &record.attempt else {
+        return Ok(false);
+    };
+    let Some(publication) = &record.publication else {
+        return Ok(false);
+    };
+    if !publication.final_result {
+        return Ok(false);
+    }
+    let Some(last) = &publication.last else {
+        return Ok(false);
+    };
+    let restored = crate::live::restored_from_last(last).1;
+    let accepted = publication.statuses.iter().any(|dispatch| {
+        dispatch.receipt == ReceiptState::Accepted
+            && dispatch.result == last.marker
+            && dispatch.head == attempt.head
+            && dispatch.state == last.state
+            && (dispatch.text == last.text || dispatch.text == restored)
+            && dispatch.attempt == attempt.attempt
+            && !dispatch.target_url.is_empty()
+    });
+    if !accepted {
+        return Ok(false);
+    }
+    crate::live::validate_terminal_result(record)?;
+    if last.post_expected && publication.post.state != ReceiptState::Accepted {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
 /// Record a completed result and its terminal proof together with retained
 /// coverage and consumed orders, before cleanup removes the coverage.
 ///
 /// # Errors
 /// Refuses a missing or inconsistent attempt, publication or coverage.
-pub fn finish_result(
-    folder: &Path,
-    record: &mut Record,
-    pr: &PullRequest,
-    policy: &str,
-    now: Timestamp,
-) -> Result<(), String> {
+pub fn finish_result(folder: &Path, record: &mut Record, now: Timestamp) -> Result<(), String> {
     let Some(attempt) = record.attempt.clone() else {
         return Err("the review record has no active attempt to finalize".to_owned());
     };
@@ -1021,9 +1131,12 @@ pub fn finish_result(
     if publication.proof != coverage.proof {
         return Err("the prepared result is not bound to its retained coverage".to_owned());
     }
-    // Validate the result marker and retained coverage before proof and order
-    // consumption are persisted.
-    crate::live::validate_terminal_result(record, pr, policy)?;
+    // Finalization and order consumption are derived together from a matching
+    // accepted final dispatch and complete validated coverage.
+    if !terminal_ready(record)? {
+        return Err("the terminal result has no matching accepted final dispatch".to_owned());
+    }
+    crate::live::validate_terminal_result(record)?;
     if !publication.pending_statuses().is_empty() {
         return Err("the terminal result still has an unsettled status write".to_owned());
     }
@@ -1210,24 +1323,43 @@ fn escaped(repository: &str) -> String {
     repository.replace('/', "__")
 }
 
-fn files_with_prefix(folder: &Path, dir: &str, prefix: &str, suffix: &str) -> Vec<PathBuf> {
+fn files_with_prefix(
+    folder: &Path,
+    dir: &str,
+    prefix: &str,
+    suffix: &str,
+) -> Result<Vec<PathBuf>, String> {
     let folder = folder.join(dir);
-    let Ok(entries) = fs::read_dir(&folder) else {
-        return Vec::new();
+    let entries = match fs::read_dir(&folder) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(format!(
+                "the legacy {dir} directory {} could not be read: {error}",
+                folder.display()
+            ));
+        }
     };
-    let mut files: Vec<PathBuf> = entries
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.is_file()
-                && path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with(prefix) && name.ends_with(suffix))
-        })
-        .collect();
+    let mut files = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            format!(
+                "the legacy {dir} directory {} could not be read: {error}",
+                folder.display()
+            )
+        })?;
+        let path = entry.path();
+        if path.is_file()
+            && path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(prefix) && name.ends_with(suffix))
+        {
+            files.push(path);
+        }
+    }
     files.sort();
-    files
+    Ok(files)
 }
 
 fn parse_json<T: serde::de::DeserializeOwned>(path: &Path, what: &str) -> Result<T, String> {
@@ -1311,7 +1443,7 @@ fn parse_legacy_publication(
     coverage: Option<&Coverage>,
 ) -> Result<Option<(Publication, Vec<String>)>, String> {
     let prefix = format!("publish-{}-{number}-", escaped(repository));
-    let files = files_with_prefix(folder, "publication", &prefix, ".json");
+    let files = files_with_prefix(folder, "publication", &prefix, ".json")?;
     if files.len() > 1 {
         return Err(format!(
             "several legacy publication records exist for {repository}#{number}"
@@ -1353,11 +1485,34 @@ fn parse_legacy_publication(
     }
     let mut statuses = Vec::new();
     if let Some(dispatch) = old.status_receipt.dispatch {
+        let pr = attempt.pr();
+        if dispatch.head != attempt.head || dispatch.attempt != attempt.attempt {
+            return Err(format!(
+                "the legacy publication record {} has a status dispatch for another commit or attempt",
+                file.display()
+            ));
+        }
+        let attempt_url = crate::forge::status_target_url(&pr, &attempt.attempt);
+        let unique =
+            crate::forge::is_unique_status_target_url(&pr, &attempt.attempt, &dispatch.target_url);
+        if dispatch.target_url != attempt_url && !unique {
+            return Err(format!(
+                "the legacy publication record {} has an invalid status dispatch URL",
+                file.display()
+            ));
+        }
+        if matches!(
+            old.status_receipt.state,
+            ReceiptState::None | ReceiptState::Attempted
+        ) && !unique
+        {
+            return Err(format!(
+                "the legacy publication record {} has an ambiguous pending status dispatch",
+                file.display()
+            ));
+        }
         statuses.push(StatusDispatch {
-            id: format!(
-                "legacy-{}",
-                pending::stable_hash(&format!("{}\u{1f}{}", dispatch.target_url, dispatch.at))
-            ),
+            id: legacy_dispatch_id(&dispatch.target_url, dispatch.at),
             result: old
                 .last
                 .as_ref()
@@ -1441,7 +1596,7 @@ fn parse_legacy_superseded(
 ) -> Result<Vec<Superseded>, String> {
     let prefix = format!("superseded-{}-{number}-", escaped(repository));
     let mut markers = Vec::new();
-    for file in files_with_prefix(folder, "review-superseded", &prefix, ".json") {
+    for file in files_with_prefix(folder, "review-superseded", &prefix, ".json")? {
         let old: LegacySuperseded = parse_json(&file, "supersession marker")?;
         if old.repository != repository || old.number != number || old.policy.is_empty() {
             return Err(format!(
@@ -1524,13 +1679,13 @@ fn import_legacy(
     };
 
     let pending_prefix = format!("pending-{}-{number}-", escaped(repository));
-    let pending_files = files_with_prefix(folder, "results", &pending_prefix, ".json");
+    let pending_files = files_with_prefix(folder, "results", &pending_prefix, ".json")?;
     let mut parsed_pending: Vec<(PathBuf, Pending)> = Vec::new();
     for file in pending_files {
         parsed_pending.push((file.clone(), parse_pending_file(&file)?));
     }
     let publication_prefix = format!("publish-{}-{number}-", escaped(repository));
-    let publication_files = files_with_prefix(folder, "publication", &publication_prefix, ".json");
+    let publication_files = files_with_prefix(folder, "publication", &publication_prefix, ".json")?;
     let superseded = parse_legacy_superseded(folder, repository, number)?;
     let (legacy_consumed, orders_seeded) = parse_legacy_orders(folder, repository, number)?;
 
@@ -1595,7 +1750,7 @@ fn import_legacy(
             })
         } else {
             let guard_prefix = format!("pending-{}-{number}-", escaped(repository));
-            for file in files_with_prefix(folder, "review-guards", &guard_prefix, ".json") {
+            for file in files_with_prefix(folder, "review-guards", &guard_prefix, ".json")? {
                 let guard: LegacyGuard = parse_json(&file, "checkpoint record")?;
                 if guard.repository == repository
                     && guard.number == number
@@ -1796,6 +1951,8 @@ pub fn load_or_import(
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     #[test]
@@ -1810,5 +1967,235 @@ mod tests {
         assert_eq!(created.revision, 2);
         stale.attempt = None;
         assert!(save(folder.path(), &mut stale).is_err());
+    }
+
+    fn legacy_pr() -> (PullRequest, Attempt) {
+        let pr = PullRequest {
+            repository: "owner/name".to_owned(),
+            number: 7,
+            title: "A change".to_owned(),
+            body: "Body".to_owned(),
+            base: "b".repeat(40),
+            head: "h".repeat(40),
+        };
+        let policy = "legacy-policy".to_owned();
+        let attempt = Attempt {
+            repository: pr.repository.clone(),
+            number: pr.number,
+            attempt: "legacy-attempt".to_owned(),
+            scope: pending::scope(&pr, &policy),
+            base: pr.base.clone(),
+            head: pr.head.clone(),
+            title: pr.title.clone(),
+            body: pr.body.clone(),
+            policy,
+            evidence: None,
+            admitted_orders: Vec::new(),
+            held: None,
+            at: Timestamp::now(),
+        };
+        (pr, attempt)
+    }
+
+    fn write_legacy_publication(
+        folder: &Path,
+        pr: &PullRequest,
+        attempt: &Attempt,
+        receipt: &str,
+        target_url: &str,
+    ) {
+        let dir = folder.join("publication");
+        fs::create_dir_all(&dir).unwrap();
+        let value = json!({
+            "repository": pr.repository,
+            "number": pr.number,
+            "base": attempt.base,
+            "head": attempt.head,
+            "title": attempt.title,
+            "body": attempt.body,
+            "policy": attempt.policy,
+            "attempt": attempt.attempt,
+            "mark_set": false,
+            "last": null,
+            "admitted_orders": [],
+            "post_receipt": {"state": "none", "detail": ""},
+            "status_receipt": {
+                "state": receipt,
+                "detail": "",
+                "dispatch": {
+                    "head": attempt.head,
+                    "state": "success",
+                    "text": "Passed",
+                    "attempt": attempt.attempt,
+                    "target_url": target_url,
+                    "at": Timestamp::now().to_string(),
+                }
+            }
+        });
+        let file = dir.join(format!(
+            "publish-{}-{}-legacy.json",
+            escaped(&pr.repository),
+            pr.number
+        ));
+        fs::write(file, serde_json::to_vec(&value).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn unreadable_legacy_directory_holds_before_a_unified_record_is_created() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path();
+        fs::write(folder.join("publication"), b"not a directory").unwrap();
+        let error = load_or_import(folder, "owner/name", 7, None).unwrap_err();
+        assert!(
+            error.contains("legacy publication directory") && error.contains("could not be read"),
+            "{error}"
+        );
+        assert!(load(folder, "owner/name", 7).unwrap().is_none());
+        assert!(!path(folder, "owner/name", 7).exists());
+    }
+
+    #[test]
+    fn saved_status_dispatch_requires_exact_current_or_imported_identity() {
+        let folder = tempfile::tempdir().unwrap();
+        let (pr, attempt) = legacy_pr();
+        let at: Timestamp = "2026-01-01T00:00:00Z".parse().unwrap();
+        let status = |id: &str, target_url: String, receipt: ReceiptState| StatusDispatch {
+            id: id.to_owned(),
+            result: "result".to_owned(),
+            head: pr.head.clone(),
+            state: "success".to_owned(),
+            text: "Passed".to_owned(),
+            attempt: attempt.attempt.clone(),
+            target_url,
+            at,
+            receipt,
+            detail: String::new(),
+        };
+        let with_status = |dispatch: StatusDispatch| {
+            let mut record = Record::new(&pr.repository, pr.number);
+            record.revision = 1;
+            record.attempt = Some(attempt.clone());
+            let mut publication = Publication::new(&attempt);
+            publication.statuses.push(dispatch);
+            record.publication = Some(publication);
+            record
+        };
+        let canonical = crate::forge::status_target_url_for(&pr, &attempt.attempt, "dispatch-1");
+        let current = with_status(status("dispatch-1", canonical, ReceiptState::Attempted));
+        validate_record(folder.path(), &current).unwrap();
+
+        let mut wrong_url = current.clone();
+        wrong_url.publication.as_mut().unwrap().statuses[0].target_url =
+            crate::forge::status_target_url_for(&pr, &attempt.attempt, "dispatch-2");
+        assert!(
+            validate_record(folder.path(), &wrong_url)
+                .unwrap_err()
+                .contains("another attempt identity")
+        );
+        let mut wrong_id = current;
+        wrong_id.publication.as_mut().unwrap().statuses[0].id = "dispatch-2".to_owned();
+        assert!(
+            validate_record(folder.path(), &wrong_id)
+                .unwrap_err()
+                .contains("another attempt identity")
+        );
+
+        let attempt_url = crate::forge::status_target_url(&pr, &attempt.attempt);
+        let legacy_id = legacy_dispatch_id(&attempt_url, at);
+        let imported = with_status(status(
+            &legacy_id,
+            attempt_url.clone(),
+            ReceiptState::Accepted,
+        ));
+        validate_record(folder.path(), &imported).unwrap();
+
+        let mut wrong_legacy_id = imported.clone();
+        wrong_legacy_id.publication.as_mut().unwrap().statuses[0].id = "legacy-wrong".to_owned();
+        assert!(
+            validate_record(folder.path(), &wrong_legacy_id)
+                .unwrap_err()
+                .contains("another attempt identity")
+        );
+        let pending_attempt_wide = with_status(status(
+            &legacy_id,
+            attempt_url.clone(),
+            ReceiptState::Attempted,
+        ));
+        assert!(
+            validate_record(folder.path(), &pending_attempt_wide)
+                .unwrap_err()
+                .contains("another attempt identity")
+        );
+
+        let unique = crate::forge::status_target_url_for(&pr, &attempt.attempt, "dispatch-1");
+        let unique_id = legacy_dispatch_id(&unique, at);
+        let imported_pending =
+            with_status(status(&unique_id, unique.clone(), ReceiptState::Attempted));
+        validate_record(folder.path(), &imported_pending).unwrap();
+
+        let bogus = format!("{attempt_url}-other");
+        let bogus_id = legacy_dispatch_id(&bogus, at);
+        let bogus_legacy = with_status(status(&bogus_id, bogus, ReceiptState::Accepted));
+        assert!(
+            validate_record(folder.path(), &bogus_legacy)
+                .unwrap_err()
+                .contains("another attempt identity")
+        );
+    }
+
+    #[test]
+    fn ambiguous_legacy_attempt_wide_pending_status_is_held_until_proved() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path();
+        let (pr, attempt) = legacy_pr();
+        let owners = folder.join("owners");
+        fs::create_dir_all(&owners).unwrap();
+        fs::write(
+            owners.join(format!(
+                "owner-{}-{}.json",
+                escaped(&pr.repository),
+                pr.number
+            )),
+            serde_json::to_vec(&json!({
+                "repository": pr.repository,
+                "number": pr.number,
+                "attempt": attempt.attempt,
+                "scope": attempt.scope,
+                "base": attempt.base,
+                "head": attempt.head,
+                "title": attempt.title,
+                "body": attempt.body,
+                "policy": attempt.policy,
+                "at": attempt.at.to_string(),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let attempt_wide = crate::forge::status_target_url(&pr, &attempt.attempt);
+        for receipt in ["attempted", "none"] {
+            write_legacy_publication(folder, &pr, &attempt, receipt, &attempt_wide);
+            let error = load_or_import(
+                folder,
+                &pr.repository,
+                pr.number,
+                Some((&pr, &attempt.policy)),
+            )
+            .unwrap_err();
+            assert!(
+                error.contains("ambiguous pending status dispatch"),
+                "{receipt}: {error}"
+            );
+            assert!(load(folder, &pr.repository, pr.number).unwrap().is_none());
+            assert!(!path(folder, &pr.repository, pr.number).exists());
+        }
+
+        let unique = crate::forge::status_target_url_for(&pr, &attempt.attempt, "dispatch-1");
+        write_legacy_publication(folder, &pr, &attempt, "attempted", &unique);
+        let parsed = parse_legacy_publication(folder, &pr.repository, pr.number, &attempt, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(parsed.0.statuses.len(), 1);
+        assert_eq!(parsed.0.statuses[0].receipt, ReceiptState::Attempted);
+        assert_eq!(parsed.0.statuses[0].target_url, unique);
     }
 }

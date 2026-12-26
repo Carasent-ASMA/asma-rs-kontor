@@ -158,6 +158,16 @@ pub struct LaunchEnd {
     pub reason: String,
 }
 
+/// One desk message recorded for a launch so recovered answers can be
+/// correlated with the actual first turn or a recorded correction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Message {
+    /// Caller-supplied message id echoed on the timeline user message.
+    pub message_id: String,
+    /// Exact text sent as the desk turn.
+    pub text: String,
+}
+
 /// Merged state of one launch from the journal.
 #[derive(Debug, Clone)]
 pub struct State {
@@ -167,6 +177,8 @@ pub struct State {
     pub agent: Option<String>,
     /// Terminal outcome, when known.
     pub end: Option<LaunchEnd>,
+    /// Desk correction turns sent after the initial prompt.
+    pub messages: Vec<Message>,
 }
 
 impl State {
@@ -427,6 +439,27 @@ pub fn ack(folder: &Path, id: &str, agent: &str, room: &str, at: Timestamp) -> R
     )
 }
 
+/// Persist a desk correction message before sending it, so a later recovery
+/// can recognise an answer to that exact turn.
+pub fn record_message(
+    folder: &Path,
+    id: &str,
+    message_id: &str,
+    text: &str,
+    at: Timestamp,
+) -> Result<(), String> {
+    append(
+        folder,
+        &json!({
+            "event": "launch_message",
+            "id": id,
+            "message_id": message_id,
+            "text": text.trim(),
+            "at": at,
+        }),
+    )
+}
+
 /// Record a launch's terminal outcome.
 pub fn end(
     folder: &Path,
@@ -526,6 +559,7 @@ pub fn parse(log: &str) -> Vec<State> {
                     launch,
                     agent: None,
                     end: None,
+                    messages: Vec::new(),
                 });
             }
             Some("launch_ack") => {
@@ -540,6 +574,30 @@ pub fn parse(log: &str) -> Vec<State> {
                 }
                 if let Some(room) = value["room"].as_str().filter(|room| !room.is_empty()) {
                     states[index].launch.room = room.to_owned();
+                }
+            }
+            Some("launch_message") => {
+                let Some(id) = value["id"].as_str() else {
+                    continue;
+                };
+                let Some(index) = by_id.get(id).copied() else {
+                    continue;
+                };
+                let (Some(message_id), Some(text)) = (
+                    value["message_id"].as_str().filter(|id| !id.is_empty()),
+                    value["text"].as_str(),
+                ) else {
+                    continue;
+                };
+                if !states[index]
+                    .messages
+                    .iter()
+                    .any(|message| message.message_id == message_id)
+                {
+                    states[index].messages.push(Message {
+                        message_id: message_id.to_owned(),
+                        text: text.to_owned(),
+                    });
                 }
             }
             Some("launch_end") => {
@@ -806,6 +864,7 @@ mod tests {
     fn launch_state(id: &str, scope: &str, attempt: &str, role: Role, unresolved: bool) -> State {
         let checker = role.checker;
         State {
+            messages: Vec::new(),
             launch: Launch {
                 id: id.to_owned(),
                 request: format!("req-{id}"),

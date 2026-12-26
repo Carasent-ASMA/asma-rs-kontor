@@ -12,8 +12,8 @@ use kontor_runtime_paseo::client::{
 use kontor_runtime_paseo::wire::{
     PaseoAgent, PaseoAgentCreateAnswer, PaseoAgentCreated, PaseoAgentPage, PaseoAgentStatus,
     PaseoCreationSubscription, PaseoDirection, PaseoMessageAccepted, PaseoProjection,
-    PaseoTimelineCursor, PaseoTimelinePage, PaseoWorkspace, PaseoWorkspaceCreated,
-    PaseoWorkspacePage, covers_window, expand_to_sequences,
+    PaseoTimelineCursor, PaseoTimelineEntry, PaseoTimelineItem, PaseoTimelinePage, PaseoWorkspace,
+    PaseoWorkspaceCreated, PaseoWorkspacePage, covers_window, expand_to_sequences,
 };
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
@@ -103,7 +103,7 @@ pub struct Desk<'a> {
 }
 
 /// The session a report came from, as Paseo reports it.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Seat {
     /// The native session id.
     pub agent: String,
@@ -131,6 +131,130 @@ fn id() -> String {
 
 fn normalize_prompt(prompt: &str) -> &str {
     prompt.trim()
+}
+
+/// The user turns that belong to this desk launch: its original first prompt
+/// and each correction message actually recorded before being sent.
+#[derive(Debug, Clone, Default)]
+struct DeskTurns {
+    initial_id: Option<String>,
+    initial_text: String,
+    messages: Vec<launch::Message>,
+    journal: Option<(PathBuf, String)>,
+}
+
+impl DeskTurns {
+    fn tracked(folder: &Path, launch: &Launch, messages: &[launch::Message], prompt: &str) -> Self {
+        Self {
+            initial_id: Some(launch.request.clone()),
+            initial_text: normalize_prompt(prompt).to_owned(),
+            messages: messages.to_vec(),
+            journal: Some((folder.to_path_buf(), launch.id.clone())),
+        }
+    }
+
+    fn untracked(prompt: &str) -> Self {
+        Self {
+            initial_id: None,
+            initial_text: normalize_prompt(prompt).to_owned(),
+            messages: Vec::new(),
+            journal: None,
+        }
+    }
+
+    fn record(&mut self, message_id: &str, body: &str) -> Result<(), String> {
+        if let Some((folder, launch_id)) = &self.journal {
+            launch::record_message(folder, launch_id, message_id, body, Timestamp::now())?;
+        }
+        if !self
+            .messages
+            .iter()
+            .any(|message| message.message_id == message_id)
+        {
+            self.messages.push(launch::Message {
+                message_id: message_id.to_owned(),
+                text: body.trim().to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    fn allows(&self, item: &PaseoTimelineItem) -> bool {
+        let Some(text) = item.text.as_deref().map(str::trim) else {
+            return false;
+        };
+        let Some(initial_id) = self.initial_id.as_deref() else {
+            // An untracked one-off desk session has no launch/journal/client
+            // ids; correlate its turns by the exact prompt or recorded desk
+            // correction text instead.
+            return text == self.initial_text
+                || self.messages.iter().any(|message| text == message.text);
+        };
+        let initial =
+            item.client_message_id.as_deref() == Some(initial_id) && text == self.initial_text;
+        initial
+            || self.messages.iter().any(|message| {
+                item.client_message_id.as_deref() == Some(message.message_id.as_str())
+                    && text == message.text
+            })
+    }
+}
+
+/// The trailing assistant text in one user-turn segment, newer than `seen`.
+fn segment_words(entries: &[PaseoTimelineEntry], seen: u64) -> Option<(String, u64)> {
+    let mut parts: Vec<&str> = Vec::new();
+    let mut last = seen;
+    for entry in entries.iter().rev().filter(|e| e.seq_end > seen) {
+        match entry.item.item_type.as_str() {
+            "assistant_message" => {
+                parts.push(entry.item.text.as_deref().unwrap_or(""));
+                last = last.max(entry.seq_end);
+            }
+            "user_message" | "tool_call" => break,
+            _ => {}
+        }
+    }
+    parts.reverse();
+    let text = parts.concat();
+    (!text.trim().is_empty()).then_some((text, last))
+}
+
+/// Report text after the latest user turn this desk actually owns. Assistant
+/// text after a later unrelated user turn is never selected.
+fn report_words(page: &PaseoTimelinePage, turns: &DeskTurns, seen: u64) -> Option<(String, u64)> {
+    let starts: Vec<usize> = page
+        .entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| entry.item.item_type == "user_message")
+        .map(|(index, _)| index)
+        .collect();
+    let mut found = None;
+    for (position, &start) in starts.iter().enumerate() {
+        let end = starts
+            .get(position + 1)
+            .copied()
+            .unwrap_or(page.entries.len());
+        if !turns.allows(&page.entries[start].item) {
+            continue;
+        }
+        if let Some(words) = segment_words(&page.entries[start + 1..end], seen) {
+            found = Some(words);
+        }
+    }
+    found
+}
+
+/// A complete timeline read proved the first turn can never be usable for this
+/// launch, rather than merely failing to read it right now.
+fn permanently_unusable_turn(reason: &str) -> bool {
+    matches!(
+        reason,
+        "the session has no first turn yet"
+            | "the first turn does not carry this launch's prompt"
+            | "another user turn precedes this launch's first turn"
+            | "this launch's first turn is ambiguous"
+    )
 }
 
 /// Bind a recovered launch to the exact normalized prompt of this
@@ -701,8 +825,10 @@ impl<'a> Desk<'a> {
         let result = match checked {
             Ok(_) => match self.first_turn_proved(&agent, None, prompt).await {
                 Ok(epoch) => {
+                    let mut turns = DeskTurns::untracked(prompt);
                     self.converse(
                         &agent, model, &limits, prompt, read, &self.room, &epoch, started,
+                        &mut turns,
                     )
                     .await
                 }
@@ -1405,9 +1531,10 @@ impl<'a> Desk<'a> {
             Some(launch),
         )?;
         if parsed.is_archived() {
-            // An archived exact native can still carry the earned terminal
-            // answer. Prove it belongs to this launch before letting resume
-            // read it; without a first turn it is only retired.
+            // An archived exact native is terminal, but its earned report may
+            // only be temporarily unreadable. Keep the launch recoverable on
+            // any incomplete timeline read; retire it only after a complete
+            // read proves there is no usable report.
             if let Err(reason) =
                 self.verify_launch_answer(&snapshot, launch, &limits, true, &launch.id)
             {
@@ -1420,7 +1547,12 @@ impl<'a> Desk<'a> {
                 .await
             {
                 Ok(_epoch) => Ok(Reconcile::Agent(launch.id.clone())),
-                Err(_) => Ok(Reconcile::Retired("the session was archived".to_owned())),
+                Err(reason) if permanently_unusable_turn(&reason) => Ok(Reconcile::Retired(
+                    format!("the archived session has no usable first turn: {reason}"),
+                )),
+                Err(reason) => Ok(Reconcile::Pending(format!(
+                    "the archived report could not be read yet: {reason}"
+                ))),
             };
         }
         if let Err(reason) = self.verify_launch_agent(&snapshot, launch, &limits, true, &launch.id)
@@ -1432,7 +1564,10 @@ impl<'a> Desk<'a> {
             .await
         {
             Ok(_epoch) => Ok(Reconcile::Agent(launch.id.clone())),
-            Err(_) if matches!(parsed.status, PaseoAgentStatus::Closed) => {
+            Err(reason)
+                if matches!(parsed.status, PaseoAgentStatus::Closed)
+                    && permanently_unusable_turn(&reason) =>
+            {
                 Ok(Reconcile::Retired("the session was closed".to_owned()))
             }
             Err(reason) => Ok(Reconcile::Pending(reason)),
@@ -1593,9 +1728,12 @@ impl<'a> Desk<'a> {
         started: Instant,
         room: &Path,
         epoch: &String,
+        turns: &mut DeskTurns,
     ) -> Result<(T, Seat), (String, bool)> {
         let result = self
-            .converse(agent, model, limits, prompt, read, room, epoch, started)
+            .converse(
+                agent, model, limits, prompt, read, room, epoch, started, turns,
+            )
             .await;
         match result {
             Ok((report, corrected)) => Ok((
@@ -1669,6 +1807,7 @@ impl<'a> Desk<'a> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn earned_report<T>(
         &self,
         launch: &Launch,
@@ -1677,6 +1816,7 @@ impl<'a> Desk<'a> {
         read: impl Fn(&str) -> Result<T, String>,
         agent: &str,
         started: Instant,
+        turns: &DeskTurns,
     ) -> Result<Option<(T, Seat)>, String> {
         let snapshot = self.fetch_agent_snapshot(agent).await?;
         let Ok(owner) = self.verify_launch_metadata(&snapshot, launch, agent) else {
@@ -1718,7 +1858,7 @@ impl<'a> Desk<'a> {
             )
             .await?;
         self.verify_report_page(&page, agent, Some(&epoch))?;
-        let Some((text, _)) = last_words(&page, 0) else {
+        let Some((text, _)) = report_words(&page, turns, 0) else {
             return Ok(None);
         };
         let Ok(report) = read(&text) else {
@@ -1745,6 +1885,7 @@ impl<'a> Desk<'a> {
         read: impl Fn(&str) -> Result<T, String> + Copy,
         agent: &str,
         started: Instant,
+        turns: &mut DeskTurns,
     ) -> Result<(T, Seat), (String, bool)> {
         let prompt = launch_prompt(launch, prompt).map_err(|reason| (reason, false))?;
         let (_, limits) = self
@@ -1770,7 +1911,7 @@ impl<'a> Desk<'a> {
             && owner.is_archived()
         {
             return match self
-                .earned_report(launch, &limits, &prompt, read, agent, started)
+                .earned_report(launch, &limits, &prompt, read, agent, started, turns)
                 .await
             {
                 Ok(Some(found)) => Ok(found),
@@ -1801,6 +1942,7 @@ impl<'a> Desk<'a> {
             started,
             room,
             &epoch,
+            turns,
         )
         .await
     }
@@ -1898,12 +2040,22 @@ impl<'a> Desk<'a> {
                 )))));
             }
         };
+        let mut turns = DeskTurns::tracked(&meter.folder, &state.launch, &state.messages, &prompt);
         let result = if let Some(agent) = state.agent.clone() {
             if state.launch.room.is_empty() {
                 state.launch.room = current_room;
             }
-            self.recover_agent(&state.launch, title, labels, &prompt, read, &agent, started)
-                .await
+            self.recover_agent(
+                &state.launch,
+                title,
+                labels,
+                &prompt,
+                read,
+                &agent,
+                started,
+                &mut turns,
+            )
+            .await
         } else {
             match self.reconcile_launch(&state.launch, &prompt).await {
                 Ok(Reconcile::Agent(agent)) => {
@@ -1925,8 +2077,17 @@ impl<'a> Desk<'a> {
                     if stop.is_some_and(|stop| stop()) {
                         return Ok(Some(Err(AskError::Stop)));
                     }
-                    self.recover_agent(&state.launch, title, labels, &prompt, read, &agent, started)
-                        .await
+                    self.recover_agent(
+                        &state.launch,
+                        title,
+                        labels,
+                        &prompt,
+                        read,
+                        &agent,
+                        started,
+                        &mut turns,
+                    )
+                    .await
                 }
                 Ok(Reconcile::NotCreated(reason)) => {
                     if let Err(end) = launch::end(
@@ -2040,6 +2201,7 @@ impl<'a> Desk<'a> {
             }
             launch::ReserveOutcome::Stop => return Err(AskError::Stop),
         };
+        let mut turns = DeskTurns::tracked(&meter.folder, &launch, &[], &prompt);
         let (request, limits) = match self.create_request(
             model,
             title,
@@ -2104,7 +2266,7 @@ impl<'a> Desk<'a> {
                     // earned valid report before releasing the role. No new
                     // message is dispatched while stopping.
                     match self
-                        .earned_report(&launch, &limits, &prompt, read, &agent, started)
+                        .earned_report(&launch, &limits, &prompt, read, &agent, started, &turns)
                         .await
                     {
                         Ok(Some((report, seat))) => {
@@ -2140,7 +2302,7 @@ impl<'a> Desk<'a> {
                         // produced its answer. Read the final timeline once
                         // more before making this launch unrecoverable.
                         match self
-                            .earned_report(&launch, &limits, &prompt, read, &agent, started)
+                            .earned_report(&launch, &limits, &prompt, read, &agent, started, &turns)
                             .await
                         {
                             Ok(Some((report, seat))) => {
@@ -2199,6 +2361,7 @@ impl<'a> Desk<'a> {
                 match self
                     .converse_agent(
                         &agent, model, &limits, &prompt, read, started, &self.room, &epoch,
+                        &mut turns,
                     )
                     .await
                 {
@@ -2296,6 +2459,7 @@ impl<'a> Desk<'a> {
         room: &Path,
         epoch: &String,
         started: Instant,
+        turns: &mut DeskTurns,
     ) -> Result<(T, bool), String> {
         const MOST_CUTS: usize = 5;
         let deadline = started + self.timeout;
@@ -2304,7 +2468,7 @@ impl<'a> Desk<'a> {
         let mut cuts = 0;
         loop {
             let text = self
-                .answer(agent, model, limits, &mut seen, started, room, epoch)
+                .answer(agent, model, limits, &mut seen, started, room, epoch, turns)
                 .await?;
             let problem = match text.as_deref().map_or_else(
                 || Err("the session stopped before it answered".to_owned()),
@@ -2344,10 +2508,12 @@ impl<'a> Desk<'a> {
                 )
             };
             let left = deadline.saturating_duration_since(Instant::now());
+            let message_id = id();
+            turns.record(&message_id, &body)?;
             let accepted: PaseoMessageAccepted = match tokio::time::timeout(
                 left,
                 self.call(
-                    PaseoRpc::send_message(id(), agent, &id(), &body),
+                    PaseoRpc::send_message(id(), agent, &message_id, &body),
                     "PaseoMessageAccepted",
                 ),
             )
@@ -2375,6 +2541,7 @@ impl<'a> Desk<'a> {
         started: Instant,
         room: &Path,
         epoch: &String,
+        turns: &DeskTurns,
     ) -> Result<Option<String>, String> {
         let mut resting_since = None;
         while started.elapsed() < self.timeout {
@@ -2410,7 +2577,7 @@ impl<'a> Desk<'a> {
                 )
                 .await?;
             self.verify_report_page(&page, agent, Some(epoch))?;
-            if let Some((text, last)) = last_words(&page, *seen) {
+            if let Some((text, last)) = report_words(&page, turns, *seen) {
                 *seen = last;
                 return Ok(Some(text));
             }
@@ -2579,23 +2746,9 @@ fn refuses(text: &str) -> bool {
     from.to_lowercase().contains("limit")
 }
 
-/// The assistant text at the end of the page, if it is newer than `seen`.
+#[cfg(test)]
 fn last_words(page: &PaseoTimelinePage, seen: u64) -> Option<(String, u64)> {
-    let mut parts: Vec<&str> = Vec::new();
-    let mut last = seen;
-    for entry in page.entries.iter().rev().filter(|e| e.seq_end > seen) {
-        match entry.item.item_type.as_str() {
-            "assistant_message" => {
-                parts.push(entry.item.text.as_deref().unwrap_or(""));
-                last = last.max(entry.seq_end);
-            }
-            "user_message" | "tool_call" => break,
-            _ => {}
-        }
-    }
-    parts.reverse();
-    let text = parts.concat();
-    (!text.trim().is_empty()).then_some((text, last))
+    segment_words(&page.entries, seen)
 }
 
 #[cfg(test)]
@@ -2641,6 +2794,81 @@ mod tests {
                 0
             ),
             None
+        );
+    }
+
+    #[test]
+    fn report_words_only_follows_desk_initial_or_recorded_correction_turns() {
+        let turns = DeskTurns {
+            initial_id: Some("req-1".to_owned()),
+            initial_text: "go".to_owned(),
+            messages: vec![launch::Message {
+                message_id: "msg-1".to_owned(),
+                text: "fix it".to_owned(),
+            }],
+            journal: None,
+        };
+        let page: PaseoTimelinePage = serde_json::from_value(timeline_page(
+            "a",
+            "tail",
+            "projected",
+            "e",
+            vec![
+                timeline_entry(1, "user_message", "go", Some("req-1")),
+                timeline_entry(2, "assistant_message", "first", None),
+                timeline_entry(3, "user_message", "fix it", Some("msg-1")),
+                timeline_entry(4, "assistant_message", "second", None),
+                timeline_entry(5, "user_message", "chat", Some("other")),
+                timeline_entry(6, "assistant_message", "unrelated", None),
+            ],
+            Some(1),
+            Some(6),
+            false,
+            false,
+        ))
+        .unwrap();
+        assert_eq!(
+            report_words(&page, &turns, 0),
+            Some(("second".to_owned(), 4))
+        );
+        assert_eq!(report_words(&page, &turns, 4), None);
+
+        let wrong: PaseoTimelinePage = serde_json::from_value(timeline_page(
+            "a",
+            "tail",
+            "projected",
+            "e",
+            vec![
+                timeline_entry(1, "user_message", "go", Some("req-1")),
+                timeline_entry(2, "assistant_message", "first", None),
+                timeline_entry(3, "user_message", "fix it", Some("other")),
+                timeline_entry(4, "assistant_message", "unrelated", None),
+            ],
+            Some(1),
+            Some(4),
+            false,
+            false,
+        ))
+        .unwrap();
+        assert_eq!(
+            report_words(&wrong, &turns, 0),
+            Some(("first".to_owned(), 2))
+        );
+        assert_eq!(
+            report_words(&wrong, &turns, 2),
+            None,
+            "an answer after an unrelated user turn is never selected"
+        );
+
+        let untracked = DeskTurns::untracked("go");
+        assert_eq!(
+            report_words(&wrong, &untracked, 0),
+            Some(("first".to_owned(), 2))
+        );
+        assert_eq!(
+            report_words(&wrong, &untracked, 2),
+            None,
+            "an untracked session also ignores unrelated later turns"
         );
     }
 

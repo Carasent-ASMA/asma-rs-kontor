@@ -354,6 +354,16 @@ pub(crate) fn status_target_url_for(pr: &PullRequest, attempt: &str, dispatch_id
     )
 }
 
+/// Whether a target URL carries one exact dispatch identity rather than only
+/// an attempt-wide anchor shared by every status write in that attempt.
+pub(crate) fn is_unique_status_target_url(pr: &PullRequest, attempt: &str, url: &str) -> bool {
+    let prefix = format!(
+        "https://github.com/{}/pull/{}#kontor-review-attempt-{attempt}-dispatch-",
+        pr.repository, pr.number
+    );
+    url.strip_prefix(&prefix).is_some_and(|id| !id.is_empty())
+}
+
 fn split(repository: &str) -> Result<(&str, &str), String> {
     repository
         .split_once('/')

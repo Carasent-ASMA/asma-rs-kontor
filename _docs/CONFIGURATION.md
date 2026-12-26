@@ -1141,9 +1141,13 @@ desk names its settings and what is wrong with them in the daemon log.
 `project` that shows the rooms, the desk's `folder`, the `repositories`,
 `sessions_per_day`, `at_once`, and `replaces`: the scheduled job of an older
 desk, or an empty text when there is none. The desk does nothing while that job
-is loaded. A file named `STOP` in `folder` stops new reviews. The overview in
-Paseo reads `<data home>/kontor/review-desk`, so use that as `folder`. After
-going back to an older desk, remove `state.json` there.
+is loaded. A file named `STOP` in `folder` stops new reviews. Only one live desk
+worker may work a `folder` at a time: the standalone `Live` command and
+`kontord` both hold `<folder>/live.lock` for the lifetime of the worker, so a
+second worker logs why it is not at work and performs no round until the lock
+is released by stop or restart. The overview in Paseo reads `<data
+home>/kontor/review-desk`, so use that as `folder`. After going back to an
+older desk, remove `state.json` there.
 
 The mark on a commit is `success` for Passed, `failure` for ChangesNeeded,
 `error` for NotReviewed, and `pending` for a review in progress or a result that
@@ -1167,25 +1171,36 @@ consultations in one authoritative, versioned and atomically updated record per
 pull request under `<folder>/records/record-<repository>-<number>.json`, keyed
 by repository, pull request, base, head, pull request text and review settings.
 An immutable content-addressed proof under `<folder>/evidence` retains the
-checker report and exact required consultation set outside the mutable
-checkpoint, so editing a checkpoint cannot drop a required consultation or
-question. Unreadable, invalid, missing or inconsistent evidence is held with no
-replay and is never treated as absent or overwritten. Each completed
-consultation carries a receipt binding its report and session to that exact
-role and questions, and resume validation requires unique native session IDs
-and an independent configured model company. A changed input or policy keeps
+checker report, exact required consultation set and every completed specialist
+answer with its seat and receipt outside the mutable checkpoint, so editing or
+losing aligned active entries cannot drop a required consultation, question or
+confirmed answer. Each completed answer is written to a fresh proof before its
+launch is consumed; a changed or unproved active answer is held with no replay
+and is never treated as absent or overwritten. Unreadable, invalid, missing or
+inconsistent evidence is held with no replay. Each completed consultation
+carries a receipt binding its report and session to that exact role and
+questions, and resume validation requires unique native session IDs and an
+independent configured model company. A changed input or policy keeps
 the previous record and checkpoint under `<folder>/review-history` before a
 successor attempt starts. Unambiguous split checkpoint, guard, ownership,
 publication and order files from older desk versions are imported
 conservatively into that record without deleting or overwriting the legacy
-files; ambiguous or incomplete legacy evidence holds the pull request.
+files; ambiguous or incomplete legacy evidence holds the pull request. An
+unreadable legacy directory holds before any unified record is created rather
+than acting as an empty list, and a legacy attempt-wide status anchor without a
+unique dispatch identity is held until individually proved.
 After a quota pause, a failed seat, an uncertain launch, or a restart, a later
 attempt reconciles the durable launch identity in `<folder>/launches.jsonl`
 before trying again, recovers any report the original session produced, and
 runs only the missing consultations. An unavailable creation journal still
 reconciles an exact reserved native session with matching terminal proof,
 including a recoverable answer from an archived session; unknowns hold only
-that pull request while unrelated pull requests continue. A valid unfinished
+that pull request while unrelated pull requests continue. Report retrieval is
+correlated with the launch's original first user turn or a desk correction
+recorded in the launch journal before sending; an answer after a later
+unrelated user turn is never accepted. A transiently unreadable archived
+timeline keeps the launch recoverable, and only a complete read proving there
+is no usable report retires it. A valid unfinished
 checkpoint is admitted even when no paired checker is currently usable: the
 saved checker report is validated against the configured settings, and only
 currently available independent specialist routes are launched for missing
@@ -1196,8 +1211,14 @@ confirmed blocker. Once a report is durably checkpointed its launch is consumed,
 so a later explicit `/desk review` starts fresh sessions instead of replaying
 old answers. It does not repeat completed ones, drop their confirmed blockers
 or turn incomplete coverage green, and it never reuses evidence after those
-inputs change. Terminal proof, retained coverage and consumed orders are
-persisted together in one atomic record revision before cleanup; a restart
+inputs change. Admitted explicit orders remain durable through incomplete
+coverage, quota pauses and retryable failures and are consumed only with the
+attempt's terminal proof, not when a partial or retryable result is published.
+Finalization is derived once from a matching accepted final status dispatch and
+complete validated coverage, before any retry, retirement or successor order;
+a restart settles an exact dispatch by readback and finishes without writing a
+second restore status. Terminal proof, retained coverage and consumed orders
+are persisted together in one atomic record revision before cleanup; a restart
 finishes cleanup from that proof without repeating sessions or orders.
 
 Every native Paseo launch is charged atomically before it can spend, across
@@ -1230,9 +1251,13 @@ subject to readback.
 Publication is bound to the exact review inputs, attempt and admitted explicit
 orders. Effective review policy is reread before posting, marking or restoring;
 a verified supersession marker admits the current policy scope even when an
-older terminal mark would otherwise suppress it. A changed title, body, base
-or head is rechecked immediately before posting, marking and restoring a lost
-mark, aborting the stale result instead of marking the current commit. Posts
+older terminal mark would otherwise suppress it. Admission compares a
+finalized terminal proof with the full current scope (base, head, title, body
+and policy), so a changed scope with the same head is reviewed and the overview
+identifies the old green as stale (`re-review`) instead of `done`. A changed
+title, body, base or head is rechecked immediately before posting, marking and
+restoring a lost mark, aborting the stale result instead of marking the current
+commit. Posts
 and marks have separate receipts in the durable record, and admitted
 `/desk review` orders are recorded by GitHub id there, independent of status
 timestamps. Every GitHub status write has its own durable intent and exact

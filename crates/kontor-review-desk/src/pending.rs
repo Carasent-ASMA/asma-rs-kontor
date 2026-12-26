@@ -229,25 +229,24 @@ impl Pending {
         Ok(())
     }
 
-    /// The immutable baseline retained outside the mutable checkpoint.
+    /// The immutable baseline retained outside the mutable checkpoint:
+    /// the checker evidence, required consultations and questions, and every
+    /// specialist answer already completed with its seat and receipt. Missing
+    /// consultations retain only their requirement, not their transient reason.
     #[must_use]
     pub(crate) fn frozen(&self) -> Self {
         let mut copy = self.clone();
-        for consultation in &mut copy.consultations {
-            consultation.report = Err("frozen review requirement".to_owned());
+        for (index, consultation) in copy.consultations.iter_mut().enumerate() {
+            if consultation.report.is_err() {
+                consultation.report = Err("frozen review requirement".to_owned());
+                copy.seats[index] = None;
+                copy.receipts[index] = None;
+            }
         }
-        copy.seats = vec![None; copy.consultations.len()];
-        copy.receipts = vec![None; copy.consultations.len()];
         copy
     }
 
-    /// Whether this checkpoint still contains the exact checker evidence and
-    /// required consultation set of the retained proof. Extra or removed
-    /// questions and consultations are refused.
-    ///
-    /// # Errors
-    /// Names the changed part.
-    pub(crate) fn matches_proof(&self, proof: &Self) -> Result<(), String> {
+    fn check_requirements(&self, proof: &Self) -> Result<(), String> {
         if self.repository != proof.repository
             || self.number != proof.number
             || self.base != proof.base
@@ -277,6 +276,165 @@ impl Pending {
                 return Err(
                     "saved coverage changed the required specialist or its questions".to_owned(),
                 );
+            }
+        }
+        Ok(())
+    }
+
+    fn completed_matches(
+        saved: &Consultation,
+        saved_seat: &Option<Seat>,
+        saved_receipt: &Option<String>,
+        required: &Consultation,
+        required_seat: &Option<Seat>,
+        required_receipt: &Option<String>,
+    ) -> bool {
+        match (&saved.report, saved_seat, saved_receipt) {
+            (Ok(report), Some(seat), Some(receipt)) => {
+                required.report.as_ref().ok() == Some(report)
+                    && required_seat.as_ref() == Some(seat)
+                    && required_receipt.as_ref() == Some(receipt)
+                    && saved.specialist == required.specialist
+                    && saved.questions == required.questions
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether a newer checkpoint is an extension of this immutable proof:
+    /// every requirement is unchanged and every answer already retained is
+    /// still present, exact and bound to its own seat and receipt. Newly
+    /// completed answers are allowed; they become part of the next proof.
+    ///
+    /// # Errors
+    /// Names the changed or missing part.
+    pub(crate) fn compatible_with_proof(&self, proof: &Self) -> Result<(), String> {
+        self.check_requirements(proof)?;
+        for (index, required) in proof.consultations.iter().enumerate() {
+            if required.report.is_ok()
+                && !Self::completed_matches(
+                    &self.consultations[index],
+                    &self.seats[index],
+                    &self.receipts[index],
+                    required,
+                    &proof.seats[index],
+                    &proof.receipts[index],
+                )
+            {
+                return Err(
+                    "saved coverage dropped or changed a completed specialist answer".to_owned(),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Restore completed answers that survive in the immutable proof when the
+    /// mutable checkpoint lost its aligned entries, while refusing any changed
+    /// answer or any answer missing from the proof.
+    ///
+    /// # Errors
+    /// Names the inconsistent entry.
+    pub(crate) fn hydrate_from_proof(&mut self, proof: &Self) -> Result<(), String> {
+        if !proof.consistent() {
+            return Err("the retained review proof has inconsistent seats or receipts".to_owned());
+        }
+        if self.seats.len() != self.consultations.len()
+            || self.receipts.len() != self.consultations.len()
+        {
+            return Err("saved coverage has inconsistent seats or receipts".to_owned());
+        }
+        self.check_requirements(proof)?;
+        for index in 0..proof.consultations.len() {
+            let proof_report = proof.consultations[index].report.as_ref().ok();
+            let self_report = self.consultations[index].report.as_ref().ok();
+            match (proof_report, self_report) {
+                (Some(required), Some(saved)) => {
+                    if required != saved {
+                        return Err(
+                            "saved coverage changed a completed specialist answer".to_owned()
+                        );
+                    }
+                    let required_seat = proof.seats[index].as_ref().ok_or_else(|| {
+                        "the retained review proof has inconsistent seats or receipts".to_owned()
+                    })?;
+                    let required_receipt = proof.receipts[index].as_ref().ok_or_else(|| {
+                        "the retained review proof has inconsistent seats or receipts".to_owned()
+                    })?;
+                    match &self.seats[index] {
+                        Some(seat) if seat != required_seat => {
+                            return Err(
+                                "saved coverage changed a completed specialist seat".to_owned()
+                            );
+                        }
+                        Some(_) => {}
+                        None => self.seats[index] = Some(required_seat.clone()),
+                    }
+                    match &self.receipts[index] {
+                        Some(receipt) if receipt != required_receipt => {
+                            return Err(
+                                "saved coverage changed a completed specialist receipt".to_owned()
+                            );
+                        }
+                        Some(_) => {}
+                        None => self.receipts[index] = Some(required_receipt.clone()),
+                    }
+                }
+                (Some(_), None) => {
+                    self.consultations[index].report = proof.consultations[index].report.clone();
+                    self.seats[index] = proof.seats[index].clone();
+                    self.receipts[index] = proof.receipts[index].clone();
+                }
+                (None, Some(_)) => {
+                    return Err(
+                        "saved coverage has an answer missing from its immutable proof".to_owned(),
+                    );
+                }
+                (None, None) => {
+                    if self.seats[index].is_some() || self.receipts[index].is_some() {
+                        return Err("saved coverage has inconsistent seats or receipts".to_owned());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether this checkpoint still contains the exact checker evidence,
+    /// required consultation set and completed answers of the retained proof.
+    /// Extra or removed questions, consultations or completed answers are
+    /// refused.
+    ///
+    /// # Errors
+    /// Names the changed part.
+    pub(crate) fn matches_proof(&self, proof: &Self) -> Result<(), String> {
+        self.check_requirements(proof)?;
+        for (index, required) in proof.consultations.iter().enumerate() {
+            let saved = &self.consultations[index];
+            match (required.report.is_ok(), saved.report.is_ok()) {
+                (true, true) => {
+                    if !Self::completed_matches(
+                        saved,
+                        &self.seats[index],
+                        &self.receipts[index],
+                        required,
+                        &proof.seats[index],
+                        &proof.receipts[index],
+                    ) {
+                        return Err(
+                            "saved coverage changed a completed specialist answer".to_owned()
+                        );
+                    }
+                }
+                (true, false) => {
+                    return Err("saved coverage dropped a completed specialist answer".to_owned());
+                }
+                (false, true) => {
+                    return Err(
+                        "saved coverage has an answer missing from its immutable proof".to_owned(),
+                    );
+                }
+                (false, false) => {}
             }
         }
         Ok(())
