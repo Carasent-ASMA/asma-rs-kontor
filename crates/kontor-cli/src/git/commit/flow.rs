@@ -23,6 +23,12 @@ fn usage_error(message: &str, hint: &str) -> Result<(), ()> {
 
 /// Refuse flag combinations before touching the repository or Jira.
 pub(super) fn validate_flags(options: &Options) -> Result<(), ()> {
+    if options.auto && options.message.is_some() {
+        return usage_error(
+            "--auto cannot be combined with --message",
+            "Use either -m <message> or --auto",
+        );
+    }
     if options.create_pr && !options.push {
         return usage_error(
             "--create-pr is only available together with --push",

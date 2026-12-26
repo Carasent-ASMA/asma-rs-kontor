@@ -16,6 +16,7 @@ const DEFAULT_COMMIT_TYPES: &[&str] = &[
     "feat", "fix", "docs", "style", "refactor", "test", "chore", "perf", "ci", "build",
 ];
 const DEFAULT_SUBJECT_MAX_LENGTH: usize = 72;
+const DEFAULT_AI_SUBJECT_MAX_LENGTH: usize = 72;
 
 const SKIP_JIRA_KEY_MARKER: &str = "--skip-jira-key";
 const FORCE_RELEASE_MARKER: &str = "--force-release";
@@ -25,6 +26,8 @@ const SKIP_BUILD_MARKER: &str = "[skip build]";
 pub(super) struct Rules {
     pub commit_types: Vec<String>,
     pub subject_max_length: usize,
+    pub ai_subject_max_length: usize,
+    pub hook_subject_max_length: Option<usize>,
     pub summary_initial: Initial,
 }
 
@@ -36,6 +39,8 @@ impl Default for Rules {
                 .map(|kind| (*kind).to_owned())
                 .collect(),
             subject_max_length: DEFAULT_SUBJECT_MAX_LENGTH,
+            ai_subject_max_length: DEFAULT_AI_SUBJECT_MAX_LENGTH,
+            hook_subject_max_length: None,
             summary_initial: Initial::UppercaseAscii,
         }
     }
@@ -47,8 +52,37 @@ impl Rules {
             commit_types: settings.commit_types,
             subject_max_length: usize::try_from(settings.subject_max_length.get())
                 .unwrap_or(usize::MAX),
+            ai_subject_max_length: usize::try_from(settings.ai_subject_max_length.get())
+                .unwrap_or(usize::MAX),
+            hook_subject_max_length: Some(
+                usize::try_from(settings.hook_subject_max_length.get()).unwrap_or(usize::MAX),
+            ),
             summary_initial: settings.summary_initial,
         }
+    }
+
+    /// Effective length bound for service and heuristic generated subjects.
+    pub(super) fn generated_subject_limit(&self) -> usize {
+        let mut limit = self.ai_subject_max_length.min(self.subject_max_length);
+        if let Some(hook) = self.hook_subject_max_length {
+            limit = limit.min(hook);
+        }
+        limit
+    }
+
+    /// The requested type when allowed, otherwise `chore` or the first
+    /// configured type.
+    pub(super) fn generated_type(&self, candidate: &str) -> String {
+        if self.commit_types.iter().any(|kind| kind == candidate) {
+            return candidate.to_owned();
+        }
+        if self.commit_types.iter().any(|kind| kind == "chore") {
+            return "chore".to_owned();
+        }
+        self.commit_types
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "chore".to_owned())
     }
 
     fn initial_matches(&self, value: &str) -> bool {
@@ -145,6 +179,17 @@ pub(super) fn validate_subject(
     rules: &Rules,
     project_key: Option<&str>,
 ) -> Result<SubjectKind, String> {
+    validate_subject_at(message, rules, project_key, rules.subject_max_length)
+}
+
+/// Validate a subject against a caller's length bound, such as the AI subject
+/// limit during answer extraction.
+pub(super) fn validate_subject_at(
+    message: &str,
+    rules: &Rules,
+    project_key: Option<&str>,
+    max_length: usize,
+) -> Result<SubjectKind, String> {
     let subject = first_line(message);
     if subject.is_empty() {
         return Err("Resolved commit message has invalid subject line".to_owned());
@@ -152,10 +197,9 @@ pub(super) fn validate_subject(
     if subject.ends_with('.') {
         return Err("commit subject must not end with a period".to_owned());
     }
-    if subject.chars().count() > rules.subject_max_length {
+    if subject.chars().count() > max_length {
         return Err(format!(
-            "commit subject exceeds tooling.git.subject_max_length ({})",
-            rules.subject_max_length
+            "commit subject exceeds tooling.git.subject_max_length ({max_length})"
         ));
     }
     let initial_error = if rules.summary_initial == Initial::UppercaseAscii {
