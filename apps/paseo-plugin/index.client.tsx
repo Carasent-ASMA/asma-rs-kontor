@@ -163,12 +163,38 @@ export default function contribute(client: PluginClientContext): () => void {
   const stopFollowingSessionServer = subscribeSessionServer(followSessionServer);
   const stopReturnControl = contributeReturnControl(client, SESSIONS_SCREEN_ID, summaryAttachments.available);
   const stopPlanControl = contributePlanControl(client, SESSIONS_SCREEN_ID);
-  // Owning the old ids is what lets this installation see and move a saved choice of one.
-  // ponytail: every id is listed in Settings and any of them works; drop an old id once no host runs a build that has only it.
+  const controller = (client as PluginClientContext & { readonly sidebarView?: SidebarViewController }).sidebarView;
+  // Paseo draws one sidebar view per id, so only the present id stays offered. The older ids are offered
+  // briefly to read a saved choice of theirs and stay only until the move is stored.
   let shown: ReturnType<typeof client.addSidebarView>[] | null = null;
+  let offered = false;
+  let present: (() => void) | undefined;
+  let older: Array<() => void> | null = null;
+  let moving = false, refused = false;
+  const withdrawOlder = () => {
+    const stop = older;
+    older = null;
+    stop?.forEach((remove) => runCleanup("sidebar view", remove));
+  };
   const installation: Installation = {
-    show() { shown ??= [KONTOR_SIDEBAR_VIEW_ID, ...LEGACY_SIDEBAR_VIEW_IDS].map((id) => client.addSidebarView({ ...sidebarView, id })); },
-    hide() { const stop = shown; shown = null; stop?.forEach((remove) => runCleanup("sidebar view", remove)); },
+    show() {
+      // Older Paseo has no sidebar view controller, so nothing can be moved there: keep all three ids as before.
+      if (!controller) { shown ??= [KONTOR_SIDEBAR_VIEW_ID, ...LEGACY_SIDEBAR_VIEW_IDS].map((id) => client.addSidebarView({ ...sidebarView, id })); return; }
+      if (offered) return;
+      offered = true;
+      present ??= client.addSidebarView({ ...sidebarView, id: KONTOR_SIDEBAR_VIEW_ID });
+      lookForOlderChoice();
+    },
+    hide() {
+      offered = false;
+      const stopPresent = present;
+      present = undefined;
+      if (stopPresent) runCleanup("sidebar view", stopPresent);
+      withdrawOlder();
+      const stop = shown;
+      shown = null;
+      stop?.forEach((remove) => runCleanup("sidebar view", remove));
+    },
     open() { client.openScreen(overviewEntry()); },
     readPage: (input) => client.rpc(readSessionPage, input),
   };
@@ -180,6 +206,32 @@ export default function contribute(client: PluginClientContext): () => void {
       onOpenKontor: (key: string, handoffHost: string) => openKontor((input) => client.openScreen(input), SESSIONS_SCREEN_ID, key, handoffHost),
     }),
   };
+  // One attempt at a time, and none after a failure: Paseo may announce the rolled back choice, which would call this again.
+  const lookForOlderChoice = () => {
+    if (!offered || !controller) return;
+    older ??= LEGACY_SIDEBAR_VIEW_IDS.map((id) => client.addSidebarView({ ...sidebarView, id }));
+    if (!LEGACY_SIDEBAR_VIEW_IDS.some((id) => controller.isActive(id))) { withdrawOlder(); return; }
+    if (moving || refused) return;
+    moving = true;
+    let attempt: Promise<void>;
+    try {
+      attempt = controller.select(KONTOR_SIDEBAR_VIEW_ID);
+    } catch (error: unknown) {
+      moving = false;
+      refused = true;
+      console.error("Kontor sidebar view could not be selected", error);
+      return;
+    }
+    Promise.resolve(attempt).then(() => {
+      moving = false;
+      if (!stopped) lookForOlderChoice();
+    }, (error: unknown) => {
+      moving = false;
+      refused = true;
+      if (!stopped) console.error("Kontor sidebar view could not be selected", error);
+    });
+  };
+  const stopAdopting = controller?.subscribe(lookForOlderChoice);
   installation.show();
   let leave: (() => void) | undefined, retry: ReturnType<typeof setTimeout> | undefined;
   const join = () => void client.rpc(readProjectHost, {}).then(
@@ -198,17 +250,6 @@ export default function contribute(client: PluginClientContext): () => void {
     readPagesUntilJoined(installation.readPage);
     join();
   }
-  const controller = (client as PluginClientContext & { readonly sidebarView?: SidebarViewController }).sidebarView;
-  // One attempt at a time, and none after a failure: Paseo may announce the rolled back choice, which would call this again.
-  let adopting = false;
-  const adoptLegacyChoice = () => {
-    if (adopting || !controller || !LEGACY_SIDEBAR_VIEW_IDS.some((id) => controller.isActive(id))) return;
-    adopting = true;
-    // Looks again afterwards: an older build on another host may have moved the same choice to its own id meanwhile.
-    controller.select(KONTOR_SIDEBAR_VIEW_ID).then(() => { adopting = false; adoptLegacyChoice(); }, (error: unknown) => console.error("Kontor sidebar view could not be selected", error));
-  };
-  const stopAdopting = controller?.subscribe(adoptLegacyChoice);
-  adoptLegacyChoice();
   return () => {
     runCleanup("summary attachments", summaryAttachments.remove);
     runCleanup("retained directories", () => disposeRetainedDirectories());

@@ -974,9 +974,10 @@ provide the full screen.
 Paseo draws one sidebar view per id for the whole app, from the first
 server in its order that offers it. The chosen server's Kontor offers
 `kontor/kontor-sidebar`, and the others withdraw it until they are chosen.
-Older versions use the ids `kontor/kontor-servers` and `kontor/kontor` and
-never withdraw them, so a saved choice of either moves to the new id. All
-three appear as **Kontor** in Paseo's list, and each opens this view.
+Older versions used the ids `kontor/kontor-servers` and `kontor/kontor`.
+A current Kontor offers those older ids only briefly to see whether one is
+saved and to move that choice to `kontor/kontor-sidebar`, so Paseo's list
+shows one **Kontor** entry, which opens this view.
 
 **Projects on this host.** Open **All projects** above the sidebar filters,
 or use **Kontor → Settings → Organization and projects**. Add an existing folder

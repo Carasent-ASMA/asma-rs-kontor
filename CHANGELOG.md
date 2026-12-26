@@ -338,6 +338,8 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Paseo's Settings → Appearance → Sidebar view list shows one **Kontor** entry.
+  A sidebar view saved from an older Kontor still opens Kontor (ASMA-9816).
 - The plugin prototype loads again. It had tried to run a server-only file in the
   browser (ASMA-8353).
 - A watcher keeps its permission for a lead role when the fleet changes. Before,
