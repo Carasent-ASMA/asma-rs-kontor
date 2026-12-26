@@ -277,26 +277,30 @@ pub struct JiraReadError {
     pub backoff_until: Option<String>,
     /// The counters observed before the error.
     pub stats: Box<JiraReadStats>,
-    detail: &'static str,
+    detail: std::borrow::Cow<'static, str>,
     server_reason: Option<String>,
     missing_issue_key: bool,
 }
 
 impl JiraReadError {
-    fn new(failure: JiraReadFailure, stats: JiraReadStats, detail: &'static str) -> Self {
+    pub(crate) fn new(
+        failure: JiraReadFailure,
+        stats: JiraReadStats,
+        detail: impl Into<std::borrow::Cow<'static, str>>,
+    ) -> Self {
         Self {
             failure,
             status: stats.last_status,
             retry_after_seconds: stats.retry_after_seconds,
             backoff_until: stats.backoff_until.clone(),
             stats: Box::new(stats),
-            detail,
+            detail: detail.into(),
             server_reason: None,
             missing_issue_key: false,
         }
     }
 
-    fn with_server_reason(mut self, reason: String) -> Self {
+    pub(crate) fn with_server_reason(mut self, reason: String) -> Self {
         self.server_reason = Some(reason);
         self
     }
@@ -321,11 +325,11 @@ impl JiraReadError {
         self.server_reason.as_deref()
     }
 
-    fn with_status(
+    pub(crate) fn with_status(
         failure: JiraReadFailure,
         status: u16,
         stats: JiraReadStats,
-        detail: &'static str,
+        detail: impl Into<std::borrow::Cow<'static, str>>,
     ) -> Self {
         let mut stats = stats;
         stats.last_status = Some(status);
@@ -334,8 +338,8 @@ impl JiraReadError {
 
     /// A structural explanation. It is safe for a diagnostic.
     #[must_use]
-    pub const fn detail(&self) -> &'static str {
-        self.detail
+    pub fn detail(&self) -> &str {
+        &self.detail
     }
 
     /// Whether this failure leaves prior observations uncertain but not gone.
@@ -1371,7 +1375,11 @@ impl JiraReadOnly {
                             ));
                         }
                         other => {
-                            return Err(JiraReadError::new(other, stats, error.detail()));
+                            return Err(JiraReadError::new(
+                                other,
+                                stats,
+                                error.detail().to_owned(),
+                            ));
                         }
                     }
                 }

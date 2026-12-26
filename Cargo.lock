@@ -2770,6 +2770,7 @@ dependencies = [
  "serde_yaml_ng",
  "tempfile",
  "tokio",
+ "url",
 ]
 
 [[package]]
