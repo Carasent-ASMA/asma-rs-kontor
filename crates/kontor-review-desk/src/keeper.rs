@@ -68,6 +68,7 @@ const IN_WORK: usize = 2;
 const TOTAL: usize = 40_000;
 const UNCERTAIN_WAIT_MINUTES: i64 = 10;
 const LOOKUP_UNPROVEN: &str = "the chat directory could not prove absence";
+const LEAD_UNPROVEN: &str = "only child chats matched the ticket and the lead is still unknown";
 const WORKSPACE_UNPROVEN: &str = "the workspace list could not be read completely";
 const AGENT_PAGE: u32 = 100;
 const AGENT_PAGES: usize = 500;
@@ -929,12 +930,16 @@ async fn find_lead(
             found.extend(agents(paseo, &map, false, folder).await?);
         }
     }
-    let mut seen = BTreeSet::new();
-    found.retain(|a| seen.insert(a.id.clone()));
-    Ok(newest(found)
+    // Consultations can carry the same ticket and role as their parent.
+    // A child needs the stronger handover or builder evidence checked above.
+    if found.is_empty() {
+        return Ok(None);
+    }
+    let lead = newest(found)
         .into_iter()
-        .next()
-        .map(|a| (a.id, "newest_lead_or_tpm")))
+        .find(|a| a.parent_agent_id().is_none())
+        .ok_or_else(|| LEAD_UNPROVEN.to_owned())?;
+    Ok(Some((lead.id, "newest_lead_or_tpm")))
 }
 
 fn same_path(a: &str, b: &Path) -> bool {
@@ -4204,17 +4209,20 @@ async fn cycle(cfg: &Settings, paseo: &dyn PaseoTransport, gh: &Forge, now: Time
         let key = pr.reference();
         let error = failed.remove(&key);
         if let Some(error) = error {
-            let workspace = error.starts_with(WORKSPACE_UNPROVEN);
-            if error != STOP_MSG && (error.starts_with(LOOKUP_UNPROVEN) || workspace) {
-                let why = if workspace {
-                    "Paseo's workspace list could not be read completely to find the start folder"
-                } else {
-                    "Paseo's chat list could not be read completely to prove the chat is gone"
-                };
-                if let Err(ask_error) = k.note_lookup_unknown(&key, why).await {
-                    k.trouble(&key, Some(ask_error))?;
-                    continue;
-                }
+            let lookup = if error == LEAD_UNPROVEN {
+                Some(LEAD_UNPROVEN)
+            } else if error.starts_with(WORKSPACE_UNPROVEN) {
+                Some("Paseo's workspace list could not be read completely to find the start folder")
+            } else if error.starts_with(LOOKUP_UNPROVEN) {
+                Some("Paseo's chat list could not be read completely to prove the chat is gone")
+            } else {
+                None
+            };
+            if let Some(why) = lookup
+                && let Err(ask_error) = k.note_lookup_unknown(&key, why).await
+            {
+                k.trouble(&key, Some(ask_error))?;
+                continue;
             }
             k.trouble(&key, Some(error))?;
         } else {
@@ -5599,6 +5607,86 @@ mod tests {
                 .any(|l| l["event"] == "baseline" && l["reason"] == "take_old")
         );
         assert!(!r.state().prs.contains_key("example/demo#8"));
+    }
+
+    fn nested_lead(r: &Rig) {
+        r.paseo.agent(
+            "child",
+            "idle",
+            &[("task", "KEY-1"), ("role", "LSA")],
+            Some("lead"),
+            Some("2026-01-20T11:59:00Z"),
+            false,
+        );
+    }
+
+    #[tokio::test]
+    async fn lead_lookup_ignores_a_newer_consultation_with_the_same_role_and_task() {
+        let mut r = rig(true);
+        r.lead();
+        nested_lead(&r);
+        r.cfg.only = vec!["example/demo#7".to_owned()];
+        let mut pr = qa_pr(7, "KEY-1", "h1");
+        add_review(&mut pr, desk("d1", VIEWER, at(-1), "h1", "changes"));
+        r.write(vec![pr]);
+        r.cyc(0).await.unwrap();
+        let sent = r.paseo.delivered();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].chat, "lead");
+    }
+
+    #[tokio::test]
+    async fn lead_lookup_waits_for_builder_evidence_before_using_a_child() {
+        let mut r = rig(true);
+        nested_lead(&r);
+        qa_start(&mut r);
+        r.cfg.only = vec!["example/demo#7".to_owned()];
+        let mut pr = qa_pr(7, "KEY-1", "h1");
+        add_comment(
+            &mut pr,
+            entry("c1", "alice", at(-1), "Please fix.", "MEMBER"),
+        );
+        r.write(vec![pr]);
+        for minute in [0, 3, 9] {
+            r.cyc(minute).await.unwrap();
+            assert!(r.paseo.run_commands().is_empty());
+            assert!(r.paseo.delivered().is_empty());
+            let state = &r.state().prs["example/demo#7"];
+            assert!(!state.admitted && state.owner_ask.is_none());
+        }
+        r.cyc(12).await.unwrap();
+        let ps = &r.state().prs["example/demo#7"];
+        let ask = ps.owner_ask.as_ref().unwrap();
+        assert_eq!(ask.reason, AskReason::LookupUnknown);
+        assert!(ask.sentence.contains("lead"));
+
+        r.paseo.agent(
+            "builder",
+            "idle",
+            &[("task", "KEY-1"), ("role", "SWE")],
+            Some("child"),
+            Some("2026-01-20T12:13:00Z"),
+            false,
+        );
+        r.cyc(15).await.unwrap();
+        let sent = r.paseo.delivered();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].chat, "child");
+        assert!(sent[0].text.contains("#comment-c1"));
+        assert!(r.paseo.run_commands().is_empty());
+        assert!(r.state().prs["example/demo#7"].owner_ask.is_none());
+
+        // The proven handover survives the builder going away.
+        r.paseo.archive("builder");
+        r.lead();
+        let mut pr = qa_pr(7, "KEY-1", "h1");
+        add_comment(&mut pr, entry("c2", "alice", at(16), "Again", "MEMBER"));
+        r.write(vec![pr]);
+        r.cyc(18).await.unwrap();
+        let sent = r.paseo.delivered();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[1].chat, "child");
+        assert!(sent[1].text.contains("#comment-c2"));
     }
 
     #[tokio::test]

@@ -1254,9 +1254,18 @@ an older question about obsolete work is open. A person's newer comment or the
 accepted condition resumes an owner-paused pull request only when a slot is
 free, and its waiting work remains saved until then.
 
-Lead lookup requires the exact requested chat id in the fetched answer; a
-known chat whose role is not `LSA` or `TPM` is never chosen. An unknown exact id
-is established as absent only through a complete archived-inclusive directory
+Lead lookup requires the exact requested chat id in the fetched answer.
+Only `LSA` and `TPM` qualify when a role is present. The keeper first checks
+the previous handover and then the newest builder's parent. Either can
+identify a lead that is itself a child. The fallback search by ticket and
+role considers only top-level chats because a read-only consultation can
+share both labels with the lead. If only child chats match, the keeper
+keeps the comments pending, releases the slot and checks again. After ten
+minutes it asks the owner once. It starts no replacement while the lead
+is uncertain. A confirmed lead resumes the handover.
+
+An unknown exact id is established as absent only through a complete
+archived-inclusive directory
 read: the documented `agent: null` reply with an error, followed by a directory
 read that follows every continuation cursor, within a bounded budget of 500
 pages of 100 chats each, and omits the id or finds it archived; that confirms
