@@ -435,6 +435,11 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- The pull request review desk takes its reviewer and advisors from the active
+  fleet and `packs/advisors.yml`; `orchestration/review-desk.yml` names roles,
+  companies and limits, falls through chains automatically, retries at once
+  while a working pair remains, and `kontor fleet apply` shows and copies the
+  desk settings and role file (ASMA-9822).
 - The pull request review desk shows "A person must look" as pending when a file
   nobody can read, a specialist left out or an open question about a leak or
   lost data remains. It tests each model's limits alone with its own hour of

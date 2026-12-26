@@ -99,6 +99,16 @@ impl std::fmt::Debug for HostRoutes {
 }
 
 impl HostRoutes {
+    /// The provider on this computer for one enabled account alias.
+    #[must_use]
+    pub fn provider_of(&self, account: &str) -> Option<&str> {
+        let named = self.accounts.get(account)?;
+        self.routes
+            .values()
+            .any(|slots| slots.iter().any(|slot| slot == account))
+            .then_some(named.provider.as_str())
+    }
+
     /// Validate exact host bytes once; unrelated host bootstrap sections stay with their owners.
     ///
     /// # Errors

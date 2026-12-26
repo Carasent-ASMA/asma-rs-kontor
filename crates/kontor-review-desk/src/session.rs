@@ -53,6 +53,8 @@ pub struct Desk<'a> {
     workspace: String,
     room: PathBuf,
     timeout: Duration,
+    /// Only these companies may receive code.
+    companies: Vec<String>,
 }
 
 /// The session a report came from, as Paseo reports it.
@@ -93,6 +95,7 @@ impl<'a> Desk<'a> {
         room: &Path,
         title: &str,
         timeout: Duration,
+        companies: &[String],
     ) -> Result<Self, String> {
         // The real path, so it can be compared with where a session starts.
         let room = room.canonicalize().map_err(|e| e.to_string())?;
@@ -101,6 +104,7 @@ impl<'a> Desk<'a> {
             workspace: String::new(),
             room,
             timeout,
+            companies: companies.to_vec(),
         };
         let folder = desk.folder()?.to_owned();
         let request = PaseoRpc::review_room_create(id(), project, &folder, title);
@@ -264,6 +268,16 @@ impl<'a> Desk<'a> {
         prompt: &str,
         read: impl Fn(&str) -> Result<T, String>,
     ) -> Result<(T, Seat), String> {
+        if !self
+            .companies
+            .iter()
+            .any(|company| company == &model.company)
+        {
+            return Err(format!(
+                "company `{}` is not allowed to receive code",
+                model.company
+            ));
+        }
         let started = Instant::now();
         let request = PaseoRpc::review_agent_create(ReviewCreate {
             request_id: id(),
@@ -708,6 +722,7 @@ mod tests {
             workspace: "w".to_owned(),
             room: PathBuf::from("/"),
             timeout,
+            companies: vec!["c".to_owned()],
         };
         let started = Instant::now();
         let answer = desk
@@ -875,6 +890,31 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_company_not_allowed_refuses_before_starting_a_session() {
+        let script = script(vec![], "m");
+        let desk = Desk {
+            paseo: &script,
+            workspace: "w".to_owned(),
+            room: PathBuf::from("/"),
+            timeout: Duration::from_secs(600),
+            companies: vec!["c".to_owned()],
+        };
+        let mut other = model();
+        other.company = "other".to_owned();
+        let error = desk
+            .ask(&other, "REV A", &BTreeMap::new(), "go", |_| Ok(()))
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains("company `other` is not allowed to receive code"),
+            "{error}"
+        );
+        assert_eq!(script.sent.load(Ordering::Relaxed), 0);
+        assert_eq!(script.asked.load(Ordering::Relaxed), 0);
+        assert_eq!(script.stopped.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn the_time_limit_covers_all_answers_together() {
         let script = script(vec![vec!["bad"], vec!["good"]], "m");
         *script.running_polls.lock().unwrap() = vec![150, 150];
@@ -981,9 +1021,16 @@ mod tests {
             creates: AtomicUsize::new(0),
             lists: AtomicUsize::new(0),
         };
-        let desk = Desk::open(&rooms, "project", &room, "title", Duration::from_secs(600))
-            .await
-            .unwrap();
+        let desk = Desk::open(
+            &rooms,
+            "project",
+            &room,
+            "title",
+            Duration::from_secs(600),
+            &["c".to_owned()],
+        )
+        .await
+        .unwrap();
         assert_eq!(desk.workspace(), "w-late");
         assert_eq!(rooms.creates.load(Ordering::Relaxed), 1);
         assert_eq!(rooms.lists.load(Ordering::Relaxed), 3);
@@ -1001,9 +1048,16 @@ mod tests {
             creates: AtomicUsize::new(0),
             lists: AtomicUsize::new(0),
         };
-        let error = Desk::open(&rooms, "project", &room, "title", Duration::from_secs(600))
-            .await
-            .unwrap_err();
+        let error = Desk::open(
+            &rooms,
+            "project",
+            &room,
+            "title",
+            Duration::from_secs(600),
+            &["c".to_owned()],
+        )
+        .await
+        .unwrap_err();
         assert!(error.contains("did not appear"), "{error}");
         assert_eq!(rooms.creates.load(Ordering::Relaxed), 1);
         assert!(rooms.lists.load(Ordering::Relaxed) > 1);
@@ -1028,9 +1082,16 @@ mod tests {
             creates: AtomicUsize::new(0),
             lists: AtomicUsize::new(0),
         };
-        let error = Desk::open(&rooms, "project", &room, "title", Duration::from_secs(600))
-            .await
-            .unwrap_err();
+        let error = Desk::open(
+            &rooms,
+            "project",
+            &room,
+            "title",
+            Duration::from_secs(600),
+            &["c".to_owned()],
+        )
+        .await
+        .unwrap_err();
         assert!(error.contains("several rooms"), "{error}");
         assert_eq!(rooms.creates.load(Ordering::Relaxed), 1);
 
@@ -1044,9 +1105,16 @@ mod tests {
             creates: AtomicUsize::new(0),
             lists: AtomicUsize::new(0),
         };
-        let error = Desk::open(&rooms, "project", &room, "title", Duration::from_secs(600))
-            .await
-            .unwrap_err();
+        let error = Desk::open(
+            &rooms,
+            "project",
+            &room,
+            "title",
+            Duration::from_secs(600),
+            &["c".to_owned()],
+        )
+        .await
+        .unwrap_err();
         assert!(error.contains("another project"), "{error}");
         assert_eq!(rooms.creates.load(Ordering::Relaxed), 1);
     }
@@ -1068,9 +1136,16 @@ mod tests {
             creates: AtomicUsize::new(0),
             lists: AtomicUsize::new(0),
         };
-        let desk = Desk::open(&rooms, "project", &room, "title", Duration::from_secs(600))
-            .await
-            .unwrap();
+        let desk = Desk::open(
+            &rooms,
+            "project",
+            &room,
+            "title",
+            Duration::from_secs(600),
+            &["c".to_owned()],
+        )
+        .await
+        .unwrap();
         assert_eq!(desk.workspace(), "w");
         assert_eq!(rooms.creates.load(Ordering::Relaxed), 1);
         assert_eq!(rooms.lists.load(Ordering::Relaxed), 2);
@@ -1086,9 +1161,16 @@ mod tests {
             creates: AtomicUsize::new(0),
             lists: AtomicUsize::new(0),
         };
-        let error = Desk::open(&rooms, "project", &room, "title", Duration::from_secs(600))
-            .await
-            .unwrap_err();
+        let error = Desk::open(
+            &rooms,
+            "project",
+            &room,
+            "title",
+            Duration::from_secs(600),
+            &["c".to_owned()],
+        )
+        .await
+        .unwrap_err();
         assert!(error.contains("did not appear"), "{error}");
         assert_eq!(rooms.creates.load(Ordering::Relaxed), 1);
     }
@@ -1107,9 +1189,16 @@ mod tests {
             creates: AtomicUsize::new(0),
             lists: AtomicUsize::new(0),
         };
-        let error = Desk::open(&rooms, "project", &room, "title", Duration::from_secs(600))
-            .await
-            .unwrap_err();
+        let error = Desk::open(
+            &rooms,
+            "project",
+            &room,
+            "title",
+            Duration::from_secs(600),
+            &["c".to_owned()],
+        )
+        .await
+        .unwrap_err();
         assert!(error.contains("another project"), "{error}");
         assert_eq!(rooms.creates.load(Ordering::Relaxed), 1);
         assert_eq!(rooms.lists.load(Ordering::Relaxed), 0);
@@ -1122,9 +1211,16 @@ mod tests {
             creates: AtomicUsize::new(0),
             lists: AtomicUsize::new(0),
         };
-        let desk = Desk::open(&rooms, "project", &room, "title", Duration::from_secs(600))
-            .await
-            .unwrap();
+        let desk = Desk::open(
+            &rooms,
+            "project",
+            &room,
+            "title",
+            Duration::from_secs(600),
+            &["c".to_owned()],
+        )
+        .await
+        .unwrap();
         assert_eq!(desk.workspace(), "w");
         assert_eq!(rooms.creates.load(Ordering::Relaxed), 1);
         assert_eq!(rooms.lists.load(Ordering::Relaxed), 0);
@@ -1142,9 +1238,16 @@ mod tests {
             creates: AtomicUsize::new(0),
             lists: AtomicUsize::new(0),
         };
-        let error = Desk::open(&rooms, "project", &room, "title", Duration::from_secs(600))
-            .await
-            .unwrap_err();
+        let error = Desk::open(
+            &rooms,
+            "project",
+            &room,
+            "title",
+            Duration::from_secs(600),
+            &["c".to_owned()],
+        )
+        .await
+        .unwrap_err();
         assert!(
             error.contains("response type") || error.contains("refused"),
             "{error}"

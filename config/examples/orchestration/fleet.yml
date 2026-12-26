@@ -49,6 +49,18 @@ chains:
   review:
     - [muse-ember@max]
     - [deepseek-flash@max]
+  reviewer:
+    - [muse-ember@max]
+    - [deepseek-flash@max]
+  security:
+    - [deepseek-flash@max]
+    - [muse-ember@max]
+  database:
+    - [muse-ember@max]
+    - [deepseek-flash@max]
+  contracts:
+    - [deepseek-flash@max]
+    - [muse-ember@max]
     # - [claude-example@xhigh]
     # - [codex-example@xhigh]
     # - [cursor-example@xhigh]
@@ -65,6 +77,10 @@ bindings:
   committee/01991c00-0000-7000-8000-000000000001/reviewer-b: build
   committee/01991c00-0000-7000-8000-000000000001/judge: review
   advisor/01a02d00-0000-7000-8000-00000000ad01: review
+  team/pr-review-desk/reviewer: reviewer
+  advisor/security: security
+  advisor/database: database
+  advisor/contracts: contracts
   leadership/0000000000000000000000000000000000000000000000000000000000000000/lsa: review
   leadership/0000000000000000000000000000000000000000000000000000000000000000/tpm: build
 

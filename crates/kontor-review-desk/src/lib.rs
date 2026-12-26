@@ -14,8 +14,10 @@
 pub mod check;
 pub mod forge;
 pub mod live;
+pub mod plan;
 pub mod probe;
 pub mod report;
+pub mod roles;
 pub mod room;
 pub mod session;
 pub mod settings;

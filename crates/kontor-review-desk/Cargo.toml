@@ -14,6 +14,9 @@ workspace = true
 [dependencies]
 # The one Paseo transport and session vocabulary; the desk frames nothing itself.
 kontor-runtime-paseo = { path = "../kontor-runtime-paseo", version = "=0.3.0" }
+# The one fleet policy parser/resolver and activated policy reader.
+kontor-fleet = { path = "../kontor-fleet", version = "=0.3.0" }
+kontor-fleet-activation = { path = "../kontor-fleet-activation", version = "=0.3.0" }
 clap = { workspace = true }
 futures = { workspace = true }
 jiff = { workspace = true }

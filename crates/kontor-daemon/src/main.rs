@@ -464,7 +464,8 @@ async fn serve(
     // its settings file it does nothing.
     if let Some(folder) = &daemon.config().config_dir {
         tokio::spawn(kontor_review_desk::live::run(
-            folder.join("orchestration/review-desk.yml"),
+            folder.clone(),
+            Some(daemon.config().state_root.clone()),
             daemon.state().signals().stops(),
         ));
     }

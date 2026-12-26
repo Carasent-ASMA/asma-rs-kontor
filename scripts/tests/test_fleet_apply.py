@@ -1334,3 +1334,121 @@ def test_random_documents_show_layout_and_restart_consistently():
             assert keys
             restart = any(not apply._cli_only(path) for path in keys)
             assert restart == expected_restart
+
+
+DESK_SETTINGS = (
+    "reviewer: team/pr-review-desk/reviewer\n"
+    "advisors: [security]\n"
+    "max_advisors: 2\n"
+    "companies: [a]\n"
+    "timeout_minutes: 5\n"
+    "rules_skip: 'a^'\n"
+    "no_text: '\\.png$'\n"
+    "rules: []\n"
+)
+DESK_ROLES = (
+    "schema_version: 1\n"
+    "reviewer:\n"
+    "  personality: Calm.\n"
+    "  skills: []\n"
+    "advisors:\n"
+    "  security:\n"
+    "    seat: REV SEC\n"
+    "    settles: login\n"
+    "    harms: [leak, data, user_error, broken_service]\n"
+    "    personality: Suspicious.\n"
+    "    looks_for: Security.\n"
+    "    skills: []\n"
+)
+
+
+def add_desk(kontor, settings=DESK_SETTINGS, roles=DESK_ROLES):
+    for root in (kontor.config, kontor.folder):
+        (root / "orchestration/review-desk.yml").write_text(settings)
+        (root / "packs/advisors.yml").write_text(roles)
+    kontor.project.current(force=True)
+
+
+def test_desk_settings_and_roles_are_shown_and_copied_without_restart(kontor):
+    add_desk(kontor)
+    before = kontor.project.selected()
+    settings = DESK_SETTINGS.replace("max_advisors: 2", "max_advisors: 3")
+    roles = DESK_ROLES.replace("Calm.", "Calm and careful.")
+    (kontor.config / "orchestration/review-desk.yml").write_text(settings)
+    (kontor.config / "packs/advisors.yml").write_text(roles)
+    result, text = change(kontor, answer=False)
+    assert result["status"] == "cancelled"
+    assert "max_advisors: changed, 2 becomes 3" in text
+    assert "packs/advisors.yml changed." in text
+    result, text = change(kontor)
+    assert result["status"] == "applied" and not result["restarted"]
+    assert "restarts once" not in text
+    assert (kontor.folder / "orchestration/review-desk.yml").read_text() == settings
+    assert (kontor.folder / "packs/advisors.yml").read_text() == roles
+    assert kontor.runs(kontor.original)
+    assert not kontor.events
+    assert kontor.project.selected() != before
+
+
+def test_desk_files_can_be_added_and_removed(kontor):
+    (kontor.config / "orchestration/review-desk.yml").write_text(DESK_SETTINGS)
+    kontor.project.current(force=True)
+    result, text = change(kontor)
+    assert result["status"] == "applied" and not result["restarted"]
+    assert "orchestration/review-desk.yml: added." in text
+    assert "max_advisors: added, not set becomes 2" in text
+    assert (kontor.folder / "orchestration/review-desk.yml").read_text() == DESK_SETTINGS
+    assert not (kontor.folder / "packs/advisors.yml").exists()
+
+    (kontor.config / "packs/advisors.yml").write_text(DESK_ROLES)
+    result, text = change(kontor)
+    assert result["status"] == "applied" and "packs/advisors.yml: added." in text
+    assert (kontor.folder / "packs/advisors.yml").read_text() == DESK_ROLES
+
+    (kontor.config / "orchestration/review-desk.yml").unlink()
+    result, text = change(kontor)
+    assert result["status"] == "applied" and "orchestration/review-desk.yml: removed." in text
+    assert not (kontor.folder / "orchestration/review-desk.yml").exists()
+    assert (kontor.folder / "packs/advisors.yml").exists()
+
+
+def test_failed_desk_update_restores_service_and_folder(kontor):
+    add_desk(kontor)
+    before = kontor.project.selected()
+    settings = DESK_SETTINGS.replace("max_advisors: 2", "max_advisors: 3")
+    roles = DESK_ROLES.replace("Calm.", "Calm and careful.")
+    (kontor.config / "orchestration/review-desk.yml").write_text(settings)
+    (kontor.config / "packs/advisors.yml").write_text(roles)
+    fleet = kontor.edit(LEAD)
+    kontor.fault = LEAD
+    with pytest.raises(apply.ApplyError, match="previous fleet is back") as reason:
+        change(kontor)
+    assert kontor.fleet.read_bytes() == kontor.original
+    assert (kontor.config / "orchestration/review-desk.yml").read_text() == DESK_SETTINGS
+    assert (kontor.config / "packs/advisors.yml").read_text() == DESK_ROLES
+    assert (kontor.folder / "orchestration/review-desk.yml").read_text() == DESK_SETTINGS
+    assert (kontor.folder / "packs/advisors.yml").read_text() == DESK_ROLES
+    assert kontor.project.selected() == before
+    assert kontor.runs(kontor.original)
+    aside = Path(str(reason.value).split("Your edits are in ")[1])
+    assert (aside / "orchestration/review-desk.yml").read_text() == settings
+    assert (aside / "packs/advisors.yml").read_text() == roles
+    assert not any("stay as they are now" in line for line in str(reason.value).splitlines())
+    kontor.fault = ""
+    assert change(kontor)[0]["status"] == "unchanged"
+
+
+def test_failed_added_desk_file_is_removed_from_both_folders(kontor):
+    before = kontor.project.selected()
+    (kontor.config / "orchestration/review-desk.yml").write_text(DESK_SETTINGS)
+    kontor.project.current(force=True)
+    fleet = kontor.edit(LEAD)
+    kontor.fault = LEAD
+    with pytest.raises(apply.ApplyError, match="previous fleet is back") as reason:
+        change(kontor)
+    assert kontor.fleet.read_bytes() == kontor.original
+    assert not (kontor.config / "orchestration/review-desk.yml").exists()
+    assert not (kontor.folder / "orchestration/review-desk.yml").exists()
+    assert kontor.project.selected() == before
+    aside = Path(str(reason.value).split("Your edits are in ")[1])
+    assert (aside / "orchestration/review-desk.yml").read_text() == DESK_SETTINGS

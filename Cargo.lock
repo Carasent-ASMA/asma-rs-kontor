@@ -2987,6 +2987,8 @@ dependencies = [
  "clap",
  "futures",
  "jiff",
+ "kontor-fleet",
+ "kontor-fleet-activation",
  "kontor-runtime",
  "kontor-runtime-paseo",
  "regex",

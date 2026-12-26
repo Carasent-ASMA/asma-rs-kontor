@@ -22,12 +22,14 @@ use tokio::time::MissedTickBehavior;
 use tracing::{info, warn};
 
 use crate::check::{Review, check};
-use crate::forge::{self, AGAIN, Forge, Open};
+use crate::forge::{self, AGAIN, Forge, Open, Retry, SOON};
+use crate::plan::{self, Models, Plan};
 use crate::probe;
 use crate::report::{Mark, Outcome, PERSON};
+use crate::roles::DeskConfig;
 use crate::room;
 use crate::session::{self, Desk};
-use crate::settings::{Live, Model, Settings};
+use crate::settings::{Live, Model};
 
 const EVERY: Duration = Duration::from_secs(60);
 /// How often one commit is tried in 24 hours.
@@ -35,8 +37,9 @@ const MOST_TRIES: usize = 3;
 /// One line for every start and every end of a review.
 const LOG: &str = "reviews.jsonl";
 
-/// Work until `stop` changes.
-pub async fn run(settings: PathBuf, mut stop: watch::Receiver<bool>) {
+/// Work until `stop` changes. `state_root` selects the activated fleet policy
+/// in the server; `None` reads the draft `orchestration/fleet.yml` of the folder.
+pub async fn run(folder: PathBuf, state_root: Option<PathBuf>, mut stop: watch::Receiver<bool>) {
     let mut shift = Shift::default();
     let mut tick = tokio::time::interval(EVERY);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -46,7 +49,7 @@ pub async fn run(settings: PathBuf, mut stop: watch::Receiver<bool>) {
             _ = stop.changed() => return,
             Some(ended) = shift.jobs.join_next_with_id() => shift.end(ended),
             _ = tick.tick() => {
-                let now = shift.round(&settings).await.err();
+                let now = shift.round(&folder, state_root.as_deref()).await.err();
                 if now != trouble {
                     match &now {
                         Some(reason) => warn!(detail = %reason, "the review desk is not at work"),
@@ -81,6 +84,8 @@ struct Shift {
     paused_until: Option<Timestamp>,
     /// One room is prepared and opened at a time; reviews still run side by side.
     rooms: Arc<Mutex<()>>,
+    /// The omitted routes as they were last written to the log.
+    omitted_logged: Vec<String>,
 }
 
 impl Shift {
@@ -110,10 +115,13 @@ impl Shift {
         }
     }
 
-    async fn round(&mut self, path: &Path) -> Result<(), String> {
-        let text = fs::read_to_string(path).map_err(|_| "it has no settings file")?;
-        let mut settings = Settings::parse(&text)?;
-        let live = settings.live.clone().ok_or("it has no `live` settings")?;
+    async fn round(&mut self, folder: &Path, state_root: Option<&Path>) -> Result<(), String> {
+        let config = Arc::new(DeskConfig::from_folder(folder)?);
+        let live = config
+            .settings
+            .live
+            .clone()
+            .ok_or("it has no `live` settings")?;
         if live.folder.join("STOP").exists() {
             return Err("the STOP file is there".to_owned());
         }
@@ -137,43 +145,67 @@ impl Shift {
             return Err("its settings belong to another computer".to_owned());
         }
 
+        let policy = plan::load_policy(folder, state_root)?;
+        let host = plan::load_host(folder)?;
+        let plan = plan::models(&config.settings, &policy, &host);
+        let omitted: Vec<String> = plan.omitted.iter().map(plan::Omitted::line).collect();
+        if omitted != self.omitted_logged {
+            if omitted.is_empty() {
+                info!("no model is left out of the review desk");
+            } else {
+                for line in &omitted {
+                    warn!(detail = %line, "a model is left out of the review desk");
+                }
+            }
+            self.omitted_logged = omitted;
+        }
+
         let now = Timestamp::now();
         let paused = self.paused_until.is_some_and(|until| now < until);
         let mut unavailable = None;
+        let mut models = plan.models.clone();
         if !paused {
             self.safety.new_version(&format!("{:?}", server.version));
-            let checkers = self
+            let companies = &config.settings.companies;
+            let passed_reviewers = self
                 .safety
                 .test_list(
                     &*paseo,
                     &live.project,
                     &live.folder,
-                    &settings.checkers,
+                    &plan.models.reviewer,
                     now,
+                    companies,
                 )
                 .await;
-            let specialists = self
-                .safety
-                .test_list(
-                    &*paseo,
-                    &live.project,
-                    &live.folder,
-                    &settings.specialists,
-                    now,
-                )
-                .await;
-            let kept = probe::paired(&checkers, &specialists);
+            let mut passed_advisors = BTreeMap::new();
+            for advisor in &config.settings.advisors {
+                let list = plan
+                    .models
+                    .advisors
+                    .get(advisor)
+                    .cloned()
+                    .unwrap_or_default();
+                let passed = self
+                    .safety
+                    .test_list(&*paseo, &live.project, &live.folder, &list, now, companies)
+                    .await;
+                passed_advisors.insert(advisor.clone(), passed);
+            }
+            let kept =
+                plan::paired_reviewers(&config.settings, &passed_reviewers, &passed_advisors);
             if kept.is_empty() {
                 unavailable = Some(no_checker_reason(
                     &self.safety,
-                    &settings.checkers,
-                    &checkers,
-                    &specialists,
+                    &config,
+                    &plan,
+                    &passed_reviewers,
+                    &passed_advisors,
                     now,
                 ));
             } else {
-                settings.checkers = kept;
-                settings.specialists = specialists;
+                models.reviewer = kept;
+                models.advisors = passed_advisors;
             }
         }
 
@@ -183,7 +215,8 @@ impl Shift {
         let all = forge.open(&live.repositories).await?;
 
         let job = Arc::new(Job {
-            settings,
+            config,
+            models,
             live,
             paseo,
             forge,
@@ -212,30 +245,42 @@ impl Shift {
     }
 }
 
-/// Says why no checker is left: each dropped checker's own reason, or the
-/// missing working specialist of another company.
+/// Says why no reviewer is left: each dropped route's own reason, or the
+/// missing working advisor of another company.
 fn no_checker_reason(
     safety: &probe::Safety,
-    checkers: &[Model],
-    passed_checkers: &[Model],
-    specialists: &[Model],
+    config: &DeskConfig,
+    plan: &Plan,
+    passed_reviewers: &[Model],
+    passed_advisors: &BTreeMap<String, Vec<Model>>,
     now: Timestamp,
 ) -> String {
-    let mut parts = Vec::new();
-    for checker in checkers {
-        let name = format!("{}/{}", checker.company, checker.model);
-        if !passed_checkers.contains(checker) {
+    let mut parts: Vec<String> = plan.omitted.iter().map(plan::Omitted::line).collect();
+    for reviewer in &plan.models.reviewer {
+        let name = format!("{}/{}", reviewer.company, reviewer.model);
+        if !passed_reviewers.contains(reviewer) {
             let why = safety
-                .why_not(checker, now)
+                .why_not(reviewer, now)
                 .unwrap_or_else(|| "not available".to_owned());
             parts.push(format!("{name}: {why}"));
-        } else if !specialists
-            .iter()
-            .any(|specialist| specialist.company != checker.company)
-        {
-            parts.push(format!(
-                "{name}: no working specialist from another company"
-            ));
+        } else {
+            let missing: Vec<&str> = config
+                .settings
+                .advisors
+                .iter()
+                .filter(|advisor| {
+                    !passed_advisors.get(*advisor).is_some_and(|list| {
+                        list.iter().any(|model| model.company != reviewer.company)
+                    })
+                })
+                .map(String::as_str)
+                .collect();
+            if !missing.is_empty() {
+                parts.push(format!(
+                    "{name}: no working specialist from another company for {}",
+                    missing.join(", ")
+                ));
+            }
         }
     }
     if parts.is_empty() {
@@ -276,13 +321,13 @@ fn refused(models: &[&Model], failures: &[String]) -> Refusal {
 }
 
 /// What the review did not check, for the post also under ChangesNeeded.
-fn not_checked(settings: &Settings, review: &Review, files: &[room::ChangedFile]) -> Vec<String> {
+fn not_checked(config: &DeskConfig, review: &Review, files: &[room::ChangedFile]) -> Vec<String> {
     let mut found = Vec::new();
     let missing: Vec<&str> = review
         .consultations
         .iter()
         .filter(|consultation| consultation.report.is_err())
-        .map(|consultation| consultation.specialist.seat())
+        .map(|consultation| config.book.seat(&consultation.specialist))
         .collect();
     if !missing.is_empty() {
         found.push(format!("specialist missing: {}", missing.join(", ")));
@@ -291,7 +336,7 @@ fn not_checked(settings: &Settings, review: &Review, files: &[room::ChangedFile]
         .iter()
         .filter(|file| !file.readable)
         .map(|file| file.path.as_str())
-        .filter(|path| !settings.no_text.0.is_match(path))
+        .filter(|path| !config.settings.no_text.0.is_match(path))
         .collect();
     if !unreadable.is_empty() {
         found.push(format!("nobody can read: {}", unreadable.join(", ")));
@@ -402,8 +447,12 @@ fn spent(log: &str, head: &str, now: Timestamp) -> (usize, usize) {
     (sessions, tries)
 }
 
-fn not_reviewed(reason: &str, again: bool) -> String {
-    let end = if again { AGAIN } else { "" };
+fn not_reviewed(reason: &str, retry: Retry) -> String {
+    let end = match retry {
+        Retry::Never => "",
+        Retry::Hour => AGAIN,
+        Retry::Soon => SOON,
+    };
     // GitHub refuses a longer text, and the end must stay readable.
     let room = 124 - end.chars().count();
     let reason: String = reason.chars().take(room).collect();
@@ -431,7 +480,7 @@ fn restored(mark: Mark) -> (&'static str, String) {
 }
 
 /// The mark for one result, in GitHub's words and in ours.
-fn verdict(outcome: &Outcome, again: bool) -> (&'static str, String) {
+fn verdict(outcome: &Outcome, retry: Retry) -> (&'static str, String) {
     match (&outcome.mark, outcome.open_questions.len()) {
         (Mark::Passed, 0) => ("success", "Passed".to_owned()),
         (Mark::Passed, open) => ("success", format!("Passed, open questions: {open}")),
@@ -440,7 +489,7 @@ fn verdict(outcome: &Outcome, again: bool) -> (&'static str, String) {
             format!("Changes needed: {}", outcome.blocking.len()),
         ),
         (Mark::NeedsPerson(reason), _) => ("pending", person_text(reason)),
-        (Mark::NotReviewed(reason), _) => ("error", not_reviewed(reason, again)),
+        (Mark::NotReviewed(reason), _) => ("error", not_reviewed(reason, retry)),
     }
 }
 
@@ -466,7 +515,8 @@ fn old_rooms(mut rooms: Vec<String>, open: &[Open], active: &[&Open]) -> Vec<Str
 
 /// Everything one review needs.
 struct Job {
-    settings: Settings,
+    config: Arc<DeskConfig>,
+    models: Models,
     live: Live,
     paseo: Arc<dyn PaseoTransport>,
     forge: Forge,
@@ -486,9 +536,9 @@ impl Job {
     async fn run(self: Arc<Self>, open: Open) -> Refusal {
         match self.review(&open).await {
             Ok(refusal) => refusal,
-            Err((reason, again)) => {
+            Err((reason, retry)) => {
                 warn!(detail = %reason, "the review of {} failed", open.reference());
-                let text = not_reviewed(&reason, again);
+                let text = not_reviewed(&reason, retry);
                 if let Err(reason) = self.forge.mark(&open.pr, "error", &text).await {
                     warn!(detail = %reason, "the failure could not be marked");
                 }
@@ -499,10 +549,10 @@ impl Job {
 
     /// Returns whether a company refused more work and which model. An error
     /// says whether trying again can help.
-    async fn review(&self, open: &Open) -> Result<Refusal, (String, bool)> {
+    async fn review(&self, open: &Open) -> Result<Refusal, (String, Retry)> {
         let pr = &open.pr;
         let fresh = || self.forge.one(&pr.repository, pr.number);
-        let now = fresh().await.map_err(|e| (e, true))?;
+        let now = fresh().await.map_err(|e| (e, Retry::Hour))?;
         if now.pr.head != pr.head || !now.open || !now.waits(Timestamp::now()) {
             return Ok(Refusal::None);
         }
@@ -510,25 +560,25 @@ impl Job {
             // Only the mark is missing.
             let (state, text) = restored(mark);
             let marked = self.forge.mark(pr, state, &text).await;
-            return marked.map(|()| Refusal::None).map_err(|e| (e, true));
+            return marked.map(|()| Refusal::None).map_err(|e| (e, Retry::Hour));
         }
         let log = match fs::read_to_string(self.live.folder.join(LOG)) {
             Ok(log) => log,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(error) => return Err((error.to_string(), true)),
+            Err(error) => return Err((error.to_string(), Retry::Hour)),
         };
         let started = Timestamp::now();
         let (sessions, tries) = spent(&log, &pr.head, started);
         if tries >= MOST_TRIES {
-            return Err(("it failed too often today".to_owned(), false));
+            return Err(("it failed too often today".to_owned(), Retry::Never));
         }
         if sessions >= self.live.sessions_per_day {
-            return Err(("the daily limit is reached".to_owned(), true));
+            return Err(("the daily limit is reached".to_owned(), Retry::Hour));
         }
         let again = tries + 1 < MOST_TRIES;
         self.work(&now, started, again)
             .await
-            .map_err(|reason| (reason, again))
+            .map_err(|reason| (reason, if again { Retry::Hour } else { Retry::Never }))
     }
 
     async fn work(&self, open: &Open, started: Timestamp, again: bool) -> Result<Refusal, String> {
@@ -543,15 +593,23 @@ impl Job {
                 .await
                 .map_err(|e| e.to_string())??;
         let title = room::title(&pr.title, &reference);
-        let timeout = Duration::from_secs(self.settings.timeout_minutes * 60);
-        let desk = Desk::open(&*self.paseo, &self.live.project, &room, &title, timeout).await?;
+        let timeout = Duration::from_secs(self.config.settings.timeout_minutes * 60);
+        let desk = Desk::open(
+            &*self.paseo,
+            &self.live.project,
+            &room,
+            &title,
+            timeout,
+            &self.config.settings.companies,
+        )
+        .await?;
         fs::write(workspace_of(&room), desk.workspace()).map_err(|e| e.to_string())?;
         drop(turn);
         let labels = BTreeMap::from([
             ("pr".to_owned(), reference),
             ("head".to_owned(), pr.head.clone()),
         ]);
-        let review = check(&desk, &self.settings, &files, &labels).await;
+        let review = check(&desk, &self.config, &self.models, &files, &labels).await;
 
         let results = self.live.folder.join("results");
         fs::create_dir_all(&results).map_err(|e| e.to_string())?;
@@ -564,30 +622,43 @@ impl Job {
         let outcome = &review.outcome;
         let incomplete =
             matches!(outcome.mark, Mark::NotReviewed(_)) && !review.failures.is_empty();
-        let models: Vec<&Model> = self
-            .settings
-            .checkers
-            .iter()
-            .chain(&self.settings.specialists)
-            .collect();
-        let refusal = refused(&models, &review.failures);
+        let mut used: Vec<&Model> = self.models.reviewer.iter().collect();
+        for advisor in &self.config.settings.advisors {
+            if let Some(list) = self.models.advisors.get(advisor) {
+                used.extend(list.iter());
+            }
+        }
+        let refusal = refused(&used, &review.failures);
         let refusal = if incomplete || !matches!(refusal, Refusal::Unknown) {
             refusal
         } else {
             Refusal::None
         };
-        let again = again && incomplete;
+        let retry = if !incomplete || !again {
+            Retry::Never
+        } else {
+            match &refusal {
+                Refusal::Models(resting)
+                    if plan::pair_left(&self.config.settings, &self.models, resting) =>
+                {
+                    Retry::Soon
+                }
+                _ => Retry::Hour,
+            }
+        };
         let after = self.forge.one(&pr.repository, pr.number).await?;
         // After the merge only a blocking problem is worth a comment. A yellow
         // result always posts, and a review tried again posts when complete.
         let person = matches!(outcome.mark, Mark::NeedsPerson(_));
-        let missed = not_checked(&self.settings, &review, &files);
-        if let Some(text) = forge::post(outcome, &pr.head, &missed)
-            .filter(|_| !again && (person || after.open || !outcome.blocking.is_empty()))
+        let missed = not_checked(&self.config, &review, &files);
+        if let Some(text) =
+            forge::post(outcome, &pr.head, &missed, &self.config.book).filter(|_| {
+                retry == Retry::Never && (person || after.open || !outcome.blocking.is_empty())
+            })
         {
             self.forge.post(pr, &text).await?;
         }
-        let (state, text) = verdict(outcome, again);
+        let (state, text) = verdict(outcome, retry);
         self.forge.mark(pr, state, &text).await?;
         self.note(&json!({"event": "end", "at": Timestamp::now(), "started": started, "committed": open.committed,
             "repository": pr.repository, "number": pr.number, "head": pr.head, "mark": text, "open": after.open,
@@ -640,7 +711,6 @@ mod tests {
     use crate::forge::Marked;
     use crate::report::Consultation;
     use crate::room::{ChangedFile, PullRequest};
-    use crate::settings::Specialist;
 
     fn now() -> Timestamp {
         "2026-01-20T12:00:00Z".parse().unwrap()
@@ -709,9 +779,11 @@ mod tests {
 
     #[test]
     fn a_mark_fits_and_keeps_its_end() {
-        let text = not_reviewed(&"long ".repeat(60), true);
+        let text = not_reviewed(&"long ".repeat(60), Retry::Hour);
         assert!(text.chars().count() <= 140 && text.ends_with(AGAIN));
-        assert_eq!(not_reviewed("why", false), "Not reviewed: why.");
+        assert_eq!(not_reviewed("why", Retry::Never), "Not reviewed: why.");
+        let text = not_reviewed(&"long ".repeat(60), Retry::Soon);
+        assert!(text.chars().count() <= 140 && text.ends_with(SOON));
     }
 
     #[test]
@@ -723,7 +795,7 @@ mod tests {
             open_questions: vec![],
             left_out: vec![],
         };
-        let mark = |mark| verdict(&outcome(mark), true);
+        let mark = |mark| verdict(&outcome(mark), Retry::Hour);
         assert_eq!(mark(Mark::Passed), ("success", "Passed".to_owned()));
         assert_eq!(mark(Mark::ChangesNeeded).0, "failure");
         let (state, text) = mark(Mark::NeedsPerson("nobody can read: a.bin".to_owned()));
@@ -731,6 +803,8 @@ mod tests {
         assert!(text.starts_with(PERSON) && text.contains("a.bin"));
         let (state, text) = mark(Mark::NotReviewed("why".to_owned()));
         assert_eq!((state, text.ends_with(AGAIN)), ("error", true));
+        let (state, text) = verdict(&outcome(Mark::NotReviewed("why".to_owned())), Retry::Soon);
+        assert_eq!((state, text.ends_with(SOON)), ("error", true));
     }
 
     #[test]
@@ -807,25 +881,56 @@ mod tests {
         assert_eq!(restored(Mark::NotReviewed("why".to_owned())).0, "error");
     }
 
-    #[test]
-    fn what_was_not_checked_is_named_under_changes_needed() {
-        let settings = Settings::parse(
-            r"
-checkers: [{company: a, provider: p, model: m}]
-specialists: []
-max_specialists: 2
+    const TEST_SETTINGS: &str = r"
+reviewer: team/pr-review-desk/reviewer
+advisors: [security, database, contracts]
+max_advisors: 3
+companies: [a, b]
 timeout_minutes: 1
 rules_skip: 'a^'
 no_text: '\.png$'
 rules: []
-",
-        )
-        .unwrap();
+";
+
+    const TEST_ROLES: &str = r#"
+schema_version: 1
+reviewer: {personality: Calm., skills: []}
+advisors:
+  security:
+    seat: REV SEC
+    settles: login
+    harms: [leak]
+    personality: Suspicious.
+    looks_for: Security.
+    skills: []
+  database:
+    seat: REV DB
+    settles: data
+    harms: [data]
+    personality: Concrete.
+    looks_for: Database.
+    skills: []
+  contracts:
+    seat: REV API
+    settles: contracts
+    harms: [user_error, broken_service]
+    personality: Literal.
+    looks_for: Contracts.
+    skills: []
+"#;
+
+    fn test_config() -> DeskConfig {
+        DeskConfig::parse(TEST_SETTINGS, TEST_ROLES).unwrap()
+    }
+
+    #[test]
+    fn what_was_not_checked_is_named_under_changes_needed() {
+        let config = test_config();
         let review = Review {
             risks: vec![],
             checker: None,
             consultations: vec![Consultation {
-                specialist: Specialist::Database,
+                specialist: "database".to_owned(),
                 questions: vec![],
                 report: Err("no answer".to_owned()),
             }],
@@ -852,7 +957,7 @@ rules: []
                 readable: false,
             },
         ];
-        let missed = not_checked(&settings, &review, &files);
+        let missed = not_checked(&config, &review, &files);
         assert_eq!(
             missed,
             [
@@ -860,7 +965,7 @@ rules: []
                 "nobody can read: a.bin".to_owned()
             ]
         );
-        let text = forge::post(&review.outcome, "h", &missed).unwrap();
+        let text = forge::post(&review.outcome, "h", &missed, &config.book).unwrap();
         assert!(text.contains("REV DB") && text.contains("a.bin") && !text.contains("pic.png"));
     }
 
@@ -874,8 +979,19 @@ rules: []
         safety.new_version("1");
         safety.rest_hour(&first, now, "limits did not hold");
         let passed = vec![second.clone()];
-        let specialists = vec![partner];
-        let reason = no_checker_reason(&safety, &[first, second], &passed, &specialists, now);
+        let config = test_config();
+        let plan = Plan {
+            models: Models {
+                reviewer: vec![first, second],
+                advisors: BTreeMap::new(),
+            },
+            omitted: vec![],
+        };
+        let mut passed_advisors = BTreeMap::new();
+        passed_advisors.insert("security".to_owned(), vec![partner]);
+        passed_advisors.insert("database".to_owned(), vec![]);
+        passed_advisors.insert("contracts".to_owned(), vec![]);
+        let reason = no_checker_reason(&safety, &config, &plan, &passed, &passed_advisors, now);
         assert!(reason.contains("limits did not hold"), "{reason}");
         assert!(
             reason.contains("no working specialist from another company"),
@@ -1195,9 +1311,133 @@ mod rounds {
         format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
     }
 
+    const FLEET_MODELS: &[(&str, &str, &str)] = &[
+        ("chk-a", "claude", "a"),
+        ("chk-b", "claude", "b"),
+        ("chk-c", "claude", "c"),
+        ("spec-a", "claude", "a"),
+        ("spec-b", "claude", "b"),
+        ("spec-c", "claude", "c"),
+        ("extra-a", "claude", "a"),
+        ("extra-b", "claude", "b"),
+        ("extra-c", "claude", "c"),
+        ("codex-a", "codex", "a"),
+        ("codex-b", "codex", "b"),
+    ];
+
+    fn account(provider: &str, symbol: &str) -> String {
+        format!("{provider}-{symbol}")
+    }
+
+    const HOST_EXTRA_ACCOUNTS: &[&str] = &["claude-a", "claude-b", "claude-c", "claude-d"];
+
+    fn host_yaml() -> String {
+        let mut out = String::from("schema_version: 1\nprovider_accounts:\n");
+        for name in HOST_EXTRA_ACCOUNTS {
+            out.push_str(&format!(
+                "  {name}:\n    provider: claude\n    harness: paseo\n    native_alias: example-{name}\n    credential: env:EXAMPLE_{}\n    serves: {{}}\n",
+                name.to_uppercase().replace('-', "_")
+            ));
+        }
+        let mut claude = HOST_EXTRA_ACCOUNTS.join(", ");
+        let mut codex = Vec::new();
+        for (symbol, provider, _) in FLEET_MODELS {
+            let name = account(provider, symbol);
+            out.push_str(&format!(
+                "  {name}:\n    provider: {provider}\n    harness: paseo\n    native_alias: example-{name}\n    credential: env:EXAMPLE_{}\n    serves: {{}}\n",
+                name.to_uppercase().replace('-', "_")
+            ));
+            if *provider == "claude" {
+                claude.push_str(", ");
+                claude.push_str(&name);
+            } else {
+                codex.push(name);
+            }
+        }
+        out.push_str(&format!(
+            "routes:\n  claude: [{claude}]\n  codex: [{}]\n",
+            codex.join(", ")
+        ));
+        out
+    }
+
+    const DEFAULT_ROLES: &str = r#"schema_version: 1
+reviewer:
+  personality: Calm and careful.
+  skills: []
+advisors:
+  security:
+    seat: REV SEC
+    settles: login, permissions, personal data
+    harms: [leak]
+    personality: Suspicious by default.
+    looks_for: Your subject is security and personal data.
+    skills: []
+  database:
+    seat: REV DB
+    settles: schema, migrations, stored data
+    harms: [data]
+    personality: Conservative and concrete.
+    looks_for: Your subject is the database and stored data.
+    skills: []
+  contracts:
+    seat: REV API
+    settles: what other code or services expect
+    harms: [user_error, broken_service]
+    personality: Literal and patient.
+    looks_for: Your subject is what other code and other services expect.
+    skills: []
+"#;
+
+    fn chain_lines(models: &[&str]) -> String {
+        if models.is_empty() {
+            return String::new();
+        }
+        models
+            .iter()
+            .map(|model| format!("    - [{model}]\n"))
+            .collect()
+    }
+
+    fn fleet_yaml(plan: &Plan) -> String {
+        let mut out = String::from("schema_version: 2\ndomains:\n");
+        for (symbol, provider, _) in FLEET_MODELS {
+            out.push_str(&format!(
+                "  d-{symbol}: {{provider: {provider}, accounts: [{}]}}\n",
+                account(provider, symbol)
+            ));
+        }
+        out.push_str("models:\n");
+        for (symbol, _, vendor) in FLEET_MODELS {
+            out.push_str(&format!(
+                "  {symbol}: {{domain: d-{symbol}, id: {symbol}, vendor: {vendor}}}\n"
+            ));
+        }
+        out.push_str("chains:\n");
+        out.push_str(&format!("  reviewer:\n{}", chain_lines(plan.reviewer)));
+        out.push_str(&format!("  security:\n{}", chain_lines(plan.security)));
+        out.push_str(&format!("  database:\n{}", chain_lines(plan.database)));
+        out.push_str(&format!("  contracts:\n{}", chain_lines(plan.contracts)));
+        out.push_str("bindings:\n  team/pr-review-desk/reviewer: reviewer\n  advisor/security: security\n  advisor/database: database\n  advisor/contracts: contracts\n");
+        out
+    }
+
+    fn settings_yaml(plan: &Plan, gh: &Path, folder: &Path, repo: &str) -> String {
+        format!(
+            "reviewer: team/pr-review-desk/reviewer\nadvisors: [security, database, contracts]\nmax_advisors: {}\ncompanies: {}\ntimeout_minutes: 5\nrules_skip: 'a^'\nno_text: '\\.png$'\nrules:\n  - {{advisor: security, reason: auth, path: 'auth'}}\n  - {{advisor: database, reason: db, path: '\\.sql$'}}\nlive:\n  server: srv\n  paseo: /bin/false\n  gh: {}\n  project: proj\n  folder: {}\n  repositories: [{}]\n  sessions_per_day: {}\n  at_once: 2\n  replaces: ''\n",
+            plan.max,
+            plan.companies,
+            gh.display(),
+            folder.display(),
+            repo,
+            plan.per_day,
+        )
+    }
+
     struct Harness {
         _home: tempfile::TempDir,
         dir: PathBuf,
+        config: PathBuf,
         repo: String,
         src: PathBuf,
         remote: PathBuf,
@@ -1207,25 +1447,34 @@ mod rounds {
 
     #[derive(Clone, Copy)]
     struct Plan {
-        checkers: &'static str,
-        specialists: &'static str,
+        reviewer: &'static [&'static str],
+        security: &'static [&'static str],
+        database: &'static [&'static str],
+        contracts: &'static [&'static str],
         max: usize,
         per_day: usize,
+        companies: &'static str,
     }
 
     const PLAN: Plan = Plan {
-        checkers: "[{company: a, provider: claude, model: chk-a}, {company: b, provider: claude, model: chk-b}]",
-        specialists: "[{company: b, provider: claude, model: spec-b}, {company: a, provider: claude, model: spec-a}]",
+        reviewer: &["chk-a", "chk-b"],
+        security: &["spec-b", "spec-a"],
+        database: &["spec-b", "spec-a"],
+        contracts: &["spec-b", "spec-a"],
         max: 3,
         per_day: 100,
+        companies: "[a, b, c]",
     };
 
     impl Harness {
         fn new(plan: &Plan) -> Self {
             let home = tempfile::tempdir().unwrap();
             let dir = home.path().to_path_buf();
+            let config = dir.join("config");
             std::fs::create_dir_all(dir.join("desk")).unwrap();
             std::fs::create_dir_all(dir.join("gh-state")).unwrap();
+            std::fs::create_dir_all(config.join("orchestration")).unwrap();
+            std::fs::create_dir_all(config.join("packs")).unwrap();
             let repo = "owner/name".to_owned();
             let src = dir.join("src");
             std::fs::create_dir_all(&src).unwrap();
@@ -1243,8 +1492,6 @@ mod rounds {
                 &remote,
                 &["config", "uploadpack.allowAnySHA1InWant", "true"],
             );
-            // The desk fetches https://github.com/<repo>.git; its own bare cache
-            // points that at the local remote for this test.
             let cache = dir
                 .join("desk/repos")
                 .join(format!("{}.git", repo.replace('/', "__")));
@@ -1270,28 +1517,31 @@ mod rounds {
             std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
             std::fs::write(dir.join("gh-state/state.json"), "{\"prs\": []}").unwrap();
             std::fs::write(
-                dir.join("settings.yml"),
-                format!(
-                    "checkers: {}\nspecialists: {}\nmax_specialists: {}\ntimeout_minutes: 5\nrules_skip: 'a^'\nno_text: '\\.png$'\nrules:\n  - {{specialist: security, reason: auth, path: 'auth'}}\n  - {{specialist: database, reason: db, path: '\\.sql$'}}\nlive:\n  server: srv\n  paseo: /bin/false\n  gh: {}\n  project: proj\n  folder: {}\n  repositories: [{}]\n  sessions_per_day: {}\n  at_once: 2\n  replaces: ''\n",
-                    plan.checkers,
-                    plan.specialists,
-                    plan.max,
-                    gh.display(),
-                    dir.join("desk").display(),
-                    repo,
-                    plan.per_day,
-                ),
+                config.join("orchestration/review-desk.yml"),
+                settings_yaml(plan, &gh, &dir.join("desk"), &repo),
             )
             .unwrap();
+            std::fs::write(config.join("packs/advisors.yml"), DEFAULT_ROLES).unwrap();
+            std::fs::write(config.join("orchestration/fleet.yml"), fleet_yaml(plan)).unwrap();
+            std::fs::write(config.join("host.yml"), host_yaml()).unwrap();
             Self {
                 _home: home,
                 dir,
+                config,
                 repo,
                 src,
                 remote,
                 base,
                 paseo: Paseo::default(),
             }
+        }
+
+        fn write(&self, relative: &str, text: &str) {
+            let path = self.config.join(relative);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(path, text).unwrap();
         }
 
         fn world(&self) -> std::sync::MutexGuard<'_, World> {
@@ -1359,7 +1609,7 @@ mod rounds {
         }
 
         async fn start(&self, shift: &mut Shift) -> Result<(), String> {
-            shift.round(&self.dir.join("settings.yml")).await
+            shift.round(&self.config, None).await
         }
 
         async fn drain(shift: &mut Shift) {
@@ -1417,6 +1667,83 @@ mod rounds {
                 .and_then(|text| serde_json::from_str(&text).ok())
                 .unwrap_or(Value::Null)
         }
+
+        fn settings_text(&self, plan: &Plan) -> String {
+            settings_yaml(
+                plan,
+                &self.dir.join("gh"),
+                &self.dir.join("desk"),
+                &self.repo,
+            )
+        }
+
+        async fn round_active(&self, shift: &mut Shift, state: &Path) -> Result<(), String> {
+            let result = shift.round(&self.config, Some(state)).await;
+            Self::drain(shift).await;
+            result
+        }
+
+        fn log(&self) -> Vec<Value> {
+            std::fs::read_to_string(self.dir.join("desk/reviews.jsonl"))
+                .unwrap_or_default()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect()
+        }
+
+        fn results(&self) -> Vec<Value> {
+            let mut files: Vec<PathBuf> = std::fs::read_dir(self.dir.join("desk/results"))
+                .map(|entries| {
+                    entries
+                        .flatten()
+                        .map(|entry| entry.path())
+                        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+                        .collect()
+                })
+                .unwrap_or_default();
+            files.sort();
+            files
+                .iter()
+                .map(|path| serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap())
+                .collect()
+        }
+
+        fn probe_models(&self) -> Vec<String> {
+            self.world()
+                .agents
+                .iter()
+                .filter(|agent| agent.cwd.contains("/probe/"))
+                .map(|agent| agent.model.clone())
+                .collect()
+        }
+    }
+
+    fn test_timestamp_old() -> String {
+        (Timestamp::now() - 2.hours()).to_string()
+    }
+
+    fn activate(state: &Path, yaml: &str) {
+        use kontor_fleet_activation::{
+            ACTIVATION_V1, FLEET_ACTIVATION_FILE, FLEET_HISTORY_DIR, FleetActivation,
+        };
+        let snapshot = kontor_fleet::FleetSnapshot::parse_policy(yaml).unwrap();
+        let hash = snapshot.hash().clone();
+        let history = state.join(FLEET_HISTORY_DIR);
+        std::fs::create_dir_all(&history).unwrap();
+        let path = history.join(format!("{hash}.yml"));
+        std::fs::write(&path, yaml).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let record = FleetActivation {
+            schema_version: ACTIVATION_V1,
+            source_bundle_hash: None,
+            policy_hash: hash,
+            policy_schema_version: 2,
+            core_team_revision_hash: None,
+            activated_at: "2026-12-26T00:00:00Z".to_owned(),
+        };
+        let record_path = state.join(FLEET_ACTIVATION_FILE);
+        std::fs::write(&record_path, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
+        std::fs::set_permissions(&record_path, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
 
     fn yellow_files() -> Vec<(&'static str, &'static [u8])> {
@@ -1599,7 +1926,9 @@ mod rounds {
     #[tokio::test]
     async fn a_refusal_rests_only_the_model_it_names() {
         let h = Harness::new(&Plan {
-            specialists: "[{company: b, provider: claude, model: spec-b}, {company: c, provider: claude, model: spec-c}]",
+            security: &["spec-b", "spec-c"],
+            database: &["spec-b", "spec-a"],
+            contracts: &["spec-b", "spec-a"],
             ..PLAN
         });
         h.says("spec-b", "REV SEC", Says::Refuse);
@@ -1620,11 +1949,38 @@ mod rounds {
 
     #[tokio::test]
     async fn a_complete_review_with_an_unknown_refusal_does_not_pause_the_desk() {
-        let h = Harness::new(&Plan {
-            checkers: "[{company: a, provider: claude, model: m-a, effort: max}, {company: b, provider: claude, model: m-b, effort: max}]",
-            specialists: "[{company: b, provider: claude, model: m-b, effort: high}, {company: c, provider: claude, model: spec-c}, {company: a, provider: claude, model: m-a, effort: high}]",
-            ..PLAN
-        });
+        let h = Harness::new(&PLAN);
+        h.write(
+            "orchestration/fleet.yml",
+            r"schema_version: 2
+domains:
+  da: {provider: claude, accounts: [claude-a]}
+  db: {provider: claude, accounts: [claude-b]}
+  dc: {provider: claude, accounts: [claude-c]}
+  dd: {provider: claude, accounts: [claude-d]}
+models:
+  ma: {domain: da, id: m-a, vendor: a, efforts: [max]}
+  mb1: {domain: db, id: m-b, vendor: b, efforts: [max]}
+  mb2: {domain: dc, id: m-b, vendor: b, efforts: [high]}
+  sc: {domain: dd, id: spec-c, vendor: c}
+chains:
+  reviewer:
+    - [ma@max]
+    - [mb1@max]
+  security:
+    - [mb2@high]
+    - [sc]
+  database:
+    - [sc]
+  contracts:
+    - [sc]
+bindings:
+  team/pr-review-desk/reviewer: reviewer
+  advisor/security: security
+  advisor/database: database
+  advisor/contracts: contracts
+",
+        );
         h.says("m-b", "REV SEC", Says::Refuse);
         h.pr(1, &[("auth.rs", b"fn a() {}\n")]);
         let mut shift = h.shift();
@@ -1639,8 +1995,10 @@ mod rounds {
     #[tokio::test]
     async fn no_checker_left_still_writes_the_page_and_closes_rooms() {
         let h = Harness::new(&Plan {
-            checkers: "[{company: a, provider: claude, model: chk-a}]",
-            specialists: "[{company: b, provider: claude, model: spec-b}]",
+            reviewer: &["chk-a"],
+            security: &["spec-b"],
+            database: &["spec-b"],
+            contracts: &["spec-b"],
             ..PLAN
         });
         h.says("chk-a", "REV A", Says::Refuse);
@@ -1692,8 +2050,10 @@ mod rounds {
 
         // An unproven specialist never gets a session in place of the working one.
         let h = Harness::new(&Plan {
-            checkers: "[{company: a, provider: claude, model: chk-a}]",
-            specialists: "[{company: b, provider: claude, model: spec-b}, {company: b, provider: claude, model: spec-c}]",
+            reviewer: &["chk-a"],
+            security: &["spec-b", "spec-c"],
+            database: &["spec-b", "spec-c"],
+            contracts: &["spec-b", "spec-c"],
             ..PLAN
         });
         h.world().probe_fail.push("spec-b".to_owned());
@@ -1850,6 +2210,396 @@ mod rounds {
             h.posts(1)[0].contains("<!-- kontor-pr-desk ") && h.posts(1)[0].ends_with(" look -->")
         );
         assert!(h.mark(1).1.starts_with(PERSON));
+    }
+
+    #[tokio::test]
+    async fn an_active_chain_change_changes_models_without_a_restart() {
+        let h = Harness::new(&PLAN);
+        let state = tempfile::tempdir().unwrap();
+        let active_a = fleet_yaml(&Plan {
+            reviewer: &["chk-a"],
+            security: &["spec-a", "spec-b"],
+            database: &["spec-a", "spec-b"],
+            contracts: &["spec-a", "spec-b"],
+            ..PLAN
+        });
+        activate(state.path(), &active_a);
+        let mut shift = h.shift();
+        h.pr(1, &[("auth.rs", b"fn a() {}\n")]);
+        h.round_active(&mut shift, state.path()).await.unwrap();
+        assert_eq!(h.mark(1).0, "SUCCESS");
+        let first = h.reviews();
+        assert!(
+            first.contains(&("REV A".to_owned(), "chk-a".to_owned())),
+            "{first:?}"
+        );
+        assert!(
+            first.contains(&("REV SEC".to_owned(), "spec-b".to_owned())),
+            "advisor must be from another company than the reviewer: {first:?}"
+        );
+        assert!(
+            !first.contains(&("REV SEC".to_owned(), "spec-a".to_owned())),
+            "{first:?}"
+        );
+
+        // A new active fleet policy changes the chains for the next round,
+        // while the draft fleet file still names the first reviewer.
+        let active_b = fleet_yaml(&Plan {
+            reviewer: &["chk-b"],
+            security: &["spec-b", "spec-a"],
+            database: &["spec-b", "spec-a"],
+            contracts: &["spec-b", "spec-a"],
+            ..PLAN
+        });
+        activate(state.path(), &active_b);
+        let before = h.reviews().len();
+        h.pr(2, &[("auth.rs", b"fn b() {}\n")]);
+        h.round_active(&mut shift, state.path()).await.unwrap();
+        assert_eq!(h.mark(2).0, "SUCCESS");
+        let second = &h.reviews()[before..];
+        assert!(
+            second.contains(&("REV A".to_owned(), "chk-b".to_owned())),
+            "{second:?}"
+        );
+        assert!(
+            second.contains(&("REV SEC".to_owned(), "spec-a".to_owned())),
+            "{second:?}"
+        );
+        assert!(
+            !second.contains(&("REV SEC".to_owned(), "spec-b".to_owned())),
+            "{second:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_draft_chain_change_changes_models_without_a_restart() {
+        let h = Harness::new(&PLAN);
+        let mut shift = h.shift();
+        h.pr(1, &[("auth.rs", b"fn a() {}\n")]);
+        h.round(&mut shift).await.unwrap();
+        assert!(
+            h.reviews()
+                .contains(&("REV A".to_owned(), "chk-a".to_owned()))
+        );
+        h.write(
+            "orchestration/fleet.yml",
+            &fleet_yaml(&Plan {
+                reviewer: &["chk-b"],
+                ..PLAN
+            }),
+        );
+        h.pr(2, &[("auth.rs", b"fn b() {}\n")]);
+        h.round(&mut shift).await.unwrap();
+        assert!(
+            h.reviews()
+                .iter()
+                .filter(|(seat, model)| seat == "REV A" && model == "chk-b")
+                .count()
+                >= 1
+        );
+    }
+
+    #[tokio::test]
+    async fn first_reviewer_refusal_uses_next_model_and_names_the_failed_one() {
+        let h = Harness::new(&PLAN);
+        h.says("chk-a", "REV A", Says::Refuse);
+        h.pr(1, &[("auth.rs", b"fn a() {}\n")]);
+        let mut shift = h.shift();
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(h.mark(1).0, "SUCCESS");
+        let reviews = h.reviews();
+        assert!(
+            reviews.contains(&("REV A".to_owned(), "chk-a".to_owned()))
+                && reviews.contains(&("REV A".to_owned(), "chk-b".to_owned())),
+            "{reviews:?}"
+        );
+        assert!(
+            reviews.contains(&("REV SEC".to_owned(), "spec-a".to_owned())),
+            "advisor must follow the actual reviewer company: {reviews:?}"
+        );
+        let results = h.results();
+        let failures = results.last().unwrap()["review"]["failures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>();
+        assert!(
+            failures
+                .iter()
+                .any(|failure| failure.contains("REV A on chk-a")
+                    && failure.contains(session::LIMIT)),
+            "{failures:?}"
+        );
+        // The failed model rests; the next review does not ask it again.
+        h.pr(2, &[("auth.rs", b"fn b() {}\n")]);
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(h.mark(2).0, "SUCCESS");
+        let first_checker_tries = h
+            .reviews()
+            .iter()
+            .filter(|(seat, model)| seat == "REV A" && model == "chk-a")
+            .count();
+        assert_eq!(first_checker_tries, 1, "{:?}", h.reviews());
+    }
+
+    #[tokio::test]
+    async fn a_partner_refusal_retries_at_once_only_while_a_pair_is_left() {
+        let h = Harness::new(&PLAN);
+        h.says("spec-b", "REV SEC", Says::Refuse);
+        h.pr(1, &[("auth.rs", b"fn a() {}\n")]);
+        let mut shift = h.shift();
+        h.round(&mut shift).await.unwrap();
+        let (state, text) = h.mark(1);
+        assert_eq!(state, "ERROR");
+        assert!(text.ends_with(SOON), "{text}");
+        assert!(h.posts(1).is_empty());
+
+        // A restart between the two tries still retries at once, because the
+        // mark says so and the other reviewer/advisor pair works.
+        h.world().probe_fail.push("spec-b".to_owned());
+        let mut restarted = h.shift();
+        h.round(&mut restarted).await.unwrap();
+        assert_eq!(h.mark(1).0, "SUCCESS");
+        let reviews = h.reviews();
+        assert!(
+            reviews.contains(&("REV A".to_owned(), "chk-b".to_owned())),
+            "{reviews:?}"
+        );
+        assert!(
+            reviews.contains(&("REV SEC".to_owned(), "spec-a".to_owned())),
+            "{reviews:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refusal_without_a_working_pair_waits_an_hour() {
+        let h = Harness::new(&Plan {
+            security: &["spec-b"],
+            database: &["spec-b"],
+            contracts: &["spec-b"],
+            ..PLAN
+        });
+        h.says("spec-b", "REV SEC", Says::Refuse);
+        h.pr(1, &[("auth.rs", b"fn a() {}\n")]);
+        let mut shift = h.shift();
+        h.round(&mut shift).await.unwrap();
+        let (state, text) = h.mark(1);
+        assert_eq!(state, "ERROR");
+        assert!(text.ends_with(AGAIN), "{text}");
+        let before = h.reviews().len();
+        let _ = h.round(&mut shift).await;
+        assert_eq!(h.reviews().len(), before, "the hour has not passed");
+        assert!(h.mark(1).1.ends_with(AGAIN));
+    }
+
+    #[tokio::test]
+    async fn a_third_failed_try_is_not_tried_again() {
+        let h = Harness::new(&PLAN);
+        h.says("chk-a", "REV A", Says::Refuse);
+        h.says("chk-b", "REV A", Says::Refuse);
+        h.pr(1, &[("auth.rs", b"fn a() {}\n")]);
+        for (try_number, expect_retry) in [(1, true), (2, true), (3, false)] {
+            let mut shift = h.shift();
+            if try_number > 1 {
+                h.edit(|state| {
+                    state["prs"][0]["status"]["createdAt"] = json!(test_timestamp_old());
+                });
+            }
+            h.round(&mut shift).await.unwrap();
+            let (state, text) = h.mark(1);
+            assert_eq!(state, "ERROR");
+            assert_eq!(
+                text.ends_with(AGAIN),
+                expect_retry,
+                "try {try_number}: {text}"
+            );
+            if try_number == 3 {
+                assert_eq!(text, "Not reviewed: no checker available.");
+            }
+        }
+        let before = h.reviews().len();
+        let mut restarted = h.shift();
+        h.edit(|state| {
+            state["prs"][0]["status"]["createdAt"] = json!(test_timestamp_old());
+        });
+        h.round(&mut restarted).await.unwrap();
+        assert_eq!(h.reviews().len(), before, "a third failure is final");
+        assert!(
+            h.log()
+                .iter()
+                .filter(|line| line["event"] == "start")
+                .count()
+                == 3
+        );
+    }
+
+    #[tokio::test]
+    async fn an_advisor_uses_its_own_chain_and_another_company() {
+        let h = Harness::new(&Plan {
+            reviewer: &["chk-a"],
+            security: &["spec-a", "spec-b"],
+            database: &["spec-c", "spec-a"],
+            contracts: &["extra-b", "extra-a"],
+            ..PLAN
+        });
+        let settings = h.settings_text(&PLAN).replace(
+            "rules:\n",
+            "rules:\n  - {advisor: contracts, reason: api, path: 'api'}\n",
+        );
+        h.write("orchestration/review-desk.yml", &settings);
+        h.pr(
+            1,
+            &[
+                ("auth.rs", b"fn a() {}\n"),
+                ("m.sql", b"select 1;\n"),
+                ("api.rs", b"pub fn api() {}\n"),
+            ],
+        );
+        let mut shift = h.shift();
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(h.mark(1).0, "SUCCESS");
+        let reviews = h.reviews();
+        for expected in [
+            ("REV SEC", "spec-b"),
+            ("REV DB", "spec-c"),
+            ("REV API", "extra-b"),
+        ] {
+            assert!(
+                reviews.contains(&(expected.0.to_owned(), expected.1.to_owned())),
+                "missing {expected:?}: {reviews:?}"
+            );
+        }
+        for forbidden in [
+            ("REV SEC", "spec-a"),
+            ("REV DB", "spec-a"),
+            ("REV API", "extra-a"),
+        ] {
+            assert!(
+                !reviews.contains(&(forbidden.0.to_owned(), forbidden.1.to_owned())),
+                "same company received code: {reviews:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_speciality_is_added_in_the_settings_alone() {
+        let h = Harness::new(&PLAN);
+        // The contracts advisor keeps user_error and billing owns broken_service.
+        let roles = DEFAULT_ROLES.replace(
+            "    harms: [user_error, broken_service]",
+            "    harms: [user_error]",
+        ) + "  billing:\n    seat: REV BILL\n    settles: billing and invoices\n    harms: [broken_service]\n    personality: Exact.\n    looks_for: Your subject is billing.\n    skills: []\n";
+        h.write("packs/advisors.yml", &roles);
+        let settings = h
+            .settings_text(&PLAN)
+            .replace("max_advisors: 3", "max_advisors: 4")
+            .replace(
+                "advisors: [security, database, contracts]",
+                "advisors: [security, database, contracts, billing]",
+            )
+            .replace(
+                "rules:\n",
+                "rules:\n  - {advisor: billing, reason: bills, path: 'bill'}\n",
+            );
+        h.write("orchestration/review-desk.yml", &settings);
+        let fleet = fleet_yaml(&PLAN)
+            .replace(
+                "  contracts:\n    - [spec-b]\n    - [spec-a]\n",
+                "  contracts:\n    - [spec-b]\n    - [spec-a]\n  billing:\n    - [spec-b]\n    - [spec-a]\n",
+            )
+            .replace(
+                "  advisor/contracts: contracts\n",
+                "  advisor/contracts: contracts\n  advisor/billing: billing\n",
+            );
+        h.write("orchestration/fleet.yml", &fleet);
+
+        h.pr(1, &[("bill.rs", b"let total = 1;\n")]);
+        let mut shift = h.shift();
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(h.mark(1).0, "SUCCESS");
+        assert!(
+            h.reviews().iter().any(|(seat, _)| seat == "REV BILL"),
+            "the rule asked the new advisor: {:?}",
+            h.reviews()
+        );
+
+        let question = r#"{"file":"bill.rs","line":1,"question":"Can the invoice be wrong?","harm":"leak","ask":"billing"}"#;
+        h.says("chk-a", "REV A", Says::Report(checker("", question)));
+        h.pr(2, &[("bill.rs", b"let total = 2;\n")]);
+        h.round(&mut shift).await.unwrap();
+        let last = h.results().into_iter().last().unwrap();
+        let consultations = last["review"]["consultations"].as_array().unwrap();
+        assert!(
+            consultations.iter().any(|c| c["specialist"] == "billing"),
+            "the question asked the new advisor: {consultations:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn disallowed_companies_and_uncontained_providers_never_get_a_session() {
+        let h = Harness::new(&Plan {
+            reviewer: &["codex-a", "chk-c", "chk-a"],
+            security: &["codex-b", "spec-b"],
+            database: &["spec-b"],
+            contracts: &["spec-b"],
+            companies: "[a, b]",
+            ..PLAN
+        });
+        h.pr(1, &[("auth.rs", b"fn a() {}\n")]);
+        let mut shift = h.shift();
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(h.mark(1).0, "SUCCESS");
+        let reviews = h.reviews();
+        assert!(
+            reviews
+                .iter()
+                .all(|(_, model)| !model.starts_with("codex-") && model != "chk-c"),
+            "{reviews:?}"
+        );
+        assert!(
+            reviews.contains(&("REV A".to_owned(), "chk-a".to_owned())),
+            "{reviews:?}"
+        );
+        let omitted = shift.omitted_logged.join("\n");
+        assert!(
+            omitted.contains("cannot be limited to reading"),
+            "{omitted}"
+        );
+        assert!(
+            omitted.contains("company `c` is not in companies"),
+            "{omitted}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_limits_test_checks_each_model_once() {
+        let h = Harness::new(&PLAN);
+        h.pr(1, &[("auth.rs", b"fn a() {}\n")]);
+        let mut shift = h.shift();
+        h.round(&mut shift).await.unwrap();
+        let probes = h.probe_models();
+        for model in ["chk-a", "chk-b", "spec-a", "spec-b"] {
+            assert_eq!(
+                probes.iter().filter(|seen| seen.as_str() == model).count(),
+                1,
+                "{model} was tested more than once: {probes:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_broken_fleet_does_not_break_a_running_review() {
+        let h = Harness::new(&PLAN);
+        h.world().slow.insert("chk-a".to_owned(), 100);
+        h.pr(1, &[("auth.rs", b"fn a() {}\n")]);
+        let mut shift = h.shift();
+        h.start(&mut shift).await.unwrap();
+        h.write("orchestration/fleet.yml", "schema_version: 2\nchains: [\n");
+        let error = h.start(&mut shift).await.unwrap_err();
+        assert!(error.contains("orchestration/fleet.yml"), "{error}");
+        Harness::drain(&mut shift).await;
+        assert_eq!(h.mark(1).0, "SUCCESS");
     }
 
     #[test]
