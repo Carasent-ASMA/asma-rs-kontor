@@ -3518,6 +3518,7 @@ def _dispatch(
             slow_started = time.monotonic()
             if qa:
                 _workspace(place)
+                _check_verified_qa(place)
             else:
                 _checkout(place)
             if "reuse" in attempt:
@@ -3549,8 +3550,6 @@ def _dispatch(
                 and guidance._hash(events) == readiness["history"],
                 "Readiness or placement changed before work input.",
             )
-            if qa:
-                _check_verified_qa(place)
             # The route choice is quick to repeat; slow placement reads go first.
             fresh = direct.resolve_direct(
                 path,

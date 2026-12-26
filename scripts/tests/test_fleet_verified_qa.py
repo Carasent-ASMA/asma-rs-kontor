@@ -8,6 +8,7 @@ import sys
 import tempfile
 import time
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -927,12 +928,26 @@ class WatchedQARecovery(unittest.TestCase):
         with patch.object(dispatch, "_check_verified_qa", check):
             return self._deliver(supervise=True, **kwargs)
 
+    def advancing_clock(self):
+        current = [datetime.now(timezone.utc)]
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                value = current[0]
+                return value if tz is not None else value.replace(tzinfo=None)
+
+        def advance(_place):
+            current[0] = datetime(2100, 1, 1, tzinfo=timezone.utc)
+
+        return Clock, advance
+
     def test_placing_expiry_during_qa_check_stops_before_seat(self):
-        with self.assertRaises(ValueError):
-            self.deliver_during(
-                "placing",
-                lambda place: place.update(expires_at="2001-01-01T00:00:00Z"),
-            )
+        Clock, advance = self.advancing_clock()
+        with patch.object(dispatch, "datetime", Clock), self.assertRaisesRegex(
+            ValueError, "^Placement window expired\\.$"
+        ):
+            self.deliver_during("placing", advance)
         self.assertEqual(self.fired, ["placing"])
         self.assertEqual(self.agents, [])
         self.assertEqual(self.sends, [])
@@ -956,12 +971,37 @@ class WatchedQARecovery(unittest.TestCase):
         self.assertEqual(self.sends, [])
 
     def test_release_expiry_during_qa_check_prevents_send(self):
-        with self.assertRaises(ValueError):
-            self.deliver_during(
-                "release",
-                lambda place: place.update(expires_at="2001-01-01T00:00:00Z"),
-            )
+        Clock, advance = self.advancing_clock()
+        original = dispatch.direct.resolve_direct
+
+        def future_route(*args, **kwargs):
+            route = original(*args, **kwargs)
+            route["receipt"] = {
+                "body": {"selected_validity": {"valid_until": "2101-01-01T00:00:00Z"}}
+            }
+            return route
+
+        with (
+            patch.object(dispatch, "datetime", Clock),
+            patch.object(dispatch.direct, "resolve_direct", future_route),
+            self.assertRaisesRegex(ValueError, "^Placement window expired\\.$"),
+        ):
+            self.deliver_during("release", advance)
         self.assertEqual(self.fired, ["release"])
+        self.assertEqual(len(self.agents), 1)
+        self.assertEqual(self.sends, [])
+
+    def test_release_fresh_input_during_qa_check_prevents_leadless_send(self):
+        def fresh_input(_place):
+            self.agents[-1]["rows"].append(
+                dict(type="user_message", text="New input.\n", messageId="fresh")
+            )
+
+        self.assertNotIn("PASEO_AGENT_ID", os.environ)
+        with self.assertRaisesRegex(ValueError, "Placement is not settled"):
+            self.deliver_during("release", fresh_input)
+        self.assertEqual(self.fired, ["release"])
+        self.assertEqual(len(self.agents), 1)
         self.assertEqual(self.sends, [])
 
     def test_release_slow_limit_during_qa_check_prevents_send(self):
