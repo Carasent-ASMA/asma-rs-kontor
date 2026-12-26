@@ -240,14 +240,14 @@ fn list(
             omit(omitted, role, &route_name, reason);
             continue;
         }
-        if !kontor_runtime_paseo::review_containment_supported(&resolved.route_provider) {
+        if !kontor_runtime_paseo::review_containment_supported(&resolved.native_alias) {
             omit(
                 omitted,
                 role,
                 &route_name,
                 format!(
                     "provider `{}` cannot be limited to reading",
-                    resolved.route_provider
+                    resolved.native_alias
                 ),
             );
             continue;
@@ -521,6 +521,34 @@ routes:
         ));
         assert!(kontor_runtime_paseo::review_containment_supported("claude"));
         assert!(!kontor_runtime_paseo::review_containment_supported("codex"));
+    }
+
+    #[test]
+    fn containment_uses_the_native_alias_started_by_paseo() {
+        let host = HOST.replace(
+            "    native_alias: claude-main\n",
+            "    native_alias: desk-laptop\n",
+        );
+        let plan = plan_with(SETTINGS, FLEET, &host);
+        assert!(
+            plan.omitted.iter().any(|omitted| {
+                omitted.role == "reviewer"
+                    && omitted.route.contains("anthropic/son")
+                    && omitted
+                        .reason
+                        .contains("provider `desk-laptop` cannot be limited to reading")
+            }),
+            "{:?}",
+            plan.omitted
+        );
+        assert!(
+            plan.models
+                .reviewer
+                .iter()
+                .all(|model| model.provider != "desk-laptop"),
+            "{:?}",
+            plan.models.reviewer
+        );
     }
 
     #[test]

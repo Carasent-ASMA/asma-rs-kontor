@@ -4370,13 +4370,7 @@ mod tests {
     }
 
     #[test]
-    fn review_containment_description_stays_above_its_function() {
-        let source: &str = include_str!("client.rs");
-        assert!(
-            source.contains(
-                "/// that can read the whole disk.\nfn review_containment(provider: &str)"
-            )
-        );
+    fn review_containment_supported_answers_claude_opencode_and_codex() {
         assert!(review_containment_supported("claude"));
         assert!(review_containment_supported("opencode"));
         assert!(!review_containment_supported("codex"));

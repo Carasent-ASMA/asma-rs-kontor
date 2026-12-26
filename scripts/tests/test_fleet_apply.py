@@ -1566,6 +1566,48 @@ def test_failed_added_desk_file_is_removed_from_both_folders(kontor):
     assert (aside / "orchestration/review-desk.yml").read_text() == DESK_SETTINGS
 
 
+def test_copy_writes_a_new_desk_file_with_no_expected_content(kontor, monkeypatch):
+    (kontor.config / "orchestration/review-desk.yml").write_text(DESK_SETTINGS)
+    kontor.project.current(force=True)
+    plan = apply.prepare(kontor.config)
+    seen = []
+    original_put = apply._put
+
+    def record_put(path, data, *args, **kwargs):
+        if path == kontor.folder / "orchestration/review-desk.yml":
+            seen.append((args, kwargs))
+        return original_put(path, data, *args, **kwargs)
+
+    monkeypatch.setattr(apply, "_put", record_put)
+    apply._copy(plan, plan.files)
+    assert seen == [((), {"expected": None})]
+    assert (kontor.folder / "orchestration/review-desk.yml").read_text() == DESK_SETTINGS
+
+
+def test_undo_leaves_a_new_desk_file_changed_after_copy_in_the_service_folder(kontor, monkeypatch):
+    (kontor.config / "orchestration/review-desk.yml").write_text(DESK_SETTINGS)
+    kontor.project.current(force=True)
+    plan = apply.prepare(kontor.config)
+    original_copy = apply._copy
+
+    def copy_then_change_and_fail(plan, files):
+        original_copy(plan, files)
+        if files is plan.files:
+            path = kontor.folder / "orchestration/review-desk.yml"
+            path.write_text(DESK_SETTINGS + "# changed by hand\n")
+            raise apply.ApplyError("copy failed")
+        return original_copy(plan, files)
+
+    monkeypatch.setattr(apply, "_copy", copy_then_change_and_fail)
+    with pytest.raises(apply.ApplyError, match="copy failed") as reason:
+        apply.execute(plan, plan.approval)
+    assert "previous fleet is back" in str(reason.value)
+    assert not (kontor.config / "orchestration/review-desk.yml").exists()
+    assert (kontor.folder / "orchestration/review-desk.yml").read_text() == (
+        DESK_SETTINGS + "# changed by hand\n"
+    )
+
+
 # --------------------------------------------------------------------------- round three
 
 @pytest.mark.parametrize("name", ["SIGTERM", "SIGINT"])
