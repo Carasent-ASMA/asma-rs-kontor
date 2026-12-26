@@ -13,6 +13,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 use crate::report::{Consultation, Harm, Report};
 use crate::room::{ChangedFile, PullRequest, Risk, risks};
@@ -52,6 +53,9 @@ pub struct Pending {
     pub consultations: Vec<Consultation>,
     /// The completed seat for each consultation, aligned with `consultations`.
     pub seats: Vec<Option<Seat>>,
+    /// A receipt binding each completed report and seat to its own consultation,
+    /// aligned with `consultations`.
+    pub receipts: Vec<Option<String>>,
 }
 
 impl Pending {
@@ -74,14 +78,77 @@ impl Pending {
 
     fn consistent(&self) -> bool {
         self.seats.len() == self.consultations.len()
+            && self.receipts.len() == self.consultations.len()
             && self
                 .consultations
                 .iter()
                 .zip(&self.seats)
-                .all(|(consultation, seat)| consultation.report.is_ok() == seat.is_some())
+                .zip(&self.receipts)
+                .all(|((consultation, seat), receipt)| {
+                    consultation.report.is_ok() == seat.is_some()
+                        && consultation.report.is_ok() == receipt.is_some()
+                })
     }
 
-    /// Whether this evidence belongs to the same review inputs.
+    fn binding(
+        &self,
+        index: usize,
+        consultation: &Consultation,
+        report: &Report,
+        seat: &Seat,
+    ) -> String {
+        let value = json!({
+            "repository": self.repository,
+            "number": self.number,
+            "base": self.base,
+            "head": self.head,
+            "title": self.title,
+            "body": self.body,
+            "policy": self.policy,
+            "index": index,
+            "specialist": consultation.specialist,
+            "questions": consultation.questions,
+            "seat": seat,
+            "report": report,
+        });
+        format!("{:016x}", stable_hash(&value.to_string()))
+    }
+
+    fn bindings_valid(&self) -> bool {
+        if !self.consistent() {
+            return false;
+        }
+        self.consultations
+            .iter()
+            .zip(&self.seats)
+            .zip(&self.receipts)
+            .enumerate()
+            .all(|(index, ((consultation, seat), receipt))| {
+                match (&consultation.report, seat, receipt) {
+                    (Ok(report), Some(seat), Some(receipt)) => {
+                        receipt == &self.binding(index, consultation, report, seat)
+                    }
+                    (Err(_), None, None) => true,
+                    _ => false,
+                }
+            })
+    }
+
+    /// Store one completed consultation with the receipt that binds its report
+    /// and session to this exact role and set of questions.
+    pub fn complete(&mut self, index: usize, report: Report, seat: Seat) {
+        let Some(consultation) = self.consultations.get(index) else {
+            return;
+        };
+        let receipt = self.binding(index, consultation, &report, &seat);
+        let consultation = &mut self.consultations[index];
+        consultation.report = Ok(report);
+        self.seats[index] = Some(seat);
+        self.receipts[index] = Some(receipt);
+    }
+
+    /// Whether this evidence belongs to the same review inputs and its report
+    /// receipts are intact.
     #[must_use]
     pub fn matches(&self, pr: &PullRequest, policy: &str) -> bool {
         self.repository == pr.repository
@@ -91,7 +158,7 @@ impl Pending {
             && self.title == pr.title
             && self.body == pr.body
             && self.policy == policy
-            && self.consistent()
+            && self.bindings_valid()
     }
 
     fn same_review(&self, other: &Self) -> bool {
@@ -111,6 +178,9 @@ impl Pending {
     /// # Errors
     /// Names the inconsistent or unsafe part.
     pub fn validate(&self, settings: &Settings, files: &[ChangedFile]) -> Result<(), String> {
+        if !self.consistent() {
+            return Err("saved coverage has inconsistent seats or receipts".to_owned());
+        }
         let expected_risks = risks(files, settings);
         if self.risks != expected_risks {
             return Err("saved risks do not match this change and policy".to_owned());
@@ -166,8 +236,13 @@ impl Pending {
             return Err("saved coverage does not name the exact required specialists".to_owned());
         }
         let mut seen: Vec<Specialist> = Vec::new();
-        for ((consultation, seat), (who, questions)) in
-            self.consultations.iter().zip(&self.seats).zip(&expected)
+        let mut agents: Vec<String> = vec![self.checker_seat.agent.clone()];
+        for (index, ((consultation, seat), (who, questions))) in self
+            .consultations
+            .iter()
+            .zip(&self.seats)
+            .zip(&expected)
+            .enumerate()
         {
             if seen.contains(&consultation.specialist) {
                 return Err("saved coverage names a specialist twice".to_owned());
@@ -179,8 +254,8 @@ impl Pending {
                         .to_owned(),
                 );
             }
-            match (&consultation.report, seat) {
-                (Ok(report), Some(seat)) => {
+            match (&consultation.report, seat, &self.receipts[index]) {
+                (Ok(report), Some(seat), Some(receipt)) => {
                     if seat.agent.trim().is_empty() || !settings.specialists.contains(&seat.model) {
                         return Err(
                             "saved specialist session is not a configured specialist".to_owned()
@@ -191,14 +266,26 @@ impl Pending {
                             "saved specialist session shares the checker's company".to_owned()
                         );
                     }
+                    if agents.contains(&seat.agent) {
+                        return Err(
+                            "saved coverage reuses one session for two required roles".to_owned()
+                        );
+                    }
+                    agents.push(seat.agent.clone());
                     validate_report(
                         report,
                         Some(questions.len()),
                         &self.unreadable,
                         "specialist",
                     )?;
+                    if receipt != &self.binding(index, consultation, report, seat) {
+                        return Err(
+                            "saved specialist report is not bound to its own consultation"
+                                .to_owned(),
+                        );
+                    }
                 }
-                (Err(_), None) => {}
+                (Err(_), None, None) => {}
                 _ => return Err("saved coverage has inconsistent seats".to_owned()),
             }
         }
@@ -323,7 +410,7 @@ pub fn policy(settings: &Settings) -> String {
     serde_json::to_string(&policy).unwrap_or_default()
 }
 
-fn stable_hash(text: &str) -> u64 {
+pub(crate) fn stable_hash(text: &str) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325_u64;
     for byte in text.bytes() {
         hash ^= u64::from(byte);
@@ -334,6 +421,16 @@ fn stable_hash(text: &str) -> u64 {
 
 fn key_hash(policy: &str, title: &str, body: &str) -> u64 {
     stable_hash(&format!("{policy}\u{1f}{title}\u{1f}{body}"))
+}
+
+/// Stable identity of every review input that can shape a result.
+#[must_use]
+pub fn scope(pr: &PullRequest, policy: &str) -> String {
+    let text = format!(
+        "{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}",
+        pr.repository, pr.number, pr.base, pr.head, pr.title, pr.body, policy
+    );
+    format!("{:016x}", stable_hash(&text))
 }
 
 fn file_name(
@@ -378,11 +475,110 @@ fn path_of(folder: &Path, pending: &Pending) -> PathBuf {
     ))
 }
 
+/// Durable marker that an unfinished review checkpoint exists, kept apart from
+/// the checkpoint so deleting the checkpoint cannot silently look like a fresh
+/// review.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Guard {
+    repository: String,
+    number: u64,
+    base: String,
+    head: String,
+    title: String,
+    body: String,
+    policy: String,
+}
+
+impl Guard {
+    fn new(pending: &Pending) -> Self {
+        Self {
+            repository: pending.repository.clone(),
+            number: pending.number,
+            base: pending.base.clone(),
+            head: pending.head.clone(),
+            title: pending.title.clone(),
+            body: pending.body.clone(),
+            policy: pending.policy.clone(),
+        }
+    }
+
+    fn matches(&self, pr: &PullRequest, policy: &str) -> bool {
+        self.repository == pr.repository
+            && self.number == pr.number
+            && self.base == pr.base
+            && self.head == pr.head
+            && self.title == pr.title
+            && self.body == pr.body
+            && self.policy == policy
+    }
+}
+
+fn guard_path(folder: &Path, pr: &PullRequest, policy: &str) -> PathBuf {
+    folder.join("review-guards").join(file_name(
+        &pr.repository,
+        pr.number,
+        &pr.base,
+        &pr.head,
+        policy,
+        &pr.title,
+        &pr.body,
+    ))
+}
+
+fn guard_path_of(folder: &Path, pending: &Pending) -> PathBuf {
+    folder.join("review-guards").join(file_name(
+        &pending.repository,
+        pending.number,
+        &pending.base,
+        &pending.head,
+        &pending.policy,
+        &pending.title,
+        &pending.body,
+    ))
+}
+
+fn read_guard(file: &Path, pr: &PullRequest, policy: &str) -> Result<Option<Guard>, String> {
+    let text = match fs::read_to_string(file) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(format!(
+                "the durable review checkpoint record {} could not be read: {error}",
+                file.display()
+            ));
+        }
+    };
+    let guard: Guard = serde_json::from_str(&text).map_err(|error| {
+        format!(
+            "the durable review checkpoint record {} is not valid: {error}",
+            file.display()
+        )
+    })?;
+    if !guard.matches(pr, policy) {
+        return Err(format!(
+            "the durable review checkpoint record {} belongs to other inputs",
+            file.display()
+        ));
+    }
+    Ok(Some(guard))
+}
+
+fn write_atomic(file: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = file.parent() {
+        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let new = file.with_extension("new");
+    fs::write(&new, bytes)
+        .and_then(|()| fs::rename(new, file))
+        .map_err(|error| error.to_string())
+}
+
 /// Read unfinished evidence only for the same inputs and a consistent record.
 ///
-/// A missing file is `Ok(None)`. An unreadable, invalid or inconsistent file is
-/// an error and is left untouched for a person instead of being treated as
-/// absent.
+/// A missing checkpoint is `Ok(None)` only when no durable checkpoint record
+/// exists. Unreadable, invalid, inconsistent or missing-beside-a-guard evidence
+/// is an error and is left untouched for a person instead of being treated as
+/// absent or fresh work.
 ///
 /// # Errors
 /// Names why the existing evidence cannot be trusted.
@@ -390,7 +586,15 @@ pub fn load(folder: &Path, pr: &PullRequest, policy: &str) -> Result<Option<Pend
     let file = path(folder, pr, policy);
     let text = match fs::read_to_string(&file) {
         Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if read_guard(&guard_path(folder, pr, policy), pr, policy)?.is_some() {
+                return Err(format!(
+                    "the unfinished review evidence {} is missing while its durable checkpoint record exists",
+                    file.display()
+                ));
+            }
+            return Ok(None);
+        }
         Err(error) => {
             return Err(format!(
                 "the unfinished review evidence {} could not be read: {error}",
@@ -414,13 +618,14 @@ pub fn load(folder: &Path, pr: &PullRequest, policy: &str) -> Result<Option<Pend
 }
 
 /// Write one unfinished review atomically, keeping invalid or other records
-/// untouched.
+/// untouched. A separate durable record marks the checkpoint as open before
+/// the next role starts.
 ///
 /// # Errors
 /// Says why the evidence could not be written or why an existing file was not
 /// safe to replace.
 pub fn save(folder: &Path, pending: &Pending) -> Result<(), String> {
-    if !pending.consistent() {
+    if !pending.consistent() || !pending.bindings_valid() {
         return Err("refusing to write inconsistent unfinished review evidence".to_owned());
     }
     let file = path_of(folder, pending);
@@ -432,7 +637,7 @@ pub fn save(folder: &Path, pending: &Pending) -> Result<(), String> {
                     file.display()
                 )
             })?;
-            if !existing.consistent() || !existing.same_review(pending) {
+            if !existing.bindings_valid() || !existing.same_review(pending) {
                 return Err(format!(
                     "the existing unfinished review evidence {} is inconsistent or belongs to other inputs",
                     file.display()
@@ -447,14 +652,34 @@ pub fn save(folder: &Path, pending: &Pending) -> Result<(), String> {
             ));
         }
     }
-    if let Some(parent) = file.parent() {
-        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    let guard_file = guard_path_of(folder, pending);
+    let pr = PullRequest {
+        repository: pending.repository.clone(),
+        number: pending.number,
+        title: pending.title.clone(),
+        body: pending.body.clone(),
+        base: pending.base.clone(),
+        head: pending.head.clone(),
+    };
+    let missing_checkpoint = !file.exists();
+    if let Some(guard) = read_guard(&guard_file, &pr, &pending.policy)? {
+        if guard != Guard::new(pending) {
+            return Err(format!(
+                "the existing durable review checkpoint record {} belongs to other inputs",
+                guard_file.display()
+            ));
+        }
+        if missing_checkpoint {
+            return Err(format!(
+                "the unfinished review evidence {} is missing while its durable checkpoint record exists",
+                file.display()
+            ));
+        }
     }
-    let new = file.with_extension("new");
-    let text = serde_json::to_vec(pending).map_err(|error| error.to_string())?;
-    fs::write(&new, text)
-        .and_then(|()| fs::rename(new, file))
-        .map_err(|error| error.to_string())
+    let bytes = serde_json::to_vec(pending).map_err(|error| error.to_string())?;
+    write_atomic(&file, &bytes)?;
+    let guard = serde_json::to_vec(&Guard::new(pending)).map_err(|error| error.to_string())?;
+    write_atomic(&guard_file, &guard)
 }
 
 /// Remove finished evidence for these exact inputs.
@@ -466,7 +691,15 @@ pub fn remove(folder: &Path, pr: &PullRequest, policy: &str) -> Result<(), Strin
     let file = path(folder, pr, policy);
     let text = match fs::read_to_string(&file) {
         Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if read_guard(&guard_path(folder, pr, policy), pr, policy)?.is_some() {
+                return Err(format!(
+                    "the finished review evidence {} is missing while its durable checkpoint record exists",
+                    file.display()
+                ));
+            }
+            return Ok(());
+        }
         Err(error) => {
             return Err(format!(
                 "the finished review evidence {} could not be read: {error}",
@@ -480,11 +713,17 @@ pub fn remove(folder: &Path, pr: &PullRequest, policy: &str) -> Result<(), Strin
             file.display()
         )
     })?;
-    if !pending.matches(pr, policy) {
+    if !pending.matches(pr, policy) || !pending.bindings_valid() {
         return Err(format!(
             "the finished review evidence {} belongs to other inputs or is inconsistent",
             file.display()
         ));
+    }
+    let guard_file = guard_path(folder, pr, policy);
+    // A checkpoint written before the durable record existed can still be
+    // removed once it is valid.
+    if read_guard(&guard_file, pr, policy)?.is_some() {
+        fs::remove_file(&guard_file).map_err(|error| error.to_string())?;
     }
     fs::remove_file(&file).map_err(|error| error.to_string())
 }
@@ -579,7 +818,7 @@ rules:
             report,
         };
         let pr = pr();
-        let pending = Pending {
+        let mut pending = Pending {
             repository: pr.repository,
             number: pr.number,
             base: pr.base,
@@ -594,19 +833,17 @@ rules:
             unreadable: vec![],
             gaps: vec![],
             consultations: vec![
-                consultation(
-                    Specialist::Security,
-                    vec![],
-                    Ok(reports(0, Verdict::NoProblem)),
-                ),
+                consultation(Specialist::Security, vec![], Err("waiting".to_owned())),
                 consultation(
                     Specialist::Database,
                     vec![],
                     Err("no other company is available".to_owned()),
                 ),
             ],
-            seats: vec![Some(seat("a2", "b", "s")), None],
+            seats: vec![None, None],
+            receipts: vec![None, None],
         };
+        pending.complete(0, reports(0, Verdict::NoProblem), seat("a2", "b", "s"));
         (settings, files, pending)
     }
 
@@ -735,11 +972,34 @@ rules:
         let mut wrong_role = pending.clone();
         wrong_role.consultations.remove(1);
         wrong_role.seats.remove(1);
+        wrong_role.receipts.remove(1);
         assert!(
             wrong_role
                 .validate(&settings, &files)
                 .unwrap_err()
                 .contains("exact required")
+        );
+
+        // Two completed roles cannot share one native session or report receipt.
+        let mut shared = pending.clone();
+        shared.consultations[1].report = Ok(reports(0, Verdict::NoProblem));
+        shared.seats[1] = Some(seat("a2", "b", "s"));
+        shared.receipts[1] = Some(shared.receipts[0].clone().unwrap());
+        assert!(
+            shared
+                .validate(&settings, &files)
+                .unwrap_err()
+                .contains("reuses one session")
+        );
+        let mut copied_report = pending.clone();
+        copied_report.consultations[1].report = Ok(reports(0, Verdict::NoProblem));
+        copied_report.seats[1] = Some(seat("other", "b", "s"));
+        copied_report.receipts[1] = copied_report.receipts[0].clone();
+        assert!(
+            copied_report
+                .validate(&settings, &files)
+                .unwrap_err()
+                .contains("bound")
         );
 
         // A grave data-loss question keeps Database in the exact required set
@@ -758,6 +1018,7 @@ rules:
         let mut without_database = data_question.clone();
         without_database.consultations.remove(1);
         without_database.seats.remove(1);
+        without_database.receipts.remove(1);
         assert!(
             without_database
                 .validate(&settings, &files)
@@ -767,5 +1028,20 @@ rules:
         pending = data_question;
         pending.consultations[1].questions.clear();
         assert!(pending.validate(&settings, &files).is_err());
+    }
+
+    #[test]
+    fn a_lost_checkpoint_is_not_treated_as_a_fresh_review() {
+        let folder = tempfile::tempdir().unwrap();
+        let pr = pr();
+        let (_, _, pending) = pending_valid();
+        save(folder.path(), &pending).unwrap();
+        let file = path(folder.path(), &pr, &pending.policy);
+        std::fs::remove_file(&file).unwrap();
+        let error = load(folder.path(), &pr, &pending.policy).unwrap_err();
+        assert!(error.contains("missing"), "{error}");
+        assert!(remove(folder.path(), &pr, &pending.policy).is_err());
+        // The durable record is separate from the checkpoint file.
+        assert!(folder.path().join("review-guards").exists());
     }
 }

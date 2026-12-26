@@ -1151,30 +1151,60 @@ needs a person. A yellow result says `A person must look` with the reason and
 the files, and is posted even when nothing else was found: it names a file
 nobody could read or an open question about a leak or lost data. A proven
 problem always gives ChangesNeeded, also when a specialist is missing or a file
-could not be read. A missing specialist gives NotReviewed. The post names what
-was not checked. A yellow commit is not reviewed again by itself; an explicit
-`/desk review` asks again.
+could not be read; the proof stays visible and the missing role remains
+eligible for automatic retry after the one-hour retry window. A missing
+specialist gives NotReviewed. The post names what was not checked. A yellow
+commit is not reviewed again by itself; an explicit `/desk review` asks again.
+The fresh-checker retry limit applies only to attempts that still need a
+checker; once a checker report is retained, missing specialist consultations
+are not dead-ended by that limit while the rolling session budget allows them.
 
 `max_specialists` is a concurrency ceiling, not a cap on who is called. Every
 required specialist, including the role asked about a grave data-loss question,
 runs in deterministic batches of at most that many sessions at once. When a
 specialist cannot answer, the unfinished review keeps its completed
-consultations under `<folder>/results`, keyed by repository, pull request,
-base, head, pull request text and review settings. After a quota pause, a
-failed seat or a restart, a later attempt recovers only the missing
-consultations; it does not repeat completed ones, drop their confirmed blockers
-or turn incomplete coverage green, and it never reuses evidence after those
-inputs change. The finished result is published once.
+consultations under `<folder>/results/pending-*.json`, keyed by repository,
+pull request, base, head, pull request text and review settings, with a
+separate durable record under `<folder>/review-guards`. A checkpoint whose
+durable record remains after the checkpoint is missing is held with no replay;
+unreadable, invalid or inconsistent evidence is never treated as absent or
+overwritten. Each completed consultation carries a receipt binding its report
+and session to that exact role and questions, and resume validation requires
+unique native session IDs and an independent configured model company.
+After a quota pause, a failed seat, an uncertain launch, or a restart, a later
+attempt reconciles the durable launch identity in `<folder>/launches.jsonl`
+before trying again, recovers any report the original session produced, and
+runs only the missing consultations. Once a report is durably checkpointed its
+launch is consumed, so a later explicit `/desk review` starts fresh sessions
+instead of replaying old answers. It does not repeat completed ones, drop
+their confirmed blockers or turn incomplete coverage green, and it never reuses
+evidence after those inputs change.
 
-Three limits are deliberately coarse. Each review job takes its own snapshot
-of the day's spent sessions and its own `max_specialists` ceiling, so
-simultaneous jobs can together exceed `sessions_per_day` and
-`at_once * max_specialists` concurrent specialist sessions. A specialist's
-model fallback may spend more sessions than its one slot before the next batch
-recomputes the allowance. `STOP` is checked before each batch and completed
-consultations are saved as they finish, but sessions already running in a
-batch are not cancelled by `STOP`; they finish and count before no further
-batch starts.
+Every native Paseo launch is charged atomically before it can spend, across
+jobs and every model fallback, including launches later discarded. The rolling
+24 hour `sessions_per_day` budget counts those durable charges plus any legacy
+unmetered lines in the existing `reviews.jsonl` log; `reviews.jsonl` keeps its
+start/end format. A launch's request identity is persisted before its create
+and reused for reconciliation, and an unconfirmed launch keeps its slot held
+until terminal readback or confirmed cleanup.
+
+Publication is bound to the exact review inputs and attempt. A changed title,
+body, base or head is rechecked immediately before publication and again before
+the mark, aborting the stale result instead of marking the current commit. A
+post and readback carry
+an exact scope/attempt/result hidden marker, so a restart restores only the
+accepted post's mark and a newer `/desk review` arriving before readback cannot
+cause a duplicate submission; the finished result is published once.
+
+Remaining limits are narrower. `max_specialists` is a per-review concurrency
+ceiling, so simultaneous review jobs can still run up to `at_once *
+max_specialists` specialist sessions together even though the daily session
+budget is atomic across them. An unconfirmed launch holds its lookup slot and
+halts further batches for that review until reconciled. `STOP` is checked
+before room dispatch, before a checker or model fallback starts and before each
+batch; sessions already running in a batch are not cancelled by `STOP`, they
+finish, count and are saved before no further batch starts. Historical posted
+omissions and legacy head-only post readback are separate future work.
 
 Before its first review, after a change of Paseo or of the models, and once a
 day, the desk tries to break out of a session with each model, one after

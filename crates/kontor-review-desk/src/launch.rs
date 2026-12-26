@@ -1,0 +1,568 @@
+//! Durable accounting and launch identities for native Paseo sessions.
+//!
+//! Charges live in their own append-only journal under the desk folder, so a
+//! crash between a checkpoint and the existing `reviews.jsonl` end event cannot
+//! lose spent sessions. Every launch is reserved atomically across jobs and
+//! fallbacks before the native create can spend, and its request identity is
+//! persisted before the effect so a restart can reconcile it instead of asking
+//! the same role twice.
+
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use jiff::{Timestamp, ToSpan};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::settings::Model;
+
+/// Existing human-readable review log, kept in its original format.
+pub const LOG: &str = "reviews.jsonl";
+const LEDGER: &str = "launches.jsonl";
+const LOCK: &str = "launches.lock";
+/// Label carrying one launch's durable identity on its Paseo session.
+pub const LABEL: &str = "review.launch";
+
+/// Where a review's launches are charged and identified.
+#[derive(Debug, Clone)]
+pub struct Meter {
+    /// The desk folder holding the journals.
+    pub folder: PathBuf,
+    /// The rolling 24 hour session allowance.
+    pub limit: usize,
+    /// Stable identity of the review inputs and policy.
+    pub scope: String,
+    /// `owner/name`.
+    pub repository: String,
+    /// Pull request number.
+    pub number: u64,
+    /// Reviewed base commit.
+    pub base: String,
+    /// Reviewed head commit.
+    pub head: String,
+}
+
+/// One required consultation slot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Role {
+    /// Human seat name, e.g. `REV A`, `REV SEC`.
+    pub name: String,
+    /// Specialist consultation index, if a specialist role.
+    pub index: Option<usize>,
+    /// Whether this is the checker.
+    pub checker: bool,
+}
+
+impl Role {
+    /// The checker's role.
+    #[must_use]
+    pub fn checker() -> Self {
+        Self {
+            name: crate::report::CHECKER.to_owned(),
+            index: None,
+            checker: true,
+        }
+    }
+
+    /// A specialist consultation role.
+    #[must_use]
+    pub fn specialist(seat: &str, index: usize) -> Self {
+        Self {
+            name: seat.to_owned(),
+            index: Some(index),
+            checker: false,
+        }
+    }
+}
+
+/// One native launch reservation persisted before its create is sent.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Launch {
+    /// Unique launch id, also put on the Paseo session as a label.
+    pub id: String,
+    /// Stable request identity reused when reconciling or retrying this launch.
+    pub request: String,
+    /// When the charge was recorded.
+    pub at: Timestamp,
+    /// Review input identity.
+    pub scope: String,
+    /// Role seat name.
+    pub role: String,
+    /// Specialist consultation index.
+    #[serde(default)]
+    pub index: Option<usize>,
+    /// Whether this launch is the checker.
+    pub checker: bool,
+    /// Configured model route.
+    pub model: Model,
+    /// Session title.
+    pub title: String,
+    /// The canonical room where this launch's session runs.
+    #[serde(default)]
+    pub room: String,
+    /// Repository.
+    pub repository: String,
+    /// Pull request number.
+    pub number: u64,
+    /// Reviewed head.
+    pub head: String,
+}
+
+/// How one launch ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EndStatus {
+    /// The report was produced and awaits durable checkpointing by the caller.
+    Ok,
+    /// The report was durably checkpointed and must not be replayed by a later
+    /// explicit review of the same inputs.
+    Consumed,
+    /// The session failed, refused, or answered unusably.
+    Failed,
+    /// The daemon confirmed no session existed for this launch.
+    NotCreated,
+    /// The desk stopped the session.
+    Stopped,
+}
+
+/// Terminal launch record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaunchEnd {
+    /// Outcome word.
+    pub status: EndStatus,
+    /// Human-readable detail.
+    #[serde(default)]
+    pub reason: String,
+}
+
+/// Merged state of one launch from the journal.
+#[derive(Debug, Clone)]
+pub struct State {
+    /// The original reservation.
+    pub launch: Launch,
+    /// Native session id once acknowledged or reconciled.
+    pub agent: Option<String>,
+    /// Terminal outcome, when known.
+    pub end: Option<LaunchEnd>,
+}
+
+impl State {
+    /// Whether the launch has no terminal outcome yet.
+    #[must_use]
+    pub fn unresolved(&self) -> bool {
+        self.end.is_none()
+    }
+
+    /// Whether a missing report should be recovered from this launch before a
+    /// new session is started.
+    #[must_use]
+    pub fn recoverable(&self) -> bool {
+        match &self.end {
+            None => true,
+            Some(end) => end.status == EndStatus::Ok,
+        }
+    }
+
+    /// Whether this launch still occupies a concurrency slot.
+    #[must_use]
+    pub fn occupies_slot(&self) -> bool {
+        self.unresolved()
+    }
+}
+
+fn lock_file(folder: &Path) -> Result<File, String> {
+    fs::create_dir_all(folder).map_err(|error| error.to_string())?;
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(folder.join(LOCK))
+        .map_err(|error| error.to_string())?;
+    file.lock().map_err(|error| error.to_string())?;
+    Ok(file)
+}
+
+fn with_lock<T>(folder: &Path, work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let file = lock_file(folder)?;
+    let result = work();
+    let _ = file.unlock();
+    result
+}
+
+fn read_file(path: &Path) -> Result<String, String> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(text),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(error) => Err(format!("{} could not be read: {error}", path.display())),
+    }
+}
+
+pub(crate) fn read_ledger(folder: &Path) -> Result<String, String> {
+    read_file(&folder.join(LEDGER))
+}
+
+fn append_unlocked(folder: &Path, line: &Value) -> Result<(), String> {
+    fs::create_dir_all(folder).map_err(|error| error.to_string())?;
+    let path = folder.join(LEDGER);
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|error| error.to_string())?;
+    writeln!(file, "{line}").map_err(|error| error.to_string())?;
+    file.flush().map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+fn append(folder: &Path, line: &Value) -> Result<(), String> {
+    with_lock(folder, || append_unlocked(folder, line))
+}
+
+/// Sessions reserved in the launch journal within the rolling 24 hours.
+#[must_use]
+pub fn recent_launches(log: &str, now: Timestamp) -> usize {
+    let cutoff = now - 24.hours();
+    let mut count = 0;
+    for line in log.lines() {
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if value["event"] != "launch" {
+            continue;
+        }
+        let at = value["at"]
+            .as_str()
+            .and_then(|text| text.parse::<Timestamp>().ok());
+        let Some(at) = at else { continue };
+        if at >= cutoff && at <= now {
+            count += 1;
+        }
+    }
+    count
+}
+
+/// Legacy session counts from the pre-ledger `reviews.jsonl` format. New lines
+/// carry `"metered": true` and are accounted by the launch journal instead.
+#[must_use]
+pub fn legacy_sessions(log: &str, now: Timestamp) -> usize {
+    let cutoff = now - 24.hours();
+    let mut sessions = 0;
+    for line in log.lines() {
+        let value: Value = serde_json::from_str(line).unwrap_or_default();
+        if value.get("metered") == Some(&Value::Bool(true)) {
+            continue;
+        }
+        let at = value["at"]
+            .as_str()
+            .and_then(|at| at.parse::<Timestamp>().ok());
+        if at.is_none_or(|at| at < cutoff || at > now) {
+            continue;
+        }
+        if value["event"] == "start" {
+            sessions += usize::from(value["checker"].as_bool().unwrap_or(true));
+        } else if value["event"] == "end" {
+            sessions += usize::try_from(value["specialists"].as_u64().unwrap_or(0)).unwrap_or(0);
+        }
+    }
+    sessions
+}
+
+/// All sessions charged in the rolling 24 hours: durable launch reservations
+/// plus any legacy log lines not yet migrated.
+pub fn used_sessions(folder: &Path, log: &str, now: Timestamp) -> Result<usize, String> {
+    let ledger = read_ledger(folder)?;
+    Ok(recent_launches(&ledger, now) + legacy_sessions(log, now))
+}
+
+/// Atomically charge and persist one launch identity before its native create.
+///
+/// `Ok(None)` means the rolling session allowance is exhausted and nothing was
+/// reserved or charged.
+///
+/// # Errors
+/// Says why the journal could not be read or written.
+pub fn reserve(
+    meter: &Meter,
+    model: &Model,
+    role: &Role,
+    title: &str,
+    room: &str,
+    at: Timestamp,
+) -> Result<Option<Launch>, String> {
+    with_lock(&meter.folder, || {
+        let ledger = read_file(&meter.folder.join(LEDGER))?;
+        let log = read_file(&meter.folder.join(LOG))?;
+        let used = recent_launches(&ledger, at) + legacy_sessions(&log, at);
+        if used >= meter.limit {
+            return Ok(None);
+        }
+        let launch = Launch {
+            id: uuid::Uuid::now_v7().to_string(),
+            request: uuid::Uuid::now_v7().to_string(),
+            at,
+            scope: meter.scope.clone(),
+            role: role.name.clone(),
+            index: role.index,
+            checker: role.checker,
+            model: model.clone(),
+            title: title.to_owned(),
+            room: room.to_owned(),
+            repository: meter.repository.clone(),
+            number: meter.number,
+            head: meter.head.clone(),
+        };
+        let mut line = serde_json::to_value(&launch).map_err(|error| error.to_string())?;
+        line["event"] = json!("launch");
+        append_unlocked(&meter.folder, &line)?;
+        Ok(Some(launch))
+    })
+}
+
+/// Record the native session id once a launch is acknowledged or reconciled.
+pub fn ack(folder: &Path, id: &str, agent: &str, room: &str, at: Timestamp) -> Result<(), String> {
+    append(
+        folder,
+        &json!({"event": "launch_ack", "id": id, "agent": agent, "room": room, "at": at}),
+    )
+}
+
+/// Record a launch's terminal outcome.
+pub fn end(
+    folder: &Path,
+    id: &str,
+    status: EndStatus,
+    reason: &str,
+    at: Timestamp,
+) -> Result<(), String> {
+    append(
+        folder,
+        &json!({"event": "launch_end", "id": id, "status": status, "reason": reason, "at": at}),
+    )
+}
+
+/// Mark launched reports whose agent ids are now durably stored in a checkpoint
+/// as consumed, so a later explicit review starts fresh sessions instead of
+/// replaying those old reports.
+pub fn consume_agents(
+    folder: &Path,
+    scope: &str,
+    agents: &[String],
+    at: Timestamp,
+) -> Result<(), String> {
+    if agents.is_empty() {
+        return Ok(());
+    }
+    consume_matching(folder, scope, at, |state| {
+        state
+            .agent
+            .as_deref()
+            .is_some_and(|agent| agents.iter().any(|wanted| wanted == agent))
+    })
+}
+
+/// Mark every recoverable launch of a completed review scope as consumed.
+pub fn consume_scope(folder: &Path, scope: &str, at: Timestamp) -> Result<(), String> {
+    consume_matching(folder, scope, at, |_| true)
+}
+
+fn consume_matching(
+    folder: &Path,
+    scope: &str,
+    at: Timestamp,
+    wanted: impl Fn(&State) -> bool,
+) -> Result<(), String> {
+    with_lock(folder, || {
+        let log = read_file(&folder.join(LEDGER))?;
+        for state in parse(&log) {
+            if state.launch.scope != scope
+                || !wanted(&state)
+                || !matches!(
+                    &state.end,
+                    None | Some(LaunchEnd {
+                        status: EndStatus::Ok,
+                        ..
+                    })
+                )
+            {
+                continue;
+            }
+            append_unlocked(
+                folder,
+                &json!({"event": "launch_end", "id": state.launch.id, "status": "consumed", "reason": "", "at": at}),
+            )?;
+        }
+        Ok(())
+    })
+}
+
+/// Parse the launch journal into merged records in creation order.
+#[must_use]
+pub fn parse(log: &str) -> Vec<State> {
+    let mut states: Vec<State> = Vec::new();
+    let mut by_id: BTreeMap<String, usize> = BTreeMap::new();
+    for line in log.lines() {
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        match value["event"].as_str() {
+            Some("launch") => {
+                let Ok(launch) = serde_json::from_value::<Launch>(value) else {
+                    continue;
+                };
+                if by_id.contains_key(&launch.id) {
+                    continue;
+                }
+                by_id.insert(launch.id.clone(), states.len());
+                states.push(State {
+                    launch,
+                    agent: None,
+                    end: None,
+                });
+            }
+            Some("launch_ack") => {
+                let Some(id) = value["id"].as_str() else {
+                    continue;
+                };
+                let Some(index) = by_id.get(id).copied() else {
+                    continue;
+                };
+                if let Some(agent) = value["agent"].as_str() {
+                    states[index].agent = Some(agent.to_owned());
+                }
+                if let Some(room) = value["room"].as_str().filter(|room| !room.is_empty()) {
+                    states[index].launch.room = room.to_owned();
+                }
+            }
+            Some("launch_end") => {
+                let Some(id) = value["id"].as_str() else {
+                    continue;
+                };
+                let Some(index) = by_id.get(id).copied() else {
+                    continue;
+                };
+                let Ok(status) = serde_json::from_value::<EndStatus>(value["status"].clone())
+                else {
+                    continue;
+                };
+                states[index].end = Some(LaunchEnd {
+                    status,
+                    reason: value["reason"].as_str().unwrap_or_default().to_owned(),
+                });
+            }
+            _ => {}
+        }
+    }
+    states
+}
+
+/// Read all merged launch records from the desk folder.
+pub fn states(folder: &Path) -> Result<Vec<State>, String> {
+    with_lock(folder, || {
+        let log = read_file(&folder.join(LEDGER))?;
+        Ok(parse(&log))
+    })
+}
+
+/// Read one merged launch record by id.
+pub fn state(folder: &Path, id: &str) -> Result<Option<State>, String> {
+    Ok(states(folder)?
+        .into_iter()
+        .find(|state| state.launch.id == id))
+}
+
+/// Latest launch for one review scope and role.
+pub fn latest(states: &[State], scope: &str, role: &Role) -> Option<State> {
+    states
+        .iter()
+        .rfind(|state| {
+            state.launch.scope == scope
+                && state.launch.role == role.name
+                && state.launch.index == role.index
+        })
+        .cloned()
+}
+
+/// Whether a review scope already has an unresolved or recoverable launch for
+/// this role.
+pub fn has_recoverable(folder: &Path, scope: &str, role: &Role) -> Result<Option<State>, String> {
+    let states = states(folder)?;
+    Ok(latest(&states, scope, role).filter(State::recoverable))
+}
+
+/// Whether any unresolved launches exist for a scope.
+#[must_use]
+pub fn unresolved_for_scope(states: &[State], scope: &str) -> Vec<State> {
+    states
+        .iter()
+        .filter(|state| state.launch.scope == scope && state.unresolved())
+        .cloned()
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jiff::ToSpan;
+
+    fn model() -> Model {
+        Model {
+            company: "c".to_owned(),
+            provider: "claude".to_owned(),
+            model: "m".to_owned(),
+            effort: None,
+        }
+    }
+
+    #[test]
+    fn rolling_ledger_and_legacy_lines_share_one_budget() {
+        let folder = tempfile::tempdir().unwrap();
+        let now: Timestamp = "2026-01-20T12:00:00Z".parse().unwrap();
+        let recent = now - 1.hour();
+        let log = format!(
+            "{{\"event\":\"start\",\"at\":\"{recent}\",\"checker\":true}}\n\
+             {{\"event\":\"end\",\"at\":\"{recent}\",\"specialists\":2}}\n\
+             {{\"event\":\"start\",\"at\":\"{recent}\",\"checker\":true,\"metered\":true}}\n"
+        );
+        assert_eq!(legacy_sessions(&log, now), 3);
+        std::fs::write(folder.path().join(LOG), &log).unwrap();
+        let meter = Meter {
+            folder: folder.path().to_path_buf(),
+            limit: 4,
+            scope: "scope".to_owned(),
+            repository: "owner/name".to_owned(),
+            number: 1,
+            base: "b".to_owned(),
+            head: "h".to_owned(),
+        };
+        let launch = reserve(&meter, &model(), &Role::checker(), "REV A", "/room", now)
+            .unwrap()
+            .unwrap();
+        assert!(
+            reserve(&meter, &model(), &Role::checker(), "REV A", "/room", now)
+                .unwrap()
+                .is_none()
+        );
+        let ledger = read_ledger(folder.path()).unwrap();
+        assert_eq!(recent_launches(&ledger, now), 1);
+        assert_eq!(recent_launches(&ledger, now + 25.hours()), 0);
+
+        ack(folder.path(), &launch.id, "agent", "/room", now).unwrap();
+        end(folder.path(), &launch.id, EndStatus::Ok, "", now).unwrap();
+        assert!(
+            state(folder.path(), &launch.id)
+                .unwrap()
+                .unwrap()
+                .recoverable()
+        );
+        end(folder.path(), &launch.id, EndStatus::Consumed, "", now).unwrap();
+        assert!(
+            !state(folder.path(), &launch.id)
+                .unwrap()
+                .unwrap()
+                .recoverable()
+        );
+    }
+}

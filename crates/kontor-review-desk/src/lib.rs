@@ -13,9 +13,11 @@
 
 pub mod check;
 pub mod forge;
+pub mod launch;
 pub mod live;
 pub mod pending;
 pub mod probe;
+pub mod publication;
 pub mod report;
 pub mod room;
 pub mod session;

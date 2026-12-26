@@ -17,6 +17,8 @@ use crate::room::{PullRequest, quoted};
 
 /// The name of the desk's mark, and how it knows its own posts.
 const NAME: &str = "kontor-pr-desk";
+/// Hidden marker binding a post to its exact review inputs and attempt.
+const SCOPED: &str = "kontor-pr-desk-review";
 /// A pull request without a new commit for this long is left alone.
 const QUIET_DAYS: i64 = 14;
 /// Ends the text of a mark that is tried again by itself.
@@ -182,12 +184,41 @@ impl Open {
         }
         let start = format!("<!-- {NAME} {} ", self.pr.head);
         let (_, rest) = self.posts[last].body.split_once(&start)?;
-        Some(match rest.split_whitespace().next()? {
-            "passed" => Mark::Passed,
-            "changes" => Mark::ChangesNeeded,
-            "look" => Mark::NeedsPerson("see the review".to_owned()),
-            _ => Mark::NotReviewed("see the review".to_owned()),
-        })
+        Some(parse_word(rest.split_whitespace().next()?))
+    }
+
+    /// Whether the desk owns a post carrying this exact hidden marker.
+    #[must_use]
+    pub fn has_desk_marker(&self, marker: &str) -> bool {
+        self.posts
+            .iter()
+            .any(|post| post.by_desk() && post.body.contains(marker))
+    }
+
+    /// The result posted for this exact review scope when nobody asked for
+    /// another review since that post.
+    #[must_use]
+    pub fn posted_for_scope(&self, scope: &str) -> Option<Mark> {
+        let prefix = format!("<!-- {SCOPED} {scope} ");
+        let mut found: Option<(usize, Mark)> = None;
+        for (index, post) in self.posts.iter().enumerate() {
+            if !post.by_desk() {
+                continue;
+            }
+            let Some((_, rest)) = post.body.split_once(&prefix) else {
+                continue;
+            };
+            let fields = rest.split_once(" -->").map_or(rest, |(fields, _)| fields);
+            let Some(word) = fields.split_whitespace().last() else {
+                continue;
+            };
+            found = Some((index, parse_word(word)));
+        }
+        let (index, mark) = found?;
+        if self.posts[index + 1..].iter().any(Post::orders_review) {
+            return None;
+        }
+        Some(mark)
     }
 
     /// The desk's last post and everything people wrote after it.
@@ -395,15 +426,32 @@ impl Forge {
     pub async fn post(&self, pr: &PullRequest, text: &str) -> Result<(), String> {
         let path = format!("repos/{}/pulls/{}/reviews", pr.repository, pr.number);
         let body = json!({"event": "COMMENT", "commit_id": pr.head, "body": text});
+        let expected = scoped_marker_in(text);
         for pause in PAUSES {
             let Err(reason) = self.api(&path, &body).await else {
                 return Ok(());
             };
             tokio::time::sleep(Duration::from_secs(pause)).await;
             // GitHub refuses a commit that was replaced. It may also have taken
-            // the post without saying so.
+            // the post without saying so. A scoped post is found by its exact
+            // marker, even when a newer /desk review arrived before readback.
             let after = self.one(&pr.repository, pr.number).await?;
-            if after.pr.head != pr.head || after.posted().is_some() {
+            if let Some(marker) = expected {
+                if after.has_desk_marker(marker) {
+                    return Ok(());
+                }
+                if after.pr.repository != pr.repository
+                    || after.pr.number != pr.number
+                    || after.pr.base != pr.base
+                    || after.pr.head != pr.head
+                    || after.pr.title != pr.title
+                    || after.pr.body != pr.body
+                {
+                    return Err(format!(
+                        "{reason}. The reviewed pull request changed before publication"
+                    ));
+                }
+            } else if after.pr.head != pr.head || after.posted().is_some() {
                 return Ok(());
             }
             if refused(&reason) {
@@ -412,6 +460,36 @@ impl Forge {
         }
         Err("GitHub did not take the review".to_owned())
     }
+}
+
+fn parse_word(word: &str) -> Mark {
+    match word {
+        "passed" => Mark::Passed,
+        "changes" => Mark::ChangesNeeded,
+        "look" => Mark::NeedsPerson("see the review".to_owned()),
+        _ => Mark::NotReviewed("see the review".to_owned()),
+    }
+}
+
+/// Extract the scoped hidden marker from a post body, when present.
+fn scoped_marker_in(text: &str) -> Option<&str> {
+    let start = format!("<!-- {SCOPED} ");
+    let at = text.find(&start)?;
+    let rest = &text[at..];
+    let end = rest.find(" -->")?;
+    Some(&rest[..end + 4])
+}
+
+/// Hidden marker binding a post to exact inputs, attempt and result.
+#[must_use]
+pub fn scoped_marker(scope: &str, attempt: &str, result: &str, outcome: &Outcome) -> String {
+    let word = match &outcome.mark {
+        Mark::Passed => "passed",
+        Mark::ChangesNeeded => "changes",
+        Mark::NeedsPerson(_) => "look",
+        Mark::NotReviewed(_) => "none",
+    };
+    format!("<!-- {SCOPED} {scope} {attempt} {result} {word} -->")
 }
 
 /// Whether GitHub gave a clear no, so that asking again would not help. In doubt
@@ -474,6 +552,26 @@ fn entries<'a>(found: impl Iterator<Item = (&'a str, u32, String)>) -> Vec<Strin
 /// there is nothing to say.
 #[must_use]
 pub fn post(outcome: &Outcome, head: &str, not_checked: &[String]) -> Option<String> {
+    build_post(outcome, head, not_checked, None)
+}
+
+/// The post for one result carrying an exact scoped hidden marker.
+#[must_use]
+pub fn post_with_marker(
+    outcome: &Outcome,
+    head: &str,
+    not_checked: &[String],
+    marker: &str,
+) -> Option<String> {
+    build_post(outcome, head, not_checked, Some(marker))
+}
+
+fn build_post(
+    outcome: &Outcome,
+    head: &str,
+    not_checked: &[String],
+    marker: Option<&str>,
+) -> Option<String> {
     let (word, title) = match &outcome.mark {
         Mark::Passed => ("passed", "Passed".to_owned()),
         Mark::ChangesNeeded => ("changes", "Changes needed".to_owned()),
@@ -533,9 +631,10 @@ pub fn post(outcome: &Outcome, head: &str, not_checked: &[String]) -> Option<Str
     let start = format!(
         "### PR desk: {title}\n\nAn automatic review of the whole pull request at {head}. It is advice: you decide about the merge.\n"
     );
+    let hidden = marker.map_or_else(String::new, |marker| format!("{marker}\n\n"));
     let end = format!(
         "\nAnswer here if something is wrong. A new commit is checked by itself. To have this one checked again, write `/desk review` on a line of its own.\n\n\
-         <!-- {NAME} {head} {word} -->"
+         {hidden}<!-- {NAME} {head} {word} -->"
     );
     // GitHub refuses a longer post, and the hidden note at its end must stay.
     const MOST: usize = 65_535;
@@ -643,6 +742,77 @@ mod tests {
             gh(home.path(), &script).post(&pr, "text").await.unwrap();
             assert_eq!(calls(home.path(), "reviews"), sent);
         }
+    }
+
+    #[tokio::test]
+    async fn a_scoped_post_reads_back_its_exact_marker_even_after_a_new_order() {
+        let pr = node(Value::Null, json!([])).pr;
+        let mut result = outcome(Mark::ChangesNeeded);
+        result.blocking.push((
+            "REV A".to_owned(),
+            Finding {
+                file: "a.ts".to_owned(),
+                line: 3,
+                problem: "It breaks".to_owned(),
+                failure: "A user sees it break".to_owned(),
+                harm: Harm::Leak,
+                normal_use: true,
+            },
+        ));
+        let marker = scoped_marker("scope", "attempt", "result", &result);
+        let text = post_with_marker(&result, "h", &[], &marker).unwrap();
+        let own = json!([
+            {"body": text, "createdAt": NOW, "authorAssociation": "MEMBER", "viewerDidAuthor": true, "author": {"login": "desk"}},
+            {"body": "/desk review", "createdAt": "2026-01-20T12:05:00Z", "authorAssociation": "MEMBER", "viewerDidAuthor": false, "author": {"login": "someone"}}
+        ]);
+        let home = tempfile::tempdir().unwrap();
+        let answer = json!({"data": {"repository": {"pullRequest": raw(Value::Null, own)}}});
+        std::fs::write(home.path().join("answer"), answer.to_string()).unwrap();
+        let script = format!("[ $2 = graphql ] && exec cat answer\n{BROKEN}");
+        gh(home.path(), &script).post(&pr, &text).await.unwrap();
+        let calls = std::fs::read_to_string(home.path().join("calls")).unwrap();
+        assert_eq!(
+            calls
+                .lines()
+                .filter(|line| line.contains("reviews"))
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn a_scoped_post_readback_refuses_changed_inputs() {
+        let pr = node(Value::Null, json!([])).pr;
+        let mut result = outcome(Mark::ChangesNeeded);
+        result.blocking.push((
+            "REV A".to_owned(),
+            Finding {
+                file: "a.ts".to_owned(),
+                line: 3,
+                problem: "It breaks".to_owned(),
+                failure: "A user sees it break".to_owned(),
+                harm: Harm::Leak,
+                normal_use: true,
+            },
+        ));
+        let marker = scoped_marker("scope", "attempt", "result", &result);
+        let text = post_with_marker(&result, "h", &[], &marker).unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let mut changed = raw(Value::Null, json!([]));
+        changed["body"] = json!("Changed while reviewing");
+        let answer = json!({"data": {"repository": {"pullRequest": changed}}});
+        std::fs::write(home.path().join("answer"), answer.to_string()).unwrap();
+        let script = format!("[ $2 = graphql ] && exec cat answer\n{BROKEN}");
+        let reason = gh(home.path(), &script).post(&pr, &text).await.unwrap_err();
+        assert!(reason.contains("changed before publication"), "{reason}");
+        let calls = std::fs::read_to_string(home.path().join("calls")).unwrap();
+        assert_eq!(
+            calls
+                .lines()
+                .filter(|line| line.contains("reviews"))
+                .count(),
+            1
+        );
     }
 
     #[tokio::test]

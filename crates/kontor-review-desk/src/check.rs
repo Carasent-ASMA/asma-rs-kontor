@@ -6,13 +6,41 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use serde::Serialize;
 use serde_json::json;
 
+use crate::launch::{Meter, Role};
 use crate::pending::Pending;
 use crate::report::{self, CHECKER, Consultation, Mark, Outcome, Question, Report};
 use crate::room::{ChangedFile, PullRequest, Risk, risks};
-use crate::session::{Desk, Seat};
+use crate::session::{AskError, Desk, Seat};
 use crate::settings::{Model, Settings, Specialist};
 
 const WAITING: &str = "waiting for a specialist session";
+const STOPPED: &str = "the STOP file is there";
+const DAILY_LIMIT: &str = "the daily limit is reached";
+
+/// Why a role attempt stopped before trying every configured model.
+#[derive(Debug, Clone, Default)]
+enum Halt {
+    #[default]
+    None,
+    Stop,
+    DailyLimit,
+    Held(String),
+}
+
+impl Halt {
+    fn reason(&self) -> Option<String> {
+        match self {
+            Self::None => None,
+            Self::Stop => Some(STOPPED.to_owned()),
+            Self::DailyLimit => Some(DAILY_LIMIT.to_owned()),
+            Self::Held(reason) => Some(reason.clone()),
+        }
+    }
+
+    fn is_halt(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
 
 /// Everything one review produced.
 #[derive(Debug, Serialize)]
@@ -34,6 +62,7 @@ pub struct Review {
 }
 
 /// Try the models in order until one gives a usable report.
+#[allow(clippy::too_many_arguments)]
 async fn first_report(
     desk: &Desk<'_>,
     models: impl Iterator<Item = &Model>,
@@ -42,20 +71,77 @@ async fn first_report(
     prompt: &str,
     asked: Option<usize>,
     unreadable: &[&str],
-) -> (Option<(Seat, Report)>, Vec<String>) {
+    meter: Option<&Meter>,
+    role: &Role,
+    stop: Option<&(dyn Fn() -> bool + Send + Sync)>,
+) -> (Option<(Seat, Report)>, Vec<String>, Halt) {
+    let read = |text: &str| Report::read(text, asked, unreadable);
     let mut failures = Vec::new();
-    for model in models {
+    let mut skip: Option<Model> = None;
+    if let Some(meter) = meter {
         match desk
-            .ask(model, title, labels, prompt, |text| {
-                Report::read(text, asked, unreadable)
-            })
+            .resume_launch(title, labels, prompt, read, meter, role, stop)
             .await
         {
-            Ok((report, seat)) => return (Some((seat, report)), failures),
+            Ok(Some(Ok((report, seat)))) => {
+                return (Some((seat, report)), failures, Halt::None);
+            }
+            Ok(Some(Err(AskError::DailyLimit))) => {
+                return (None, failures, Halt::DailyLimit);
+            }
+            Ok(Some(Err(AskError::Stop))) => {
+                return (None, failures, Halt::Stop);
+            }
+            Ok(Some(Err(AskError::Held(reason)))) => {
+                return (None, failures, Halt::Held(reason));
+            }
+            Ok(Some(Err(AskError::Failed { model, reason }))) => {
+                failures.push(format!("{title} on {}: {reason}", model.model));
+                skip = Some(model);
+            }
+            Ok(None) => {}
+            Err(reason) => {
+                return (
+                    None,
+                    failures,
+                    Halt::Held(format!("the launch journal could not be read: {reason}")),
+                );
+            }
+        }
+    }
+    for model in models {
+        if skip.as_ref().is_some_and(|failed| failed == model) {
+            continue;
+        }
+        if stop.is_some_and(|stop| stop()) {
+            return (None, failures, Halt::Stop);
+        }
+        let result = if let Some(meter) = meter {
+            match desk
+                .ask_tracked(model, title, labels, prompt, read, meter, role, stop)
+                .await
+            {
+                Ok(found) => Ok(found),
+                Err(AskError::Failed { reason, .. }) => Err(reason),
+                Err(AskError::DailyLimit) => {
+                    return (None, failures, Halt::DailyLimit);
+                }
+                Err(AskError::Stop) => return (None, failures, Halt::Stop),
+                Err(AskError::Held(reason)) => {
+                    return (None, failures, Halt::Held(reason));
+                }
+            }
+        } else {
+            desk.ask(model, title, labels, prompt, read).await
+        };
+        match result {
+            Ok((report, seat)) => {
+                return (Some((seat, report)), failures, Halt::None);
+            }
             Err(reason) => failures.push(format!("{title} on {}: {reason}", model.model)),
         }
     }
-    (None, failures)
+    (None, failures, Halt::None)
 }
 
 /// What one specialist consultation produced in this attempt.
@@ -63,24 +149,30 @@ struct Answered {
     report: Result<Report, String>,
     seat: Option<Seat>,
     failures: Vec<String>,
+    halt: Halt,
 }
 
 /// Run one specialist's models in order, keeping the checker independent.
+#[allow(clippy::too_many_arguments)]
 async fn one_specialist(
     desk: &Desk<'_>,
     settings: &Settings,
     company: &str,
     who: Specialist,
+    index: usize,
     questions: &[Question],
     labels: &BTreeMap<String, String>,
     unreadable: &[&str],
+    meter: Option<&Meter>,
+    stop: Option<&(dyn Fn() -> bool + Send + Sync)>,
 ) -> Answered {
     let prompt = specialist_prompt(who, questions);
     let models = settings
         .specialists
         .iter()
         .filter(|model| model.company != company);
-    let (found, failures) = first_report(
+    let role = Role::specialist(who.seat(), index);
+    let (found, failures, halt) = first_report(
         desk,
         models,
         who.seat(),
@@ -88,24 +180,60 @@ async fn one_specialist(
         &prompt,
         Some(questions.len()),
         unreadable,
+        meter,
+        &role,
+        stop,
     )
     .await;
+    if let Some(reason) = halt.reason() {
+        return Answered {
+            report: Err(reason),
+            seat: None,
+            failures,
+            halt,
+        };
+    }
     match found {
         Some((seat, report)) => Answered {
             report: Ok(report),
             seat: Some(seat),
             failures,
+            halt,
         },
         None if failures.is_empty() => Answered {
             report: Err("no other company is available".to_owned()),
             seat: None,
             failures,
+            halt,
         },
         None => Answered {
             report: Err(failures.join("; ")),
             seat: None,
             failures,
+            halt,
         },
+    }
+}
+
+fn record_answer(
+    pending: &mut Pending,
+    index: usize,
+    report: Result<Report, String>,
+    seat: Option<Seat>,
+) {
+    match (report, seat) {
+        (Ok(report), Some(seat)) => pending.complete(index, report, seat),
+        (Err(reason), _) => {
+            pending.consultations[index].report = Err(reason);
+            pending.seats[index] = None;
+            pending.receipts[index] = None;
+        }
+        (Ok(_), None) => {
+            pending.consultations[index].report =
+                Err("no specialist session produced this report".to_owned());
+            pending.seats[index] = None;
+            pending.receipts[index] = None;
+        }
     }
 }
 
@@ -120,7 +248,7 @@ async fn run<F>(
     resumed: Option<Pending>,
     checkpoint: &mut F,
     stop: Option<&(dyn Fn() -> bool + Send + Sync)>,
-    session_budget: Option<usize>,
+    meter: Option<&Meter>,
 ) -> Result<Review, String>
 where
     F: FnMut(&Pending) -> Result<(), String>,
@@ -128,9 +256,11 @@ where
     if let Some(pending) = &resumed {
         pending.validate(configured, files)?;
     }
+    if stop.is_some_and(|stop| stop()) {
+        return Err(STOPPED.to_owned());
+    }
     let fresh = resumed.is_none();
     let mut failures = Vec::new();
-    let mut used = 0;
     let mut pending = if let Some(pending) = resumed {
         pending
     } else {
@@ -146,7 +276,8 @@ where
             .cloned()
             .collect();
         let unreadable_refs: Vec<&str> = unreadable.iter().map(String::as_str).collect();
-        let (checker, checker_failures) = first_report(
+        let checker_role = Role::checker();
+        let (checker, checker_failures, halt) = first_report(
             desk,
             settings.checkers.iter(),
             CHECKER,
@@ -154,8 +285,14 @@ where
             include_str!("../prompts/checker.md"),
             None,
             &unreadable_refs,
+            meter,
+            &checker_role,
+            stop,
         )
         .await;
+        if let Some(reason) = halt.reason() {
+            return Err(reason);
+        }
         failures = checker_failures;
         let Some((seat, report)) = checker else {
             let outcome = Outcome {
@@ -215,7 +352,6 @@ where
                 outcome,
             });
         }
-        used = failures.len() + 1;
         let (repository, number, base, head, title, body, policy) = match identity {
             Some((pr, policy)) => (
                 pr.repository.clone(),
@@ -236,7 +372,7 @@ where
                 String::new(),
             ),
         };
-        let seats = vec![None; consultations.len()];
+        let length = consultations.len();
         Pending {
             repository,
             number,
@@ -252,7 +388,8 @@ where
             unreadable,
             gaps,
             consultations,
-            seats,
+            seats: vec![None; length],
+            receipts: vec![None; length],
         }
     };
 
@@ -269,17 +406,12 @@ where
     let batch_size = settings.max_specialists.max(1);
     let company = pending.checker_seat.model.company.clone();
     let mut next = 0;
-    while next < missing.len() {
+    let mut halted = false;
+    while next < missing.len() && !halted {
         if stop.is_some_and(|stop| stop()) {
             break;
         }
-        let slots = session_budget.map_or(batch_size, |limit| {
-            batch_size.min(limit.saturating_sub(used))
-        });
-        if slots == 0 {
-            break;
-        }
-        let end = missing.len().min(next + slots);
+        let end = missing.len().min(next + batch_size);
         let batch = &missing[next..end];
         next = end;
         let inputs: Vec<(usize, Specialist, Vec<Question>)> = batch
@@ -305,19 +437,29 @@ where
                     settings,
                     &company,
                     who,
+                    index,
                     &questions,
                     labels,
                     &unreadable,
+                    meter,
+                    stop,
                 )
                 .await;
                 (index, answer)
             });
         }
         while let Some((index, answer)) = running.next().await {
-            used += answer.failures.len() + usize::from(answer.report.is_ok());
-            pending.consultations[index].report = answer.report;
-            pending.seats[index] = answer.seat;
-            failures.extend(answer.failures);
+            let Answered {
+                report,
+                seat,
+                failures: answer_failures,
+                halt,
+            } = answer;
+            if halt.is_halt() {
+                halted = true;
+            }
+            failures.extend(answer_failures);
+            record_answer(&mut pending, index, report, seat);
             if identity.is_some() {
                 checkpoint(&pending)?;
             }
@@ -360,7 +502,7 @@ pub async fn check(
 /// finished batch for these exact inputs.
 ///
 /// # Errors
-/// Says why unfinished evidence could not be written.
+/// Says why unfinished evidence could not be written or a launch was held.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn check_resumed<F>(
     desk: &Desk<'_>,
@@ -373,7 +515,7 @@ pub(crate) async fn check_resumed<F>(
     resumed: Option<Pending>,
     checkpoint: &mut F,
     stop: Option<&(dyn Fn() -> bool + Send + Sync)>,
-    session_budget: Option<usize>,
+    meter: Option<&Meter>,
 ) -> Result<Review, String>
 where
     F: FnMut(&Pending) -> Result<(), String>,
@@ -388,7 +530,7 @@ where
         resumed,
         checkpoint,
         stop,
-        session_budget,
+        meter,
     )
     .await
 }

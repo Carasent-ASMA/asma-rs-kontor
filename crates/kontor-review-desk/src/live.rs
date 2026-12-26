@@ -23,8 +23,10 @@ use tracing::{info, warn};
 
 use crate::check::{Review, check_resumed};
 use crate::forge::{self, AGAIN, Forge, Open};
+use crate::launch::{self, Meter, Role};
 use crate::pending;
 use crate::probe;
+use crate::publication;
 use crate::report::{Mark, Outcome, PERSON};
 use crate::room;
 use crate::session::{self, Desk};
@@ -34,7 +36,7 @@ const EVERY: Duration = Duration::from_secs(60);
 /// How often one commit is tried in 24 hours.
 const MOST_TRIES: usize = 3;
 /// One line for every start and every end of a review.
-const LOG: &str = "reviews.jsonl";
+const LOG: &str = launch::LOG;
 
 /// Work until `stop` changes.
 pub async fn run(settings: PathBuf, mut stop: watch::Receiver<bool>) {
@@ -373,10 +375,22 @@ fn overview(all: &[Open], active: &[&Open], now: Timestamp) -> Value {
     json!({"schema_version": 1, "updated_at": now, "active": shown, "seen": seen, "queue": queue, "failed": failed})
 }
 
-/// What the log says about the last 24 hours: model sessions, and how often
-/// `head` was started.
+/// Whether GitHub still describes the exact pull request inputs this result
+/// was produced for.
+fn same_inputs(pr: &room::PullRequest, other: &room::PullRequest) -> bool {
+    pr.repository == other.repository
+        && pr.number == other.number
+        && pr.base == other.base
+        && pr.head == other.head
+        && pr.title == other.title
+        && pr.body == other.body
+}
+
+/// What the legacy log says about how often `head` was started. Session
+/// accounting comes from the durable launch journal in `launch`.
 fn spent(log: &str, head: &str, now: Timestamp) -> (usize, usize) {
-    let (mut sessions, mut tries) = (0, 0);
+    let sessions = launch::legacy_sessions(log, now);
+    let mut tries = 0;
     for line in log.lines() {
         let line: Value = serde_json::from_str(line).unwrap_or_default();
         let at = line["at"].as_str().and_then(|at| at.parse().ok());
@@ -404,12 +418,6 @@ fn spent(log: &str, head: &str, now: Timestamp) -> (usize, usize) {
                 tries + usize::from(started && checker)
             };
         }
-        // The checker counts at the start, so a review that breaks off counts.
-        sessions += if started {
-            usize::from(checker)
-        } else {
-            usize::try_from(line["specialists"].as_u64().unwrap_or(0)).unwrap_or(0)
-        };
     }
     (sessions, tries)
 }
@@ -449,7 +457,11 @@ fn verdict(outcome: &Outcome, again: bool) -> (&'static str, String) {
         (Mark::Passed, open) => ("success", format!("Passed, open questions: {open}")),
         (Mark::ChangesNeeded, _) => (
             "failure",
-            format!("Changes needed: {}", outcome.blocking.len()),
+            if again {
+                format!("Changes needed: {}. {AGAIN}", outcome.blocking.len())
+            } else {
+                format!("Changes needed: {}", outcome.blocking.len())
+            },
         ),
         (Mark::NeedsPerson(reason), _) => ("pending", person_text(reason)),
         (Mark::NotReviewed(reason), _) => ("error", not_reviewed(reason, again)),
@@ -522,65 +534,183 @@ impl Job {
         if now.pr.head != pr.head || !now.open || !now.waits(Timestamp::now()) {
             return Ok(Refusal::None);
         }
-        if let Some(mark) = now.posted() {
-            // Only the mark is missing. Keep all evidence untouched so an
-            // invalid record is never removed as though it were absent.
+        let pr = &now.pr;
+        let started = Timestamp::now();
+        let scope = pending::scope(pr, &self.policy);
+        let record = publication::load(&self.live.folder, pr, &self.policy)
+            .map_err(|error| (error, true))?;
+        // A result prepared before a crash is restored only for these exact
+        // inputs and attempt, and only when its accepted post is read back.
+        if let Some(record) = &record
+            && !record.mark_set
+            && let Some(last) = &record.last
+        {
+            let accepted = if last.post_expected {
+                now.has_desk_marker(&last.marker)
+            } else {
+                true
+            };
+            if accepted {
+                let (restore_state, restore_text) = if last.text.ends_with(AGAIN) {
+                    (last.state.clone(), last.text.clone())
+                } else {
+                    let mark = match last.state.as_str() {
+                        "success" => Mark::Passed,
+                        "failure" => Mark::ChangesNeeded,
+                        "pending" => Mark::NeedsPerson(String::new()),
+                        _ => Mark::NotReviewed(String::new()),
+                    };
+                    let (state, text) = restored(mark);
+                    (state.to_owned(), text)
+                };
+                self.forge
+                    .mark(pr, &restore_state, &restore_text)
+                    .await
+                    .map_err(|error| (error, true))?;
+                let pending_now = pending::load(&self.live.folder, pr, &self.policy)
+                    .map_err(|error| (error, true))?;
+                let keep = last.text.ends_with(AGAIN)
+                    || pending_now
+                        .as_ref()
+                        .is_some_and(pending::Pending::has_missing);
+                if keep {
+                    let mut updated = record.clone();
+                    updated.mark_set = true;
+                    publication::save(&self.live.folder, &updated, pr, &self.policy)
+                        .map_err(|error| (error, true))?;
+                } else {
+                    if pending_now.is_some()
+                        && let Err(detail) = pending::remove(&self.live.folder, pr, &self.policy)
+                    {
+                        warn!(detail = %detail, "finished review evidence was kept");
+                    }
+                    let _ = publication::remove(&self.live.folder, pr, &self.policy);
+                    if let Err(detail) =
+                        launch::consume_scope(&self.live.folder, &scope, Timestamp::now())
+                    {
+                        warn!(detail = %detail, "finished launches were not marked consumed");
+                    }
+                }
+                return Ok(Refusal::None);
+            }
+        }
+        let resumed =
+            pending::load(&self.live.folder, pr, &self.policy).map_err(|detail| (detail, true))?;
+        // A completed review whose mark was lost restores from its exact-scope
+        // post, never from a head-only lookup or after a newer /desk review.
+        if resumed.is_none()
+            && record
+                .as_ref()
+                .is_none_or(|item| item.mark_set || item.last.is_none())
+            && let Some(mark) = now.posted_for_scope(&scope)
+        {
             let (state, text) = restored(mark);
-            let marked = self.forge.mark(pr, state, &text).await;
-            return marked.map(|()| Refusal::None).map_err(|e| (e, true));
+            self.forge
+                .mark(pr, state, &text)
+                .await
+                .map_err(|error| (error, true))?;
+            return Ok(Refusal::None);
         }
         let log = match fs::read_to_string(self.live.folder.join(LOG)) {
             Ok(log) => log,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(error) => return Err((error.to_string(), true)),
         };
-        let started = Timestamp::now();
-        let (sessions, tries) = spent(&log, &pr.head, started);
-        if tries >= MOST_TRIES {
+        let sessions = launch::used_sessions(&self.live.folder, &log, started)
+            .map_err(|error| (error, true))?;
+        let (_, tries) = spent(&log, &pr.head, started);
+        let checker_open = launch::has_recoverable(&self.live.folder, &scope, &Role::checker())
+            .map_err(|error| (error, true))?
+            .is_some();
+        let needs_checker = resumed.is_none() && !checker_open;
+        if needs_checker && tries >= MOST_TRIES {
             return Err(("it failed too often today".to_owned(), false));
         }
         if sessions >= self.live.sessions_per_day {
             return Err(("the daily limit is reached".to_owned(), true));
         }
-        let again = tries + 1 < MOST_TRIES;
-        let sessions_left = self.live.sessions_per_day.saturating_sub(sessions);
-        self.work(&now, started, again, sessions_left)
+        let again = if needs_checker {
+            tries + 1 < MOST_TRIES
+        } else {
+            true
+        };
+        let retry_error = resumed.is_some() || again;
+        self.work(&now, started, again, resumed, record, scope)
             .await
-            .map_err(|reason| (reason, again))
+            .map_err(|reason| (reason, retry_error))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn work(
         &self,
         open: &Open,
         started: Timestamp,
-        again: bool,
-        sessions_left: usize,
+        again_arg: bool,
+        resumed: Option<pending::Pending>,
+        record: Option<publication::Record>,
+        scope: String,
     ) -> Result<Refusal, String> {
         let (pr, reference) = (&open.pr, open.reference());
-        let resumed = pending::load(&self.live.folder, pr, &self.policy)
-            .map_err(|detail| format!("unfinished review evidence: {detail}"))?;
+        let folder = self.live.folder.clone();
+        let stop_path = folder.join("STOP");
+        let stop = || stop_path.exists();
+        if stop() {
+            return Err("the STOP file is there".to_owned());
+        }
+        let meter = Meter {
+            folder: folder.clone(),
+            limit: self.live.sessions_per_day,
+            scope: scope.clone(),
+            repository: pr.repository.clone(),
+            number: pr.number,
+            base: pr.base.clone(),
+            head: pr.head.clone(),
+        };
         let resumed_ok = resumed.as_ref().map_or(0, pending::Pending::completed);
-        let checker_runs = resumed.is_none();
-        self.note(&json!({"event": "start", "at": started, "repository": pr.repository, "number": pr.number, "base": pr.base, "head": pr.head, "checker": checker_runs}))?;
+        let checker_open = launch::has_recoverable(&folder, &scope, &Role::checker())?.is_some();
+        let checker_runs = resumed.is_none() && !checker_open;
+        self.note(&json!({"event": "start", "at": started, "repository": pr.repository, "number": pr.number, "base": pr.base, "head": pr.head, "checker": checker_runs, "metered": true}))?;
         self.forge.mark(pr, "pending", "Being reviewed").await?;
 
-        let (folder, asked, earlier) = (self.live.folder.clone(), pr.clone(), open.earlier());
+        let (asked, earlier) = (pr.clone(), open.earlier());
         let turn = self.rooms.lock().await;
+        if stop() {
+            drop(turn);
+            return Err("the STOP file is there".to_owned());
+        }
         let (room, files) =
             tokio::task::spawn_blocking(move || room::open(&folder, &asked, earlier.as_deref()))
                 .await
                 .map_err(|e| e.to_string())??;
         let title = room::title(&pr.title, &reference);
         let timeout = Duration::from_secs(self.settings.timeout_minutes * 60);
+        if stop() {
+            drop(turn);
+            return Err("the STOP file is there".to_owned());
+        }
         let desk = Desk::open(&*self.paseo, &self.live.project, &room, &title, timeout).await?;
         fs::write(workspace_of(&room), desk.workspace()).map_err(|e| e.to_string())?;
         drop(turn);
+        if stop() {
+            return Err("the STOP file is there".to_owned());
+        }
         let labels = BTreeMap::from([
             ("pr".to_owned(), reference),
             ("head".to_owned(), pr.head.clone()),
         ]);
-        let mut checkpoint = |state: &pending::Pending| pending::save(&self.live.folder, state);
-        let stop = || self.live.folder.join("STOP").exists();
+        let checkpoint_folder = self.live.folder.clone();
+        let checkpoint_scope = scope.clone();
+        let mut checkpoint = move |state: &pending::Pending| {
+            pending::save(&checkpoint_folder, state)?;
+            let mut agents = vec![state.checker_seat.agent.clone()];
+            agents.extend(state.seats.iter().flatten().map(|seat| seat.agent.clone()));
+            launch::consume_agents(
+                &checkpoint_folder,
+                &checkpoint_scope,
+                &agents,
+                Timestamp::now(),
+            )
+        };
         let review = check_resumed(
             &desk,
             &self.settings,
@@ -592,7 +722,7 @@ impl Job {
             resumed,
             &mut checkpoint,
             Some(&stop),
-            Some(sessions_left),
+            Some(&meter),
         )
         .await?;
         let new_ok = review
@@ -617,8 +747,8 @@ impl Job {
             .consultations
             .iter()
             .any(|consultation| consultation.report.is_err());
-        let incomplete = matches!(outcome.mark, Mark::NotReviewed(_))
-            && (review.checker.is_none() || missing || !review.failures.is_empty());
+        let checker_some = review.checker.is_some();
+        let coverage_gap = !checker_some || missing;
         let models: Vec<&Model> = self
             .settings
             .checkers
@@ -626,42 +756,106 @@ impl Job {
             .chain(&self.settings.specialists)
             .collect();
         let refusal = refused(&models, &review.failures);
-        let refusal = if incomplete || !matches!(refusal, Refusal::Unknown) {
+        let refusal = if coverage_gap || !matches!(refusal, Refusal::Unknown) {
             refusal
         } else {
             Refusal::None
         };
-        let again = again && incomplete;
+        let resumable_missing = checker_some && missing;
+        let retry = if resumable_missing {
+            true
+        } else if coverage_gap {
+            again_arg
+        } else {
+            false
+        };
         let after = self.forge.one(&pr.repository, pr.number).await?;
-        if after.pr.head != pr.head || after.pr.base != pr.base {
+        if !same_inputs(pr, &after.pr) {
             warn!(
                 repository = %pr.repository,
                 number = pr.number,
                 head = %pr.head,
-                "the reviewed commit changed before publication"
+                "the reviewed pull request changed before publication"
             );
             return Ok(refusal);
         }
         // After the merge only a blocking problem is worth a comment. A yellow
-        // result always posts, and a review tried again posts when complete.
+        // result always posts, and a proven blocker stays visible while a
+        // missing role is retried independently.
         let person = matches!(outcome.mark, Mark::NeedsPerson(_));
         let missed = not_checked(&self.settings, &review, &files);
-        if let Some(text) = forge::post(outcome, &pr.head, &missed)
-            .filter(|_| !again && (person || after.open || !outcome.blocking.is_empty()))
+        let mut record = record.unwrap_or_else(|| publication::Record::new(pr, &self.policy));
+        let result_key = publication::result_key(outcome, &missed);
+        let marker = forge::scoped_marker(&scope, &record.attempt, &result_key, outcome);
+        let post_text = forge::post_with_marker(outcome, &pr.head, &missed, &marker);
+        let allowed = (!retry || matches!(outcome.mark, Mark::ChangesNeeded))
+            && (person || after.open || !outcome.blocking.is_empty());
+        let post_expected = allowed && post_text.is_some();
+        let already = post_expected && after.has_desk_marker(&marker);
+        let (state, text) = verdict(outcome, retry);
+        let text: String = text.chars().take(140).collect();
+        record.last = Some(publication::Last {
+            marker,
+            state: state.to_owned(),
+            text: text.clone(),
+            post_expected,
+        });
+        record.mark_set = false;
+        publication::save(&self.live.folder, &record, pr, &self.policy)?;
+        if post_expected
+            && !already
+            && let Some(post_text) = post_text.as_deref()
         {
-            self.forge.post(pr, &text).await?;
+            self.forge.post(pr, post_text).await?;
         }
-        let (state, text) = verdict(outcome, again);
+        let before_mark = self.forge.one(&pr.repository, pr.number).await?;
+        if !same_inputs(pr, &before_mark.pr) {
+            warn!(
+                repository = %pr.repository,
+                number = pr.number,
+                head = %pr.head,
+                "the reviewed pull request changed before the mark"
+            );
+            return Ok(refusal);
+        }
         self.forge.mark(pr, state, &text).await?;
-        if !missing && review.checker.is_some() {
-            if let Err(detail) = pending::remove(&self.live.folder, pr, &self.policy) {
-                warn!(detail = %detail, "finished review evidence was kept");
+        let mut evidence_removed = !missing && checker_some;
+        if !missing && checker_some {
+            match pending::remove(&self.live.folder, pr, &self.policy) {
+                Ok(()) => {}
+                Err(detail) => {
+                    evidence_removed = false;
+                    warn!(detail = %detail, "finished review evidence was kept");
+                }
             }
         }
+        if !missing && checker_some && evidence_removed {
+            if let Err(detail) = publication::remove(&self.live.folder, pr, &self.policy) {
+                warn!(detail = %detail, "finished publication record was kept");
+            }
+        } else if retry || missing {
+            record.mark_set = true;
+            if let Err(detail) = publication::save(&self.live.folder, &record, pr, &self.policy) {
+                warn!(detail = %detail, "the publication record could not be updated");
+            }
+        } else {
+            let _ = publication::remove(&self.live.folder, pr, &self.policy);
+        }
+        let mut consumed = Vec::new();
+        if let Some((checker, _)) = &review.checker {
+            consumed.push(checker.agent.clone());
+        }
+        consumed.extend(
+            review
+                .specialist_seats
+                .iter()
+                .map(|seat| seat.agent.clone()),
+        );
+        launch::consume_agents(&self.live.folder, &scope, &consumed, Timestamp::now())?;
         self.note(&json!({"event": "end", "at": Timestamp::now(), "started": started, "committed": open.committed,
             "repository": pr.repository, "number": pr.number, "base": pr.base, "head": pr.head, "mark": text, "open": after.open,
             "blocking": outcome.blocking.len(), "questions": outcome.open_questions.len(),
-            "suggestions": outcome.suggestions.len(), "specialists": specialist_sessions, "failures": review.failures}))?;
+            "suggestions": outcome.suggestions.len(), "specialists": specialist_sessions, "failures": review.failures, "metered": true}))?;
         Ok(refusal)
     }
 
@@ -997,6 +1191,7 @@ mod rounds {
         seat: String,
         cwd: String,
         options: Value,
+        labels: Value,
         answer: String,
         lost: bool,
         running: usize,
@@ -1010,6 +1205,7 @@ mod rounds {
         probe_fail: Vec<String>,
         slow: BTreeMap<String, usize>,
         create_times_out: bool,
+        lose_create_ack: Vec<String>,
         create_gate: Option<Arc<tokio::sync::Notify>>,
         create_release: bool,
         create_active: usize,
@@ -1040,7 +1236,8 @@ mod rounds {
 
     fn agent_json(agent: &Agent, status: &str) -> Value {
         json!({"id": agent.id, "provider": "claude", "model": agent.model, "cwd": agent.cwd,
-            "status": status, "runtimeInfo": {"model": agent.model}, "options": agent.options})
+            "status": status, "runtimeInfo": {"model": agent.model}, "options": agent.options,
+            "labels": agent.labels})
     }
 
     #[async_trait::async_trait]
@@ -1130,6 +1327,7 @@ mod rounds {
                     let cwd = text(&config["cwd"]);
                     let seat = text(&config["title"]);
                     let prompt = text(&message["initialPrompt"]);
+                    let labels = message["labels"].clone();
                     let probe = cwd.contains("/probe/");
                     let says = world.says.get(&(model.clone(), seat.clone())).cloned();
                     let (answer, is_lost) = if probe {
@@ -1166,6 +1364,13 @@ mod rounds {
                         world.specialists_active += 1;
                         world.specialists_max = world.specialists_max.max(world.specialists_active);
                     }
+                    let lose_ack = !probe
+                        && world
+                            .lose_create_ack
+                            .iter()
+                            .position(|lost_seat| lost_seat == &seat)
+                            .map(|position| world.lose_create_ack.remove(position))
+                            .is_some();
                     let agent = Agent {
                         id: format!("agent-{}", world.agents.len() + 1),
                         running: if probe {
@@ -1177,6 +1382,7 @@ mod rounds {
                         seat,
                         cwd,
                         options: config["providerOptions"].clone(),
+                        labels,
                         answer,
                         lost: is_lost,
                         turn: 0,
@@ -1184,7 +1390,30 @@ mod rounds {
                     };
                     let created = agent_json(&agent, "idle");
                     world.agents.push(agent);
+                    if lose_ack {
+                        return Err(lost());
+                    }
                     json!({"status": "agent_created", "agent": created})
+                }
+                "fetch_agents_request" => {
+                    let wanted = &message["filter"]["labels"];
+                    let entries: Vec<Value> = world
+                        .agents
+                        .iter()
+                        .filter(|agent| {
+                            agent.labels.as_object().is_some_and(|labels| {
+                                wanted.as_object().is_none_or(|wanted| {
+                                    wanted
+                                        .iter()
+                                        .all(|(key, value)| labels.get(key) == Some(value))
+                                })
+                            })
+                        })
+                        .map(|agent| json!({"agent": agent_json(agent, "idle")}))
+                        .collect();
+                    json!({"entries": entries,
+                        "pageInfo": {"hasMore": false, "nextCursor": null},
+                        "error": null})
                 }
                 "fetch_agent_request" => {
                     let id = text(&message["agentId"]);
@@ -1572,21 +1801,23 @@ mod rounds {
 
         fn age_log(&self, hours: i64) {
             let old = (Timestamp::now() - hours.hours()).to_string();
-            let path = self.dir.join("desk/reviews.jsonl");
-            let Ok(log) = std::fs::read_to_string(&path) else {
-                return;
-            };
-            let lines: Vec<String> = log
-                .lines()
-                .map(|line| {
-                    let mut value: Value = serde_json::from_str(line).unwrap_or_default();
-                    if value["at"].is_string() {
-                        value["at"] = json!(old);
-                    }
-                    value.to_string()
-                })
-                .collect();
-            std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+            for name in ["reviews.jsonl", "launches.jsonl"] {
+                let path = self.dir.join("desk").join(name);
+                let Ok(log) = std::fs::read_to_string(&path) else {
+                    continue;
+                };
+                let lines: Vec<String> = log
+                    .lines()
+                    .map(|line| {
+                        let mut value: Value = serde_json::from_str(line).unwrap_or_default();
+                        if value["at"].is_string() {
+                            value["at"] = json!(old);
+                        }
+                        value.to_string()
+                    })
+                    .collect();
+                std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+            }
         }
 
         fn pending_files(&self) -> Vec<PathBuf> {
@@ -1694,13 +1925,7 @@ mod rounds {
         assert_eq!(h.posts(1).len(), 1);
 
         // An explicit order asks again, once.
-        h.edit(|state| {
-            state["prs"][0]["comments"].as_array_mut().unwrap().push(
-                json!({"body": "/desk review",
-                    "createdAt": Timestamp::now().to_string(), "authorAssociation": "MEMBER",
-                    "viewerDidAuthor": false, "author": {"login": "someone"}}),
-            );
-        });
+        h.order_review(1);
         h.round(&mut restarted).await.unwrap();
         assert_eq!(h.reviews().len(), sessions * 2);
         assert_eq!(h.posts(1).len(), 2);
@@ -1724,7 +1949,7 @@ mod rounds {
         let (state, text) = h.mark(1);
         assert_eq!(
             (state.as_str(), text.as_str()),
-            ("FAILURE", "Changes needed: 1")
+            ("FAILURE", "Changes needed: 1. Tried again in an hour.")
         );
         let post = h.posts(1)[0].clone();
         for part in ["specialist missing: REV SEC", "blob.bin", " changes -->"] {
@@ -2356,6 +2581,7 @@ mod rounds {
         let mut shift = h.shift();
         h.round(&mut shift).await.unwrap();
         assert_eq!(h.mark(1).0, "FAILURE");
+        assert!(h.mark(1).1.ends_with(AGAIN));
         assert_eq!(h.posts(1).len(), 1);
         assert!(h.posts(1)[0].contains("Anybody reads it"));
         assert!(h.posts(1)[0].contains("REV DB"));
@@ -2363,7 +2589,6 @@ mod rounds {
         assert_eq!(h.reviews().len(), 4);
 
         h.age_mark(1, 2);
-        h.order_review(1);
         h.says(
             "spec-b",
             "REV DB",
@@ -2654,6 +2879,430 @@ mod rounds {
         assert!(h.pending_files().is_empty());
     }
 
+    #[tokio::test]
+    async fn fresh_checker_retry_limit_does_not_strand_missing_role_after_third_attempt() {
+        let h = Harness::new(&Plan {
+            checkers: "[{company: a, provider: claude, model: chk-a}]",
+            specialists: "[{company: b, provider: claude, model: spec-b}]",
+            max: 2,
+            per_day: 100,
+        });
+        h.says("chk-a", "REV A", Says::Lost);
+        h.says("spec-b", "REV DB", Says::Refuse);
+        h.pr(1, &three_roles());
+        let mut shift = h.shift();
+        for _ in 0..2 {
+            h.round(&mut shift).await.unwrap();
+            assert_eq!(h.mark(1).0, "ERROR");
+            assert!(h.mark(1).1.ends_with(AGAIN), "{:?}", h.mark(1));
+            assert!(h.pending_files().is_empty());
+            h.age_mark(1, 2);
+        }
+        // The third fresh checker succeeds but leaves a specialist missing.
+        // It must still be retried after the hour rather than dead-ending.
+        h.world()
+            .says
+            .remove(&("chk-a".to_owned(), "REV A".to_owned()));
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(h.mark(1).0, "ERROR");
+        assert!(h.mark(1).1.ends_with(AGAIN), "{:?}", h.mark(1));
+        assert_eq!(h.pending_files().len(), 1);
+
+        h.age_mark(1, 2);
+        h.says(
+            "spec-b",
+            "REV DB",
+            Says::Report(specialist(0, "no_problem")),
+        );
+        h.round(&mut h.shift()).await.unwrap();
+        assert_eq!(h.mark(1).0, "SUCCESS");
+        assert!(h.pending_files().is_empty());
+        assert_eq!(
+            h.reviews()
+                .iter()
+                .filter(|(seat, _)| seat == "REV A")
+                .count(),
+            3
+        );
+    }
+
+    #[tokio::test]
+    async fn lost_create_acknowledgement_holds_slot_then_reconciles_without_reasking() {
+        let h = Harness::new(&Plan { max: 2, ..PLAN });
+        h.world().lose_create_ack = vec!["REV SEC".to_owned(), "REV DB".to_owned()];
+        h.pr(1, &three_roles());
+        let mut shift = h.shift();
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(h.mark(1).0, "ERROR");
+        assert_eq!(h.world().specialists_max, 2);
+        assert_eq!(h.reviews().len(), 3);
+        assert_eq!(h.pending_files().len(), 1);
+
+        h.age_mark(1, 2);
+        h.round(&mut h.shift()).await.unwrap();
+        assert_eq!(h.mark(1).0, "SUCCESS");
+        assert_eq!(h.reviews().len(), 4);
+        assert!(h.pending_files().is_empty());
+        assert_eq!(
+            h.reviews()
+                .iter()
+                .filter(|(seat, _)| seat == "REV SEC")
+                .count(),
+            1
+        );
+        assert_eq!(
+            h.reviews()
+                .iter()
+                .filter(|(seat, _)| seat == "REV DB")
+                .count(),
+            1
+        );
+        assert!(h.world().specialists_max <= 2);
+    }
+
+    #[tokio::test]
+    async fn restart_after_accepted_launches_recovers_reports_without_repeating_agents() {
+        let h = Harness::new(&Plan { max: 2, ..PLAN });
+        h.world().slow.insert("spec-b".to_owned(), 1000);
+        h.pr(1, &three_roles());
+        let mut shift = h.shift();
+        h.start(&mut shift).await.unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let acks = std::fs::read_to_string(h.dir.join("desk/launches.jsonl"))
+                .unwrap_or_default()
+                .lines()
+                .filter(|line| line.contains("\"event\":\"launch_ack\""))
+                .count();
+            if acks >= 3 && h.pending_files().len() == 1 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "launches were not accepted in time"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        shift.jobs.abort_all();
+        Harness::drain(&mut shift).await;
+        {
+            let mut world = h.world();
+            for agent in &mut world.agents {
+                agent.running = 0;
+            }
+        }
+        let mut restarted = h.shift();
+        h.round(&mut restarted).await.unwrap();
+        assert_eq!(h.mark(1).0, "SUCCESS");
+        assert_eq!(h.reviews().len(), 4);
+        assert_eq!(
+            h.reviews()
+                .iter()
+                .filter(|(seat, _)| seat == "REV SEC")
+                .count(),
+            1
+        );
+        assert_eq!(
+            h.reviews()
+                .iter()
+                .filter(|(seat, _)| seat == "REV DB")
+                .count(),
+            1
+        );
+        assert!(h.pending_files().is_empty());
+    }
+
+    #[tokio::test]
+    async fn stale_title_or_body_is_not_published_green() {
+        for field in ["title", "body"] {
+            let h = Harness::new(&Plan { max: 2, ..PLAN });
+            h.world().slow.insert("chk-a".to_owned(), 100);
+            h.pr(1, &three_roles());
+            let mut shift = h.shift();
+            h.start(&mut shift).await.unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(15);
+            while h.reviews().is_empty() && std::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(!h.reviews().is_empty());
+            h.edit(|state| {
+                state["prs"][0][field] = json!("Changed while reviewing");
+            });
+            Harness::drain(&mut shift).await;
+            assert_ne!(h.mark(1).0, "SUCCESS", "{field}: {:?}", h.mark(1));
+            assert!(h.posts(1).is_empty(), "{field}");
+            assert_eq!(h.pending_files().len(), 1, "{field}");
+        }
+    }
+
+    #[tokio::test]
+    async fn changed_base_does_not_restore_a_head_only_success_post() {
+        for changed_base in [false, true] {
+            let h = Harness::new(&Plan { max: 3, ..PLAN });
+            let suggestion = r#"{"blocking":[],"questions":[],"suggestions":[{"file":"auth.rs","line":1,"text":"Consider a helper","harm":"none","claimed_solved":false}],"unread":[]}"#;
+            h.says("chk-a", "REV A", Says::Report(suggestion.to_owned()));
+            h.pr(1, &[("auth.rs", b"let x = 1;\n")]);
+            h.edit(|state| {
+                state["fail_status"] = json!(["Passed", "Not reviewed"]);
+            });
+            let mut shift = h.shift();
+            h.round(&mut shift).await.unwrap();
+            assert_eq!(h.posts(1).len(), 1);
+            let first_sessions = h.reviews().len();
+            assert_eq!(
+                h.mark(1),
+                ("PENDING".to_owned(), "Being reviewed".to_owned())
+            );
+            h.edit(|state| {
+                state["fail_status"] = json!([]);
+                if changed_base {
+                    state["prs"][0]["base"] = json!("c".repeat(40));
+                }
+            });
+            if changed_base {
+                h.says("chk-a", "REV A", Says::Refuse);
+                h.says("chk-b", "REV A", Says::Refuse);
+            }
+            let mut restarted = h.shift();
+            h.round(&mut restarted).await.unwrap();
+            if changed_base {
+                assert_ne!(h.mark(1).0, "SUCCESS");
+                assert_eq!(h.posts(1).len(), 1);
+            } else {
+                assert_eq!(h.mark(1).0, "SUCCESS");
+                assert_eq!(h.reviews().len(), first_sessions);
+                assert_eq!(h.posts(1).len(), 1);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_before_fallback_never_launches_fallback() {
+        let h = Harness::new(&Plan {
+            checkers: "[{company: a, provider: claude, model: chk-a}]",
+            specialists: "[{company: b, provider: claude, model: spec-b}, {company: c, provider: claude, model: spec-c}]",
+            max: 2,
+            per_day: 100,
+        });
+        let stop = h.dir.join("desk/STOP");
+        h.world().stop_after = Some((stop, 1));
+        h.says("spec-b", "REV SEC", Says::Lost);
+        h.pr(1, &[("auth.rs", b"let x = 1;\n")]);
+        let mut shift = h.shift();
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(
+            h.reviews(),
+            [
+                ("REV A".to_owned(), "chk-a".to_owned()),
+                ("REV SEC".to_owned(), "spec-b".to_owned())
+            ]
+        );
+        assert_ne!(h.mark(1).0, "SUCCESS");
+        assert_eq!(h.pending_files().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn changed_title_or_body_does_not_restore_the_old_post() {
+        for field in ["title", "body"] {
+            let h = Harness::new(&Plan { max: 3, ..PLAN });
+            let suggestion = r#"{"blocking":[],"questions":[],"suggestions":[{"file":"auth.rs","line":1,"text":"Consider a helper","harm":"none","claimed_solved":false}],"unread":[]}"#;
+            h.says("chk-a", "REV A", Says::Report(suggestion.to_owned()));
+            h.pr(1, &[("auth.rs", b"let x = 1;\n")]);
+            h.edit(|state| {
+                state["fail_status"] = json!(["Passed", "Not reviewed"]);
+            });
+            let mut shift = h.shift();
+            h.round(&mut shift).await.unwrap();
+            assert_eq!(h.posts(1).len(), 1, "{field}");
+            let first_sessions = h.reviews().len();
+            assert_eq!(
+                h.mark(1),
+                ("PENDING".to_owned(), "Being reviewed".to_owned()),
+                "{field}"
+            );
+            h.edit(|state| {
+                state["fail_status"] = json!([]);
+                state["prs"][0][field] = json!("Changed while reviewing");
+            });
+            let mut restarted = h.shift();
+            h.round(&mut restarted).await.unwrap();
+            assert_eq!(h.mark(1).0, "SUCCESS", "{field}");
+            assert!(h.reviews().len() > first_sessions, "{field}");
+            assert_eq!(h.posts(1).len(), 2, "{field}");
+            h.round(&mut restarted).await.unwrap();
+            assert_eq!(h.posts(1).len(), 2, "{field}");
+        }
+    }
+
+    #[tokio::test]
+    async fn stopping_during_room_preparation_never_starts_a_checker() {
+        let h = Harness::new(&Plan { max: 2, ..PLAN });
+        let gate = Arc::new(tokio::sync::Notify::new());
+        h.world().create_gate = Some(Arc::clone(&gate));
+        h.pr(1, &[("auth.rs", b"let x = 1;\n")]);
+        let mut shift = h.shift();
+        h.start(&mut shift).await.unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let waiting = h
+                .world()
+                .rooms
+                .iter()
+                .any(|(_, _, folder)| !folder.contains("/probe/"));
+            if waiting {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "room was not started");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let stop = h.dir.join("desk/STOP");
+        std::fs::write(&stop, "").unwrap();
+        {
+            let mut world = h.world();
+            world.create_release = true;
+        }
+        gate.notify_waiters();
+        Harness::drain(&mut shift).await;
+        assert!(h.reviews().is_empty(), "{:?}", h.reviews());
+        assert_ne!(h.mark(1).0, "SUCCESS");
+    }
+
+    #[tokio::test]
+    async fn simultaneous_jobs_share_one_atomic_daily_budget() {
+        let h = Harness::new(&Plan {
+            max: 2,
+            per_day: 1,
+            ..PLAN
+        });
+        h.pr(1, &[("auth.rs", b"let x = 1;\n")]);
+        h.pr(2, &[("auth.rs", b"let x = 2;\n")]);
+        let mut shift = h.shift();
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(h.reviews().len(), 1);
+        assert!(
+            h.mark(1).1.contains("daily limit") || h.mark(2).1.contains("daily limit"),
+            "{:?} {:?}",
+            h.mark(1),
+            h.mark(2)
+        );
+    }
+
+    #[tokio::test]
+    async fn fallback_launches_are_charged_before_they_spend() {
+        let h = Harness::new(&Plan {
+            checkers: "[{company: a, provider: claude, model: chk-a}]",
+            specialists: "[{company: b, provider: claude, model: spec-b}, {company: c, provider: claude, model: spec-c}]",
+            max: 1,
+            per_day: 2,
+        });
+        h.says("spec-b", "REV SEC", Says::Refuse);
+        h.pr(1, &[("auth.rs", b"let x = 1;\n")]);
+        let mut shift = h.shift();
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(h.reviews().len(), 2);
+        assert_eq!(h.mark(1).0, "ERROR");
+        assert_eq!(h.pending_files().len(), 1);
+
+        h.age_mark(1, 2);
+        h.age_log(25);
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(h.mark(1).0, "SUCCESS");
+        assert_eq!(h.reviews().len(), 3);
+        assert_eq!(h.reviews()[2], ("REV SEC".to_owned(), "spec-c".to_owned()));
+        assert!(h.pending_files().is_empty());
+    }
+
+    #[tokio::test]
+    async fn removed_checkpoint_holds_without_replaying_work() {
+        let h = Harness::new(&Plan {
+            max: 2,
+            per_day: 3,
+            ..PLAN
+        });
+        h.says("spec-b", "REV DB", Says::Refuse);
+        h.pr(1, &three_roles());
+        let mut shift = h.shift();
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(h.reviews().len(), 3);
+        let saved = h.pending_files();
+        assert_eq!(saved.len(), 1);
+        std::fs::rename(&saved[0], h.dir.join("removed-checkpoint.json")).unwrap();
+        h.age_mark(1, 2);
+        h.says(
+            "spec-b",
+            "REV DB",
+            Says::Report(specialist(0, "no_problem")),
+        );
+        let path = h.dir.join("settings.yml");
+        let current = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(
+            &path,
+            current.replace("sessions_per_day: 3", "sessions_per_day: 7"),
+        )
+        .unwrap();
+        let mut restarted = h.shift();
+        h.round(&mut restarted).await.unwrap();
+        assert_eq!(h.reviews().len(), 3);
+        assert_ne!(h.mark(1).0, "SUCCESS");
+        assert!(h.pending_files().is_empty());
+        assert!(std::fs::read_dir(h.dir.join("desk/review-guards")).is_ok());
+    }
+
+    #[tokio::test]
+    async fn unfinished_answer_charges_survive_a_removed_end_log() {
+        let h = Harness::new(&Plan {
+            max: 1,
+            per_day: 2,
+            ..PLAN
+        });
+        h.pr(1, &three_roles());
+        let mut shift = h.shift();
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(h.reviews().len(), 2);
+        assert_eq!(h.pending_files().len(), 1);
+        let events = h.sessions_log();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["event"], "start");
+        std::fs::write(h.dir.join("desk/reviews.jsonl"), format!("{}\n", events[0])).unwrap();
+        h.edit(|state| {
+            state["prs"][0]["status"]["state"] = json!("PENDING");
+            state["prs"][0]["status"]["description"] = json!("Being reviewed");
+        });
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(h.reviews().len(), 2);
+        assert!(h.mark(1).1.contains("daily limit"), "{:?}", h.mark(1));
+    }
+
+    #[tokio::test]
+    async fn copied_completed_session_is_not_reused_or_overwritten() {
+        let h = Harness::new(&Plan { max: 2, ..PLAN });
+        h.says("spec-b", "REV DB", Says::Refuse);
+        h.pr(1, &three_roles());
+        let mut shift = h.shift();
+        h.round(&mut shift).await.unwrap();
+        let pending = h.pending_files();
+        assert_eq!(pending.len(), 1);
+        let mut saved: Value =
+            serde_json::from_str(&std::fs::read_to_string(&pending[0]).unwrap()).unwrap();
+        saved["consultations"][2] = saved["consultations"][0].clone();
+        saved["seats"][2] = saved["seats"][0].clone();
+        saved["receipts"][2] = saved["receipts"][0].clone();
+        std::fs::write(&pending[0], saved.to_string()).unwrap();
+        let bad = std::fs::read(&pending[0]).unwrap();
+        h.age_mark(1, 2);
+        h.says(
+            "spec-b",
+            "REV DB",
+            Says::Report(specialist(0, "no_problem")),
+        );
+        let mut restarted = h.shift();
+        h.round(&mut restarted).await.unwrap();
+        assert_eq!(std::fs::read(&pending[0]).unwrap(), bad);
+        assert_eq!(h.reviews().len(), 4);
+        assert_eq!(h.mark(1).0, "ERROR");
+        assert_ne!(h.mark(1).0, "SUCCESS");
+    }
+
     #[test]
     #[ignore = "stand-in for the gh command in round tests"]
     fn gh_stand_in() {
@@ -2715,7 +3364,9 @@ mod rounds {
     fn gh_node(pr: &Value) -> Value {
         let status = pr.get("status").filter(|status| !status.is_null());
         json!({
-            "number": pr["number"], "title": pr["title"], "body": "B", "state": pr["state"],
+            "number": pr["number"], "title": pr["title"],
+            "body": pr.get("body").and_then(Value::as_str).unwrap_or("B"),
+            "state": pr["state"],
             "isDraft": pr.get("draft").and_then(Value::as_bool).unwrap_or(false),
             "baseRefOid": pr["base"], "headRefOid": pr["head"],
             "author": {"__typename": "User"},

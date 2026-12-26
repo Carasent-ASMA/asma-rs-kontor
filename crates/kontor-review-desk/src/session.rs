@@ -4,20 +4,48 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use jiff::Timestamp;
 use kontor_runtime_paseo::client::{
     PASEO_DEFAULT_ENDPOINT, PaseoCommand, PaseoLiveTransport, PaseoRpc, PaseoTransport,
     ReviewCreate,
 };
 use kontor_runtime_paseo::wire::{
-    PaseoAgent, PaseoAgentCreated, PaseoAgentStatus, PaseoDirection, PaseoMessageAccepted,
-    PaseoProjection, PaseoTimelinePage, PaseoWorkspace, PaseoWorkspaceCreated, PaseoWorkspacePage,
+    PaseoAgent, PaseoAgentCreated, PaseoAgentPage, PaseoAgentStatus, PaseoDirection,
+    PaseoMessageAccepted, PaseoProjection, PaseoTimelinePage, PaseoWorkspace,
+    PaseoWorkspaceCreated, PaseoWorkspacePage,
 };
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::time::Instant;
 
+use crate::launch::{self, EndStatus, Launch, Meter, Role};
 use crate::settings::Model;
+
+/// Why a tracked model attempt produced no report.
+#[derive(Debug, Clone)]
+pub enum AskError {
+    /// This model could not answer; another configured model may be tried.
+    Failed {
+        /// The model that failed.
+        model: Model,
+        /// Why it failed.
+        reason: String,
+    },
+    /// The rolling daily session allowance is exhausted.
+    DailyLimit,
+    /// `STOP` was present before dispatch.
+    Stop,
+    /// A prior launch for this role is still unconfirmed; its slot stays held
+    /// until it is reconciled and no new session may start for it.
+    Held(String),
+}
+
+enum Created {
+    Agent(String),
+    Refused(String),
+    Uncertain(String),
+}
 
 #[cfg(not(test))]
 const POLL: Duration = Duration::from_secs(5);
@@ -298,7 +326,10 @@ impl<'a> Desk<'a> {
         };
         let checked = check_session(&created["agent"], model, &self.room, &limits, false);
         let result = match checked {
-            Ok(_) => self.converse(&agent, model, &limits, prompt, read).await,
+            Ok(_) => {
+                self.converse(&agent, model, &limits, prompt, read, &self.room)
+                    .await
+            }
             Err(reason) => Err(reason),
         };
         match result {
@@ -320,6 +351,527 @@ impl<'a> Desk<'a> {
         }
     }
 
+    fn create_request(
+        &self,
+        model: &Model,
+        title: &str,
+        labels: &BTreeMap<String, String>,
+        prompt: &str,
+        request_id: &str,
+        launch_id: Option<&str>,
+    ) -> Result<(PaseoRpc, Value), String> {
+        let mut labels = labels.clone();
+        if let Some(id) = launch_id {
+            labels.insert(launch::LABEL.to_owned(), id.to_owned());
+        }
+        let mut request = PaseoRpc::review_agent_create(ReviewCreate {
+            request_id: request_id.to_owned(),
+            workspace_id: &self.workspace,
+            room: self.folder()?,
+            provider: &model.provider,
+            model: &model.model,
+            effort: model.effort.as_deref(),
+            title,
+            labels: &labels,
+            prompt,
+        })
+        .map_err(|e| e.to_string())?;
+        request.message["clientMessageId"] = serde_json::json!(request_id);
+        let limits = request.message["config"]["providerOptions"].clone();
+        Ok((request, limits))
+    }
+
+    async fn stop_session(&self, agent: &str, reason: String) -> String {
+        match self.paseo.run(&PaseoCommand::agent_stop(agent)).await {
+            Ok(stopped) if stopped.status == 0 => reason,
+            _ => format!("{reason}. Session {agent} could not be stopped and may still run"),
+        }
+    }
+
+    async fn send_tracked_create(
+        &self,
+        request: &PaseoRpc,
+        model: &Model,
+        limits: &Value,
+    ) -> Created {
+        let frame = match self.paseo.request(request).await {
+            Ok(frame) => frame,
+            Err(error) => return Created::Uncertain(error.to_string()),
+        };
+        let created: Value = match frame.resolve(request, "PaseoAgentCreated") {
+            Ok(value) => value,
+            Err(error) => return Created::Uncertain(error.to_string()),
+        };
+        let answer: PaseoAgentCreated = match serde_json::from_value(created.clone()) {
+            Ok(answer) => answer,
+            Err(error) => return Created::Uncertain(error.to_string()),
+        };
+        if let Some(agent) = answer.created() {
+            let agent_id = agent.id.clone();
+            if let Err(reason) = check_session(&created["agent"], model, &self.room, limits, false)
+            {
+                let _ = self.paseo.run(&PaseoCommand::agent_stop(&agent_id)).await;
+                return Created::Refused(format!("{reason}. Session {agent_id} stopped"));
+            }
+            return Created::Agent(agent_id);
+        }
+        if let Some(id) = &answer.agent_id {
+            let _ = self.paseo.run(&PaseoCommand::agent_stop(id)).await;
+        }
+        Created::Refused(
+            answer
+                .error
+                .unwrap_or_else(|| "the session was not created".to_owned()),
+        )
+    }
+
+    async fn reconcile_launch(&self, launch: &Launch) -> Result<Option<String>, String> {
+        let mut labels = BTreeMap::new();
+        labels.insert(launch::LABEL.to_owned(), launch.id.clone());
+        let mut cursor: Option<String> = None;
+        let mut cursors = std::collections::BTreeSet::new();
+        let mut found: Vec<String> = Vec::new();
+        let mut complete = false;
+        for _ in 0..64 {
+            let request = PaseoRpc::agent_list(id(), &labels, true, 200, cursor.as_deref());
+            let page: PaseoAgentPage = self
+                .call(request, "PaseoAgentPage")
+                .await
+                .map_err(|error| format!("Paseo could not list sessions: {error}"))?;
+            if page.error.is_some() {
+                return Err("Paseo refused to list sessions".to_owned());
+            }
+            for entry in page.entries {
+                let agent = entry.agent;
+                if agent.id.is_empty() {
+                    continue;
+                }
+                if agent
+                    .labels
+                    .get(launch::LABEL)
+                    .is_some_and(|label| label == &launch.id)
+                    && !found.contains(&agent.id)
+                {
+                    found.push(agent.id);
+                }
+            }
+            let offered = page
+                .page_info
+                .next_cursor
+                .as_deref()
+                .is_some_and(|next| !next.is_empty());
+            if page.page_info.has_more != offered {
+                return Err("Paseo's session list is not complete".to_owned());
+            }
+            match page.page_info.next() {
+                Some(next) => {
+                    if !cursors.insert(next.to_owned()) {
+                        return Err("Paseo repeated a session list cursor".to_owned());
+                    }
+                    cursor = Some(next.to_owned());
+                }
+                None => {
+                    complete = true;
+                    break;
+                }
+            }
+        }
+        if !complete {
+            return Err("Paseo's session list is too long".to_owned());
+        }
+        match found.len() {
+            0 => Ok(None),
+            1 => Ok(found.into_iter().next()),
+            _ => Err("several Paseo sessions carry one launch identity".to_owned()),
+        }
+    }
+
+    async fn fetch_agent_snapshot(&self, agent: &str) -> Result<Value, String> {
+        let now: Value = self
+            .read(|| PaseoRpc::agent_fetch(id(), agent), "PaseoAgentAnswer")
+            .await?;
+        Ok(now["agent"].clone())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn converse_agent<T>(
+        &self,
+        agent: &str,
+        model: &Model,
+        limits: &Value,
+        prompt: &str,
+        read: impl Fn(&str) -> Result<T, String>,
+        started: Instant,
+        room: &Path,
+    ) -> Result<(T, Seat), String> {
+        let result = self
+            .converse(agent, model, limits, prompt, read, room)
+            .await;
+        match result {
+            Ok((report, corrected)) => Ok((
+                report,
+                Seat {
+                    agent: agent.to_owned(),
+                    model: model.clone(),
+                    corrected,
+                    seconds: started.elapsed().as_secs(),
+                },
+            )),
+            Err(reason) => Err(self.stop_session(agent, reason).await),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn recover_agent<T>(
+        &self,
+        launch: &Launch,
+        title: &str,
+        labels: &BTreeMap<String, String>,
+        prompt: &str,
+        read: impl Fn(&str) -> Result<T, String> + Copy,
+        agent: &str,
+        started: Instant,
+    ) -> Result<(T, Seat), String> {
+        let (_, limits) = self.create_request(
+            &launch.model,
+            title,
+            labels,
+            prompt,
+            &launch.request,
+            Some(&launch.id),
+        )?;
+        let snapshot = self.fetch_agent_snapshot(agent).await?;
+        let room = if launch.room.is_empty() {
+            self.room.as_path()
+        } else {
+            Path::new(&launch.room)
+        };
+        check_session(&snapshot, &launch.model, room, &limits, true)?;
+        self.converse_agent(agent, &launch.model, &limits, prompt, read, started, room)
+            .await
+    }
+
+    /// Reconcile or recover an existing launch for this role before any new
+    /// native create can be sent.
+    ///
+    /// # Errors
+    /// Says why the durable launch journal could not be read or updated.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn resume_launch<T, F>(
+        &self,
+        title: &str,
+        labels: &BTreeMap<String, String>,
+        prompt: &str,
+        read: F,
+        meter: &Meter,
+        role: &Role,
+        stop: Option<&(dyn Fn() -> bool + Send + Sync)>,
+    ) -> Result<Option<Result<(T, Seat), AskError>>, String>
+    where
+        F: Fn(&str) -> Result<T, String> + Copy,
+    {
+        if stop.is_some_and(|stop| stop()) {
+            return Ok(Some(Err(AskError::Stop)));
+        }
+        let current_room = self.folder()?.to_owned();
+        let states = launch::states(&meter.folder)?;
+        let Some(mut state) = launch::latest(&states, &meter.scope, role) else {
+            return Ok(None);
+        };
+        if !state.recoverable() {
+            return Ok(None);
+        }
+        let started = Instant::now();
+        let model = &state.launch.model;
+        let agent = if let Some(agent) = state.agent.clone() {
+            if state.launch.room.is_empty() {
+                state.launch.room = current_room;
+            }
+            agent
+        } else {
+            match self.reconcile_launch(&state.launch).await {
+                Ok(Some(agent)) => {
+                    if state.launch.room.is_empty() {
+                        state.launch.room = current_room;
+                    }
+                    launch::ack(
+                        &meter.folder,
+                        &state.launch.id,
+                        &agent,
+                        &state.launch.room,
+                        Timestamp::now(),
+                    )?;
+                    agent
+                }
+                Ok(None) => {
+                    if stop.is_some_and(|stop| stop()) {
+                        return Ok(Some(Err(AskError::Stop)));
+                    }
+                    let (request, limits) = match self.create_request(
+                        model,
+                        title,
+                        labels,
+                        prompt,
+                        &state.launch.request,
+                        Some(&state.launch.id),
+                    ) {
+                        Ok(prepared) => prepared,
+                        Err(reason) => {
+                            if let Err(end) = launch::end(
+                                &meter.folder,
+                                &state.launch.id,
+                                EndStatus::Failed,
+                                &reason,
+                                Timestamp::now(),
+                            ) {
+                                return Ok(Some(Err(AskError::Held(format!(
+                                    "launch {} could not be marked failed: {end}",
+                                    state.launch.id
+                                )))));
+                            }
+                            return Ok(Some(Err(AskError::Failed {
+                                model: model.clone(),
+                                reason,
+                            })));
+                        }
+                    };
+                    match self.send_tracked_create(&request, model, &limits).await {
+                        Created::Agent(agent) => {
+                            state.launch.room = current_room.clone();
+                            launch::ack(
+                                &meter.folder,
+                                &state.launch.id,
+                                &agent,
+                                &current_room,
+                                Timestamp::now(),
+                            )?;
+                            agent
+                        }
+                        Created::Refused(reason) => {
+                            if let Err(end) = launch::end(
+                                &meter.folder,
+                                &state.launch.id,
+                                EndStatus::Failed,
+                                &reason,
+                                Timestamp::now(),
+                            ) {
+                                return Ok(Some(Err(AskError::Held(format!(
+                                    "launch {} could not be marked failed: {end}",
+                                    state.launch.id
+                                )))));
+                            }
+                            return Ok(Some(Err(AskError::Failed {
+                                model: model.clone(),
+                                reason,
+                            })));
+                        }
+                        Created::Uncertain(reason) => {
+                            return Ok(Some(Err(AskError::Held(format!(
+                                "launch {} is still unconfirmed: {reason}",
+                                state.launch.id
+                            )))));
+                        }
+                    }
+                }
+                Err(reason) => {
+                    return Ok(Some(Err(AskError::Held(format!(
+                        "launch {} could not be reconciled: {reason}",
+                        state.launch.id
+                    )))));
+                }
+            }
+        };
+        match self
+            .recover_agent(&state.launch, title, labels, prompt, read, &agent, started)
+            .await
+        {
+            Ok((report, seat)) => {
+                if state.unresolved() {
+                    launch::end(
+                        &meter.folder,
+                        &state.launch.id,
+                        EndStatus::Ok,
+                        "",
+                        Timestamp::now(),
+                    )?;
+                }
+                Ok(Some(Ok((report, seat))))
+            }
+            Err(reason) => {
+                if (state.unresolved()
+                    || state
+                        .end
+                        .as_ref()
+                        .is_some_and(|end| end.status == EndStatus::Ok))
+                    && let Err(end) = launch::end(
+                        &meter.folder,
+                        &state.launch.id,
+                        EndStatus::Failed,
+                        &reason,
+                        Timestamp::now(),
+                    )
+                {
+                    return Ok(Some(Err(AskError::Held(format!(
+                        "launch {} could not be marked failed: {end}",
+                        state.launch.id
+                    )))));
+                }
+                Ok(Some(Err(AskError::Failed {
+                    model: model.clone(),
+                    reason,
+                })))
+            }
+        }
+    }
+
+    /// Run one fresh tracked model attempt, charging and persisting its launch
+    /// identity before the native create.
+    ///
+    /// # Errors
+    /// Says whether another model may be tried, the daily limit is exhausted,
+    /// `STOP` was seen, or a slot is still held by an unconfirmed launch.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn ask_tracked<T, F>(
+        &self,
+        model: &Model,
+        title: &str,
+        labels: &BTreeMap<String, String>,
+        prompt: &str,
+        read: F,
+        meter: &Meter,
+        role: &Role,
+        stop: Option<&(dyn Fn() -> bool + Send + Sync)>,
+    ) -> Result<(T, Seat), AskError>
+    where
+        F: Fn(&str) -> Result<T, String> + Copy,
+    {
+        if stop.is_some_and(|stop| stop()) {
+            return Err(AskError::Stop);
+        }
+        let started = Instant::now();
+        let current_room = self
+            .folder()
+            .map_err(|reason| AskError::Failed {
+                model: model.clone(),
+                reason,
+            })?
+            .to_owned();
+        let Some(launch) =
+            launch::reserve(meter, model, role, title, &current_room, Timestamp::now()).map_err(
+                |reason| {
+                    AskError::Held(format!(
+                        "the launch journal could not record a session: {reason}"
+                    ))
+                },
+            )?
+        else {
+            return Err(AskError::DailyLimit);
+        };
+        let (request, limits) = match self.create_request(
+            model,
+            title,
+            labels,
+            prompt,
+            &launch.request,
+            Some(&launch.id),
+        ) {
+            Ok(prepared) => prepared,
+            Err(reason) => {
+                if let Err(end) = launch::end(
+                    &meter.folder,
+                    &launch.id,
+                    EndStatus::Failed,
+                    &reason,
+                    Timestamp::now(),
+                ) {
+                    return Err(AskError::Held(format!(
+                        "launch {} could not be marked failed: {end}",
+                        launch.id
+                    )));
+                }
+                return Err(AskError::Failed {
+                    model: model.clone(),
+                    reason,
+                });
+            }
+        };
+        match self.send_tracked_create(&request, model, &limits).await {
+            Created::Agent(agent) => {
+                if let Err(reason) = launch::ack(
+                    &meter.folder,
+                    &launch.id,
+                    &agent,
+                    &current_room,
+                    Timestamp::now(),
+                ) {
+                    return Err(AskError::Held(format!(
+                        "session {agent} was created but its acknowledgement could not be recorded: {reason}"
+                    )));
+                }
+                match self
+                    .converse_agent(&agent, model, &limits, prompt, read, started, &self.room)
+                    .await
+                {
+                    Ok((report, seat)) => {
+                        if let Err(reason) = launch::end(
+                            &meter.folder,
+                            &launch.id,
+                            EndStatus::Ok,
+                            "",
+                            Timestamp::now(),
+                        ) {
+                            return Err(AskError::Held(format!(
+                                "the report was read but its launch end could not be recorded: {reason}"
+                            )));
+                        }
+                        Ok((report, seat))
+                    }
+                    Err(reason) => {
+                        if let Err(end) = launch::end(
+                            &meter.folder,
+                            &launch.id,
+                            EndStatus::Failed,
+                            &reason,
+                            Timestamp::now(),
+                        ) {
+                            return Err(AskError::Held(format!(
+                                "launch {} could not be marked failed: {end}",
+                                launch.id
+                            )));
+                        }
+                        Err(AskError::Failed {
+                            model: model.clone(),
+                            reason,
+                        })
+                    }
+                }
+            }
+            Created::Refused(reason) => {
+                if let Err(end) = launch::end(
+                    &meter.folder,
+                    &launch.id,
+                    EndStatus::Failed,
+                    &reason,
+                    Timestamp::now(),
+                ) {
+                    return Err(AskError::Held(format!(
+                        "launch {} could not be marked failed: {end}",
+                        launch.id
+                    )));
+                }
+                Err(AskError::Failed {
+                    model: model.clone(),
+                    reason,
+                })
+            }
+            Created::Uncertain(reason) => Err(AskError::Held(format!(
+                "launch {} was not confirmed: {reason}",
+                launch.id
+            ))),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn converse<T>(
         &self,
         agent: &str,
@@ -327,6 +879,7 @@ impl<'a> Desk<'a> {
         limits: &Value,
         prompt: &str,
         read: impl Fn(&str) -> Result<T, String>,
+        room: &Path,
     ) -> Result<(T, bool), String> {
         const MOST_CUTS: usize = 5;
         let started = Instant::now();
@@ -336,7 +889,7 @@ impl<'a> Desk<'a> {
         let mut cuts = 0;
         loop {
             let text = self
-                .answer(agent, model, limits, &mut seen, started)
+                .answer(agent, model, limits, &mut seen, started, room)
                 .await?;
             let problem = match text.as_deref().map_or_else(
                 || Err("the session stopped before it answered".to_owned()),
@@ -397,6 +950,7 @@ impl<'a> Desk<'a> {
     /// Wait until the session rests, and return what it said after `seen`.
     /// `None` means it stopped without an answer, for example because the
     /// connection to its provider was lost.
+    #[allow(clippy::too_many_arguments)]
     async fn answer(
         &self,
         agent: &str,
@@ -404,6 +958,7 @@ impl<'a> Desk<'a> {
         limits: &Value,
         seen: &mut u64,
         started: Instant,
+        room: &Path,
     ) -> Result<Option<String>, String> {
         let mut resting_since = None;
         while started.elapsed() < self.timeout {
@@ -415,7 +970,7 @@ impl<'a> Desk<'a> {
             let now: Value = self
                 .read(|| PaseoRpc::agent_fetch(id(), agent), "PaseoAgentAnswer")
                 .await?;
-            let status = check_session(&now["agent"], model, &self.room, limits, true)?;
+            let status = check_session(&now["agent"], model, room, limits, true)?;
             if matches!(
                 status,
                 PaseoAgentStatus::Running | PaseoAgentStatus::Initializing
