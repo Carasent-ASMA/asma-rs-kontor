@@ -122,6 +122,7 @@ describe("chat topic naming", () => {
     expect(open.appendSystemPrompt.join("\n")).toContain("A ticket that is only mentioned, related, or for side work does not set this chat's key.");
     expect(open.appendSystemPrompt.join("\n")).toContain("the key that is set can be the ticket's epic");
     expect(open.appendSystemPrompt.join("\n")).toContain("If set_chat_key refuses, tell the person the refusal and do not repeat the attempt.");
+    expect(open.appendSystemPrompt.join("\n")).toContain("When the tool says that Paseo or Jira did not answer in time or that the command timed out, continue the work and call it once more after the next step.");
     expect(open.appendSystemPrompt.join("\n")).not.toContain("first three meaningful exchanges");
     expect(open.appendSystemPrompt.join("\n")).not.toContain("Later rename requires");
     await s.propose();
@@ -544,7 +545,7 @@ describe("set_chat_key tool", () => {
     expect(execute).toHaveBeenCalledTimes(1);
     expect(execute.mock.calls[0]?.[0]).toBe("/opt/asma");
     expect(execute.mock.calls[0]?.[1]).toEqual(["session", "key", "--", "EXM-12"]);
-    expect(execute.mock.calls[0]?.[2]).toMatchObject({ timeout: 60_000, maxBuffer: 64 * 1024, encoding: "utf8" });
+    expect(execute.mock.calls[0]?.[2]).toMatchObject({ timeout: 180_000, maxBuffer: 64 * 1024, encoding: "utf8" });
     expect(execute.mock.calls[0]?.[2]?.env.PASEO_AGENT_ID).toBe(id);
   });
 
