@@ -1091,20 +1091,24 @@ note, and the note is left out of the text sent to the lead. The keeper counts
 desk posts handed over since the last comment of a person: `changes`, `look` and
 "not reviewed" (`none`) count alike, on a new commit or the same one. Three are
 handed over; the next asks the owner (`endless_talk`), and a `passed` post for
-the newest commit ends that question. A reminder names only the links of
-unanswered comments. A handed comment counts as answered when the logged-in
-account wrote after the hand-over in its thread or the thread is resolved, on
-every round; a comment that disappeared from GitHub counts as answered too. A
-comment without a thread keeps the first-sight rule while later own comments do
-not prove which comment they answer. Reviews are asked with the last 100 entries
-because GitHub counts each answer in a thread as a review; the other lists stay
-at 50.
+the newest commit ends that question. Only a person's comment, a pass that ends
+the question, or the `endless_talk` question resets the desk count; another
+owner question does not. A reminder names only the links of unanswered comments.
+A handed comment counts as answered when the logged-in account wrote after the
+hand-over in its thread or the thread is resolved, on every round; a comment
+that disappeared from GitHub counts as answered too. A new comment in an already
+resolved thread stays out as well: a resolved thread is the owner's written
+"done", and the thread is reopened if more is needed. A comment without a
+thread keeps the first-sight rule while later own comments do not prove which
+comment they answer. A waiting message is not sent when its comment was deleted
+or answered meanwhile. Reviews are asked with the last 100 entries because
+GitHub counts each answer in a thread as a review; the other lists stay at 50.
 
-A pull request gets at most one new lead chat ever. The text of all comments in
-one message counts as sent, including its `> ` quote prefixes, and is at most
-40,000 characters; a comment that gets no text says so in one line with its
-link. Invisible formatting characters are removed, including direction controls
-and variation selectors.
+A pull request gets at most one new lead chat ever. The whole message as it is
+sent counts against 40,000 characters: the prompt, comment headers, `> ` quote
+prefixes, a one-line note for a comment that gets no text, and any cut note.
+Invisible formatting characters are removed, including direction controls and
+variation selectors.
 
 A chat gets one reminder after ten quiet minutes with unanswered comments; then
 the owner is asked. Five clear refusals (`accepted: false`) or five failed
@@ -1114,14 +1118,18 @@ without a matching workspace; a workspace list that cannot be read does not
 count. Each failed start writes a `start_failed` line with its number. The fifth
 failure always asks the owner again and moves the question time, even if a
 question is already open; after that nothing is tried until a newer comment of a
-person. A chat found by its labels while failed starts are counted is the chat
-that was started, so it is marked `started`. A pull request whose list is
-incomplete (over 50 entries) has its owner question and waiting message kept
-per pull request; an error while asking the owner there is noted for that pull
-request and does not end the round. Every question to the owner is written to
-the state, the log and the server warning; a fixed message is sent only to a
-known, unarchived chat with no message already waiting. The keeper writes no
-code, approves nothing and merges nothing.
+person. Only the `start_failed` question resets the failed-start count; other
+owner questions do not. A chat found by its labels while a start is unconfirmed
+(including after the fifth failed start asks the owner) is the chat that was
+started, so it is marked `started`; a chat found as the parent of a new SWE or
+by a previous id is not. A pull request whose list is incomplete (over 50
+entries) has its owner question and waiting message kept per pull request; an
+error while asking the owner there is noted for that pull request and does not
+end the round. A malformed pull-request answer is noted as trouble for that pull
+request and the round goes on for the others. Every question to the owner is
+written to the state, the log and the server warning; a fixed message is sent
+only to a known, unarchived chat with no message already waiting. The keeper
+writes no code, approves nothing and merges nothing.
 
 ### The PR desk contract
 

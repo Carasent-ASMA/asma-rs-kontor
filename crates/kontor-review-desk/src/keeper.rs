@@ -244,6 +244,8 @@ struct Ask {
 struct PrState {
     chat: Option<String>,
     // `waiting_slot` and `owner_asked` are not final: the comment can be handed over later.
+    // A resolved thread stays closed even when a newer comment arrives in it: a resolved
+    // thread is the owner's written "done", and the thread is reopened if more is needed.
     decisions: BTreeMap<String, String>,
     active: Vec<Active>,
     desk_handed: u8,
@@ -255,6 +257,9 @@ struct PrState {
     refusals: u8,
     start_failures: u8,
     started: bool,
+    // A start was attempted and not confirmed yet. It survives the counter reset and
+    // the owner question, and is cleared when the chat is confirmed.
+    start_unconfirmed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -269,6 +274,8 @@ struct Pending {
     id: String,
     chat: String,
     text: String,
+    #[serde(default)]
+    comments: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -292,10 +299,17 @@ struct Pull {
     comments: Vec<Comment>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BrokenKind {
+    TooMany,
+    Malformed,
+}
+
 #[derive(Debug)]
 struct Broken {
     reference: String,
     reason: String,
+    kind: BrokenKind,
 }
 
 #[derive(Debug)]
@@ -625,10 +639,10 @@ fn clean(text: &str) -> String {
         .chars()
         .filter(|c| {
             !matches!(*c,
-            '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{180E}' | '\u{200B}'..='\u{200F}' |
-            '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{3164}' | '\u{FE0F}' |
-            '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}' | '\u{E0000}'..='\u{E007F}' |
-            '\u{E0100}'..='\u{E01EF}')
+            '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{180B}'..='\u{180E}' |
+            '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' |
+            '\u{3164}' | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}' |
+            '\u{E0000}'..='\u{E007F}' | '\u{E0100}'..='\u{E01EF}')
         })
         .map(|c| {
             if c.is_control() && c != '\n' && c != '\t' {
@@ -774,68 +788,98 @@ fn desk_text(body: &str) -> String {
 }
 
 fn render_handover(pr: &Pull, comments: &[&Comment], cfg: &Settings) -> String {
-    let mut budget = TOTAL;
-    let mut blocks = String::new();
+    let shell = PROMPT
+        .replace("{{reference}}", &pr.reference())
+        .replace("{{link}}", &pr.link())
+        .replace("{{branch}}", &one_line(&pr.branch))
+        .replace("{{commit}}", &one_line(&pr.head));
+    let mut pieces = Vec::new();
     for (i, c) in comments.iter().enumerate() {
         let link = one_line(&c.url);
-        blocks.push_str(&format!(
+        let header = format!(
             "\nComment {}\nAuthor: {}\nTime: {}\nLink: {}\n",
             i + 1,
             author(c, cfg),
             c.post.at,
             link
-        ));
+        );
         let raw = if is_desk(c, cfg) {
             desk_text(&c.post.body)
         } else {
             c.post.body.clone()
         };
         let cleaned = clean(&raw);
-        if budget == 0 || cleaned.is_empty() {
-            blocks.push_str(&format!(
-                "> [This comment has no text left in this message. Read it at {link}]\n"
-            ));
-            continue;
-        }
-        let rendered = quoted(&cleaned);
-        let cost = rendered.chars().count();
-        if cost <= budget {
-            budget -= cost;
-            blocks.push_str(&rendered);
-            continue;
-        }
-        let total = cleaned.chars().count();
-        let mut lo = 0;
-        let mut hi = total;
-        while lo < hi {
-            let mid = (lo + hi).div_ceil(2);
-            let prefix: String = cleaned.chars().take(mid).collect();
-            if quoted(&prefix).chars().count() <= budget {
-                lo = mid;
-            } else {
-                hi = mid - 1;
-            }
-        }
-        if lo == 0 {
-            blocks.push_str(&format!(
-                "> [This comment has no text left in this message. Read it at {link}]\n"
-            ));
-            continue;
-        }
-        let prefix: String = cleaned.chars().take(lo).collect();
-        let rendered = quoted(&prefix);
-        budget = budget.saturating_sub(rendered.chars().count());
-        blocks.push_str(&rendered);
-        blocks.push_str(&format!(
-            "> [The comment is cut after {lo} characters. Read the rest at {link}]\n"
-        ));
+        let note =
+            format!("> [This comment has no text left in this message. Read it at {link}]\n");
+        pieces.push((header, link, cleaned, note));
     }
-    PROMPT
-        .replace("{{reference}}", &pr.reference())
-        .replace("{{link}}", &pr.link())
-        .replace("{{branch}}", &one_line(&pr.branch))
-        .replace("{{commit}}", &one_line(&pr.head))
-        .replace("{{comments}}", &blocks)
+    let shell_len = shell.replace("{{comments}}", "").chars().count();
+    let reserved: usize = pieces
+        .iter()
+        .map(|(header, _, _, note)| header.chars().count() + note.chars().count())
+        .sum();
+    let mut blocks = String::new();
+    if shell_len + reserved <= TOTAL {
+        let mut budget = (TOTAL - shell_len - reserved) as i64;
+        for (header, link, cleaned, note) in pieces {
+            let note_len = note.chars().count() as i64;
+            blocks.push_str(&header);
+            if cleaned.is_empty() {
+                blocks.push_str(&note);
+                continue;
+            }
+            let rendered = quoted(&cleaned);
+            let cost = rendered.chars().count() as i64;
+            let cap = note_len + budget;
+            if cost <= cap {
+                budget -= cost - note_len;
+                blocks.push_str(&rendered);
+                continue;
+            }
+            let total = cleaned.chars().count();
+            let mut lo = 0;
+            let mut hi = total;
+            while lo < hi {
+                let mid = (lo + hi).div_ceil(2);
+                let prefix: String = cleaned.chars().take(mid).collect();
+                let cut = format!(
+                    "> [The comment is cut after {mid} characters. Read the rest at {link}]\n"
+                );
+                let need = quoted(&prefix).chars().count() + cut.chars().count();
+                if need as i64 <= cap {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            if lo == 0 {
+                blocks.push_str(&note);
+                continue;
+            }
+            let prefix: String = cleaned.chars().take(lo).collect();
+            let rendered = quoted(&prefix);
+            let cut =
+                format!("> [The comment is cut after {lo} characters. Read the rest at {link}]\n");
+            let used = (rendered.chars().count() + cut.chars().count()) as i64;
+            budget -= used - note_len;
+            blocks.push_str(&rendered);
+            blocks.push_str(&cut);
+        }
+    } else {
+        // Too many comments for even their headers and one-line notes; keep what fits.
+        let mut left = TOTAL.saturating_sub(shell_len);
+        for (header, _, _, note) in pieces {
+            let header_len = header.chars().count();
+            let note_len = note.chars().count();
+            if header_len + note_len > left {
+                break;
+            }
+            left -= header_len + note_len;
+            blocks.push_str(&header);
+            blocks.push_str(&note);
+        }
+    }
+    shell.replace("{{comments}}", &blocks)
 }
 
 enum SendResult {
@@ -1013,8 +1057,13 @@ async fn fetch(forge: &Forge, repositories: &[String]) -> Res<Fetched> {
                 Err(ReadError::TooMany) => broken.push(Broken {
                     reference,
                     reason: too_many(),
+                    kind: BrokenKind::TooMany,
                 }),
-                Err(ReadError::Bad) => return Err(bad()),
+                Err(ReadError::Bad) => broken.push(Broken {
+                    reference,
+                    reason: bad(),
+                    kind: BrokenKind::Malformed,
+                }),
             }
         }
         if seen.len() as u64 >= count {
@@ -1088,7 +1137,6 @@ impl<'a> Keeper<'a> {
             p.reminded_at = None;
             p.rest_since = None;
             p.refusals = 0;
-            p.start_failures = 0;
             if clear {
                 p.active.clear();
                 p.desk_handed = 0;
@@ -1113,6 +1161,11 @@ impl<'a> Keeper<'a> {
 
     async fn broken(&mut self, items: &[Broken]) -> Res<()> {
         for b in items.iter().filter(|b| listed(self.cfg, &b.reference)) {
+            if b.kind == BrokenKind::Malformed {
+                self.state.prs.entry(b.reference.clone()).or_default();
+                self.trouble(&b.reference, Some(b.reason.clone()))?;
+                continue;
+            }
             let known = self.state.prs.get(&b.reference);
             if known.is_some_and(|p| p.owner_ask.is_some()) {
                 continue;
@@ -1143,9 +1196,13 @@ impl<'a> Keeper<'a> {
         self.set(key, |p| {
             p.owner_ask = Some(ask);
             p.rest_since = None;
-            p.desk_handed = 0;
+            if reason == AskReason::EndlessTalk {
+                p.desk_handed = 0;
+            }
+            if reason == AskReason::StartFailed {
+                p.start_failures = 0;
+            }
             p.refusals = 0;
-            p.start_failures = 0;
         })?;
         ev!(self, "owner_asked", pr: key, reason: reason.as_str(), sentence: &sentence, chat: chat)?;
         warn!(sentence = %sentence, "the PR keeper asks the owner");
@@ -1158,6 +1215,7 @@ impl<'a> Keeper<'a> {
                 id: new_message_id(),
                 chat,
                 text,
+                comments: Vec::new(),
             };
             self.set(key, |p| p.pending = Some(pending))?;
             self.deliver(key).await?;
@@ -1232,6 +1290,8 @@ impl<'a> Keeper<'a> {
         let id = new_message_id();
         let now = self.now;
         let cfg = self.cfg;
+        let ids: Vec<String> = chosen.iter().map(|c| c.id.clone()).collect();
+        let pending_comments = ids.clone();
         self.set(key, |p| {
             let fresh_desk = chosen
                 .iter()
@@ -1259,9 +1319,9 @@ impl<'a> Keeper<'a> {
                 id: id.clone(),
                 chat: chat.into(),
                 text,
+                comments: pending_comments,
             });
         })?;
-        let ids: Vec<String> = chosen.iter().map(|c| c.id.clone()).collect();
         ev!(self, "lead", pr: key, chat: chat, reason: lead_reason, replaces: replaced)?;
         let why = if replaced.is_some() {
             "lead_chat_gone"
@@ -1335,14 +1395,19 @@ impl<'a> Keeper<'a> {
             return Ok(Some((TRIAL_CHAT.to_owned(), "previous_handover")));
         }
 
-        if let Some(found) = find_lead(self.paseo, &ticket, previous).await? {
-            if self.ps(key).start_failures != 0 {
+        if let Some((chat, found)) = find_lead(self.paseo, &ticket, previous).await? {
+            let ps = self.ps(key);
+            if found == "newest_lead_or_tpm"
+                && !ps.started
+                && (ps.start_unconfirmed || ps.start_failures != 0)
+            {
                 self.set(key, |p| {
                     p.started = true;
+                    p.start_unconfirmed = false;
                     p.start_failures = 0;
                 })?;
             }
-            return Ok(Some(found));
+            return Ok(Some((chat, found)));
         }
 
         let Some(start) = &self.cfg.start else {
@@ -1357,9 +1422,7 @@ impl<'a> Keeper<'a> {
         };
 
         if !self.cfg.send {
-            if self.ps(key).chat.as_deref() != Some(TRIAL_CHAT) {
-                ev!(self, "would_start", pr: key, ticket: ticket, project: &start.project)?;
-            }
+            ev!(self, "would_start", pr: key, ticket: ticket, project: &start.project)?;
             return Ok(Some((TRIAL_CHAT.to_owned(), "started_new_lead")));
         }
 
@@ -1374,6 +1437,7 @@ impl<'a> Keeper<'a> {
             Started::Made(chat) => {
                 self.set(key, |p| {
                     p.started = true;
+                    p.start_unconfirmed = false;
                     p.start_failures = 0;
                 })?;
                 Ok(Some((chat, "started_new_lead")))
@@ -1382,8 +1446,12 @@ impl<'a> Keeper<'a> {
                 let n = self.ps(key).start_failures.saturating_add(1);
                 ev!(self, "start_failed", pr: key, number: n, reason: &reason)?;
                 if n < 5 {
-                    self.set(key, |p| p.start_failures = n)?;
+                    self.set(key, |p| {
+                        p.start_failures = n;
+                        p.start_unconfirmed = true;
+                    })?;
                 } else {
+                    self.set(key, |p| p.start_unconfirmed = true)?;
                     self.mark(key, kinds, "owner_asked")?;
                     let why = "the lead chat could not be started five times in a row";
                     let sentence = owner_sentence(key, why);
@@ -1455,7 +1523,21 @@ impl<'a> Keeper<'a> {
                 return self.gone(&key, pr).await;
             }
             fetched = Some((p.chat.clone(), agent));
-            self.reconcile(&key, p).await?;
+            let active = self.ps(&key).active.clone();
+            let done = !p.comments.is_empty()
+                && p.comments.iter().all(|id| {
+                    active
+                        .iter()
+                        .find(|a| a.id == *id)
+                        .is_none_or(|a| is_answered(pr, a, self.cfg))
+                });
+            if done {
+                self.set(&key, |ps| ps.pending = None)?;
+                ev!(self, "message_dropped", pr: key, chat: p.chat, message: p.id)?;
+                self.clear_answered(&key, pr)?;
+            } else {
+                self.reconcile(&key, p).await?;
+            }
         }
 
         let ps = self.ps(&key).clone();
@@ -1555,6 +1637,7 @@ impl<'a> Keeper<'a> {
                 id: id.clone(),
                 chat: chat.clone(),
                 text,
+                comments: ids.clone(),
             };
             self.set(&key, |p| {
                 p.reminded_at = Some(now);
@@ -1764,7 +1847,7 @@ async fn cycle(cfg: &Settings, paseo: &dyn PaseoTransport, gh: &Forge, now: Time
         k.state.prs.insert(key.clone(), ps);
         let take_old = !cfg.only.is_empty() && !k.state.lost;
         let reason = if take_old {
-            "trial_existing"
+            "take_old"
         } else if took_trial {
             "kept_trial_time"
         } else {
@@ -1846,6 +1929,7 @@ mod tests {
         Ok,
         Fail,
         StoreUnclear,
+        Err,
     }
 
     #[derive(Debug)]
@@ -1880,6 +1964,7 @@ mod tests {
         run_commands: Vec<String>,
         next_agent: String,
         requests: usize,
+        workspace_bad: bool,
     }
 
     #[derive(Debug)]
@@ -1902,6 +1987,7 @@ mod tests {
                     run_commands: Vec::new(),
                     next_agent: "new-lead".to_owned(),
                     requests: 0,
+                    workspace_bad: false,
                 }),
             }
         }
@@ -2046,6 +2132,9 @@ mod tests {
             inner.run_commands.push(debug);
             let id = inner.next_agent.clone();
             let mode = inner.run_mode;
+            if mode == RunMode::Err {
+                return Err(RuntimeError::Transport { rule: "deadline" });
+            }
             if mode != RunMode::Fail {
                 inner.agents.insert(
                     id.clone(),
@@ -2187,6 +2276,12 @@ mod tests {
                     }
                 }
                 "fetch_workspaces_request" => {
+                    if inner.workspace_bad {
+                        return Ok(ok(json!({
+                            "entries": [], "emptyProjects": [],
+                            "pageInfo": {"hasMore": true, "nextCursor": "x"}, "error": null,
+                        })));
+                    }
                     let project = request.message["filter"]["projectId"]
                         .as_str()
                         .unwrap_or("");
@@ -2660,6 +2755,11 @@ mod tests {
         assert_eq!(
             handovers(&r.logs()),
             vec![vec!["dold".to_owned(), "pold".to_owned()]]
+        );
+        assert!(
+            r.logs()
+                .iter()
+                .any(|l| l["event"] == "baseline" && l["reason"] == "take_old")
         );
         assert!(!r.state().prs.contains_key("example/demo#8"));
     }
@@ -3454,12 +3554,11 @@ mod tests {
             .remove("title");
         missing["data"]["search"]["issueCount"] = json!(1);
         fs::write(home.path().join("page1"), missing.to_string()).unwrap();
-        assert!(
-            fetch(&forge, &repos)
-                .await
-                .unwrap_err()
-                .contains("incomplete")
-        );
+        let found = fetch(&forge, &repos).await.unwrap();
+        assert!(found.pulls.is_empty());
+        assert_eq!(found.broken.len(), 1);
+        assert_eq!(found.broken[0].kind, BrokenKind::Malformed);
+        assert!(found.broken[0].reason.contains("incomplete"));
         // Truncated nested list leaves only that pull request out.
         reset();
         let mut truncated = page1.clone();
@@ -3470,6 +3569,7 @@ mod tests {
         let found = fetch(&forge, &repos).await.unwrap();
         assert!(found.pulls.is_empty());
         assert_eq!(found.broken.len(), 1);
+        assert_eq!(found.broken[0].kind, BrokenKind::TooMany);
         assert!(found.broken[0].reason.contains("incomplete"));
     }
 
@@ -3538,6 +3638,7 @@ mod tests {
             (seed >> 33) as u32
         };
         let mut failed_start_courses = 0;
+        let mut retried_start_courses = 0;
         let mut draft_actions = 0;
         let mut seen_words: BTreeSet<&'static str> = BTreeSet::new();
         for course in 0..200 {
@@ -3554,13 +3655,14 @@ mod tests {
             let mut specs: Vec<String> = vec![trial_id];
             let mut counter = 0_u32;
             let mut head = "h0".to_owned();
+            let mut shift = 0_i64;
             r.cfg.send = false;
             r.write(vec![pr.clone()]);
             r.cyc(-1).await.unwrap();
             r.cfg.send = true;
             r.cyc(1).await.unwrap();
             for round in 1..=6_i64 {
-                let now_min = round * 3;
+                let mut now_min = round * 3 + shift;
                 let roll = next() % 100;
                 let next_id = |prefix: &str, counter: &mut u32| {
                     *counter += 1;
@@ -3685,12 +3787,45 @@ mod tests {
                         }
                         r.paseo.set_run_mode(RunMode::Fail);
                         r.write(vec![pr.clone()]);
-                        for _ in 0..5 {
-                            r.cyc(now_min)
+                        for n in 0..5_i64 {
+                            r.cyc(now_min + n * 3)
                                 .await
                                 .unwrap_or_else(|e| panic!("course {course} round {round}: {e}"));
                         }
+                        // A newer person comment retries five fresh failed starts in a row.
+                        let retry_id = next_id("c", &mut counter);
+                        add_comment(
+                            &mut pr,
+                            entry(
+                                &retry_id,
+                                "alice",
+                                at(now_min + 15),
+                                &format!("look at {retry_id}"),
+                                "MEMBER",
+                            ),
+                        );
+                        specs.push(retry_id);
+                        r.write(vec![pr.clone()]);
+                        for n in 0..5_i64 {
+                            r.cyc(now_min + 15 + n * 3)
+                                .await
+                                .unwrap_or_else(|e| panic!("course {course} round {round}: {e}"));
+                        }
+                        let resolve_id = next_id("c", &mut counter);
+                        add_comment(
+                            &mut pr,
+                            entry(
+                                &resolve_id,
+                                "alice",
+                                at(now_min + 30),
+                                &format!("look at {resolve_id}"),
+                                "MEMBER",
+                            ),
+                        );
+                        specs.push(resolve_id);
                         r.paseo.set_run_mode(RunMode::Ok);
+                        shift += 33;
+                        now_min += 30;
                     }
                     _ => {
                         let outcome = match next() % 4 {
@@ -3755,60 +3890,123 @@ mod tests {
             if logs.iter().any(|l| l["event"] == "start_failed") {
                 failed_start_courses += 1;
             }
+            let mut asked_start = false;
+            let mut retried = false;
+            for l in &logs {
+                if l["event"] == "owner_asked" && l["reason"] == "start_failed" {
+                    asked_start = true;
+                }
+                if asked_start && l["event"] == "start_failed" && l["number"] == 1 {
+                    retried = true;
+                }
+            }
+            if retried {
+                retried_start_courses += 1;
+            }
+            let mut gone_at: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+            for (i, l) in logs.iter().enumerate() {
+                if l["event"] == "chat_gone"
+                    && let Some(chat) = l["chat"].as_str()
+                {
+                    gone_at.entry(chat.to_owned()).or_default().push(i);
+                }
+            }
+            let gone_between = |chat: &str, first: usize, second: usize| {
+                let (lo, hi) = (first.min(second), first.max(second));
+                gone_at
+                    .get(chat)
+                    .is_some_and(|v| v.iter().any(|&at| lo < at && at < hi))
+            };
             let mut counted: BTreeMap<String, usize> = BTreeMap::new();
-            let mut per_chat: BTreeSet<(String, String)> = BTreeSet::new();
-            for l in logs.iter().filter(|l| l["event"] == "handover") {
+            let mut last_handover: BTreeMap<String, (String, usize)> = BTreeMap::new();
+            let mut handover_at: BTreeMap<String, (String, usize)> = BTreeMap::new();
+            for (i, l) in logs.iter().enumerate() {
+                if l["event"] != "handover" {
+                    continue;
+                }
                 let chat = l["chat"].as_str().unwrap_or("");
+                if let Some(message) = l["message"].as_str() {
+                    handover_at.insert(message.to_owned(), (chat.to_owned(), i));
+                }
                 for id in l["comments"].as_array().into_iter().flatten() {
                     let id = id.as_str().unwrap_or("");
                     *counted.entry(id.to_owned()).or_default() += 1;
-                    assert!(
-                        per_chat.insert((id.to_owned(), chat.to_owned())),
-                        "course {course}: {id} handed twice to {chat}"
-                    );
+                    if let Some((old_chat, old_at)) =
+                        last_handover.insert(id.to_owned(), (chat.to_owned(), i))
+                    {
+                        assert!(
+                            old_chat != chat,
+                            "course {course}: {id} handed twice to {chat}"
+                        );
+                        assert!(
+                            gone_between(&old_chat, old_at, i),
+                            "course {course}: {id} handed to {old_chat} and then {chat} while the first chat was not gone"
+                        );
+                    }
                 }
             }
+            let final_state = fs::read_to_string(r.cfg.folder.join("keeper.json"))
+                .ok()
+                .and_then(|t| serde_json::from_str::<State>(&t).ok());
+            let final_pr = final_state
+                .as_ref()
+                .and_then(|s| s.prs.get("example/demo#7").cloned());
+            let owner_open = final_pr.as_ref().is_some_and(|p| p.owner_ask.is_some());
+            let final_pull = read_pull(&pr, "example/demo", 7, VIEWER).ok();
+            let final_reason = |id: &str| -> Option<&'static str> {
+                let ps = final_pr.as_ref()?;
+                let pull = final_pull.as_ref()?;
+                let comment = pull.comments.iter().find(|c| c.id == id)?;
+                let latest = latest_desk(pull, &r.cfg);
+                let latest_id = latest.map(|d| d.id.as_str());
+                let started_at = final_state.as_ref()?.started_at;
+                disposition(comment, pull, ps, &r.cfg, latest_id, started_at, false).err()
+            };
             for id in &specs {
                 let times = counted.get(id).copied().unwrap_or(0);
                 if times == 0 {
-                    let ps = fs::read_to_string(r.cfg.folder.join("keeper.json"))
-                        .ok()
-                        .and_then(|t| serde_json::from_str::<State>(&t).ok())
-                        .map(|s| s.prs.get("example/demo#7").cloned());
+                    let rs = reasons(&logs, id);
+                    let denied = final_reason(id);
+                    let explained = rs.iter().any(|r| match r.as_str() {
+                        "waiting_slot" => denied.is_some(),
+                        "owner_asked" | "endless_talk_owner_asked" => {
+                            owner_open || denied.is_some()
+                        }
+                        _ => true,
+                    });
                     assert!(
-                        !reasons(&logs, id).is_empty(),
-                        "course {course}: {id} neither handed nor explained; reasons={:?}; state={:?}; tail={:?}",
-                        reasons(&logs, id),
-                        ps.as_ref().map(|p| p.as_ref().map(|p| (
-                            &p.decisions,
-                            p.owner_ask.clone(),
-                            p.start_failures,
-                            p.started
-                        ))),
+                        explained,
+                        "course {course}: {id} neither handed nor finally explained; reasons={rs:?}; final={denied:?}; state={final_pr:?}; tail={:?}",
                         logs.iter().rev().take(12).collect::<Vec<_>>()
                     );
                 }
             }
-            let handover_messages: BTreeSet<String> = logs
-                .iter()
-                .filter(|l| l["event"] == "handover")
-                .filter_map(|l| l["message"].as_str().map(str::to_owned))
-                .collect();
             let delivered: Vec<Sent> = r
                 .paseo
                 .delivered()
                 .into_iter()
-                .filter(|m| handover_messages.contains(&m.id))
+                .filter(|m| handover_at.contains_key(&m.id))
                 .collect();
             for id in &specs {
                 let url = format!("#comment-{id}");
-                let mut chats = BTreeSet::new();
+                let mut previous: Option<(String, usize)> = None;
                 for m in delivered.iter().filter(|m| m.text.contains(&url)) {
-                    assert!(
-                        chats.insert(m.chat.as_str()),
-                        "course {course}: {id} delivered twice to {}",
-                        m.chat
-                    );
+                    let (_, at) = handover_at
+                        .get(&m.id)
+                        .cloned()
+                        .unwrap_or_else(|| (m.chat.clone(), 0));
+                    if let Some((old_chat, old_at)) = previous.replace((m.chat.clone(), at)) {
+                        assert!(
+                            old_chat != m.chat,
+                            "course {course}: {id} delivered twice to {}",
+                            m.chat
+                        );
+                        assert!(
+                            gone_between(&old_chat, old_at, at),
+                            "course {course}: {id} delivered to {old_chat} and then {} while the first chat was not gone",
+                            m.chat
+                        );
+                    }
                 }
             }
             assert!(
@@ -3834,6 +4032,10 @@ mod tests {
         assert!(
             failed_start_courses > 0,
             "no random course had a failed start"
+        );
+        assert!(
+            retried_start_courses > 0,
+            "no random course retried failed starts after a newer person comment"
         );
         assert!(draft_actions > 0, "no random course had a draft round");
         for word in ["passed", "changes", "look", "none"] {
@@ -4284,6 +4486,7 @@ mod tests {
             id: "pending-after-restart".to_owned(),
             chat: "lead".to_owned(),
             text: "saved before the send".to_owned(),
+            comments: Vec::new(),
         });
         fs::write(
             r.cfg.folder.join("keeper.json"),
@@ -5935,5 +6138,644 @@ mod tests {
         assert_eq!(delivered.len(), 2);
         assert_eq!(delivered[1].chat, "lead8");
         assert!(delivered[1].text.contains("#comment-p8"));
+    }
+
+    // ---- QA round three probes (r3_). ----
+
+    #[test]
+    fn r3_ticket_word_boundaries() {
+        assert_eq!(find_ticket("KEY-1", "KEY"), Some("KEY-1"));
+        assert_eq!(find_ticket("feat/KEY-12-add", "KEY"), Some("KEY-12"));
+        assert_eq!(find_ticket("MYKEY-1", "KEY"), None);
+        assert_eq!(find_ticket("xKEY-1", "KEY"), None);
+        assert_eq!(find_ticket("KEY-12x", "KEY"), None);
+        assert_eq!(find_ticket("KEY-1_", "KEY"), None);
+        assert_eq!(find_ticket("KEYS-1", "KEY"), None);
+        assert_eq!(find_ticket("KEY-1: Add", "KEY"), Some("KEY-1"));
+    }
+
+    #[tokio::test]
+    async fn r3_agent_run_errors_count_to_five_and_stop() {
+        let mut r = rig(true);
+        qa_start(&mut r);
+        r.paseo.set_run_mode(RunMode::Err);
+        r.write(vec![qa_pr(7, "KEY-1", "h1")]);
+        r.cyc(0).await.unwrap();
+        let mut pr = qa_pr(7, "KEY-1", "h1");
+        add_comment(&mut pr, entry("c1", "mate", at(1), "Please fix.", "MEMBER"));
+        r.write(vec![pr.clone()]);
+        for min in [2, 5, 8, 11, 14] {
+            r.cyc(min).await.unwrap();
+        }
+        assert_eq!(r.paseo.run_commands().len(), 5);
+        let numbers: Vec<u64> = r
+            .logs()
+            .iter()
+            .filter(|l| l["event"] == "start_failed")
+            .filter_map(|l| l["number"].as_u64())
+            .collect();
+        assert_eq!(numbers, [1, 2, 3, 4, 5]);
+        let ps = r.state().prs["example/demo#7"].clone();
+        assert_eq!(
+            ps.owner_ask.as_ref().map(|a| a.reason),
+            Some(AskReason::StartFailed)
+        );
+        add_comment(&mut pr, entry("c2", "mate", at(20), "Any news?", "MEMBER"));
+        r.write(vec![pr]);
+        for n in 0..7 {
+            r.cyc(21 + n * 3).await.unwrap();
+        }
+        assert!(
+            r.paseo.run_commands().len() <= 10,
+            "agent run calls after one new comment: {}",
+            r.paseo.run_commands().len()
+        );
+    }
+
+    #[tokio::test]
+    async fn r3_a_workspace_list_error_does_not_count_but_a_missing_workspace_does() {
+        let mut r = rig(true);
+        qa_start(&mut r);
+        r.paseo.inner.lock().unwrap().workspace_bad = true;
+        r.write(vec![qa_pr(7, "KEY-1", "h1")]);
+        r.cyc(0).await.unwrap();
+        let mut pr = qa_pr(7, "KEY-1", "h1");
+        add_comment(&mut pr, entry("c1", "mate", at(1), "Please fix.", "MEMBER"));
+        r.write(vec![pr.clone()]);
+        for min in [2, 5, 8, 11, 14] {
+            r.cyc(min).await.unwrap();
+        }
+        assert!(r.paseo.run_commands().is_empty());
+        assert!(
+            r.logs().iter().all(|l| l["event"] != "start_failed"),
+            "an unreadable workspace list counted as failed starts"
+        );
+        let ps = r.state().prs["example/demo#7"].clone();
+        assert!(ps.owner_ask.is_none(), "asked: {:?}", ps.owner_ask);
+        assert_eq!(ps.start_failures, 0);
+
+        r.paseo.inner.lock().unwrap().workspace_bad = false;
+        r.paseo.inner.lock().unwrap().workspaces.clear();
+        for min in [17, 20, 23, 26, 29] {
+            r.cyc(min).await.unwrap();
+        }
+        let numbers: Vec<u64> = r
+            .logs()
+            .iter()
+            .filter(|l| l["event"] == "start_failed")
+            .filter_map(|l| l["number"].as_u64())
+            .collect();
+        assert_eq!(numbers, [1, 2, 3, 4, 5]);
+        assert_eq!(
+            r.state().prs["example/demo#7"]
+                .owner_ask
+                .as_ref()
+                .map(|a| a.reason),
+            Some(AskReason::StartFailed)
+        );
+    }
+
+    #[tokio::test]
+    async fn r3_desk_count_survives_a_missing_answers_question() {
+        let r = rig(true);
+        r.lead();
+        r.write(vec![qa_pr(7, "KEY-1", "h1")]);
+        r.cyc(0).await.unwrap();
+        let mut pr = qa_pr(7, "KEY-1", "h1");
+        for (dmin, amin) in [(1, 3), (10, 12)] {
+            add_review(
+                &mut pr,
+                desk(&format!("d{dmin}"), VIEWER, at(dmin), "h1", "changes"),
+            );
+            r.write(vec![pr.clone()]);
+            r.cyc(dmin + 1).await.unwrap();
+            add_comment(
+                &mut pr,
+                entry(&format!("a{dmin}"), VIEWER, at(amin + 1), "Done.", "MEMBER"),
+            );
+            r.write(vec![pr.clone()]);
+            r.cyc(amin + 2).await.unwrap();
+        }
+        add_review(&mut pr, desk("d20", VIEWER, at(20), "h1", "changes"));
+        r.write(vec![pr.clone()]);
+        r.cyc(21).await.unwrap();
+        assert_eq!(r.state().prs["example/demo#7"].desk_handed, 3);
+        r.cyc(22).await.unwrap(); // first rest
+        r.cyc(33).await.unwrap(); // reminder
+        r.cyc(34).await.unwrap(); // rests again
+        r.cyc(45).await.unwrap(); // owner question: missing answers
+        assert_eq!(
+            r.state().prs["example/demo#7"]
+                .owner_ask
+                .as_ref()
+                .map(|a| a.reason),
+            Some(AskReason::MissingAnswers)
+        );
+        add_comment(
+            &mut pr,
+            entry("a20", VIEWER, at(46), "Done at last.", "MEMBER"),
+        );
+        r.write(vec![pr.clone()]);
+        r.cyc(47).await.unwrap(); // answers present: the question ends by itself
+        add_review(&mut pr, desk("d50", VIEWER, at(50), "h1", "changes"));
+        r.write(vec![pr]);
+        r.cyc(51).await.unwrap();
+        let ps = r.state().prs["example/demo#7"].clone();
+        assert_eq!(
+            r2_count(&r, "#comment-d50"),
+            0,
+            "the fourth desk post since a person wrote was handed over; desk_handed={} owner={:?}",
+            ps.desk_handed,
+            ps.owner_ask
+        );
+        assert_eq!(
+            ps.owner_ask.as_ref().map(|a| a.reason),
+            Some(AskReason::EndlessTalk)
+        );
+    }
+
+    #[tokio::test]
+    async fn r3_start_failures_survive_a_pull_incomplete_question() {
+        let mut r = rig(true);
+        qa_start(&mut r);
+        r.paseo.set_run_mode(RunMode::Fail);
+        r.write(vec![qa_pr(7, "KEY-1", "h1")]);
+        r.cyc(0).await.unwrap();
+        let mut pr = qa_pr(7, "KEY-1", "h1");
+        add_comment(&mut pr, entry("c1", "mate", at(1), "Please fix.", "MEMBER"));
+        r.write(vec![pr.clone()]);
+        for min in [2, 5, 8, 11] {
+            r.cyc(min).await.unwrap();
+        }
+        assert_eq!(r.paseo.run_commands().len(), 4);
+        let mut full = pr.clone();
+        full["comments"]["pageInfo"]["hasPreviousPage"] = json!(true);
+        r.write(vec![full.clone()]);
+        r.cyc(14).await.unwrap();
+        assert_eq!(
+            r.state().prs["example/demo#7"]
+                .owner_ask
+                .as_ref()
+                .map(|a| a.reason),
+            Some(AskReason::PullIncomplete)
+        );
+        r.cyc(17).await.unwrap();
+        r.write(vec![pr]);
+        r.cyc(20).await.unwrap(); // the fifth failed start in a row
+        let numbers: Vec<u64> = r
+            .logs()
+            .iter()
+            .filter(|l| l["event"] == "start_failed")
+            .filter_map(|l| l["number"].as_u64())
+            .collect();
+        assert_eq!(
+            numbers,
+            [1, 2, 3, 4, 5],
+            "owner ask now: {:?}",
+            r.state().prs["example/demo#7"].owner_ask
+        );
+        assert_eq!(
+            r.state().prs["example/demo#7"]
+                .owner_ask
+                .as_ref()
+                .map(|a| a.reason),
+            Some(AskReason::StartFailed)
+        );
+    }
+
+    #[tokio::test]
+    async fn r3_an_unclear_fifth_start_counts_as_the_started_chat() {
+        let mut r = rig(true);
+        qa_start(&mut r);
+        r.paseo.inner.lock().unwrap().workspaces.clear();
+        r.paseo.set_run_mode(RunMode::StoreUnclear);
+        r.write(vec![qa_pr(7, "KEY-1", "h1")]);
+        r.cyc(0).await.unwrap();
+        let mut pr = qa_pr(7, "KEY-1", "h1");
+        add_comment(&mut pr, entry("c1", "mate", at(1), "Please fix.", "MEMBER"));
+        r.write(vec![pr.clone()]);
+        for min in [2, 3, 4, 5] {
+            r.cyc(min).await.unwrap();
+        }
+        r.paseo.add_workspace("proj", "ws", "/work/task");
+        r.cyc(6).await.unwrap(); // fifth try: a chat is made, no id comes back
+        assert_eq!(
+            r.state().prs["example/demo#7"]
+                .owner_ask
+                .as_ref()
+                .map(|a| a.reason),
+            Some(AskReason::StartFailed)
+        );
+        r.paseo.set_run_mode(RunMode::Ok);
+        add_comment(&mut pr, entry("c2", "mate", at(10), "And this.", "MEMBER"));
+        r.write(vec![pr.clone()]);
+        r.cyc(11).await.unwrap(); // the made chat is found by its labels
+        assert_eq!(r.paseo.delivered().last().unwrap().chat, "new-lead");
+        r.paseo.archive("new-lead");
+        r.paseo.inner.lock().unwrap().next_agent = "second".to_owned();
+        add_comment(&mut pr, entry("c3", "mate", at(20), "More.", "MEMBER"));
+        r.write(vec![pr]);
+        for min in [21, 24, 27] {
+            r.cyc(min).await.unwrap();
+        }
+        assert_eq!(
+            r.paseo.run_commands().len(),
+            1,
+            "a second chat was started; started={:?}",
+            r.state().prs["example/demo#7"].started
+        );
+    }
+
+    #[tokio::test]
+    async fn r3_a_parent_found_lead_during_failed_starts_is_not_the_started_chat() {
+        let mut r = rig(true);
+        qa_start(&mut r);
+        r.paseo.set_run_mode(RunMode::Fail);
+        r.write(vec![qa_pr(7, "KEY-1", "h1")]);
+        r.cyc(0).await.unwrap();
+        let mut pr = qa_pr(7, "KEY-1", "h1");
+        add_comment(&mut pr, entry("c1", "mate", at(1), "Please fix.", "MEMBER"));
+        r.write(vec![pr.clone()]);
+        r.cyc(2).await.unwrap();
+        r.cyc(3).await.unwrap();
+        assert_eq!(r.paseo.run_commands().len(), 2);
+        r.paseo.agent(
+            "ext-lead",
+            "idle",
+            &[("task", "KEY-1"), ("role", "LSA")],
+            None,
+            Some("2026-01-20T11:00:00Z"),
+            false,
+        );
+        r.paseo.agent(
+            "ext-swe",
+            "idle",
+            &[("task", "KEY-1"), ("role", "SWE")],
+            Some("ext-lead"),
+            Some("2026-01-20T11:30:00Z"),
+            false,
+        );
+        r.cyc(4).await.unwrap();
+        assert_eq!(r.paseo.delivered().last().unwrap().chat, "ext-lead");
+        r.paseo.archive("ext-lead");
+        r.paseo.archive("ext-swe");
+        r.paseo.set_run_mode(RunMode::Ok);
+        r.paseo.inner.lock().unwrap().next_agent = "second".to_owned();
+        add_comment(&mut pr, entry("c2", "mate", at(10), "More.", "MEMBER"));
+        r.write(vec![pr]);
+        for min in [11, 14, 17] {
+            r.cyc(min).await.unwrap();
+        }
+        assert_eq!(
+            r.paseo.run_commands().len(),
+            3,
+            "no replacement chat was started; started={:?} owner={:?}",
+            r.state().prs["example/demo#7"].started,
+            r.state().prs["example/demo#7"].owner_ask
+        );
+    }
+
+    #[tokio::test]
+    async fn r3_a_waiting_message_for_a_deleted_comment_is_not_sent() {
+        let r = rig(true);
+        r.lead();
+        r.write(vec![qa_pr(7, "KEY-1", "h1")]);
+        r.cyc(0).await.unwrap();
+        let mut pr = qa_pr(7, "KEY-1", "h1");
+        add_comment(&mut pr, entry("c1", "mate", at(1), "Please fix.", "MEMBER"));
+        r.write(vec![pr]);
+        r.paseo.push_outcome(Outcome::Drop);
+        r.cyc(2).await.unwrap();
+        assert!(r.state().prs["example/demo#7"].pending.is_some());
+        r.write(vec![qa_pr(7, "KEY-1", "h1")]); // the author deleted the comment
+        for min in [3, 6, 9, 12] {
+            r.cyc(min).await.unwrap();
+        }
+        assert!(
+            r.paseo.delivered().is_empty(),
+            "sent after the comment was gone: {:?}",
+            r.paseo.delivered()
+        );
+        assert!(r.state().prs["example/demo#7"].active.is_empty());
+    }
+
+    #[tokio::test]
+    async fn r3_a_waiting_message_for_an_answered_comment_is_not_sent() {
+        let r = rig(true);
+        r.lead();
+        r.write(vec![qa_pr(7, "KEY-1", "h1")]);
+        r.cyc(0).await.unwrap();
+        let mut pr = qa_pr(7, "KEY-1", "h1");
+        add_comment(&mut pr, entry("c1", "mate", at(1), "Please fix.", "MEMBER"));
+        r.write(vec![pr.clone()]);
+        r.paseo.push_outcome(Outcome::Drop);
+        r.cyc(2).await.unwrap();
+        assert!(r.state().prs["example/demo#7"].pending.is_some());
+        add_comment(&mut pr, entry("a1", VIEWER, at(3), "Done.", "MEMBER"));
+        r.write(vec![pr]);
+        for min in [4, 7, 10, 13] {
+            r.cyc(min).await.unwrap();
+        }
+        assert!(
+            r.paseo.delivered().is_empty(),
+            "sent after the comment was answered: {:?}",
+            r.paseo.delivered()
+        );
+        assert!(r.state().prs["example/demo#7"].active.is_empty());
+    }
+
+    #[tokio::test]
+    async fn r3_a_new_comment_after_resolution_in_the_same_thread_stays_out() {
+        let r = rig(true);
+        r.lead();
+        r.write(vec![qa_pr(7, "KEY-1", "h1")]);
+        r.cyc(0).await.unwrap();
+        let mut pr = qa_pr(7, "KEY-1", "h1");
+        add_thread(
+            &mut pr,
+            "t1",
+            true,
+            vec![entry("c1", "mate", at(1), "One.", "MEMBER")],
+        );
+        r.write(vec![pr.clone()]);
+        r.cyc(2).await.unwrap();
+        assert!(r.paseo.delivered().is_empty());
+        thread_comment(
+            &mut pr,
+            "t1",
+            entry("c2", "mate", at(5), "One more thing.", "MEMBER"),
+        );
+        r.write(vec![pr]);
+        r.cyc(6).await.unwrap();
+        assert_eq!(
+            r2_count(&r, "#comment-c2"),
+            0,
+            "a resolved thread is the owner's written done and stays closed"
+        );
+        assert!(reasons(&r.logs(), "c2").iter().any(|r| r == "resolved"));
+    }
+
+    #[tokio::test]
+    async fn r3_invisible_variation_selectors_do_not_reach_the_chat() {
+        let r = rig(true);
+        r.lead();
+        r.write(vec![qa_pr(7, "KEY-1", "h1")]);
+        r.cyc(0).await.unwrap();
+        let mut pr = qa_pr(7, "KEY-1", "h1");
+        let body = "a\u{FE00}\u{FE01}\u{FE0E}b\u{180B}\u{180C}\u{180D}c";
+        add_comment(&mut pr, entry("c1", "mate", at(1), body, "MEMBER"));
+        r.write(vec![pr]);
+        r.cyc(2).await.unwrap();
+        let text = r.paseo.delivered()[0].text.clone();
+        let left: Vec<String> = text
+            .chars()
+            .filter(|c| matches!(*c, '\u{FE00}'..='\u{FE0E}' | '\u{180B}'..='\u{180D}'))
+            .map(|c| format!("U+{:04X}", u32::from(c)))
+            .collect();
+        assert!(left.is_empty(), "left in: {left:?}");
+    }
+
+    #[tokio::test]
+    async fn r3_a_comment_answered_while_waiting_for_a_slot_is_not_handed_over() {
+        let r = rig(true);
+        for n in 1..=3 {
+            qa_lead(&r, &format!("lead{n}"), &format!("KEY-{n}"));
+        }
+        let mut prs: Vec<Value> = (1..=3)
+            .map(|n| qa_pr(n, &format!("KEY-{n}"), "h1"))
+            .collect();
+        r.write(prs.clone());
+        r.cyc(0).await.unwrap();
+        add_comment(&mut prs[0], entry("c1", "mate", at(1), "One.", "MEMBER"));
+        add_comment(&mut prs[1], entry("c2", "mate", at(1), "Two.", "MEMBER"));
+        r.write(prs.clone());
+        r.cyc(2).await.unwrap();
+        assert_eq!(r.paseo.delivered().len(), 2);
+        add_thread(
+            &mut prs[2],
+            "t3",
+            false,
+            vec![entry("c3", "mate", at(3), "Three.", "MEMBER")],
+        );
+        r.write(prs.clone());
+        r.cyc(4).await.unwrap();
+        assert_eq!(r.paseo.delivered().len(), 2);
+        thread_comment(
+            &mut prs[2],
+            "t3",
+            entry("a3", VIEWER, at(5), "By hand.", "MEMBER"),
+        );
+        add_comment(&mut prs[0], entry("a1", VIEWER, at(7), "Done.", "MEMBER"));
+        r.write(prs);
+        r.cyc(8).await.unwrap();
+        r.cyc(11).await.unwrap();
+        assert_eq!(r2_count(&r, "#comment-c3"), 0);
+        assert_eq!(r.paseo.delivered().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn r3_a_deleted_comment_is_not_rehanded_to_a_new_lead() {
+        let r = rig(true);
+        r.lead();
+        r.write(vec![qa_pr(7, "KEY-1", "h1")]);
+        r.cyc(0).await.unwrap();
+        let mut pr = qa_pr(7, "KEY-1", "h1");
+        add_comment(&mut pr, entry("c1", "mate", at(1), "Please fix.", "MEMBER"));
+        r.write(vec![pr]);
+        r.cyc(2).await.unwrap();
+        assert_eq!(r.paseo.delivered().len(), 1);
+        r.write(vec![qa_pr(7, "KEY-1", "h1")]);
+        r.paseo.archive("lead");
+        qa_lead(&r, "lead-b", "KEY-1");
+        r.cyc(4).await.unwrap();
+        r.cyc(7).await.unwrap();
+        assert_eq!(r.paseo.delivered().len(), 1);
+        let ps = r.state().prs["example/demo#7"].clone();
+        assert!(ps.active.is_empty());
+        assert_eq!(ps.chat, None);
+    }
+
+    #[tokio::test]
+    async fn r3_the_quoted_comment_text_counts_against_the_40000_limit() {
+        let r = rig(true);
+        r.lead();
+        r.write(vec![qa_pr(7, "KEY-1", "h1")]);
+        r.cyc(0).await.unwrap();
+        let mut pr = qa_pr(7, "KEY-1", "h1");
+        for n in 0..150 {
+            add_comment(
+                &mut pr,
+                entry(&format!("c{n}"), "mate", at(1), &"x".repeat(2000), "MEMBER"),
+            );
+        }
+        r.write(vec![pr]);
+        r.cyc(2).await.unwrap();
+        let text = r.paseo.delivered()[0].text.clone();
+        let quoted_body: usize = text
+            .lines()
+            .filter(|l| l.starts_with("> ") && !l.starts_with("> ["))
+            .map(|l| l.chars().count() + 1)
+            .sum();
+        let quoted_all: usize = text
+            .lines()
+            .filter(|l| l.starts_with("> "))
+            .map(|l| l.chars().count() + 1)
+            .sum();
+        let total = text.chars().count();
+        println!("message chars={total} quoted_body={quoted_body} quoted_all={quoted_all}");
+        assert!(quoted_body <= 40_000, "quoted body text is {quoted_body}");
+        assert!(quoted_all <= 40_000, "quoted lines text is {quoted_all}");
+        assert!(total <= 40_000, "whole message is {total} characters");
+        assert!(
+            text.contains("Comment 150"),
+            "the last comment header is missing"
+        );
+    }
+
+    #[tokio::test]
+    async fn r3_the_trial_shows_each_start_once_for_two_pull_requests() {
+        let mut r = rig(false);
+        qa_start(&mut r);
+        let mut prs: Vec<Value> = (1..=2)
+            .map(|n| qa_pr(n, &format!("KEY-{n}"), "h1"))
+            .collect();
+        r.write(prs.clone());
+        r.cyc(0).await.unwrap();
+        add_comment(&mut prs[0], entry("c1", "mate", at(1), "One.", "MEMBER"));
+        add_comment(&mut prs[1], entry("c2", "mate", at(1), "Two.", "MEMBER"));
+        r.write(prs);
+        for min in [2, 5, 8, 11, 14, 17, 20] {
+            r.cyc(min).await.unwrap();
+        }
+        let logs = r.trial_logs();
+        for (pr, one) in [("example/demo#1", "c1"), ("example/demo#2", "c2")] {
+            let count = |event: &str| {
+                logs.iter()
+                    .filter(|l| l["event"] == event && l["pr"] == pr)
+                    .count()
+            };
+            assert_eq!(count("would_start"), 1, "{pr}");
+            assert_eq!(count("handover"), 1, "{pr}");
+            assert_eq!(count("would_send"), 1, "{pr}");
+            assert!(
+                handovers(&logs).iter().any(|h| h == &[one.to_owned()]),
+                "{pr}"
+            );
+        }
+        assert!(r.paseo.run_commands().is_empty());
+        assert!(r.paseo.delivered().is_empty());
+    }
+
+    #[tokio::test]
+    async fn r3_a_person_comment_restarts_desk_count_without_owner_question() {
+        let r = rig(true);
+        r.lead();
+        r.write(vec![node(7, "KEY-1 Add", "feat/KEY-1-add", "A", VIEWER)]);
+        r.cyc(0).await.unwrap();
+        for (min, head, id) in [(1, "A", "dA"), (3, "B", "dB"), (5, "C", "dC")] {
+            let mut pr = node(7, "KEY-1 Add", "feat/KEY-1-add", head, VIEWER);
+            add_review(&mut pr, desk(id, VIEWER, at(min), head, "changes"));
+            r.write(vec![pr]);
+            r.cyc(min + 1).await.unwrap();
+        }
+        assert_eq!(r.state().prs["example/demo#7"].desk_handed, 3);
+        let mut pr = node(7, "KEY-1 Add", "feat/KEY-1-add", "C", VIEWER);
+        add_comment(&mut pr, entry("p1", "alice", at(7), "Go on.", "MEMBER"));
+        r.write(vec![pr]);
+        r.cyc(8).await.unwrap();
+        let ps = r.state().prs["example/demo#7"].clone();
+        assert!(ps.owner_ask.is_none());
+        assert_eq!(
+            ps.desk_handed, 0,
+            "a person comment did not reset the desk count"
+        );
+        for (min, head, id) in [(9, "D", "dD"), (11, "E", "dE"), (13, "F", "dF")] {
+            let mut pr = node(7, "KEY-1 Add", "feat/KEY-1-add", head, VIEWER);
+            add_review(&mut pr, desk(id, VIEWER, at(min), head, "changes"));
+            r.write(vec![pr]);
+            r.cyc(min + 1).await.unwrap();
+        }
+        let ps = r.state().prs["example/demo#7"].clone();
+        assert!(ps.owner_ask.is_none(), "owner asked: {:?}", ps.owner_ask);
+        assert_eq!(ps.desk_handed, 3);
+        assert_eq!(
+            handovers(&r.logs()),
+            vec![
+                vec!["dA".to_owned()],
+                vec!["dB".to_owned()],
+                vec!["dC".to_owned()],
+                vec!["p1".to_owned()],
+                vec!["dD".to_owned()],
+                vec!["dE".to_owned()],
+                vec!["dF".to_owned()],
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn r3_ticket_key_with_a_non_word_prefix_is_not_a_ticket() {
+        let r = rig(true);
+        r.lead();
+        let mut pr = node(7, "xKEY-1 Add", "feat/MYKEY-1-add", "h1", VIEWER);
+        r.write(vec![pr.clone()]);
+        r.cyc(0).await.unwrap();
+        add_comment(&mut pr, entry("c1", "mate", at(1), "Please fix.", "MEMBER"));
+        r.write(vec![pr]);
+        r.cyc(2).await.unwrap();
+        assert!(r.paseo.delivered().is_empty());
+        let ps = r.state().prs["example/demo#7"].clone();
+        assert_eq!(
+            ps.owner_ask.as_ref().map(|a| a.reason),
+            Some(AskReason::NoTicketKey)
+        );
+    }
+
+    #[tokio::test]
+    async fn r3_a_malformed_pull_request_is_noted_and_the_round_goes_on() {
+        let r = rig(true);
+        let mut seven = qa_pr(7, "KEY-7", "h1");
+        let mut bad_review = entry("r7", "mate", at(1), "Review text.", "MEMBER");
+        bad_review["body"] = Value::Null;
+        add_review(&mut seven, bad_review);
+        let eight = qa_pr(8, "KEY-8", "h1");
+        r.write(vec![seven.clone(), eight.clone()]);
+        r.cyc(0).await.unwrap();
+        qa_lead(&r, "lead7", "KEY-7");
+        qa_lead(&r, "lead8", "KEY-8");
+        add_comment(
+            &mut seven,
+            entry("p7", "alice", at(2), "Fix seven.", "MEMBER"),
+        );
+        let mut eight = eight;
+        add_comment(
+            &mut eight,
+            entry("p8", "alice", at(2), "Fix eight.", "MEMBER"),
+        );
+        r.write(vec![seven.clone(), eight.clone()]);
+        r.cyc(3).await.unwrap();
+        let ps7 = r.state().prs["example/demo#7"].clone();
+        assert!(ps7.trouble.is_some(), "no trouble note for #7");
+        assert!(ps7.owner_ask.is_none());
+        assert!(r.logs().iter().any(|l| {
+            l["event"] == "trouble" && l["pr"] == "example/demo#7" && l["reason"].is_string()
+        }));
+        let delivered = r.paseo.delivered();
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].chat, "lead8");
+        assert!(delivered[0].text.contains("#comment-p8"));
+
+        seven["reviews"]["nodes"][0]["body"] = json!("Review text.");
+        add_comment(
+            &mut seven,
+            entry("p7b", "alice", at(4), "Now fix seven.", "MEMBER"),
+        );
+        r.write(vec![seven, eight]);
+        r.cyc(5).await.unwrap();
+        let ps7 = r.state().prs["example/demo#7"].clone();
+        assert!(ps7.trouble.is_none(), "trouble stayed: {:?}", ps7.trouble);
+        let delivered = r.paseo.delivered();
+        assert_eq!(delivered.len(), 2);
+        assert_eq!(delivered[1].chat, "lead7");
+        assert!(delivered[1].text.contains("#comment-p7"));
     }
 }
