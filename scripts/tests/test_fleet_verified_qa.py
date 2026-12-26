@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -38,7 +39,9 @@ class Fixture(unittest.TestCase):
         self.git("config", "commit.gpgsign", "false", cwd=self.main)
         (self.main / "module.txt").write_text("module source\n", encoding="utf-8")
         (self.main / ".gitignore").write_text(
-            "AGENTS.local.md\nbuild/\n", encoding="utf-8"
+            "AGENTS.md\nAGENTS.override.md\nAGENTS.local.md\n"
+            "CLAUDE.md\nCLAUDE.local.md\nbuild/\n",
+            encoding="utf-8",
         )
         self.git("add", "module.txt", ".gitignore", cwd=self.main)
         self.git("commit", "-qm", "fixture", cwd=self.main)
@@ -386,26 +389,77 @@ class CheckoutTests(Fixture):
         self.assertIsNotNone(continuation.snapshot(ordinary, allow_descendant=True))
 
     def test_ignored_native_instructions_fail_but_unrelated_ignored_output_passes(self):
-        for name in ("AGENTS.local.md", "CLAUDE.local.md", ".agents/skills/local/SKILL.md"):
+        names = (
+            "AGENTS.md",
+            "AGENTS.override.md",
+            "AGENTS.local.md",
+            "CLAUDE.md",
+            "CLAUDE.local.md",
+            "nested/AGENTS.md",
+            "nested/AGENTS.override.md",
+            "nested/CLAUDE.local.md",
+            ".agents/skills/local/SKILL.md",
+        )
+        for name in names:
             with self.subTest(name=name):
                 path = self.checkout / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text("unqualified instruction\n", encoding="utf-8")
-                with self.assertRaises(ValueError):
-                    continuation.snapshot(self.place())
-                path.unlink()
-                if name == ".agents/skills/local/SKILL.md":
-                    path.parent.rmdir()
-                    path.parent.parent.rmdir()
-                    path.parent.parent.parent.rmdir()
+                try:
+                    with self.assertRaises(ValueError):
+                        verified_qa.checkout(self.checkout, self.commit)
+                    with self.assertRaises(ValueError):
+                        continuation.snapshot(self.place())
+                    if name == "AGENTS.override.md":
+                        ordinary = {"cwd": str(self.checkout), "commit": self.commit}
+                        self.assertIsNotNone(continuation.snapshot(ordinary))
+                finally:
+                    path.unlink(missing_ok=True)
+                    parent = path.parent
+                    while parent != self.checkout and not any(parent.iterdir()):
+                        parent.rmdir()
+                        parent = parent.parent
         unrelated = self.checkout / "build" / "output.txt"
         unrelated.parent.mkdir()
         unrelated.write_text("build output\n", encoding="utf-8")
         try:
+            verified_qa.checkout(self.checkout, self.commit)
             continuation.snapshot(self.place())
         finally:
             unrelated.unlink()
             unrelated.parent.rmdir()
+
+    def test_submodule_ignore_all_cannot_hide_an_unrelated_edit(self):
+        sub = self.base / "sub-source"
+        sub.mkdir()
+        self.git("init", "-q", "-b", "main", cwd=sub)
+        self.git("config", "user.name", "Fixture", cwd=sub)
+        self.git("config", "user.email", "fixture@example.invalid", cwd=sub)
+        self.git("config", "commit.gpgsign", "false", cwd=sub)
+        (sub / "file.txt").write_text("base\n", encoding="utf-8")
+        self.git("add", "file.txt", cwd=sub)
+        self.git("commit", "-qm", "sub", cwd=sub)
+        self.git(
+            "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(sub), "sub"
+        )
+        self.git("commit", "-qm", "add submodule")
+        commit = self.git("rev-parse", "HEAD")
+        self.rewrite_qa(
+            "Verified QA v1\n"
+            f"Checkout: {self.checkout}\nCommit: {commit}\n"
+            "Review links/0001 and links/0002.\n"
+        )
+        digest = verified_qa.pin(self.bundle, self.checkout, commit)
+        place = self.place(commit=commit, qa_digest=digest)
+        verified_qa.checkout(self.checkout, commit)
+        continuation.snapshot(place)
+        self.git("config", "submodule.sub.ignore", "all")
+        (self.checkout / "sub" / "dirty.txt").write_text("dirty\n", encoding="utf-8")
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        with self.assertRaises(ValueError):
+            verified_qa.checkout(self.checkout, commit)
+        with self.assertRaises(ValueError):
+            continuation.snapshot(place)
 
     def test_rejects_plain_checkout_detached_head_and_changed_bundle(self):
         plain = self.base / "plain"
@@ -589,10 +643,6 @@ class DispatchRejectionTests(Fixture):
         self.assertEqual(self.sent, [])
 
     def test_rejects_changed_bundle_and_checkout_before_any_effect(self):
-        self.extra.write_text("changed\n", encoding="utf-8")
-        with self.assertRaises(ValueError):
-            self.deliver(supervise=True)
-        self.extra.write_text("workspace instructions\n", encoding="utf-8")
         (self.checkout / "untracked.txt").write_text("dirty\n", encoding="utf-8")
         with self.assertRaises(ValueError):
             self.deliver(supervise=True)
@@ -602,6 +652,12 @@ class DispatchRejectionTests(Fixture):
         with self.assertRaises(ValueError):
             self.deliver(supervise=True)
         ignored.unlink()
+        self.assertEqual(self.sent, [])
+
+    def test_rejects_changed_bundle_before_any_effect(self):
+        self.extra.write_text("changed\n", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            self.deliver(supervise=True)
         self.assertEqual(self.sent, [])
 
 
@@ -707,7 +763,7 @@ class WatchedQARecovery(unittest.TestCase):
             "same-provider: {native_alias: codex}}"
         )
 
-    def start(self):
+    def mount(self):
         self.prepare_config()
         self.reject = False
         self.session = dispatch._sha("session")
@@ -734,6 +790,9 @@ class WatchedQARecovery(unittest.TestCase):
         ):
             mock.start()
             self.addCleanup(mock.stop)
+
+    def start(self):
+        self.mount()
 
         def resume(attempt, place, title, record, *, reserve=None):
             if reserve is None:
@@ -851,6 +910,85 @@ class WatchedQARecovery(unittest.TestCase):
             lambda *_: None,
             **kwargs,
         )
+
+    def deliver_during(self, phase, event, **kwargs):
+        self.mount()
+        original = dispatch._check_verified_qa
+        self.fired = []
+        callers = {"placing": "_dispatch", "release": "release"}
+
+        def check(place):
+            caller = sys._getframe(1).f_code.co_name
+            original(place)
+            if caller == callers[phase]:
+                event(place)
+                self.fired.append(phase)
+
+        with patch.object(dispatch, "_check_verified_qa", check):
+            return self._deliver(supervise=True, **kwargs)
+
+    def test_placing_expiry_during_qa_check_stops_before_seat(self):
+        with self.assertRaises(ValueError):
+            self.deliver_during(
+                "placing",
+                lambda place: place.update(expires_at="2001-01-01T00:00:00Z"),
+            )
+        self.assertEqual(self.fired, ["placing"])
+        self.assertEqual(self.agents, [])
+        self.assertEqual(self.sends, [])
+
+    def test_placing_watch_withdrawal_during_qa_check_stops_before_seat(self):
+        with self.assertRaisesRegex(ValueError, "Watch authorization changed"):
+            self.deliver_during("placing", lambda place: setattr(self, "grant", None))
+        self.assertEqual(self.fired, ["placing"])
+        self.assertEqual(self.agents, [])
+        self.assertEqual(self.sends, [])
+
+    def test_placing_source_drift_during_qa_check_stops_before_seat(self):
+        def drift(place):
+            self.placement["task"] = "OTHER"
+            self.place.write_text(json.dumps(self.placement), encoding="utf-8")
+
+        with self.assertRaisesRegex(ValueError, "Original assignment changed"):
+            self.deliver_during("placing", drift)
+        self.assertEqual(self.fired, ["placing"])
+        self.assertEqual(self.agents, [])
+        self.assertEqual(self.sends, [])
+
+    def test_release_expiry_during_qa_check_prevents_send(self):
+        with self.assertRaises(ValueError):
+            self.deliver_during(
+                "release",
+                lambda place: place.update(expires_at="2001-01-01T00:00:00Z"),
+            )
+        self.assertEqual(self.fired, ["release"])
+        self.assertEqual(self.sends, [])
+
+    def test_release_slow_limit_during_qa_check_prevents_send(self):
+        extra = [0.0]
+        real = time.monotonic
+        with patch.object(
+            dispatch.time, "monotonic", lambda: real() + extra[0]
+        ), self.assertRaisesRegex(ValueError, "checks took longer"):
+            self.deliver_during("release", lambda place: extra.__setitem__(0, 181.0))
+        self.assertEqual(self.fired, ["release"])
+        self.assertEqual(self.sends, [])
+
+    def test_release_watch_withdrawal_during_qa_check_prevents_send(self):
+        with self.assertRaisesRegex(ValueError, "Watch authorization changed"):
+            self.deliver_during("release", lambda place: setattr(self, "grant", None))
+        self.assertEqual(self.fired, ["release"])
+        self.assertEqual(self.sends, [])
+
+    def test_release_source_drift_during_qa_check_prevents_send(self):
+        def drift(place):
+            self.placement["task"] = "OTHER"
+            self.place.write_text(json.dumps(self.placement), encoding="utf-8")
+
+        with self.assertRaisesRegex(ValueError, "Original assignment changed"):
+            self.deliver_during("release", drift)
+        self.assertEqual(self.fired, ["release"])
+        self.assertEqual(self.sends, [])
 
     def test_watched_qa_start_and_interrupted_recovery_use_real_git_and_bundle(self):
         self.start()

@@ -516,9 +516,15 @@ def checkout(cwd: Path, commit: str, timeout: float = 15) -> None:
         "-z",
         "--",
         "AGENTS.md",
+        "AGENTS.override.md",
         "AGENTS.local.md",
         "CLAUDE.md",
         "CLAUDE.local.md",
+        ":(glob)**/AGENTS.md",
+        ":(glob)**/AGENTS.override.md",
+        ":(glob)**/AGENTS.local.md",
+        ":(glob)**/CLAUDE.md",
+        ":(glob)**/CLAUDE.local.md",
         ".agents",
         ".claude",
         ".cursor",
@@ -527,7 +533,12 @@ def checkout(cwd: Path, commit: str, timeout: float = 15) -> None:
     if ignored:
         raise ValueError("Ignored native instruction entries are not allowed.")
     status = git(
-        "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--no-renames",
+        "--untracked-files=all",
+        "--ignore-submodules=none",
     )
     if status:
         raise ValueError("Checkout is not clean.")

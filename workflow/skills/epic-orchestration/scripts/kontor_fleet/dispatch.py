@@ -3396,9 +3396,16 @@ def _dispatch(
             )
         labels.update(attempt=attempt["nonce"], guidance=attempt["level"])
         if placing:
+            if qa and "reuse" not in attempt:
+                _check_verified_qa(place)
             check_handoff(path, host, route)
             if require_watch:
                 guard()
+            if qa and watch and not require_watch:
+                require(
+                    eligible() and state.get("watch_intent") == guidance._hash(watch),
+                    "Watch authorization changed.",
+                )
             check_inputs()
             _deadline(place)
             attempt["placement_expiry"] = place["expires_at"]
@@ -3414,8 +3421,6 @@ def _dispatch(
                 route_window = route["receipt"]["body"]["selected_validity"]
                 _deadline({"expires_at": route_window["valid_until"]})
             if "reuse" not in attempt:
-                if qa:
-                    _check_verified_qa(place)
                 if "correction" in attempt:
                     if correction_ready(
                         attempt, route, closed=seat.get("status") == "closed"
@@ -3544,6 +3549,8 @@ def _dispatch(
                 and guidance._hash(events) == readiness["history"],
                 "Readiness or placement changed before work input.",
             )
+            if qa:
+                _check_verified_qa(place)
             # The route choice is quick to repeat; slow placement reads go first.
             fresh = direct.resolve_direct(
                 path,
@@ -3590,8 +3597,6 @@ def _dispatch(
                 time.monotonic() - slow_started <= _SLOW_READS_LIMIT,
                 _SLOW_CHECKS_EXPIRED,
             )
-            if qa:
-                _check_verified_qa(place)
             issued = True
 
         def checked_release():
