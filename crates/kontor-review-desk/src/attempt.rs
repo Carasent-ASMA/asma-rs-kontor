@@ -11,7 +11,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use jiff::Timestamp;
+use jiff::{Timestamp, ToSpan};
 use serde::{Deserialize, Serialize};
 
 use crate::report::{Question, Report};
@@ -177,6 +177,9 @@ pub struct Publication {
     /// Whether one status dispatch was already attempted for this token.
     #[serde(default)]
     pub status_attempted: bool,
+    /// When a definitively refused status may be tried once again.
+    #[serde(default)]
+    pub retry_after: Option<String>,
     /// Whether the attempt becomes finished after the status is acknowledged.
     pub complete: bool,
     /// The model failures seen while filling this attempt's requests.
@@ -229,6 +232,11 @@ impl Publication {
             || self.text.chars().count() > 140
         {
             return Err("the pending publication has an invalid status".to_owned());
+        }
+        if let Some(retry) = &self.retry_after
+            && retry.parse::<Timestamp>().is_err()
+        {
+            return Err("the pending publication has an invalid retry time".to_owned());
         }
         if self.repository != record.repository
             || self.number != record.number
@@ -861,6 +869,7 @@ impl Journal {
         let Some(publication) = record.publication.as_mut() else {
             return Err("no publication is pending for this attempt".to_owned());
         };
+        publication.retry_after = None;
         publication.status_attempted = true;
         if let Err(error) = self.save(&record) {
             *record = before;
@@ -881,6 +890,7 @@ impl Journal {
             return Err("no publication is pending for this attempt".to_owned());
         };
         publication.status_attempted = false;
+        publication.retry_after = Some((Timestamp::now() + 1.hour()).to_string());
         if let Err(error) = self.save(&record) {
             *record = before;
             return Err(error);
@@ -1149,6 +1159,7 @@ mod tests {
                 text: "Passed".to_owned(),
                 post: false,
                 status_attempted: false,
+                retry_after: None,
                 complete: true,
                 failures: vec![],
                 specialists: 1,

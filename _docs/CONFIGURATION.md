@@ -1202,8 +1202,12 @@ allowance stays outstanding and the review is not green.
 
 Each pull request has one authoritative attempt record under
 `<folder>/attempts/`. Only one desk works in a folder at a time, protected by a
-file lock held while its jobs run. The checker request and every advisor request
-are written before its session starts and settled when its answer arrives. A
+file lock held while its jobs run. Before any model availability probe or work,
+a reused lease must still match the exact configured folder: a folder change
+with active old work is refused until that work drains and releases the old
+lease, and the new folder is acquired once. The checker request and every
+advisor request are written before its session starts and settled when its
+answer arrives. A
 completed answer and its question scope are immutable and kept for the same
 inputs and review policy; a retry resumes only missing work, even after an older
 post or a change in model availability. A session whose outcome is unknown, a
@@ -1254,10 +1258,15 @@ policy: recovery never consumes the newer order, and changed inputs keep the
 publication, evidence and order intact with a visible local hold instead of
 marking a stale result, posting repeated hold comments or taking the working
 slot from other pull requests. Recovery that cannot progress from the current
-read is skipped without a worker and reported in the overview; a clearly
-refused status remains recoverable. Before posting or marking, the desk checks
-again that the frozen base, head, title and description still match the pull
-request, and a changed pull request is reviewed again instead of receiving a
+read is skipped without a worker and reported in the overview. A clearly
+refused status stores a durable retry deadline one hour ahead; that stored
+deadline is the sole clock, checked before admission across restarts, scope
+changes and newer orders, while uncertainty readback remains unresolved without
+a blind retry, re-post or lost answers. When a due retry is dispatched it is
+recorded before the attempt, and another clear refusal stores a fresh hour.
+Before posting or marking, the desk checks again that the frozen base, head,
+title and description still match the pull request, and a changed pull request
+is reviewed again instead of receiving a
 stale result.
 
 `live` holds the Paseo `server` id, the `paseo` and `gh` commands, the Paseo
@@ -1266,9 +1275,15 @@ stale result.
 desk, or an empty text when there is none. The desk does nothing while that job
 is loaded. A file named `STOP` in `folder` stops new reviews. The overview in
 Paseo reads `<data home>/kontor/review-desk`, so use that as `folder`. After
-going back to an older desk, remove `state.json` there. The overview's `held`
-entries, and the matching reason on a queued or seen pull request, show why a
-pending publication is waiting locally without starting a worker.
+going back to an older desk, remove `state.json` there. Each held publication
+is shown solely in the overview `failed` map, even when the commit still has a
+stale success mark or a newer order, and is absent from `active` and `queue`;
+`seen` and the top-level `held` entry retain the reason. An unconfirmed
+publication uses the error text `Not reviewed: Waiting for confirmation`, and a
+definitively refused status waiting for its hour uses short retry wording such
+as `Not reviewed: Status refused. Retrying in an hour.`. This display is local
+only: the underlying review stays pending without a forged failure, completion
+or changed retry counter.
 
 The mark on a commit is `success` for Passed, `failure` for ChangesNeeded,
 `error` for NotReviewed, and `pending` for a review in progress or a result that
