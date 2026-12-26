@@ -327,6 +327,12 @@ class Dispatch(unittest.TestCase):
         self.assertEqual(self.deliver()["phase"], "accepted")
         self.assertEqual(self.session_keys, ["TEST-2"])
 
+    def test_side_work_acceptance_does_not_set_the_chat_key(self):
+        self.reject = False
+        self.assertEqual(self.deliver(side_work=True)["status"], "accepted")
+        self.assertEqual(self.session_keys, [])
+        self.assertEqual(self.sends, [PROMPT])
+
     def test_observe_acceptance_does_not_set_the_chat_key(self):
         self.reject = False
         self.lose = "before"

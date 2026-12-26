@@ -732,6 +732,67 @@ fn branch_creation_sets_the_chat_key_from_the_already_read_issue() {
 }
 
 #[test]
+fn branch_side_work_skips_the_chat_key_while_normal_creation_still_sets_it() {
+    let server = JiraServer::start(vec![support::jira_issue(
+        1,
+        "EXM-1",
+        "Bug",
+        "Fix the crash",
+        "2026-01-01T00:00:00.000Z",
+        &[],
+    )]);
+    let fixture = Fixture::new_with_site(&["shared/one"], Some(&server.url));
+    let module = fixture.module("shared/one");
+    let (bin, state, log) = branch_fake(&fixture, vec![row_for_branch()]);
+    let path = fake_path(&bin);
+    let output = branch_command(
+        &fixture,
+        &module,
+        &server,
+        &["--from", "EXM-1", "--side-work"],
+        Some(CHAT_ID),
+        &path,
+        (&state, &log),
+    );
+    let text = combined(&output);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(
+        text.contains("Branch ready in 1 repo(s): fix/EXM-1-fix-the-crash"),
+        "{text}"
+    );
+    assert!(!text.contains("Chat key set"), "{text}");
+    assert!(update_args(&log).is_empty());
+    let after: Value = serde_json::from_str(&fs::read_to_string(&state).unwrap()).unwrap();
+    assert_eq!(after["rows"][0]["name"], ADHOC_NAME);
+    assert!(after["rows"][0]["labels"].get("jira.issue").is_none());
+
+    let server = JiraServer::start(vec![support::jira_issue(
+        1,
+        "EXM-1",
+        "Bug",
+        "Fix the crash",
+        "2026-01-01T00:00:00.000Z",
+        &[],
+    )]);
+    let fixture = Fixture::new_with_site(&["shared/one"], Some(&server.url));
+    let module = fixture.module("shared/one");
+    let (bin, state, log) = branch_fake(&fixture, vec![row_for_branch()]);
+    let output = branch_command(
+        &fixture,
+        &module,
+        &server,
+        &["--from", "EXM-1"],
+        Some(CHAT_ID),
+        &fake_path(&bin),
+        (&state, &log),
+    );
+    let text = combined(&output);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(text.contains("Chat key set to EXM-1."), "{text}");
+    assert_eq!(update_args(&log).len(), 1);
+}
+
+#[test]
 fn branch_creation_uses_the_epic_key_and_reads_only_the_parent_after_branch_read() {
     let server = JiraServer::start(vec![
         issue(12, "EXM-12", "Task", 0, Some("EXM-10"), "new"),

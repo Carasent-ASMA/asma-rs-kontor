@@ -247,8 +247,11 @@ def test_dispatch_label_precedence_supervise_defaults_and_observe(world, monkeyp
     first = seen[-1]
     assert first["supervise"] and not first["require_watch"]
     assert first["grant"] == "example.watcher:example/grant@1"
+    assert first["side_work"] is False
     assert json.loads(out)["config_dir"] == str(pin) and json.loads(out)["snapshot"] == pin.name
 
+    code, _, _ = invoke(monkeypatch, capsys, *base, "--side-work")
+    assert code == 0 and seen[-1]["side_work"] is True
     code, _, _ = invoke(monkeypatch, capsys, *base, "--no-supervise")
     assert code == 0 and not seen[-1]["supervise"] and seen[-1]["watch_grant"] is None
     code, _, _ = invoke(monkeypatch, capsys, *base, "--supervise")

@@ -191,7 +191,9 @@ key/value metadata and not the seat's display name:
   for sending a correction to the same worker with `fleet dispatch`.
 - At team-run start, reconcile the snapshotted template and create every
   declared role slot exactly once in the ticket TSW. Leave roles idle until
-  eligible; never invent undeclared seats.
+  eligible; never invent undeclared seats. For small side work, use
+  `--side-work` on `fleet dispatch` or branch creation so the start does not
+  set the calling chat's Jira key.
 - Put every team role session in its ticket's TSW, with exactly one persistent
   seat per `(team_run_id, role_slot_id)`.
 - After each role turn, persist its handoff, verdict and evidence, and leave

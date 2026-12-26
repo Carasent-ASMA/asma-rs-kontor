@@ -458,6 +458,7 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, revie
                     orphan=goal,
                     scan_until=scan_until if len(jobs) == 1 else None,
                     authorize=verify,
+                    side_work=bool(request.get("side_work")),
                 )
                 status = receipt["status"]
         except (ValueError, OSError, TypeError, KeyError, IndexError, AttributeError):

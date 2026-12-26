@@ -82,6 +82,7 @@ def _commands() -> argparse.ArgumentParser:
     run.add_argument("--assignment", type=Path, required=True)
     run.add_argument("--placement", type=Path, required=True)
     run.add_argument("--observe", action="store_true")
+    run.add_argument("--side-work", action="store_true", help="Small side work: do not set this chat's Jira key")
     run.add_argument("--supervise", action=argparse.BooleanOptionalAction, default=None)
     run.add_argument(
         "--guard-dispatch",
@@ -455,6 +456,7 @@ def run(args: argparse.Namespace):
                 supervise=supervise,
                 watch_grant=registration,
                 require_watch=require_watch,
+                side_work=args.side_work,
             )
         except ValueError as error:
             if (

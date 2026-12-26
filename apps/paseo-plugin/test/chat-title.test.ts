@@ -38,12 +38,13 @@ async function setup(title = placeholder, provider = "codex", sessionKey: { exec
   const root = await mkdtemp(join(tmpdir(), "kontor-topic-"));
   dirs.push(root);
   const labels: Record<string, string> = { role: "LSA", "title.auto": title, "create.request": requestId };
-  const agent = { id, title, workspaceId: "desk", cwd: "/fixture", provider, background: false, archivedAt: null, labels };
+  const agent = { id, title, workspaceId: "desk", cwd: "/fixture", provider, model: "test", currentModeId: null, effectiveThinkingOptionId: null, runtimeInfo: {}, background: false, archivedAt: null, labels };
   const record = { request: { requestId, title, labels: { ...agent.labels }, provider, cwd: "/fixture", workspaceId: "desk",
     at: new Date(Date.now() - 600000).toISOString(), openingChat: true, autoTopic: title === placeholder, bootstrapPrompt: "Bootstrap" },
     outcome: { requestId, agentId: id, state: "verified" } };
   const read = vi.fn().mockImplementation(async key => key === requestId ? record : null);
-  const create = vi.fn().mockResolvedValue({ state: "verified", agentId: "created" }), check = vi.fn();
+  const create = vi.fn().mockResolvedValue({ state: "verified", agentId: "created", title: "LSA • ADHOC • REVIEW STALE PRS", requestId: "a01234bf-720b-49b0-a278-8afc74148824", workspaceId: "w1", message: "Created and verified.", differences: [], persona: "supported", checkedAt: new Date().toISOString() }), check = vi.fn();
+  const options = vi.fn().mockResolvedValue({ enabled: true, disabledReason: null, desks: [{ projectId: "adam", kind: "adam", lead: { ADHOC: "w1", LSA: null, TPM: null } }], providers: [] });
   const native = { persistence: { provider, sessionId: "native" },
     activeTurn: { turnId: "turn", startedAt: new Date(Date.now() - 1000).toISOString() } as { turnId: string; startedAt: string } | null };
   const snapshot = () => structuredClone({ ...agent, ...native });
@@ -72,7 +73,7 @@ async function setup(title = placeholder, provider = "codex", sessionKey: { exec
   function install() {
     addHook.mockClear();
     handle.mockClear();
-    return contributeChatTitles({ addHook, handle } as unknown as PluginServerContext, root, () => ({ record: read, create, check }),
+    return contributeChatTitles({ addHook, handle } as unknown as PluginServerContext, root, () => ({ record: read, create, check, options }),
       createPaseoPublicCli({ paseoCommand: "paseo", paseoHome: "/fixture", paseoHost: null }, update), sessionKey);
   }
   const dispose = install();
@@ -105,7 +106,7 @@ async function setup(title = placeholder, provider = "codex", sessionKey: { exec
     return after({ agent: hookAgent(), turnId, outcome: { kind } }, { ...ctx, ...changes });
   };
   const choose = (action: string, changes = {}) => handle.mock.calls[0]![1](topicChoice.input.parse({
-    agentId: id, offer: append.mock.calls[0]![0].data, action, ...(action === "start" ? { selection } : {}), ...changes,
+    agentId: id, offer: append.mock.calls[0]![0].data, action, ...changes,
   }), ctx);
   return { root, agent, native, page, open, propose, setKey, executeTool, fire, terminalHook, choose, record, read, refresh, refetch, entries, append, update, create, check, dispose, install, cleanup, ctx, hookAgent };
 }
@@ -214,7 +215,7 @@ describe("chat topic naming", () => {
     const s = await setup();
     s.record.request.openingChat = false;
     s.record.request.autoTopic = false;
-    expect((await s.open()).tools.map((t: { name: string }) => t.name)).toEqual(["propose_chat_topic", "set_chat_key"]);
+    expect((await s.open()).tools.map((t: { name: string }) => t.name)).toEqual(["propose_chat_topic", "set_chat_key", "offer_new_lsa"]);
     s.record.outcome.state = "unknown";
     await s.propose();
     expect(s.update).toHaveBeenCalledOnce();
@@ -222,19 +223,23 @@ describe("chat topic naming", () => {
     const noRecord = await setup();
     noRecord.read.mockResolvedValue(null);
     const open = await noRecord.open();
-    expect(open.tools.map((t: { name: string }) => t.name)).toEqual(["propose_chat_topic", "set_chat_key"]);
+    expect(open.tools.map((t: { name: string }) => t.name)).toEqual(["propose_chat_topic", "set_chat_key", "offer_new_lsa"]);
     await noRecord.propose();
     expect(noRecord.update).toHaveBeenCalledOnce();
     expect(noRecord.agent.title).toBe(next);
     expect(await readdir(join(noRecord.root, "topics")).catch(() => [])).toEqual([]);
   });
 
-  it("refuses non-interactive, background, non-LSA and keyed sessions and mismatched records", async () => {
+  it("refuses non-interactive, background, non-LSA sessions and mismatched records, and offers in keyed lead chats", async () => {
     const s = await setup();
-    for (const changes of [{ background: true }, { purpose: "history" }, { labels: {} }, { agentId: "other" }, { workspaceId: "elsewhere" },
-      { labels: { ...s.agent.labels, epic: "ASMA-100" } }, { labels: { ...s.agent.labels, ticket: "ASMA-100" } },
-      { labels: { ...s.agent.labels, task: "ASMA-100" } }])
+    for (const changes of [{ background: true }, { purpose: "history" }, { labels: {} }, { agentId: "other" }, { workspaceId: "elsewhere" }])
       expect(await s.open(changes)).toBeUndefined();
+    for (const label of ["epic", "ticket", "task"]) {
+      const keyed = await s.open({ labels: { ...s.agent.labels, [label]: "ASMA-100" } });
+      expect(keyed.tools.map((t: { name: string }) => t.name)).toEqual(["offer_new_lsa"]);
+      expect(keyed.appendSystemPrompt.join("\n")).toContain("offer_new_lsa");
+      expect(keyed.appendSystemPrompt.join("\n")).toContain("--side-work");
+    }
   });
 
   it("does not rename a promoted, archived, foreign or backgrounded chat or a failed write", async () => {
@@ -409,7 +414,7 @@ describe("separate objective", () => {
     await s.fire();
     expect(s.append).toHaveBeenCalledWith(expect.objectContaining({ kind: topicKind, data: expect.objectContaining({ topic: "REVIEW STALE PRS", handoff }) }));
     expect(s.update).not.toHaveBeenCalled();
-    expect(await s.choose("read")).toEqual({ state: "offered" });
+    expect(await s.choose("read")).toMatchObject({ state: "offered", dueAt: expect.any(String) });
     expect(s.create).not.toHaveBeenCalled();
     return s;
   }
@@ -427,26 +432,30 @@ describe("separate objective", () => {
     const offer = s.append.mock.calls[0]![0].data;
     await expect(s.choose("start", { offer: { ...offer, handoff: "Modified text" } })).rejects.toThrow("does not match");
     await expect(s.choose("start", { agentId: "other" })).rejects.toThrow("does not match");
-    await s.choose("start");
+    s.create.mockResolvedValueOnce({ state: "unknown", agentId: null, title: offer.topic, message: "Outcome unknown.", requestId: offer.id, workspaceId: "w1", differences: [], persona: "supported", checkedAt: new Date().toISOString() });
+    s.check.mockResolvedValueOnce({ state: "verified", agentId: "created", title: "LSA • ADHOC • REVIEW STALE PRS", requestId: offer.id, workspaceId: "w1", message: "Verified.", differences: [], persona: "supported", checkedAt: new Date().toISOString() });
+    const first = await s.choose("start");
+    expect(first.state).toBe("started");
+    expect(first.outcome?.state).toBe("unknown");
     const [input, prompt] = s.create.mock.calls[0]!;
-    expect(input).toMatchObject({ ...selection, topic: "REVIEW STALE PRS", role: "LSA", start: "ad-hoc" });
+    expect(input).toMatchObject({ projectId: "adam", provider: "codex", model: "test", effort: null, modeId: null, topic: "REVIEW STALE PRS", role: "LSA", start: "ad-hoc" });
     expect(prompt).toContain(handoff);
-    s.read.mockResolvedValue({ outcome: { state: "unknown" } });
-    await s.choose("start");
     await s.choose("check");
     expect(s.check).toHaveBeenCalledWith(input.requestId);
     expect(s.create).toHaveBeenCalledOnce();
   });
 
-  it("declines keyed work and refuses a split after promotion", async () => {
+  it("accepts a ticket key in the handoff and refuses secrets", async () => {
     const s = await setup();
-    expect((await s.propose({ topic, handoff: "Carry ASMA-123 to another lead" })).isError).toBe(true);
+    expect((await s.propose({ topic, handoff: "Carry ASMA-123 to another lead" })).text).toContain("Proposal received");
     await s.fire();
-    expect(s.append).not.toHaveBeenCalled();
+    expect(s.append).toHaveBeenCalledOnce();
     const other = await offered();
     Object.assign(other.agent.labels, { epic: "ASMA-123" });
-    await expect(other.choose("start")).rejects.toThrow("no longer");
-    expect(other.create).not.toHaveBeenCalled();
+    expect((await other.choose("start")).state).toBe("started");
+    expect(other.create).toHaveBeenCalledOnce();
+    const secret = await setup();
+    expect((await secret.propose({ topic, handoff: "password = hunter2" })).isError).toBe(true);
   });
 });
 
