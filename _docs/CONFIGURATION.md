@@ -1086,7 +1086,9 @@ three-minute bound. An unknown send result stays pending.
 
 The keeper keeps `keeper.json` and `keeper.jsonl` in its `folder`: decisions,
 handed-over comments (`active`), undelivered handovers (`undelivered`), work-slot
-admission, chat and message ids, reminders, owner requests and creation intent.
+admission, chat and message ids, reminders, owner requests, creation intent,
+and persisted times for unresolved start, pending-message and chat-lookup
+uncertainty plus a pending first-sight baseline marker.
 Each state update is staged and written atomically under a replacement name; it
 is published in memory only after the replacement save succeeds, so a transient
 failed save leaves that candidate unpublished. An owner question and its
@@ -1110,9 +1112,12 @@ letter case are rekeyed to the current spelling or merged into it. Collisions
 merge decisions, active and undelivered obligations, pending work, counters and
 creation intent instead of replacing one side with a blank destination, so
 history and a pending message survive a case-only settings reload. On first
-sight, comments that already have a person's answer or a resolved thread are
-marked `answered_before` and never handed over, while older comments of pull
-requests in `only` are still taken.
+complete sight, comments that already have a person's answer or a resolved
+thread are marked `answered_before` and never handed over, while older comments
+of pull requests in `only` are still taken. If the first read of a pull request
+is malformed or over its list limit, the placeholder state remembers that the
+baseline is still owed; the first later complete read performs the
+`answered_before` marking and keeps any saved trouble or owner question.
 
 A desk post counts only when its last non-empty line begins with the shared
 hidden desk note, read by the same last-line parser used by the desk so an
@@ -1120,10 +1125,13 @@ earlier quoted marker cannot decide the verdict; the note is left out of the
 text sent to the lead. The keeper counts desk posts handed over since the last
 comment of a person:
 `changes`, `look` and "not reviewed" (`none`) count alike, on a new commit or
-the same one. Three are handed over; the next asks the owner (`endless_talk`),
-and a `passed` post for the newest commit ends that question. Only a person's
+the same one. Two corrections are handed over; a third desk request asks the
+owner (`endless_talk`) before any third correction is dispatched, and a
+`passed` post for the newest commit ends that question. Only a person's
 comment, a pass that ends the question, or the `endless_talk` question resets
-the desk count; another owner question does not.
+the desk count; another owner question does not. A desk post already handed
+over is never handed over again, and a newer desk post supersedes an earlier
+one.
 
 A comment is a person only with a known, non-empty human login and the allowed
 association (`OWNER`, `MEMBER` or `COLLABORATOR`); a null actor, a missing
@@ -1147,16 +1155,28 @@ chat, while `undelivered` holds handovers that were never delivered (a refused
 handover, a lost chat, a renderer omission, or a proven-unsent pending message).
 Only truly undelivered work is retried; a refused reminder never turns an
 accepted, delivered handover into new work. Before an uncertain pending message
-is retried, the keeper reads canonical history backward through `hasOlder` and
-its cursors to complete history. Each page must be canonical, about the exact
-chat id, in one epoch and the requested direction, have entries anchored in
-strictly ascending sequence order, name its window's first anchor and end in
-its endpoint cursors, cover every sequence in that window including resolved
-folded ranges, and join the newer page exactly; otherwise the read is an error
+is retried, the keeper reads history backward through `hasOlder` and its cursors
+to complete history. Each page must be about the exact chat id, in one epoch
+and the requested direction, have entries anchored in strictly ascending
+sequence order, name its window's first anchor and end in its endpoint cursors,
+cover every sequence in that window including resolved folded ranges, and join
+the newer page exactly. The projection label (`canonical` or `projected`) is not
+trusted either way: proven sequence coverage is the evidence, so an installed
+daemon that always answers `projected` can settle the message when the pages
+still prove coverage. Any unproven page, gap or unreadable history is an error
 that leaves the message pending and never authorizes a resend. The backward
-scan is bounded to 64 pages; exhausting that bound is trouble and leaves the
-message pending rather than resending. For work proved unsent, the
-keeper checks current eligibility and the current head first. A waiting handover
+scan is bounded to 64 pages; exhausting that bound is uncertainty and leaves
+the message pending rather than resending. A message sent with `queue` while the
+chat is running or initializing may sit outside the timeline until its turn
+starts; absence there is not proof it was unsent, so the keeper keeps the
+original message id and text untouched, sends nothing and changes nothing until
+the turn makes it appear or the chat is no longer busy. When history stays
+unreadable, or the busy absence stays unsettled, for ten minutes, the keeper
+asks the owner once (`send_unknown`), frees the slot and keeps the pending
+message intact; a later readable confirmation, proven-unsent resend or drop
+settles the message and ends the question. Once history is readable and the chat
+is not busy, complete absence proves the message unsent: the keeper checks
+current eligibility and the current head first. A waiting handover
 is dropped only when all its comments are closed, answered, resolved, superseded,
 deleted or no longer applicable; a partly answered batch is narrowed to the open
 applicable comments, and its safe rendering and metadata (including thread
@@ -1173,16 +1193,26 @@ GitHub answer.
 
 When a pending message's chat is gone, the keeper reconciles that message on the
 timeline before transferring its work. An incomplete or ambiguous read keeps
-pending and chat intact. A proven-unsent handover saves all its handover ids
-into `undelivered` and clears the old pending message and chat in one state
-update before any replacement lookup, start or owner question can stop. A
-proven-sent message becomes active with the time of its send attempt, not the
-later time a timeline read discovered it, so an answer written between delivery
-and confirmation still counts. Delivered work whose request is still applicable
-can be handed to a replacement chat; delivered work made obsolete by a newer
-head or desk result remains an answer obligation and the owner is asked
+pending and chat intact, and the same ten-minute uncertainty wait asks the owner
+and frees the slot while leaving both saved. A proven-unsent handover saves all
+its handover ids into `undelivered` and clears the old pending message and chat
+in one state update before any replacement lookup, start or owner question can
+stop. A proven-sent message becomes active with the time of its send attempt,
+not the later time a timeline read discovered it, so an answer written between
+delivery and confirmation still counts. Delivered work whose request is still
+applicable can be handed to a replacement chat; delivered work made obsolete by
+a newer head or desk result remains an answer obligation and the owner is asked
 (`missing_answers`) rather than silently ending follow-up or requesting an
-obsolete correction.
+obsolete correction. When there is only such delivered unanswered work and no
+handover to make, the lost chat still asks the owner once and keeps the question
+and active obligation across later rounds. When a replacement receives current
+work while obsolete delivered work still needs an answer, the owner is asked
+about the old obligation without sending the replacement the stop notice; the
+keeper keeps following the replacement's newer active work, including its
+reminders, until the answers arrive. When no slot is free, the owner is still
+asked about the obsolete delivered work, but that question does not hold back
+the undelivered current work: as soon as a slot frees, the keeper hands the
+current work to a replacement without waiting for the old obligation's answer.
 
 The same two-pull-request admission rule governs every transition into work:
 initial handover, pending reconciliation and resends, replacement of a gone
@@ -1194,31 +1224,43 @@ only for a comment not yet answered, keeps unresolved pending sends separate, an
 allocates at most two slots deterministically over ready pull requests in
 repository/number order: already-admitted work with a live claim is preserved
 first, then waiters. Waiters are not incumbent workers. A pull request that is
-not ready or a draft, has an open owner question, or has no active, pending or
-undelivered claim releases its slot. A person's newer comment or the accepted
-condition resumes an owner-paused pull request only when a slot is free, and its
-waiting work remains saved until then.
+not ready or a draft, has an open owner question, has no active, pending or
+undelivered claim, or fails to resolve to a lead chat releases its slot, so
+stranded starts and lookups do not starve unrelated pull requests. A person's
+newer comment or the accepted condition resumes an owner-paused pull request
+only when a slot is free, and its waiting work remains saved until then.
 
 Lead lookup requires the exact requested chat id in the fetched answer; a
 known chat whose role is not `LSA` or `TPM` is never chosen. An unknown exact id
 is established as absent only through a complete archived-inclusive directory
-read: the documented `agent: null` reply with an error, followed by a complete
-directory read that omits the id or finds it archived, confirms the chat is
-unavailable. An active entry, a foreign id, an inconsistent reply carrying both
-an agent and an error, an incomplete directory read, or any transport or payload
-failure is trouble and leaves any pending message and chat alone; only confirmed
-disappearance or archival allows replacement. A pull request gets at most one
-new lead chat ever. Before dispatch, the keeper persists a correlated creation
-intent with a stable `keeper-start` label for that pull request; a new chat is
-recovered by that label including an archived chat before the next dispatch, its
-confirmed id is recorded with the result, and an unresolved creation stays
-visible. An empty complete directory snapshot does not prove that an unresolved
-dispatched creation never happened: no second run is dispatched while it is
-outstanding, and a chat that appears later by its label becomes the one started
-chat. A proven pre-dispatch failure (no matching workspace, a non-text folder or
-a command that cannot be built) is classified separately: no chat was
-dispatched, so it counts toward the five-retry rule instead of becoming an
-unresolved creation.
+read: the documented `agent: null` reply with an error, followed by a directory
+read that follows every continuation cursor, within a bounded budget of 500
+pages of 100 chats each, and omits the id or finds it archived; that confirms
+the chat is unavailable. The same paging applies to parent and lead searches, so
+a missing parent of the newest SWE falls through to labelled leads. An active
+entry, a foreign id, an inconsistent reply carrying both an agent and an error,
+a missing or repeated cursor, a refused or over-budget directory read, or any
+transport or payload failure is trouble and leaves any pending message and chat
+alone; only confirmed disappearance or archival allows replacement. When the
+directory still cannot prove absence after ten minutes, the keeper asks the
+owner once (`lookup_unknown`) and frees the slot while pending, chat and active
+work stay saved; the next complete read ends that question and resumes the
+replacement lookup. A pull request gets at most one new lead chat ever. Before
+dispatch, the keeper persists a correlated creation intent with a stable
+`keeper-start` label for that pull request and the time its uncertainty began; a
+new chat is recovered by that label including an archived chat before the next
+dispatch, its confirmed id is recorded with the result, and an unresolved
+creation stays visible across restarts. An empty complete directory snapshot
+does not prove that an unresolved dispatched creation never happened: no second
+run is dispatched while it is outstanding, and a chat that appears later by its
+label becomes the one started chat. After ten minutes without a confirmed chat,
+the keeper asks the owner once (`start_unknown`), marks waiting comments
+`owner_asked`, frees the slot and keeps the creation intent; a later label match
+still recovers the chat and clears the question without another dispatch. A
+proven pre-dispatch failure (no matching workspace, a non-text folder or a
+command that cannot be built) is classified separately: no chat was dispatched,
+so it counts toward the five-retry rule instead of becoming an unresolved
+creation.
 
 A chat gets one reminder after ten quiet minutes with unanswered comments; then
 the owner is asked. Five clear refusals (`accepted: false`) or five proven
@@ -1232,9 +1274,9 @@ unresolved creation, and is not dispatched again until its correlated label
 finds the chat, so a late chat cannot become a second chat. The failed-start
 count is cleared only by successful handover delivery to a working lead or by
 the `start_failed` owner question; creation recovery, parent or newest-lead
-discovery, pre-dispatch classification and other owner questions do not clear
-it. A chat found as the parent of a new SWE or by a previous id does not prove a
-keeper start. Refusal counts are not reset by another owner question; an
+discovery, pre-dispatch classification, the `start_unknown` question and other
+owner questions do not clear it. A chat found as the parent of a new SWE or by a
+previous id does not prove a keeper start. Refusal counts are not reset by another owner question; an
 accepted delivery, the fifth-refusal escalation or a fresh handover resets the
 count for the outgoing message. A pull request whose list is incomplete (over
 its list limit: 50 entries, or 100 for reviews) has its owner question and
