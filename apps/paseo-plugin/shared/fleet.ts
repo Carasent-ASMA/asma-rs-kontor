@@ -154,12 +154,22 @@ export const rolesWith = (view: FleetView, draft: FleetDraft, alias: string): Fl
   view.roles.filter((role) => stepsOf(draft, role.ref).flat().some((name) => parseStep(name).alias === alias));
 /** Puts one model in the place of another in every role. A role that has the new model already keeps only its first place. */
 export function replaceModel(view: FleetView, draft: FleetDraft, from: string, to: string): FleetDraft {
-  const target = view.models.find((model) => model.alias === to), bound = new Set(Object.values(draft.bindings));
-  if (!target || from === to) return draft;
-  return { ...draft, chains: Object.fromEntries(Object.entries(draft.chains).map(([chain, steps]) => {
+  const source = view.models.find((model) => model.alias === from), target = view.models.find((model) => model.alias === to);
+  if (!source || !target || from === to) return draft;
+  const bound = new Set(Object.values(draft.bindings));
+  let touched = false;
+  const chains = Object.fromEntries(Object.entries(draft.chains).map(([chain, steps]) => {
     if (!bound.has(chain) || !steps.flat().some((name) => parseStep(name).alias === from)) return [chain, steps];
+    touched = true;
     let placed = false;
-    return [chain, steps.map((names) => names.map((name) => parseStep(name).alias === from ? stepWith(target, parseStep(name).effort) : name)
-      .filter((name) => { if (parseStep(name).alias !== to) return true; const first = !placed; placed = true; return first; })).filter((names) => names.length)];
-  })) };
+    const next: string[][] = [];
+    for (const names of steps) {
+      if (!names.some((name) => { const alias = parseStep(name).alias; return alias === from || alias === to; })) { next.push(names); continue; }
+      const replaced = names.map((name) => parseStep(name).alias === from ? stepWith(target, parseStep(name).effort) : name)
+        .filter((name) => { if (parseStep(name).alias !== to) return true; if (placed) return false; placed = true; return true; });
+      if (replaced.length) next.push(replaced);
+    }
+    return [chain, next];
+  }));
+  return touched ? { ...draft, chains } : draft;
 }

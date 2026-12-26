@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { roomVendors, vendorLabel, type FleetView } from "../../paseo-plugin/shared/fleet";
+import { changedRoles, draftOf, replaceModel, rolesWith, roomVendors, vendorLabel, type FleetView } from "../../paseo-plugin/shared/fleet";
 
 afterEach(() => { vi.unstubAllGlobals(); vi.resetModules(); });
 
@@ -80,5 +80,39 @@ describe("Fleet page fixture", () => {
     expect(vendors).not.toContain("unknown");
     expect(vendors).not.toContain("zhipu");
     expect(vendors).not.toContain("example");
+  });
+
+  it("offers a model used by several roles and groups the replacement review by the same change", async () => {
+    const { fleetRpc } = await fixture("");
+    const view = await fleetRpc("fleet.read", {}) as FleetView;
+    const draft = draftOf(view);
+    const shared = rolesWith(view, draft, "flash");
+    expect(shared).toHaveLength(9);
+    expect(new Set(shared.map((role) => role.chain))).toEqual(new Set(["lead", "build", "check"]));
+
+    const replaced = replaceModel(view, draft, "flash", "grok");
+    expect(replaced.chains.lead).toEqual([["opus@xhigh"], ["grok@xhigh"], ["tiny"]]);
+    expect(replaced.chains.build).toEqual([["grok@xhigh"], ["sol@xhigh"]]);
+    expect(replaced.chains.check).toEqual([["sol@xhigh"], ["opus@xhigh"], ["grok@xhigh"]]);
+    expect(replaced.chains.judge).toBe(draft.chains.judge);
+    expect(changedRoles(view, replaced).map((role) => role.ref).sort()).toEqual(shared.map((role) => role.ref).sort());
+
+    const check = await fleetRpc("fleet.check", { revision: view.revision, draft: replaced }) as {
+      approval: string | null; problems: string[];
+      changes: { ref: string; before: string[][]; after: string[][]; settings: string[]; now: string | null }[];
+    };
+    expect(check.approval).toBeTruthy();
+    expect(check.problems).toEqual([]);
+    expect(check.changes).toHaveLength(9);
+    // Roles sharing a chain get the same before/after once, with their own names shown beside it.
+    const checkChanges = check.changes.filter((change) => view.roles.find((role) => role.ref === change.ref)?.chain === "check");
+    expect(checkChanges).toHaveLength(5);
+    for (const change of checkChanges) {
+      expect(change.before).toEqual(view.chains.check);
+      expect(change.after).toEqual(replaced.chains.check);
+      expect(change.settings).toEqual([]);
+      expect(change.now).toBeNull();
+    }
+    expect(new Set(checkChanges.map((change) => JSON.stringify([change.before, change.after]))).size).toBe(1);
   });
 });

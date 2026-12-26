@@ -146,9 +146,9 @@ function RoleDetail({ view, draft, role, onDraft, onBack, colors }: { view: Flee
 }
 
 /** Roles that get the same change stand together, so a model replaced in many roles stays short to read. */
-function Review({ view, check, wide, colors }: { view: FleetView; check: FleetCheck; wide: boolean; colors: Colors }) {
+export function Review({ view, check, wide, colors }: { view: FleetView; check: FleetCheck; wide: boolean; colors: Colors }) {
   const groups = new Map<string, FleetCheck["changes"]>();
-  for (const change of check.changes) { const key = JSON.stringify([change.before, change.after, change.settings, change.now]); groups.set(key, [...(groups.get(key) ?? []), change]); }
+  for (const change of check.changes) { const key = JSON.stringify([change.before, change.after, change.settings ?? [], change.now ?? null]); groups.set(key, [...(groups.get(key) ?? []), change]); }
   const named = (ref: string) => { const role = view.roles.find((item) => item.ref === ref); return role ? `${role.name} (${role.team})` : `${ref} (new role)`; };
   return <Card title={check.approval ? "Review before it applies" : check.unchanged ? "Nothing to apply" : "Kontor does not accept this"} colors={colors}>
     {check.approval ? <Copy colors={colors} muted small>{check.restart ? "The Kontor service restarts once. That can take a few minutes." : "Applies to new work. Running work keeps its model. No restart."}</Copy> : null}

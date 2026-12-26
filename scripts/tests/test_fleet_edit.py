@@ -820,3 +820,35 @@ def test_round3_hand_edit_before_the_way_back_is_not_lost(kontor, monkeypatch):
 def test_round3_id_or_hash_heading_is_not_a_heading(heading):
     assert edit._heading_above([f"# {heading}\n", "bindings:\n"], 1) is None
     assert edit._heading_above(["# Plan and build\n", "bindings:\n"], 1) == "Plan and build"
+
+
+def test_round5_edit_reads_kontor_config_dir_and_refuses_a_saved_snapshot(
+    kontor, monkeypatch, capsys
+):
+    def files(root):
+        return {str(path.relative_to(root)): path.read_bytes()
+                for path in sorted(root.rglob("*")) if path.is_file()}
+
+    state_before, config_before = files(kontor.project.state), files(kontor.config)
+    monkeypatch.setenv("KONTOR_CONFIG_DIR", str(kontor.config))
+    code, view, err = run_cli(monkeypatch, capsys, "edit")
+    assert code == 0 and err == ""
+    assert view["folder"] == str(kontor.config)
+    assert files(kontor.project.state) == state_before
+    assert files(kontor.config) == config_before
+
+    pin = kontor.project.selected()
+    assert pin != kontor.config and pin.is_relative_to(kontor.project.history)
+    snapshot_before = files(pin)
+    monkeypatch.setenv("KONTOR_CONFIG_DIR", str(pin))
+    code, held, err = run_cli(monkeypatch, capsys, "edit")
+    assert code == 1
+    assert held == {
+        "status": "held", "operation": "edit",
+        "reason": "Keep project state outside the configuration.",
+    }
+    assert "Keep project state outside the configuration." in err
+    assert files(kontor.project.state) == state_before
+    assert files(kontor.config) == config_before
+    assert files(pin) == snapshot_before
+    assert not kontor.events

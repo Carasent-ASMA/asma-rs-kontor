@@ -2369,24 +2369,49 @@ failure marks retained data/preferences unavailable or stale and disables editin
 ### Fleet page
 
 **More → Fleet** (direct on desktop) reads the registered project's
-`orchestration/fleet.yml` and lets a person change chain steps or a role's chain
-without editing the file by hand. It shows each team and role with its ordered
-steps, free models and the room each vendor reports, and keeps unavailable
-domains (`usable: false`) out of the model choices. Group names prefer the
-template name, then the `groups` heading, then a readable last part, then
-`Team`, `Committee` or `Leadership`, while every advisor belongs to one
-`Advisors` group; IDs and hashes are never shown, duplicate group names are
-told apart, and leadership comes first. Role names are sentence case with known
-abbreviations (`LSA`, `TPM`, `PR`, `QA`, `UX`) and single letters upper case; an
-advisor with an ID takes its name from its chain. The fleet is shown
+`orchestration/fleet.yml` and lets a person review and apply fleet changes
+without editing the file by hand. The page lists each team and role. A role row
+shows its name and its ordered steps. On a wide screen the steps use their full
+model names and have the same width, so the second choice of one role stands
+under the second choice of another. On a phone they stay short chips under the
+role name. The outlined step is the one new work gets now. The next step takes
+over at its limit. A step at its limit is struck through. Free fallbacks show
+**Free**. A vendor with no report is named under **Limit not reported**.
+
+Choosing a role opens its steps beside the list on a wide screen and in place of
+the list on a phone. When other roles share its chain, the editor offers
+**Change all N** or **Only ROLE**. Steps move up or down, can change model, can
+pick an effort when the model has effort levels, can be added as the last step,
+and can be removed while at least one step remains. A changed step keeps its
+effort when the new model has it. Otherwise it gets the usual effort (`xhigh`,
+`max`, `high`, then the model's last effort), or a bare alias when the model has
+no effort levels. In the step editor, model choices show each usable model with
+its vendor and room and leave out models already in the chain. Unavailable
+domains (`usable: false`) are never offered.
+
+**Replace a model** lists each model used by the draft with the number of roles
+that use it, paid models first and then by role count. After a model is chosen,
+the card offers the usable models to put in its place. The replacement covers
+every role at once and changes a shared chain once. It keeps a model already
+present in a chain once at its first place, leaves no empty step, preserves
+step order, and leaves unused chains and every other step alone. Choosing the
+same or an unknown model changes nothing.
+
+Group names prefer the template name, then the `groups` heading, then a readable
+last part, then `Team`, `Committee` or `Leadership`, while every advisor belongs
+to one `Advisors` group; IDs and hashes are never shown, duplicate group names
+are told apart, and leadership comes first. Role names are sentence case with
+known abbreviations (`LSA`, `TPM`, `PR`, `QA`, `UX`) and single letters upper
+case; an advisor with an ID takes its name from its chain. The fleet is shown
 immediately; vendor room arrives later from `fleet.room`, which reads ZeroSub
 through the same schema and account rule as Limit switch. The room line asks
 only for vendors of non-free models that a role's current chain uses, in the
 order Claude, ChatGPT, then as the models appear in the file, using proper
-labels (`Meta`, `Cursor`, `NVIDIA`, `xAI`, `DeepSeek`, with Limit switch's
-Claude and ChatGPT). It treats an unmanaged vendor, a signed-out or disabled
-account, malformed state or no answer as `unknown`, never `ready`. A settled
-room read is dropped once read so the next opening asks again.
+labels (`Meta`, `Cursor`, `NVIDIA`, `xAI`, `DeepSeek`, `Z.AI`, `Tencent`,
+`Recursive`, with Limit switch's Claude and ChatGPT). It treats an unmanaged
+vendor, a signed-out or disabled account, malformed state or no answer as
+`unknown`, never `ready`. A settled room read is dropped once read so the next
+opening asks again.
 
 `fleet.read`, `fleet.check`, `fleet.apply` and `fleet.room` call
 `kontor-fleet` beside the configured `KONTOR_PLUGIN_CLI_COMMAND` (or
@@ -2398,7 +2423,11 @@ the page instead of guessing.
 
 A check keeps the draft under its approval digest, writes nothing, and lists
 each changed role before and after with changed settings and the first usable
-model now. Repeated calls with the same revision and draft join that one
+model now. The review shows roles with the same change once with all their
+names, and keeps roles with different changes, settings or first usable model
+apart. Its footer names the number of changed roles and offers **Back to
+editing** and **Apply**.
+Repeated calls with the same revision and draft join that one
 program; a check that is still busy after 20 seconds answers
 `{state: "running"}`, the page asks again with the same draft while showing
 that it is checking, and the answer leaves the map once it has been read.

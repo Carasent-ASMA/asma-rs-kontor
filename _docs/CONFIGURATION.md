@@ -3186,7 +3186,28 @@ choices). With none registered, it names `kontor fleet bind`.
 
 ### Reading and checking a fleet from the Fleet page
 
-`kontor-fleet edit` prints one JSON policy view from the registered folder:
+The Fleet page shows each team and role with its ordered steps. On a wide screen
+a role row uses full model names and aligned step widths; on a phone it shows
+short chips under the role name. The outlined step is the one new work gets now,
+a step at its limit is struck through, free fallbacks show **Free**, and a
+vendor with no report is named under **Limit not reported**. Choosing a role
+opens its step editor: steps move up or down, change model, pick an effort, add
+a step or remove one. A role that shares its chain can change all its roles or
+only itself. A changed step keeps its effort when the new model has it, otherwise
+uses `xhigh`, `max`, `high` or the model's last effort, or a bare alias when the
+model has no effort levels.
+
+**Replace a model** lists each model used by the draft with its role count and
+replaces it in every role at once. It keeps a new model already present once at
+its first place, leaves no empty step, preserves order, changes a shared chain
+once for all its roles, and leaves unused chains and every other step alone.
+Choosing the same or an unknown model changes nothing. The review groups roles
+with the same change once with all their names and keeps roles with different
+changes, settings or first usable model apart.
+
+`kontor-fleet edit` prints one JSON policy view from the folder named by
+`--config-dir` or `KONTOR_CONFIG_DIR`, or the registered folder. A saved
+snapshot folder named there is refused and nothing is written.
 `revision` (SHA-256 of its `fleet.yml`), `active` (whether the running service
 holds exactly that file), `folder`, `models` (`alias`, `id`, `vendor`,
 `efforts`, `free`, and `usable: false` when the model's domain is declared

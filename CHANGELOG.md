@@ -97,41 +97,18 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The Kontor Paseo plugin's **More → Settings → Hide chat tabs** device setting
   hides Paseo's workspace tab row while a chat is open and the Kontor sidebar
   view is shown; the row stays for a file or terminal (ASMA-9792).
-- **More → Fleet** shows the registered fleet's roles, model steps, free models
-  and per-vendor room, and lets a person review and apply step or chain changes
-  without hand-editing YAML. `kontor-fleet edit` reads the policy view, checks a
-  draft in a private `0700` copy without writing the folder, and applies an
-  approved draft under the enrollment and selection locks through the existing
-  apply path. Its YAML rewrite touches only changed chains, bindings and name
+- **More → Fleet** shows each team and role with ordered model steps, free
+  fallbacks and each vendor's room, and lets a person edit steps or replace one
+  model in every role without hand-editing YAML. Wide screens show full model
+  names and aligned steps; phones show compact chips. Review groups roles that
+  get the same change once with all their names before **Apply**, which uses
+  an exact approval digest, enrollment and selection locks. A check writes
+  nothing. The YAML rewrite touches only changed chains, bindings and name
   comments, preserves comments, alternatives, effort-less models and shared
-  anchors, and refuses any result whose strict parse differs from the old
-  document plus the draft. Refusals include missing or unknown roles, missing
-  or empty chains, invalid names or steps and a stale revision; deletion of a
-  chain is out of scope. `SIGTERM` restores the previous fleet like Ctrl+C.
-  The plugin's `fleet.read`, `fleet.check`, `fleet.apply` and `fleet.room`
-  RPCs run `kontor-fleet` with a small environment; the detached apply joins
-  repeated calls with the same approval, answers `running` after at most 20
-  seconds per call, and maps only `applied`/`unchanged` to applied, refusals and
-  restored results to `restored`, and unclear answers to `uncertain`. Room reads ZeroSub
-  through Limit switch's schema and account rule; no answer, an unmanaged vendor
-  or a signed-out/disabled account is `unknown`, never `ready`. The page shows
-  **The file has changes that are not active yet** when the folder differs from
-  the running service, keeps edits after a restored/refused apply, re-reads the
-  active fleet after an uncertain one, and names an older program, no registered
-  folder or two folders instead of guessing. Group headings and readable names
-  replace IDs, roles and groups keep file order with leadership first, settled
-  apply and room jobs reset on the next check or opening, and vendor labels use
-  proper names. Advisors share one `Advisors` group, a model is free when its
-  domain name ends in `-free` or its id ends in `:free`, and the room line asks
-  only for non-free vendors that a role's current chain uses, Claude then
-  ChatGPT then file order. A busy check answers `running` after 20 seconds and
-  joins the same draft, its answer leaves the map once read, the program stops
-  checks after 90 seconds and reads after 20, and an edit made during a check is
-  never approved with the old answer. The Fleet page and contract omit the
-  earlier placeholder chats and at-limit fields. A stopped update or edit
-  finishes its undo even if another stop signal arrives, a hand edit saved
-  just before a replacement is kept, and an ID or hash comment heading is not
-  a group name (ASMA-9809).
+  anchors, refuses any strict-parse mismatch, keeps a hand edit saved during
+  a replacement, and restores the previous fleet on failure or `SIGTERM`.
+  Replacement keeps a model already present once at its first place, leaves
+  no empty step and changes shared chains once (ASMA-9809).
 - `kontor workspace list|open|doctor` and `kontor prompt` replace the present
   project commands, with values read from the selected config folder:
   `project.workspaces` (default `workspaces`) and optional `project.work_prompt`
