@@ -30,8 +30,16 @@ _FLEET = Path("orchestration/fleet.yml")
 _ENTRY = Path("orchestration/orchestration.yml")
 _HOST = Path("host.yml")
 # The service folder keeps its own copy of these files. Every other source is
-# pinned by the active bundle, so an edit there needs its own release.
-_FILES = (_FLEET, Path("orchestration/fleet-metadata.yml"), _HOST, _ENTRY)
+# pinned by the active bundle, so an edit there needs its own release. The two
+# desk files are optional, read again every round, and need no restart.
+_DESK = (Path("orchestration/review-desk.yml"), Path("packs/advisors.yml"))
+_FILES = (
+    _FLEET,
+    Path("orchestration/fleet-metadata.yml"),
+    _HOST,
+    _ENTRY,
+    *_DESK,
+)
 # Kontor's own immutable copy of the orchestration source, addressed by hash.
 _SOURCE_HISTORY = Path("orchestration-history/sources")
 # A busy computer needs minutes for its own checks before the service answers.
@@ -353,30 +361,33 @@ def _same(left: object, right: object) -> bool:
     return left == right
 
 
-def _changed_settings(old: bytes, new: bytes) -> tuple[list[str], list[str], bool]:
+def _changed_settings(
+    old: bytes, new: bytes, name: Path = _ENTRY
+) -> tuple[list[str], list[str], bool]:
     """Show changed settings by key; report comments or layout only separately."""
     if old == new:
         return [], [], False
+    shown = str(name)
     try:
         after_document = _yaml(new)
-    except ValueError:
+    except (ValueError, TypeError):
         raise ApplyError(
-            "orchestration/orchestration.yml is not valid YAML; nothing was changed."
+            f"{shown} is not valid YAML; nothing was changed."
         ) from None
     try:
         before_document = _yaml(old)
-    except ValueError:
+    except (ValueError, TypeError):
         return [
-            "The old orchestration/orchestration.yml cannot be read, so the "
+            f"The old {shown} cannot be read, so the "
             "individual settings cannot be compared."
-        ], [("orchestration/orchestration.yml",)], False
+        ], [(shown,)], False
     general = (
-        "orchestration/orchestration.yml changed in a way that cannot be "
+        f"{shown} changed in a way that cannot be "
         "shown setting by setting."
     )
     try:
         if _same(before_document, after_document):
-            return ["Only comments or layout changed in orchestration/orchestration.yml."], [], True
+            return [f"Only comments or layout changed in {shown}."], [], True
         before, after = _flatten(before_document), _flatten(after_document)
         lines, keys = [], []
         for path in sorted(before.keys() | after.keys(), key=_key_order):
@@ -391,10 +402,87 @@ def _changed_settings(old: bytes, new: bytes) -> tuple[list[str], list[str], boo
                 lines.append(f"{name}: changed, {_show(before[path])} becomes {_show(after[path])}")
                 keys.append(path)
         if not lines:
-            return [general], [("orchestration/orchestration.yml",)], False
+            return [general], [(shown,)], False
         return lines, keys, False
     except (TypeError, ValueError, RecursionError, OverflowError, KeyError):
-        return [general], [("orchestration/orchestration.yml",)], False
+        return [general], [(shown,)], False
+
+
+def _role_lines(old: object, new: object) -> list[str]:
+    """Show role-file keys by name only, never their long text."""
+    before = _flatten(old) if isinstance(old, dict) else {}
+    after = _flatten(new) if isinstance(new, dict) else {}
+    lines = []
+    for path in sorted(before.keys() | after.keys(), key=_key_order):
+        key = _key_name(path) or "<root>"
+        if path not in before:
+            lines.append(f"{key}: added")
+        elif path not in after:
+            lines.append(f"{key}: removed")
+        elif not _same(before[path], after[path]):
+            lines.append(f"{key}: changed")
+    return lines
+
+
+def _desk_changes(
+    old: bytes | None, new: bytes | None, name: Path
+) -> list[str]:
+    """Show changed optional desk files; a role file stays key by key."""
+    if old == new:
+        return []
+    role_file = name == _DESK[1]
+    if old is None or new is None:
+        if new is not None:
+            try:
+                after = _yaml(new)
+            except (ValueError, TypeError):
+                raise ApplyError(
+                    f"{name} is not valid YAML; nothing was changed."
+                ) from None
+            if role_file:
+                return [f"{name}: added."] + _role_lines({}, after)
+            lines, _, _ = _changed_settings(b"{}\n", new, name)
+            return [f"{name}: added."] + lines
+        return [f"{name}: removed."]
+    if role_file:
+        try:
+            before, after = _yaml(old), _yaml(new)
+        except (ValueError, TypeError):
+            try:
+                _yaml(new)
+            except (ValueError, TypeError):
+                raise ApplyError(
+                    f"{name} is not valid YAML; nothing was changed."
+                ) from None
+            return [
+                f"{name}: changed, the old {name} cannot be read, so the role "
+                "changes cannot be shown."
+            ]
+        if _same(before, after):
+            return [f"{name}: only comments or layout changed."]
+        return [f"{name}: changed."] + _role_lines(before, after)
+    lines, _, layout = _changed_settings(old, new, name)
+    if layout:
+        return [f"{name}: only comments or layout changed."]
+    if len(lines) == 1:
+        unreadable = (
+            f"The old {name} cannot be read, so the individual settings "
+            "cannot be compared."
+        )
+        if lines[0] == unreadable:
+            return [
+                f"{name}: changed, the old {name} cannot be read, so the "
+                "individual settings cannot be compared."
+            ]
+        general = (
+            f"{name} changed in a way that cannot be "
+            "shown setting by setting."
+        )
+        if lines[0] == general:
+            return [
+                f"{name}: changed in a way that cannot be shown setting by setting."
+            ]
+    return [f"{name}: changed."] + lines
 
 
 def _open_jobs(project: str) -> list[dict]:
@@ -420,6 +508,7 @@ class Plan:
     folder: dict[Path, bytes]
     roles: dict[str, dict]
     changes: list[str]
+    desk: bool
     restart: bool
     accounts_restart: bool
     settings_restart: bool
@@ -460,6 +549,12 @@ class Plan:
         if not self.roles:
             text.append("No role gets another model.")
         text += self.changes
+        if self.desk:
+            text.append(
+                "The review desk reads orchestration/review-desk.yml and "
+                "packs/advisors.yml within a minute; it starts no review when it "
+                "cannot use them, and the reason is in the daemon log."
+            )
         if self.restart:
             if self.accounts_restart and self.settings_restart:
                 text.append("The accounts and project settings changed, so the Kontor "
@@ -474,7 +569,11 @@ class Plan:
 
 
 def _load(root: Path) -> dict[Path, bytes]:
-    return {name: _regular(root / name) for name in _FILES if (root / name).exists()}
+    return {
+        name: _regular(root / name)
+        for name in _FILES
+        if os.path.lexists(root / name)
+    }
 
 
 def _target(service: Service, realm: str) -> replica._Target:
@@ -529,7 +628,17 @@ def prepare(config: Path) -> Plan:
     service = Service.read(guidance._text(labels.get("daemon")))
     _require(service.folder != project.config, "The service must keep its own copy of the fleet.")
     copies = _load(service.folder)
-    _require(set(copies) == set(files), "The service folder has another set of files.")
+    removed = [str(name) for name in _DESK if name in copies and name not in files]
+    _require(
+        not removed,
+        f"{', '.join(removed)} {'is' if len(removed) == 1 else 'are'} in the service "
+        f"folder but not in the edited folder. Refusing to remove "
+        f"{'it' if len(removed) == 1 else 'them'}; nothing was changed. "
+        "Use live or the STOP file to switch the desk off.",
+    )
+    required_files = {name for name in files if name not in _DESK}
+    required_copies = {name for name in copies if name not in _DESK}
+    _require(required_copies == required_files, "The service folder has another set of files.")
     realm = service.realm()
     try:
         target = _target(service, realm)
@@ -554,6 +663,8 @@ def prepare(config: Path) -> Plan:
         activate = _sha(files[_FLEET]) != policy or _sha(files[_ENTRY]) != entry_hash
         moved = files[_HOST] != copies[_HOST]
         changes, changed_keys, _ = _changed_settings(active_entry, files[_ENTRY])
+        for name in _DESK:
+            changes += _desk_changes(copies.get(name), files.get(name), name)
         restart_keys = set(changed_keys)
         baselines = [active_entry, copies[_ENTRY]]
         try:
@@ -594,9 +705,10 @@ def prepare(config: Path) -> Plan:
             now = checked[key] = checked.get(key) or _route(project.config, role)
         roles[role] = dict(before=" > ".join(old[0]) or "none", after=" > ".join(new[0]) or "none",
                            settings=_settings(old[1], new[1]), now=now)
+    desk = any(copies.get(name) != files.get(name) for name in _DESK)
     plan = Plan(project, service, realm, files, copies, running, active_entry,
                 guidance._text(active["source_bundle_hash"]), folder, roles, changes,
-                restart, accounts_restart, settings_restart, activate)
+                desk, restart, accounts_restart, settings_restart, activate)
     _require(plan.current(), "The files changed during the check. Run it again.")
     return plan
 
@@ -615,8 +727,9 @@ def _activate(plan: Plan, root: Path, policy: str, entry: str) -> None:
 def _copy(plan: Plan, files: dict[Path, bytes]) -> None:
     for name, data in files.items():
         path = plan.service.folder / name
-        current = _regular(path)
+        current = _regular(path) if path.exists() else None
         if current != data:
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             _put(path, data, expected=current)
 
 
@@ -626,6 +739,11 @@ def _undo(plan: Plan, *, restarted: bool, locked: bool = False) -> str:
     New work follows the folder, so a failed edit must not stay there. Keep it
     aside for the person, and never replace a file that they changed again.
     """
+    for name, data in plan.files.items():
+        if name not in plan.copies:
+            path = plan.service.folder / name
+            if path.exists() and _regular(path) == data:
+                path.unlink()
     before = {**plan.copies, _FLEET: plan.active, _ENTRY: plan.entry}
     _copy(plan, before)
     if restarted:
@@ -637,23 +755,34 @@ def _undo(plan: Plan, *, restarted: bool, locked: bool = False) -> str:
         (aside / name).write_bytes(data)
         (aside / name).chmod(0o600)
     later = []
-    for name, data in before.items():
+    managed = set(before) | set(plan.files)
+    for name in sorted(managed, key=str):
+        old = before.get(name)
+        applied = plan.files.get(name)
         path = plan.project.config / name
         now = _regular(path) if path.exists() else None
-        if now in (None, plan.files[name]):
-            if now != data:
+        if old is None:
+            if now == applied:
                 try:
-                    _put(path, data, expected=now)
+                    path.unlink()
+                except FileNotFoundError:
+                    pass
+            elif now is not None:
+                later.append(str(name))
+        elif now is None or now == applied:
+            if now != old:
+                try:
+                    _put(path, old, expected=now)
                 except _PutChanged:
                     later.append(str(name))
-        elif now != data:
+        elif now != old:
             later.append(str(name))
     broken = False
     try:
         plan.project.current(force=True, _locked=locked)
         now = _read_local(plan.project.config, None)
         later += [str(name) for name in sorted(now.keys() | plan.folder.keys())
-                  if name not in before and now.get(name) != plan.folder.get(name)]
+                  if name not in managed and now.get(name) != plan.folder.get(name)]
     except Exception:  # Kontor is back, so a later mistake in the folder is only reported.
         broken = True
     text = ["The previous fleet is back in Kontor."]

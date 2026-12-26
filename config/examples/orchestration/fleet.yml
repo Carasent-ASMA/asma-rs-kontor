@@ -52,6 +52,12 @@ chains:
     # - [claude-example@xhigh]
     # - [codex-example@xhigh]
     # - [cursor-example@xhigh]
+  pr-reviewer:
+    - [muse-ember@max]
+    - [deepseek-flash@max]
+  pr-advisor:
+    - [deepseek-flash@max]
+    - [muse-ember@max]
 
 # Bindings name chains. Replace the team, committee, advisor and leadership
 # ids with the ids the project publishes; leadership keys name a pinned Core
@@ -65,6 +71,10 @@ bindings:
   committee/01991c00-0000-7000-8000-000000000001/reviewer-b: build
   committee/01991c00-0000-7000-8000-000000000001/judge: review
   advisor/01a02d00-0000-7000-8000-00000000ad01: review
+  team/pr-review-desk/reviewer: pr-reviewer
+  advisor/security: pr-advisor
+  advisor/database: pr-advisor
+  advisor/contracts: pr-advisor
   leadership/0000000000000000000000000000000000000000000000000000000000000000/lsa: review
   leadership/0000000000000000000000000000000000000000000000000000000000000000/tpm: build
 

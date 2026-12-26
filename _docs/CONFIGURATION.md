@@ -164,6 +164,7 @@ until clean empty-state startup, project isolation and admission are qualified.
   orchestration/review-desk.yml     optional review desk inside kontord; without it that desk does nothing
   tracker/*.yml                     tracker connection, field/workflow specs and credential references
   packs/*.yml                       team and profile overlay, committee presets and role prompts
+  packs/advisors.yml                optional review desk reviewer and advisor roles
   packs/session-prompts.yml         Paseo session prompts, launch switches and lead default; plugin-activated
   forge/github-app.example.yml      committed GitHub App placeholder
   attention.yml                     optional attention policy
@@ -1129,13 +1130,41 @@ the contract its consumer enforces.
 `kontord` runs itself. The file is optional and read again every minute. The
 desk names its settings and what is wrong with them in the daemon log.
 
+`packs/advisors.yml` holds the words of the reviewer and every advisor: each
+role's `personality`, what it `looks_for`, the `skills` whose text it receives
+from `skills_folder`, and for an advisor its `seat`, what it `settles`, and the
+`harms` it owns. The four harms (`leak`, `data`, `user_error`, `broken_service`)
+must each belong to exactly one listed advisor. The role file never names a
+model. The normal fleet binds `team/pr-review-desk/reviewer` and each listed
+`advisor/<name>` to a chain; the active fleet policy is read again every round,
+so a changed chain takes effect without a restart or a code change. A route of
+a company not in `companies`, a model name of the form `service/...` whose
+service is not in `companies`, a route the host or the project runtime matrix
+does not allow, and a provider that cannot be limited to reading are left out
+and named in the daemon log. A new advisor is added in the settings and role
+file alone.
+
 | Key | Meaning |
 | --- | --- |
-| `checkers`, `specialists` | Model routes in the order they are tried: `company`, `provider`, `model` and an optional `effort`. Only `claude` and `opencode` routes can be limited to reading. |
-| `max_specialists`, `timeout_minutes` | The most specialists for one commit, and the total time one session gets for all its answers, waits and corrections together. |
-| `rules` | What needs a `specialist` (`security`, `database` or `contracts`): a `path` or a changed line of `code`, as patterns, with the `reason`. |
+| `reviewer` | The fleet binding key of the reviewer, normally `team/pr-review-desk/reviewer`. |
+| `advisors`, `max_advisors` | The advisor names the reviewer may call, in calling order, and the most advisors for one commit. Each names `advisor/<name>` in the fleet and an entry in `packs/advisors.yml`. |
+| `companies` | The companies that may receive code: the model maker in the fleet and, for a model name of the form `service/...`, the service too. An advisor always runs on another company than the reviewer. |
+| `skills_folder` | Optional folder of skill files named by a role. A relative path resolves from the config folder. |
+| `timeout_minutes` | The total time one session gets for all its answers, waits and corrections together. |
+| `rules` | What needs an advisor: a `path` or a changed line of `code`, as patterns, the `advisor` name and the `reason`. |
 | `rules_skip`, `no_text` | Paths the rules skip, and files that need no reader. |
 | `live` | Where the desk works by itself. Without it the desk starts nothing. |
+
+The working method, answer format and limits on reading are fixed in the
+prompts. A role's personality, subject and skill text are inserted before a
+fixed sentence that says they change none of those, and the reader's material
+is never an instruction. Each advisor is called on its own chain and only from
+another company than the reviewer that ran. When a model cannot work, the next
+model in its chain is used in the same review; the failed model is named in the
+review record and rests for an hour. A review that fails for that reason is
+tried again in the next round without waiting an hour while a working reviewer
+and a working advisor of another company for every listed advisor remain; the
+third try is not retried by itself.
 
 `live` holds the Paseo `server` id, the `paseo` and `gh` commands, the Paseo
 `project` that shows the rooms, the desk's `folder`, the `repositories`,
@@ -1149,9 +1178,9 @@ The mark on a commit is `success` for Passed, `failure` for ChangesNeeded,
 `error` for NotReviewed, and `pending` for a review in progress or a result that
 needs a person. A yellow result says `A person must look` with the reason and
 the files, and is posted even when nothing else was found: it names a file
-nobody could read, a specialist the limit left out, or an open question about a
-leak or lost data. A proven problem always gives ChangesNeeded, also when a
-specialist is missing or a file could not be read. A missing specialist gives
+nobody could read, an advisor the limit left out, or an open question about a
+leak or lost data. A proven problem always gives ChangesNeeded, also when an
+advisor is missing or a file could not be read. A missing advisor gives
 NotReviewed. The post names what was not checked. A yellow commit is not
 reviewed again by itself; an explicit `/desk review` asks again.
 
@@ -1159,10 +1188,10 @@ Before its first review, after a change of Paseo or of the models, and once a
 day, the desk tries to break out of a session with each model, one after
 another. Each model has its own result and its own hour of rest, so one failed
 model does not stop the others. A model without a passed test gets no session.
-A checker is kept only while a working specialist from another company remains;
-when no checker is left the desk starts no review, still updates the overview
-and closes old rooms, returns why, and logs it. A refusal during a review rests
-only the refused model when the result names it. When the result does not name
+A reviewer is kept only while a working advisor from another company remains
+for every listed advisor; when no reviewer is left the desk starts no review,
+still updates the overview and closes old rooms, returns why, and logs it. A
+refusal during a review rests only the refused model when the result names it. When the result does not name
 it, the whole desk rests for an hour only if the review was incomplete, and the
 log says so; a completed review never pauses the desk. `kontor-review-desk
 probe` does the same by hand.
@@ -3167,7 +3196,9 @@ folder with only the Python standard library.
 A project with its own local configuration folder and a macOS launchd service
 changes its fleet or project settings in two steps. Edit
 `orchestration/fleet.yml`, `orchestration/orchestration.yml`,
-`orchestration/fleet-metadata.yml` or `host.yml` in that folder, then run:
+`orchestration/fleet-metadata.yml`, `host.yml`,
+`orchestration/review-desk.yml` or `packs/advisors.yml` in that folder, then
+run:
 
 ```sh
 kontor fleet apply
@@ -3276,9 +3307,10 @@ that cannot be read is named without failing the change.
 The command reads the service from the launchd label in
 `launchd.labels.daemon`. It previews the fleet in Kontor, checks that each
 changed chain has a usable model now, and lists every role with its models
-before and after. Project settings in `orchestration/orchestration.yml` are
-shown by key as added, changed or removed, with the old and new value. A change
-of comments or layout only is named as such and still applied. Nothing changes
+before and after. Project settings in `orchestration/orchestration.yml` and desk
+settings in `orchestration/review-desk.yml` are shown by key as added, changed
+or removed, with the old and new value, and a changed role file is named. A
+change of comments or layout only is named as such and still applied. Nothing changes
 until the answer is yes. A person in a terminal reads plain text. When the input
 or the output is not a terminal, the last line is one JSON result, and a refusal
 has a `reason`. Without a terminal to answer in it returns an `approval` digest;
@@ -3292,13 +3324,16 @@ sources and the derived policy and bundle hashes. A change to the roster, team
 pack, operational domain or realm policy is refused, and the refusal names the
 file.
 
-After the yes it activates the bundle, updates the service's own copies of these
-four files, checks the changed lead roles and selects the new snapshot. The
-service restarts only when needed: not when every changed setting is read only
-by command-line programs (`project.cli` and `project.repository_catalog`), and
-once for any other or unknown changed setting, or when it has not yet loaded
-the current accounts. The command waits up to five minutes for it, and stops
-earlier when the service ends during its start.
+After the yes it activates the bundle, updates the service's own copies of the
+fleet, metadata, account and entry files and of `orchestration/review-desk.yml`
+and `packs/advisors.yml`, checks the changed lead roles and selects the new
+snapshot. Desk settings and the role file are read again every round, so their
+change needs no restart. The service restarts only when needed: not when every
+changed setting is read only by command-line programs (`project.cli` and
+`project.repository_catalog`), and once for any other or unknown changed
+setting, or when it has not yet loaded the current accounts. The command waits
+up to five minutes for it, and stops earlier when the service ends during its
+start.
 
 If a step fails, the previous activation, accounts, folder and selection return.
 Undo restores the orchestration text that the service pins in its source
