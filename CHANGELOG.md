@@ -9,6 +9,22 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Upgrade notes
 
+- The `project.cli` block accepts an optional `env_file`, for example
+  `project.cli.env_file: tools/cli/.env`, naming one relative path with normal
+  components only under the project root found by walking up from the selected
+  config folder to the folder holding `project.repository_catalog`. Local
+  `kontor` command groups, local operations and `kontor-NAME` helper dispatch
+  load its `KEY=VALUE` login variables before the multi-threaded runtime
+  starts; blank lines and `#` comments are skipped, optional leading `export `
+  is accepted, value whitespace is trimmed and one matching pair of surrounding
+  single or double quotes is stripped. Existing process environment variables
+  always win and no value is ever printed. Malformed lines, invalid keys,
+  duplicate keys, an escaping path, and a missing, non-regular, unreadable,
+  non-UTF-8 or oversized (over 1 MiB) file print one value-free line naming
+  `project.cli.env_file` and exit 2 without running the command. `help`,
+  completion, `shell-init`, `project-init` and commands needing no selected
+  config folder skip it; a project without the setting behaves as before. An
+  older daemon ignores the setting and an older `kontor` does not read it.
 - The `project.cli` block accepts an optional `alias` for `kontor shell-init`.
   The alias must match `^[a-z][a-z0-9-]{0,31}$` and must not be `kontor`, and it
   exists only in interactive shells; scripts and non-interactive shells leave
@@ -17,6 +33,13 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   word is left unchanged with a warning. An older daemon ignores the setting,
   and an older `kontor` has no `shell-init`; without the setting or a selected
   folder, completion is still emitted without an alias.
+- Agreed work goes to a Kontor team by default in the lead prompts, the
+  workflow guide and the seat cards; the lead works personally only for the
+  named exceptions and sends corrections with `fleet dispatch` and a new goal
+  ID. Lead dispatch and guidance-result receipts carry the correction hint.
+  Existing sessions keep their prompt until a supported successor; rerun
+  `install.mjs`, `project-governed` and the bundle publish path for the new
+  default (ASMA-9804).
 - **Install and upgrade the Paseo plugin with `apps/paseo-plugin/scripts/install.mjs
   --config-dir "$CONFIG" --paseo-project <id>`.** It plans and validates first,
   installs through `paseo plugin install`, then seeds, activates and binds the
@@ -31,7 +54,9 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Every LSA role card (desk chat, ad hoc, ticket, epic and the governed LSA)
   now treats the operator's own explicit request in that session as sufficient
   task authority to implement, merge, release and install it, with no
-  delivery-seat handoff or PR review desk. The TPM cards, the project chat and
+  delivery-seat handoff or PR review desk (ASMA-9804 later makes a Kontor team
+  the default and keeps personal delivery for its named exceptions). The TPM
+  cards, the project chat and
   the governed TPM prompt are byte-identical. A session pinned to the ASMA-9561
   default is recognised only with the exact template that default issued for
   its kind, and takeover reissues it as the current default. Existing sessions
@@ -97,6 +122,18 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The Kontor Paseo plugin's **More → Settings → Hide chat tabs** device setting
   hides Paseo's workspace tab row while a chat is open and the Kontor sidebar
   view is shown; the row stays for a file or terminal (ASMA-9792).
+- **More → Fleet** shows each team and role with ordered model steps, free
+  fallbacks and each vendor's room, and lets a person edit steps or replace one
+  model in every role without hand-editing YAML. Wide screens show full model
+  names and aligned steps; phones show compact chips. Review groups roles that
+  get the same change once with all their names before **Apply**, which uses
+  an exact approval digest, enrollment and selection locks. A check writes
+  nothing. The YAML rewrite touches only changed chains, bindings and name
+  comments, preserves comments, alternatives, effort-less models and shared
+  anchors, refuses any strict-parse mismatch, keeps a hand edit saved during
+  a replacement, and restores the previous fleet on failure or `SIGTERM`.
+  Replacement keeps a model already present once at its first place, leaves
+  no empty step and changes shared chains once (ASMA-9809).
 - `kontor workspace list|open|doctor` and `kontor prompt` replace the present
   project commands, with values read from the selected config folder:
   `project.workspaces` (default `workspaces`) and optional `project.work_prompt`
@@ -136,6 +173,7 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   tracker key keep the key and use the Jira issue type when it is available,
   the token environment variable has no built-in project default, and the
   heuristic uses the repository folder name as it is.
+- An optional PR keeper started by `kontord` from `orchestration/pr-keeper.yml` wakes the lead chat for new comments on the logged-in account's open pull requests, follows answers on GitHub, reminds once and asks the owner when needed (ASMA-9806).
 - If files or the index change while `kontor git commit --auto`, `kontor acp` or
   `kontor acpupr` is generating a message, the commit stops before staging or
   committing with exit code 1 and says nothing was committed.
@@ -446,6 +484,44 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Every lead chat always has one goal, the final result the person wants, and
+  its title names that goal. The goal comes from the ticket or epic's Goal
+  section; a ticket has its own goal and key also without an epic, and a lead
+  that owns only one part of an epic takes the result of that part. A ticket
+  with no goal gets a proposed sentence and a question; an unclear goal after
+  the first exchange is asked for. A new task, step, check or blocker is not a
+  new goal; when the person changes the goal, the lead says the new goal in
+  one sentence and proposes the same change for the ticket when it owns it.
+  The title is set as soon as the goal is clear and changes only when the
+  person changes the goal, with the Jira key kept; the rename tool and the
+  shared naming guide say the same. Side topics may be discussed in the lead
+  chat, but nothing outside its goal is built there except tiny work; small
+  side work goes to a builder and QA on the tickets desk with `--side-work`,
+  and a side discussion that goes deeper or turns into a plan is offered with
+  `offer_new_lsa` (ASMA-9837, with the separate-work card in ASMA-9795).
+- The separate-work card appears after every completed lead turn, including a
+  turn started by an agent notice and a turn with more than 200 rows after its
+  user message; `now: true` from an agent-started turn opens at once while the
+  brake still stops the fourth automatic open in 24 hours. A lead title that
+  differs from `title.auto` only in the Jira key is not an operator rename, so
+  the lead still changes its goal title (ASMA-9795, ASMA-9837).
+- **Bring back here** sends the new lead's last answer as an Automatic Kontor
+  notice that names the new chat and says it is information, not a new goal,
+  task or approval, keeping the source chat's goal, name and Jira key; it does
+  not count as a person's message for the automatic-open brake. It writes a
+  minimal temporary pending flag (no answer text) before sending; an uncertain
+  send or restart checks the source canonical timeline for the fixed message id
+  on retry, never resends, keeps both chats and retry actions with an
+  uncertainty message until visible, then reconciles and archives without
+  resending. Incomplete lead or source timeline reads (error, gap, reset, stale
+  cursor, newer entries) are rejected for retry instead of bringing back an old
+  answer. The pending flag is removed on confirmation; recovery stays on this
+  version or newer while delivery is uncertain (ASMA-9795).
+- The pull request review desk takes its reviewer and advisors from the active
+  fleet and `packs/advisors.yml`; `orchestration/review-desk.yml` names roles,
+  companies and limits, falls through chains automatically, retries at once
+  while a working pair remains, and `kontor fleet apply` shows and copies the
+  desk settings and role file (ASMA-9822).
 - The pull request review desk shows "A person must look" as pending when a file
   nobody can read, a specialist left out or an open question about a leak or
   lost data remains. It tests each model's limits alone with its own hour of
@@ -477,6 +553,10 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- The Fleet page review now shows every other file change that Apply activates,
+  under **Also goes live** above the role changes, and says when accounts or
+  project settings make the Kontor service restart. The footer and applied
+  message name other settings too, and an unclear answer is refused (ASMA-9809).
 - Paseo's list of sidebar views (Settings → Sidebar) shows **Kontor** once.
   A view saved with an older Kontor still opens Kontor (ASMA-9816).
 - The fleet commands accept an unchanged saved settings snapshot as

@@ -74,6 +74,28 @@ Kontor YAML; a harness-owned file is a generated projection instead.
   `git-task-integrate` keep their own explicit selection rules, and a saved
   snapshot as settings folder lies outside every workspace and keeps its
   existing behavior.
+- Local `kontor` command groups, local operations and `kontor-NAME` helper
+  dispatch load the optional `project.cli.env_file` login environment file
+  before the multi-threaded runtime starts, so local commands inherit those
+  variables without exporting them. A generic setting is
+  `project.cli.env_file: tools/cli/.env`. The value is one relative path with
+  normal components only (no absolute path, `.`, `..`, backslash or control
+  characters), resolved against the project root found by walking up from the
+  selected config folder to the folder containing
+  `project.repository_catalog`; canonical containment in that root is
+  required. A missing, non-regular, unreadable, non-UTF-8, escaping or
+  oversized (at most 1 MiB) file is refused with one value-free line naming the
+  setting and path/line/key and exit 2 without running the command. Blank lines
+  and `#` comments are skipped; lines are `KEY=VALUE` with an optional leading
+  `export `, value whitespace trimmed, one matching pair of surrounding single
+  or double quotes stripped, and key shape `[A-Za-z_][A-Za-z0-9_]*`; malformed
+  lines, bad keys and duplicate keys are refused with line number and key only,
+  never a value. Existing process environment variables always win, so
+  explicit values are never overwritten. `kontor help`, `shell-init`,
+  `project-init` and `KONTOR_COMPLETE` completion never load the file even when
+  the setting is broken. Helper dispatch skips loading silently when no config
+  folder can be selected; a local command lets its own selection error stand.
+  A project without the setting behaves exactly as before.
 - Resolve a relative input once, against the working directory of the setup
   invocation, then persist the absolute selection for later commands and service
   launches. Record and show the resolved absolute path.
@@ -161,9 +183,11 @@ until clean empty-state startup, project isolation and admission are qualified.
   orchestration/*.yml               workstreams and other project policy
   orchestration/tpm-supervision.yml  autonomous TPM cadence profile
   orchestration/pr-desk.yml         PR desk policy: start budget, active-PR policy, silence windows, round limits
+  orchestration/pr-keeper.yml       optional PR keeper inside kontord; without it that keeper does nothing
   orchestration/review-desk.yml     optional review desk inside kontord; without it that desk does nothing
   tracker/*.yml                     tracker connection, field/workflow specs and credential references
   packs/*.yml                       team and profile overlay, committee presets and role prompts
+  packs/advisors.yml                optional review desk reviewer and advisor roles
   packs/session-prompts.yml         Paseo session prompts, launch switches and lead default; plugin-activated
   forge/github-app.example.yml      committed GitHub App placeholder
   attention.yml                     optional attention policy
@@ -187,7 +211,7 @@ its own base and validation:
 | Config-file reference | `fleet`, `core_team`, `project.team_pack`, `project.fleet`, `project.supervision`, `project.tracker.spec`, `project.pr_desk.settings`, `project.commit_message.prompt_file`, `project.work_prompt.prompt_file` | the selected config folder root | Relative only, contained in the folder, must exist. `..` escapes and absolute paths are refused. |
 | Project resource path | `project.documentation_roots`, `project.gap_ledger`, `project.glossary`, `project.decision_authorities.decision_records_root` | a declared `project.resource_roots` entry | The first segment is a root key; the root maps to a repository in `project.forge.repositories`, and the rest resolves inside that checkout. Absolute paths and `..` segments are refused. Never resolved from, or checked for containment inside, the config folder. |
 | Desk history path | `project.pr_desk.history_root` | `host.paths.data_root` | Relative only and contained; absolute paths and `..` segments are refused. The learning log is `<resolved root>/learning.log`, resolved by `PR_DESK_DIR`, then `host.paths.pr_desk`, then `<data_root>/<history_root>`. |
-| Workspace root path | `project.repository_catalog`, `project.repository_scopes`, `project.workspaces` | the workspace root | Relative only with normal segments; empty, `.`, `..`, backslash and control characters are refused. `repository_catalog` is required by commands that need it and refuses its absence by key name; `repository_scopes` is optional, and without it aliases and domains do not resolve; `workspaces` is optional and defaults to `workspaces`. Never resolved from, or checked for containment inside, the config folder. |
+| Workspace root path | `project.repository_catalog`, `project.repository_scopes`, `project.workspaces`, `project.cli.env_file` | the workspace root | Relative only with normal segments; empty, `.`, `..`, backslash and control characters are refused. `repository_catalog` is required by commands that need it and refuses its absence by key name; `repository_scopes` is optional, and without it aliases and domains do not resolve; `workspaces` is optional and defaults to `workspaces`; `project.cli.env_file` is optional, resolves against the project root found by walking up from the selected config folder to the folder containing `project.repository_catalog`, stays canonically inside that root, and must exist as a regular UTF-8 file of at most 1 MiB. Never resolved from, or checked for containment inside, the config folder. |
 | Host path | `host.paths.*`, `host.binaries.*`, `host.project_cli.*` | this machine's filesystem | Absolute or `PATH`-resolved host state. Not a config reference. |
 | Convention | `project.worktree_layout`, `project.consultation_layout` | the project's placement patterns | Task pattern uses `<key-slug>`/`<module>`; consultation pattern uses `<key-slug>`/`<node>` under the same managed root. |
 | Credential reference | `credential`, `project.tracker.credential_alias` | the deployment's secret store | A non-secret reference such as `keychain:<service>/<account>`; never a value. |
@@ -676,7 +700,7 @@ and ASMA's concrete values are the test case in
 | `branch` | mapping | `types`, `pattern`, `commit_pattern`; the grammar, not a copy of one branch. Optional `display_order` is a permutation of `types`, the order a project CLI lists them in. kontord checks it at startup and in the bundle reader, then ignores it: `types` keeps its authored order and stays the grammar. kontord refuses any other key, and a daemon older than ASMA-9561 refuses `display_order` too. |
 | `forge` | mapping | `kind`, `organization`, `repositories`, `base_branch`. |
 | `runtime` | mapping | `matrix` of `{name, harness, provider}` launch combinations. |
-| `cli` | mapping | `command` and `verbs` for text and checks that must not hard-code one tool; `host.project_cli.<command>` binds the executable. Optional `operations` delegates `git-task-integrate` to `kontor`; it may also name `git-status` to hand `git status` to `kontor git status`, `git-checkout` to hand `git checkout` to `kontor git checkout`, `git-branch` to hand branch creation to `kontor git branch create` (or `kontor git checkout -b`), `git-commit` to hand a single-repository commit and optional push to `kontor git commit`, `acp` to hand AI auto-commit and commit-plus-push pull-request shortcuts to the project's program, which starts `kontor git commit` with the same meaning and also needs `git-commit` handed over to `kontor git commit`, `git-merge-pr` to hand an attested squash merge to `kontor git merge-pr`, `jira-search` to hand issue search to `kontor jira search`, `jira-transition` to hand an issue status change to `kontor jira transition`, `jira-create` to hand issue creation to `kontor jira create`, `jira-describe` to hand description replacement to `kontor jira describe`, `jira-assign` to hand assignee changes to `kontor jira assign`, `confluence` to hand Confluence publish, pull, sync and spaces to `kontor confluence`, `workspace` to hand list, open and doctor to `kontor workspace`, `prompt` to hand Jira work-start prompt generation to `kontor prompt`, `worktree` to hand child worktree creation, listing and removal to `kontor worktree`, `sync` to hand all six workspace maintenance commands (`sync`, `git init`, `git pull`, `git prune-branches`, `git verify-pointers`/`verify-pointer` and `git sync-check`) to `kontor` with this one setting, `fleet` to hand `show`, `resolve`, `dispatch`, `result`, `recover` and `authorize-recovery` to `kontor fleet`, or `plan` to hand `validate`, `sync`, `render` and `export` to `kontor plan`. Optional `alias` names one shell alias for `kontor`: it must match `^[a-z][a-z0-9-]{0,31}$` and must not be `kontor`; without it `kontor shell-init` emits no alias. The alias exists only in interactive shells; scripts and non-interactive shells leave any program of that name alone, and the alias runs `kontor` from `PATH`. A name already defined as a function, alias, shell builtin, global alias or reserved word is left unchanged with a warning. `shell-init` reads only `alias` and ignores other `cli` keys; an older daemon ignores the setting, and an older `kontor` has no `shell-init`. The Confluence commands read `services.confluence_base_url` and `services.confluence_space` from `orchestration/tooling.yml`; a non-empty `CONFLUENCE_BASE_URL` overrides the URL, and the login comes from `CONFLUENCE_API_EMAIL`/`CONFLUENCE_API_TOKEN`, else `JIRA_EMAIL`/`JIRA_API_TOKEN`. Pictures may sit anywhere in the Markdown file's Git checkout (`../assets/up.png` is allowed); outside the checkout they are refused, and without a checkout the Markdown folder is the limit. A title with `/` is pulled by its page number. `sync` exits 1 after a conflict once its remaining actions are done, with both texts kept in the local file. See [Shell completion and alias](SETUP-A-PROJECT.md#shell-completion-and-alias). |
+| `cli` | mapping | `command` and `verbs` for text and checks that must not hard-code one tool; `host.project_cli.<command>` binds the executable. Optional `operations` delegates `git-task-integrate` to `kontor`; it may also name `git-status` to hand `git status` to `kontor git status`, `git-checkout` to hand `git checkout` to `kontor git checkout`, `git-branch` to hand branch creation to `kontor git branch create` (or `kontor git checkout -b`), `git-commit` to hand a single-repository commit and optional push to `kontor git commit`, `acp` to hand AI auto-commit and commit-plus-push pull-request shortcuts to the project's program, which starts `kontor git commit` with the same meaning and also needs `git-commit` handed over to `kontor git commit`, `git-merge-pr` to hand an attested squash merge to `kontor git merge-pr`, `jira-search` to hand issue search to `kontor jira search`, `jira-transition` to hand an issue status change to `kontor jira transition`, `jira-create` to hand issue creation to `kontor jira create`, `jira-describe` to hand description replacement to `kontor jira describe`, `jira-assign` to hand assignee changes to `kontor jira assign`, `confluence` to hand Confluence publish, pull, sync and spaces to `kontor confluence`, `workspace` to hand list, open and doctor to `kontor workspace`, `prompt` to hand Jira work-start prompt generation to `kontor prompt`, `worktree` to hand child worktree creation, listing and removal to `kontor worktree`, `sync` to hand all six workspace maintenance commands (`sync`, `git init`, `git pull`, `git prune-branches`, `git verify-pointers`/`verify-pointer` and `git sync-check`) to `kontor` with this one setting, `fleet` to hand `show`, `resolve`, `dispatch`, `result`, `recover` and `authorize-recovery` to `kontor fleet`, or `plan` to hand `validate`, `sync`, `render` and `export` to `kontor plan`. Optional `alias` names one shell alias for `kontor`: it must match `^[a-z][a-z0-9-]{0,31}$` and must not be `kontor`; without it `kontor shell-init` emits no alias. The alias exists only in interactive shells; scripts and non-interactive shells leave any program of that name alone, and the alias runs `kontor` from `PATH`. A name already defined as a function, alias, shell builtin, global alias or reserved word is left unchanged with a warning. `shell-init` reads only `alias` and ignores other `cli` keys; an older daemon ignores the setting, and an older `kontor` has no `shell-init`. Optional `env_file` names one project-root-relative login environment file, for example `project.cli.env_file: tools/cli/.env`: value rules are `[A-Za-z_][A-Za-z0-9_]*=VALUE` lines with blank lines and `#` comments skipped, optional leading `export `, surrounding value whitespace trimmed and one matching pair of surrounding single or double quotes stripped; a malformed line, bad key or duplicate key is refused with line number and key only, never a value. The path has normal components only (no absolute path, `.`, `..`, backslash or control characters), resolves against the project root found by walking up from the selected config folder to the folder holding `project.repository_catalog`, must stay canonically inside that root, and must be a regular UTF-8 file of at most 1 MiB; missing, non-regular, unreadable, escaping, non-UTF-8 or oversized files fail with one value-free line naming `project.cli.env_file` and exit 2 before the command runs. Local `kontor` command groups, local operations and `kontor-NAME` helper dispatch load it before the multi-threaded runtime starts and inherit it to children; an existing process environment variable always wins, so explicit exports are never overwritten. `help`, completion, `shell-init`, `project-init` and commands that need no selected config folder skip it; helper dispatch skips silently without a selected folder, while a local command gives its own selection error. A project without the setting behaves as before; an older daemon ignores it and an older `kontor` does not read it. The Confluence commands read `services.confluence_base_url` and `services.confluence_space` from `orchestration/tooling.yml`; a non-empty `CONFLUENCE_BASE_URL` overrides the URL, and the login comes from `CONFLUENCE_API_EMAIL`/`CONFLUENCE_API_TOKEN`, else `JIRA_EMAIL`/`JIRA_API_TOKEN`. Pictures may sit anywhere in the Markdown file's Git checkout (`../assets/up.png` is allowed); outside the checkout they are refused, and without a checkout the Markdown folder is the limit. A title with `/` is pulled by its page number. `sync` exits 1 after a conflict once its remaining actions are done, with both texts kept in the local file. See [Shell completion and alias](SETUP-A-PROJECT.md#shell-completion-and-alias). |
 | `team_pack` | path | Folder-relative YAML manifest selecting profile/team, operational-domain and committee candidates; see the selected-pack contract below. |
 | `fleet` | path | Folder-relative fleet policy; must agree with the bundle selector. |
 | `supervision` | path | Folder-relative `autonomous_tpm_v1` cadence profile. The separate watchdog policy is `paseo-supervision.yml` in the selected folder. |
@@ -1129,13 +1153,122 @@ the contract its consumer enforces.
 `kontord` runs itself. The file is optional and read again every minute. The
 desk names its settings and what is wrong with them in the daemon log.
 
+`packs/advisors.yml` holds the words of the reviewer and every advisor: each
+role's `personality`, what it `looks_for`, the `skills` whose text it receives
+from `skills_folder`, and for an advisor its `seat`, what it `settles`, and the
+`harms` it owns. The four harms (`leak`, `data`, `user_error`, `broken_service`)
+must each belong to exactly one listed advisor. The role file never names a
+model. The normal fleet binds `team/pr-review-desk/reviewer` and each listed
+`advisor/<name>` to a chain; the active fleet policy is read again every round,
+so a changed chain takes effect without a restart or a code change. A route of
+a company not in `companies`, a model name of the form `service/...` whose
+service is not in `companies`, a route the host or the project runtime matrix
+does not allow, and a provider that cannot be limited to reading are left out
+and named in the daemon log. A new advisor is added in the settings and role
+file alone.
+
 | Key | Meaning |
 | --- | --- |
-| `checkers`, `specialists` | Model routes in the order they are tried: `company`, `provider`, `model` and an optional `effort`. Only `claude` and `opencode` routes can be limited to reading. |
-| `max_specialists`, `timeout_minutes` | The most specialists for one commit, and the total time one session gets for all its answers, waits and corrections together. |
-| `rules` | What needs a `specialist` (`security`, `database` or `contracts`): a `path` or a changed line of `code`, as patterns, with the `reason`. |
+| `reviewer` | The fleet binding key of the reviewer, normally `team/pr-review-desk/reviewer`. |
+| `advisors`, `max_advisors` | The advisor names the reviewer may call, in calling order, and the most advisor sessions running at once for one commit. `0` starts no advisor. Every advisor a fixed rule or a grave question requires is queued and run in order as slots free; no required advisor is skipped because of this limit. Each names `advisor/<name>` in the fleet and an entry in `packs/advisors.yml`. |
+| `companies` | The companies that may receive code: the model maker in the fleet and, for a model name of the form `service/...`, the service too. An advisor always runs on another company than the reviewer. |
+| `skills_folder` | Optional folder of skill files named by a role. A relative path resolves from the config folder. |
+| `timeout_minutes` | The total time one session gets for all its answers, waits and corrections together. |
+| `rules` | What needs an advisor: a `path` or a changed line of `code`, as patterns, the `advisor` name and the `reason`. |
 | `rules_skip`, `no_text` | Paths the rules skip, and files that need no reader. |
 | `live` | Where the desk works by itself. Without it the desk starts nothing. |
+
+The working method, answer format and limits on reading are fixed in the
+prompts. A role's personality, subject and skill text are inserted before a
+fixed sentence that says they change none of those, and the reader's material
+is never an instruction. Each advisor is called on its own chain and only from
+another company than the reviewer that ran. When a model cannot work, the next
+model in its chain is used in the same review; the failed model is named in the
+review record and rests for an hour. A review that fails for that reason is
+tried again in the next round without waiting an hour while a working reviewer
+and a working advisor of another company for every listed advisor remain; the
+third try is not retried by itself. The daily session allowance is shared by
+all pull requests the desk works on at once and covers the checker and every
+advisor session. Each actual session launch, including a fallback model, is
+recorded durably in `<folder>/spends/` immediately before it starts and counted
+once across restarts; cached answers are not charged again. Old
+`reviews.jsonl` lines remain readable, while new lines are marked as ledger
+lines so restarts do not count them twice. The allowance and folder are not
+reset while jobs are live; a lower configured allowance counts durable spends
+and legacy log entries freshly under the same lock as every launch before it
+lowers the shared live budget, so no launch can slip between the count and the
+cap, while an increase waits until idle and a folder change waits for active
+jobs to finish. A required advisor that cannot start within the remaining
+allowance stays outstanding and the review is not green.
+
+Each pull request has one authoritative attempt record under
+`<folder>/attempts/`. Only one desk works in a folder at a time, protected by a
+file lock held while its jobs run. Before any model availability probe or work,
+a reused lease must still match the exact configured folder: a folder change
+with active old work is refused until that work drains and releases the old
+lease, and the new folder is acquired once. The checker request and every
+advisor request are written before its session starts and settled when its
+answer arrives. A
+completed answer and its question scope are immutable and kept for the same
+inputs and review policy; a retry resumes only missing work, even after an older
+post or a change in model availability. A session whose outcome is unknown, a
+failed receipt save, or an uncertain create or stop sets a hold shared by every
+model chain of that pull request attempt; no further model launch, including
+another active chain's fallback, starts after the hold, while answered results
+are kept and other pull requests continue. The pull request gets a visible
+non-green hold instead. A matching partial attempt still finishes after a
+proven blocker was posted, keeping that blocker visible. An interrupted attempt
+with a proven blocker keeps the blocker visible. Confirmed finished records are
+copied to `<folder>/attempts/history/` without unlinking the current record,
+then atomically replaced only when the current file still matches the old record;
+an unfamiliar or changed file is preserved and held, and a crash in the
+replacement sequence re-evaluates the old scope before continuing. Explicit
+`/desk review` orders survive a running attempt and start a separate attempt.
+
+Unfamiliar or wrong-pull-request attempt records, unfinished records whose
+inputs changed without a newer order, and old draft desk evidence (with `key` =
+`owner__name-<number>`: `records/record-<key>.json`,
+`owners/owner-<key>.json`, `orders/orders-<key>.json`,
+`results/pending-<key>-*.json`, `review-guards/pending-<key>-*.json` and
+`publication/publish-<key>-*.json` for the pull request key) are preserved in
+place and hold only that pull request; normal legacy `results/` files are not a
+blanket hold. A file named `STOP` stops every new session launch, including a
+fallback or queued advisor, while in-flight answers finish.
+
+Before a post or final status has an effect, its full input identity, exact
+status state and text, and the result coverage needed for completion accounting
+are written to the attempt record with a durable publication token. A review
+post carries that token, is sent at most once, and is confirmed by polling for
+the exact token before marking; even after a positive send response the desk
+requires that exact token on the frozen inputs before dispatching the final
+status. A missing receipt leaves the status unresolved, counts no completion,
+does not post again and shows a local hold reason in the overview. The shallow
+all-pull-request scan reads only the newest ten posts; for an outstanding
+publication that lacks its token there, the desk checks that pull request more
+deeply before deciding the post is absent. A post buried beneath newer reviews
+still settles its publication exactly once. The review post body is trimmed by
+Unicode character count before stamping so the complete receipt and final desk
+marker stay within GitHub's limit. The final status carries the same token in
+its target URL, is dispatched at most once per token, and is read back for the
+intended head, token, state and text before recovery retires it. A verified
+acceptance is finalized without a second status write and records its completion
+accounting once; an unconfirmed effect or transient lookup error preserves
+uncertainty and does not resend. A pending publication takes priority over a
+newer `/desk review` order and over changed pull request inputs or review
+policy: recovery never consumes the newer order, and changed inputs keep the
+publication, evidence and order intact with a visible local hold instead of
+marking a stale result, posting repeated hold comments or taking the working
+slot from other pull requests. Recovery that cannot progress from the current
+read is skipped without a worker and reported in the overview. A clearly
+refused status stores a durable retry deadline one hour ahead; that stored
+deadline is the sole clock, checked before admission across restarts, scope
+changes and newer orders, while uncertainty readback remains unresolved without
+a blind retry, re-post or lost answers. When a due retry is dispatched it is
+recorded before the attempt, and another clear refusal stores a fresh hour.
+Before posting or marking, the desk checks again that the frozen base, head,
+title and description still match the pull request, and a changed pull request
+is reviewed again instead of receiving a
+stale result.
 
 `live` holds the Paseo `server` id, the `paseo` and `gh` commands, the Paseo
 `project` that shows the rooms, the desk's `folder`, the `repositories`,
@@ -1143,15 +1276,25 @@ desk names its settings and what is wrong with them in the daemon log.
 desk, or an empty text when there is none. The desk does nothing while that job
 is loaded. A file named `STOP` in `folder` stops new reviews. The overview in
 Paseo reads `<data home>/kontor/review-desk`, so use that as `folder`. After
-going back to an older desk, remove `state.json` there.
+going back to an older desk, remove `state.json` there. Each held publication
+is shown solely in the overview `failed` map, even when the commit still has a
+stale success mark or a newer order, and is absent from `active` and `queue`;
+`seen` and the top-level `held` entry retain the reason. An unconfirmed
+publication uses the error text `Not reviewed: Waiting for confirmation`, and a
+definitively refused status waiting for its hour uses short retry wording such
+as `Not reviewed: Status refused. Retrying in an hour.`. The read-only
+visibility does not depend on permission to start work and remains while the
+desk is paused or no checker qualifies. This display is local only: the
+underlying review stays pending without a forged failure, completion or changed
+retry counter.
 
 The mark on a commit is `success` for Passed, `failure` for ChangesNeeded,
 `error` for NotReviewed, and `pending` for a review in progress or a result that
 needs a person. A yellow result says `A person must look` with the reason and
 the files, and is posted even when nothing else was found: it names a file
-nobody could read, a specialist the limit left out, or an open question about a
-leak or lost data. A proven problem always gives ChangesNeeded, also when a
-specialist is missing or a file could not be read. A missing specialist gives
+nobody could read, an advisor the limit left out, or an open question about a
+leak or lost data. A proven problem always gives ChangesNeeded, also when an
+advisor is missing or a file could not be read. A missing advisor gives
 NotReviewed. The post names what was not checked. A yellow commit is not
 reviewed again by itself; an explicit `/desk review` asks again.
 
@@ -1159,10 +1302,10 @@ Before its first review, after a change of Paseo or of the models, and once a
 day, the desk tries to break out of a session with each model, one after
 another. Each model has its own result and its own hour of rest, so one failed
 model does not stop the others. A model without a passed test gets no session.
-A checker is kept only while a working specialist from another company remains;
-when no checker is left the desk starts no review, still updates the overview
-and closes old rooms, returns why, and logs it. A refusal during a review rests
-only the refused model when the result names it. When the result does not name
+A reviewer is kept only while a working advisor from another company remains
+for every listed advisor; when no reviewer is left the desk starts no review,
+still updates the overview and closes old rooms, returns why, and logs it. A
+refusal during a review rests only the refused model when the result names it. When the result does not name
 it, the whole desk rests for an hour only if the review was incomplete, and the
 log says so; a completed review never pauses the desk. `kontor-review-desk
 probe` does the same by hand.
@@ -1174,6 +1317,315 @@ a second one; the same room listed on two pages counts once. A clear refusal
 fails at once; several rooms for the folder or a room belonging to another
 project fail with the reason. A normal answer is checked for its project; the
 folder text Paseo returns is not compared.
+
+### The PR keeper inside kontord
+
+`orchestration/pr-keeper.yml` selects the optional PR keeper that `kontord` runs
+next to the review desk. The file is optional and read again every three
+minutes; it asks GitHub for the open pull requests every three minutes.
+Without it, or with a `STOP` file in its `folder`, the keeper does nothing.
+
+| Key | Meaning |
+| --- | --- |
+| `server`, `paseo`, `gh`, `folder`, `repositories` | The Paseo server id, the `paseo` and `gh` commands, the keeper's folder, and the repositories as `owner/name`. A change to the `paseo` command rebuilds that connection on the next round. |
+| `ticket` | Required uppercase project key letters, for example `KEY`. The first `KEY-<number>` as a whole word in the branch, otherwise in the title, is the ticket key. |
+| `send` | `false` writes only what it would do to the log; no message is sent and no chat is started. The trial has no two-pull-request limit and shows every hand-over it would make, including one that would start a new chat, once with `would_start`, `handover` and `would_send`. A hand-over that would start a chat stores that start event with its pending handover and message id, so a pending trial record left by an interrupted round completes each missing event once by that id without calling the live sender and is then cleared. An unreadable trial log is an error that keeps the pending record; a torn last line gets a newline before the next record. |
+| `only` | Optional trial list of `owner/name#number`; only those pull requests are watched, with the comments they already have whatever their age. |
+| `start` | Optional `project`, `cwd`, `provider`, `model` and `effort` for a new lead chat when no lead is found. Without it the owner is asked instead. |
+| `desk` | Optional name of a separate desk account; today the desk shares the logged-in account. |
+
+One keeper works in a `folder` at a time. Each round takes an exclusive lock on
+`keeper.lock` (and refuses an overlapping keeper in the same process); a second
+keeper whose lock cannot be taken records that the folder is locked and changes
+nothing. `STOP` is checked before every external effect: each GitHub request,
+each Paseo request, each user-message send and each chat start. A request
+already in flight finishes or reaches its own timeout (60 seconds for a GitHub
+call) before the next check, so a `STOP` stops new effects within the ticket's
+three-minute bound. An unknown send result stays pending.
+
+The keeper keeps `keeper.json` and `keeper.jsonl` in its `folder`: decisions,
+handed-over comments (`active`), undelivered handovers (`undelivered`), work-slot
+admission, chat and message ids, reminders, owner requests, creation intent,
+and persisted times for unresolved start, pending-message and chat-lookup
+uncertainty plus a pending first-sight baseline marker.
+Each state update is staged and written atomically under a replacement name; it
+is published in memory only after the replacement save succeeds, so a transient
+failed save leaves that candidate unpublished. An owner question and its
+outstanding notice are saved together before the notice is delivered; the fifth
+refusal saves the escalation with the dropped pending message, and the fifth
+proven failed start saves its question, count reset, comment decisions and any
+outstanding notice together before logging the failure. Logging is separate: an
+earlier log line from a multi-step decision can remain after a later save fails,
+and a log write failure does not roll back an already saved state transition.
+
+The state holds one `started_at` for the whole keeper; a comment written before
+it is old. It is written after the local checks and the one-time trial transfer
+of `started_at`, before the first GitHub read, so failed or incomplete first
+reads and retries keep the same boundary. When both live files are absent and a
+trial left `state-trial.json`, only its `started_at` is carried over; nothing
+else is carried over. A lost or broken `keeper.json` starts with `started_at`
+now instead of handing over old comments again. State keys use GitHub's
+repository spelling; before any pull-request state is read, including an
+incomplete or malformed read, existing keys that differ only by repository
+letter case are rekeyed to the current spelling or merged into it. Collisions
+merge decisions, active and undelivered obligations, pending work, counters and
+creation intent instead of replacing one side with a blank destination, so
+history and a pending message survive a case-only settings reload. On first
+complete sight, comments that already have a person's answer or a resolved
+thread are marked `answered_before` and never handed over, while older comments
+of pull requests in `only` are still taken. If the first read of a pull request
+is malformed or over its list limit, the placeholder state remembers that the
+baseline is still owed; the first later complete read performs the
+`answered_before` marking and keeps any saved trouble or owner question.
+
+A desk post counts only when its last non-empty line begins with the shared
+hidden desk note, read by the same last-line parser used by the desk so an
+earlier quoted marker cannot decide the verdict; the note is left out of the
+text sent to the lead. The keeper counts desk posts handed over since the last
+comment of a person:
+`changes`, `look` and "not reviewed" (`none`) count alike, on a new commit or
+the same one. Two corrections are handed over; a third desk request asks the
+owner (`endless_talk`) before any third correction is dispatched, and a
+`passed` post for the newest commit ends that question. Only a person's
+comment, a pass that ends the question, or the `endless_talk` question resets
+the desk count; another owner question does not. A desk post already handed
+over is never handed over again, and a newer desk post supersedes an earlier
+one.
+
+A comment is a person only with a known, non-empty human login and the allowed
+association (`OWNER`, `MEMBER` or `COLLABORATOR`); a null actor, a missing
+login, a bot or an unexpected actor type with `MEMBER` is not a person. The
+configured desk account and the keeper's own desk-marked posts use the separate
+desk path. A handed comment counts as answered when the logged-in account wrote
+after the hand-over in its thread, the thread is resolved, or (for a comment
+without a thread) the account wrote a later comment without a thread, on every
+round; a comment that disappeared from GitHub counts as answered too. A newer
+commit alone is not an answer to delivered work. A new comment in an already
+resolved thread stays out as well: a resolved thread is the owner's written
+"done", and the thread is reopened if more is needed. For work not yet
+delivered, only a deletion, a resolved thread or an own reply in the same thread
+proves it is no longer wanted; an unrelated own threadless comment does not
+narrow a pending or undelivered batch. A reminder names whole links of
+unanswered comments and states how many were omitted with the pull-request
+link.
+
+Delivery and answers are kept apart: `active` holds comments a chat has
+acknowledged or received, while `undelivered` holds handovers with no message
+that can still own them (a refused handover, work recovered from a gone chat,
+a renderer omission). A saved pending message is frozen: its id, chat and text
+never change across comment edits, thread metadata updates, settings spelling
+reloads, case rekeys or restarts, and the keeper never rewrites it into a
+`message_changed` message. Thread ids stored with the state are bookkeeping and
+follow GitHub's current thread. A pending message saved before its first send
+attempt may be sent once after a restart with the same id and text. An explicit
+correlated `accepted: true` settles the request that received it; an already
+saved uncertain message is confirmed only by positive evidence in the exact
+chat: a timeline entry of type `user_message` with its client message id. The
+keeper checks for that id before structural coverage, even on a page with
+left-out rows, overlapping tool calls, a gap or a cursor that does not cover
+the entry, and still follows older pages through valid start cursors up to 64
+pages. The exact chat id, requested direction, epoch and response shape remain
+required for a valid page; projection labels are not trusted either way.
+Neither an idle chat, a stopped or held queue, nor absence from complete
+history proves a message unsent, and the keeper never automatically retries an
+uncertain attempted message: Paseo's queue has no readback and a withdrawn
+message leaves no tombstone, so a same-id replay could duplicate or resurrect
+it. Only an explicit refusal with positive pre-admission evidence authorizes
+retrying the frozen message with the same id: the answer must have an explicit
+`accepted: false` boolean, exact correlated request id, exact chat id, and a
+known pre-admission error such as the chat not found, request key conflict,
+empty message or full queue. A missing or wrong identity, a missing `accepted`,
+or an `accepted: false` after an error following admission (for example a
+failed flush) is uncertainty, not a known refusal. Five proven pre-admission
+refusals in a row ask `chat_refuses`; uncertain answers and post-admission
+errors do not count. A waiting handover is dropped only when all its comments
+are closed, answered, resolved, superseded, deleted or no longer applicable; a
+reminder is dropped when every comment it carried is answered; either drop
+settles its `send_unknown` question in the same state update. When an uncertain
+message has stayed unconfirmed for ten minutes, the keeper asks the owner once
+(`send_unknown`) covering only that message and its comments, keeps the
+message frozen, and frees the pull request's slot only when no uncovered
+active, undelivered or pending work remains. The pending message stays saved
+until a positive timeline id confirms it or all its comments close or resolve
+and it is dropped. While a pending message remains, the keeper does not create
+a second message for that pull request; new comments wait on GitHub and resume
+after it settles or is dropped, while unrelated pull requests can use the free
+slot. A late confirmation keeps `reminded_at`, so a delayed reminder is not
+sent again; the next rest asks `missing_answers` instead. A reminder carries
+whole comment links only, names how many comments were omitted with the
+pull-request link, and records only the ids whose links it actually carried. A
+newer commit or a newer desk pass never proves that delivered work received a
+GitHub answer.
+
+An owner question records the comment ids it covers, plus the pending message
+id for `send_unknown`. Coverage is independent of outstanding work: uncovered
+active work keeps its own slot, reminder and follow-up while a question about
+older work is open, and resuming or clearing a question removes only its
+covered active and undelivered ids. An `endless_talk` question covers only desk
+requests, so a person's unanswered comment survives its pass or resume; a
+`missing_answers` question about a gone chat's old work does not hide the
+replacement's current work or its follow-up. Each question ends on its own
+evidence (complete list, successful lookup, settled message, arriving answers,
+a person's comment, or a desk pass) without clearing uncovered obligations.
+
+When a pending message's chat is gone, the keeper reconciles that message on the
+timeline before transferring its work and never sends to the gone chat. An
+incomplete or ambiguous read keeps pending and chat intact, and the same
+ten-minute uncertainty wait asks the owner and frees the slot only when no
+uncovered claim remains while leaving both saved. A positive same-id timeline
+entry becomes active with the time of its send attempt, not the later time a
+timeline read discovered it, so an answer written between delivery and
+confirmation still counts. When the timeline does not show the message, the
+handover's comments move to `active` at the attempt time and the old pending
+message, chat and matching `send_unknown` question are settled together before
+any replacement lookup, start or owner question. The existing rules then pass
+still-wanted work to a replacement and ask `missing_answers` about delivered
+work that remains an answer obligation, rather than silently ending follow-up
+or requesting an obsolete correction. When there is only such delivered
+unanswered work and no handover, the lost chat still asks the owner once and
+keeps the question and active obligation across later rounds. When a
+replacement receives current work while obsolete delivered work still needs an
+answer, the owner is asked about the old obligation without sending the
+replacement the stop notice; the keeper follows the replacement's uncovered
+active work, including its reminders, until the answers arrive. When no slot is
+free, the owner is still asked about the obsolete delivered work, but that
+question does not hold back undelivered current work: as soon as a slot frees,
+the keeper hands the current work to a replacement without waiting for the old
+obligation's answer.
+
+When both slots are occupied and the previous lead is gone, the keeper can
+also ask an existing replacement to tell the owner about the unanswered
+earlier request. It verifies the lead and ticket again and sends only an
+informational notice. It never starts a chat for this notice, assigns work
+or tells the replacement to stop. Without a verified lead, the question
+remains in the saved state and log. The keeper saves the notice ID and
+destination on the question before sending. A lost reply remains unconfirmed.
+The keeper never repeats the notice or makes the waiting comments depend
+on its receipt. Observation mode sends no notices.
+
+The same two-pull-request admission rule governs every transition into work:
+initial handover, pending reconciliation and resends, replacement of a gone
+chat, start attempts, retries and reminders; read-only timeline and content
+reconciliation runs without a slot. Admission is saved per pull request. On
+each complete ready read the keeper first prunes conclusively closed, deleted
+or superseded `undelivered` ids using current eligibility, counts a claim only
+for uncovered active comments not yet answered, uncovered `undelivered` ids,
+and pending messages not covered by a matching question, and allocates at most
+two slots deterministically over ready pull requests in repository/number
+order: already-admitted work with a live claim is preserved first, then
+waiters. A pending message is covered by its `send_unknown` message id, or when
+all its subject ids are covered by the question. Waiters are not incumbent
+workers. A pull request that is not ready or a draft, has no uncovered active,
+pending or undelivered claim, or fails to resolve to a lead chat releases its
+slot, so stranded starts, lookups and truly paused uncertainties do not starve
+unrelated pull requests. A replacement with current work keeps its slot while
+an older question about obsolete work is open. A person's newer comment or the
+accepted condition resumes an owner-paused pull request only when a slot is
+free, and its waiting work remains saved until then.
+
+Lead lookup requires the exact requested chat id in the fetched answer.
+Only `LSA` and `TPM` qualify when a role is present. The keeper first checks
+the previous handover and then the newest builder's parent. Either can
+identify a lead that is itself a child. The fallback search by ticket and
+role considers only top-level chats because a read-only consultation can
+share both labels with the lead. If only child chats match, the keeper
+keeps the comments pending, releases the slot and checks again. After ten
+minutes it asks the owner once. It starts no replacement while the lead
+is uncertain. A confirmed lead resumes the handover.
+
+An unknown exact id is established as absent only through a complete
+archived-inclusive directory
+read: the documented `agent: null` reply with an error, followed by a directory
+read that follows every continuation cursor, within a bounded budget of 500
+pages of 100 chats each, and omits the id or finds it archived; that confirms
+the chat is unavailable. The same paging applies to parent and lead searches, so
+a missing parent of the newest SWE falls through to labelled leads. Starting a
+lead reads the project's workspace list the same way: it follows continuation
+cursors through every page up to 500 pages of 100, accepts a matching
+unarchived workspace on any page, and only needs the rest of the list when no
+match was found. A missing or repeated cursor, refused page, transport error or
+exhausting the bound leaves the list unproven; it is not counted as a failed
+start and after ten minutes asks `lookup_unknown` with workspace-list wording,
+ending that question when a complete list read answers. An active entry, a
+foreign id, an inconsistent reply carrying both an agent and an error, a
+missing or repeated cursor, a refused or over-budget directory read, or any
+transport or payload failure is trouble and leaves any pending message and chat
+alone; only confirmed disappearance or archival allows replacement. When the
+directory still cannot prove absence after ten minutes, the keeper asks the
+owner once (`lookup_unknown`) and frees the slot while pending, chat and active
+work stay saved; the next complete read ends that question and resumes the
+replacement lookup. A pull request gets at most one new lead chat ever. Before
+dispatch, the keeper persists a correlated creation intent with a stable
+`keeper-start` label for that pull request and the time its uncertainty began; a
+new chat is recovered by that label including an archived chat before the next
+dispatch, its confirmed id is recorded with the result, and an unresolved
+creation stays visible across restarts. An empty complete directory snapshot
+does not prove that an unresolved dispatched creation never happened: no second
+run is dispatched while it is outstanding, and a chat that appears later by its
+label becomes the one started chat. After ten minutes without a confirmed chat,
+the keeper asks the owner once (`start_unknown`), marks waiting comments
+`owner_asked`, frees the slot and keeps the creation intent; a later label match
+still recovers the chat and clears the question without another dispatch. A
+proven pre-dispatch failure (no matching workspace, a non-text folder or a
+command that cannot be built) is classified separately: no chat was dispatched,
+so it counts toward the five-retry rule instead of becoming an unresolved
+creation.
+
+A chat gets one reminder after ten quiet minutes with unanswered uncovered
+comments; then the owner is asked. The reminder covers only the ids whose links
+it carried; a refused reminder never turns an accepted handover into new work.
+Five proven pre-admission refusals or five proven failed starts in a row ask the
+owner and free the slot; the fifth refusal or failed start always writes the
+question again and moves its time, even if another question was open. A failed
+start is either a proven pre-dispatch failure or a dispatched `agent run` with
+an unclear result (no usable chat id, an error, a missed deadline or an unclear
+outcome); an incomplete workspace list does not count as a failed start and
+uses `lookup_unknown` instead. A dispatched unclear start counts once, is saved as an
+unresolved creation, and is not dispatched again until its correlated label
+finds the chat, so a late chat cannot become a second chat. The failed-start
+count is cleared only by successful handover delivery to a working lead or by
+the `start_failed` owner question; creation recovery, parent or newest-lead
+discovery, pre-dispatch classification, the `start_unknown` question and other
+owner questions do not clear it. A chat found as the parent of a new SWE or by a
+previous id does not prove a keeper start. Refusal counts are not reset by another owner question; an
+accepted delivery, the fifth-refusal escalation or a fresh handover resets the
+count for the outgoing message. Only genuine pre-admission refusals count;
+missing or misaddressed answers, transport failures and post-admission
+`accepted: false` answers stay frozen and escalate through `send_unknown`. A pull request whose list is incomplete (over
+its list limit: 50 entries, or 100 for reviews) has its owner question and
+waiting message kept per pull request; the diagnostic names that list's limit.
+An error while asking the owner there is noted for that pull request and does
+not end the round. A malformed pull-request answer is noted as trouble for that
+pull request and the round goes on for the others. Reviews are asked with the
+last 100 entries because GitHub counts each answer in a thread as a review; the
+other lists stay at 50.
+
+The rendered hand-over substitutes only the original prompt slots once, so a
+branch containing literal `{{comments}}` is not expanded a second time. The
+renderer returns the ids it represented alongside the text. It uses the full
+comment, a truncated quote with a link, or a compact link-only form; work that
+still does not fit is left waiting and is never saved as handed without its
+text. The whole message as it is sent, including every reminder and owner notice,
+counts against 40,000 characters: the prompt, comment headers, `> ` quote
+prefixes, a one-line note for a comment that gets no text, and any cut note.
+Invisible formatting characters are removed, including soft hyphens, direction
+controls, zero-width characters and variation selectors (`U+180B`–`U+180F`,
+`U+FE00`–`U+FE0F`, `U+E0100`–`U+E01EF`).
+
+Comment bodies are normalized first, then prepared for the lead with the
+logged-in account login scrubbed and with the repository's sensitive-text check
+applied, so removing an invisible selector cannot restore a login after
+scrubbing; a body that still carries credential-shaped material is replaced by
+a link-only note. The lead still receives ordinary comment text. Pending
+message text in
+`keeper.json` and the `would_send` line in `keeper-trial.jsonl` can therefore
+hold ordinary comment text (after login scrubbing and link-only treatment of
+sensitive bodies), so the keeper folder must have private permissions. Raw
+GitHub stderr and Paseo timeline error text are never stored: trouble, JSONL and
+warnings use bounded safe codes only. Every question to the owner is written to
+the state, the log and the server warning; a fixed message is sent only to a
+known, unarchived chat with no message already waiting. The keeper writes no
+code, approves nothing and merges nothing.
 
 ### The PR desk contract
 
@@ -3167,7 +3619,9 @@ folder with only the Python standard library.
 A project with its own local configuration folder and a macOS launchd service
 changes its fleet or project settings in two steps. Edit
 `orchestration/fleet.yml`, `orchestration/orchestration.yml`,
-`orchestration/fleet-metadata.yml` or `host.yml` in that folder, then run:
+`orchestration/fleet-metadata.yml`, `host.yml`,
+`orchestration/review-desk.yml` or `packs/advisors.yml` in that folder, then
+run:
 
 ```sh
 kontor fleet apply
@@ -3183,6 +3637,81 @@ The folder comes from `--config-dir`, then `KONTOR_CONFIG_DIR`, then the
 registered private folders by the one rule (deepest workspace match when
 several contain the current folder; otherwise it refuses and names the
 choices). With none registered, it names `kontor fleet bind`.
+
+### Reading and checking a fleet from the Fleet page
+
+The Fleet page shows each team and role with its ordered steps. On a wide screen
+a role row uses full model names and aligned step widths; on a phone it shows
+short chips under the role name. The outlined step is the one new work gets now,
+a step at its limit is struck through, free fallbacks show **Free**, and a
+vendor with no report is named under **Limit not reported**. Choosing a role
+opens its step editor: steps move up or down, change model, pick an effort, add
+a step or remove one. A role that shares its chain can change all its roles or
+only itself. A changed step keeps its effort when the new model has it, otherwise
+uses `xhigh`, `max`, `high` or the model's last effort, or a bare alias when the
+model has no effort levels.
+
+**Replace a model** lists each model used by the draft with its role count and
+replaces it in every role at once. It keeps a new model already present once at
+its first place, leaves no empty step, preserves order, changes a shared chain
+once for all its roles, and leaves unused chains and every other step alone.
+Choosing the same or an unknown model changes nothing. The review groups roles
+with the same change once with all their names and keeps roles with different
+changes, settings or first usable model apart.
+
+`kontor-fleet edit` prints one JSON policy view from the folder named by
+`--config-dir` or `KONTOR_CONFIG_DIR`, or the registered folder. A saved
+snapshot folder named there is refused and nothing is written. The view has
+`revision` (SHA-256 of its `fleet.yml`), `active` (whether the running service
+holds exactly that file), `folder`, `models` (`alias`, `id`, `vendor`,
+`efforts`, `free`, and `usable: false` when the model's domain is declared
+unavailable; `free` is true when the model's domain name ends in `-free` or
+its id ends in `:free`), `chains`, `bindings`, `independent_of` and `groups`.
+`groups`
+maps `team/<id>`, `committee/<id>` and `leadership/<id>` to the single comment
+line directly above the group's first binding, after removing a trailing
+`(ABC-123)` note, when it is at most 40 characters and does not end with a
+period; other groups are omitted. It writes nothing, moves no saved selection
+and never prints accounts, host mappings or other private values.
+
+`kontor-fleet edit --draft -` reads `{revision, chains, bindings}` as complete
+maps from standard input. It validates every role and chain reference and every
+model and effort against the policy, builds the new YAML in memory, checks it
+with the same `prepare` path in a private `0700` copy outside the configuration
+folder (removed afterwards), and prints either `{status: "unchanged"}`,
+`{status: "approval_required", approval, roles, changes, restart}` with each
+role's before/after steps as lists, changed settings and first usable model now,
+or `{status: "held", reason}`. A stale revision has the exact reason `The fleet
+file changed since this page read it.` Missing or unknown roles, missing or
+empty chains, invalid strict names or steps and deleting a chain are refused.
+Checking writes nothing in the configuration folder and moves no selection.
+
+The rewrite uses source marks: other chains, comments between chains and steps,
+name-line comments, two-alternative steps, models without effort levels and
+shared anchors (`&name [..]` / `*name`) keep their bytes. An unchanged step
+keeps its line and comment even when it moves. When an anchor carrier is moved
+or removed, the first remaining use in document order carries the anchor and
+later uses stay aliases. A changed chain's name-line comment becomes
+`# changed in Kontor YYYY-MM-DD; before: <old comment>`; a later change updates
+only the date. A final strict parse of the new text must equal the old document
+with only `chains` and `bindings` replaced by the draft; any other difference
+refuses the write.
+
+`kontor-fleet edit --draft - --yes DIGEST` rechecks the draft and applies only
+when the digest is still the same. It takes the enrollment and selection locks
+before putting the checked draft in the folder, verifies the folder and files
+still match the checked state, prepares the real folder, and runs the existing
+apply path under those locks. The draft stays in the folder only while that
+update runs. A failure uses the existing restored/uncertain result and keeps the
+failed edits aside; `SIGTERM` triggers the same undo as Ctrl+C. The plugin's
+Fleet page calls these commands through its `fleet.read`, `fleet.check`,
+`fleet.apply` and `fleet.room` RPCs; room reads ZeroSub with Limit switch's
+schema and account rule, while no answer, an unmanaged vendor or a
+signed-out/disabled account stays `unknown`. A check waits at most 20 seconds
+per plugin call and then answers `{state: "running"}`; repeating the same
+revision and draft joins that check, and its answer leaves the map once it has
+been read. The program stops a check after 90 seconds and a read after 20
+seconds.
 
 To see how many approved roles the watcher still covers after the change, name
 the watcher in `orchestration/tooling.yml`. `label` is its launchd label and
@@ -3201,9 +3730,10 @@ that cannot be read is named without failing the change.
 The command reads the service from the launchd label in
 `launchd.labels.daemon`. It previews the fleet in Kontor, checks that each
 changed chain has a usable model now, and lists every role with its models
-before and after. Project settings in `orchestration/orchestration.yml` are
-shown by key as added, changed or removed, with the old and new value. A change
-of comments or layout only is named as such and still applied. Nothing changes
+before and after. Project settings in `orchestration/orchestration.yml` and desk
+settings in `orchestration/review-desk.yml` are shown by key as added, changed
+or removed, with the old and new value, and a changed role file is named. A
+change of comments or layout only is named as such and still applied. Nothing changes
 until the answer is yes. A person in a terminal reads plain text. When the input
 or the output is not a terminal, the last line is one JSON result, and a refusal
 has a `reason`. Without a terminal to answer in it returns an `approval` digest;
@@ -3217,13 +3747,16 @@ sources and the derived policy and bundle hashes. A change to the roster, team
 pack, operational domain or realm policy is refused, and the refusal names the
 file.
 
-After the yes it activates the bundle, updates the service's own copies of these
-four files, checks the changed lead roles and selects the new snapshot. The
-service restarts only when needed: not when every changed setting is read only
-by command-line programs (`project.cli` and `project.repository_catalog`), and
-once for any other or unknown changed setting, or when it has not yet loaded
-the current accounts. The command waits up to five minutes for it, and stops
-earlier when the service ends during its start.
+After the yes it activates the bundle, updates the service's own copies of the
+fleet, metadata, account and entry files and of `orchestration/review-desk.yml`
+and `packs/advisors.yml`, checks the changed lead roles and selects the new
+snapshot. Desk settings and the role file are read again every round, so their
+change needs no restart. The service restarts only when needed: not when every
+changed setting is read only by command-line programs (`project.cli` and
+`project.repository_catalog`), and once for any other or unknown changed
+setting, or when it has not yet loaded the current accounts. The command waits
+up to five minutes for it, and stops earlier when the service ends during its
+start.
 
 If a step fails, the previous activation, accounts, folder and selection return.
 Undo restores the orchestration text that the service pins in its source

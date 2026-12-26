@@ -62,8 +62,8 @@ project:
       required: [matrix]
     cli:
       required: [command, verbs]
-      optional: [operations, alias]
-      rule: External project commands may delegate only git-task-integrate, git-status, git-checkout, git-branch, git-commit, git-merge-pr, jira-search, jira-transition, jira-create, jira-describe, jira-assign, confluence, sync, worktree, workspace, prompt, acp, fleet and plan to kontor with their git verb and checkout admission intact; git-commit hands a single-repository commit and optional push to kontor git commit; acp hands auto-commit and commit-plus-push pull-request shortcuts to the project's program, which starts kontor git commit with the same meaning and also needs git-commit handed over; git-merge-pr hands an attested squash merge to kontor git merge-pr; sync is the one setting that hands sync, git init, git pull, git prune-branches, git verify-pointers/verify-pointer and git sync-check to kontor; fleet hands show, resolve, dispatch, result, recover and authorize-recovery to kontor fleet; plan hands validate, sync, render and export to kontor plan; workspace hands list, open and doctor to kontor workspace; prompt hands Jira work-start prompt generation to kontor prompt; alias must match ^[a-z][a-z0-9-]{0,31}$, must not be kontor, and exists only in interactive shells; an older daemon ignores it, and an older kontor has no shell-init
+      optional: [operations, alias, env_file]
+      rule: External project commands may delegate only git-task-integrate, git-status, git-checkout, git-branch, git-commit, git-merge-pr, jira-search, jira-transition, jira-create, jira-describe, jira-assign, confluence, sync, worktree, workspace, prompt, acp, fleet and plan to kontor with their git verb and checkout admission intact; git-commit hands a single-repository commit and optional push to kontor git commit; acp hands auto-commit and commit-plus-push pull-request shortcuts to the project's program, which starts kontor git commit with the same meaning and also needs git-commit handed over; git-merge-pr hands an attested squash merge to kontor git merge-pr; sync is the one setting that hands sync, git init, git pull, git prune-branches, git verify-pointers/verify-pointer and git sync-check to kontor; fleet hands show, resolve, dispatch, result, recover and authorize-recovery to kontor fleet; plan hands validate, sync, render and export to kontor plan; workspace hands list, open and doctor to kontor workspace; prompt hands Jira work-start prompt generation to kontor prompt; alias must match ^[a-z][a-z0-9-]{0,31}$, must not be kontor, and exists only in interactive shells; an older daemon ignores the setting, and an older kontor has no shell-init; env_file is one relative path with normal components only (no absolute path, `.`, `..`, backslash or control characters), resolved against the project root found by walking up from the selected config folder to the folder holding project.repository_catalog; the file must stay canonically inside the project root, exist, be a regular UTF-8 file of at most 1 MiB and contain plain KEY=VALUE lines with optional leading `export `, comments, blank lines and one pair of surrounding single or double quotes; duplicate keys, malformed lines and invalid keys are refused with the line number and key only and never a value; local kontor commands, local operations and helper dispatch load it before the multi-threaded runtime starts, existing process variables always win, help, shell-init, project-init and completion skip it, and a missing or invalid configured file prints one value-free line naming the setting and exits 2 without running the command; an older daemon ignores it and an older kontor does not read it
     pr_desk:
       required: [command, settings, history_root]
     merge_authority:
@@ -154,11 +154,12 @@ paths:
       - project.pr_desk.history_root
   workspace_root_relative_paths:
     base: workspace root
-    rule: relative path with normal segments only; empty, `.`, `..`, backslash and control characters are refused; never resolved from the selected config folder
+    rule: relative path with normal segments only; empty, `.`, `..`, backslash and control characters are refused; never resolved from the selected config folder; project.cli.env_file resolves against the workspace root found by walking up from the selected config folder to the folder holding project.repository_catalog, must stay canonically inside that root, and must exist as a regular UTF-8 file of at most 1 MiB
     keys:
       - project.repository_catalog
       - project.repository_scopes
       - project.workspaces
+      - project.cli.env_file
   host_paths:
     base: host filesystem
     rule: absolute or PATH-resolved host state; not a config reference

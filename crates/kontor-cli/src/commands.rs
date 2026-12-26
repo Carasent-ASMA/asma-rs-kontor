@@ -1809,6 +1809,12 @@ fn branch_source_options(command: Command) -> Command {
                 .action(ArgAction::SetTrue)
                 .help("Skip the Jira API and use explicit --type and --title"),
         )
+        .arg(
+            Arg::new("side_work")
+                .long("side-work")
+                .action(ArgAction::SetTrue)
+                .help("Create a branch for small side work without setting this chat's Jira key"),
+        )
 }
 
 /// One tool's subcommand, with one flag per declared argument.

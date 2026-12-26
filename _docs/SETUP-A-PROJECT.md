@@ -484,10 +484,14 @@ line.
 | `SWE` — delivery seat | One scoped task in its own checkout and the task evidence |
 | `QA` — Quality Assurance Engineer | Independent task-level verification; a rejection returns rework to the fix owner |
 | `AUD` — Auditor | Independent audit beyond ordinary tests |
-| `REV A`, `REV B`, `JUDGE` | Read-only reviewers and the fresh finding checker |
+| `REV A` | Independent read-only PR checker at every tier |
 | `REV SEC`, `REV DB` | Specialist security and database reviewers |
 
-The independence rules are not optional:
+For PR acceptance, the checker and risk advisors must be independent of
+the writers. Follow the [PR-review profile](../workflow/skills/pr-review/SKILL.md)
+for advisor eligibility and evidence.
+
+Formal committees retain their independence rules.
 
 - the two reviewers run on contrasting providers;
 - each seat's model comes from its fleet slot binding, and the report records
@@ -526,7 +530,8 @@ code-discovery skills beside them. The catalog is
 | Coordinator (Adam / TPM) | `epic-orchestration`, `mini-project-kickoff`, `agent-dispatch`, `seat-handoff`, `seat-takeover`, `ticket-triage-tiers`, `long-task-commit-checkpoints`, `tracker-linked-creation`, `kontor-communication` |
 | Advisor (LSA) | `decision-records`, `create-implementation-plan`, `document-organization` |
 | Delivery (SWE) | `long-task-commit-checkpoints`, the project's code-discovery and module skills |
-| Reviewers and judge | `pr-review`, `seat-cards`, `committee-protocol` |
+| PR checker and advisors | `pr-review`, `seat-cards` |
+| Formal committee reviewers and judge | `seat-cards`, `committee-protocol` |
 | Contributors changing Kontor product UI only | `kontor-product-ux` |
 | Everyone | `docs-navigation`, `experience-memory`, `ubiquitous-language`; `mutation-testing` when the plan requires it |
 
@@ -766,6 +771,17 @@ for a program with the alias's name (for example
 `~/.config/fish/completions/<alias>.fish`); otherwise it keeps adding its own
 suggestions. An older daemon ignores the setting, and an older `kontor` has no
 `shell-init`.
+
+Local commands, local operations and `kontor-NAME` helpers also load an
+optional project login environment file when the selected project sets
+`project.cli.env_file`, for example `project.cli.env_file: tools/cli/.env`.
+The relative path resolves against the project root found by walking up from
+the selected config folder to the folder holding `project.repository_catalog`;
+variables already exported in the process environment always win, and the file
+is skipped by `help`, completion, `shell-init` and `project-init`. A missing or
+invalid configured file stops the command with one value-free line and exit 2;
+see [Configuration](CONFIGURATION.md#the-selected-config-folder-yaml-only) for
+the path and file rules.
 
 `kontor --help` lists only the commands people type; `kontor help` prints the
 same list, `kontor help <command>` prints that command's help (including hidden

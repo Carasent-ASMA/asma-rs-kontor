@@ -675,6 +675,26 @@ class NativeResume(unittest.TestCase):
         ])
         self.assert_sent_once()
 
+    def test_gated_send_disables_liveness_heartbeat_but_read_keeps_it(self):
+        modules = self.cli / "node_modules/@getpaseo"
+        client = modules / "client/fixture.js"
+        client.write_text(CLIENT.replace(
+            "export function createHostClient(){",
+            """export function createHostClient(target, options){
+  fs.appendFileSync("options", JSON.stringify(
+    Object.hasOwn(options,"livenessHeartbeat")
+      ? {livenessHeartbeat:options.livenessHeartbeat} : {}
+  )+"\\n");
+""",
+        ))
+        self.assertEqual(self.call(self.reserve), {})
+        d.continuation._native({"agent_id": "agent"}, {"step": "parent"})
+        self.assertEqual(
+            [json.loads(line) for line in (self.cli / "options").read_text().splitlines()],
+            [{"livenessHeartbeat": False}, {}],
+        )
+        self.assert_sent_once()
+
     def test_invalid_preflight_neither_reserves_nor_sends(self):
         for target, change in (
             (self.host, dict(queue=[dict(id="queued")])),

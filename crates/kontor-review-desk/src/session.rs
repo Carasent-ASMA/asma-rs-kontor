@@ -1,6 +1,7 @@
 //! One reviewer, from the assignment to a checked report.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -13,11 +14,11 @@ use kontor_runtime_paseo::wire::{
     PaseoProjection, PaseoTimelinePage, PaseoWorkspace, PaseoWorkspaceCreated, PaseoWorkspacePage,
 };
 use secrecy::SecretString;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::time::Instant;
 
-use crate::settings::Model;
+use crate::settings::{Model, check_companies};
 
 #[cfg(not(test))]
 const POLL: Duration = Duration::from_secs(5);
@@ -46,6 +47,53 @@ enum Lookup {
     Refused(String),
 }
 
+/// Whether a failed ask left nothing running that could still answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Disposition {
+    /// No session remains that could answer; another model may be tried.
+    Clean,
+    /// A session may still run; no successor may start and the request stays open.
+    Uncertain,
+    /// STOP was present immediately before the dispatch; nothing started.
+    Stopped,
+}
+
+/// One failed ask, with whether another model may safely be tried.
+#[derive(Debug, Clone)]
+pub struct AskFailure {
+    /// The reason shown in review records and marks.
+    pub reason: String,
+    /// What is known about any session that may remain.
+    pub disposition: Disposition,
+}
+
+impl AskFailure {
+    fn new(reason: impl Into<String>, disposition: Disposition) -> Self {
+        Self {
+            reason: reason.into(),
+            disposition,
+        }
+    }
+
+    /// Whether the reason contains a phrase, for tests and callers.
+    #[must_use]
+    pub fn contains(&self, pattern: &str) -> bool {
+        self.reason.contains(pattern)
+    }
+}
+
+impl fmt::Display for AskFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+
+impl From<AskFailure> for String {
+    fn from(failure: AskFailure) -> Self {
+        failure.reason
+    }
+}
+
 /// One review room in Paseo: a workspace whose folder is the prepared room.
 #[derive(Debug)]
 pub struct Desk<'a> {
@@ -53,10 +101,14 @@ pub struct Desk<'a> {
     workspace: String,
     room: PathBuf,
     timeout: Duration,
+    /// Only these companies may receive code.
+    companies: Vec<String>,
+    /// A file whose presence stops every new dispatch.
+    stop: Option<PathBuf>,
 }
 
 /// The session a report came from, as Paseo reports it.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Seat {
     /// The native session id.
     pub agent: String,
@@ -78,7 +130,7 @@ pub fn paseo(command: &str, name: &str) -> Result<PaseoLiveTransport, String> {
         .map_err(|e| e.to_string())
 }
 
-fn id() -> String {
+pub(crate) fn id() -> String {
     uuid::Uuid::now_v7().to_string()
 }
 
@@ -93,6 +145,7 @@ impl<'a> Desk<'a> {
         room: &Path,
         title: &str,
         timeout: Duration,
+        companies: &[String],
     ) -> Result<Self, String> {
         // The real path, so it can be compared with where a session starts.
         let room = room.canonicalize().map_err(|e| e.to_string())?;
@@ -101,6 +154,8 @@ impl<'a> Desk<'a> {
             workspace: String::new(),
             room,
             timeout,
+            companies: companies.to_vec(),
+            stop: None,
         };
         let folder = desk.folder()?.to_owned();
         let request = PaseoRpc::review_room_create(id(), project, &folder, title);
@@ -214,6 +269,19 @@ impl<'a> Desk<'a> {
         &self.workspace
     }
 
+    /// Stop every new dispatch when this file appears.
+    #[must_use]
+    pub fn with_stop(mut self, stop: PathBuf) -> Self {
+        self.stop = Some(stop);
+        self
+    }
+
+    /// Whether STOP is present now.
+    #[must_use]
+    pub fn stopped(&self) -> bool {
+        self.stop.as_ref().is_some_and(|path| path.exists())
+    }
+
     fn folder(&self) -> Result<&str, String> {
         self.room
             .to_str()
@@ -263,12 +331,22 @@ impl<'a> Desk<'a> {
         labels: &BTreeMap<String, String>,
         prompt: &str,
         read: impl Fn(&str) -> Result<T, String>,
-    ) -> Result<(T, Seat), String> {
+    ) -> Result<(T, Seat), AskFailure> {
+        check_companies(&self.companies, &model.company, &model.model)
+            .map_err(|e| AskFailure::new(e, Disposition::Clean))?;
+        if self.stopped() {
+            return Err(AskFailure::new(
+                "the desk was stopped",
+                Disposition::Stopped,
+            ));
+        }
         let started = Instant::now();
         let request = PaseoRpc::review_agent_create(ReviewCreate {
             request_id: id(),
             workspace_id: &self.workspace,
-            room: self.folder()?,
+            room: self
+                .folder()
+                .map_err(|e| AskFailure::new(e, Disposition::Clean))?,
             provider: &model.provider,
             model: &model.model,
             effort: model.effort.as_deref(),
@@ -276,24 +354,35 @@ impl<'a> Desk<'a> {
             labels,
             prompt,
         })
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| AskFailure::new(e.to_string(), Disposition::Clean))?;
         let limits = request.message["config"]["providerOptions"].clone();
-        let created: Value = self
-            .call(request, "PaseoAgentCreated")
-            .await
-            .map_err(|e| format!("{e}. A session may still run in {}", self.workspace))?;
-        let answer: PaseoAgentCreated =
-            serde_json::from_value(created.clone()).map_err(|e| e.to_string())?;
+        let created: Value = self.call(request, "PaseoAgentCreated").await.map_err(|e| {
+            AskFailure::new(
+                format!("{e}. A session may still run in {}", self.workspace),
+                Disposition::Uncertain,
+            )
+        })?;
+        let answer: PaseoAgentCreated = serde_json::from_value(created.clone()).map_err(|e| {
+            AskFailure::new(
+                format!("{e}. A session may still run in {}", self.workspace),
+                Disposition::Uncertain,
+            )
+        })?;
         let agent = match answer.created() {
             Some(agent) => agent.id.clone(),
             None => {
-                // Paseo may name a session it could not clean up itself.
+                // A failed or unresolved create is never a reason to launch a
+                // successor, even when Paseo names an agent it may have stopped.
                 if let Some(id) = &answer.agent_id {
                     let _ = self.paseo.run(&PaseoCommand::agent_stop(id)).await;
                 }
-                return Err(answer
+                let reason = answer
                     .error
-                    .unwrap_or("the session was not created".to_owned()));
+                    .unwrap_or("the session was not created".to_owned());
+                return Err(AskFailure::new(
+                    format!("{reason}. A session may still run in {}", self.workspace),
+                    Disposition::Uncertain,
+                ));
             }
         };
         let checked = check_session(&created["agent"], model, &self.room, &limits, false);
@@ -312,9 +401,12 @@ impl<'a> Desk<'a> {
                 Ok((report, seat))
             }
             Err(reason) => match self.paseo.run(&PaseoCommand::agent_stop(&agent)).await {
-                Ok(stopped) if stopped.status == 0 => Err(reason),
-                _ => Err(format!(
-                    "{reason}. Session {agent} could not be stopped and may still run"
+                Ok(stopped) if stopped.status == 0 => {
+                    Err(AskFailure::new(reason, Disposition::Clean))
+                }
+                _ => Err(AskFailure::new(
+                    format!("{reason}. Session {agent} could not be stopped and may still run"),
+                    Disposition::Uncertain,
                 )),
             },
         }
@@ -569,9 +661,12 @@ mod tests {
         turns: Vec<Vec<&'static str>>,
         /// The model that runs, whatever was asked for.
         running: &'static str,
+        /// The model id the session reports.
+        name: &'static str,
         sent: AtomicUsize,
         asked: AtomicUsize,
         stopped: AtomicUsize,
+        creates: AtomicUsize,
         running_polls: Mutex<Vec<usize>>,
     }
 
@@ -605,7 +700,7 @@ mod tests {
                 prompt: "",
             });
             let agent = serde_json::json!({
-                "id": "a", "provider": "claude", "model": "m", "cwd": "/",
+                "id": "a", "provider": "claude", "model": self.name, "cwd": "/",
                 "status": if broken { "error" } else { "idle" },
                 "runtimeInfo": {"model": self.running},
                 "options": sent?.message["config"]["providerOptions"],
@@ -621,6 +716,7 @@ mod tests {
             }
             let payload = match request.request_type {
                 "create_agent_request" => {
+                    self.creates.fetch_add(1, Ordering::Relaxed);
                     serde_json::json!({"status": "agent_created", "agent": agent})
                 }
                 "send_agent_message_request" => {
@@ -683,9 +779,11 @@ mod tests {
         Script {
             turns,
             running,
+            name: "m",
             sent: AtomicUsize::new(0),
             asked: AtomicUsize::new(0),
             stopped: AtomicUsize::new(0),
+            creates: AtomicUsize::new(0),
             running_polls: Mutex::new(polls),
         }
     }
@@ -702,12 +800,14 @@ mod tests {
     async fn run_script(
         script: &Script,
         timeout: Duration,
-    ) -> (Result<(u32, bool), String>, Duration) {
+    ) -> (Result<(u32, bool), AskFailure>, Duration) {
         let desk = Desk {
             paseo: script,
             workspace: "w".to_owned(),
             room: PathBuf::from("/"),
             timeout,
+            companies: vec!["c".to_owned()],
+            stop: None,
         };
         let started = Instant::now();
         let answer = desk
@@ -875,6 +975,92 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_company_not_allowed_refuses_before_starting_a_session() {
+        let script = script(vec![], "m");
+        let desk = Desk {
+            paseo: &script,
+            workspace: "w".to_owned(),
+            room: PathBuf::from("/"),
+            timeout: Duration::from_secs(600),
+            companies: vec!["c".to_owned()],
+            stop: None,
+        };
+        let mut other = model();
+        other.company = "other".to_owned();
+        let error = desk
+            .ask(&other, "REV A", &BTreeMap::new(), "go", |_| Ok(()))
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains("company `other` is not in companies"),
+            "{error}"
+        );
+        assert_eq!(script.creates.load(Ordering::Relaxed), 0);
+        assert_eq!(script.sent.load(Ordering::Relaxed), 0);
+        assert_eq!(script.asked.load(Ordering::Relaxed), 0);
+        assert_eq!(script.stopped.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_service_not_allowed_refuses_before_starting_a_session_and_an_allowed_one_starts() {
+        let mut refused_script = script(vec![vec!["good"]], "portal/flash");
+        refused_script.name = "portal/flash";
+        let desk = Desk {
+            paseo: &refused_script,
+            workspace: "w".to_owned(),
+            room: PathBuf::from("/"),
+            timeout: Duration::from_secs(600),
+            companies: vec!["north".to_owned()],
+            stop: None,
+        };
+        let mut refused = model();
+        refused.company = "north".to_owned();
+        refused.model = "portal/flash".to_owned();
+        let error = desk
+            .ask(&refused, "REV A", &BTreeMap::new(), "go", |_| Ok(()))
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains("service `portal` is not in companies"),
+            "{error}"
+        );
+        assert_eq!(refused_script.creates.load(Ordering::Relaxed), 0);
+        assert_eq!(refused_script.sent.load(Ordering::Relaxed), 0);
+        assert_eq!(refused_script.asked.load(Ordering::Relaxed), 0);
+        assert_eq!(refused_script.stopped.load(Ordering::Relaxed), 0);
+
+        // An allowed maker and service create one session.
+        let mut allowed_script = script(vec![vec!["good"]], "north/flash");
+        allowed_script.name = "north/flash";
+        let desk = Desk {
+            paseo: &allowed_script,
+            workspace: "w".to_owned(),
+            room: PathBuf::from("/"),
+            timeout: Duration::from_secs(600),
+            companies: vec!["north".to_owned()],
+            stop: None,
+        };
+        let mut allowed = model();
+        allowed.company = "north".to_owned();
+        allowed.model = "north/flash".to_owned();
+        let (value, seat) = desk
+            .ask(&allowed, "REV A", &BTreeMap::new(), "go", |text| {
+                if text.contains("good") {
+                    Ok(42)
+                } else {
+                    Err("wrong form".to_owned())
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(value, 42);
+        assert_eq!(seat.model, allowed);
+        assert_eq!(allowed_script.creates.load(Ordering::Relaxed), 1);
+        assert_eq!(allowed_script.sent.load(Ordering::Relaxed), 0);
+        assert_eq!(allowed_script.stopped.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn the_time_limit_covers_all_answers_together() {
         let script = script(vec![vec!["bad"], vec!["good"]], "m");
         *script.running_polls.lock().unwrap() = vec![150, 150];
@@ -981,9 +1167,16 @@ mod tests {
             creates: AtomicUsize::new(0),
             lists: AtomicUsize::new(0),
         };
-        let desk = Desk::open(&rooms, "project", &room, "title", Duration::from_secs(600))
-            .await
-            .unwrap();
+        let desk = Desk::open(
+            &rooms,
+            "project",
+            &room,
+            "title",
+            Duration::from_secs(600),
+            &["c".to_owned()],
+        )
+        .await
+        .unwrap();
         assert_eq!(desk.workspace(), "w-late");
         assert_eq!(rooms.creates.load(Ordering::Relaxed), 1);
         assert_eq!(rooms.lists.load(Ordering::Relaxed), 3);
@@ -1001,9 +1194,16 @@ mod tests {
             creates: AtomicUsize::new(0),
             lists: AtomicUsize::new(0),
         };
-        let error = Desk::open(&rooms, "project", &room, "title", Duration::from_secs(600))
-            .await
-            .unwrap_err();
+        let error = Desk::open(
+            &rooms,
+            "project",
+            &room,
+            "title",
+            Duration::from_secs(600),
+            &["c".to_owned()],
+        )
+        .await
+        .unwrap_err();
         assert!(error.contains("did not appear"), "{error}");
         assert_eq!(rooms.creates.load(Ordering::Relaxed), 1);
         assert!(rooms.lists.load(Ordering::Relaxed) > 1);
@@ -1028,9 +1228,16 @@ mod tests {
             creates: AtomicUsize::new(0),
             lists: AtomicUsize::new(0),
         };
-        let error = Desk::open(&rooms, "project", &room, "title", Duration::from_secs(600))
-            .await
-            .unwrap_err();
+        let error = Desk::open(
+            &rooms,
+            "project",
+            &room,
+            "title",
+            Duration::from_secs(600),
+            &["c".to_owned()],
+        )
+        .await
+        .unwrap_err();
         assert!(error.contains("several rooms"), "{error}");
         assert_eq!(rooms.creates.load(Ordering::Relaxed), 1);
 
@@ -1044,9 +1251,16 @@ mod tests {
             creates: AtomicUsize::new(0),
             lists: AtomicUsize::new(0),
         };
-        let error = Desk::open(&rooms, "project", &room, "title", Duration::from_secs(600))
-            .await
-            .unwrap_err();
+        let error = Desk::open(
+            &rooms,
+            "project",
+            &room,
+            "title",
+            Duration::from_secs(600),
+            &["c".to_owned()],
+        )
+        .await
+        .unwrap_err();
         assert!(error.contains("another project"), "{error}");
         assert_eq!(rooms.creates.load(Ordering::Relaxed), 1);
     }
@@ -1068,9 +1282,16 @@ mod tests {
             creates: AtomicUsize::new(0),
             lists: AtomicUsize::new(0),
         };
-        let desk = Desk::open(&rooms, "project", &room, "title", Duration::from_secs(600))
-            .await
-            .unwrap();
+        let desk = Desk::open(
+            &rooms,
+            "project",
+            &room,
+            "title",
+            Duration::from_secs(600),
+            &["c".to_owned()],
+        )
+        .await
+        .unwrap();
         assert_eq!(desk.workspace(), "w");
         assert_eq!(rooms.creates.load(Ordering::Relaxed), 1);
         assert_eq!(rooms.lists.load(Ordering::Relaxed), 2);
@@ -1086,9 +1307,16 @@ mod tests {
             creates: AtomicUsize::new(0),
             lists: AtomicUsize::new(0),
         };
-        let error = Desk::open(&rooms, "project", &room, "title", Duration::from_secs(600))
-            .await
-            .unwrap_err();
+        let error = Desk::open(
+            &rooms,
+            "project",
+            &room,
+            "title",
+            Duration::from_secs(600),
+            &["c".to_owned()],
+        )
+        .await
+        .unwrap_err();
         assert!(error.contains("did not appear"), "{error}");
         assert_eq!(rooms.creates.load(Ordering::Relaxed), 1);
     }
@@ -1107,9 +1335,16 @@ mod tests {
             creates: AtomicUsize::new(0),
             lists: AtomicUsize::new(0),
         };
-        let error = Desk::open(&rooms, "project", &room, "title", Duration::from_secs(600))
-            .await
-            .unwrap_err();
+        let error = Desk::open(
+            &rooms,
+            "project",
+            &room,
+            "title",
+            Duration::from_secs(600),
+            &["c".to_owned()],
+        )
+        .await
+        .unwrap_err();
         assert!(error.contains("another project"), "{error}");
         assert_eq!(rooms.creates.load(Ordering::Relaxed), 1);
         assert_eq!(rooms.lists.load(Ordering::Relaxed), 0);
@@ -1122,9 +1357,16 @@ mod tests {
             creates: AtomicUsize::new(0),
             lists: AtomicUsize::new(0),
         };
-        let desk = Desk::open(&rooms, "project", &room, "title", Duration::from_secs(600))
-            .await
-            .unwrap();
+        let desk = Desk::open(
+            &rooms,
+            "project",
+            &room,
+            "title",
+            Duration::from_secs(600),
+            &["c".to_owned()],
+        )
+        .await
+        .unwrap();
         assert_eq!(desk.workspace(), "w");
         assert_eq!(rooms.creates.load(Ordering::Relaxed), 1);
         assert_eq!(rooms.lists.load(Ordering::Relaxed), 0);
@@ -1142,9 +1384,16 @@ mod tests {
             creates: AtomicUsize::new(0),
             lists: AtomicUsize::new(0),
         };
-        let error = Desk::open(&rooms, "project", &room, "title", Duration::from_secs(600))
-            .await
-            .unwrap_err();
+        let error = Desk::open(
+            &rooms,
+            "project",
+            &room,
+            "title",
+            Duration::from_secs(600),
+            &["c".to_owned()],
+        )
+        .await
+        .unwrap_err();
         assert!(
             error.contains("response type") || error.contains("refused"),
             "{error}"

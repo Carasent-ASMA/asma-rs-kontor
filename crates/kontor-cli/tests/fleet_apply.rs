@@ -182,11 +182,13 @@ fn every_agent_work_command_forwards_explicit_options_one_by_one() {
                 "--placement",
                 "placement.json",
                 "--supervise",
+                "--side-work",
                 "--label",
                 "example.watcher",
             ],
             "[dispatch]\n[--binding-key=team/example/make]\n\
-             [--assignment=assignment.json]\n[--placement=placement.json]\n[--supervise]\n\
+             [--assignment=assignment.json]\n[--placement=placement.json]\n\
+             [--side-work]\n[--supervise]\n\
              [--label=example.watcher]\n"
                 .to_owned(),
         ),
@@ -352,6 +354,7 @@ fn every_agent_work_command_has_help_and_refuses_missing_options() {
                 "--unavailable-account",
                 "--excluded-vendor",
                 "--observe",
+                "--side-work",
                 "--supervise",
                 "--no-supervise",
                 "--label",

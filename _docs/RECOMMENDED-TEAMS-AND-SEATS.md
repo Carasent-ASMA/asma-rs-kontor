@@ -193,7 +193,7 @@ and deployment not recorded here).**
   `LSA • GENERAL`, are durable desk seats (#296, `430975a3`). A definition that declares
   `pr_review` gives each pull request an Adam tab (for example
   `TPM • <key> • <repo>#<n>`) and a review room with declared reviewer seats
-  such as `REV A`, `REV B` and `JUDGE` (#298, `e376f405`). Neither bundled
+  such as `REV A` and `REV DB` (#298, `e376f405`). Neither bundled
   definition declares `desk_leadership` or `pr_review`. Naming is in
   [NATIVE_NAMING.md](NATIVE_NAMING.md#durable-desks-asma-8450).
 

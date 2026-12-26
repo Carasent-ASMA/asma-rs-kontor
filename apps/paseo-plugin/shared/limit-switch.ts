@@ -17,6 +17,9 @@ export type LimitSwitchSettings = z.infer<typeof limitSwitchSettingsSchema>;
 
 export const limitSwitchSettings = defineSettings({ id: "limit-switch", scope: "host", version: 1, schema: limitSwitchSettingsSchema });
 
+/** The vendors whose accounts ZeroSub manages, by Paseo provider. Only their limits end in a ZeroSub row. */
+export const VENDORS: Readonly<Record<string, string>> = { claude: "Claude", codex: "ChatGPT" };
+
 /** Paseo's order from strictest to loosest. */
 const LEVELS = ["planning", "safe", "moderate", "dangerous"];
 /** Where Paseo ranks a mode, or -1 when it says nothing about it: such a mode never receives a moved chat. */

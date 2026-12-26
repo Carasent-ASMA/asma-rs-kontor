@@ -14,6 +14,7 @@ const OTHER: Record<string, readonly [number, string]> = {
   "board-sessions.tsx": [1, "session lines on a card"],
   "capacity-history.tsx": [2, "chart and series rows"],
   "dense-session-row.tsx": [1, "session row"],
+  "fleet-page.tsx": [1, "role row"],
   "graph-page.tsx": [1, "board card"],
   "host-monitor/footer.tsx": [1, "item in Paseo's own footer"],
   "mobile-quick-chooser.tsx": [1, "quick filter rows with their meaning"],

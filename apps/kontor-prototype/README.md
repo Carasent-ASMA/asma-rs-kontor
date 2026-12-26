@@ -9,6 +9,12 @@ The entry imports `../paseo-plugin/index.client.tsx` directly. There is no copie
 plugin client. [Source-sync audit](SOURCE-SYNC.md) pins the source and records
 the reference delta, retained files and remaining boundaries.
 
+## Separate-work card preview
+
+Use `?scenario=separate-work` for a synthetic LSA lead chat carrying the real
+`client/topic-offer.tsx` card and the real Separate-work time setting; the state
+buttons change page memory only and reach no Paseo host. Run `pnpm --filter @carasent/kontor-paseo-plugin-prototype dev` and open `http://127.0.0.1:58141/?embed=1&scenario=separate-work`.
+
 ## AI capacity preview
 
 Use `?scenario=integrated-review` for synthetic host-wide reports in Overview
@@ -35,6 +41,18 @@ It captures the settled History chart at phone and desktop widths and asserts
 the panel and the next sibling do not overlap. It reports the fixture's missing
 PR desk and shared work catalog projections separately from errors in the
 account flows.
+
+## Fleet page preview
+
+Use `?scenario=fleet` to open the Fleet page with fictional models, roles, chains
+and vendor room. The data has a model used by several roles and shared chains,
+so **Replace a model** and the grouped review have something to show. The page
+draws the real plugin Fleet layout: full model names and aligned step widths on
+wide screens, short chips on phones, role step editing, model replacement and
+review before apply. The Kontor answers are simulated in page memory and never
+write files. Append `&fleet=not-active`, `&fleet=refuse`, `&fleet=timeout`,
+`&fleet=room-unknown`, `&fleet=slow` or `&fleet=other-files` (two other
+changes, one long, and a service restart) to exercise those states.
 
 ## Tokenomics report preview
 
@@ -179,6 +197,7 @@ All reference scenario IDs remain available. Each uses fictional data only.
 
 | ID | Scenario |
 | --- | --- |
+| `fleet` | Fleet: fictional roles, full names, replace a model and grouped review (simulated) |
 | `tokenomics` | Native Tokenomics: all 19 report pages, synthetic usage/review/delivery data |
 | `tokenomics-scroll` | 73 synthetic delivery rows, continuous bounded reads and complete CSV |
 | `tokenomics-local` | The same native client over the explicit bounded server-side local report source |
