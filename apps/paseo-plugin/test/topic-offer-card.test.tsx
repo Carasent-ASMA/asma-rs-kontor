@@ -184,14 +184,25 @@ describe("separate-work card", () => {
     expect(view.buttons.map(button => button.label)).toEqual(["Open chat", "Bring back here"]);
   });
 
-  it("hides Bring back here after it was brought back", async () => {
+  it("keeps both buttons when the archive step failed after bringing the answer back", async () => {
+    const h = mount(async input => input.action === "bringback"
+      ? { ...verified(), answerSent: true, message: "The answer was sent here, but the new chat could not be archived: archive unavailable" }
+      : verified(), offer, null);
+    await h.settle();
+    const view = await h.press("Bring back here");
+    expect(view.texts.join(" ")).toContain("The answer was sent here, but the new chat could not be archived");
+    expect(view.buttons.map(button => button.label)).toEqual(["Open chat", "Bring back here"]);
+  });
+
+  it("shows only Brought back here and no buttons after it was brought back", async () => {
     const h = mount(async input => input.action === "bringback"
       ? { ...verified(), broughtBack: true, message: "Brought back here." }
       : verified(), offer, null);
     await h.settle();
     const view = await h.press("Bring back here");
     expect(view.texts).toContain("Brought back here.");
-    expect(view.buttons.map(button => button.label)).toEqual(["Open chat"]);
+    expect(view.texts.join(" ")).not.toContain("Opened:");
+    expect(view.buttons).toEqual([]);
   });
 
   it("re-reads when the due time arrives and reports the lead the timer opened", async () => {

@@ -613,7 +613,7 @@ async function run(name, test) {
         } else if (card === 'broughtback') {
           await page.getByRole('button', { name: 'Bring back here', exact: true }).click();
           await page.getByText('Brought back here.', { exact: true }).waitFor();
-          expectedButtons = ['Open chat'];
+          expectedButtons = [];
         } else if (card === 'stayed') {
           await page.getByRole('button', { name: 'Keep it here', exact: true }).click();
           await page.getByText('Continuing here', { exact: true }).waitFor();

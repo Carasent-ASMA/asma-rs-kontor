@@ -101,9 +101,9 @@ export function TopicOffer({ agentId, item: { data: offer }, theme: { colors }, 
         <Action label="Keep it here" colors={colors} disabled={loading} onPress={() => answer("stay")} />
       </> : null}
       {reply?.state === "started" && !opened ? <Action label="Check" colors={colors} disabled={loading} onPress={() => answer("check")} /> : null}
-      {opened ? <>
+      {opened && !reply?.broughtBack ? <>
         <Action label="Open chat" colors={colors} onPress={() => open(outcome!)} />
-        {!reply?.broughtBack ? <Action label="Bring back here" colors={colors} disabled={loading} onPress={() => answer("bringback")} /> : null}
+        <Action label="Bring back here" colors={colors} disabled={loading} onPress={() => answer("bringback")} />
       </> : null}
     </View>
   </View>;
