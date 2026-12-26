@@ -574,6 +574,7 @@ describe("session organization hierarchy", () => {
       needsInput: 1,
       failed: 1,
       running: 1,
+      waiting: 0,
       attention: 1,
       initializing: 1,
       idle: 0,

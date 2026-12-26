@@ -21,7 +21,7 @@ function record(status: "error" | "running" = "error", lastError: string | null 
     agent: {
       id: "s-1", title: "Fixture", status, provider: "opencode", model: "fixture/model", requiresAttention: true, attentionReason: "error",
       attentionTimestamp: "2026-12-22T10:00:00.000Z", archivedAt: null, createdAt: "2026-12-22T09:00:00.000Z", updatedAt: "2026-12-22T10:00:00.000Z",
-      lastUserMessageAt: "2026-12-22T09:30:00.000Z", activeTurn: { startedAt: "2026-12-22T09:31:00.000Z" }, backgroundWork: { count: 2, runningCount: 1 },
+      lastUserMessageAt: "2026-12-22T09:30:00.000Z", activeTurn: { startedAt: "2026-12-22T09:31:00.000Z" }, backgroundWork: { count: 2, runningCount: 1 }, waitingOn: 3,
       cwd: "/fixture", workspaceId: "wks-1", currentModeId: "build",
       runtimeInfo: { provider: "opencode", sessionId: "native", model: "fixture/model", modeId: "build", thinkingOptionId: "high", extra: { runtimeModel: "fixture/model" } },
       lastUsage: { inputTokens: 10, outputTokens: 2 }, thinkingOptionId: "high", effectiveThinkingOptionId: "high", parentAgentId: "s-0", labels: { role: "swe" },
@@ -58,7 +58,7 @@ describe("the session list page this server's own Kontor sends", () => {
       const native = record(status, lastError), page = sessionPageEntry(native);
       const row = toDirectoryEntry(page as unknown as AgentDirectoryPage);
       expect(row).toEqual(toDirectoryEntry(native));
-      expect(row).toMatchObject({ providerBlocked: true, pendingPermissionCount: 1, backgroundWork: { count: 2, runningCount: 1 } });
+      expect(row).toMatchObject({ providerBlocked: true, pendingPermissionCount: 1, backgroundWork: { count: 2, runningCount: 1 }, waitingOn: 3 });
       expect(JSON.stringify(native).length).toBeGreaterThan(300_000);
       expect(JSON.stringify(page).length).toBeLessThan(1_500);
     }

@@ -103,12 +103,12 @@ export function teamRuns(links: readonly TaskLink[]): string[] {
 }
 
 export const CHAIN_STATE_LABELS: Readonly<Record<ChainState, string>> = {
-  needs_input: "Needs input", failed: "Error", running: "Running", attention: "Attention",
+  needs_input: "Needs input", failed: "Error", running: "Running", waiting: "Waiting", attention: "Attention",
   initializing: "Starting", idle: "Idle", closed: "Closed", archived: "Archived",
 };
 /** A shape per state, so a dot never relies on colour alone. */
 export const CHAIN_STATE_GLYPHS: Readonly<Record<ChainState, string>> = {
-  needs_input: "▲", failed: "✕", running: "●", attention: "◆", initializing: "◌", idle: "○", closed: "□", archived: "▫",
+  needs_input: "▲", failed: "✕", running: "●", waiting: "◐", attention: "◆", initializing: "◌", idle: "○", closed: "□", archived: "▫",
 };
 
 /** The state word, keeping the runtime apart from a reported cue: an error reported on a session that is idle now. */

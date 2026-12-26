@@ -1,6 +1,7 @@
 import {
   hasSessionAttention,
   isSessionRunning,
+  isSessionWaiting,
   type DirectoryEntry,
 } from "./session-directory";
 
@@ -32,6 +33,7 @@ export type OrganizationAggregate = {
   readonly needsInput: number;
   readonly failed: number;
   readonly running: number;
+  readonly waiting: number;
   readonly attention: number;
   readonly initializing: number;
   readonly idle: number;
@@ -43,6 +45,7 @@ export type OrganizationState =
   | "needs_input"
   | "failed"
   | "running"
+  | "waiting"
   | "attention"
   | "initializing"
   | "idle"
@@ -52,6 +55,7 @@ export const STATE_PRIORITY: readonly OrganizationState[] = [
   "needs_input",
   "failed",
   "running",
+  "waiting",
   "attention",
   "initializing",
   "idle",
@@ -62,6 +66,7 @@ export const STATE_LABELS: Readonly<Record<OrganizationState, string>> = {
   needs_input: "Needs input",
   failed: "Error",
   running: "Running",
+  waiting: "Waiting",
   attention: "Attention",
   initializing: "Starting",
   idle: "Idle",
@@ -72,6 +77,7 @@ const STATE_COUNTS: Readonly<Record<OrganizationState, keyof Omit<OrganizationAg
   needs_input: "needsInput",
   failed: "failed",
   running: "running",
+  waiting: "waiting",
   attention: "attention",
   initializing: "initializing",
   idle: "idle",
@@ -483,9 +489,11 @@ export function sessionState(entry: DirectoryEntry): OrganizationState {
   if (entry.status === "error") {
     return "failed";
   }
-  // Reported background work is running work: Paseo's own bucket ranks it with `running`.
   if (isSessionRunning(entry)) {
     return "running";
+  }
+  if (isSessionWaiting(entry)) {
+    return "waiting";
   }
   if (hasSessionAttention(entry)) {
     return "attention";
@@ -494,7 +502,7 @@ export function sessionState(entry: DirectoryEntry): OrganizationState {
 }
 
 function aggregateValues(entries: readonly DirectoryEntry[]): OrganizationAggregate {
-  const counts = { needsInput: 0, failed: 0, running: 0, attention: 0, initializing: 0, idle: 0, closed: 0 };
+  const counts = { needsInput: 0, failed: 0, running: 0, waiting: 0, attention: 0, initializing: 0, idle: 0, closed: 0 };
   const native = { initializing: 0, idle: 0, running: 0, error: 0, closed: 0 };
   for (const entry of entries) {
     native[entry.status] += 1;

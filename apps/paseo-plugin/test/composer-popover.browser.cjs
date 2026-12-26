@@ -196,7 +196,7 @@ async function rowAction(page, id, key) {
 const ROW_PARTS = new Set(['state', 'body', 'opened', 'origin', 'model', 'tokens', 'note', 'choice']);
 const listedIds = page => page.getByTestId('kontor-switch-list').evaluate(list => [...list.querySelectorAll('[data-testid^="session-row-"]')].map(node => node.dataset.testid.slice(12)))
   .then(ids => ids.filter(id => !ROW_PARTS.has(id)));
-// Every nonarchived session is listed under All, one of the nine states: a tile where the toolbar has room for it, else in More.
+// Every nonarchived session is listed under All, one of the ten states: a tile where the toolbar has room for it, else in More.
 async function pickState(page, status) {
   const tile = page.getByTestId('kontor-switch-state-' + status);
   if (await tile.count()) return tile.click();

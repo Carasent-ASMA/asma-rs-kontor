@@ -1044,25 +1044,40 @@ reconcile any late workspace with the operator before trying another start.
   a stale badge. The badge is only as current as the host snapshot: a host that
   omits both public fields cannot be distinguished from a resolved permission.
   No question subtype is inferred.
-- **Background work.** Paseo 0.16 and later report how many background tasks
-  (background shells, monitors and other tasks that outlive a turn) a session
-  has. Paseo 0.17 adds a running split (and, from 0.17.1, heartbeats); it sends
-  only the total when every task counts as running. The plugin carries that summary into the
-  row note and its Details. It uses Paseo's own running test (`isAgentRunning`):
-  a session with background work still **running** counts as **Running**, while
-  reported work with nothing running (a heartbeat waiting for its next run, for
-  example) keeps the native state and says **waiting**. The plugin keeps its
-  own precedence: Needs input, then a native error, then Running, then
-  Attention. Paseo raises only an unread error above Running. **More →
-  Background tasks** lists every session with reported work, including ones
-  that show Needs input or Error, and work still running also matches
-  **Running**. Counts are live runtime state from the direct directory only. On
-  a shared-catalog read, or a read in which no session carries a summary, the
-  state count, the matching count and an empty list say unavailable rather
-  than zero, in Sessions and in the switcher. A summary is read as
-  strictly as Paseo validates it: a malformed one, or one the host stops
-  reporting, shows as not reported and is never carried forward. The manifest
-  requires Paseo `>=0.19.1`.
+- **Background work and Waiting.** Paseo 0.16 and later report how many
+  background tasks (background shells, monitors and other tasks that outlive a
+  turn) a session has. Paseo 0.17 adds a running split (and, from 0.17.1,
+  heartbeats); it sends only the total when every task counts as running.
+  Paseo 0.22.4 also sends `waitingOn`, a whole count of counted background tasks
+  plus other chats whose finish the session awaits; older hosts omit it and the
+  plugin falls back to the running background tasks. The plugin follows Paseo's
+  state order: Needs input, then a native Error, Running (a native turn in
+  progress), Waiting (not running and that count above zero), Attention,
+  Starting, Idle, Closed. A finished turn that still waits shows **Waiting**
+  with a still blue dashed circle, while Running keeps the moving play mark;
+  the Kontor button in a chat keeps its still blue building. The row note names
+  what it waits for: "Waiting for 1 background task", "Waiting for 2 other
+  chats" or "Waiting for 1 background task and 2 other chats". Running keeps
+  the reported task total ("2 background tasks"); a heartbeat between runs
+  stays Idle and says "1 background task · none running". **Waiting** is a state
+  shortcut directly after **Running**. It and its count hold the rows that show
+  Waiting: a chat with unfinished work that shows Needs input or Error is listed
+  under that state instead. **More → Background tasks** still lists every
+  session with reported work, whatever state it shows. **Idle** lists no chat
+  with unfinished work, while **Attention** still includes a finished unread chat
+  that waits. The Overview says "N waiting" beside "N running", its idle number
+  is the **Idle** filter's, and an epic whose chats run or wait is **In
+  progress**. Waiting and background counts are live runtime state from the
+  direct directory only. On a shared-catalog read, or a complete read whose
+  sessions carry neither a waiting nor a background-work count, the state count,
+  the matching count and an empty list say unavailable rather than zero, in
+  Sessions and in the switcher; the Overview leaves the waiting number out.
+  Until a read is complete, Waiting is never shown as 0, and a complete read
+  without any chat shows 0. Each counter is read as strictly as
+  Paseo validates it: a malformed one, or one the host stops reporting, shows
+  as not reported and is never carried forward. Switching models or taking over
+  stays blocked while a background task runs. The manifest requires Paseo
+  `>=0.19.1`.
 - **Reconnect reconciliation.** A dropped host marks the visible rows stale and
   stops claiming to be live. A new subscription snapshot triggers a fresh page
   walk before the directory is current again. Failed refreshes keep the last
@@ -1240,13 +1255,13 @@ For an ordinary project shortcut, see the [workspace rules](#sessions-navigator)
   no folder is selected, **Refresh options**. This never repeats a request to
   create a session.
 - **States filter in place.** The strip under the heading has **Last visited**,
-  **Last activity**, **Running**, **Questions** and **Errors**, each an icon over
-  its count, then **More** and **Kontor** (Building2). Hold or hover a state for
-  what it counts. Counts follow this host's non-archived sessions and the search;
-  partial, stale or unavailable reads show updating or unknown counts. **More**
-  lists All, Current, Idle, Favorites, Attention, Starting, Closed, Earlier
-  errors, Background tasks and Provider blocked with their counts, plus **Archived sessions**,
-  which Kontor lists. Provider blocked needs exact refusal evidence, so unchecked
+  **Last activity**, **Running**, **Waiting**, **Questions** and **Errors**, each
+  an icon over its count, then **More** and **Kontor** (Building2). Hold or hover
+  a state for what it counts. Counts follow this host's non-archived sessions
+  and the search; partial, stale or unavailable reads show updating or unknown
+  counts. **More** lists every state, including All, Current, Idle, Favorites,
+  Attention, Starting, Closed, Earlier errors, Background tasks and Provider
+  blocked, with their counts, plus **Archived sessions**, which Kontor lists. Provider blocked needs exact refusal evidence, so unchecked
   errors are never counted blocked or reported as a verified zero; the switcher
   never probes providers and opens that state in Kontor, which reads the
   evidence. Choosing any other state filters the list here; search narrows it.

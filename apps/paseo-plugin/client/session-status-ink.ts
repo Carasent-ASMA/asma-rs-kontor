@@ -18,6 +18,7 @@ export function surfaceIsDark(colors: Pick<Colors, "surface0">): boolean {
 function statusColor(status: StatusFilter | null, colors: Colors): string {
   switch (status) {
     case "running": return colors.accent;
+    case "waiting": return composerRunningInk(colors);
     case "error": return colors.statusDanger;
     case "needs_input": return colors.statusWarning;
     case "attention": return colors.statusSuccess;

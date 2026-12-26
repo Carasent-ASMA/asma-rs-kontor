@@ -71,6 +71,8 @@ const DOCUMENTS: Record<string, SettingsDocument> = {
   organization: { snapshot: cachedSnapshot(settingsSnapshot), subscribe: subscribeSettings, save: saveSettings },
   keyboard: { snapshot: cachedSnapshot(keyboardSnapshot), subscribe: subscribeKeyboard, save: saveKeyboard },
   "host-monitor": { snapshot: cachedSnapshot(hostMonitorSnapshot), subscribe: subscribeHostMonitor, save: saveHostMonitor },
+  // Stays off: there is no Paseo tab row here to hide. Without it the Kontor sidebar view does not render.
+  "hide-chat-tabs": { snapshot: cachedSnapshot(() => ({ values: { hideChatTabs: false }, revision: "fixture-1", saving: false })), subscribe: () => () => {}, save: async () => false },
 };
 
 /** The server whose Kontor draws a surface; Paseo gives each installation its own settings. */

@@ -101,17 +101,26 @@ describe("DenseSessionRow", () => {
   });
 
   it("shows reported background work on the row note and keeps it spoken", () => {
-    const running = row(undefined, undefined, undefined, { backgroundWork: { count: 2, runningCount: 1 } });
+    const running = row(undefined, undefined, undefined, { status: "running", backgroundWork: { count: 2, runningCount: 1 } });
     expect(text(byTestId(running.tree, "session-row-note"))).toBe("2 background tasks · 1 running");
+    expect(byTestId(running.tree, "session-row-note").props.numberOfLines).toBe(1);
     expect(running.body.props.accessibilityLabel).toContain("2 background tasks · 1 running");
 
-    // Reported work with nothing running is "waiting", so a heartbeat cannot read as work in progress.
-    const waiting = row(undefined, undefined, undefined, { backgroundWork: { count: 1, runningCount: 0 } });
-    expect(text(byTestId(waiting.tree, "session-row-note"))).toBe("1 background task · waiting");
+    // Reported work with nothing running says so: "waiting" now names a state, which a sleeping heartbeat is not in.
+    const sleeping = row(undefined, undefined, undefined, { backgroundWork: { count: 1, runningCount: 0 } });
+    expect(text(byTestId(sleeping.tree, "session-row-note"))).toBe("1 background task · none running");
 
     // A reported zero and a host that reports no field both show nothing.
     expect(byTestId(row(undefined, undefined, undefined, { backgroundWork: { count: 0 } }).tree, "session-row-note")).toBeUndefined();
     expect(byTestId(row().tree, "session-row-note")).toBeUndefined();
+  });
+
+  it("says a finished chat that still waits is Waiting, and lets what it waits for wrap", () => {
+    const { body, tree } = row(undefined, undefined, undefined, { waitingOn: 3, backgroundWork: { count: 1 }, requiresAttention: true, attentionReason: "finished" });
+    expect(body.props.accessibilityLabel).toContain("Route review. Waiting. ");
+    expect(body.props.accessibilityLabel).not.toContain("Turn finished");
+    expect(text(byTestId(tree, "session-row-note"))).toBe("Waiting for 1 background task and 2 other chats");
+    expect(byTestId(tree, "session-row-note").props.numberOfLines).toBe(2);
   });
 
   it("toggles a selectable row once on Space, ignoring a held key and other keys", () => {

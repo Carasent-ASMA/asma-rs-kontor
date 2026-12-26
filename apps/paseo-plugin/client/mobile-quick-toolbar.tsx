@@ -131,7 +131,7 @@ type ToolbarProps = {
   onStatus(status: StatusFilter): void; onFilters(): void; onChooser(): void;
 };
 
-/** Kontor's compact state toolbar: More opens the nine shortcuts' chooser and Filters the full filter page, which holds the other states. */
+/** Kontor's compact state toolbar: More opens the quick shortcuts' chooser and Filters the full filter page, which holds the other states. */
 export function MobileQuickToolbar(props: ToolbarProps) {
   const { colors, status, counts } = props;
   const help = useControlHelp("");

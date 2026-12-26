@@ -31,7 +31,7 @@ import { buildOrganizationTree, flattenOrganizationTree, sessionState, type Orga
 import { byLastActivity, totalsDetail, type SessionTotals } from "./session-row-format";
 import { heldOrder, type HeldOrder } from "./list-order";
 import { sessionSeparated } from "./organization-order";
-import { backgroundUnavailable, type SessionStateCount } from "./session-state-counts";
+import { backgroundUnavailable, waitingUnavailable, type SessionStateCount } from "./session-state-counts";
 import { SessionPulseContext, SessionStateMarker } from "./session-state-marker";
 import { startSwitchCounts, type SwitchView } from "./session-state-shortcuts";
 import { SessionLayoutControl } from "./session-layout-control";
@@ -613,10 +613,13 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
   const muted = { color: colors.foregroundMuted, fontSize: 12, lineHeight: 16, paddingHorizontal: 10, paddingVertical: 4 } as const;
   let empty: string | null = null;
   const backgroundGap = status === "background" ? backgroundUnavailable(archive.directory) : null;
+  const waitingGap = status === "waiting" ? waitingUnavailable(archive.directory) : null;
+  const filterGap = backgroundGap ?? waitingGap;
   // An empty list proves nothing until the host was read: loading, connecting and offline are not "no sessions".
   const unread = status !== "recent" && !directory.entries.length && directory.lastUpdatedAt === null;
   if (unread) empty = "No sessions have been read from this host yet.";
   else if (!rows.length && backgroundGap) empty = `No Background tasks shown: ${backgroundGap}.`;
+  else if (!rows.length && waitingGap) empty = `No Waiting shown: ${waitingGap}.`;
   else if (!rows.length && !readComplete && status !== "recent") empty = "No match yet. The session list is not complete.";
   else if (!rows.length && query.trim()) empty = `No ${status === "recent" ? "" : `${quickFilterLabel(status)} `}session matches “${query.trim()}”.`;
   else if (!rows.length && project) empty = "No sessions in this view for " + project.name + ".";
@@ -672,7 +675,7 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
     {empty ? <Text testID="kontor-switch-empty" style={{ ...muted, fontSize: 12, lineHeight: 16, paddingVertical: 10 }}>{empty}</Text> : null}
     <View style={{ borderTopWidth: 1, borderColor: colors.border, marginTop: 6, paddingTop: 4, gap: 2 }}>
       <View style={{ flexDirection: "row", alignItems: "center", gap: 6, minHeight: 32 }}>
-        <Text testID="kontor-switch-count" style={{ ...muted, flex: 1 }}>{unread ? "Total unavailable" : backgroundGap ? `${shownCount} shown · total unavailable` : tree ? groupedCount : `${shownCount} of ${total}`}</Text>
+        <Text testID="kontor-switch-count" style={{ ...muted, flex: 1 }}>{unread ? "Total unavailable" : filterGap ? `${shownCount} shown · total unavailable` : tree ? groupedCount : `${shownCount} of ${total}`}</Text>
         {hiddenCount > 0 ? <Action small label={tree ? "Show more" : `Show ${hiddenCount} more`}
           accessibilityLabel={tree ? "Show all hidden rows in the open groups" : `Show the other ${hiddenCount} of ${total}`} colors={colors} onPress={() => setRevealed(true)} /> : null}
         {status === "recent" ? <Action small label="Clear recent" accessibilityLabel="Clear recent on this device" colors={colors} onPress={() => clearRecent(hostId)} /> : null}

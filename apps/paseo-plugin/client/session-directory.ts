@@ -94,6 +94,8 @@ export type DirectoryEntry = {
   readonly activeTurnStartedAt?: string | null;
   /** Live background work the host reports; absent means it reported none at all. */
   readonly backgroundWork?: BackgroundWork;
+  /** Paseo's waiting count: counted background tasks plus other chats whose finish it awaits. Older hosts omit it. */
+  readonly waitingOn?: number;
   readonly cwd: string;
   readonly workspaceId: string | null;
   /** A display hint only. The review must read the same blocked revision. */
@@ -282,7 +284,7 @@ export function hasBackgroundWork(
   return (entry.backgroundWork?.count ?? 0) > 0;
 }
 
-/** Reported background work still running: Paseo counts such a session as Running. */
+/** Reported background work still running: model switch and takeover stay blocked while it runs. */
 export function hasRunningBackgroundWork(
   entry: Pick<DirectoryEntry, "backgroundWork">,
 ): boolean {
@@ -290,19 +292,39 @@ export function hasRunningBackgroundWork(
 }
 
 /**
- * Paseo's own running test (`agent-state-bucket`): a native turn, or reported
- * background work that is still running. One helper keeps the badge, the sort
- * rank and the Running filter from disagreeing about the same session.
+ * Paseo's waiting count: its reported `waitingOn` when present, else the
+ * running background tasks, as Paseo's own client rule does. One helper keeps
+ * the state, sort rank, filters and note from disagreeing about the number.
  */
+export function waitingOnCount(
+  entry: Pick<DirectoryEntry, "waitingOn" | "backgroundWork">,
+): number {
+  return entry.waitingOn ?? runningBackgroundWork(entry);
+}
+
+/** A native turn in progress. Waiting background work or awaited chats do not make a session Running. */
 export function isSessionRunning(
-  entry: Pick<DirectoryEntry, "status" | "backgroundWork">,
+  entry: Pick<DirectoryEntry, "status">,
 ): boolean {
-  return entry.status === "running" || hasRunningBackgroundWork(entry);
+  return entry.status === "running";
+}
+
+/** Paseo's waiting test: not running, and its waiting count is above zero. */
+export function isSessionWaiting(
+  entry: Pick<DirectoryEntry, "status" | "waitingOn" | "backgroundWork">,
+): boolean {
+  return !isSessionRunning(entry) && waitingOnCount(entry) > 0;
 }
 
 /** A whole, non-negative task count, as Paseo's own wire schema requires. */
 function isTaskCount(value: unknown): value is number {
   return Number.isSafeInteger(value) && (value as number) >= 0;
+}
+
+/** Paseo's wire `waitingOn`: a whole, non-negative count; absent or malformed is not reported. */
+function readWaitingOn(agent: unknown): number | undefined {
+  const value = (agent as { waitingOn?: unknown }).waitingOn;
+  return isTaskCount(value) ? value : undefined;
 }
 
 /**
@@ -392,6 +414,7 @@ export function toDirectoryEntry(
   };
   const attentionReason = agent.attentionReason ?? null;
   const backgroundWork = readBackgroundWork(agent);
+  const waitingOn = readWaitingOn(agent);
   return {
     id: agent.id,
     title,
@@ -409,6 +432,7 @@ export function toDirectoryEntry(
     activeTurn: agent.activeTurn !== null && agent.activeTurn !== undefined,
     activeTurnStartedAt: agent.activeTurn?.startedAt ?? null,
     ...(backgroundWork === undefined ? {} : { backgroundWork }),
+    ...(waitingOn === undefined ? {} : { waitingOn }),
     cwd,
     workspaceId: agent.workspaceId ?? null,
     ...usage,
@@ -440,9 +464,9 @@ function latestHostTime(rows: Iterable<{ readonly updatedAt: string; readonly cr
 }
 
 /**
- * Current needs input, error, running, attention, then other sessions.
- * Retained error notices stay in history and never promote the current state.
- * Running includes reported background work, as Paseo's own state bucket does.
+ * Current needs input, error, running, waiting, attention, then other sessions,
+ * following Paseo's state order. Retained error notices stay in history and
+ * never promote the current state.
  */
 function stateBucketRank(entry: DirectoryEntry): number {
   if (entry.needsInput) {
@@ -454,10 +478,13 @@ function stateBucketRank(entry: DirectoryEntry): number {
   if (isSessionRunning(entry)) {
     return 2;
   }
-  if (hasSessionAttention(entry)) {
+  if (isSessionWaiting(entry)) {
     return 3;
   }
-  return 4;
+  if (hasSessionAttention(entry)) {
+    return 4;
+  }
+  return 5;
 }
 
 /** Display order only. The directory never changes a native session. */

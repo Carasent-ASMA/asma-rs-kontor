@@ -24,6 +24,9 @@ export type FixtureAgent = NativeTelemetry & {
   updatedAt: string;
   lastUserMessageAt?: string | null;
   activeTurn?: { startedAt: string } | null;
+  /** Paseo's counted background tasks plus other chats whose finish it awaits. */
+  waitingOn?: number;
+  backgroundWork?: { count: number; runningCount?: number };
   cwd: string;
   workspaceId: string | null;
   provider: string;
@@ -68,6 +71,7 @@ type Seed = {
   promptMinutes?: number;
   labels?: Record<string, string>; needsInput?: boolean; attention?: FixtureAgent["attentionReason"];
   archived?: boolean; project?: { projectKey: string; projectName: string } | null; model?: string;
+  waitingOn?: number; backgroundWork?: FixtureAgent["backgroundWork"];
 };
 
 function session(seed: Seed): FixtureSession {
@@ -85,6 +89,8 @@ function session(seed: Seed): FixtureSession {
       cwd: workspace?.directory ?? `/work/scratch/${seed.id}`, workspaceId: workspace?.id ?? null,
       // Every synthetic seat runs at Claude's default permissions, so a takeover has a reported mode to keep.
       provider: "claude", model: seed.model ?? "claude-opus-5-5", currentModeId: "default", parentAgentId: null, labels: seed.labels ?? {},
+      ...(seed.waitingOn === undefined ? {} : { waitingOn: seed.waitingOn }),
+      ...(seed.backgroundWork === undefined ? {} : { backgroundWork: seed.backgroundWork }),
     },
     project: project ? { ...project, workspaceName: workspace?.name ?? null } : null,
   };
@@ -184,6 +190,25 @@ export function roleSessions(): FixtureSession[] {
     session({ id: "agt_conflict_labels", title: "ASMA-99103 release notes", ws: "wks_tsw_99103", status: "running", minutes: 3, labels: kontor("ASMA-99101", { "kontor.role": "SWE", role: "tpm", task: "ASMA-99103" }) }),
     session({ id: "agt_revb_label", title: "Second look at PR 812", ws: "wks_desk_review", status: "idle", minutes: 22, labels: { desk: "PR Review", pr: "812", role: "rev_b" } }),
     session({ id: "agt_aud_long", title: "AUD • ASMA-99206 offline sync reconciliation audit for shared field devices", ws: "wks_tsw_99202", status: "idle", minutes: 16, project: MOBILE, labels: { workstream: "Mobile field operations and offline sync across shared devices", epic: "ASMA-99201", "kontor.role": "AUD", "jira.issue": "ASMA-99206" } }),
+  ];
+}
+
+/** Fictional chats comparing Paseo's Running, Waiting and idle/heartbeat cases in a plain list. */
+export function waitingSessions(): FixtureSession[] {
+  const labels = kontor("ASMA-99101", {});
+  return [
+    session({ id: "agt_wait_running", title: "Running: turn in progress, no tasks", ws: "wks_esw_99101", status: "running", minutes: 1, labels }),
+    session({ id: "agt_wait_running_tasks", title: "Running: turn in progress with 2 tasks", ws: "wks_esw_99101", status: "running", minutes: 2, labels, waitingOn: 2, backgroundWork: { count: 2 } }),
+    session({ id: "agt_wait_one_task", title: "Waiting: for 1 background task", ws: "wks_esw_99101", status: "idle", minutes: 3, labels, waitingOn: 1, backgroundWork: { count: 1 } }),
+    session({ id: "agt_wait_two_chats", title: "Waiting: for 2 other chats", ws: "wks_esw_99101", status: "idle", minutes: 4, labels, waitingOn: 2 }),
+    session({ id: "agt_wait_both", title: "Waiting: for 1 background task and 2 other chats", ws: "wks_esw_99101", status: "idle", minutes: 5, labels, waitingOn: 3, backgroundWork: { count: 1 } }),
+    session({ id: "agt_wait_finished", title: "Waiting: finished and unread", ws: "wks_esw_99101", status: "idle", minutes: 6, labels, waitingOn: 1, backgroundWork: { count: 1 }, attention: "finished" }),
+    session({ id: "agt_wait_needs_input", title: "Needs input: with 1 background task", ws: "wks_esw_99101", status: "idle", minutes: 7, labels, needsInput: true, waitingOn: 1, backgroundWork: { count: 1 } }),
+    session({ id: "agt_wait_error", title: "Error: with 1 background task", ws: "wks_esw_99101", status: "error", minutes: 8, labels, attention: "error", waitingOn: 1, backgroundWork: { count: 1 } }),
+    session({ id: "agt_wait_heartbeat", title: "Idle: sleeping heartbeat", ws: "wks_esw_99101", status: "idle", minutes: 9, labels, backgroundWork: { count: 1, runningCount: 0 } }),
+    session({ id: "agt_wait_idle", title: "Idle: nothing waiting", ws: "wks_esw_99101", status: "idle", minutes: 10, labels }),
+    session({ id: "agt_wait_unread", title: "Finished unread: nothing waiting", ws: "wks_esw_99101", status: "idle", minutes: 11, labels, attention: "finished" }),
+    session({ id: "agt_wait_script", title: "Changes by itself: Running, then Waiting, then finished", ws: "wks_esw_99101", status: "running", minutes: 0, labels }),
   ];
 }
 
