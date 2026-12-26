@@ -28,6 +28,7 @@ vi.mock("@getpaseo/plugin/client", () => ({
   useHosts: () => model.hosts,
   useAgents: () => [],
   useWorkspaces: () => [],
+  useSettings: () => ({ status: "loading" }),
 }));
 vi.mock("@getpaseo/plugin/client/react-native", () => ({ useToast: () => ({ error: () => {}, show: () => {} }) }));
 vi.mock("../client/use-session-directory", () => ({

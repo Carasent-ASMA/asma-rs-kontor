@@ -19,7 +19,7 @@ vi.mock("react-native", () => {
   const Plain = ({ children }: { children?: ReactNode }) => runtime.React.createElement("div", null, typeof children === "function" ? null : children);
   return { View: Plain, Text: Plain, Pressable: Plain, ScrollView: Plain, Platform: { OS: "web" } };
 });
-vi.mock("@getpaseo/plugin/client", () => ({ useHosts: () => runtime.hosts, useAgents: () => [], useWorkspaces: () => [], useRpc: () => async () => null }));
+vi.mock("@getpaseo/plugin/client", () => ({ useHosts: () => runtime.hosts, useAgents: () => [], useWorkspaces: () => [], useRpc: () => async () => null, useSettings: () => ({ status: "loading" }) }));
 vi.mock("@getpaseo/plugin/client/ui", () => ({ SidebarRow: ({ onPress }: { onPress(): void }) => runtime.React.createElement("button", { id: "row", onClick: onPress }) }));
 vi.mock("@getpaseo/plugin/client/react-native", () => ({ Icon: () => null, useToast: () => ({ error() {}, show() {} }) }));
 vi.mock("../client/anchored-menu", () => ({ AnchoredMenu: () => null, MenuItem: () => null }));

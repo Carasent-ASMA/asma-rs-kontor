@@ -69,6 +69,28 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- The Kontor Paseo plugin's **More → Settings → Hide chat tabs** device setting
+  hides Paseo's workspace tab row while a chat is open and the Kontor sidebar
+  view is shown; the row stays for a file or terminal (ASMA-9792).
+- `kontor git commit --auto [--auto-provider ai|heuristic]`, `kontor acp` and
+  `kontor acpupr` can write the commit message through
+  `project.commit_message` (`service`, `prompt_file`, `user_env`, `token_env`)
+  and fall back to a simple filename-based message with one reason line. The
+  option is the default when no `-m` message and no `--force` is given, `-m` with
+  `--auto` is refused, the prompt diff comes from one temporary-index snapshot of
+  exactly the committed content, and the service request has no redirects, a
+  90-second bound, a bounded answer, login redaction and configured login
+  variables removed from Git children and hooks. `--pull` runs before the commit
+  flow, stops on conflicts, warns and skips a branch without upstream tracking,
+  and only previews in `--dry-run`; `--print-prompt` and `--transition`/`--repo`
+  completion are available on the new shortcuts. The prompt template now has a
+  single fixed scope sentence. Generated subjects on a branch with the project
+  tracker key keep the key and use the Jira issue type when it is available,
+  the token environment variable has no built-in project default, and the
+  heuristic uses the repository folder name as it is.
+- If files or the index change while `kontor git commit --auto`, `kontor acp` or
+  `kontor acpupr` is generating a message, the commit stops before staging or
+  committing with exit code 1 and says nothing was committed.
 - `kontor fleet show`, `resolve`, `dispatch`, `result`, `recover` and
   `authorize-recovery` hand over to the workflow pack's `kontor-fleet` program
   with explicit options, help, Tab completion, and the program's exit code.
@@ -82,6 +104,17 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `--no-supervise`.
 - `project.cli.operations` may name `fleet` to hand `show`, `resolve`,
   `dispatch`, `result`, `recover` and `authorize-recovery` to `kontor fleet`.
+- `kontor plan validate`, `sync`, `render`, `export` and `check-changes`
+  hand over to the workflow pack's `kontor-fleet` program, which runs the
+  shared `plan_graph.py` validator moved into
+  `workflow/skills/epic-orchestration/scripts/kontor_fleet/`. The project key
+  is `project.tracker.project_key` of the selected config folder; an explicit
+  `--project-key` wins. Only that key is read, so a missing fleet, an
+  unfinished snapshot or a stopped service does not hinder a plan check. The
+  standalone validator runs with `--project-key KEY` before its command, in
+  any folder, using only the Python standard library. `project.cli.operations`
+  may name `plan` to hand `validate`, `sync`, `render` and `export` to
+  `kontor plan`. An older `kontor` has no `plan` command.
 - `kontor jira create`, `kontor jira describe` and `kontor jira assign` are
   local Jira write commands with no daemon, credential file or MCP tool. Their
   closed Markdown-to-ADF converter lives in `kontor-jira` and accepts headings,
@@ -225,6 +258,17 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `add`, existing worktrees of the chosen module for `remove`, and catalog
   modules for `--mod`. `project.cli.operations` may name `worktree`; an older
   `kontor` has none of these commands or the operation.
+- `kontor session key <KEY>` sets the calling ad hoc lead chat's visible Jira
+  key and `jira.issue` label through Paseo. Jira resolves a ticket to its epic;
+  `--as-given` uses KEY directly without Jira, config folder or login, and
+  `--correct` replaces an existing key. Branch creation and accepted dispatch
+  set the key too. The Paseo plugin exposes `set_chat_key` with `key` and
+  optional `correct` beside `propose_chat_topic`, running the installed `asma`
+  executable with the chat's `PASEO_AGENT_ID`. Existing keys follow the visible
+  name: a missing or different `jira.issue` label is repaired from a keyed name
+  without `--correct`, and an `LSA • ADHOC • <topic>` name stays settable
+  regardless of the label. A resolved epic key is reported with the ticket key
+  it came from.
 - `kontor shell-init --shell zsh|fish` prints plain shell setup for dynamic
   completion driven by the installed binary, plus a guarded alias function and
   completion when the selected configuration sets `project.cli.alias`. The alias
@@ -287,7 +331,13 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
-- The pull request review desk marks "A person must look" as pending when an unreadable file, a specialist left out or an open leak or lost-data question remains, tests each model's limits alone with its own hour of rest, and looks up a slow review room instead of creating a second one (ASMA-9741).
+- The pull request review desk shows "A person must look" as pending when a file
+  nobody can read, a specialist left out or an open question about a leak or
+  lost data remains. It tests each model's limits alone with its own hour of
+  rest, looks up a slow review room instead of creating a second one, and lets a
+  session go on after a cut connection (ASMA-9741).
+- The fleet program reads each settings text once per command instead of up to
+  50 times (ASMA-9802).
 - Kontor's worker continuation accepts ZeroSub 1.46.0 and every later 1.x
   release. Before, it accepted only 1.46.0 (ASMA-9780).
 - Kontor's smallest text is 12 px, always on a 16 px line. Every button, select

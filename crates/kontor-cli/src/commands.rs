@@ -25,7 +25,9 @@ use clap_complete::engine::{ArgValueCandidates, ArgValueCompleter, CompletionCan
 use kontor_mcp::{ArgType, CallerTier, REGISTRY, ToolSpec};
 
 /// Command groups declared directly in the CLI beside the registry commands.
-pub(crate) const EXPLICIT_GROUPS: &[&str] = &["fleet", "git", "jira", "worktree"];
+pub(crate) const EXPLICIT_GROUPS: &[&str] = &[
+    "fleet", "git", "jira", "plan", "session", "worktree", "acp", "acpupr",
+];
 
 /// The only spellings `str::parse::<bool>` accepts.
 const BOOL_VALUES: &[&str] = &["true", "false"];
@@ -126,9 +128,52 @@ fn explicit_command(name: &str) -> Command {
         "fleet" => fleet_group(),
         "git" => git_group(),
         "jira" => jira_group(),
+        "plan" => crate::fleet::plan_group(),
+        "session" => session_group(),
         "worktree" => worktree_group(),
+        "acp" => acp_command(false),
+        "acpupr" => acp_command(true),
         other => panic!("explicit command group {other} is not declared"),
     }
+}
+
+/// The `session` group: local chat identity changes with no route or credential.
+fn session_group() -> Command {
+    Command::new("session")
+        .about("Change how this chat identifies its work.")
+        .subcommand_required(true)
+        .arg_required_else_help(true)
+        .subcommand(
+            Command::new("key")
+                .about("Set this ad hoc lead chat's visible Jira key and jira.issue label.")
+                .arg(
+                    Arg::new("key")
+                        .value_name("KEY")
+                        .required(true)
+                        .action(ArgAction::Set)
+                        .allow_hyphen_values(true)
+                        .help("Jira issue key whose epic or own key names the chat"),
+                )
+                .arg(
+                    Arg::new("correct")
+                        .long("correct")
+                        .action(ArgAction::SetTrue)
+                        .help("Replace an already set Jira key on this lead chat"),
+                )
+                .arg(
+                    Arg::new("as_given")
+                        .long("as-given")
+                        .action(ArgAction::SetTrue)
+                        .help("Use KEY as the chat key without reading Jira or configuration"),
+                )
+                .arg(
+                    Arg::new("config_dir")
+                        .long("config-dir")
+                        .value_name("PATH")
+                        .action(ArgAction::Set)
+                        .help("Selected project config folder; overrides KONTOR_CONFIG_DIR"),
+                ),
+        )
 }
 
 /// The `fleet` group: it starts the workflow pack's own program.
@@ -431,6 +476,154 @@ fn jira_project_root_arg() -> Arg {
         .help("Workspace root used to find the branch name for completion")
 }
 
+fn auto_provider_arg() -> Arg {
+    Arg::new("auto_provider")
+        .long("auto-provider")
+        .value_name("PROVIDER")
+        .action(ArgAction::Set)
+        .value_parser(["ai", "heuristic"])
+        .default_value("ai")
+        .add(ArgValueCandidates::new(|| {
+            vec![
+                CompletionCandidate::new("ai"),
+                CompletionCandidate::new("heuristic"),
+            ]
+        }))
+        .help("Provider used with --auto (default: ai)")
+}
+
+fn acp_repo_arg() -> Arg {
+    Arg::new("repo")
+        .long("repo")
+        .value_name("NAME")
+        .action(ArgAction::Set)
+        .add(ArgValueCompleter::new(|current: &std::ffi::OsStr| {
+            crate::git::repo_completion(current)
+        }))
+        .help("Target repository, path or workspace root alias")
+}
+
+fn acp_transition_arg() -> Arg {
+    Arg::new("transition")
+        .long("transition")
+        .value_name("TRANSITION")
+        .action(ArgAction::Set)
+        .allow_hyphen_values(true)
+        .add(ArgValueCompleter::new(|current: &std::ffi::OsStr| {
+            crate::git::commit_transition_completion(current)
+        }))
+        .help("With --create-pr, transition the branch issue after the PR is open")
+}
+
+fn acp_flag(name: &'static str, long: &'static str, help: &'static str) -> Arg {
+    Arg::new(name)
+        .long(long)
+        .action(ArgAction::SetTrue)
+        .help(help)
+}
+
+fn acp_command(upr: bool) -> Command {
+    let (name, about) = if upr {
+        (
+            "acpupr",
+            "Auto-commit with a generated message, push, open a pull request and include untracked files.",
+        )
+    } else {
+        (
+            "acp",
+            "Auto-commit with a generated message and push the branch.",
+        )
+    };
+    let mut command = Command::new(name)
+        .about(about)
+        .arg(acp_repo_arg())
+        .arg(auto_provider_arg())
+        .arg(acp_flag(
+            "allow_protected_push",
+            "allow-protected-push",
+            "Allow pushing a protected branch and append the policy notice",
+        ))
+        .arg(acp_flag(
+            "include_unstaged",
+            "include-unstaged",
+            "Also include changed tracked files that are not staged",
+        ))
+        .arg(acp_flag(
+            "print_prompt",
+            "print-prompt",
+            "Print the rendered prompt before requesting a generated commit message",
+        ))
+        .arg(acp_flag(
+            "force_release",
+            "force-release",
+            "Append --force-release to the commit message body",
+        ))
+        .arg(acp_transition_arg())
+        .arg(acp_flag(
+            "pull",
+            "pull",
+            "Pull latest changes before the commit flow",
+        ))
+        .arg(acp_flag(
+            "dry_run",
+            "dry-run",
+            "Run every preflight and show planned commands without changing anything",
+        ))
+        .arg(acp_flag(
+            "skip_build",
+            "skip-build",
+            "Append [skip build] to the commit message body",
+        ))
+        .arg(
+            Arg::new("config_dir")
+                .long("config-dir")
+                .value_name("PATH")
+                .action(ArgAction::Set)
+                .help("Selected project config folder; overrides KONTOR_CONFIG_DIR"),
+        )
+        .arg(
+            Arg::new("project_root")
+                .long("project-root")
+                .value_name("PATH")
+                .action(ArgAction::Set)
+                .help("Workspace root; defaults to walking up to the repository catalog"),
+        );
+    if !upr {
+        command = command
+            .arg(acp_flag(
+                "include_untracked",
+                "include-untracked",
+                "Also include non-ignored untracked files",
+            ))
+            .arg(acp_flag(
+                "skip_jira_key",
+                "skip-jira-key",
+                "Append --skip-jira-key to the commit message body",
+            ))
+            .arg(acp_flag(
+                "create_pr",
+                "create-pr",
+                "After a successful push, create or reuse the GitHub pull request",
+            ))
+            .arg(acp_flag(
+                "close_source_branch",
+                "close-source-branch",
+                "Preserve compatibility with commit flow settings; branch deletion is controlled by repository merge settings",
+            ))
+            .arg(acp_flag(
+                "keep_branch",
+                "keep-branch",
+                "Preserve compatibility with commit flow settings; branch deletion is controlled by repository merge settings",
+            ))
+            .arg(acp_flag(
+                "force",
+                "force",
+                "With --create-pr, push the branch and open the PR without creating a commit",
+            ));
+    }
+    command
+}
+
 /// The `git` group: local Git inspection with no route or credential.
 fn git_group() -> Command {
     Command::new("git")
@@ -443,6 +636,9 @@ fn git_group() -> Command {
                 .value_name("NAME")
                 .global(true)
                 .action(ArgAction::Set)
+                .add(ArgValueCompleter::new(|current: &std::ffi::OsStr| {
+                    crate::git::repo_completion(current)
+                }))
                 .help("Target repository, path or workspace root alias"),
         )
         .subcommand(
@@ -601,6 +797,25 @@ fn git_group() -> Command {
                         .action(ArgAction::Set)
                         .allow_hyphen_values(true)
                         .help("Commit message for the selected changes"),
+                )
+                .arg(
+                    Arg::new("auto")
+                        .long("auto")
+                        .action(ArgAction::SetTrue)
+                        .help("Generate the commit message from the selected changes"),
+                )
+                .arg(auto_provider_arg())
+                .arg(
+                    Arg::new("print_prompt")
+                        .long("print-prompt")
+                        .action(ArgAction::SetTrue)
+                        .help("Print the rendered prompt before requesting a generated commit message"),
+                )
+                .arg(
+                    Arg::new("pull")
+                        .long("pull")
+                        .action(ArgAction::SetTrue)
+                        .help("Pull the branch before the commit flow"),
                 )
                 .arg(
                     Arg::new("include_unstaged")

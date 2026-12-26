@@ -40,5 +40,6 @@ export function deferredReact() {
     useEffect: (fn: () => (() => void) | void, deps: unknown[]) => { const s = slot(); cursor++; if (s.deps && deps.every((d, i) => Object.is(d, s.deps![i]))) return; s.deps = deps; effects.push(() => { s.cleanup?.(); s.cleanup = fn(); }); },
   };
   const render = <T>(draw: () => T) => { cursor = 0; const value = draw(); for (const run of effects.splice(0)) run(); return value; };
-  return { react, render };
+  const unmount = () => { for (const s of slots) { s.cleanup?.(); delete s.cleanup; } };
+  return { react, render, unmount };
 }

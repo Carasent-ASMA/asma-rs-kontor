@@ -1,12 +1,19 @@
 import { constants } from "node:fs";
 import { access, stat } from "node:fs/promises";
 import { homedir, userInfo } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { delimiter, dirname, isAbsolute, join } from "node:path";
 
 /** Compatibility for existing ASMA hosts that predate explicit project selection. */
 export const LEGACY_ASMA_PROJECT = { key: "ASMA", organization: "Carasent-ASMA", site: "https://carasent.atlassian.net" };
 export const ASMA_COMMAND_ENV = "KONTOR_PLUGIN_ASMA_COMMAND";
 export const ASMA_WORKSPACE_ENV = "KONTOR_PLUGIN_ASMA_WORKSPACE";
+
+/** Environment for one trusted executable: its own folder first on PATH, then the existing PATH. */
+export function asmaEnvironment(command: string, env: NodeJS.ProcessEnv = process.env, extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
+  const folder = dirname(command);
+  const existing = env.PATH ?? "";
+  return { ...env, ...extra, PATH: existing ? `${folder}${delimiter}${existing}` : folder };
+}
 
 export type AsmaCommandOptions = {
   env?: NodeJS.ProcessEnv;
