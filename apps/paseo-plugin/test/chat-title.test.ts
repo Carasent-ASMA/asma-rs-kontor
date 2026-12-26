@@ -271,11 +271,13 @@ describe("chat topic naming", () => {
       if (name === "plain") {
         expect(names).toEqual(["propose_chat_topic", "set_chat_key", "offer_new_lsa"]);
         expect(prompt).toContain("The title names the goal. Call propose_chat_topic as soon as the goal is clear, before lengthy work, and again in the same turn only when the person changes the goal. Never rename for a new task, step, check or blocker.");
+        expect(prompt).toContain("A title that differs from title.auto only in the Jira key was not renamed by the operator.");
         expect(descriptions).toContain("Name this chat after its goal through Kontor.");
         expect(descriptions).toContain("Call it again only when the person changes the goal.");
       } else {
         expect(names, name).toEqual(["offer_new_lsa"]);
         expect(prompt, name).not.toContain("The title names the goal.");
+        expect(prompt, name).not.toContain("A title that differs from title.auto only in the Jira key was not renamed by the operator.");
         expect(prompt, name).not.toContain("propose_chat_topic");
         expect(descriptions, name).toContain("Offer a side discussion that goes deeper or turns into a plan");
       }

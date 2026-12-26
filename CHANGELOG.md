@@ -498,6 +498,12 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   side work goes to a builder and QA on the tickets desk with `--side-work`,
   and a side discussion that goes deeper or turns into a plan is offered with
   `offer_new_lsa` (ASMA-9837, with the separate-work card in ASMA-9795).
+- The separate-work card appears after every completed lead turn, including a
+  turn started by an agent notice and a turn with more than 200 rows after its
+  user message; `now: true` from an agent-started turn opens at once while the
+  brake still stops the fourth automatic open in 24 hours. A lead title that
+  differs from `title.auto` only in the Jira key is not an operator rename, so
+  the lead still changes its goal title (ASMA-9795, ASMA-9837).
 - The pull request review desk takes its reviewer and advisors from the active
   fleet and `packs/advisors.yml`; `orchestration/review-desk.yml` names roles,
   companies and limits, falls through chains automatically, retries at once

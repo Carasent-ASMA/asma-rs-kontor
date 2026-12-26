@@ -1505,7 +1505,9 @@ use synthetic data; session-specific readback evidence stays outside the tree.
   topic, rechecks the same interactive LSA session with no `epic`, `ticket` or
   `task` label and its workspace and checkout, serializes the write with
   manual renames, then sends the name and label together and confirms by exact
-  title and label readback. A visible Jira key stays when the title changes.
+  title and label readback. A visible Jira key stays when the title changes; a
+  title that differs from `title.auto` only in the Jira key is not an operator
+  rename.
   Each confirmed rename atomically replaces the confirmation receipt bound to
   the exact creation, so creation reconciliation and takeover read the latest
   confirmed title. A failed or unconfirmed write leaves the previous title and
@@ -1523,14 +1525,17 @@ use synthetic data; session-specific readback evidence stays outside the tree.
   `offer_new_lsa` once with a
   proposed topic, an optional key and a short handoff covering decisions,
   constraints, open questions and next step; no secrets. If the ticket belongs
-  to an epic, pass the epic's key. The card offers **Open now** and **Keep it
-  here** while the chat keeps working; without an answer Kontor opens a new
-  lead after the **Separate-work time** (default 10 minutes), at once after the
-  person told the chat to work on its own, or sends the summary to an existing
-  open lead for that key. **Bring back here** returns the new lead's last
-  answer to the source chat and archives the new lead only after the send is
-  confirmed; the ticket stays. Work this chat cannot continue without is done
-  here. Small work that grows becomes big and then gets the card. Repeated
+  to an epic, pass the epic's key. Every completed turn may show the card,
+  including a turn started by an agent notice or a turn with a long timeline;
+  the card offers **Open now** and **Keep it here** while the chat keeps
+  working. Without an answer Kontor opens a new lead after the
+  **Separate-work time** (default 10 minutes), at once after the person told the
+  chat to work on its own (also in a turn an agent started), or sends the
+  summary to an existing open lead for that key. **Bring back here** returns
+  the new lead's last answer to the source chat and archives the new lead only
+  after the send is confirmed; the ticket stays. Work this chat cannot continue
+  without is done here. Small work that grows becomes big and then gets the
+  card. Repeated
   clicks and restarts use one fixed creation id, so a click and the timer
   never open two leads. Existing work follows the canonical lead and handoff
   rules. Keep secrets out of titles and summaries.
@@ -2862,14 +2867,18 @@ before lengthy work, and again in the same turn only when the person changes
 the goal, never for a new task, step, check or blocker. `set_chat_key` runs the installed `asma` executable's `session key` command
 with the tool context's agent id, optionally with `correct` when the person says
 an existing key is wrong, inside the title lock and with a time limit; it returns
-the command's line. After a successful turn, an offer appears on the timeline as a
-card with **Open now** and **Keep it here**; it opens at the host setting
-**Separate-work time** (`topic-offer` `waitMinutes`, default 10, 0 means click
-only) unless the person chooses, or at once when the chat passes `now: true` after
-the person told it to work on its own. Opening uses the source chat's provider,
-model, effort and permission mode, never wider; a keyed offer sets the key on the
-new lead through `asma session key` and reports a key failure on the card. An
-existing lead for the key receives the summary as a queued message instead, and
+the command's line. After any successful turn, including one started by an agent
+notice and one with more than 200 rows after its user message, an offer appears
+on the timeline as a card with **Open now** and **Keep it here**; it opens at the
+host setting **Separate-work time** (`topic-offer` `waitMinutes`, default 10, 0
+means click only) unless the person chooses, or at once when the chat passes
+`now: true` after the person told it to work on its own. The automatic-open brake
+still stops the fourth automatic open from one source chat in 24 hours and
+requires a person to write in a chat that Kontor opened. Opening uses the source
+chat's provider, model, effort and permission mode, never wider; a keyed offer
+sets the key on the new lead through `asma session key` and reports a key
+failure on the card. An existing lead for the key receives the summary as a
+queued message instead, and
 **Bring back here** queues the new lead's last answer to the source and archives
 the new lead only after that send is confirmed. A timer-started creation refusal
 that left no creation record retries once a minute at most ten times and shows
@@ -3023,6 +3032,8 @@ paseo plugin ls --json
 
 Rerun the same command after every upgrade. It keeps custom files, the active
 revision and existing bindings.
+
+When an update changes the text of a chat tool, OpenCode lead chats that are already loaded keep the old text and block new ones with 'Conflicting Paseo tool definition'. Reload the idle OpenCode lead chats after the update.
 
 - **State.** The prompts state lives under
   `<Paseo home>/plugin-state/kontor/session-prompts-v1/`. The Paseo home is

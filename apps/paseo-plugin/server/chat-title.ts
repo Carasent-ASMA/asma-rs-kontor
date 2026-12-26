@@ -30,7 +30,7 @@ const KONTOR_NOTICE_PREFIX = "Automatic Kontor notice, not from a person.";
 
 const naming = [
   "For this conversation only, propose_chat_topic renames this chat through Kontor. Never rename the session directly.",
-  "The title names the goal. Call propose_chat_topic as soon as the goal is clear, before lengthy work, and again in the same turn only when the person changes the goal. Never rename for a new task, step, check or blocker. Use 3–6 specific words, no prefix or sensitive details. Improve an operator's initial topic only if shorter, clearer and more informative. Respect a request to keep a name. A verified proposal names the chat immediately.",
+  "The title names the goal. Call propose_chat_topic as soon as the goal is clear, before lengthy work, and again in the same turn only when the person changes the goal. Never rename for a new task, step, check or blocker. Use 3–6 specific words, no prefix or sensitive details. Improve an operator's initial topic only if shorter, clearer and more informative. Respect a request to keep a name. A title that differs from title.auto only in the Jira key was not renamed by the operator. A verified proposal names the chat immediately.",
   "Search Jira as soon as the topic is clear and before creating a ticket.",
   "Use set_chat_key (not a shell command) when the person names a ticket or the discussion shows a ticket already exists, and after creating a ticket for this chat's own work. Tell the person which key is set. Jira may resolve the ticket to its epic, so the key that is set can be the ticket's epic. If several tickets fit, ask before setting one. If the ticket is closed, report that instead of using it. If set_chat_key refuses, tell the person the refusal and do not repeat the attempt. When the tool says that Paseo or Jira did not answer in time or that the command timed out, continue the work and call it once more after the next step. A ticket that is only mentioned, related, or for side work does not set this chat's key. One chat keeps one key. Pass correct only when the person says the existing key is wrong and should be replaced.",
 ].join("\n");
@@ -213,11 +213,6 @@ function labelsWithVisibleKey(labels: Readonly<Record<string, string>>, title: s
 
 function digest(value: unknown) {
   return createHash("sha256").update(JSON.stringify(value)).digest("hex");
-}
-
-function meaningful({ item }: Entry, record?: CreateRecord) {
-  return item.type === "user_message" && item.text.trim() !== "" && (!record || item.text !== record.request.bootstrapPrompt)
-    && !/<paseo-message\b|^\s*(?:hi|hey|hello)(?: adam)?[!.\s]*$/iu.test(item.text);
 }
 
 function trustedTail(page: History, id: string, record: CreateRecord, turnId: string) {
@@ -1134,8 +1129,6 @@ export function contributeChatTitles(server: PluginServerContext, root: string, 
       const history = await handle.timeline.refetch({ direction: "tail", projection: "canonical", limit: 200 });
       if (!trustedOfferTail(history, id, turnId) || !valid(history.agent) || history.epoch !== proposal.epoch
         || (history.activeSegmentStartSeq ?? 0) !== proposal.marker || history.window.maxSeq < proposal.through) return;
-      const latest = history.entries.findLast(entry => entry.item.type === "user_message");
-      if (latest?.turnId !== turnId || !meaningful(latest)) return;
       if (await hasOpenOffer(id)) return;
       await mkdir(dir, { recursive: true, mode: 0o700 });
       const minutes = await waitMinutes();
