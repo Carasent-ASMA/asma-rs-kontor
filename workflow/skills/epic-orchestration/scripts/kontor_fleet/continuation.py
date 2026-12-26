@@ -494,6 +494,9 @@ const client = createHostClient(owner ?? instance.listen, {
   },
   clientId:"kontor-direct-observe", clientType:"cli", connectTimeoutMs:5000,
   reconnect:{enabled:false},
+  // A gated read waits silently in fs.readSync for the owner. The server closes a
+  // connection silent for APPLICATION_SOCKET_LEASE_MS, so disable the heartbeat only there.
+  ...(operation?.gate!==undefined ? {livenessHeartbeat:false} : {}),
   ...(owner == null ? {
     localCredential:()=>daemonFiles.readLocalCredentialForTarget(home,instance.listen)??undefined
   } : {})

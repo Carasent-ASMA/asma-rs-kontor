@@ -19,6 +19,7 @@ import tempfile
 import time
 import uuid
 from contextlib import closing
+from contextvars import ContextVar
 from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
@@ -68,6 +69,19 @@ _WORKER_LIMIT = (
     "This worker reached a usage limit. Archive this worker and run the command again. "
     "A fresh worker starts then."
 )
+_SLOW_READS_LIMIT = 180
+_CHECKS_EXPIRED = (
+    f"The checks took longer than {direct.MAX_AGE} seconds; nothing was sent. "
+    "Run the same command again."
+)
+_SLOW_CHECKS_EXPIRED = (
+    f"The checks took longer than {_SLOW_READS_LIMIT} seconds; nothing was sent. "
+    "Run the same command again."
+)
+_SEAT_FALLBACK = (
+    "The checks could not be completed; nothing was sent. "
+    "Run the same command again."
+)
 
 
 class DispatchError(ValueError):
@@ -106,6 +120,48 @@ def _rows(*args: str) -> list[dict]:
     rows = _paseo(*args)
     require(isinstance(rows, list), "Expected native placement records.")
     return [direct._mapping(row) for row in rows]
+
+
+# One watcher round reads the project and workspace lists once for all jobs.
+# A restart never uses them: it starts its own list before each check.
+_listing = ContextVar("listing", default=None)
+
+
+def _listed(*args: str) -> list[dict]:
+    shared = _listing.get()
+    if shared is None:
+        return _rows(*args)
+    if args not in shared:
+        shared[args] = _rows(*args)
+    return shared[args]
+
+
+def _fresh_listing() -> None:
+    """A restart or a send never reads the round's shared lists."""
+    if _listing.get() is not None:
+        _listing.set(None)
+
+
+_SEAT_ID = re.compile(
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.IGNORECASE
+)
+
+
+def _seat_reason(error: BaseException, hidden: tuple[object, ...] = ()) -> str:
+    """Keep a real refusal reason, without ids, paths or account names."""
+    message = str(error).strip()
+    secrets = tuple(item for item in hidden if isinstance(item, str) and len(item) > 3)
+    if (
+        not isinstance(error, ValueError)
+        or not message
+        or "/" in message
+        or "\\" in message
+        or _SEAT_ID.search(message)
+        or any(item in message for item in secrets)
+        or any(ord(char) < 32 for char in message)
+    ):
+        return _SEAT_FALLBACK
+    return message
 
 
 def _session_key(key: str) -> None:
@@ -220,11 +276,11 @@ def _workspace(place: dict) -> None:
     space = "TSW • " + place["task"]
     if topic:
         require(project == "DESK • TICKETS", "Standalone ticket needs the Tickets desk.")
-    projects = [r["projectId"] for r in _rows("project", "ls") if r.get("name") == project]
+    projects = [r["projectId"] for r in _listed("project", "ls") if r.get("name") == project]
     require(projects == [place["project_id"]], "Project identity changed.")
     rows = [
         r
-        for r in _rows("workspace", "ls")
+        for r in _listed("workspace", "ls")
         if r.get("project") == project and (
             r.get("name") == space or (topic and str(r.get("name")).startswith(space + " • "))
         )
@@ -278,11 +334,11 @@ def _checkout(place: dict) -> None:
     )
 
 
-def _deadline(place: dict) -> None:
+def _deadline(place: dict, reason: str = "Placement window expired.") -> None:
     expiry = datetime.strptime(place["expires_at"], "%Y-%m-%dT%H:%M:%SZ").replace(
         tzinfo=timezone.utc
     )
-    require(datetime.now(timezone.utc) < expiry, "Placement window expired.")
+    require(datetime.now(timezone.utc) < expiry, reason)
 
 
 def _has_reservation(project: str, goal: str) -> bool:
@@ -1770,6 +1826,7 @@ def _supervise(
             or _remaining(place, attempt) <= 0
         ):
             return receipt
+        _fresh_listing()
         offset = next(i for i in reversed(range(len(rows))) if rows[i]["type"] in reply.INPUT_TYPES)
         last = rows[-2] if pool else continuation.closing(info["Status"], rows, attempt["provider"])
         silent = last is continuation.CUT_OFF
@@ -1887,11 +1944,15 @@ def _supervise(
                 lead_follow=lead_follow,
             )
             skipped = set()
+            slow_started = time.monotonic()
             while True:
-                route, target, valid_until = renew(reason, failure_text, skipped)
                 recheck()
+                route, target, renewed, refresh_route = renew(
+                    reason, failure_text, skipped
+                )
                 route()
                 require(_remaining(place, attempt) > 0, "Expired continuation.")
+                valid_until = renewed["receipt"]["body"]["selected_validity"]["valid_until"]
                 record = dict(
                     nonce=nonce,
                     reason=reason,
@@ -1988,6 +2049,21 @@ def _supervise(
             recheck()
             authorize()
             require(_remaining(place, attempt) > 0, "Expired continuation.")
+            latest = refresh_route()
+            valid_until = latest["receipt"]["body"]["selected_validity"]["valid_until"]
+            until = min(place["expires_at"], attempt["send_expiry"], valid_until)
+            deadline = datetime.strptime(until, "%Y-%m-%dT%H:%M:%SZ").replace(
+                tzinfo=timezone.utc
+            )
+            expiry = int(deadline.timestamp() * 1000)
+            if switching:
+                record["switch"]["expiry"] = expiry
+            else:
+                record["resume"]["expiry"] = expiry
+            require(
+                time.monotonic() - slow_started <= _SLOW_READS_LIMIT,
+                _SLOW_CHECKS_EXPIRED,
+            )
         except Exception:
             _save(project, goal, state, "accepted")
             raise
@@ -2018,6 +2094,10 @@ def _supervise(
             nonlocal reserved
             authorize()
             require(
+                time.monotonic() - slow_started <= _SLOW_READS_LIMIT,
+                _SLOW_CHECKS_EXPIRED,
+            )
+            require(
                 not reserved
                 and datetime.now(timezone.utc) < deadline
                 and continuation.snapshot(place, allow_descendant=allow_descendant)
@@ -2029,6 +2109,10 @@ def _supervise(
             _save(project, goal, state, "resuming")
 
             def confirm():
+                require(
+                    time.monotonic() - slow_started <= _SLOW_READS_LIMIT,
+                    _SLOW_CHECKS_EXPIRED,
+                )
                 require(
                     continuation.snapshot(place, allow_descendant=allow_descendant)
                     == (recovery["checkout"], work),
@@ -2153,6 +2237,7 @@ def _send(agent: str, prompt: str, release) -> None:
 
 
 def _start(path: Path, place: dict, attempt: dict, labels: dict, title: str, check: str) -> None:
+    _fresh_listing()
     command = [
         "run",
         "--title",
@@ -2820,11 +2905,12 @@ def _dispatch(
                         rejected.add(key)
                 elif alias not in destinations:
                     rejected.add(key)
+        excluded_accounts = tuple(sorted(rejected))
         route = direct.resolve_direct(
             path,
             host,
             binding,
-            unavailable_accounts=tuple(sorted(rejected)),
+            unavailable_accounts=excluded_accounts,
             excluded_vendors=excluded,
         )
         require(
@@ -2842,6 +2928,33 @@ def _dispatch(
             check_handoff(path, host, route)
             check_inputs()
 
+        def refresh_route():
+            # Choose the route again after slow checks, never transfer the pin.
+            latest = direct.resolve_direct(
+                path,
+                host,
+                binding,
+                unavailable_accounts=excluded_accounts,
+                excluded_vendors=excluded,
+            )
+            require(
+                all(
+                    latest[k] == route[k]
+                    for k in (
+                        "account",
+                        "provider",
+                        "model",
+                        "effort",
+                        "policy_hash",
+                        "host_hash",
+                    )
+                ),
+                "Placement changed before delivery.",
+            )
+            check_handoff(path, host, latest)
+            check_inputs()
+            return latest
+
         target = None
         if switching:
             mode = modes.get(route["provider"])
@@ -2853,7 +2966,7 @@ def _dispatch(
             )
             target = {k: route[k] for k in ("account", "provider", "model", "effort")}
             target["mode"] = mode
-        return check_route, target, route["receipt"]["body"]["selected_validity"]["valid_until"]
+        return check_route, target, route, refresh_route
 
     def correction_allowed():
         return bool(
@@ -2970,6 +3083,7 @@ def _dispatch(
             return {**state, "status": "capacity"}
         if placing:
             require(not observe, "No pending effect to observe.")
+            _fresh_listing()
             _deadline(place)
             require(
                 {s.get("id") for s in _native(goal)} == {a["agent_id"] for a in attempts},
@@ -3062,6 +3176,7 @@ def _dispatch(
                     terminal=terminal,
                     parent_watched=watched_by_parent(),
                 )
+            _fresh_listing()
             while (
                 supervise and info.get("Status") == "running"
                 and _wait_turn(info, place, attempt)
@@ -3242,25 +3357,6 @@ def _dispatch(
             allow_correction="correction" in attempt,
             project=project,
         )
-        # Readiness may span a route validity window. Renew the same route,
-        # never silently transfer a reservation to a different account.
-        fresh = direct.resolve_direct(
-            path,
-            host,
-            binding,
-            unavailable_accounts=unavailable + failed,
-            excluded_vendors=excluded,
-        )
-        for key in (
-            "account",
-            "provider",
-            "model",
-            "effort",
-            "policy_hash",
-            "host_hash",
-        ):
-            require(route[key] == fresh[key], "Placement changed before delivery.")
-        check_handoff(path, host, fresh)
         require(_policy(path, binding, role) == settings, "Permission settings changed.")
         _deadline(place)
         attempt["send_expiry"] = place["expires_at"]
@@ -3278,7 +3374,6 @@ def _dispatch(
                     if binding in settings.get("zerosub_exhaustion_bindings", []):
                         state["recovery"]["zerosub"] = True
             require(_policy(path, binding, role) == settings, "Delivery settings changed.")
-            check_handoff(path, host, fresh)
             _deadline(place)
         enrolled = (state.get("recovery") or {}).get("watch")
         if "reuse" in attempt:
@@ -3311,14 +3406,15 @@ def _dispatch(
         issued = False
         sent = False
         lead_subscribed = None
+        release_error = None
 
         def release():
             nonlocal issued, lead_subscribed
             require(not needs_watch or enrolled, _ENROLLMENT_FAILED)
-            check_handoff(path, host, fresh)
             guard()
             if enrolled and not require_watch:
                 require(eligible(), "Watch authorization changed.")
+            slow_started = time.monotonic()
             _checkout(place)
             if "reuse" in attempt:
                 _same_checkout(place, attempt["reuse"])
@@ -3349,6 +3445,24 @@ def _dispatch(
                 and guidance._hash(events) == readiness["history"],
                 "Readiness or placement changed before work input.",
             )
+            # The route choice is quick to repeat; slow placement reads go first.
+            fresh = direct.resolve_direct(
+                path,
+                host,
+                binding,
+                unavailable_accounts=unavailable + failed,
+                excluded_vendors=excluded,
+            )
+            for key in (
+                "account",
+                "provider",
+                "model",
+                "effort",
+                "policy_hash",
+                "host_hash",
+            ):
+                require(route[key] == fresh[key], "Placement changed before delivery.")
+            check_handoff(path, host, fresh)
             if enrolled:
                 guard()
                 if not require_watch:
@@ -3368,9 +3482,38 @@ def _dispatch(
                 _check_pending(db, goal, slot, state)
             if initiator is not None:
                 _release_guarded(project, goal, state, authorize)
-            _deadline({"expires_at": fresh["receipt"]["body"]["selected_validity"]["valid_until"]})
+            _deadline(
+                {"expires_at": fresh["receipt"]["body"]["selected_validity"]["valid_until"]},
+                _CHECKS_EXPIRED,
+            )
             _deadline(place)
+            require(
+                time.monotonic() - slow_started <= _SLOW_READS_LIMIT,
+                _SLOW_CHECKS_EXPIRED,
+            )
             issued = True
+
+        def checked_release():
+            nonlocal release_error
+            try:
+                release()
+            except Exception as error:
+                release_error = error
+                raise
+
+        def refusal(error):
+            hidden = (
+                route.get("account"),
+                attempt.get("account"),
+                info.get("Id"),
+                attempt.get("agent_id"),
+                place.get("project_id"),
+                place.get("workspace_id"),
+                place.get("cwd"),
+                str(path),
+                str(host),
+            )
+            return _seat_reason(error, hidden)
 
         try:
             try:
@@ -3386,27 +3529,36 @@ def _dispatch(
                         info["Name"] if "correction" in attempt else title,
                         rows[-1],
                         guide["prompt"],
-                        release,
+                        checked_release,
                     )
                     # Only the native pre-call refusal can undo a release.
                     # Lost replies and process exits remain reserved.
                     if result == {"withheld": True}:
                         issued = False
-                        raise DispatchError("Seat no longer ready.")
+                        reason = refusal(release_error) if release_error else ""
+                        raise DispatchError(
+                            "Seat no longer ready." + (" " + reason if reason else "")
+                        )
                     sent = True
                     if bind_review is not None and "send_response_sha256" in result:
                         state["review_send_sha256"] = guidance._sha(result["send_response_sha256"])
                         _save(project, goal, state, "sending")
                 elif "reuse" in attempt:
-                    result = _send_reused(place, attempt, info["Name"], guide["prompt"], release)
+                    result = _send_reused(
+                        place, attempt, info["Name"], guide["prompt"], checked_release
+                    )
                     if result == {"withheld": True}:
                         # The native gate positively ruled out the call. Keep
                         # this reservation and message ID for renewed preflight.
                         issued = False
-                        raise DispatchError("Retained seat changed before release.")
+                        reason = refusal(release_error) if release_error else ""
+                        raise DispatchError(
+                            "Retained seat changed before release."
+                            + (" " + reason if reason else "")
+                        )
                     sent = True
                 else:
-                    _send(info["Id"], guide["prompt"], release)
+                    _send(info["Id"], guide["prompt"], checked_release)
                     sent = True
             except direct.DirectRouteError:
                 if not issued:
