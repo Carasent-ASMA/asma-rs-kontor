@@ -1531,9 +1531,13 @@ use synthetic data; session-specific readback evidence stays outside the tree.
   working. Without an answer Kontor opens a new lead after the
   **Separate-work time** (default 10 minutes), at once after the person told the
   chat to work on its own (also in a turn an agent started), or sends the
-  summary to an existing open lead for that key. **Bring back here** returns
-  the new lead's last answer to the source chat and archives the new lead only
-  after the send is confirmed; the ticket stays. Work this chat cannot continue
+  summary to an existing open lead for that key. **Bring back here** sends
+  the new lead's last answer to the source chat as an Automatic Kontor notice
+  that names the new chat and says it is information, not a new goal, task or
+  approval; the source keeps its goal, name and Jira key, and the notice does
+  not count as a person's message for the automatic-open brake. It archives
+  the new lead only after the send is confirmed; the ticket stays. Work this
+  chat cannot continue
   without is done here. Small work that grows becomes big and then gets the
   card. Repeated
   clicks and restarts use one fixed creation id, so a click and the timer
@@ -2879,8 +2883,12 @@ chat's provider, model, effort and permission mode, never wider; a keyed offer
 sets the key on the new lead through `asma session key` and reports a key
 failure on the card. An existing lead for the key receives the summary as a
 queued message instead, and
-**Bring back here** queues the new lead's last answer to the source and archives
-the new lead only after that send is confirmed. A timer-started creation refusal
+**Bring back here** queues the new lead's last answer to the source as an
+Automatic Kontor notice that names the new chat, says the answer is
+information, not a new goal, task or approval, and asks the source to keep its
+goal, name and Jira key; it does not count as a person's message for the
+automatic-open brake, and archives the new lead only after that send is
+confirmed. A timer-started creation refusal
 that left no creation record retries once a minute at most ten times and shows
 the retry time until they are used up; a click keeps its answer and can try
 again, and a stored refused record gets a fresh creation id written before the

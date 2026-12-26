@@ -504,6 +504,10 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   brake still stops the fourth automatic open in 24 hours. A lead title that
   differs from `title.auto` only in the Jira key is not an operator rename, so
   the lead still changes its goal title (ASMA-9795, ASMA-9837).
+- **Bring back here** sends the new lead's last answer as an Automatic Kontor
+  notice that names the new chat and says it is information, not a new goal,
+  task or approval, keeping the source chat's goal, name and Jira key; it does
+  not count as a person's message for the automatic-open brake (ASMA-9795).
 - The pull request review desk takes its reviewer and advisors from the active
   fleet and `packs/advisors.yml`; `orchestration/review-desk.yml` names roles,
   companies and limits, falls through chains automatically, retries at once
