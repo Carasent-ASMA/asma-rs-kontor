@@ -47,16 +47,23 @@ pub(crate) fn sanitize(text: &str) -> String {
 /// server-supplied plain or JSON value. Static command text is not passed
 /// through this.
 pub(crate) fn redact_secrets(text: &str) -> String {
-    let email = env_nonempty("JIRA_EMAIL").unwrap_or_default();
-    let token = env_nonempty("JIRA_API_TOKEN").unwrap_or_default();
-    let bearer = env_nonempty("JIRA_TOKEN").unwrap_or_default();
-    let encoded = if !email.is_empty() && !token.is_empty() {
-        base64(format!("{email}:{token}").as_bytes())
-    } else {
-        String::new()
-    };
+    let mut encoded = Vec::new();
+    let mut tokens = vec![env_nonempty("JIRA_TOKEN").unwrap_or_default()];
+    let mut emails = Vec::new();
+    for (email_var, token_var) in [
+        ("JIRA_EMAIL", "JIRA_API_TOKEN"),
+        ("CONFLUENCE_API_EMAIL", "CONFLUENCE_API_TOKEN"),
+    ] {
+        let email = env_nonempty(email_var).unwrap_or_default();
+        let token = env_nonempty(token_var).unwrap_or_default();
+        if !email.is_empty() && !token.is_empty() {
+            encoded.push(base64(format!("{email}:{token}").as_bytes()));
+        }
+        tokens.push(token);
+        emails.push(email);
+    }
     let mut result = text.to_owned();
-    for secret in [&encoded, &token, &bearer, &email] {
+    for secret in encoded.iter().chain(&tokens).chain(&emails) {
         if !secret.is_empty() {
             result = result.replace(secret.as_str(), "[redacted]");
         }

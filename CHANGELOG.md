@@ -127,6 +127,61 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   codes. Scope, `--repo` and `--remote` complete in shells, and one
   `project.cli.operations.sync` setting hands `sync`, `git init`, `git pull`,
   `git prune-branches`, `git verify-pointers`/`verify-pointer` and `git sync-check` to `kontor`.
+- `kontor confluence publish`, `pull`, `sync` and `spaces` do the work of the
+  present Confluence commands locally with no daemon using the current
+  Confluence v2 page and space addresses: publish handles a Markdown file or
+  folder with the selected space/title rules, guards replacement by
+  `confluence_version` when present and reports a 409 conflict, reads every
+  write back before claiming it, never resends a lost create, and refuses
+  malformed raw HTML with its line, duplicate attachment names, oversized
+  images and empty or blank titles before any request (also when the title is
+  derived from an empty file or folder name); text and code are escaped
+  so Markdown cannot close a code block or add a macro; front matter is not
+  published. A page or parent title matches exactly first, otherwise apart from
+  capital letters, spaces, dashes and underscores, with two candidates refused
+  by name; top-level pages and folders are both those below the space home page
+  and those with no parent in publish, folder publish, pull and sync, naming the
+  home page as the first path part means the same place and messages and advice
+  leave it out; the target page must be directly below the parent named by
+  `--to` (otherwise nothing is written or created and its real place is named),
+  parent parts are searched below the previous part, a page or folder part
+  elsewhere is refused naming its real place, an existing page or folder on the
+  way is used without changing it, a differing title is reported in one line,
+  and without a named parent the page is updated where it is and its place is
+  printed. Folder scans skip linked files and folders with a note, the link
+  check runs again when each file is read, and a single named file reached
+  through a link outside its Git checkout is never read. Two
+  files of a folder whose titles map to the same page are refused before the
+  first write, naming both files. Pictures stay allowed anywhere in the same Git
+  checkout (`../assets/up.png` is normal); pictures outside the checkout are
+  refused, and without a checkout the Markdown folder is the limit. A missing
+  local picture still publishes the page and names the file and picture on
+  standard error. Ctrl+C installs the Jira commands' interrupt handling, exits
+  130 and prints one line with pages already created or changed or that the
+  current change is under way, the file in work, and that an in-flight write is
+  unclear. Lists keep nesting and numbers,
+  `<br>` stays inside table cells and `---` is published as a horizontal line,
+  so publish → pull → publish sends the same storage text. `pull` accepts a
+  page path, content number or browser address on the configured site, requires
+  every path part to match the real place (naming it otherwise), never overwrites
+  a locally changed pulled file or another page's file (exit 1), and keeps
+  unknown macros visible as named notes with a final count; a page title with
+  `/` is pulled by its number. `sync` builds one read-only plan first, finds
+  pages by `confluence_id` then title, refuses duplicate local titles (also when
+  equal only by the title rule) or files with unresolved conflict markers before
+  writing, and stamps the local head after a verified push; `--dry-run` prints
+  it without creating parents or writing conflict files, and a conflict leaves
+  the page unchanged and writes the present conflict text locally only without
+  `--dry-run`, after which the run still finishes its remaining actions and
+  exits 1 like `git merge` (different from `asma`, which exited 0). `spaces`
+  lists spaces as before. The site and space come from
+  `orchestration/tooling.yml` (`services.confluence_base_url`,
+  `services.confluence_space`); a non-empty `CONFLUENCE_BASE_URL` wins after the
+  same HTTPS/loopback/no-login validation and a bad value is refused before any
+  request; login falls back from `CONFLUENCE_API_EMAIL`/`CONFLUENCE_API_TOKEN`
+  to `JIRA_EMAIL`/`JIRA_API_TOKEN`. `--to` completes spaces and pages with a
+  two-second bound and stays silent on failure. `project.cli.operations` may
+  name `confluence` to delegate to these commands.
 - `kontor jira create`, `kontor jira describe` and `kontor jira assign` are
   local Jira write commands with no daemon, credential file or MCP tool. Their
   closed Markdown-to-ADF converter lives in `kontor-jira` and accepts headings,

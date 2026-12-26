@@ -27,6 +27,7 @@ serde_json = { workspace = true }
 # The configured commit-message service client (no redirects,
 # bounded response, same workspace reqwest as the Jira reader).
 reqwest = { workspace = true }
+url = { workspace = true }
 # KON-MVP-16: the command surface *is* the MCP tool registry. Depending on it is
 # what stops this crate growing a second route table; it also brings the one
 # loopback client and the one dispatch path, so a shell call and a tool call are
