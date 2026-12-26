@@ -157,6 +157,7 @@ struct Answered {
 async fn one_specialist(
     desk: &Desk<'_>,
     settings: &Settings,
+    configured: &Settings,
     company: &str,
     who: Specialist,
     index: usize,
@@ -194,6 +195,18 @@ async fn one_specialist(
         };
     }
     match found {
+        Some((seat, _))
+            if seat.model.company == company || !configured.specialists.contains(&seat.model) =>
+        {
+            Answered {
+                report: Err(
+                    "the specialist session is not an independent configured company".to_owned(),
+                ),
+                seat: None,
+                failures,
+                halt,
+            }
+        }
         Some((seat, report)) => Answered {
             report: Ok(report),
             seat: Some(seat),
@@ -244,7 +257,7 @@ async fn run<F>(
     configured: &Settings,
     files: &[ChangedFile],
     labels: &BTreeMap<String, String>,
-    identity: Option<(&PullRequest, &str)>,
+    identity: Option<(&PullRequest, &str, &str)>,
     resumed: Option<Pending>,
     checkpoint: &mut F,
     stop: Option<&(dyn Fn() -> bool + Send + Sync)>,
@@ -352,8 +365,8 @@ where
                 outcome,
             });
         }
-        let (repository, number, base, head, title, body, policy) = match identity {
-            Some((pr, policy)) => (
+        let (repository, number, base, head, title, body, policy, attempt) = match identity {
+            Some((pr, policy, attempt)) => (
                 pr.repository.clone(),
                 pr.number,
                 pr.base.clone(),
@@ -361,10 +374,12 @@ where
                 pr.title.clone(),
                 pr.body.clone(),
                 policy.to_owned(),
+                attempt.to_owned(),
             ),
             None => (
                 String::new(),
                 0,
+                String::new(),
                 String::new(),
                 String::new(),
                 String::new(),
@@ -381,6 +396,7 @@ where
             title,
             body,
             policy,
+            attempt,
             risks,
             checker_seat: seat,
             checker: report,
@@ -435,6 +451,7 @@ where
                 let answer = one_specialist(
                     desk,
                     settings,
+                    configured,
                     &company,
                     who,
                     index,
@@ -512,6 +529,7 @@ pub(crate) async fn check_resumed<F>(
     labels: &BTreeMap<String, String>,
     pr: &PullRequest,
     policy: &str,
+    attempt: &str,
     resumed: Option<Pending>,
     checkpoint: &mut F,
     stop: Option<&(dyn Fn() -> bool + Send + Sync)>,
@@ -526,7 +544,7 @@ where
         configured,
         files,
         labels,
-        Some((pr, policy)),
+        Some((pr, policy, attempt)),
         resumed,
         checkpoint,
         stop,

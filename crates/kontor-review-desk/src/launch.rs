@@ -36,6 +36,8 @@ pub struct Meter {
     pub max_specialists: usize,
     /// Stable identity of the review inputs and policy.
     pub scope: String,
+    /// Durable identity of the single active review attempt.
+    pub attempt: String,
     /// `owner/name`.
     pub repository: String,
     /// Pull request number.
@@ -90,6 +92,9 @@ pub struct Launch {
     pub at: Timestamp,
     /// Review input identity.
     pub scope: String,
+    /// Durable identity of the review attempt that owns this launch.
+    #[serde(default)]
+    pub attempt: String,
     /// Role seat name.
     pub role: String,
     /// Specialist consultation index.
@@ -356,8 +361,7 @@ pub fn reserve_checked(
         }
         if !role.checker {
             let states = parse(&ledger);
-            if unresolved_specialists_for_pr(&states, &meter.repository, meter.number, &meter.scope)
-                .len()
+            if unresolved_specialists_for_pr(&states, &meter.repository, meter.number).len()
                 >= meter.max_specialists
             {
                 return Ok(ReserveOutcome::Busy);
@@ -368,6 +372,7 @@ pub fn reserve_checked(
             request: uuid::Uuid::now_v7().to_string(),
             at,
             scope: meter.scope.clone(),
+            attempt: meter.attempt.clone(),
             role: role.name.clone(),
             index: role.index,
             checker: role.checker,
@@ -442,13 +447,14 @@ pub fn end(
 pub fn consume_agents(
     folder: &Path,
     scope: &str,
+    attempt: &str,
     agents: &[String],
     at: Timestamp,
 ) -> Result<(), String> {
     if agents.is_empty() {
         return Ok(());
     }
-    consume_matching(folder, scope, at, |state| {
+    consume_matching(folder, scope, Some(attempt), at, |state| {
         state
             .agent
             .as_deref()
@@ -456,14 +462,20 @@ pub fn consume_agents(
     })
 }
 
-/// Mark every recoverable launch of a completed review scope as consumed.
-pub fn consume_scope(folder: &Path, scope: &str, at: Timestamp) -> Result<(), String> {
-    consume_matching(folder, scope, at, |_| true)
+/// Mark every recoverable launch of a completed review attempt as consumed.
+pub fn consume_scope(
+    folder: &Path,
+    scope: &str,
+    attempt: &str,
+    at: Timestamp,
+) -> Result<(), String> {
+    consume_matching(folder, scope, Some(attempt), at, |_| true)
 }
 
 fn consume_matching(
     folder: &Path,
     scope: &str,
+    attempt: Option<&str>,
     at: Timestamp,
     wanted: impl Fn(&State) -> bool,
 ) -> Result<(), String> {
@@ -471,6 +483,7 @@ fn consume_matching(
         let log = read_file(&folder.join(LEDGER))?;
         for state in parse(&log) {
             if state.launch.scope != scope
+                || attempt.is_some_and(|attempt| state.launch.attempt != attempt)
                 || !wanted(&state)
                 || !matches!(
                     &state.end,
@@ -566,23 +579,29 @@ pub fn state(folder: &Path, id: &str) -> Result<Option<State>, String> {
         .find(|state| state.launch.id == id))
 }
 
-/// Latest launch for one review scope and role.
-pub fn latest(states: &[State], scope: &str, role: &Role) -> Option<State> {
+/// Latest launch for one review attempt, scope and role.
+pub fn latest(states: &[State], scope: &str, attempt: &str, role: &Role) -> Option<State> {
     states
         .iter()
         .rfind(|state| {
             state.launch.scope == scope
+                && state.launch.attempt == attempt
                 && state.launch.role == role.name
                 && state.launch.index == role.index
         })
         .cloned()
 }
 
-/// Whether a review scope already has an unresolved or recoverable launch for
+/// Whether a review attempt already has an unresolved or recoverable launch for
 /// this role.
-pub fn has_recoverable(folder: &Path, scope: &str, role: &Role) -> Result<Option<State>, String> {
+pub fn has_recoverable(
+    folder: &Path,
+    scope: &str,
+    attempt: &str,
+    role: &Role,
+) -> Result<Option<State>, String> {
     let states = states(folder)?;
-    Ok(latest(&states, scope, role).filter(State::recoverable))
+    Ok(latest(&states, scope, attempt, role).filter(State::recoverable))
 }
 
 /// Whether any unresolved launches exist for a scope.
@@ -595,14 +614,13 @@ pub fn unresolved_for_scope(states: &[State], scope: &str) -> Vec<State> {
         .collect()
 }
 
-/// Unresolved specialist reservations for one pull request from superseded
-/// scopes; the current scope's batch scheduler already bounds its own work.
+/// Every unresolved specialist reservation for one pull request, across the
+/// current and all superseded review attempts.
 #[must_use]
 pub fn unresolved_specialists_for_pr(
     states: &[State],
     repository: &str,
     number: u64,
-    current_scope: &str,
 ) -> Vec<State> {
     states
         .iter()
@@ -610,7 +628,6 @@ pub fn unresolved_specialists_for_pr(
             !state.launch.checker
                 && state.launch.repository == repository
                 && state.launch.number == number
-                && state.launch.scope != current_scope
                 && state.unresolved()
         })
         .cloned()
@@ -648,6 +665,7 @@ mod tests {
             limit: 4,
             max_specialists: 2,
             scope: "scope".to_owned(),
+            attempt: "attempt-1".to_owned(),
             repository: "owner/name".to_owned(),
             number: 1,
             base: "b".to_owned(),
@@ -695,6 +713,7 @@ mod tests {
             limit: 1,
             max_specialists: 2,
             scope: "scope".to_owned(),
+            attempt: "attempt-1".to_owned(),
             repository: "owner/name".to_owned(),
             number: 1,
             base: "b".to_owned(),
@@ -751,6 +770,7 @@ mod tests {
             limit: 1,
             max_specialists: 2,
             scope: "scope".to_owned(),
+            attempt: "attempt-1".to_owned(),
             repository: "owner/name".to_owned(),
             number: 1,
             base: "b".to_owned(),
@@ -781,5 +801,123 @@ mod tests {
                 .is_some(),
             "an unsent reservation releases its charge"
         );
+    }
+
+    fn launch_state(id: &str, scope: &str, attempt: &str, role: Role, unresolved: bool) -> State {
+        let checker = role.checker;
+        State {
+            launch: Launch {
+                id: id.to_owned(),
+                request: format!("req-{id}"),
+                at: Timestamp::now(),
+                scope: scope.to_owned(),
+                attempt: attempt.to_owned(),
+                role: role.name,
+                index: role.index,
+                checker,
+                model: model(),
+                title: "REV".to_owned(),
+                prompt: "prompt".to_owned(),
+                room: "/room".to_owned(),
+                repository: "owner/name".to_owned(),
+                number: 1,
+                head: "h".to_owned(),
+                keyed: false,
+                labels: BTreeMap::new(),
+                workspace: "w".to_owned(),
+            },
+            agent: None,
+            end: if unresolved {
+                None
+            } else {
+                Some(LaunchEnd {
+                    status: EndStatus::Failed,
+                    reason: String::new(),
+                })
+            },
+        }
+    }
+
+    #[test]
+    fn attempt_scoped_lookup_and_consumption_never_reuse_an_earlier_attempt() {
+        let folder = tempfile::tempdir().unwrap();
+        let now = Timestamp::now();
+        let meter = Meter {
+            folder: folder.path().to_path_buf(),
+            limit: 10,
+            max_specialists: 2,
+            scope: "scope".to_owned(),
+            attempt: "attempt-1".to_owned(),
+            repository: "owner/name".to_owned(),
+            number: 1,
+            base: "b".to_owned(),
+            head: "h".to_owned(),
+        };
+        let launch = reserve(&meter, &model(), &Role::checker(), "REV A", "/room", now)
+            .unwrap()
+            .unwrap();
+        ack(folder.path(), &launch.id, "agent-1", "/room", now).unwrap();
+        end(folder.path(), &launch.id, EndStatus::Ok, "", now).unwrap();
+        let states = states(folder.path()).unwrap();
+        assert!(latest(&states, "scope", "attempt-1", &Role::checker()).is_some());
+        assert!(latest(&states, "scope", "attempt-2", &Role::checker()).is_none());
+        assert!(
+            has_recoverable(folder.path(), "scope", "attempt-2", &Role::checker())
+                .unwrap()
+                .is_none()
+        );
+        consume_scope(folder.path(), "scope", "attempt-2", now).unwrap();
+        assert!(
+            has_recoverable(folder.path(), "scope", "attempt-1", &Role::checker())
+                .unwrap()
+                .is_some()
+        );
+        consume_scope(folder.path(), "scope", "attempt-1", now).unwrap();
+        assert!(
+            has_recoverable(folder.path(), "scope", "attempt-1", &Role::checker())
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn unresolved_specialists_count_current_and_superseded_attempts_together() {
+        let states = vec![
+            launch_state(
+                "current",
+                "scope-current",
+                "attempt-current",
+                Role::specialist("REV SEC", 0),
+                true,
+            ),
+            launch_state(
+                "superseded",
+                "scope-old",
+                "attempt-old",
+                Role::specialist("REV DB", 1),
+                true,
+            ),
+            launch_state(
+                "legacy",
+                "scope-older",
+                "",
+                Role::specialist("REV API", 2),
+                true,
+            ),
+            launch_state("checker", "scope-old", "attempt-old", Role::checker(), true),
+            launch_state(
+                "finished",
+                "scope-old",
+                "attempt-old",
+                Role::specialist("REV SEC", 0),
+                false,
+            ),
+        ];
+        let unresolved = unresolved_specialists_for_pr(&states, "owner/name", 1);
+        let ids: Vec<&str> = unresolved
+            .iter()
+            .map(|state| state.launch.id.as_str())
+            .collect();
+        assert_eq!(ids, ["current", "superseded", "legacy"]);
     }
 }

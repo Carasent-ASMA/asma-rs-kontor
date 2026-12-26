@@ -93,6 +93,12 @@ impl Record {
     /// Start a fresh attempt for these exact inputs.
     #[must_use]
     pub fn new(pr: &PullRequest, policy: &str) -> Self {
+        Self::with_attempt(pr, policy, uuid::Uuid::now_v7().to_string())
+    }
+
+    /// Bind a publication record to the durable review attempt that owns it.
+    #[must_use]
+    pub fn with_attempt(pr: &PullRequest, policy: &str, attempt: String) -> Self {
         Self {
             repository: pr.repository.clone(),
             number: pr.number,
@@ -101,7 +107,7 @@ impl Record {
             title: pr.title.clone(),
             body: pr.body.clone(),
             policy: policy.to_owned(),
-            attempt: uuid::Uuid::now_v7().to_string(),
+            attempt,
             mark_set: false,
             last: None,
             admitted_orders: Vec::new(),

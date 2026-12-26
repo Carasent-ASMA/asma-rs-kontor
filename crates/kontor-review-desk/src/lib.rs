@@ -15,6 +15,7 @@ pub mod check;
 pub mod forge;
 pub mod launch;
 pub mod live;
+pub mod ownership;
 pub mod pending;
 pub mod probe;
 pub mod publication;

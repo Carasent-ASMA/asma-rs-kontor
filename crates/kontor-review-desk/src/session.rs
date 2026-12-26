@@ -13,7 +13,7 @@ use kontor_runtime_paseo::wire::{
     PaseoAgent, PaseoAgentCreateAnswer, PaseoAgentCreated, PaseoAgentPage, PaseoAgentStatus,
     PaseoCreationSubscription, PaseoDirection, PaseoMessageAccepted, PaseoProjection,
     PaseoTimelineCursor, PaseoTimelinePage, PaseoWorkspace, PaseoWorkspaceCreated,
-    PaseoWorkspacePage,
+    PaseoWorkspacePage, covers_window, expand_to_sequences,
 };
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
@@ -131,13 +131,20 @@ fn normalize_prompt(prompt: &str) -> &str {
     prompt.trim()
 }
 
-fn launch_prompt(launch: &Launch, fallback: &str) -> String {
-    let prompt = if launch.prompt.trim().is_empty() {
-        fallback
-    } else {
-        &launch.prompt
-    };
-    normalize_prompt(prompt).to_owned()
+/// Bind a recovered launch to the exact normalized prompt of this
+/// consultation. Historical or other-attempt launches are never silently
+/// reused for different questions.
+fn launch_prompt(launch: &Launch, fallback: &str) -> Result<String, String> {
+    let stored = normalize_prompt(&launch.prompt);
+    let current = normalize_prompt(fallback);
+    let wanted = if current.is_empty() { stored } else { current };
+    if wanted.is_empty() {
+        return Err("the launch has no persisted prompt".to_owned());
+    }
+    if stored != wanted {
+        return Err("the launch prompt does not match this consultation".to_owned());
+    }
+    Ok(wanted.to_owned())
 }
 
 impl<'a> Desk<'a> {
@@ -278,6 +285,192 @@ impl<'a> Desk<'a> {
     pub fn with_creation_lifecycle(mut self, enabled: bool) -> Self {
         self.creation_lifecycle = enabled;
         self
+    }
+
+    /// A desk view bound to one already-persisted launch, without opening a
+    /// new room. Reconciliation and retirement only use the stored workspace,
+    /// room and launch metadata.
+    pub(crate) fn stored(
+        paseo: &'a dyn PaseoTransport,
+        launch: &Launch,
+        timeout: Duration,
+    ) -> Self {
+        Self {
+            paseo,
+            workspace: launch.workspace.clone(),
+            room: PathBuf::from(&launch.room),
+            timeout,
+            creation_lifecycle: true,
+        }
+    }
+
+    /// Check whether a launch owned by the active attempt can make progress
+    /// without sending a create or another prompt. A pending reconciliation or
+    /// an unprovable session holds the whole pull request instead of taking a
+    /// worker slot from unrelated pull requests.
+    pub(crate) async fn check_owned_launch(
+        &self,
+        folder: &Path,
+        state: &launch::State,
+    ) -> Result<(), String> {
+        if state
+            .end
+            .as_ref()
+            .is_some_and(|end| end.status != EndStatus::Ok)
+        {
+            return Ok(());
+        }
+        let prompt = launch_prompt(&state.launch, "")?;
+        let mut agent = state.agent.clone();
+        if state.unresolved() && agent.is_none() {
+            match self.reconcile_launch(&state.launch, &prompt).await {
+                Ok(Reconcile::Agent(found)) => agent = Some(found),
+                Ok(Reconcile::NotCreated(detail)) => {
+                    launch::end(
+                        folder,
+                        &state.launch.id,
+                        EndStatus::NotCreated,
+                        &detail,
+                        Timestamp::now(),
+                    )?;
+                    return Ok(());
+                }
+                Ok(Reconcile::Pending(reason)) => {
+                    return Err(format!(
+                        "launch {} is still unconfirmed: {reason}",
+                        state.launch.id
+                    ));
+                }
+                Err(reason) => {
+                    return Err(format!(
+                        "launch {} could not be reconciled: {reason}",
+                        state.launch.id
+                    ));
+                }
+            }
+        }
+        let Some(agent) = agent else {
+            return Err(format!("launch {} is still unconfirmed", state.launch.id));
+        };
+        let snapshot = self
+            .fetch_agent_snapshot(&agent)
+            .await
+            .map_err(|reason| format!("launch {} is held: {reason}", state.launch.id))?;
+        let parsed = self
+            .verify_launch_metadata(&snapshot, &state.launch, &agent)
+            .map_err(|reason| format!("launch {} is held: {reason}", state.launch.id))?;
+        if parsed.is_archived() {
+            launch::end(
+                folder,
+                &state.launch.id,
+                EndStatus::Failed,
+                "the session was archived",
+                Timestamp::now(),
+            )?;
+            return Ok(());
+        }
+        self.first_turn_proved(&agent, &state.launch.request, &prompt)
+            .await
+            .map_err(|reason| format!("launch {} is held: {reason}", state.launch.id))
+    }
+
+    /// Prove an earlier attempt's launch retired before a new attempt starts.
+    /// A missing acknowledgement is reconciled through exact creation identity;
+    /// a session is stopped only after full ownership proof, and the launch is
+    /// terminal only after exact settled readback.
+    pub(crate) async fn retire_owned_launch(
+        &self,
+        folder: &Path,
+        state: &launch::State,
+        reason: &str,
+    ) -> Result<(), String> {
+        if state
+            .end
+            .as_ref()
+            .is_some_and(|end| end.status != EndStatus::Ok)
+        {
+            return Ok(());
+        }
+        let prompt = launch_prompt(&state.launch, "")?;
+        let mut agent = state.agent.clone();
+        if state.unresolved() && agent.is_none() {
+            match self.reconcile_launch(&state.launch, &prompt).await {
+                Ok(Reconcile::Agent(found)) => {
+                    launch::ack(
+                        folder,
+                        &state.launch.id,
+                        &found,
+                        &state.launch.room,
+                        Timestamp::now(),
+                    )?;
+                    agent = Some(found);
+                }
+                Ok(Reconcile::NotCreated(detail)) => {
+                    launch::end(
+                        folder,
+                        &state.launch.id,
+                        EndStatus::NotCreated,
+                        &detail,
+                        Timestamp::now(),
+                    )?;
+                    return Ok(());
+                }
+                Ok(Reconcile::Pending(detail)) => {
+                    return Err(format!(
+                        "launch {} is still unconfirmed: {detail}",
+                        state.launch.id
+                    ));
+                }
+                Err(detail) => {
+                    return Err(format!(
+                        "launch {} could not be reconciled: {detail}",
+                        state.launch.id
+                    ));
+                }
+            }
+        }
+        let Some(agent) = agent else {
+            return Err(format!("launch {} is still unconfirmed", state.launch.id));
+        };
+        let snapshot = self.fetch_agent_snapshot(&agent).await.map_err(|detail| {
+            format!(
+                "launch {} cannot be proved retired: {detail}",
+                state.launch.id
+            )
+        })?;
+        let parsed = self
+            .verify_launch_metadata(&snapshot, &state.launch, &agent)
+            .map_err(|detail| {
+                format!(
+                    "launch {} cannot be proved owned: {detail}",
+                    state.launch.id
+                )
+            })?;
+        if parsed.is_archived() || matches!(parsed.status, PaseoAgentStatus::Closed) {
+            launch::end(
+                folder,
+                &state.launch.id,
+                EndStatus::Stopped,
+                reason,
+                Timestamp::now(),
+            )?;
+            return Ok(());
+        }
+        if self.stop_agent(&agent).await {
+            launch::end(
+                folder,
+                &state.launch.id,
+                EndStatus::Stopped,
+                reason,
+                Timestamp::now(),
+            )?;
+            Ok(())
+        } else {
+            Err(format!(
+                "launch {} session {agent} could not be proved stopped",
+                state.launch.id
+            ))
+        }
     }
 
     fn folder(&self) -> Result<&str, String> {
@@ -515,7 +708,7 @@ impl<'a> Desk<'a> {
     /// workspace and title, this launch's full label set, and no retirement.
     /// Model, limits and cwd are safety checks, not ownership proof; a session
     /// that fails only those still belongs to this launch and may be stopped.
-    fn verify_launch_ownership(
+    fn verify_launch_metadata(
         &self,
         snapshot: &Value,
         launch: &Launch,
@@ -537,14 +730,24 @@ impl<'a> Desk<'a> {
         if agent.workspace_id.as_deref() != Some(expected_workspace) {
             return Err("the session is in another workspace".to_owned());
         }
-        if agent.is_archived() {
-            return Err("the session is archived".to_owned());
-        }
         if agent.title.as_deref() != Some(launch.title.as_str()) {
             return Err("the session has another title".to_owned());
         }
         if !agent.matches_labels(&self.expected_labels(launch)) {
             return Err("the session does not carry this launch's labels".to_owned());
+        }
+        Ok(agent)
+    }
+
+    fn verify_launch_ownership(
+        &self,
+        snapshot: &Value,
+        launch: &Launch,
+        native: &str,
+    ) -> Result<PaseoAgent, String> {
+        let agent = self.verify_launch_metadata(snapshot, launch, native)?;
+        if agent.is_archived() {
+            return Err("the session is archived".to_owned());
         }
         Ok(agent)
     }
@@ -603,11 +806,11 @@ impl<'a> Desk<'a> {
                 .await?;
             if page.agent_id != agent
                 || page.direction != direction
-                || page.projection != PaseoProjection::Canonical
                 || page.gap
                 || page.reset
                 || page.stale_cursor
                 || page.error.is_some()
+                || page.epoch.is_empty()
             {
                 return Err("the timeline could not be read completely".to_owned());
             }
@@ -616,55 +819,104 @@ impl<'a> Desk<'a> {
                 Some(fixed) if *fixed == page.epoch => {}
                 Some(_) => return Err("the timeline epoch changed while reading".to_owned()),
             }
-            if page
-                .start_cursor
-                .as_ref()
-                .is_some_and(|start| start.epoch != page.epoch)
-                || page
-                    .end_cursor
-                    .as_ref()
-                    .is_some_and(|end| end.epoch != page.epoch)
-            {
-                return Err("the timeline cursor belongs to another epoch".to_owned());
-            }
             if before.is_none() && page.has_newer {
                 return Err("the timeline was not read from its newest end".to_owned());
             }
-            if page.entries.is_empty() && (before.is_some() || page.has_older) {
-                return Err("the timeline could not be read completely".to_owned());
+            if page.entries.is_empty() {
+                if before.is_some() || page.has_older {
+                    return Err("the timeline could not be read completely".to_owned());
+                }
+                complete = true;
+                break;
             }
-            if page.entries.iter().any(|entry| !entry.is_single_sequence())
-                || page
-                    .entries
-                    .windows(2)
-                    .any(|pair| pair[0].seq_end.checked_add(1) != Some(pair[1].seq_start))
-            {
-                return Err("the timeline is not canonical".to_owned());
-            }
-            let at = |cursor: Option<&PaseoTimelineCursor>, seq: u64| {
-                cursor.is_none_or(|cursor| cursor.epoch == page.epoch && cursor.seq == seq)
+            let Some(start) = page.start_cursor.as_ref() else {
+                return Err("the timeline has no start cursor".to_owned());
             };
-            if page
+            let Some(end) = page.end_cursor.as_ref() else {
+                return Err("the timeline has no end cursor".to_owned());
+            };
+            if start.epoch != page.epoch || end.epoch != page.epoch {
+                return Err("the timeline cursor belongs to another epoch".to_owned());
+            }
+            let max_end = page
+                .entries
+                .iter()
+                .map(|entry| entry.seq_end)
+                .max()
+                .unwrap_or(start.seq);
+            let window_end = match &cursor {
+                None => max_end,
+                Some(requested) => {
+                    if requested.epoch != page.epoch {
+                        return Err(
+                            "the timeline requested cursor belongs to another epoch".to_owned()
+                        );
+                    }
+                    requested
+                        .seq
+                        .checked_sub(1)
+                        .ok_or_else(|| "the timeline has a gap between pages".to_owned())?
+                }
+            };
+            let first = page
                 .entries
                 .first()
-                .is_some_and(|first| !at(page.start_cursor.as_ref(), first.seq_start))
-                || page
-                    .entries
-                    .last()
-                    .is_some_and(|last| !at(page.end_cursor.as_ref(), last.seq_end))
+                .ok_or_else(|| "the timeline could not be read completely".to_owned())?;
+            let last = page
+                .entries
+                .last()
+                .ok_or_else(|| "the timeline could not be read completely".to_owned())?;
+            if page.entries.iter().any(|entry| {
+                entry.seq_start == 0
+                    || entry.seq_start > entry.seq_end
+                    || entry.seq_end > window_end
+                    || entry.source_seq_ranges.iter().any(|range| {
+                        range.start_seq < entry.seq_start
+                            || range.start_seq > range.end_seq
+                            || range.end_seq > entry.seq_end
+                    })
+            }) || start.seq != first.seq_start
+                || end.seq != window_end
             {
                 return Err("the timeline cursors do not match its entries".to_owned());
             }
             if let Some(requested) = &cursor
-                && page
-                    .entries
-                    .last()
-                    .is_some_and(|last| last.seq_end >= requested.seq)
+                && window_end.checked_add(1) != Some(requested.seq)
             {
-                return Err("the timeline did not read before its cursor".to_owned());
+                return Err("the timeline has a gap between pages".to_owned());
             }
-            let mut page_turns: Vec<(bool, bool)> = page
-                .entries
+            let entries: Vec<_> = match page.projection {
+                PaseoProjection::Canonical => {
+                    if page.entries.iter().any(|entry| !entry.is_single_sequence())
+                        || page
+                            .entries
+                            .windows(2)
+                            .any(|pair| pair[0].seq_end.checked_add(1) != Some(pair[1].seq_start))
+                        || last.seq_end != window_end
+                    {
+                        return Err("the timeline is not canonical".to_owned());
+                    }
+                    page.entries.to_vec()
+                }
+                PaseoProjection::Projected => {
+                    if page
+                        .entries
+                        .windows(2)
+                        .any(|pair| pair[0].seq_start >= pair[1].seq_start)
+                    {
+                        return Err("the timeline could not be read completely".to_owned());
+                    }
+                    let lo = first.seq_start;
+                    let hi = window_end;
+                    let expanded = expand_to_sequences(&page.entries, lo, hi)
+                        .map_err(|_| "the timeline could not be read completely".to_owned())?;
+                    if !covers_window(&expanded, lo, hi) {
+                        return Err("the timeline could not be read completely".to_owned());
+                    }
+                    expanded.into_values().collect()
+                }
+            };
+            let mut page_turns: Vec<(bool, bool)> = entries
                 .iter()
                 .filter(|entry| entry.item.item_type == "user_message")
                 .map(|entry| {
@@ -741,9 +993,6 @@ impl<'a> Desk<'a> {
                 Ok(answer) => answer,
                 Err(error) => return Created::Uncertain(error.to_string()),
             };
-            if let Some(error) = answer.error {
-                return Created::Uncertain(error);
-            }
             if let Some(creation) = &answer.creation {
                 if creation.kind != "agent" || creation.idempotency_key != launch.id {
                     return Created::Uncertain(
@@ -751,22 +1000,45 @@ impl<'a> Desk<'a> {
                     );
                 }
                 if creation.terminal_no_create() {
+                    if creation
+                        .agent_id
+                        .as_deref()
+                        .is_some_and(|reserved| reserved != launch.id)
+                    {
+                        return Created::Uncertain(
+                            "the failed create names another reserved native".to_owned(),
+                        );
+                    }
                     if answer.agent.is_some() {
                         return Created::Uncertain(
                             "the keyed create named an agent beside a failed record".to_owned(),
                         );
                     }
-                    return Created::NoSession(creation.error.clone().unwrap_or_else(|| {
-                        "the keyed create failed without a session".to_owned()
-                    }));
+                    return Created::NoSession(
+                        creation
+                            .error
+                            .clone()
+                            .or_else(|| answer.error.clone())
+                            .unwrap_or_else(|| {
+                                "the keyed create failed without a session".to_owned()
+                            }),
+                    );
                 }
-                if creation.error.is_some()
+                if answer.error.is_some()
+                    || creation.error.is_some()
                     || creation.outcome_unknown
                     || creation.phase == "failed"
                 {
-                    return Created::Uncertain(creation.error.clone().unwrap_or_else(|| {
-                        "the keyed create reported a failed or unconfirmed outcome".to_owned()
-                    }));
+                    return Created::Uncertain(
+                        creation
+                            .error
+                            .clone()
+                            .or_else(|| answer.error.clone())
+                            .unwrap_or_else(|| {
+                                "the keyed create reported a failed or unconfirmed outcome"
+                                    .to_owned()
+                            }),
+                    );
                 }
                 let Some(named) = creation.completed_agent_id() else {
                     return Created::Uncertain(
@@ -781,6 +1053,8 @@ impl<'a> Desk<'a> {
                         "the returned agent disagrees with the keyed create record".to_owned(),
                     );
                 }
+            } else if let Some(error) = answer.error {
+                return Created::Uncertain(error);
             }
             let agent_id = if let Some(agent) = &answer.agent {
                 agent.id.clone()
@@ -943,7 +1217,7 @@ impl<'a> Desk<'a> {
     }
 
     async fn reconcile_launch(&self, launch: &Launch, prompt: &str) -> Result<Reconcile, String> {
-        let prompt = launch_prompt(launch, prompt);
+        let prompt = launch_prompt(launch, prompt)?;
         if !launch.keyed {
             return match self.reconcile_labels(launch).await? {
                 Some(agent) => Ok(Reconcile::Agent(agent)),
@@ -975,6 +1249,15 @@ impl<'a> Desk<'a> {
             ));
         }
         if snapshot.terminal_no_create() {
+            if snapshot
+                .agent_id
+                .as_deref()
+                .is_some_and(|reserved| reserved != launch.id)
+            {
+                return Ok(Reconcile::Pending(
+                    "the failed creation names another reserved native".to_owned(),
+                ));
+            }
             return Ok(Reconcile::NotCreated(snapshot.error.unwrap_or_else(|| {
                 "the creation failed without a session".to_owned()
             })));
@@ -1054,12 +1337,61 @@ impl<'a> Desk<'a> {
                     seconds: started.elapsed().as_secs(),
                 },
             )),
+            Err(reason) if reason.starts_with("the report page") => Err((reason, false)),
             Err(reason) => Err(self.stop_session(agent, reason).await),
         }
     }
 
     /// Read an already earned report without sending any new message.
     #[allow(clippy::too_many_arguments)]
+    fn verify_report_page(
+        &self,
+        page: &PaseoTimelinePage,
+        agent: &str,
+        expected_epoch: Option<&String>,
+    ) -> Result<(), String> {
+        if page.agent_id != agent
+            || page.projection != PaseoProjection::Projected
+            || page.direction != PaseoDirection::Tail
+            || page.has_newer
+            || page.gap
+            || page.reset
+            || page.stale_cursor
+            || page.error.is_some()
+        {
+            return Err("the report page does not belong to this session".to_owned());
+        }
+        if page.epoch.is_empty() || expected_epoch.is_some_and(|epoch| epoch != &page.epoch) {
+            return Err("the report page epoch is not trustworthy".to_owned());
+        }
+        if page
+            .entries
+            .windows(2)
+            .any(|pair| pair[0].seq_end > pair[1].seq_start)
+        {
+            return Err("the report page entries are not ordered".to_owned());
+        }
+        if let Some(start) = &page.start_cursor
+            && (start.epoch != page.epoch
+                || page
+                    .entries
+                    .first()
+                    .is_some_and(|first| first.seq_start != start.seq))
+        {
+            return Err("the report page start cursor does not match its entries".to_owned());
+        }
+        if let Some(end) = &page.end_cursor
+            && (end.epoch != page.epoch
+                || page
+                    .entries
+                    .last()
+                    .is_some_and(|last| last.seq_end != end.seq))
+        {
+            return Err("the report page end cursor does not match its entries".to_owned());
+        }
+        Ok(())
+    }
+
     async fn earned_report<T>(
         &self,
         launch: &Launch,
@@ -1105,6 +1437,7 @@ impl<'a> Desk<'a> {
                 "PaseoTimelinePage",
             )
             .await?;
+        self.verify_report_page(&page, agent, None)?;
         let Some((text, _)) = last_words(&page, 0) else {
             return Ok(None);
         };
@@ -1133,7 +1466,7 @@ impl<'a> Desk<'a> {
         agent: &str,
         started: Instant,
     ) -> Result<(T, Seat), (String, bool)> {
-        let prompt = launch_prompt(launch, prompt);
+        let prompt = launch_prompt(launch, prompt).map_err(|reason| (reason, false))?;
         let (_, limits) = self
             .create_request(
                 &launch.model,
@@ -1250,14 +1583,22 @@ impl<'a> Desk<'a> {
         }
         let current_room = self.folder()?.to_owned();
         let states = launch::states(&meter.folder)?;
-        let Some(mut state) = launch::latest(&states, &meter.scope, role) else {
+        let Some(mut state) = launch::latest(&states, &meter.scope, &meter.attempt, role) else {
             return Ok(None);
         };
         if !state.recoverable() {
             return Ok(None);
         }
         let started = Instant::now();
-        let prompt = launch_prompt(&state.launch, prompt);
+        let prompt = match launch_prompt(&state.launch, prompt) {
+            Ok(prompt) => prompt,
+            Err(reason) => {
+                return Ok(Some(Err(AskError::Held(format!(
+                    "launch {} is held: {reason}",
+                    state.launch.id
+                )))));
+            }
+        };
         let result = if let Some(agent) = state.agent.clone() {
             if state.launch.room.is_empty() {
                 state.launch.room = current_room;
@@ -1478,6 +1819,35 @@ impl<'a> Desk<'a> {
                         Err(_) => false,
                     };
                     if owned && self.stop_agent(&agent).await {
+                        // The stop readback can settle after the session
+                        // produced its answer. Read the final timeline once
+                        // more before making this launch unrecoverable.
+                        match self
+                            .earned_report(&launch, &limits, &prompt, read, &agent, started)
+                            .await
+                        {
+                            Ok(Some((report, seat))) => {
+                                if let Err(reason) = launch::end(
+                                    &meter.folder,
+                                    &launch.id,
+                                    EndStatus::Ok,
+                                    "",
+                                    Timestamp::now(),
+                                ) {
+                                    return Err(AskError::Held(format!(
+                                        "the report was read after STOP but its launch end could not be recorded: {reason}"
+                                    )));
+                                }
+                                return Ok((report, seat));
+                            }
+                            Err(reason) => {
+                                return Err(AskError::Held(format!(
+                                    "launch {} has a report that could not be read after STOP: {reason}",
+                                    launch.id
+                                )));
+                            }
+                            Ok(None) => {}
+                        }
                         if let Err(end) = launch::end(
                             &meter.folder,
                             &launch.id,
@@ -1706,6 +2076,7 @@ impl<'a> Desk<'a> {
                     "PaseoTimelinePage",
                 )
                 .await?;
+            self.verify_report_page(&page, agent, None)?;
             if let Some((text, last)) = last_words(&page, *seen) {
                 *seen = last;
                 return Ok(Some(text));
@@ -1744,7 +2115,12 @@ impl<'a> Desk<'a> {
             }
             let mut agent = state.agent.clone();
             if agent.is_none() {
-                let prompt = launch_prompt(&state.launch, "");
+                let prompt = match launch_prompt(&state.launch, "") {
+                    Ok(prompt) => prompt,
+                    Err(reason) => {
+                        return Err(format!("launch {} is held: {reason}", state.launch.id));
+                    }
+                };
                 match self.reconcile_launch(&state.launch, &prompt).await {
                     Ok(Reconcile::Agent(found)) => {
                         launch::ack(
@@ -1895,9 +2271,13 @@ mod tests {
             .zip(items)
             .map(|(seq, (kind, text))| serde_json::json!({"item": {"type": kind, "text": text}, "seqStart": seq, "seqEnd": seq}))
             .collect();
-        serde_json::from_value(
-            serde_json::json!({"direction": "tail", "projection": "projected", "entries": entries}),
-        )
+        let last = entries.len();
+        serde_json::from_value(serde_json::json!({
+            "agentId": "a", "direction": "tail", "projection": "projected",
+            "epoch": "epoch-1", "entries": entries,
+            "startCursor": {"epoch": "epoch-1", "seq": 1},
+            "endCursor": {"epoch": "epoch-1", "seq": last}
+        }))
         .unwrap()
     }
 
@@ -1919,6 +2299,455 @@ mod tests {
             ),
             None
         );
+    }
+
+    fn timeline_entry(
+        seq: u64,
+        kind: &str,
+        text: &str,
+        client_message_id: Option<&str>,
+    ) -> serde_json::Value {
+        let mut item = serde_json::json!({"type": kind, "text": text});
+        if let Some(client_message_id) = client_message_id {
+            item["clientMessageId"] = serde_json::json!(client_message_id);
+        }
+        serde_json::json!({
+            "item": item,
+            "seqStart": seq,
+            "seqEnd": seq,
+            "sourceSeqRanges": [{"startSeq": seq, "endSeq": seq}],
+            "collapsed": []
+        })
+    }
+
+    fn timeline_folded(
+        start: u64,
+        end: u64,
+        kind: &str,
+        text: &str,
+        collapsed: &str,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "item": {"type": kind, "text": text},
+            "seqStart": start,
+            "seqEnd": end,
+            "sourceSeqRanges": [{"startSeq": start, "endSeq": end}],
+            "collapsed": [collapsed]
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn timeline_page(
+        agent: &str,
+        direction: &str,
+        projection: &str,
+        epoch: &str,
+        entries: Vec<serde_json::Value>,
+        start: Option<u64>,
+        end: Option<u64>,
+        has_older: bool,
+        has_newer: bool,
+    ) -> serde_json::Value {
+        let cursor = |seq: Option<u64>| {
+            seq.map_or(
+                serde_json::Value::Null,
+                |seq| serde_json::json!({"epoch": epoch, "seq": seq}),
+            )
+        };
+        serde_json::json!({
+            "agentId": agent,
+            "direction": direction,
+            "projection": projection,
+            "epoch": epoch,
+            "reset": false,
+            "staleCursor": false,
+            "gap": false,
+            "startCursor": cursor(start),
+            "endCursor": cursor(end),
+            "hasOlder": has_older,
+            "hasNewer": has_newer,
+            "entries": entries,
+            "error": null
+        })
+    }
+
+    #[derive(Debug)]
+    struct TimelineProbe {
+        pages: Mutex<Vec<serde_json::Value>>,
+        asked: Mutex<Vec<serde_json::Value>>,
+    }
+
+    impl TimelineProbe {
+        fn new(pages: Vec<serde_json::Value>) -> Self {
+            Self {
+                pages: Mutex::new(pages),
+                asked: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl PaseoTransport for TimelineProbe {
+        async fn server_identity(&self) -> RuntimeResult<PaseoServerInfo> {
+            unreachable!()
+        }
+        async fn run(&self, _: &PaseoCommand) -> RuntimeResult<PaseoOutput> {
+            unreachable!()
+        }
+        async fn drain_stream(&self, _: &str) -> RuntimeResult<Vec<serde_json::Value>> {
+            unreachable!()
+        }
+        async fn request(&self, request: &PaseoRpc) -> RuntimeResult<PaseoFrame> {
+            assert_eq!(request.request_type, "fetch_agent_timeline_request");
+            self.asked.lock().unwrap().push(request.message.clone());
+            let payload = self.pages.lock().unwrap().remove(0);
+            Ok(PaseoFrame::ok(
+                request.response_type,
+                request.request_id.clone(),
+                payload,
+            ))
+        }
+    }
+
+    fn timeline_desk(probe: &TimelineProbe) -> Desk<'_> {
+        Desk {
+            paseo: probe,
+            workspace: "w".to_owned(),
+            room: PathBuf::from("/"),
+            timeout: Duration::from_secs(10),
+            creation_lifecycle: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_complete_canonical_first_turn_remains_proved() {
+        let prompt = "Inspect the queue and answer.";
+        let tail = timeline_page(
+            "agent-1",
+            "tail",
+            "canonical",
+            "epoch-a",
+            vec![
+                timeline_entry(5, "reasoning", "checking", None),
+                timeline_entry(6, "assistant_message", "a", None),
+                timeline_entry(7, "assistant_message", "b", None),
+                timeline_entry(8, "assistant_message", "c", None),
+            ],
+            Some(5),
+            Some(8),
+            true,
+            false,
+        );
+        let older = timeline_page(
+            "agent-1",
+            "before",
+            "canonical",
+            "epoch-a",
+            vec![
+                timeline_entry(1, "user_message", prompt, Some("msg-1")),
+                timeline_entry(2, "reasoning", "r", None),
+                timeline_entry(3, "tool_call", "", None),
+                timeline_entry(4, "tool_call", "", None),
+            ],
+            Some(1),
+            Some(4),
+            false,
+            true,
+        );
+        let probe = TimelineProbe::new(vec![tail, older]);
+        timeline_desk(&probe)
+            .first_turn_proved("agent-1", "msg-1", prompt)
+            .await
+            .unwrap();
+        let asked = probe.asked.lock().unwrap();
+        assert_eq!(asked.len(), 2);
+        assert_eq!(asked[0]["projection"], "canonical");
+        assert_eq!(asked[0]["direction"], "tail");
+        assert_eq!(asked[1]["direction"], "before");
+        assert_eq!(
+            asked[1]["cursor"],
+            serde_json::json!({"epoch": "epoch-a", "seq": 5})
+        );
+    }
+
+    #[tokio::test]
+    async fn a_complete_projected_first_turn_is_proved() {
+        let prompt = "Inspect the queue and answer.";
+        let tail = timeline_page(
+            "agent-1",
+            "tail",
+            "projected",
+            "epoch-a",
+            vec![
+                timeline_entry(5, "reasoning", "checking", None),
+                timeline_folded(6, 8, "assistant_message", "All checked.", "assistant_merge"),
+            ],
+            Some(5),
+            Some(8),
+            true,
+            false,
+        );
+        let older = timeline_page(
+            "agent-1",
+            "before",
+            "projected",
+            "epoch-a",
+            vec![
+                timeline_entry(1, "user_message", prompt, Some("msg-1")),
+                timeline_folded(2, 4, "tool_call", "", "tool_lifecycle"),
+            ],
+            Some(1),
+            Some(4),
+            false,
+            true,
+        );
+        let probe = TimelineProbe::new(vec![tail, older]);
+        timeline_desk(&probe)
+            .first_turn_proved("agent-1", "msg-1", prompt)
+            .await
+            .unwrap();
+        let asked = probe.asked.lock().unwrap();
+        assert_eq!(asked.len(), 2);
+        assert!(
+            asked
+                .iter()
+                .all(|message| message["projection"] == "canonical"),
+            "the desk still asks for canonical pages"
+        );
+        assert_eq!(asked[0]["direction"], "tail");
+        assert_eq!(asked[1]["direction"], "before");
+        assert_eq!(
+            asked[1]["cursor"],
+            serde_json::json!({"epoch": "epoch-a", "seq": 5})
+        );
+    }
+
+    #[tokio::test]
+    async fn an_incomplete_projected_first_turn_is_held_not_proved() {
+        let prompt = "Inspect the queue and answer.";
+        let hole = serde_json::json!({
+            "item": {"type": "assistant_message", "text": "partial"},
+            "seqStart": 2,
+            "seqEnd": 4,
+            "sourceSeqRanges": [{"startSeq": 2, "endSeq": 2}, {"startSeq": 4, "endSeq": 4}],
+            "collapsed": ["assistant_merge"]
+        });
+        let hole_page = timeline_page(
+            "agent-1",
+            "tail",
+            "projected",
+            "epoch-a",
+            vec![
+                timeline_entry(1, "user_message", prompt, Some("msg-1")),
+                hole,
+            ],
+            Some(1),
+            Some(4),
+            false,
+            false,
+        );
+        let probe = TimelineProbe::new(vec![hole_page]);
+        let error = timeline_desk(&probe)
+            .first_turn_proved("agent-1", "msg-1", prompt)
+            .await
+            .unwrap_err();
+        assert_eq!(error, "the timeline could not be read completely");
+
+        let tail = timeline_page(
+            "agent-1",
+            "tail",
+            "projected",
+            "epoch-a",
+            vec![timeline_folded(
+                6,
+                8,
+                "assistant_message",
+                "All checked.",
+                "assistant_merge",
+            )],
+            Some(6),
+            Some(8),
+            true,
+            false,
+        );
+        let seam_gap = timeline_page(
+            "agent-1",
+            "before",
+            "projected",
+            "epoch-a",
+            vec![
+                timeline_entry(1, "user_message", prompt, Some("msg-1")),
+                timeline_folded(2, 4, "tool_call", "", "tool_lifecycle"),
+            ],
+            Some(1),
+            Some(5),
+            false,
+            true,
+        );
+        let probe = TimelineProbe::new(vec![tail, seam_gap]);
+        let error = timeline_desk(&probe)
+            .first_turn_proved("agent-1", "msg-1", prompt)
+            .await
+            .unwrap_err();
+        assert_eq!(error, "the timeline could not be read completely");
+    }
+
+    #[tokio::test]
+    async fn a_projected_first_turn_keeps_identity_correlation_and_epoch_checks() {
+        let prompt = "Inspect the queue and answer.";
+        let one = |agent: &str, epoch: &str, text: &str| {
+            timeline_page(
+                agent,
+                "tail",
+                "projected",
+                epoch,
+                vec![timeline_entry(1, "user_message", text, Some("msg-1"))],
+                Some(1),
+                Some(1),
+                false,
+                false,
+            )
+        };
+        let probe = TimelineProbe::new(vec![one("agent-2", "epoch-a", prompt)]);
+        let error = timeline_desk(&probe)
+            .first_turn_proved("agent-1", "msg-1", prompt)
+            .await
+            .unwrap_err();
+        assert_eq!(error, "the timeline could not be read completely");
+
+        let probe = TimelineProbe::new(vec![one("agent-1", "epoch-a", "another prompt")]);
+        let error = timeline_desk(&probe)
+            .first_turn_proved("agent-1", "msg-1", prompt)
+            .await
+            .unwrap_err();
+        assert_eq!(error, "the first turn does not carry this launch's prompt");
+
+        let tail = timeline_page(
+            "agent-1",
+            "tail",
+            "projected",
+            "epoch-a",
+            vec![timeline_entry(5, "reasoning", "checking", None)],
+            Some(5),
+            Some(5),
+            true,
+            false,
+        );
+        let older = timeline_page(
+            "agent-1",
+            "before",
+            "projected",
+            "epoch-b",
+            vec![timeline_entry(1, "user_message", prompt, Some("msg-1"))],
+            Some(1),
+            Some(4),
+            false,
+            true,
+        );
+        let probe = TimelineProbe::new(vec![tail, older]);
+        let error = timeline_desk(&probe)
+            .first_turn_proved("agent-1", "msg-1", prompt)
+            .await
+            .unwrap_err();
+        assert_eq!(error, "the timeline epoch changed while reading");
+    }
+
+    #[test]
+    fn a_report_page_must_belong_to_the_proven_session() {
+        let page: PaseoTimelinePage = serde_json::from_value(timeline_page(
+            "agent-2",
+            "tail",
+            "projected",
+            "epoch-a",
+            vec![timeline_entry(
+                1,
+                "assistant_message",
+                "{\"ok\":true}",
+                None,
+            )],
+            Some(1),
+            Some(1),
+            false,
+            false,
+        ))
+        .unwrap();
+        let probe = TimelineProbe::new(Vec::new());
+        let expected_epoch = "epoch-a".to_owned();
+        let error = timeline_desk(&probe)
+            .verify_report_page(&page, "agent-1", None)
+            .unwrap_err();
+        assert_eq!(error, "the report page does not belong to this session");
+        let page: PaseoTimelinePage = serde_json::from_value(timeline_page(
+            "agent-1",
+            "tail",
+            "projected",
+            "epoch-b",
+            vec![timeline_entry(
+                1,
+                "assistant_message",
+                "{\"ok\":true}",
+                None,
+            )],
+            Some(1),
+            Some(1),
+            false,
+            false,
+        ))
+        .unwrap();
+        let error = timeline_desk(&probe)
+            .verify_report_page(&page, "agent-1", Some(&expected_epoch))
+            .unwrap_err();
+        assert_eq!(error, "the report page epoch is not trustworthy");
+        let page: PaseoTimelinePage = serde_json::from_value(timeline_page(
+            "agent-1",
+            "tail",
+            "projected",
+            "epoch-a",
+            vec![timeline_entry(
+                1,
+                "assistant_message",
+                "{\"ok\":true}",
+                None,
+            )],
+            Some(1),
+            Some(1),
+            false,
+            false,
+        ))
+        .unwrap();
+        timeline_desk(&probe)
+            .verify_report_page(&page, "agent-1", Some(&expected_epoch))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_recovered_launch_requires_the_same_normalized_prompt() {
+        let launch = Launch {
+            id: "launch-1".to_owned(),
+            request: "request-1".to_owned(),
+            at: Timestamp::now(),
+            scope: "scope".to_owned(),
+            attempt: "attempt-1".to_owned(),
+            role: "REV A".to_owned(),
+            index: None,
+            checker: true,
+            model: model(),
+            title: "REV A".to_owned(),
+            prompt: "Inspect the exact questions.".to_owned(),
+            room: "/room".to_owned(),
+            repository: "owner/name".to_owned(),
+            number: 1,
+            head: "head".to_owned(),
+            keyed: true,
+            labels: BTreeMap::new(),
+            workspace: "w".to_owned(),
+        };
+        assert_eq!(
+            launch_prompt(&launch, "  Inspect the exact questions.  ").unwrap(),
+            "Inspect the exact questions."
+        );
+        let error = launch_prompt(&launch, "Inspect other questions.").unwrap_err();
+        assert_eq!(error, "the launch prompt does not match this consultation");
     }
 
     /// A Paseo with one session that rests at once and says, turn by turn, what
@@ -2703,6 +3532,7 @@ mod tests {
                 request: "request-1".to_owned(),
                 at: Timestamp::now(),
                 scope: "scope".to_owned(),
+                attempt: "attempt-1".to_owned(),
                 role: "REV A".to_owned(),
                 index: None,
                 checker: true,
@@ -2760,6 +3590,30 @@ mod tests {
                 serde_json::json!({
                     "kind": "agent", "idempotencyKey": "launch-1", "revision": 1,
                     "phase": "failed", "outcomeUnknown": false, "error": "refused",
+                    "agentId": "launch-1", "agent": null
+                }),
+                false,
+            ),
+            (
+                serde_json::json!({
+                    "kind": "agent", "idempotencyKey": "launch-1", "revision": 1,
+                    "phase": "failed", "outcomeUnknown": false, "error": "refused",
+                    "agentId": "another", "agent": null
+                }),
+                true,
+            ),
+            (
+                serde_json::json!({
+                    "kind": "agent", "idempotencyKey": "launch-1", "revision": 1,
+                    "phase": "failed", "outcomeUnknown": true, "error": "refused",
+                    "agentId": "launch-1", "agent": null
+                }),
+                true,
+            ),
+            (
+                serde_json::json!({
+                    "kind": "agent", "idempotencyKey": "launch-1", "revision": 1,
+                    "phase": "failed", "outcomeUnknown": false, "error": "refused",
                     "agentId": null,
                     "agent": {"id": "launch-1", "status": "idle"}
                 }),
@@ -2788,6 +3642,7 @@ mod tests {
                 request: "request-1".to_owned(),
                 at: Timestamp::now(),
                 scope: "scope".to_owned(),
+                attempt: "attempt-1".to_owned(),
                 role: "REV A".to_owned(),
                 index: None,
                 checker: true,

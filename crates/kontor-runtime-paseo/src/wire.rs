@@ -1308,15 +1308,15 @@ impl PaseoCreationSnapshot {
 
     /// Whether the daemon proved this launch never created a native session.
     ///
-    /// Only a terminal failed phase without an unknown outcome and without any
-    /// native id or agent is proof of no-create. A failed phase that still
-    /// carries an agent, or an unknown outcome, deliberately stays uncertain.
+    /// A terminal failed phase without an unknown outcome and without any
+    /// registered native agent is proof of no-create. Paseo 0.22.4 keeps the
+    /// reserved `agentId` from the failed request even when provider startup
+    /// failed before a native was registered, so that reserved id alone does
+    /// not make the outcome uncertain. A failed phase that carries a registered
+    /// agent object, or an unknown outcome, deliberately stays uncertain.
     #[must_use]
     pub fn terminal_no_create(&self) -> bool {
-        self.phase == Self::FAILED
-            && !self.outcome_unknown
-            && self.agent_id.is_none()
-            && self.agent.is_none()
+        self.phase == Self::FAILED && !self.outcome_unknown && self.agent.is_none()
     }
 }
 
@@ -2832,5 +2832,30 @@ mod tests {
         .expect("Paseo 0.4 page info");
 
         assert_eq!(page_info.next(), Some("cur_2"));
+    }
+
+    #[test]
+    fn a_failed_creation_with_only_the_reserved_id_is_a_settled_no_create() {
+        let snapshot = |phase: &str, outcome_unknown: bool, agent_id: Option<&str>, agent: bool| {
+            let mut value = serde_json::json!({
+                "kind": "agent",
+                "idempotencyKey": "launch-1",
+                "phase": phase,
+                "outcomeUnknown": outcome_unknown,
+                "error": "provider failed to start",
+            });
+            if let Some(agent_id) = agent_id {
+                value["agentId"] = serde_json::json!(agent_id);
+            }
+            if agent {
+                value["agent"] = serde_json::json!({"id": "launch-1", "status": "idle"});
+            }
+            serde_json::from_value::<PaseoCreationSnapshot>(value).unwrap()
+        };
+        assert!(snapshot("failed", false, Some("launch-1"), false).terminal_no_create());
+        assert!(snapshot("failed", false, None, false).terminal_no_create());
+        assert!(!snapshot("failed", true, Some("launch-1"), false).terminal_no_create());
+        assert!(!snapshot("failed", false, Some("launch-1"), true).terminal_no_create());
+        assert!(!snapshot("completed", false, Some("launch-1"), false).terminal_no_create());
     }
 }

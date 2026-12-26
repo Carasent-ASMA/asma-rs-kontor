@@ -1223,8 +1223,22 @@ holds instead of restoring green. An ambiguous post stays pending until its
 exact authored marker is found or GitHub clearly refused it, without resending;
 a newer explicit order survives restoring an older mark and runs once.
 
-Remaining limits are narrower. `max_specialists` is a per-review concurrency
-ceiling, so simultaneous review jobs can still run up to `at_once *
+A pull request has at most one active review attempt. Its ownership, exact
+inputs and policy are stored under `<folder>/owners`, and a successor attempt
+starts only after the earlier attempt's launches and pending publication
+effects are proved retired. The replacement is one expected-attempt swap that
+carries unconsumed admitted `/desk review` orders across the change, including
+when the pull request text or base changes. If the ownership record is missing
+while recoverable launch ledger entries for that pull request remain, including
+legacy entries without an attempt identity, the desk holds the pull request
+instead of starting another attempt. A held pull request keeps its obligations
+and is reported as held in `state.json`, but it does not occupy an `at_once`
+review slot, so other pull requests continue to be processed.
+
+Remaining limits are narrower. `max_specialists` is a per-pull-request
+concurrency ceiling that counts unresolved specialist sessions from both the
+current attempt and superseded attempts for that pull request, so simultaneous
+review jobs for different pull requests can still run up to `at_once *
 max_specialists` specialist sessions together even though the daily session
 budget is atomic across them. An unconfirmed launch or failed cleanup holds its
 slot and halts further batches for that review until reconciled. `STOP` is
