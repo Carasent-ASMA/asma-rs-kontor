@@ -59,6 +59,8 @@ enum Reconcile {
     Agent(String),
     /// The daemon proved this launch never created a native session.
     NotCreated(String),
+    /// A verified native session for this launch is already retired.
+    Retired(String),
     Pending(String),
 }
 
@@ -324,12 +326,31 @@ impl<'a> Desk<'a> {
         let mut agent = state.agent.clone();
         if state.unresolved() && agent.is_none() {
             match self.reconcile_launch(&state.launch, &prompt).await {
-                Ok(Reconcile::Agent(found)) => agent = Some(found),
+                Ok(Reconcile::Agent(found)) => {
+                    launch::ack(
+                        folder,
+                        &state.launch.id,
+                        &found,
+                        &state.launch.room,
+                        Timestamp::now(),
+                    )?;
+                    agent = Some(found);
+                }
                 Ok(Reconcile::NotCreated(detail)) => {
                     launch::end(
                         folder,
                         &state.launch.id,
                         EndStatus::NotCreated,
+                        &detail,
+                        Timestamp::now(),
+                    )?;
+                    return Ok(());
+                }
+                Ok(Reconcile::Retired(detail)) => {
+                    launch::end(
+                        folder,
+                        &state.launch.id,
+                        EndStatus::Failed,
                         &detail,
                         Timestamp::now(),
                     )?;
@@ -369,8 +390,9 @@ impl<'a> Desk<'a> {
             )?;
             return Ok(());
         }
-        self.first_turn_proved(&agent, &state.launch.request, &prompt)
+        self.first_turn_proved(&agent, Some(&state.launch.request), &prompt)
             .await
+            .map(drop)
             .map_err(|reason| format!("launch {} is held: {reason}", state.launch.id))
     }
 
@@ -411,6 +433,16 @@ impl<'a> Desk<'a> {
                         &state.launch.id,
                         EndStatus::NotCreated,
                         &detail,
+                        Timestamp::now(),
+                    )?;
+                    return Ok(());
+                }
+                Ok(Reconcile::Retired(_)) => {
+                    launch::end(
+                        folder,
+                        &state.launch.id,
+                        EndStatus::Stopped,
+                        reason,
                         Timestamp::now(),
                     )?;
                     return Ok(());
@@ -471,6 +503,121 @@ impl<'a> Desk<'a> {
                 state.launch.id
             ))
         }
+    }
+
+    /// Reconcile one recoverable launch whose ownership record is gone. Only
+    /// unambiguous durable proof settles it: a proven no-create, a verified
+    /// retired native, or the native's own settled terminal state. An active
+    /// or ambiguous session keeps the pull request held, including old unkeyed
+    /// launches whose prompt cannot be proved.
+    pub(crate) async fn settle_unowned_launch(
+        &self,
+        folder: &Path,
+        state: &launch::State,
+    ) -> Result<(), String> {
+        if !state.recoverable() {
+            return Ok(());
+        }
+        let prompt = match launch_prompt(&state.launch, "") {
+            Ok(prompt) => prompt,
+            Err(reason) => {
+                return Err(format!(
+                    "the review ownership record is missing while launch {} cannot be proved: {reason}",
+                    state.launch.id
+                ));
+            }
+        };
+        let mut agent = state.agent.clone();
+        if state.unresolved() && agent.is_none() {
+            match self.reconcile_launch(&state.launch, &prompt).await {
+                Ok(Reconcile::Agent(found)) => {
+                    launch::ack(
+                        folder,
+                        &state.launch.id,
+                        &found,
+                        &state.launch.room,
+                        Timestamp::now(),
+                    )?;
+                    agent = Some(found);
+                }
+                Ok(Reconcile::NotCreated(detail)) => {
+                    launch::end(
+                        folder,
+                        &state.launch.id,
+                        EndStatus::NotCreated,
+                        &detail,
+                        Timestamp::now(),
+                    )?;
+                    return Ok(());
+                }
+                Ok(Reconcile::Retired(detail)) => {
+                    launch::end(
+                        folder,
+                        &state.launch.id,
+                        EndStatus::Failed,
+                        &detail,
+                        Timestamp::now(),
+                    )?;
+                    return Ok(());
+                }
+                Ok(Reconcile::Pending(reason)) => {
+                    return Err(format!(
+                        "the review ownership record is missing while launch {} is still unconfirmed: {reason}",
+                        state.launch.id
+                    ));
+                }
+                Err(reason) => {
+                    return Err(format!(
+                        "the review ownership record is missing while launch {} could not be reconciled: {reason}",
+                        state.launch.id
+                    ));
+                }
+            }
+        }
+        let Some(agent) = agent else {
+            return Err(format!(
+                "the review ownership record is missing while launch {} is still active",
+                state.launch.id
+            ));
+        };
+        let snapshot = self.fetch_agent_snapshot(&agent).await.map_err(|reason| {
+            format!(
+                "the review ownership record is missing while launch {} is held: {reason}",
+                state.launch.id
+            )
+        })?;
+        let parsed = self
+            .verify_launch_metadata(&snapshot, &state.launch, &agent)
+            .map_err(|reason| {
+                format!(
+                    "the review ownership record is missing while launch {} is held: {reason}",
+                    state.launch.id
+                )
+            })?;
+        if parsed.is_archived() {
+            launch::end(
+                folder,
+                &state.launch.id,
+                EndStatus::Failed,
+                "the session was archived",
+                Timestamp::now(),
+            )?;
+            return Ok(());
+        }
+        if matches!(parsed.status, PaseoAgentStatus::Closed) {
+            launch::end(
+                folder,
+                &state.launch.id,
+                EndStatus::Stopped,
+                "the session was closed",
+                Timestamp::now(),
+            )?;
+            return Ok(());
+        }
+        Err(format!(
+            "the review ownership record is missing while launch {} is still active",
+            state.launch.id
+        ))
     }
 
     fn folder(&self) -> Result<&str, String> {
@@ -557,10 +704,15 @@ impl<'a> Desk<'a> {
         };
         let checked = check_session(&created["agent"], model, &self.room, &limits, false);
         let result = match checked {
-            Ok(_) => {
-                self.converse(&agent, model, &limits, prompt, read, &self.room)
+            Ok(_) => match self.first_turn_proved(&agent, None, prompt).await {
+                Ok(epoch) => {
+                    self.converse(
+                        &agent, model, &limits, prompt, read, &self.room, &epoch, started,
+                    )
                     .await
-            }
+                }
+                Err(reason) => Err(reason),
+            },
             Err(reason) => Err(reason),
         };
         match result {
@@ -772,9 +924,9 @@ impl<'a> Desk<'a> {
     async fn first_turn_proved(
         &self,
         agent: &str,
-        client_message_id: &str,
+        client_message_id: Option<&str>,
         prompt: &str,
-    ) -> Result<(), String> {
+    ) -> Result<String, String> {
         let expected_prompt = normalize_prompt(prompt);
         let mut before: Option<PaseoTimelineCursor> = None;
         let mut epoch: Option<String> = None;
@@ -921,7 +1073,9 @@ impl<'a> Desk<'a> {
                 .filter(|entry| entry.item.item_type == "user_message")
                 .map(|entry| {
                     (
-                        entry.item.client_message_id.as_deref() == Some(client_message_id),
+                        client_message_id.is_none_or(|client_message_id| {
+                            entry.item.client_message_id.as_deref() == Some(client_message_id)
+                        }),
                         entry.item.text.as_deref() == Some(expected_prompt),
                     )
                 })
@@ -955,7 +1109,9 @@ impl<'a> Desk<'a> {
         }
         let originals = turns.iter().filter(|(original, _)| *original).count();
         match (originals, turns.first()) {
-            (1, Some((true, true))) => Ok(()),
+            (1, Some((true, true))) => epoch
+                .filter(|epoch| !epoch.is_empty())
+                .ok_or_else(|| "the timeline has no epoch".to_owned()),
             (0, _) => Err("the session has no first turn yet".to_owned()),
             (1, Some((true, false))) => {
                 Err("the first turn does not carry this launch's prompt".to_owned())
@@ -1216,6 +1372,60 @@ impl<'a> Desk<'a> {
         }
     }
 
+    async fn judge_registered_native(
+        &self,
+        snapshot: Value,
+        launch: &Launch,
+        prompt: &str,
+    ) -> Result<Reconcile, String> {
+        let parsed = match self.verify_launch_metadata(&snapshot, launch, &launch.id) {
+            Ok(agent) => agent,
+            Err(reason) => return Ok(Reconcile::Pending(reason)),
+        };
+        if parsed.is_archived() {
+            return Ok(Reconcile::Retired("the session was archived".to_owned()));
+        }
+        let (_, limits) = self.create_request(
+            &launch.model,
+            &launch.title,
+            &launch.labels,
+            prompt,
+            &launch.request,
+            Some(launch),
+        )?;
+        if let Err(reason) = self.verify_launch_agent(&snapshot, launch, &limits, true, &launch.id)
+        {
+            return Ok(Reconcile::Pending(reason));
+        }
+        match self
+            .first_turn_proved(&launch.id, Some(&launch.request), prompt)
+            .await
+        {
+            Ok(_epoch) => Ok(Reconcile::Agent(launch.id.clone())),
+            Err(_) if matches!(parsed.status, PaseoAgentStatus::Closed) => {
+                Ok(Reconcile::Retired("the session was closed".to_owned()))
+            }
+            Err(reason) => Ok(Reconcile::Pending(reason)),
+        }
+    }
+
+    async fn reconcile_registered_native(
+        &self,
+        launch: &Launch,
+        prompt: &str,
+    ) -> Result<Option<Reconcile>, String> {
+        let now: Value = match self
+            .call::<Value>(PaseoRpc::agent_fetch(id(), &launch.id), "PaseoAgentAnswer")
+            .await
+        {
+            Ok(now) if !now["agent"].is_null() => now["agent"].clone(),
+            _ => return Ok(None),
+        };
+        Ok(Some(
+            self.judge_registered_native(now, launch, prompt).await?,
+        ))
+    }
+
     async fn reconcile_launch(&self, launch: &Launch, prompt: &str) -> Result<Reconcile, String> {
         let prompt = launch_prompt(launch, prompt)?;
         if !launch.keyed {
@@ -1239,6 +1449,9 @@ impl<'a> Desk<'a> {
             )));
         }
         let Some(snapshot) = answer.snapshot else {
+            if let Some(outcome) = self.reconcile_registered_native(launch, &prompt).await? {
+                return Ok(outcome);
+            }
             return Ok(Reconcile::Pending(
                 "the creation journal has no record for this launch yet".to_owned(),
             ));
@@ -1262,45 +1475,32 @@ impl<'a> Desk<'a> {
                 "the creation failed without a session".to_owned()
             })));
         }
-        let Some(agent_id) = snapshot.completed_agent_id() else {
-            return Ok(Reconcile::Pending(
-                snapshot
-                    .error
-                    .or_else(|| {
-                        (snapshot.phase == "failed" || snapshot.outcome_unknown).then(|| {
-                            format!("the creation journal reports phase {}", snapshot.phase)
-                        })
-                    })
-                    .unwrap_or_else(|| "the creation is not completed yet".to_owned()),
-            ));
-        };
-        if agent_id != launch.id {
-            return Ok(Reconcile::Pending(
-                "the completed creation names another native".to_owned(),
-            ));
+        if let Some(agent_id) = snapshot.completed_agent_id() {
+            if agent_id != launch.id {
+                return Ok(Reconcile::Pending(
+                    "the completed creation names another native".to_owned(),
+                ));
+            }
+            let snapshot = match self.fetch_agent_snapshot(agent_id).await {
+                Ok(snapshot) => snapshot,
+                Err(reason) => return Ok(Reconcile::Pending(reason)),
+            };
+            return self
+                .judge_registered_native(snapshot, launch, &prompt)
+                .await;
         }
-        let snapshot = match self.fetch_agent_snapshot(agent_id).await {
-            Ok(snapshot) => snapshot,
-            Err(reason) => return Ok(Reconcile::Pending(reason)),
-        };
-        let (_, limits) = self.create_request(
-            &launch.model,
-            &launch.title,
-            &launch.labels,
-            &prompt,
-            &launch.request,
-            Some(launch),
-        )?;
-        if let Err(reason) = self.verify_launch_agent(&snapshot, launch, &limits, true, agent_id) {
-            return Ok(Reconcile::Pending(reason));
+        if let Some(outcome) = self.reconcile_registered_native(launch, &prompt).await? {
+            return Ok(outcome);
         }
-        if let Err(reason) = self
-            .first_turn_proved(agent_id, &launch.request, &prompt)
-            .await
-        {
-            return Ok(Reconcile::Pending(reason));
-        }
-        Ok(Reconcile::Agent(agent_id.to_owned()))
+        Ok(Reconcile::Pending(
+            snapshot
+                .error
+                .or_else(|| {
+                    (snapshot.phase == "failed" || snapshot.outcome_unknown)
+                        .then(|| format!("the creation journal reports phase {}", snapshot.phase))
+                })
+                .unwrap_or_else(|| "the creation is not completed yet".to_owned()),
+        ))
     }
 
     async fn fetch_agent_snapshot(&self, agent: &str) -> Result<Value, String> {
@@ -1323,9 +1523,10 @@ impl<'a> Desk<'a> {
         read: impl Fn(&str) -> Result<T, String>,
         started: Instant,
         room: &Path,
+        epoch: &String,
     ) -> Result<(T, Seat), (String, bool)> {
         let result = self
-            .converse(agent, model, limits, prompt, read, room)
+            .converse(agent, model, limits, prompt, read, room, epoch, started)
             .await;
         match result {
             Ok((report, corrected)) => Ok((
@@ -1417,11 +1618,14 @@ impl<'a> Desk<'a> {
         ) {
             return Ok(None);
         }
-        match self.first_turn_proved(agent, &launch.request, prompt).await {
-            Ok(()) => {}
+        let epoch = match self
+            .first_turn_proved(agent, Some(&launch.request), prompt)
+            .await
+        {
+            Ok(epoch) => epoch,
             Err(reason) if reason == "the session has no first turn yet" => return Ok(None),
             Err(reason) => return Err(reason),
-        }
+        };
         let page: PaseoTimelinePage = self
             .read(
                 || {
@@ -1437,7 +1641,7 @@ impl<'a> Desk<'a> {
                 "PaseoTimelinePage",
             )
             .await?;
-        self.verify_report_page(&page, agent, None)?;
+        self.verify_report_page(&page, agent, Some(&epoch))?;
         let Some((text, _)) = last_words(&page, 0) else {
             return Ok(None);
         };
@@ -1496,14 +1700,21 @@ impl<'a> Desk<'a> {
             let (reason, released) = self.stop_session(agent, reason).await;
             return Err((reason, released));
         }
-        if let Err(reason) = self
-            .first_turn_proved(agent, &launch.request, &prompt)
+        let epoch = self
+            .first_turn_proved(agent, Some(&launch.request), &prompt)
             .await
-        {
-            return Err((reason, false));
-        }
-        self.converse_agent(agent, &launch.model, &limits, &prompt, read, started, room)
-            .await
+            .map_err(|reason| (reason, false))?;
+        self.converse_agent(
+            agent,
+            &launch.model,
+            &limits,
+            &prompt,
+            read,
+            started,
+            room,
+            &epoch,
+        )
+        .await
     }
 
     async fn finish_recovered<T>(
@@ -1639,6 +1850,24 @@ impl<'a> Desk<'a> {
                     ) {
                         return Ok(Some(Err(AskError::Held(format!(
                             "launch {} could not be marked not created: {end}",
+                            state.launch.id
+                        )))));
+                    }
+                    return Ok(Some(Err(AskError::Failed {
+                        model: state.launch.model.clone(),
+                        reason,
+                    })));
+                }
+                Ok(Reconcile::Retired(reason)) => {
+                    if let Err(end) = launch::end(
+                        &meter.folder,
+                        &state.launch.id,
+                        EndStatus::Failed,
+                        &reason,
+                        Timestamp::now(),
+                    ) {
+                        return Ok(Some(Err(AskError::Held(format!(
+                            "launch {} could not be marked retired: {end}",
                             state.launch.id
                         )))));
                     }
@@ -1867,8 +2096,22 @@ impl<'a> Desk<'a> {
                         launch.id
                     )));
                 }
+                let epoch = match self
+                    .first_turn_proved(&agent, Some(&launch.request), &prompt)
+                    .await
+                {
+                    Ok(epoch) => epoch,
+                    Err(reason) => {
+                        return Err(AskError::Held(format!(
+                            "launch {} is held: {reason}",
+                            launch.id
+                        )));
+                    }
+                };
                 match self
-                    .converse_agent(&agent, model, &limits, &prompt, read, started, &self.room)
+                    .converse_agent(
+                        &agent, model, &limits, &prompt, read, started, &self.room, &epoch,
+                    )
                     .await
                 {
                     Ok((report, seat)) => {
@@ -1963,16 +2206,17 @@ impl<'a> Desk<'a> {
         prompt: &str,
         read: impl Fn(&str) -> Result<T, String>,
         room: &Path,
+        epoch: &String,
+        started: Instant,
     ) -> Result<(T, bool), String> {
         const MOST_CUTS: usize = 5;
-        let started = Instant::now();
         let deadline = started + self.timeout;
         let mut seen = 0;
         let mut corrected = false;
         let mut cuts = 0;
         loop {
             let text = self
-                .answer(agent, model, limits, &mut seen, started, room)
+                .answer(agent, model, limits, &mut seen, started, room, epoch)
                 .await?;
             let problem = match text.as_deref().map_or_else(
                 || Err("the session stopped before it answered".to_owned()),
@@ -2042,6 +2286,7 @@ impl<'a> Desk<'a> {
         seen: &mut u64,
         started: Instant,
         room: &Path,
+        epoch: &String,
     ) -> Result<Option<String>, String> {
         let mut resting_since = None;
         while started.elapsed() < self.timeout {
@@ -2076,7 +2321,7 @@ impl<'a> Desk<'a> {
                     "PaseoTimelinePage",
                 )
                 .await?;
-            self.verify_report_page(&page, agent, None)?;
+            self.verify_report_page(&page, agent, Some(epoch))?;
             if let Some((text, last)) = last_words(&page, *seen) {
                 *seen = last;
                 return Ok(Some(text));
@@ -2137,6 +2382,16 @@ impl<'a> Desk<'a> {
                             folder,
                             &state.launch.id,
                             EndStatus::NotCreated,
+                            &reason,
+                            Timestamp::now(),
+                        )?;
+                        continue;
+                    }
+                    Ok(Reconcile::Retired(reason)) => {
+                        launch::end(
+                            folder,
+                            &state.launch.id,
+                            EndStatus::Stopped,
                             &reason,
                             Timestamp::now(),
                         )?;
@@ -2456,7 +2711,7 @@ mod tests {
         );
         let probe = TimelineProbe::new(vec![tail, older]);
         timeline_desk(&probe)
-            .first_turn_proved("agent-1", "msg-1", prompt)
+            .first_turn_proved("agent-1", Some("msg-1"), prompt)
             .await
             .unwrap();
         let asked = probe.asked.lock().unwrap();
@@ -2503,7 +2758,7 @@ mod tests {
         );
         let probe = TimelineProbe::new(vec![tail, older]);
         timeline_desk(&probe)
-            .first_turn_proved("agent-1", "msg-1", prompt)
+            .first_turn_proved("agent-1", Some("msg-1"), prompt)
             .await
             .unwrap();
         let asked = probe.asked.lock().unwrap();
@@ -2548,7 +2803,7 @@ mod tests {
         );
         let probe = TimelineProbe::new(vec![hole_page]);
         let error = timeline_desk(&probe)
-            .first_turn_proved("agent-1", "msg-1", prompt)
+            .first_turn_proved("agent-1", Some("msg-1"), prompt)
             .await
             .unwrap_err();
         assert_eq!(error, "the timeline could not be read completely");
@@ -2586,7 +2841,7 @@ mod tests {
         );
         let probe = TimelineProbe::new(vec![tail, seam_gap]);
         let error = timeline_desk(&probe)
-            .first_turn_proved("agent-1", "msg-1", prompt)
+            .first_turn_proved("agent-1", Some("msg-1"), prompt)
             .await
             .unwrap_err();
         assert_eq!(error, "the timeline could not be read completely");
@@ -2610,14 +2865,14 @@ mod tests {
         };
         let probe = TimelineProbe::new(vec![one("agent-2", "epoch-a", prompt)]);
         let error = timeline_desk(&probe)
-            .first_turn_proved("agent-1", "msg-1", prompt)
+            .first_turn_proved("agent-1", Some("msg-1"), prompt)
             .await
             .unwrap_err();
         assert_eq!(error, "the timeline could not be read completely");
 
         let probe = TimelineProbe::new(vec![one("agent-1", "epoch-a", "another prompt")]);
         let error = timeline_desk(&probe)
-            .first_turn_proved("agent-1", "msg-1", prompt)
+            .first_turn_proved("agent-1", Some("msg-1"), prompt)
             .await
             .unwrap_err();
         assert_eq!(error, "the first turn does not carry this launch's prompt");
@@ -2646,7 +2901,7 @@ mod tests {
         );
         let probe = TimelineProbe::new(vec![tail, older]);
         let error = timeline_desk(&probe)
-            .first_turn_proved("agent-1", "msg-1", prompt)
+            .first_turn_proved("agent-1", Some("msg-1"), prompt)
             .await
             .unwrap_err();
         assert_eq!(error, "the timeline epoch changed while reading");

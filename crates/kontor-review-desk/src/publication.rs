@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -44,6 +45,26 @@ pub enum ReceiptState {
     Refused,
 }
 
+/// Exact commit status payload dispatched for one review attempt.
+///
+/// Recovery must reconcile against this payload and the commit it targeted,
+/// not against a newer commit's mark or an earlier identical status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusDispatch {
+    /// Commit SHA the status was written to.
+    pub head: String,
+    /// Status state sent to GitHub.
+    pub state: String,
+    /// Exact status description sent to GitHub.
+    pub text: String,
+    /// Review attempt that owned the status write.
+    pub attempt: String,
+    /// Attempt-specific target URL carried by the status.
+    pub target_url: String,
+    /// When the write was prepared, before dispatch.
+    pub at: Timestamp,
+}
+
 /// Receipt for one separately reconciled effect.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct Receipt {
@@ -52,6 +73,9 @@ pub struct Receipt {
     /// Optional bounded detail from the last refusal.
     #[serde(default)]
     pub detail: String,
+    /// Exact dispatched commit status, when this receipt belongs to a status.
+    #[serde(default)]
+    pub dispatch: Option<StatusDispatch>,
 }
 
 /// Publication state for one exact review scope.

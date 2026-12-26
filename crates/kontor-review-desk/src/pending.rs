@@ -151,6 +151,60 @@ impl Pending {
         self.receipts[index] = Some(receipt);
     }
 
+    /// Whether this checkpoint already holds the exact completed answer for one
+    /// acknowledged launch. Only a complete receipt binding the role, index,
+    /// model, attempt, scope and session counts; an unbound or mismatched
+    /// receipt never confirms a launch.
+    #[must_use]
+    pub fn completes_launch(&self, launch: &crate::launch::Launch, agent: Option<&str>) -> bool {
+        if !self.bindings_valid()
+            || self.attempt != launch.attempt
+            || self.repository != launch.repository
+            || self.number != launch.number
+            || self.head != launch.head
+        {
+            return false;
+        }
+        let pr = PullRequest {
+            repository: self.repository.clone(),
+            number: self.number,
+            title: self.title.clone(),
+            body: self.body.clone(),
+            base: self.base.clone(),
+            head: self.head.clone(),
+        };
+        if scope(&pr, &self.policy) != launch.scope {
+            return false;
+        }
+        let Some(agent) = agent.filter(|agent| !agent.trim().is_empty()) else {
+            return false;
+        };
+        if launch.checker {
+            return self.checker_seat.agent == agent && self.checker_seat.model == launch.model;
+        }
+        let Some(index) = launch.index else {
+            return false;
+        };
+        let Some(consultation) = self.consultations.get(index) else {
+            return false;
+        };
+        if consultation.specialist.seat() != launch.role {
+            return false;
+        }
+        let Ok(report) = &consultation.report else {
+            return false;
+        };
+        let Some(seat) = self.seats.get(index).and_then(Option::as_ref) else {
+            return false;
+        };
+        let Some(receipt) = self.receipts.get(index).and_then(Option::as_ref) else {
+            return false;
+        };
+        seat.agent == agent
+            && seat.model == launch.model
+            && receipt == &self.binding(index, consultation, report, seat)
+    }
+
     /// Whether this evidence belongs to the same review inputs and its report
     /// receipts are intact.
     #[must_use]

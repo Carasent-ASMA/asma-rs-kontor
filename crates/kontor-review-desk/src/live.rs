@@ -601,7 +601,7 @@ fn update_pending_held(
     let Some(consultation) = pending.consultations.get_mut(index) else {
         return false;
     };
-    if consultation.specialist.seat() != launch.role {
+    if consultation.specialist.seat() != launch.role || consultation.report.is_ok() {
         return false;
     }
     consultation.report = Err(format!("launch {} is held: {reason}", launch.id));
@@ -612,6 +612,23 @@ fn update_pending_held(
         *receipt = None;
     }
     true
+}
+
+fn status_matches_dispatch(
+    status: &forge::StatusRead,
+    dispatch: &publication::StatusDispatch,
+) -> bool {
+    if status.context != forge::NAME
+        || !status.state.eq_ignore_ascii_case(&dispatch.state)
+        || status.text != dispatch.text
+        || dispatch.target_url.is_empty()
+    {
+        return false;
+    }
+    let Some(target_url) = status.target_url.as_deref().filter(|url| !url.is_empty()) else {
+        return false;
+    };
+    target_url == dispatch.target_url
 }
 
 fn orders_book(
@@ -858,14 +875,17 @@ impl Job {
     async fn mark_checked<F>(
         &self,
         pr: &room::PullRequest,
+        attempt_id: &str,
         state: &str,
         text: &str,
         stage: &str,
         mut before_dispatch: F,
     ) -> Result<MarkDispatch, ReviewError>
     where
-        F: FnMut() -> Result<(), String>,
+        F: FnMut(&str) -> Result<(), String>,
     {
+        let text: String = text.chars().take(140).collect();
+        let text = text.as_str();
         for attempt in 0..=forge::PAUSES.len() {
             if attempt > 0 {
                 tokio::time::sleep(Duration::from_secs(forge::PAUSES[attempt - 1])).await;
@@ -886,8 +906,12 @@ impl Job {
                 );
                 return Ok(MarkDispatch::Stale);
             }
-            before_dispatch().map_err(ReviewError::Hold)?;
-            match self.forge.mark_once(pr, state, text).await {
+            before_dispatch(text).map_err(ReviewError::Hold)?;
+            match self
+                .forge
+                .mark_once_for_attempt(pr, state, text, attempt_id)
+                .await
+            {
                 Ok(()) => return Ok(MarkDispatch::Accepted),
                 Err(reason) if forge::refused(&reason) => {
                     return Ok(MarkDispatch::Failed(reason));
@@ -963,27 +987,50 @@ impl Job {
         if !post_pending && !status_pending {
             return Ok(None);
         }
-        let after = self
-            .forge
-            .one(&pr.repository, pr.number)
-            .await
-            .map_err(|error| {
-                format!("the earlier review effects could not be read back: {error}")
-            })?;
-        if post_pending
-            && !after.has_desk_marker(&last.marker)
-            && after.marker_at(&last.marker).is_none()
-        {
-            return Ok(Some(format!(
-                "the review post for attempt {} is still pending",
-                record.attempt
-            )));
+        if post_pending {
+            let after = self
+                .forge
+                .one(&pr.repository, pr.number)
+                .await
+                .map_err(|error| {
+                    format!("the earlier review effects could not be read back: {error}")
+                })?;
+            if !after.has_desk_marker(&last.marker) && after.marker_at(&last.marker).is_none() {
+                return Ok(Some(format!(
+                    "the review post for attempt {} is still pending",
+                    record.attempt
+                )));
+            }
         }
         if status_pending {
-            let expected: String = last.text.chars().take(140).collect();
-            let observed = after.mark.as_ref().is_some_and(|mark| {
-                mark.state.eq_ignore_ascii_case(&last.state) && mark.text == expected
-            });
+            let Some(dispatch) = &record.status_receipt.dispatch else {
+                return Ok(Some(format!(
+                    "the result mark for attempt {} is still pending",
+                    record.attempt
+                )));
+            };
+            if dispatch.head != record.head
+                || dispatch.attempt != record.attempt
+                || dispatch.target_url != forge::status_target_url(pr, &record.attempt)
+            {
+                return Err(format!(
+                    "the result mark receipt belongs to another commit or review attempt than {}",
+                    record.attempt
+                ));
+            }
+            let statuses = self
+                .forge
+                .statuses_for(&pr.repository, &record.head)
+                .await
+                .map_err(|error| {
+                    format!(
+                        "the result mark for attempt {} could not be read back from {}: {error}",
+                        record.attempt, record.head
+                    )
+                })?;
+            let observed = statuses
+                .iter()
+                .any(|status| status_matches_dispatch(status, dispatch));
             if !observed {
                 return Ok(Some(format!(
                     "the result mark for attempt {} is still pending",
@@ -1050,25 +1097,27 @@ impl Job {
             && owner.body == pr.body
     }
 
-    fn missing_owner_ledger_reason(
+    async fn missing_owner_ledger_reason(
         &self,
         repository: &str,
         number: u64,
     ) -> Result<Option<String>, String> {
         let states = launch::states(&self.live.folder)?;
-        Ok(states
-            .into_iter()
-            .find(|state| {
-                state.launch.repository == repository
-                    && state.launch.number == number
-                    && state.recoverable()
-            })
-            .map(|state| {
-                format!(
-                    "the review ownership record is missing while launch {} is still active",
-                    state.launch.id
-                )
-            }))
+        for state in states.into_iter().filter(|state| {
+            state.launch.repository == repository
+                && state.launch.number == number
+                && state.recoverable()
+        }) {
+            let desk = Desk::stored(
+                &*self.paseo,
+                &state.launch,
+                Duration::from_secs(self.settings.timeout_minutes * 60),
+            );
+            if let Err(reason) = desk.settle_unowned_launch(&self.live.folder, &state).await {
+                return Ok(Some(reason));
+            }
+        }
+        Ok(None)
     }
 
     async fn prepare_open(
@@ -1124,7 +1173,10 @@ impl Job {
                 .prepare_existing_owner(open, now, checker_unavailable, &current)
                 .await;
         }
-        match self.missing_owner_ledger_reason(&pr.repository, pr.number) {
+        match self
+            .missing_owner_ledger_reason(&pr.repository, pr.number)
+            .await
+        {
             Ok(Some(reason)) => return Prepared::Held(reason),
             Ok(None) => {}
             Err(reason) => return Prepared::Held(reason),
@@ -1303,7 +1355,56 @@ impl Job {
                 other_states.push(state);
             }
         }
-        let waiting = open.open && (open.waits(now) || superseded || record_recovery);
+        if let Some(pending_saved) = pending_opt.as_ref() {
+            let mut files: Option<Vec<room::ChangedFile>> = None;
+            let mut remaining = Vec::new();
+            for state in owner_states {
+                let checkpointed = state
+                    .end
+                    .as_ref()
+                    .is_some_and(|end| end.status == launch::EndStatus::Ok)
+                    && pending_saved.completes_launch(&state.launch, state.agent.as_deref());
+                if checkpointed {
+                    if files.is_none() {
+                        match self.current_files(pr).await {
+                            Ok(found) => files = Some(found),
+                            Err(error) => {
+                                let reason = match error {
+                                    ReviewError::Hold(reason) | ReviewError::Retry(reason, _) => {
+                                        reason
+                                    }
+                                };
+                                self.save_held(current, &reason);
+                                return Prepared::Held(reason);
+                            }
+                        }
+                    }
+                    if files.as_ref().is_some_and(|files| {
+                        pending_saved.validate(&self.configured, files).is_ok()
+                    }) {
+                        let agent = state.agent.clone().unwrap_or_default();
+                        if let Err(reason) = launch::consume_agents(
+                            folder,
+                            &state.launch.scope,
+                            &state.launch.attempt,
+                            &[agent],
+                            Timestamp::now(),
+                        ) {
+                            self.save_held(current, &reason);
+                            return Prepared::Held(reason);
+                        }
+                        continue;
+                    }
+                }
+                remaining.push(state);
+            }
+            owner_states = remaining;
+        }
+        let waiting = open.open
+            && (open.waits(now)
+                || superseded
+                || record_recovery
+                || !current.admitted_orders.is_empty());
         if !waiting {
             let terminal_record = match &record {
                 None => true,
@@ -1320,18 +1421,8 @@ impl Job {
                 && other_states.is_empty()
                 && terminal_record;
             if terminal {
-                let mut owned = current.clone();
-                if !owned.admitted_orders.is_empty() {
-                    match self.cover_orders(&owned) {
-                        Ok(saved) => owned = saved,
-                        Err(reason) => {
-                            self.save_held(&owned, &reason);
-                            return Prepared::Held(reason);
-                        }
-                    }
-                }
-                if let Err(reason) = self.release_owner(&owned) {
-                    self.save_held(&owned, &reason);
+                if let Err(reason) = self.release_owner(current) {
+                    self.save_held(current, &reason);
                     return Prepared::Held(reason);
                 }
                 return Prepared::Skip;
@@ -1421,9 +1512,14 @@ impl Job {
                 warn!(detail = %reason, "the review of {} failed", open.reference());
                 let text = not_reviewed(&reason, again);
                 match self
-                    .mark_checked(&open.pr, "error", &text, "before marking a failure", || {
-                        Ok(())
-                    })
+                    .mark_checked(
+                        &open.pr,
+                        &owner.attempt,
+                        "error",
+                        &text,
+                        "before marking a failure",
+                        |_| Ok(()),
+                    )
                     .await
                 {
                     Ok(MarkDispatch::Accepted) => {
@@ -1594,16 +1690,29 @@ impl Job {
                             let mut updated = current_record.clone();
                             let folder = self.live.folder.clone();
                             let policy = self.policy.clone();
+                            let dispatch_head = pr.head.clone();
+                            let dispatch_state = state.clone();
+                            let dispatch_attempt = owner.attempt.clone();
+                            let dispatch_url = forge::status_target_url(pr, &dispatch_attempt);
                             let dispatch = self
                                 .mark_checked(
                                     pr,
+                                    &owner.attempt,
                                     &state,
                                     &text,
                                     "before restoring the mark",
-                                    || {
+                                    |sent| {
                                         updated.status_receipt = publication::Receipt {
                                             state: publication::ReceiptState::Attempted,
                                             detail: String::new(),
+                                            dispatch: Some(publication::StatusDispatch {
+                                                head: dispatch_head.clone(),
+                                                state: dispatch_state.clone(),
+                                                text: sent.to_owned(),
+                                                attempt: dispatch_attempt.clone(),
+                                                target_url: dispatch_url.clone(),
+                                                at: Timestamp::now(),
+                                            }),
                                         };
                                         publication::save(&folder, &updated, pr, &policy)
                                     },
@@ -1612,10 +1721,9 @@ impl Job {
                             match dispatch {
                                 MarkDispatch::Accepted => {
                                     updated.mark_set = true;
-                                    updated.status_receipt = publication::Receipt {
-                                        state: publication::ReceiptState::Accepted,
-                                        detail: String::new(),
-                                    };
+                                    updated.status_receipt.state =
+                                        publication::ReceiptState::Accepted;
+                                    updated.status_receipt.detail.clear();
                                     let pending_now = pending::load(
                                         &self.live.folder,
                                         pr,
@@ -1690,14 +1798,12 @@ impl Job {
                                 }
                                 MarkDispatch::Stale => return Ok(Refusal::None),
                                 MarkDispatch::Failed(error) => {
-                                    updated.status_receipt = publication::Receipt {
-                                        state: if forge::refused(&error) {
-                                            publication::ReceiptState::Refused
-                                        } else {
-                                            publication::ReceiptState::Attempted
-                                        },
-                                        detail: error.clone(),
+                                    updated.status_receipt.state = if forge::refused(&error) {
+                                        publication::ReceiptState::Refused
+                                    } else {
+                                        publication::ReceiptState::Attempted
                                     };
+                                    updated.status_receipt.detail = error.clone();
                                     let _ = publication::save(
                                         &self.live.folder,
                                         &updated,
@@ -1736,6 +1842,7 @@ impl Job {
                         reconciled.post_receipt = publication::Receipt {
                             state: publication::ReceiptState::Accepted,
                             detail: String::new(),
+                            ..publication::Receipt::default()
                         };
                         publication::save(&self.live.folder, &reconciled, pr, &self.policy)
                             .map_err(ReviewError::Hold)?;
@@ -1762,10 +1869,11 @@ impl Job {
             match self
                 .mark_checked(
                     pr,
+                    &owner.attempt,
                     state,
                     &text,
                     "before restoring the lost mark",
-                    || Ok(()),
+                    |_| Ok(()),
                 )
                 .await?
             {
@@ -1887,10 +1995,11 @@ impl Job {
             match self
                 .mark_checked(
                     pr,
+                    &owner.attempt,
                     "pending",
                     "Being reviewed",
                     "before the being-reviewed mark",
-                    || Ok(()),
+                    |_| Ok(()),
                 )
                 .await
             {
@@ -2107,6 +2216,7 @@ impl Job {
             record.post_receipt = publication::Receipt {
                 state: publication::ReceiptState::Attempted,
                 detail: String::new(),
+                ..publication::Receipt::default()
             };
             publication::save(&folder, &record, pr, &self.policy)
                 .map_err(|error| ReviewError::Retry(error, true))?;
@@ -2115,12 +2225,14 @@ impl Job {
                     record.post_receipt = publication::Receipt {
                         state: publication::ReceiptState::Accepted,
                         detail: String::new(),
+                        ..publication::Receipt::default()
                     };
                 }
                 Ok(forge::PostOutcome::Refused(reason)) => {
                     record.post_receipt = publication::Receipt {
                         state: publication::ReceiptState::Refused,
                         detail: reason.clone(),
+                        ..publication::Receipt::default()
                     };
                     let _ = publication::save(&folder, &record, pr, &self.policy);
                     let _ = publication::remove(&folder, pr, &self.policy);
@@ -2133,6 +2245,7 @@ impl Job {
                     record.post_receipt = publication::Receipt {
                         state: publication::ReceiptState::Attempted,
                         detail: reason.clone(),
+                        ..publication::Receipt::default()
                     };
                     let _ = publication::save(&folder, &record, pr, &self.policy);
                     return Err(ReviewError::Hold(format!(
@@ -2143,6 +2256,7 @@ impl Job {
                     record.post_receipt = publication::Receipt {
                         state: publication::ReceiptState::Attempted,
                         detail: reason.clone(),
+                        ..publication::Receipt::default()
                     };
                     let _ = publication::save(&folder, &record, pr, &self.policy);
                     return Err(ReviewError::Hold(reason));
@@ -2154,32 +2268,49 @@ impl Job {
             record.post_receipt = publication::Receipt {
                 state: publication::ReceiptState::Accepted,
                 detail: String::new(),
+                ..publication::Receipt::default()
             };
             publication::save(&folder, &record, pr, &self.policy)
                 .map_err(|error| ReviewError::Retry(error, true))?;
         }
         let policy = self.policy.clone();
+        let dispatch_head = pr.head.clone();
+        let dispatch_attempt = owner.attempt.clone();
+        let dispatch_url = forge::status_target_url(pr, &dispatch_attempt);
         let dispatch = self
-            .mark_checked(pr, state, &text, "before the result mark", || {
-                record.status_receipt = publication::Receipt {
-                    state: publication::ReceiptState::Attempted,
-                    detail: String::new(),
-                };
-                publication::save(&folder, &record, pr, &policy)
-            })
+            .mark_checked(
+                pr,
+                &owner.attempt,
+                state,
+                &text,
+                "before the result mark",
+                |sent| {
+                    record.status_receipt = publication::Receipt {
+                        state: publication::ReceiptState::Attempted,
+                        detail: String::new(),
+                        dispatch: Some(publication::StatusDispatch {
+                            head: dispatch_head.clone(),
+                            state: state.to_owned(),
+                            text: sent.to_owned(),
+                            attempt: dispatch_attempt.clone(),
+                            target_url: dispatch_url.clone(),
+                            at: Timestamp::now(),
+                        }),
+                    };
+                    publication::save(&folder, &record, pr, &policy)
+                },
+            )
             .await?;
         match dispatch {
             MarkDispatch::Accepted => {}
             MarkDispatch::Stale => return Ok(refusal),
             MarkDispatch::Failed(error) => {
-                record.status_receipt = publication::Receipt {
-                    state: if forge::refused(&error) {
-                        publication::ReceiptState::Refused
-                    } else {
-                        publication::ReceiptState::Attempted
-                    },
-                    detail: error.clone(),
+                record.status_receipt.state = if forge::refused(&error) {
+                    publication::ReceiptState::Refused
+                } else {
+                    publication::ReceiptState::Attempted
                 };
+                record.status_receipt.detail = error.clone();
                 let _ = publication::save(&folder, &record, pr, &self.policy);
                 return Err(ReviewError::Hold(format!(
                     "the result mark could not be written: {error}"
@@ -2187,10 +2318,8 @@ impl Job {
             }
         }
         record.mark_set = true;
-        record.status_receipt = publication::Receipt {
-            state: publication::ReceiptState::Accepted,
-            detail: String::new(),
-        };
+        record.status_receipt.state = publication::ReceiptState::Accepted;
+        record.status_receipt.detail.clear();
         let mut evidence_removed = !missing && checker_some;
         if !missing && checker_some {
             match pending::remove(&folder, pr, &self.policy, &owner.attempt) {
@@ -2201,7 +2330,11 @@ impl Job {
                 }
             }
         }
-        if !missing && checker_some && evidence_removed {
+        let complete = !missing && checker_some && !retry && evidence_removed;
+        if complete {
+            publication::save(&folder, &record, pr, &self.policy)
+                .map_err(|error| ReviewError::Retry(error, true))?;
+        } else if !missing && checker_some && evidence_removed {
             if let Err(detail) = publication::remove(&folder, pr, &self.policy) {
                 warn!(detail = %detail, "finished publication record was kept");
             }
@@ -2212,9 +2345,6 @@ impl Job {
             }
         } else {
             let _ = publication::remove(&folder, pr, &self.policy);
-        }
-        if let Err(detail) = publication::clear_superseded(&folder, pr, &self.policy) {
-            warn!(detail = %detail, "the supersession record was kept");
         }
         let mut consumed = Vec::new();
         if let Some((checker, _)) = &review.checker {
@@ -2228,7 +2358,6 @@ impl Job {
         );
         launch::consume_agents(&folder, &scope, &owner.attempt, &consumed, Timestamp::now())
             .map_err(|error| ReviewError::Retry(error, true))?;
-        let complete = !missing && checker_some && !retry && evidence_removed;
         let covered = match self.cover_orders(owner) {
             Ok(saved) => Some(saved),
             Err(detail) => {
@@ -2236,11 +2365,20 @@ impl Job {
                 None
             }
         };
-        if complete
-            && let Some(saved) = &covered
-            && let Err(detail) = self.release_owner(saved)
-        {
-            warn!(detail = %detail, "the finished review ownership could not be released");
+        if complete {
+            if let Err(detail) = publication::remove(&folder, pr, &self.policy) {
+                warn!(detail = %detail, "finished publication record was kept");
+            }
+            if let Err(detail) = publication::clear_superseded(&folder, pr, &self.policy) {
+                warn!(detail = %detail, "the supersession record was kept");
+            }
+            if let Some(saved) = &covered
+                && let Err(detail) = self.release_owner(saved)
+            {
+                warn!(detail = %detail, "the finished review ownership could not be released");
+            }
+        } else if let Err(detail) = publication::clear_superseded(&folder, pr, &self.policy) {
+            warn!(detail = %detail, "the supersession record was kept");
         }
         self.note(&json!({"event": "end", "at": Timestamp::now(), "started": started, "committed": open.committed,
             "repository": pr.repository, "number": pr.number, "base": pr.base, "head": pr.head, "mark": text, "open": after.open,
@@ -2589,6 +2727,7 @@ mod rounds {
         answer: String,
         lost: bool,
         stopped: bool,
+        archived: bool,
         running: usize,
         turn: u64,
         answered: bool,
@@ -2597,6 +2736,9 @@ mod rounds {
     #[derive(Debug, Default)]
     struct World {
         creation_journal_unavailable: bool,
+        creation_unknown_seats: Vec<String>,
+        projected_epoch: BTreeMap<String, String>,
+        projected_answer: BTreeMap<String, String>,
         says: BTreeMap<(String, String), Says>,
         probe_fail: Vec<String>,
         slow: BTreeMap<String, usize>,
@@ -2640,7 +2782,8 @@ mod rounds {
         json!({"id": agent.id, "provider": "claude", "model": agent.model, "cwd": agent.cwd,
             "workspaceId": agent.workspace,
             "status": status, "runtimeInfo": {"model": agent.model}, "options": agent.options,
-            "title": agent.seat, "labels": agent.labels})
+            "title": agent.seat, "labels": agent.labels,
+            "archivedAt": if agent.archived { json!("2026-01-20T12:00:00Z") } else { Value::Null }})
     }
 
     #[async_trait::async_trait]
@@ -2831,6 +2974,7 @@ mod rounds {
                         answer,
                         lost: is_lost,
                         stopped: false,
+                        archived: false,
                         turn: 0,
                         answered: false,
                     };
@@ -2860,6 +3004,22 @@ mod rounds {
                         return Err(lost());
                     }
                     let key = text(&message["idempotencyKey"]);
+                    if let Some(agent) = world.agents.iter().find(|agent| agent.id == key)
+                        && world.creation_unknown_seats.contains(&agent.seat)
+                    {
+                        return Ok(PaseoFrame::ok(
+                            request.response_type,
+                            request.request_id.clone(),
+                            json!({
+                                "snapshot": {
+                                    "kind": "agent", "idempotencyKey": key, "revision": 2,
+                                    "phase": "failed", "agentId": key,
+                                    "outcomeUnknown": true, "error": "Interrupted", "agent": null
+                                },
+                                "error": null
+                            }),
+                        ));
+                    }
                     if let Some(agent) = world.agents.iter().find(|agent| agent.id == key) {
                         let created = agent_json(agent, "idle");
                         json!({
@@ -2975,6 +3135,44 @@ mod rounds {
                 }
                 "fetch_agent_timeline_request" => {
                     let id = text(&message["agentId"]);
+                    if message["projection"] == "projected"
+                        && let Some(agent) = world.agents.iter().find(|agent| agent.id == id)
+                        && let Some(epoch) = world.projected_epoch.get(&agent.seat).cloned()
+                    {
+                        let seq = agent.turn + 2;
+                        let answer = world
+                            .projected_answer
+                            .get(&agent.seat)
+                            .cloned()
+                            .unwrap_or_else(|| agent.answer.clone());
+                        let mut entries = Vec::new();
+                        if !agent.prompt.is_empty() {
+                            entries.push(json!({
+                                "item": {"type": "user_message", "text": agent.prompt,
+                                    "clientMessageId": agent.client_message_id},
+                                "seqStart": 1, "seqEnd": 1,
+                                "sourceSeqRanges": [{"startSeq": 1, "endSeq": 1}]
+                            }));
+                        }
+                        entries.push(json!({
+                            "item": {"type": "assistant_message", "text": answer},
+                            "seqStart": seq, "seqEnd": seq,
+                            "sourceSeqRanges": [{"startSeq": seq, "endSeq": seq}]
+                        }));
+                        return Ok(PaseoFrame::ok(
+                            request.response_type,
+                            request.request_id.clone(),
+                            json!({
+                                "agentId": id,
+                                "direction": message["direction"].clone(),
+                                "projection": "projected",
+                                "epoch": epoch, "entries": entries,
+                                "startCursor": {"epoch": epoch, "seq": 1},
+                                "endCursor": {"epoch": epoch, "seq": seq},
+                                "hasOlder": false, "hasNewer": false
+                            }),
+                        ));
+                    }
                     let mut finished = false;
                     let (seq, answer, prompt, client_message_id) = {
                         let agent = world
@@ -2982,7 +3180,7 @@ mod rounds {
                             .iter_mut()
                             .find(|agent| agent.id == id)
                             .unwrap();
-                        if !agent.answered {
+                        if !agent.answered && message["projection"] != "canonical" {
                             agent.answered = true;
                             finished = true;
                         }
@@ -5619,6 +5817,651 @@ mod rounds {
         assert_eq!(h.reviews().len(), 3, "the covered order does not run again");
     }
 
+    #[tokio::test]
+    async fn checkpointed_answer_survives_readback_outage_and_ledger_reconciles() {
+        let h = Harness::new(&Plan { max: 2, ..PLAN });
+        let blocker = format!(
+            "{{\"blocking\":[{LEAK_FINDING}],\"questions\":[],\"suggestions\":[],\"answers\":[],\"unread\":[]}}"
+        );
+        h.says("spec-b", "REV SEC", Says::Report(blocker));
+        h.says("spec-b", "REV DB", Says::Refuse);
+        h.pr(1, &three_roles());
+        h.round(&mut h.shift()).await.unwrap();
+        assert_eq!(h.mark(1).0, "FAILURE");
+        assert_eq!(h.pending_files().len(), 1);
+        let folder = h.dir.join("desk");
+        let sec_id = h
+            .world()
+            .agents
+            .iter()
+            .find(|agent| agent.seat == "REV SEC" && !agent.cwd.contains("/probe/"))
+            .unwrap()
+            .id
+            .clone();
+        let ledger = folder.join("launches.jsonl");
+        let data = std::fs::read_to_string(&ledger).unwrap();
+        let mut interrupted = String::new();
+        for line in data.lines() {
+            let item: Value = serde_json::from_str(line).unwrap();
+            if item["event"] == "launch_end"
+                && item["status"] == "consumed"
+                && item["id"] == sec_id.as_str()
+            {
+                continue;
+            }
+            interrupted.push_str(line);
+            interrupted.push('\n');
+        }
+        std::fs::write(&ledger, interrupted).unwrap();
+        h.world()
+            .agents
+            .iter_mut()
+            .find(|agent| agent.id == sec_id)
+            .unwrap()
+            .lost = true;
+        h.age_mark(1, 2);
+        h.round(&mut h.shift()).await.unwrap();
+        let files = h.pending_files();
+        assert_eq!(files.len(), 1, "finished review evidence was erased");
+        assert!(
+            std::fs::read_to_string(&files[0])
+                .unwrap()
+                .contains("Anybody reads it")
+        );
+        let state = launch::state(&folder, &sec_id).unwrap().unwrap();
+        assert_eq!(
+            state.end.map(|end| end.status),
+            Some(launch::EndStatus::Consumed),
+            "the exact checkpoint receipt must settle its launch without session readback"
+        );
+        h.world()
+            .agents
+            .iter_mut()
+            .find(|agent| agent.id == sec_id)
+            .unwrap()
+            .lost = false;
+        h.says(
+            "spec-b",
+            "REV DB",
+            Says::Report(specialist(0, "no_problem")),
+        );
+        for _ in 0..3 {
+            h.age_mark(1, 2);
+            h.round(&mut h.shift()).await.unwrap();
+        }
+        assert_eq!(h.mark(1).0, "FAILURE");
+        assert_eq!(
+            h.reviews()
+                .iter()
+                .filter(|(seat, _)| seat == "REV SEC")
+                .count(),
+            1
+        );
+        assert!(h.pending_files().is_empty());
+        assert!(h.posts(1).last().unwrap().contains("Anybody reads it"));
+    }
+
+    #[tokio::test]
+    async fn untrusted_checkpoint_or_launch_identity_holds_without_erasing_evidence() {
+        let h = Harness::new(&Plan { max: 2, ..PLAN });
+        let blocker = format!(
+            "{{\"blocking\":[{LEAK_FINDING}],\"questions\":[],\"suggestions\":[],\"answers\":[],\"unread\":[]}}"
+        );
+        h.says("spec-b", "REV SEC", Says::Report(blocker));
+        h.says("spec-b", "REV DB", Says::Refuse);
+        h.pr(1, &three_roles());
+        h.round(&mut h.shift()).await.unwrap();
+        assert_eq!(h.mark(1).0, "FAILURE");
+        let reviews = h.reviews().len();
+        let folder = h.dir.join("desk");
+        let sec_id = h
+            .world()
+            .agents
+            .iter()
+            .find(|agent| agent.seat == "REV SEC" && !agent.cwd.contains("/probe/"))
+            .unwrap()
+            .id
+            .clone();
+        let ledger = folder.join("launches.jsonl");
+        let data = std::fs::read_to_string(&ledger).unwrap();
+        let mut interrupted = String::new();
+        for line in data.lines() {
+            let item: Value = serde_json::from_str(line).unwrap();
+            if item["event"] == "launch_end"
+                && item["status"] == "consumed"
+                && item["id"] == sec_id.as_str()
+            {
+                continue;
+            }
+            interrupted.push_str(line);
+            interrupted.push('\n');
+        }
+        std::fs::write(&ledger, &interrupted).unwrap();
+        let pending_path = h.pending_files()[0].clone();
+        let original = std::fs::read_to_string(&pending_path).unwrap();
+        let mut tampered: Value = serde_json::from_str(&original).unwrap();
+        tampered["receipts"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|receipt| receipt.is_string())
+            .unwrap()
+            .clone_from(&json!("tampered"));
+        let tampered_bytes = tampered.to_string();
+        std::fs::write(&pending_path, &tampered_bytes).unwrap();
+        h.world()
+            .agents
+            .iter_mut()
+            .find(|agent| agent.id == sec_id)
+            .unwrap()
+            .lost = true;
+        h.age_mark(1, 2);
+        let mut restarted = h.shift();
+        h.round(&mut restarted).await.unwrap();
+        assert_eq!(h.reviews().len(), reviews);
+        assert_eq!(
+            std::fs::read_to_string(&pending_path).unwrap(),
+            tampered_bytes,
+            "the held checkpoint was rewritten"
+        );
+        assert_eq!(
+            launch::state(&folder, &sec_id)
+                .unwrap()
+                .unwrap()
+                .end
+                .map(|end| end.status),
+            Some(launch::EndStatus::Ok),
+            "a tampered receipt must not confirm the launch"
+        );
+        std::fs::write(&pending_path, &original).unwrap();
+        let mut wrong_ledger = String::new();
+        for line in interrupted.lines() {
+            let mut item: Value = serde_json::from_str(line).unwrap();
+            if item["event"] == "launch" && item["id"] == sec_id.as_str() {
+                item["model"]["model"] = json!("another-model");
+            }
+            wrong_ledger.push_str(&item.to_string());
+            wrong_ledger.push('\n');
+        }
+        std::fs::write(&ledger, &wrong_ledger).unwrap();
+        h.age_mark(1, 2);
+        h.round(&mut restarted).await.unwrap();
+        assert_eq!(h.reviews().len(), reviews);
+        assert_eq!(
+            std::fs::read_to_string(&pending_path).unwrap(),
+            original,
+            "unmatched launch identity erased the completed answer"
+        );
+        assert_eq!(
+            launch::state(&folder, &sec_id)
+                .unwrap()
+                .unwrap()
+                .end
+                .map(|end| end.status),
+            Some(launch::EndStatus::Ok),
+            "an untrusted launch identity must not consume the launch"
+        );
+        std::fs::write(&ledger, &interrupted).unwrap();
+        h.world()
+            .agents
+            .iter_mut()
+            .find(|agent| agent.id == sec_id)
+            .unwrap()
+            .lost = false;
+        h.says(
+            "spec-b",
+            "REV DB",
+            Says::Report(specialist(0, "no_problem")),
+        );
+        for _ in 0..3 {
+            h.age_mark(1, 2);
+            h.round(&mut restarted).await.unwrap();
+        }
+        assert_eq!(h.mark(1).0, "FAILURE");
+        assert_eq!(
+            h.reviews()
+                .iter()
+                .filter(|(seat, _)| seat == "REV SEC")
+                .count(),
+            1
+        );
+        assert!(h.pending_files().is_empty());
+        assert!(h.posts(1).last().unwrap().contains("Anybody reads it"));
+    }
+
+    #[tokio::test]
+    async fn exact_old_head_status_reconciles_when_available_and_holds_while_unavailable() {
+        let h = Harness::new(&Plan { max: 2, ..PLAN });
+        let old_head = h.pr(1, &[("README", b"old\n")]);
+        h.edit(|state| state["lose_success_ack"] = json!(true));
+        h.round(&mut h.shift()).await.unwrap();
+        assert_eq!(h.reviews().len(), 1);
+        let history = h.gh_state()["statuses_by_head"][old_head.as_str()].clone();
+        let entries = history.as_array().unwrap();
+        assert!(!entries.is_empty());
+        assert!(entries.iter().all(|entry| {
+            entry["target_url"]
+                .as_str()
+                .is_some_and(|url| url.contains("#kontor-review-attempt-"))
+        }));
+        assert!(entries.iter().any(|entry| entry["state"] == "success"));
+        let folder = h.dir.join("desk");
+        let record_path = std::fs::read_dir(folder.join("publication"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let record: Value = serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
+        assert_eq!(record["status_receipt"]["state"], "attempted");
+        assert!(
+            record["status_receipt"]["dispatch"]["target_url"]
+                .as_str()
+                .is_some_and(|url| url.contains("#kontor-review-attempt-"))
+        );
+        let new_head = h.commit(1, &[("README", b"new\n")]);
+        h.edit(|state| {
+            let pr = state["prs"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|pr| pr["number"] == 1)
+                .unwrap();
+            pr["head"] = json!(new_head);
+            pr["committed"] = json!(Timestamp::now().to_string());
+            pr["status"] = Value::Null;
+        });
+        h.order_review(1);
+        h.pr(2, &[("lib.rs", b"pub fn independent() {}\n")]);
+        h.edit(|state| {
+            state["lose_success_ack"] = json!(false);
+            state["fail_status_read"] = json!(true);
+        });
+        let mut restarted = h.shift();
+        h.round(&mut restarted).await.unwrap();
+        assert_eq!(
+            h.mark(2).0,
+            "SUCCESS",
+            "an unrelated review still finishes while the old head is unreadable"
+        );
+        assert_eq!(h.reviews().len(), 2);
+        assert!(
+            h.overview()["held"]["name#1"]["reason"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("result mark")
+        );
+        h.edit(|state| state["fail_status_read"] = json!(false));
+        h.round(&mut restarted).await.unwrap();
+        assert_eq!(h.mark(1).0, "SUCCESS");
+        assert_eq!(h.reviews().len(), 3, "the new head runs exactly once");
+        let pr = room::PullRequest {
+            repository: h.repo.clone(),
+            number: 1,
+            title: "A change".to_owned(),
+            body: "B".to_owned(),
+            base: h.base.clone(),
+            head: new_head,
+        };
+        assert_eq!(
+            publication::load_orders(&folder, &pr)
+                .unwrap()
+                .unwrap()
+                .consumed,
+            ["comment-1-0".to_owned()]
+        );
+        h.round(&mut restarted).await.unwrap();
+        assert_eq!(h.reviews().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn status_provenance_rejects_missing_or_mismatched_attempt_url() {
+        let h = Harness::new(&Plan { max: 2, ..PLAN });
+        let head = h.pr(1, &[("README", b"one\n")]);
+        h.round(&mut h.shift()).await.unwrap();
+        assert_eq!(h.mark(1), ("SUCCESS".to_owned(), "Passed".to_owned()));
+        assert_eq!(h.reviews().len(), 1);
+        h.order_review(1);
+        h.edit(|state| state["fail_status_write"] = json!(true));
+        let mut restarted = h.shift();
+        h.round(&mut restarted).await.unwrap();
+        assert_eq!(h.reviews().len(), 2);
+        assert_eq!(h.mark(1), ("SUCCESS".to_owned(), "Passed".to_owned()));
+        let folder = h.dir.join("desk");
+        let record_path = std::fs::read_dir(folder.join("publication"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let record: Value = serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
+        assert_eq!(record["mark_set"], false);
+        assert_eq!(record["status_receipt"]["state"], "attempted");
+        let dispatch = record["status_receipt"]["dispatch"].clone();
+        let target_url = dispatch["target_url"].as_str().unwrap().to_owned();
+        assert_eq!(dispatch["state"], "success");
+        assert_eq!(dispatch["text"], "Passed");
+        assert_eq!(dispatch["attempt"], record["attempt"]);
+        h.edit(|state| state["fail_status_write"] = json!(false));
+        h.round(&mut restarted).await.unwrap();
+        assert_eq!(h.reviews().len(), 2);
+        assert_eq!(h.mark(1), ("SUCCESS".to_owned(), "Passed".to_owned()));
+        assert!(h.overview()["held"]["name#1"].is_object());
+        let now = Timestamp::now().to_string();
+        h.edit(|state| {
+            state["statuses_by_head"][head.as_str()]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({
+                    "state": "success", "description": "Passed",
+                    "context": "kontor-pr-desk", "createdAt": now,
+                }));
+        });
+        h.round(&mut restarted).await.unwrap();
+        assert_eq!(h.reviews().len(), 2);
+        assert!(h.overview()["held"]["name#1"].is_object());
+        h.edit(|state| {
+            let mismatched = format!("{target_url}-other");
+            state["statuses_by_head"][head.as_str()]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({
+                    "state": "success", "description": "Passed",
+                    "context": "kontor-pr-desk", "target_url": mismatched,
+                    "createdAt": now,
+                }));
+        });
+        h.round(&mut restarted).await.unwrap();
+        assert_eq!(h.reviews().len(), 2);
+        assert!(h.overview()["held"]["name#1"].is_object());
+        h.edit(|state| {
+            state["lose_success_ack"] = json!(true);
+            state["statuses_by_head"][head.as_str()]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({
+                    "state": "success", "description": dispatch["text"],
+                    "context": "kontor-pr-desk", "target_url": target_url,
+                    "createdAt": now,
+                }));
+        });
+        h.round(&mut restarted).await.unwrap();
+        assert_eq!(h.reviews().len(), 2);
+        let record: Value = serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
+        assert_eq!(record["mark_set"], false);
+        assert_eq!(record["last"]["text"], "Passed");
+        assert_eq!(
+            record["status_receipt"]["dispatch"]["text"], "No blocking problem, see the review",
+            "the receipt must carry the exact restored text that was dispatched"
+        );
+        assert_ne!(
+            record["status_receipt"]["dispatch"]["text"],
+            record["last"]["text"]
+        );
+        h.edit(|state| state["lose_success_ack"] = json!(false));
+        for _ in 0..2 {
+            h.round(&mut restarted).await.unwrap();
+            if h.overview()["held"]["name#1"].is_null() && h.mark(1).0 == "SUCCESS" {
+                break;
+            }
+        }
+        assert_eq!(h.mark(1).0, "SUCCESS");
+        assert_eq!(h.reviews().len(), 2, "no new review ran for the restore");
+        assert!(h.overview()["held"]["name#1"].is_null());
+    }
+
+    #[tokio::test]
+    async fn journal_unknown_native_proof_holds_while_unavailable_then_recovers() {
+        let h = Harness::new(&Plan { max: 2, ..PLAN });
+        h.world().lose_create_ack = vec!["REV SEC".to_owned()];
+        h.world().creation_unknown_seats = vec!["REV SEC".to_owned()];
+        let blocker = format!(
+            "{{\"blocking\":[{LEAK_FINDING}],\"questions\":[],\"suggestions\":[],\"answers\":[],\"unread\":[]}}"
+        );
+        h.says("spec-b", "REV SEC", Says::Report(blocker));
+        h.pr(1, &[("auth.rs", b"let x = 1;\n")]);
+        h.round(&mut h.shift()).await.unwrap();
+        assert_eq!(h.reviews().len(), 2);
+        let id = h
+            .world()
+            .agents
+            .iter()
+            .find(|agent| agent.seat == "REV SEC" && !agent.cwd.contains("/probe/"))
+            .unwrap()
+            .id
+            .clone();
+        h.world()
+            .agents
+            .iter_mut()
+            .find(|agent| agent.id == id)
+            .unwrap()
+            .lost = true;
+        h.pr(2, &[("util.rs", b"fn add(a:i32)->i32 { a + 1 }\n")]);
+        h.age_mark(1, 2);
+        let mut restarted = h.shift();
+        h.round(&mut restarted).await.unwrap();
+        assert_eq!(h.mark(2).0, "SUCCESS");
+        assert_ne!(h.mark(1).0, "SUCCESS");
+        assert_eq!(
+            h.reviews()
+                .iter()
+                .filter(|(seat, _)| seat == "REV SEC")
+                .count(),
+            1
+        );
+        assert!(h.overview()["held"]["name#1"].is_object());
+        h.world()
+            .agents
+            .iter_mut()
+            .find(|agent| agent.id == id)
+            .unwrap()
+            .lost = false;
+        for _ in 0..3 {
+            h.age_mark(1, 2);
+            h.round(&mut restarted).await.unwrap();
+            if h.mark(1).0 == "FAILURE" {
+                break;
+            }
+        }
+        assert_eq!(h.mark(1).0, "FAILURE");
+        assert_eq!(h.reviews().len(), 3);
+        assert_eq!(h.posts(1).len(), 1);
+        assert!(h.posts(1)[0].contains("Anybody reads it"));
+    }
+
+    #[tokio::test]
+    async fn journal_unknown_closed_native_and_missing_owner_hand_off() {
+        let h = Harness::new(&Plan { max: 2, ..PLAN });
+        h.world().lose_create_ack = vec!["REV SEC".to_owned()];
+        h.world().creation_unknown_seats = vec!["REV SEC".to_owned()];
+        h.pr(1, &[("auth.rs", b"let x = 1;\n")]);
+        h.round(&mut h.shift()).await.unwrap();
+        assert_eq!(h.reviews().len(), 2);
+        let id = h
+            .world()
+            .agents
+            .iter()
+            .find(|agent| agent.seat == "REV SEC" && !agent.cwd.contains("/probe/"))
+            .unwrap()
+            .id
+            .clone();
+        h.world()
+            .agents
+            .iter_mut()
+            .find(|agent| agent.id == id)
+            .unwrap()
+            .archived = true;
+        std::fs::remove_dir_all(h.dir.join("desk/owners")).unwrap();
+        h.order_review(1);
+        let mut restarted = h.shift();
+        for _ in 0..3 {
+            h.round(&mut restarted).await.unwrap();
+            if h.mark(1).0 == "SUCCESS" {
+                break;
+            }
+        }
+        assert_eq!(h.mark(1).0, "SUCCESS");
+        let old = launch::state(&h.dir.join("desk"), &id).unwrap().unwrap();
+        assert!(!old.recoverable());
+        assert_eq!(old.end.unwrap().status, launch::EndStatus::Failed);
+        assert_eq!(
+            h.reviews()
+                .iter()
+                .filter(|(seat, _)| seat == "REV SEC")
+                .count(),
+            2,
+            "a fresh attempt runs after the archived launch is settled"
+        );
+        assert_eq!(
+            h.world()
+                .agents
+                .iter()
+                .filter(|agent| agent.id == id)
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_missing_owner_launch_without_prompt_keeps_the_hold() {
+        let h = Harness::new(&Plan { max: 2, ..PLAN });
+        h.world().lose_create_ack = vec!["REV SEC".to_owned()];
+        h.pr(1, &[("auth.rs", b"let x = 1;\n")]);
+        h.round(&mut h.shift()).await.unwrap();
+        let reviews = h.reviews().len();
+        let ledger = h.dir.join("desk/launches.jsonl");
+        let legacy: Vec<String> = std::fs::read_to_string(&ledger)
+            .unwrap()
+            .lines()
+            .map(|line| {
+                let mut value: Value = serde_json::from_str(line).unwrap();
+                if value["event"] == "launch"
+                    && value["role"] == "REV SEC"
+                    && let Some(object) = value.as_object_mut()
+                {
+                    object.remove("attempt");
+                    object.remove("prompt");
+                    object.remove("keyed");
+                }
+                value.to_string()
+            })
+            .collect();
+        std::fs::write(&ledger, format!("{}\n", legacy.join("\n"))).unwrap();
+        std::fs::remove_dir_all(h.dir.join("desk/owners")).unwrap();
+        h.age_mark(1, 2);
+        h.round(&mut h.shift()).await.unwrap();
+        assert_eq!(h.reviews().len(), reviews);
+        let held = h.overview()["held"]["name#1"]["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        assert!(held.contains("ownership record is missing"), "{held}");
+        assert!(held.contains("no persisted prompt"), "{held}");
+    }
+
+    #[tokio::test]
+    async fn admitted_owner_survives_interruption_before_publication_or_launch() {
+        let h = Harness::new(&Plan { max: 2, ..PLAN });
+        let head = h.pr(1, &[("README", b"ready\n")]);
+        h.round(&mut h.shift()).await.unwrap();
+        assert_eq!(h.mark(1).0, "SUCCESS");
+        assert_eq!(h.reviews().len(), 1);
+        h.order_review(1);
+        let old_time = (Timestamp::now() - 2.hours()).to_string();
+        h.edit(|state| {
+            let comments = state["prs"][0]["comments"].as_array_mut().unwrap();
+            comments.last_mut().unwrap()["createdAt"] = json!(old_time);
+        });
+        let folder = h.dir.join("desk");
+        let policy = pending::policy(
+            &Settings::parse(&std::fs::read_to_string(h.dir.join("settings.yml")).unwrap())
+                .unwrap(),
+        );
+        let pr = room::PullRequest {
+            repository: h.repo.clone(),
+            number: 1,
+            title: "A change".to_owned(),
+            body: "B".to_owned(),
+            base: h.base.clone(),
+            head,
+        };
+        let owner = ReviewOwner::new(
+            &pr,
+            &policy,
+            "admitted-interrupted".to_owned(),
+            vec!["comment-1-0".to_owned()],
+            Timestamp::now(),
+        );
+        ownership::create(&folder, &owner).unwrap();
+        assert!(
+            publication::load_orders(&folder, &pr)
+                .unwrap()
+                .is_none_or(|book| book.consumed.is_empty())
+        );
+        let mut restarted = h.shift();
+        for _ in 0..3 {
+            h.round(&mut restarted).await.unwrap();
+        }
+        assert_eq!(
+            h.reviews().len(),
+            2,
+            "the admitted order must run once instead of being consumed by preflight"
+        );
+        assert_eq!(h.mark(1).0, "SUCCESS");
+        assert_eq!(
+            publication::load_orders(&folder, &pr)
+                .unwrap()
+                .unwrap()
+                .consumed,
+            ["comment-1-0".to_owned()]
+        );
+        h.round(&mut restarted).await.unwrap();
+        assert_eq!(h.reviews().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn report_epoch_change_after_first_turn_holds_until_reproved() {
+        let h = Harness::new(&Plan { max: 2, ..PLAN });
+        h.world().lose_create_ack = vec!["REV SEC".to_owned()];
+        let blocker = format!(
+            "{{\"blocking\":[{LEAK_FINDING}],\"questions\":[],\"suggestions\":[],\"answers\":[],\"unread\":[]}}"
+        );
+        h.says("spec-b", "REV SEC", Says::Report(blocker));
+        h.pr(1, &[("auth.rs", b"let x = 1;\n")]);
+        h.round(&mut h.shift()).await.unwrap();
+        assert_eq!(h.reviews().len(), 2);
+        {
+            let mut world = h.world();
+            world
+                .projected_epoch
+                .insert("REV SEC".to_owned(), "epoch-2".to_owned());
+            world
+                .projected_answer
+                .insert("REV SEC".to_owned(), specialist(0, "no_problem"));
+        }
+        h.age_mark(1, 2);
+        h.round(&mut h.shift()).await.unwrap();
+        assert_ne!(h.mark(1).0, "SUCCESS");
+        assert_eq!(h.reviews().len(), 2);
+        assert!(h.posts(1).is_empty());
+        {
+            let mut world = h.world();
+            world.projected_epoch.remove("REV SEC");
+            world.projected_answer.remove("REV SEC");
+        }
+        for _ in 0..3 {
+            h.age_mark(1, 2);
+            h.round(&mut h.shift()).await.unwrap();
+            if h.mark(1).0 == "FAILURE" {
+                break;
+            }
+        }
+        assert_eq!(h.mark(1).0, "FAILURE");
+        assert_eq!(h.reviews().len(), 2);
+        assert_eq!(h.posts(1).len(), 1);
+        assert!(h.posts(1)[0].contains("Anybody reads it"));
+    }
+
     #[test]
     #[ignore = "stand-in for the gh command in round tests"]
     fn gh_stand_in() {
@@ -5778,9 +6621,36 @@ mod rounds {
             if blocked {
                 return Err("Not Found (HTTP 404)".to_owned());
             }
+            if state.get("fail_status_write").and_then(Value::as_bool) == Some(true) {
+                return Err("Bad Gateway (HTTP 502)".to_owned());
+            }
             let head = path.rsplit('/').next().unwrap_or_default();
             let now = Timestamp::now().to_string();
             let state_word = body["state"].as_str().unwrap_or_default().to_uppercase();
+            let status = json!({
+                "state": state_word.to_ascii_lowercase(),
+                "description": text,
+                "context": body["context"].as_str().unwrap_or("kontor-pr-desk"),
+                "target_url": body.get("target_url").cloned().unwrap_or(Value::Null),
+                "createdAt": now,
+            });
+            let history = state
+                .as_object_mut()
+                .unwrap()
+                .entry("statuses_by_head")
+                .or_insert_with(|| json!({}));
+            let mut entries = history
+                .get(head)
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            entries.push(status);
+            history[head] = Value::Array(entries);
+            if state.get("lose_success_ack").and_then(Value::as_bool) == Some(true)
+                && state_word == "SUCCESS"
+            {
+                return Err("Bad Gateway (HTTP 502)".to_owned());
+            }
             for pr in state["prs"].as_array_mut().unwrap() {
                 if pr["head"] == head {
                     pr["status"] =
@@ -5788,6 +6658,29 @@ mod rounds {
                 }
             }
             return Ok(json!({}));
+        }
+        if let Some((_, rest)) = path.split_once("/commits/")
+            && let Some((commit, suffix)) = rest.split_once('/')
+            && matches!(suffix, "status" | "statuses")
+        {
+            if state.get("fail_status_read").and_then(Value::as_bool) == Some(true) {
+                return Err("Bad Gateway (HTTP 502)".to_owned());
+            }
+            let entries = state
+                .get("statuses_by_head")
+                .and_then(|map| map.get(commit))
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            return Ok(if suffix == "statuses" {
+                Value::Array(entries)
+            } else {
+                let state_word = entries
+                    .last()
+                    .and_then(|entry| entry["state"].as_str())
+                    .unwrap_or("pending");
+                json!({"sha": commit, "state": state_word, "statuses": entries})
+            });
         }
         if path.ends_with("/reviews") {
             if state.get("fail_post").and_then(Value::as_bool) == Some(true) {

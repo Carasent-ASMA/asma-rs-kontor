@@ -16,7 +16,7 @@ use crate::report::{Mark, Outcome, PERSON};
 use crate::room::{PullRequest, quoted};
 
 /// The name of the desk's mark, and how it knows its own posts.
-const NAME: &str = "kontor-pr-desk";
+pub(crate) const NAME: &str = "kontor-pr-desk";
 /// Hidden marker binding a post to its exact review inputs and attempt.
 const SCOPED: &str = "kontor-pr-desk-review";
 /// A pull request without a new commit for this long is left alone.
@@ -293,11 +293,29 @@ impl Open {
     }
 }
 
+/// One commit status read from GitHub's exact-commit status endpoint.
+#[derive(Debug, Clone)]
+pub(crate) struct StatusRead {
+    pub(crate) state: String,
+    pub(crate) context: String,
+    pub(crate) text: String,
+    pub(crate) target_url: Option<String>,
+}
+
 /// The desk's own login on this computer, through the `gh` command.
 #[derive(Debug, Clone)]
 pub struct Forge {
     /// Where the `gh` command is.
     pub gh: PathBuf,
+}
+
+/// Attempt-specific target URL attached to a commit status, keeping the status
+/// context stable while making recovery independent of earlier identical marks.
+pub(crate) fn status_target_url(pr: &PullRequest, attempt: &str) -> String {
+    format!(
+        "https://github.com/{}/pull/{}#kontor-review-attempt-{attempt}",
+        pr.repository, pr.number
+    )
 }
 
 fn split(repository: &str) -> Result<(&str, &str), String> {
@@ -308,9 +326,27 @@ fn split(repository: &str) -> Result<(&str, &str), String> {
 
 impl Forge {
     async fn api(&self, path: &str, body: &Value) -> Result<Value, String> {
+        self.api_method(path, body, None).await
+    }
+
+    async fn api_get(&self, path: &str, body: &Value) -> Result<Value, String> {
+        self.api_method(path, body, Some("GET")).await
+    }
+
+    async fn api_method(
+        &self,
+        path: &str,
+        body: &Value,
+        method: Option<&str>,
+    ) -> Result<Value, String> {
         let work = async {
-            let mut child = tokio::process::Command::new(&self.gh)
-                .args(["api", path, "--input", "-"])
+            let mut command = tokio::process::Command::new(&self.gh);
+            command.args(["api", path]);
+            if let Some(method) = method {
+                command.args(["--method", method]);
+            }
+            let mut child = command
+                .args(["--input", "-"])
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -446,6 +482,43 @@ impl Forge {
             .ok_or_else(|| format!("GitHub's answer for {repository} is incomplete"))
     }
 
+    /// Read the desk's statuses for one exact commit, not the newest commit of
+    /// the pull request.
+    ///
+    /// # Errors
+    /// Says why GitHub did not return a complete status list.
+    pub(crate) async fn statuses_for(
+        &self,
+        repository: &str,
+        head: &str,
+    ) -> Result<Vec<StatusRead>, String> {
+        let path = format!("repos/{repository}/commits/{head}/statuses");
+        let answer = self.api_get(&path, &json!({})).await?;
+        let entries = answer
+            .as_array()
+            .ok_or_else(|| "GitHub's status list is not a list".to_owned())?;
+        Ok(entries
+            .iter()
+            .filter_map(|entry| {
+                let state = entry["state"].as_str()?.to_owned();
+                let context = entry["context"].as_str().unwrap_or_default().to_owned();
+                let text = entry["description"].as_str().unwrap_or_default().to_owned();
+                let target_url = entry
+                    .get("target_url")
+                    .or_else(|| entry.get("targetUrl"))
+                    .and_then(Value::as_str)
+                    .filter(|url| !url.is_empty())
+                    .map(str::to_owned);
+                Some(StatusRead {
+                    state,
+                    context,
+                    text,
+                    target_url,
+                })
+            })
+            .collect())
+    }
+
     /// Put the desk's mark on the reviewed commit once, without retrying.
     ///
     /// Callers that retry a status dispatch must revalidate the current inputs
@@ -459,10 +532,27 @@ impl Forge {
         state: &str,
         text: &str,
     ) -> Result<(), String> {
+        self.mark_once_for_attempt(pr, state, text, "").await
+    }
+
+    /// Put one attempt-bound mark on the exact reviewed commit, without retrying.
+    ///
+    /// # Errors
+    /// Says why GitHub refused it.
+    pub(crate) async fn mark_once_for_attempt(
+        &self,
+        pr: &PullRequest,
+        state: &str,
+        text: &str,
+        attempt: &str,
+    ) -> Result<(), String> {
         let path = format!("repos/{}/statuses/{}", pr.repository, pr.head);
         // GitHub refuses a longer text.
         let text: String = text.chars().take(140).collect();
-        let body = json!({"state": state, "context": NAME, "description": text});
+        let mut body = json!({"state": state, "context": NAME, "description": text});
+        if !attempt.is_empty() {
+            body["target_url"] = json!(status_target_url(pr, attempt));
+        }
         self.api(&path, &body).await.map(drop)
     }
 
