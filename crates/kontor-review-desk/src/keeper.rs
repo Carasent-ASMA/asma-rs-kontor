@@ -30,33 +30,14 @@ use crate::forge::{Forge, Post};
 use crate::live;
 use crate::room::{self, quoted};
 use crate::session;
+
 type Res<T> = Result<T, String>;
 type Lead = Res<Option<(String, &'static str)>>;
-type Loaded = Res<(State, Option<&'static str>)>;
-type Agents = Res<Vec<PaseoAgent>>;
 type LabelMap = BTreeMap<String, String>;
+
 macro_rules! ev {
     ($s:expr, $e:expr, $($k:ident : $v:expr),* $(,)?) => {
         $s.log($e, json!({$(stringify!($k): $v),*}))
-    };
-}
-macro_rules! bail {
-    ($c:expr, $v:expr) => {
-        if $c {
-            return $v;
-        }
-    };
-}
-macro_rules! skip {
-    ($c:expr) => {
-        if $c {
-            continue;
-        }
-    };
-}
-macro_rules! setp {
-    ($s:expr, $k:expr, $($f:ident = $v:expr),* $(,)?) => {
-        $s.set($k, |p| { $(p.$f = $v;)* })
     };
 }
 
@@ -87,49 +68,59 @@ const FIELDS: &str = r#"id repository{nameWithOwner} number title headRefName he
 fn msg(e: impl Display) -> String {
     e.to_string()
 }
+
 fn bad() -> String {
     "GitHub's answer for a pull request is incomplete".to_owned()
 }
+
 fn too_many() -> String {
     format!("{} (more than 50 entries in one list)", bad())
 }
+
 fn list_bad() -> String {
     "GitHub's list of open pull requests is not complete".to_owned()
 }
+
 fn txt<'a>(v: &'a Value, k: &str) -> Res<&'a str> {
     v.get(k).and_then(Value::as_str).ok_or_else(bad)
 }
+
 fn flag(v: &Value, k: &str) -> Res<bool> {
     v.get(k).and_then(Value::as_bool).ok_or_else(bad)
 }
+
 fn arr<'a>(v: &'a Value, k: &str) -> Res<&'a Vec<Value>> {
     v.get(k).and_then(Value::as_array).ok_or_else(bad)
 }
-fn time(v: &Value, k: &str) -> Res<Timestamp> {
-    txt(v, k)?.parse::<Timestamp>().map_err(|_| bad())
-}
+
 fn field<'a>(v: &'a Value, k: &str) -> Res<&'a Value> {
     v.get(k).ok_or_else(bad)
 }
+
 fn deny(cond: bool, why: &'static str) -> Result<(), &'static str> {
     (!cond).then_some(()).ok_or(why)
 }
+
 fn ensure(ok: bool, why: &str) -> Res<()> {
     ok.then_some(()).ok_or_else(|| why.to_owned())
 }
+
 fn at<'a>(v: &'a Value, path: &str) -> Option<&'a str> {
     v.pointer(path).and_then(Value::as_str)
 }
+
 fn split_repo(repo: &str) -> Option<(&str, &str)> {
     let (owner, name) = repo.split_once('/')?;
     (!owner.is_empty() && !name.is_empty() && !name.contains('/')).then_some((owner, name))
 }
+
 fn label_map(pairs: &[(&str, &str)]) -> LabelMap {
     pairs
         .iter()
         .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
         .collect()
 }
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Settings {
@@ -146,6 +137,7 @@ struct Settings {
     #[serde(default)]
     desk: Option<String>,
 }
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Start {
@@ -156,6 +148,7 @@ struct Start {
     #[serde(default)]
     effort: Option<EffortLevel>,
 }
+
 impl Settings {
     fn parse(text: &str) -> Res<Self> {
         let s: Self = serde_yaml_ng::from_str(text).map_err(msg)?;
@@ -170,18 +163,21 @@ impl Settings {
         Ok(s)
     }
 }
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 struct State {
     lost: bool,
     prs: BTreeMap<String, PrState>,
 }
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Ask {
     reason: String,
     at: Timestamp,
     sentence: String,
 }
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 struct PrState {
@@ -200,6 +196,7 @@ struct PrState {
     start_failures: u8,
     started: bool,
 }
+
 impl PrState {
     fn at(seen_at: Timestamp) -> Self {
         Self {
@@ -208,18 +205,21 @@ impl PrState {
         }
     }
 }
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Active {
     id: String,
     thread: Option<String>,
     handed_at: Timestamp,
 }
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Pending {
     id: String,
     chat: String,
     text: String,
 }
+
 #[derive(Debug, Clone)]
 struct Comment {
     id: String,
@@ -228,6 +228,7 @@ struct Comment {
     bot: bool,
     thread: Option<(String, bool)>,
 }
+
 #[derive(Debug, Clone)]
 struct Pull {
     repository: String,
@@ -239,11 +240,13 @@ struct Pull {
     draft: bool,
     comments: Vec<Comment>,
 }
+
 #[derive(Debug)]
 struct Broken {
     reference: String,
     reason: String,
 }
+
 #[derive(Debug)]
 struct Fetched {
     pulls: Vec<Pull>,
@@ -253,13 +256,16 @@ struct Fetched {
 fn pull_link(repository: &str, number: u64) -> String {
     format!("https://github.com/{repository}/pull/{number}")
 }
+
 impl Pull {
     fn reference(&self) -> String {
         format!("{}#{}", self.repository, self.number)
     }
+
     fn link(&self) -> String {
         pull_link(&self.repository, self.number)
     }
+
     fn ready(&self) -> bool {
         self.open && !self.draft
     }
@@ -276,25 +282,48 @@ pub async fn run(settings: PathBuf, mut stop: watch::Receiver<bool>) {
             _ = stop.changed() => return,
             _ = tick.tick() => {
                 if !settings.exists() {
-                    if trouble.take().is_some() { info!("the PR keeper has no settings file and does nothing"); }
+                    if trouble.take().is_some() {
+                        info!("the PR keeper has no settings file and does nothing");
+                    }
                     continue;
                 }
+
                 let result = async {
-                    let text = fs::read_to_string(&settings).map_err(|_| "it has no settings file".to_owned())?;
+                    let text = fs::read_to_string(&settings)
+                        .map_err(|_| "it has no settings file".to_owned())?;
                     let cfg = Settings::parse(&text)?;
-                    if paseo.is_none() { let path = cfg.paseo.to_str().ok_or("the paseo path is not text")?; paseo = Some(Arc::new(session::paseo(path, "kontor-pr-keeper")?)); }
+
+                    if paseo.is_none() {
+                        let path = cfg.paseo.to_str().ok_or("the paseo path is not text")?;
+                        paseo = Some(Arc::new(session::paseo(path, "kontor-pr-keeper")?));
+                    }
+
                     let forge = Forge { gh: cfg.gh.clone() };
-                    cycle(&cfg, &**paseo.as_ref().ok_or("no Paseo connection")?, &forge, Timestamp::now()).await
-                }.await;
+                    cycle(
+                        &cfg,
+                        &**paseo.as_ref().ok_or("no Paseo connection")?,
+                        &forge,
+                        Timestamp::now(),
+                    )
+                    .await
+                }
+                .await;
+
                 let now = result.err();
                 if now != trouble {
-                    match &now { Some(reason) => warn!(detail = %reason, "the PR keeper is not at work"), None => info!("the PR keeper is at work") };
+                    match &now {
+                        Some(reason) => {
+                            warn!(detail = %reason, "the PR keeper is not at work")
+                        }
+                        None => info!("the PR keeper is at work"),
+                    }
                     trouble = now;
                 }
             }
         }
     }
 }
+
 fn note(folder: &Path, file: &str, line: &Value) -> Res<()> {
     File::options()
         .create(true)
@@ -303,7 +332,12 @@ fn note(folder: &Path, file: &str, line: &Value) -> Res<()> {
         .and_then(|mut log| writeln!(log, "{line}"))
         .map_err(|e| format!("the log could not be written: {e}"))
 }
-fn load_state(folder: &Path, state_file: &str, log_file: &str) -> Loaded {
+
+fn load_state(
+    folder: &Path,
+    state_file: &str,
+    log_file: &str,
+) -> Res<(State, Option<&'static str>)> {
     let text = match fs::read_to_string(folder.join(state_file)) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -328,9 +362,11 @@ fn load_state(folder: &Path, state_file: &str, log_file: &str) -> Loaded {
         ),
     })
 }
+
 fn new_message_id() -> String {
     format!("keeper-{}", uuid::Uuid::now_v7().simple())
 }
+
 fn owner_sentence(key: &str, reason: &str) -> String {
     let link = key
         .split_once('#')
@@ -338,6 +374,7 @@ fn owner_sentence(key: &str, reason: &str) -> String {
         .unwrap_or_default();
     format!("The PR keeper needs the owner for {key} ({link}): {reason}.")
 }
+
 async fn call<T: DeserializeOwned>(
     paseo: &dyn PaseoTransport,
     request: PaseoRpc,
@@ -346,6 +383,7 @@ async fn call<T: DeserializeOwned>(
     let frame = paseo.request(&request).await.map_err(msg)?;
     frame.resolve(&request, what).map_err(msg)
 }
+
 async fn fetch_agent(paseo: &dyn PaseoTransport, id: &str) -> Res<Option<PaseoAgent>> {
     let req = PaseoRpc::agent_fetch(session::id(), id);
     let answer: PaseoAgentAnswer = call(paseo, req, "PaseoAgentAnswer").await?;
@@ -355,17 +393,21 @@ async fn fetch_agent(paseo: &dyn PaseoTransport, id: &str) -> Res<Option<PaseoAg
         answer.agent.filter(|a| a.archived_at.is_none())
     })
 }
-async fn agents(paseo: &dyn PaseoTransport, labels: &LabelMap) -> Agents {
+
+async fn agents(paseo: &dyn PaseoTransport, labels: &LabelMap) -> Res<Vec<PaseoAgent>> {
     let req = PaseoRpc::agent_list(session::id(), labels, false, 100, None);
     let page: PaseoAgentPage = call(paseo, req, "PaseoAgentPage").await?;
     let all = page.error.is_none() && !page.page_info.has_more;
-    bail!(!all, Err("Paseo's chat list is not complete".to_owned()));
+    if !all {
+        return Err("Paseo's chat list is not complete".to_owned());
+    }
     let ok = |a: &PaseoAgent| {
         a.archived_at.is_none() && labels.iter().all(|(k, v)| a.labels.get(k) == Some(v))
     };
     let agents = page.entries.into_iter().map(|e| e.agent).filter(ok);
     Ok(agents.collect())
 }
+
 fn activity(agent: &PaseoAgent) -> Option<Timestamp> {
     let times = [
         &agent.updated_at,
@@ -375,6 +417,7 @@ fn activity(agent: &PaseoAgent) -> Option<Timestamp> {
     let times = times.into_iter().flatten();
     times.filter_map(|t| t.parse::<Timestamp>().ok()).max()
 }
+
 fn newest(mut agents: Vec<PaseoAgent>) -> Vec<PaseoAgent> {
     agents.sort_by(|a, b| activity(b).cmp(&activity(a)).then_with(|| b.id.cmp(&a.id)));
     agents
@@ -386,6 +429,7 @@ async fn find_lead(paseo: &dyn PaseoTransport, key: &str, previous: Option<&str>
     {
         return Ok(Some((chat.to_owned(), "previous_handover")));
     }
+
     let swe = label_map(&[("task", key), ("role", "SWE")]);
     let newest_swe = newest(agents(paseo, &swe).await?).into_iter().next();
     if let Some(agent) = newest_swe
@@ -401,6 +445,7 @@ async fn find_lead(paseo: &dyn PaseoTransport, key: &str, previous: Option<&str>
             return Ok(Some((lead.id, "parent_of_newest_swe")));
         }
     }
+
     let mut found = Vec::new();
     for label in ["task", "epic"] {
         for role in ["LSA", "TPM"] {
@@ -415,9 +460,11 @@ async fn find_lead(paseo: &dyn PaseoTransport, key: &str, previous: Option<&str>
         .next()
         .map(|a| (a.id, "newest_lead_or_tpm")))
 }
+
 fn same_path(a: &str, b: &Path) -> bool {
     Path::new(a) == b || matches!((fs::canonicalize(a), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
 }
+
 enum Started {
     Made(String),
     Failed,
@@ -432,10 +479,10 @@ async fn start_lead(
     let req = PaseoRpc::workspace_list(session::id(), &start.project, 100, None);
     let page: PaseoWorkspacePage = call(paseo, req, "PaseoWorkspacePage").await?;
     let all = page.error.is_none() && !page.page_info.has_more;
-    bail!(
-        !all,
-        Err("Paseo's workspace list is not complete".to_owned())
-    );
+    if !all {
+        return Err("Paseo's workspace list is not complete".to_owned());
+    }
+
     let found = page
         .entries
         .into_iter()
@@ -444,6 +491,7 @@ async fn start_lead(
         .map(|e| e.id)
         .ok_or("no Paseo workspace matches the start folder")?;
     let cwd = start.cwd.to_str().ok_or("the start folder is not text")?;
+
     let rung = ModelRung {
         provider: ProviderRef(start.provider.clone()),
         model: ModelRef(start.model.clone()),
@@ -475,6 +523,7 @@ async fn start_lead(
         _ => Started::Failed,
     })
 }
+
 fn ticket_key(pr: &Pull) -> Option<String> {
     let part = pr.branch.rsplit('/').next().unwrap_or("");
     let fix = pr.title.strip_prefix("fix:").map(str::trim_start);
@@ -485,6 +534,7 @@ fn ticket_key(pr: &Pull) -> Option<String> {
         .map(str::to_owned);
     starts_key(part).map(str::to_owned).or(named)
 }
+
 fn starts_key(text: &str) -> Option<&str> {
     let (letters, rest) = text.split_once('-')?;
     let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
@@ -497,6 +547,7 @@ fn starts_key(text: &str) -> Option<&str> {
 fn one_line(text: &str) -> String {
     clean(text).split_whitespace().collect::<Vec<_>>().join(" ")
 }
+
 fn clean(text: &str) -> String {
     text.replace("\r\n", "\n")
         .replace(['\r', '\u{2028}', '\u{2029}'], "\n")
@@ -516,30 +567,36 @@ fn clean(text: &str) -> String {
         })
         .collect()
 }
+
 fn desk_note(body: &str) -> Option<&str> {
     let line = body.lines().rev().find(|l| !l.trim().is_empty())?;
     line.starts_with(MARK).then_some(line)
 }
+
 fn desk_account(c: &Comment, cfg: &Settings) -> bool {
     cfg.desk
         .as_deref()
         .is_some_and(|d| d.eq_ignore_ascii_case(&c.post.by))
 }
+
 fn is_desk(c: &Comment, cfg: &Settings) -> bool {
     desk_note(&c.post.body).is_some() && (c.post.by_desk() || desk_account(c, cfg))
 }
+
 fn marker(body: &str) -> Option<(&str, &str)> {
     let rest = desk_note(body)?.strip_prefix(MARK)?;
     let mut words = rest[..rest.find("-->")?].split_whitespace();
     let (commit, word) = (words.next()?, words.next()?);
     words.next().is_none().then_some((commit, word))
 }
+
 fn latest_desk<'a>(pr: &'a Pull, cfg: &Settings) -> Option<&'a Comment> {
     pr.comments
         .iter()
         .filter(|c| is_desk(c, cfg))
         .max_by(|a, b| (a.post.at, a.id.as_str()).cmp(&(b.post.at, b.id.as_str())))
 }
+
 fn listed(cfg: &Settings, reference: &str) -> bool {
     cfg.only.is_empty() || cfg.only.iter().any(|e| e.eq_ignore_ascii_case(reference))
 }
@@ -556,14 +613,17 @@ fn disposition(
     let handed = decision == Some("handed");
     let resolved = c.thread.as_ref().is_some_and(|(_, r)| *r);
     let old = !trial && c.post.at <= ps.seen_at;
+
     deny(decision == Some("answered_before"), "answered_before")?;
     deny(resolved, "resolved")?;
     deny(c.post.body.trim().is_empty(), "empty")?;
+
     if is_desk(c, cfg) {
         deny(handed, "already_handed")?;
         let id = Some(c.id.as_str());
         deny(latest != id, "superseded_by_newer_desk_post")?;
         let (head, word) = marker(&c.post.body).ok_or("desk_marker_missing")?;
+        // A desk decision only speaks for its own commit; a newer head needs a fresh review.
         deny(head != pr.head, "not_newest_commit")?;
         deny(word == "passed", "passed")?;
         deny(old, "older_than_start")?;
@@ -581,9 +641,11 @@ fn disposition(
     deny(old, "older_than_start")?;
     Ok("person")
 }
+
 fn own_after(c: &Comment, cfg: &Settings, after: Timestamp) -> bool {
     c.post.own && !is_desk(c, cfg) && !c.post.body.trim().is_empty() && c.post.at > after
 }
+
 fn is_answered(pr: &Pull, active: &Active, cfg: &Settings) -> bool {
     let own = |c: &&Comment| own_after(c, cfg, active.handed_at);
     match &active.thread {
@@ -595,6 +657,7 @@ fn is_answered(pr: &Pull, active: &Active, cfg: &Settings) -> bool {
         None => pr.comments.iter().filter(own).any(|c| c.thread.is_none()),
     }
 }
+
 fn has_answer(pr: &Pull, c: &Comment, cfg: &Settings) -> bool {
     let own = |a: &&Comment| own_after(a, cfg, c.post.at);
     match &c.thread {
@@ -609,12 +672,18 @@ fn has_answer(pr: &Pull, c: &Comment, cfg: &Settings) -> bool {
         None => pr.comments.iter().filter(own).any(|a| a.thread.is_none()),
     }
 }
+
 fn author(c: &Comment, cfg: &Settings) -> String {
-    bail!(is_desk(c, cfg), "PR desk".to_owned());
+    if is_desk(c, cfg) {
+        return "PR desk".to_owned();
+    }
     let name = one_line(&c.post.by);
-    bail!(name.is_empty(), "unknown".to_owned());
+    if name.is_empty() {
+        return "unknown".to_owned();
+    }
     name
 }
+
 fn desk_text(body: &str) -> String {
     let lines: Vec<&str> = body.lines().collect();
     let at = lines
@@ -636,7 +705,9 @@ fn render_handover(pr: &Pull, comments: &[&Comment], cfg: &Settings) -> String {
             c.post.at,
             link
         ));
-        skip!(budget == 0);
+        if budget == 0 {
+            continue;
+        }
         let raw = if is_desk(c, cfg) {
             desk_text(&c.post.body)
         } else {
@@ -660,10 +731,12 @@ fn render_handover(pr: &Pull, comments: &[&Comment], cfg: &Settings) -> String {
         .replace("{{commit}}", &one_line(&pr.head))
         .replace("{{comments}}", &blocks)
 }
+
 enum SendResult {
     Sent,
     Refused,
 }
+
 async fn send_queue(paseo: &dyn PaseoTransport, p: &Pending) -> Res<SendResult> {
     let mut req = PaseoRpc::send_message(session::id(), &p.chat, &p.id, &p.text);
     req.message["activeTurnBehavior"] = json!("queue");
@@ -699,6 +772,7 @@ async fn timeline_sent(paseo: &dyn PaseoTransport, chat: &str, id: &str) -> Res<
         .iter()
         .any(|e| e.item.client_message_id.as_deref() == Some(id)))
 }
+
 fn read_list(
     conn: &Value,
     viewer: &str,
@@ -707,7 +781,9 @@ fn read_list(
 ) -> Res<()> {
     let nodes = arr(conn, "nodes")?;
     let prev = flag(field(conn, "pageInfo")?, "hasPreviousPage")?;
-    bail!(prev, Err(too_many()));
+    if prev {
+        return Err(too_many());
+    }
     for n in nodes {
         let login = at(n, "/author/login").unwrap_or("");
         let role = at(n, "/authorAssociation").unwrap_or("");
@@ -717,7 +793,9 @@ fn read_list(
             id: txt(n, "id")?.to_owned(),
             post: Post {
                 by: login.to_owned(),
-                at: time(n, "createdAt")?,
+                at: txt(n, "createdAt")?
+                    .parse::<Timestamp>()
+                    .map_err(|_| bad())?,
                 body: txt(n, "body")?.to_owned(),
                 member,
                 own: !login.is_empty() && login.eq_ignore_ascii_case(viewer),
@@ -729,6 +807,7 @@ fn read_list(
     }
     Ok(())
 }
+
 fn read_pull(node: &Value, repo: &str, number: u64, viewer: &str) -> Res<Pull> {
     let mut comments = Vec::new();
     read_list(field(node, "comments")?, viewer, None, &mut comments)?;
@@ -736,7 +815,9 @@ fn read_pull(node: &Value, repo: &str, number: u64, viewer: &str) -> Res<Pull> {
     let threads = field(node, "reviewThreads")?;
     let tnodes = arr(threads, "nodes")?;
     let prev = flag(field(threads, "pageInfo")?, "hasPreviousPage")?;
-    bail!(prev, Err(too_many()));
+    if prev {
+        return Err(too_many());
+    }
     for t in tnodes {
         let id = txt(t, "id")?;
         ensure(!id.is_empty(), &bad())?;
@@ -773,6 +854,7 @@ async fn fetch(forge: &Forge, repositories: &[String]) -> Res<Fetched> {
     let query = format!(
         "query($find:String!,$after:String,$talk:Int!){{viewer{{login}} search(query:$find,type:ISSUE,first:{PAGE},after:$after){{issueCount pageInfo{{endCursor}} nodes{{...on PullRequest{{{FIELDS}}}}}}}{names}}}"
     );
+
     let (mut pulls, mut broken, mut seen) = (Vec::new(), Vec::new(), BTreeSet::new());
     let mut after = Value::Null;
     loop {
@@ -792,6 +874,7 @@ async fn fetch(forge: &Forge, repositories: &[String]) -> Res<Fetched> {
                 .is_some_and(|now| now.eq_ignore_ascii_case(repo));
             ensure(ok, &format!("GitHub has another name for {repo}"))?;
         }
+
         let search = data.get("search").filter(|s| s.is_object());
         let search = search.ok_or_else(list_bad)?;
         let count = search.get("issueCount").and_then(Value::as_u64);
@@ -800,6 +883,7 @@ async fn fetch(forge: &Forge, repositories: &[String]) -> Res<Fetched> {
         let nodes = nodes.ok_or_else(list_bad)?;
         let cursor = at(search, "/pageInfo/endCursor").map(str::to_owned);
         let before = seen.len();
+
         for node in nodes {
             let found_repo = at(node, "/repository/nameWithOwner").ok_or_else(list_bad)?;
             let repository = repositories
@@ -814,15 +898,21 @@ async fn fetch(forge: &Forge, repositories: &[String]) -> Res<Fetched> {
             let bot = at(node, "/author/__typename") == Some("Bot");
             let reference = format!("{repository}#{number}");
             let mine = !login.is_empty() && login.eq_ignore_ascii_case(viewer) && !bot;
-            skip!(!seen.insert(reference.clone()) || !mine);
+            if !seen.insert(reference.clone()) || !mine {
+                continue;
+            }
             match read_pull(node, &repository, number, viewer) {
                 Ok(pull) => pulls.push(pull),
                 Err(reason) if reason == too_many() => broken.push(Broken { reference, reason }),
                 Err(_) => return Err(bad()),
             }
         }
-        bail!(seen.len() as u64 >= count, Ok(Fetched { pulls, broken }));
-        bail!(seen.len() == before || cursor.is_none(), Err(list_bad()));
+        if seen.len() as u64 >= count {
+            return Ok(Fetched { pulls, broken });
+        }
+        if seen.len() == before || cursor.is_none() {
+            return Err(list_bad());
+        }
         after = json!(cursor.unwrap_or_default());
     }
 }
@@ -843,16 +933,20 @@ impl<'a> Keeper<'a> {
             &serde_json::to_value(&self.state).map_err(msg)?,
         )
     }
+
     fn ps(&self, key: &str) -> &PrState {
         &self.state.prs[key]
     }
+
     fn ps_mut(&mut self, key: &str) -> &mut PrState {
         self.state.prs.get_mut(key).expect("pull state")
     }
+
     fn set(&mut self, key: &str, f: impl FnOnce(&mut PrState)) -> Res<()> {
         f(self.ps_mut(key));
         self.save()
     }
+
     fn log(&self, event: &str, mut f: Value) -> Res<()> {
         if let Some(m) = f.as_object_mut() {
             m.insert("at".into(), json!(self.now));
@@ -860,19 +954,24 @@ impl<'a> Keeper<'a> {
         }
         note(&self.cfg.folder, self.log_file, &f)
     }
+
     fn not_handed(&mut self, key: &str, id: &str, reason: &str) -> Res<()> {
-        bail!(self.ps(key).decisions.contains_key(id), Ok(()));
+        if self.ps(key).decisions.contains_key(id) {
+            return Ok(());
+        }
         self.set(key, |p| {
             p.decisions.insert(id.into(), reason.into());
         })?;
         ev!(self, "comment", pr: key, comment: id, decision: "not_handed", reason: reason)
     }
+
     fn mark(&mut self, key: &str, kinds: &[(&Comment, &'static str)], reason: &str) -> Res<()> {
         for (c, _) in kinds {
             self.not_handed(key, &c.id, reason)?;
         }
         Ok(())
     }
+
     fn end_ask(&mut self, key: &str, reason: &str, clear: bool) -> Res<()> {
         self.set(key, |p| {
             p.owner_ask = None;
@@ -887,8 +986,11 @@ impl<'a> Keeper<'a> {
         })?;
         ev!(self, "resumed", pr: key, reason: reason)
     }
+
     fn trouble(&mut self, key: &str, error: Option<String>) -> Res<()> {
-        bail!(self.ps(key).trouble == error, Ok(()));
+        if self.ps(key).trouble == error {
+            return Ok(());
+        }
         self.set(key, |p| p.trouble = error.clone())?;
         match &error {
             Some(reason) => {
@@ -898,10 +1000,13 @@ impl<'a> Keeper<'a> {
         }
         ev!(self, "trouble", pr: key, reason: error)
     }
+
     async fn broken(&mut self, items: &[Broken]) -> Res<()> {
         for b in items.iter().filter(|b| listed(self.cfg, &b.reference)) {
             let known = self.state.prs.get(&b.reference);
-            skip!(known.is_some_and(|p| p.owner_ask.is_some()));
+            if known.is_some_and(|p| p.owner_ask.is_some()) {
+                continue;
+            }
             self.state
                 .prs
                 .entry(b.reference.clone())
@@ -914,19 +1019,15 @@ impl<'a> Keeper<'a> {
         }
         Ok(())
     }
-    fn record_ask(
-        &mut self,
-        key: &str,
-        sentence: &str,
-        reason: &'static str,
-    ) -> Res<Option<String>> {
+
+    async fn ask_owner(&mut self, key: &str, sentence: String, reason: &'static str) -> Res<()> {
         let quiet = reason != "chat_refuses" && self.ps(key).pending.is_none();
         let chat = quiet.then(|| self.ps(key).chat.clone()).flatten();
         let now = self.now;
         let ask = Ask {
             reason: reason.to_owned(),
             at: now,
-            sentence: sentence.to_owned(),
+            sentence: sentence.clone(),
         };
         self.set(key, |p| {
             p.owner_ask = Some(ask);
@@ -935,12 +1036,9 @@ impl<'a> Keeper<'a> {
             p.refusals = 0;
             p.start_failures = 0;
         })?;
-        ev!(self, "owner_asked", pr: key, reason: reason, sentence: sentence, chat: chat)?;
+        ev!(self, "owner_asked", pr: key, reason: reason, sentence: &sentence, chat: chat)?;
         warn!(sentence = %sentence, "the PR keeper asks the owner");
-        Ok(chat)
-    }
-    async fn ask_owner(&mut self, key: &str, sentence: String, reason: &'static str) -> Res<()> {
-        let Some(chat) = self.record_ask(key, &sentence, reason)? else {
+        let Some(chat) = chat else {
             return Ok(());
         };
         if fetch_agent(self.paseo, &chat).await?.is_some() && self.ps(key).pending.is_none() {
@@ -955,9 +1053,14 @@ impl<'a> Keeper<'a> {
         }
         Ok(())
     }
+
     fn sent(&mut self, key: &str) -> Res<()> {
-        setp!(self, key, pending = None, refusals = 0)
+        self.set(key, |p| {
+            p.pending = None;
+            p.refusals = 0;
+        })
     }
+
     async fn deliver(&mut self, key: &str) -> Res<()> {
         let Some(p) = self.ps(key).pending.clone() else {
             return Ok(());
@@ -971,20 +1074,26 @@ impl<'a> Keeper<'a> {
             SendResult::Refused => self.refused(key).await,
         }
     }
+
     async fn refused(&mut self, key: &str) -> Res<()> {
+        // A refusal is a known answer and counts; a missing answer (error or deadline) is unknown and does not.
         let n = self.ps(key).refusals.saturating_add(1);
         if n < 5 {
             self.set(key, |p| p.refusals = n)?;
             return Err("the chat did not take the message".to_owned());
         }
         let asked = self.ps(key).owner_ask.is_some();
-        setp!(self, key, pending = None, refusals = 0)?;
+        self.set(key, |p| {
+            p.pending = None;
+            p.refusals = 0;
+        })?;
         if !asked {
             let s = owner_sentence(key, "the lead chat refused messages five times in a row");
             Box::pin(self.ask_owner(key, s, "chat_refuses")).await?;
         }
         Ok(())
     }
+
     async fn reconcile(&mut self, key: &str, p: Pending) -> Res<()> {
         if timeline_sent(self.paseo, &p.chat, &p.id).await? {
             self.sent(key)?;
@@ -998,6 +1107,7 @@ impl<'a> Keeper<'a> {
             SendResult::Refused => self.refused(key).await,
         }
     }
+
     async fn hand_over(
         &mut self,
         key: &str,
@@ -1035,10 +1145,15 @@ impl<'a> Keeper<'a> {
         })?;
         let ids: Vec<String> = chosen.iter().map(|c| c.id.clone()).collect();
         ev!(self, "lead", pr: key, chat: chat, reason: lead_reason, replaces: replaced)?;
-        let why = ["new_comments", "lead_chat_gone"][usize::from(replaced.is_some())];
+        let why = if replaced.is_some() {
+            "lead_chat_gone"
+        } else {
+            "new_comments"
+        };
         ev!(self, "handover", pr: key, comments: ids, chat: chat, message: id, reason: why)?;
         self.deliver(key).await
     }
+
     fn clear_answered(&mut self, key: &str, pr: &Pull) -> Res<Vec<Active>> {
         let active = self.ps(key).active.clone();
         let answered: Vec<String> = active
@@ -1046,7 +1161,9 @@ impl<'a> Keeper<'a> {
             .filter(|a| is_answered(pr, a, self.cfg))
             .map(|a| a.id.clone())
             .collect();
-        bail!(answered.is_empty(), Ok(active));
+        if answered.is_empty() {
+            return Ok(active);
+        }
         self.set(key, |p| p.active.retain(|a| !answered.contains(&a.id)))?;
         ev!(self, "answered", pr: key, comments: answered)?;
         Ok(active
@@ -1054,6 +1171,7 @@ impl<'a> Keeper<'a> {
             .filter(|a| !answered.contains(&a.id))
             .collect())
     }
+
     async fn no_lead(
         &mut self,
         key: &str,
@@ -1062,12 +1180,15 @@ impl<'a> Keeper<'a> {
         why: &str,
         retry: bool,
     ) -> Res<()> {
-        let mark = [reason, "owner_asked"][usize::from(retry)];
+        let mark = if retry { "owner_asked" } else { reason };
         self.mark(key, kinds, mark)?;
-        bail!(retry, Ok(()));
+        if retry {
+            return Ok(());
+        }
         let sentence = owner_sentence(key, why);
         self.ask_owner(key, sentence, reason).await
     }
+
     async fn resolve_lead(
         &mut self,
         key: &str,
@@ -1087,12 +1208,14 @@ impl<'a> Keeper<'a> {
                 .await?;
             return Ok(None);
         };
+
         if let Some(found) = find_lead(self.paseo, &ticket, previous).await? {
             if self.ps(key).start_failures != 0 {
                 self.set(key, |p| p.start_failures = 0)?;
             }
             return Ok(Some(found));
         }
+
         let Some(start) = &self.cfg.start else {
             let why = if gone {
                 "the lead chat is gone and no other lead chat was found"
@@ -1102,18 +1225,24 @@ impl<'a> Keeper<'a> {
             self.no_lead(key, kinds, "no_lead_chat", why, retry).await?;
             return Ok(None);
         };
+
         if !self.cfg.send {
             ev!(self, "would_start", pr: key, ticket: ticket, project: &start.project)?;
             return Ok(None);
         }
+
         if self.ps(key).started {
             let why = "the lead chat that was started is gone and no other lead chat was found";
             self.no_lead(key, kinds, "no_lead_chat", why, retry).await?;
             return Ok(None);
         }
+
         match start_lead(self.paseo, start, &ticket, pr).await? {
             Started::Made(chat) => {
-                setp!(self, key, started = true, start_failures = 0)?;
+                self.set(key, |p| {
+                    p.started = true;
+                    p.start_failures = 0;
+                })?;
                 Ok(Some((chat, "started_new_lead")))
             }
             Started::Failed => {
@@ -1122,7 +1251,7 @@ impl<'a> Keeper<'a> {
                     self.set(key, |p| p.start_failures = n)?;
                 } else {
                     let asked = self.ps(key).owner_ask.is_some();
-                    setp!(self, key, start_failures = 0)?;
+                    self.set(key, |p| p.start_failures = 0)?;
                     if !asked {
                         self.mark(key, kinds, "owner_asked")?;
                         let why = "the lead chat could not be started five times in a row";
@@ -1134,11 +1263,13 @@ impl<'a> Keeper<'a> {
             }
         }
     }
+
     async fn gone(&mut self, key: &str, pr: &Pull) -> Res<()> {
         let ps = self.ps(key).clone();
         let had_pending = ps.pending.is_some();
         let pending_chat = ps.pending.as_ref().map(|p| p.chat.clone());
         let old = pending_chat.or_else(|| ps.chat.clone());
+
         if ps.owner_ask.is_some() {
             if had_pending {
                 self.set(key, |p| p.pending = None)?;
@@ -1146,13 +1277,22 @@ impl<'a> Keeper<'a> {
             }
             return Ok(());
         }
+
         let active = self.clear_answered(key, pr)?;
-        setp!(self, key, pending = None, chat = None)?;
+        self.set(key, |p| {
+            p.pending = None;
+            p.chat = None;
+        })?;
         ev!(self, "chat_gone", pr: key, chat: &old)?;
+
         if active.is_empty() {
-            setp!(self, key, reminded_at = None, rest_since = None)?;
+            self.set(key, |p| {
+                p.reminded_at = None;
+                p.rest_since = None;
+            })?;
             return Ok(());
         }
+
         let chosen: Vec<&Comment> = active
             .iter()
             .filter_map(|a| pr.comments.iter().find(|c| c.id == a.id))
@@ -1164,23 +1304,31 @@ impl<'a> Keeper<'a> {
             );
             return self.ask_owner(key, s, "no_lead_chat").await;
         }
+
         let lead = self.resolve_lead(key, pr, None, false, &[], true).await?;
         let Some((chat, reason)) = lead else {
             return Ok(());
         };
+
         self.hand_over(key, pr, &chosen, &chat, reason, old.as_deref())
             .await
     }
+
     async fn follow(&mut self, pr: &Pull) -> Res<()> {
         let key = pr.reference();
+
         if let Some(p) = self.ps(&key).pending.clone() {
             if fetch_agent(self.paseo, &p.chat).await?.is_none() {
                 return self.gone(&key, pr).await;
             }
             self.reconcile(&key, p).await?;
         }
+
         let ps = self.ps(&key).clone();
-        bail!(ps.pending.is_some(), Ok(()));
+        if ps.pending.is_some() {
+            return Ok(());
+        }
+
         if let Some(ask) = &ps.owner_ask {
             let done = ask.reason == "missing_answers" && self.clear_answered(&key, pr)?.is_empty();
             if done {
@@ -1188,20 +1336,29 @@ impl<'a> Keeper<'a> {
             }
             return Ok(());
         }
+
         let live = ps.active.is_empty()
             || matches!(&ps.chat, Some(chat) if fetch_agent(self.paseo, chat).await?.is_some());
-        bail!(!live, self.gone(&key, pr).await);
+        if !live {
+            return self.gone(&key, pr).await;
+        }
+
         let active = self.clear_answered(&key, pr)?;
         if active.is_empty() {
             let idle = self.ps(&key).reminded_at.is_some() || self.ps(&key).rest_since.is_some();
             if idle {
-                setp!(self, &key, reminded_at = None, rest_since = None)?;
+                self.set(&key, |p| {
+                    p.reminded_at = None;
+                    p.rest_since = None;
+                })?;
             }
             return Ok(());
         }
+
         let Some(chat) = self.ps(&key).chat.clone() else {
             return self.gone(&key, pr).await;
         };
+
         let running = fetch_agent(self.paseo, &chat)
             .await?
             .is_some_and(|a| matches!(a.status, Running | Initializing));
@@ -1211,13 +1368,18 @@ impl<'a> Keeper<'a> {
             }
             return Ok(());
         }
+
         let now = self.now;
         let Some(since) = self.ps(&key).rest_since else {
             self.set(&key, |p| p.rest_since = Some(now))?;
             return Ok(());
         };
-        bail!(now < since + 10.minutes(), Ok(()));
+
+        if now < since + 10.minutes() {
+            return Ok(());
+        }
         let ids: Vec<String> = active.iter().map(|a| a.id.clone()).collect();
+
         if self.ps(&key).reminded_at.is_none() {
             let links: Vec<String> = active
                 .iter()
@@ -1236,30 +1398,34 @@ impl<'a> Keeper<'a> {
                 chat: chat.clone(),
                 text,
             };
-            setp!(
-                self,
-                &key,
-                reminded_at = Some(now),
-                rest_since = None,
-                pending = Some(pending)
-            )?;
+            self.set(&key, |p| {
+                p.reminded_at = Some(now);
+                p.rest_since = None;
+                p.pending = Some(pending);
+            })?;
             ev!(self, "reminder", pr: key, comments: ids, chat: chat, message: id)?;
             return self.deliver(&key).await;
         }
+
         let why = "the lead chat rested twice with comments still unanswered";
         self.ask_owner(&key, owner_sentence(&key, why), "missing_answers")
             .await
     }
+
     async fn handover(&mut self, pr: &Pull, open: &BTreeSet<String>) -> Res<()> {
         let key = pr.reference();
         let mut ps = self.ps(&key).clone();
-        bail!(ps.pending.is_some(), Ok(()));
+        if ps.pending.is_some() {
+            return Ok(());
+        }
+
         let ask = ps.owner_ask.as_ref();
         let incomplete = ask.is_some_and(|a| a.reason == "pull_incomplete");
         if incomplete {
             self.end_ask(&key, "list_complete", false)?;
             ps = self.ps(&key).clone();
         }
+
         let trial = !self.cfg.only.is_empty() && listed(self.cfg, &key) && !self.state.lost;
         let latest = latest_desk(pr, self.cfg);
         let latest_id = latest.map(|x| x.id.as_str());
@@ -1270,6 +1436,7 @@ impl<'a> Keeper<'a> {
                 Err(reason) => self.not_handed(&key, &c.id, reason)?,
             }
         }
+
         let mut retry = false;
         if let Some(ask) = ps.owner_ask.clone() {
             let newer = |c: &&Comment| c.post.at > ask.at;
@@ -1292,10 +1459,13 @@ impl<'a> Keeper<'a> {
             }
             if let Some(why) = why {
                 self.end_ask(&key, why, true)?;
-                bail!(why == "desk_passed", Ok(()));
+                if why == "desk_passed" {
+                    return Ok(());
+                }
                 ps = self.ps(&key).clone();
             }
         }
+
         if retry {
             for a in ps.active.iter().filter(|a| !is_answered(pr, a, self.cfg)) {
                 let found = pr.comments.iter().find(|c| c.id == a.id);
@@ -1306,12 +1476,17 @@ impl<'a> Keeper<'a> {
                 }
             }
         }
-        bail!(kinds.is_empty(), Ok(()));
+
+        if kinds.is_empty() {
+            return Ok(());
+        }
+
         let person = kinds.iter().any(|(_, k)| *k == "person");
         if person && !ps.corrections.is_empty() {
             self.set(&key, |p| p.corrections.clear())?;
             ps.corrections.clear();
         }
+
         let change = kinds.iter().any(|(_, k)| *k == "desk_changes");
         let moved = ps.handover_head.as_deref().is_some_and(|h| h != pr.head);
         let after = moved && !ps.corrections.contains(&pr.head);
@@ -1326,6 +1501,7 @@ impl<'a> Keeper<'a> {
             self.set(&key, |p| p.corrections.push(pr.head.clone()))?;
             ps.corrections.push(pr.head.clone());
         }
+
         let in_work = self
             .state
             .prs
@@ -1337,10 +1513,12 @@ impl<'a> Keeper<'a> {
                     && !o.active.is_empty()
             })
             .count();
+
         if self.cfg.send && ps.active.is_empty() && in_work >= IN_WORK {
             self.mark(&key, &kinds, "waiting_slot")?;
             return Ok(());
         }
+
         let chosen: Vec<&Comment> = kinds.iter().map(|(c, _)| *c).collect();
         let lead = self
             .resolve_lead(&key, pr, ps.chat.as_deref(), retry, &kinds, false)
@@ -1348,6 +1526,7 @@ impl<'a> Keeper<'a> {
         let Some((chat, reason)) = lead else {
             return Ok(());
         };
+
         if retry {
             self.end_ask(&key, "new_comment", false)?;
         }
@@ -1357,16 +1536,25 @@ impl<'a> Keeper<'a> {
 
 async fn cycle(cfg: &Settings, paseo: &dyn PaseoTransport, gh: &Forge, now: Timestamp) -> Res<()> {
     let meta = fs::metadata(&cfg.folder).map_err(|_| "its folder is not there".to_owned())?;
-    bail!(!meta.is_dir(), Err("its folder is not a folder".to_owned()));
+    if !meta.is_dir() {
+        return Err("its folder is not a folder".to_owned());
+    }
     let stop = cfg.folder.join("STOP").exists();
-    bail!(stop, Err("the STOP file is there".to_owned()));
+    if stop {
+        return Err("the STOP file is there".to_owned());
+    }
+
     let server = paseo.server_identity().await.map_err(msg)?;
     let wrong = server.server_id != cfg.server;
-    bail!(
-        wrong,
-        Err("its settings belong to another computer".to_owned())
-    );
-    let (state_file, log_file) = [(TRIAL_STATE, TRIAL_LOG), (STATE, LOG)][usize::from(cfg.send)];
+    if wrong {
+        return Err("its settings belong to another computer".to_owned());
+    }
+
+    let (state_file, log_file) = if cfg.send {
+        (STATE, LOG)
+    } else {
+        (TRIAL_STATE, TRIAL_LOG)
+    };
     let (state, reset) = load_state(&cfg.folder, state_file, log_file)?;
     let first_live = cfg.send && !cfg.folder.join(STATE).exists() && !cfg.folder.join(LOG).exists();
     let trial_seen: BTreeMap<String, Timestamp> = if first_live {
@@ -1388,39 +1576,54 @@ async fn cycle(cfg: &Settings, paseo: &dyn PaseoTransport, gh: &Forge, now: Time
     if let Some(reason) = reset {
         ev!(k, "state_reset", reason: reason)?;
     }
+
     let Fetched { pulls, broken } = fetch(gh, &cfg.repositories).await?;
     let mut ready = pulls;
     ready.retain(|pr| pr.ready() && listed(cfg, &pr.reference()));
     ready.sort_by(|a, b| {
         (a.repository.to_lowercase(), a.number).cmp(&(b.repository.to_lowercase(), b.number))
     });
+
     let mut baselines = Vec::new();
     for pr in &ready {
         let key = pr.reference();
-        skip!(k.state.prs.contains_key(&key));
+        if k.state.prs.contains_key(&key) {
+            continue;
+        }
         let kept = trial_seen.get(&key).copied();
         let mut ps = PrState::at(kept.unwrap_or(now));
         let mut marked = Vec::new();
+        // On first sight, comments that already have an answer are history and must not wake the lead.
         for c in pr.comments.iter().filter(|c| has_answer(pr, c, cfg)) {
             ps.decisions.insert(c.id.clone(), "answered_before".into());
             marked.push(c.id.clone());
         }
         k.state.prs.insert(key.clone(), ps);
         let trial = !cfg.only.is_empty() && !k.state.lost;
-        let new = ["newer_than_start", "trial_existing"][usize::from(trial)];
-        let reason = [new, "kept_trial_time"][usize::from(kept.is_some())];
+        let reason = if kept.is_some() {
+            "kept_trial_time"
+        } else if trial {
+            "trial_existing"
+        } else {
+            "newer_than_start"
+        };
         baselines.push((key, reason, marked));
     }
+
     k.save()?;
+
     for (key, reason, marked) in baselines {
         ev!(k, "baseline", pr: key, reason: reason)?;
         for id in marked {
             ev!(k, "comment", pr: key, comment: id, decision: "not_handed", reason: "answered_before")?;
         }
     }
+
     k.broken(&broken).await?;
+
     let open: BTreeSet<String> = ready.iter().map(Pull::reference).collect();
     let mut failed: BTreeMap<String, String> = BTreeMap::new();
+
     if cfg.send {
         for pr in &ready {
             if let Err(error) = k.follow(pr).await {
@@ -1428,18 +1631,24 @@ async fn cycle(cfg: &Settings, paseo: &dyn PaseoTransport, gh: &Forge, now: Time
             }
         }
     }
+
     for pr in &ready {
-        skip!(failed.contains_key(&pr.reference()));
+        if failed.contains_key(&pr.reference()) {
+            continue;
+        }
         if let Err(error) = k.handover(pr, &open).await {
             failed.insert(pr.reference(), error);
         }
     }
+
     for pr in &ready {
         let error = failed.remove(&pr.reference());
         k.trouble(&pr.reference(), error)?;
     }
+
     k.save()
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
