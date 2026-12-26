@@ -22,6 +22,13 @@ export function backgroundUnavailable(state: Pick<DirectoryState, "source" | "en
   return null;
 }
 
+/** Why Waiting cannot show a count or an empty list as zero, or null when it can: the waiting count is live direct data, or an older host's running background tasks stand in for it. */
+export function waitingUnavailable(state: Pick<DirectoryState, "source" | "entries">): string | null {
+  if (state.source !== undefined && state.source !== "direct") return "waiting is reported only by the live direct read, not the shared catalog";
+  if (state.entries.every((entry) => entry.waitingOn === undefined && entry.backgroundWork === undefined)) return "no session in this read carries a waiting count, so this host may not report it";
+  return null;
+}
+
 /** At most three characters per half of a mobile ratio; never shrink the text to fit. */
 export function compactSessionCount(value: number): string {
   if (value < 1_000) return String(value);
@@ -70,10 +77,12 @@ export function sessionStateCounts(input: CountRead & {
 }): Readonly<Record<StatusFilter, SessionStateCount>> {
   const { universe, candidates, favorites, refined, recent = [], restrictedUnknown = false } = input;
   const backgroundGap = backgroundUnavailable(input.state);
+  const waitingGap = waitingUnavailable(input.state);
   return Object.fromEntries([...QUICK_STATUS_FILTERS, ...MORE_STATUS_FILTERS].map((status) => {
     if (restrictedUnknown) return [status, { text: "—", label: "Count unavailable: shared catalog rows carry no session labels for this filter" }];
     if (status === "provider_blocked") return [status, input.providerBlocked];
     if (status === "background" && backgroundGap !== null) return [status, { text: "—", label: `Count unavailable: ${backgroundGap}` }];
+    if (status === "waiting" && waitingGap !== null) return [status, { text: "—", label: `Count unavailable: ${waitingGap}` }];
     const count = (entries: readonly DirectoryEntry[]) => new Set(entries.filter((entry) => matchesStatus(entry, status, favorites, recent)).map((entry) => entry.id)).size;
     const matched = count(candidates), total = count(universe);
     const numerator = compactSessionCount(matched), denominator = compactSessionCount(total);

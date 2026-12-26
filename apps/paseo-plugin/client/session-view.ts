@@ -5,12 +5,15 @@ import {
   hasSessionAttention,
   isArchivedSession,
   isSessionRunning,
+  isSessionWaiting,
   runningBackgroundWork,
+  waitingOnCount,
   type DirectoryEntry,
   type DirectoryState,
   type SessionStatus,
 } from "./session-directory";
 import { lastActivity } from "./session-row-format";
+import { sessionState } from "./session-organization";
 
 export const ALL_STATUS_FILTER = "all" as const;
 
@@ -21,6 +24,7 @@ export type StatusFilter =
   | "current"
   | typeof ALL_STATUS_FILTER
   | SessionStatus
+  | "waiting"
   | "needs_input"
   | "attention"
   | "earlier_error"
@@ -28,8 +32,8 @@ export type StatusFilter =
   | "background"
   | "favorites";
 
-/** The nine state shortcuts, Last visited first; Current and the rarer states sit under More. */
-export const QUICK_STATUS_FILTERS: readonly StatusFilter[] = ["recent", "activity", "running", "needs_input", "error", ALL_STATUS_FILTER, "idle", "attention", "favorites"];
+/** The ten state shortcuts, Last visited first; Current and the rarer states sit under More. */
+export const QUICK_STATUS_FILTERS: readonly StatusFilter[] = ["recent", "activity", "running", "waiting", "needs_input", "error", ALL_STATUS_FILTER, "idle", "attention", "favorites"];
 export const MORE_STATUS_FILTERS: readonly StatusFilter[] = [
   "current",
   "background",
@@ -66,6 +70,7 @@ const STATUS_FILTER_LABELS: Record<StatusFilter, string> = {
   current: "Current",
   all: "All",
   running: "Running",
+  waiting: "Waiting",
   idle: "Idle",
   error: "Errors",
   needs_input: "Questions",
@@ -128,10 +133,13 @@ export function matchesStatus(
     case "favorites":
       return favorites.includes(entry.id);
     case "running":
-      // Paseo counts reported background work as running; the native status stays on the row.
       return isSessionRunning(entry);
+    case "waiting":
+      return isSessionWaiting(entry);
+    case "idle":
+      return entry.status === "idle" && !isSessionWaiting(entry);
     case "background":
-      // Any reported task; such a session may also be Running, waiting for input or in error.
+      // Any reported task; such a session may also show Waiting, be Running, need input or be in Error.
       return hasBackgroundWork(entry);
     case "needs_input":
       return entry.needsInput;
@@ -217,24 +225,36 @@ export function earlierErrorLabel(entry: DirectoryEntry): string | null {
   return hasEarlierError(entry) ? `Earlier error · now ${entry.status}` : null;
 }
 
+const taskCount = (count: number) => `${count} background task${count === 1 ? "" : "s"}`;
+const otherChatCount = (count: number) => `${count} other chat${count === 1 ? "" : "s"}`;
+
 /**
- * Reported background work in words, or null when there is none to show. Without a
- * running split the cue says only the total, as Paseo's own pill does; the plugin
- * never invents a split.
- * Reported work with no running task (a heartbeat, for example) says "waiting",
- * so it cannot read as work in progress.
+ * What a row waits for or reports under it. A Waiting row names background tasks
+ * and other chats from Paseo's waiting count; running and other states keep the
+ * reported task total without inventing a split. Reported work with no running
+ * task (a heartbeat, for example) says "none running", never "waiting".
  */
 export function backgroundWorkLabel(entry: DirectoryEntry): string | null {
+  if (sessionState(entry) === "waiting") {
+    const total = waitingOnCount(entry);
+    const otherChats = Math.max(0, total - runningBackgroundWork(entry));
+    const backgroundTasks = total - otherChats;
+    const parts = [
+      backgroundTasks > 0 ? taskCount(backgroundTasks) : null,
+      otherChats > 0 ? otherChatCount(otherChats) : null,
+    ].filter((part): part is string => part !== null);
+    return `Waiting for ${parts.join(" and ")}`;
+  }
   const work = entry.backgroundWork;
   if (work === undefined || work.count === 0) {
     return null;
   }
-  const total = `${work.count} background task${work.count === 1 ? "" : "s"}`;
+  const total = taskCount(work.count);
   if (work.runningCount === undefined) {
     return total;
   }
   const running = runningBackgroundWork(entry);
-  return `${total} · ${running === 0 ? "waiting" : `${running} running`}`;
+  return `${total} · ${running === 0 ? "none running" : `${running} running`}`;
 }
 
 /**

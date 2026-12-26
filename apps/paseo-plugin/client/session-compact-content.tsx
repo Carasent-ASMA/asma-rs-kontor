@@ -3,9 +3,11 @@ import type { SessionProjection } from "../shared/session-lifecycle";
 import type { Colors } from "./page-controls";
 import type { DirectoryEntry } from "./session-directory";
 import { attentionLabel, backgroundWorkDetail, earlierErrorLabel, sessionAvailabilityLabel } from "./session-view";
+import { sessionState, STATE_LABELS } from "./session-organization";
 
 export function sessionRowDetails(entry: DirectoryEntry) {
   return [
+    { label: "State", value: STATE_LABELS[sessionState(entry)] },
     { label: "Native status", value: entry.status },
     { label: "Background work", value: backgroundWorkDetail(entry) },
     { label: "Archive membership", value: entry.archivedAt === null ? "Not archived" : `Archived · ${entry.archivedAt}` },

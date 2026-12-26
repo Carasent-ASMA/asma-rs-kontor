@@ -32,7 +32,7 @@ export function groupStateScopeHelp(contextual: boolean): string {
 }
 
 /** How a group's state counts are taken: the row's accessible hint and the Sessions Legend both read it. */
-export const DISPLAYED_STATE_HELP = "Each session has one displayed state, in priority order: Needs input, Error, Running, Attention, Starting, Idle, Closed. Native lifecycle and attention signals can overlap; for example a running session that needs input is counted as Needs input here. These are displayed-state counts, not counts of every attention signal.";
+export const DISPLAYED_STATE_HELP = "Each session has one displayed state, in priority order: Needs input, Error, Running, Waiting, Attention, Starting, Idle, Closed. Native lifecycle and attention signals can overlap; for example a running session that needs input is counted as Needs input here. These are displayed-state counts, not counts of every attention signal.";
 
 export function groupStateHelp(aggregate: OrganizationAggregate, contextual = false): string {
   return `${groupStateSummary(aggregate)}. ${groupStateScopeHelp(contextual)} ${DISPLAYED_STATE_HELP} ${nativeCounts(aggregate)}`;

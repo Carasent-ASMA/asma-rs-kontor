@@ -157,7 +157,8 @@ export function DenseSessionRow({ entry, colors, clock, opened, originTime, curr
           <View style={{ flex: 1 }} />
           <Text testID="session-row-tokens" numberOfLines={1} style={{ ...SMALL, flexShrink: 0, color: colors.foregroundMuted, fontVariant: ["tabular-nums"] }}>{recordedChild ?? `${tokens.input}   ${tokens.output}`}</Text>
         </View>
-        {visibleNote ? <Text testID="session-row-note" numberOfLines={1} style={{ ...SMALL, color: colors.foregroundMuted }}>{visibleNote}</Text> : null}
+        {/* What a session waits for is the point of the row: it wraps on a narrow phone instead of losing its end. */}
+        {visibleNote ? <Text testID="session-row-note" numberOfLines={state === "waiting" ? 2 : 1} style={{ ...SMALL, color: colors.foregroundMuted }}>{visibleNote}</Text> : null}
       </View>
       {/* Inside the body, so tapping the visible box or radio is the same single toggle or choice as the row. */}
       {mode.kind === "open" ? null : <View testID="session-row-choice" importantForAccessibility="no" accessibilityElementsHidden style={{ width: 36, marginLeft: 8, alignSelf: "stretch", alignItems: "center", justifyContent: "center", opacity: unavailable ? 0.4 : 1 }}>

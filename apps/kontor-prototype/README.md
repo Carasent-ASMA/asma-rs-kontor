@@ -179,6 +179,7 @@ All reference scenario IDs remain available. Each uses fictional data only.
 
 | ID | Scenario |
 | --- | --- |
+| `waiting-state` | Waiting state: fictional Running, Waiting, idle heartbeat and finished chats in a plain list, with one scripted transition |
 | `tokenomics` | Native Tokenomics: all 19 report pages, synthetic usage/review/delivery data |
 | `tokenomics-scroll` | 73 synthetic delivery rows, continuous bounded reads and complete CSV |
 | `tokenomics-local` | The same native client over the explicit bounded server-side local report source |

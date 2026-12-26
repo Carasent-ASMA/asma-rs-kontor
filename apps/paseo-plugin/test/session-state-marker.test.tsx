@@ -13,7 +13,7 @@ vi.mock("react", async (importOriginal) => {
 import { SessionStateMarker, SessionStatusIcon, runningMarkNode } from "../client/session-state-marker";
 import { ComposerPulse } from "../client/composer-pulse";
 import { RunningRainbowMark } from "../client/running-mark";
-import { sessionStatusInk } from "../client/session-status-ink";
+import { composerRunningInk, sessionStatusInk } from "../client/session-status-ink";
 import { QUICK_FILTER_ICONS } from "../client/mobile-quick-filter-options";
 import type { StatusFilter } from "../client/session-view";
 import { STATE_LABELS, type OrganizationState } from "../client/session-organization";
@@ -137,17 +137,17 @@ describe("compact session status markers", () => {
 
   it("uses the agreed session icons and keeps history and filter choices distinct", () => {
     expect(QUICK_FILTER_ICONS).toEqual({
-      recent: "Clock", activity: "Activity", current: "Activity", all: "LayoutGrid", running: "Play", idle: "Pause", error: "CircleAlert",
+      recent: "Clock", activity: "Activity", current: "Activity", all: "LayoutGrid", running: "Play", waiting: "CircleDashed", idle: "Pause", error: "CircleAlert",
       needs_input: "MessageCircleQuestion", attention: "Bell", favorites: "Star",
       initializing: "Loader", closed: "Square", earlier_error: "History", provider_blocked: "Ban", background: "Zap",
     });
   });
-  it("distinguishes all seven states without hue or repeated status words", () => {
+  it("distinguishes all eight states without hue or repeated status words", () => {
     const monochrome = { ...dark, accent: dark.foregroundMuted, statusSuccess: dark.foregroundMuted, statusWarning: dark.foregroundMuted, statusDanger: dark.foregroundMuted };
     const drawings = states.map(state => drawing(state, monochrome));
-    // Running carries the rainbow Play instead of a named glyph; its shape still separates it from all six inks.
+    // Running carries the rainbow Play instead of a named glyph; its shape still separates it from all seven inks.
     const identities = drawings.map(value => value.symbol.type === ComposerPulse ? "rainbow-play" : value.symbol.props.name);
-    expect(new Set(identities).size).toBe(7);
+    expect(new Set(identities).size).toBe(8);
     expect(identities).toEqual(states.map(state => state === "running" ? "rainbow-play" : QUICK_FILTER_ICONS[state === "failed" ? "error" : state]));
     for (const { root, symbol } of drawings) {
       expect(root.props.style).toMatchObject({ width: 16, height: 18, flexShrink: 0 });
@@ -162,6 +162,9 @@ describe("compact session status markers", () => {
       const icon = elements(root).find(node => node.type === "Icon")!;
       expect(icon.props).toMatchObject({ name: QUICK_FILTER_ICONS[status], color: sessionStatusInk(status, colors) });
     }
+    // Waiting is Paseo's blue, never the host accent that Running's plain ink uses.
+    expect(sessionStatusInk("waiting", colors)).toBe(composerRunningInk(colors));
+    expect(sessionStatusInk("waiting", colors)).not.toBe(sessionStatusInk("running", colors));
     expect(sessionStatusInk("all", colors)).toBe(colors.foreground);
     expect(sessionStatusInk("favorites", colors)).toBe(colors.foreground);
     expect(sessionStatusInk("earlier_error", colors)).toBe(colors.foregroundMuted);

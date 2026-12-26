@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { hasRunningBackgroundWork, type DirectoryEntry } from "./session-directory";
+import type { DirectoryEntry } from "./session-directory";
 import { sessionState, STATE_LABELS, type OrganizationState } from "./session-organization";
 
 /**
@@ -140,6 +140,7 @@ const UNRECORDED: Readonly<Record<OrganizationState, string>> = {
   needs_input: "Paseo keeps no time for a permission request",
   failed: "Paseo keeps no time for the current error starting",
   running: "Paseo reported no start for this turn, as after a Paseo restart",
+  waiting: "Paseo keeps no time for a session starting to wait",
   attention: "Paseo reported no time for this attention",
   initializing: "Paseo keeps no time for a session starting",
   idle: "Paseo keeps no time for a session becoming idle",
@@ -161,8 +162,6 @@ export function stateSinceLine(entry: DirectoryEntry, clock: Clock): TimeLine {
   if (state === "running") {
     const started = parseTime(entry.activeTurnStartedAt);
     if (started !== null) return { label, value: `At least ${timed(started, clock, "When the current turn started. A prompt that interrupts a turn starts a new one, so the session may have run longer")}` };
-    // Only background work keeps this session Running; a native turn without a start keeps the restart reason below.
-    if (entry.status !== "running" && hasRunningBackgroundWork(entry)) return { label, value: "Not recorded: Paseo keeps no session-level start for background work" };
   } else if (state === "attention" && raised !== null) {
     return { label, value: timed(raised, clock, "When Paseo raised it, at a finished turn or Mark as unread; it has stayed raised since, through any later turn") };
   }

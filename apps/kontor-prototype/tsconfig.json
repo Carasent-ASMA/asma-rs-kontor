@@ -11,7 +11,8 @@
     "skipLibCheck": true,
     "esModuleInterop": true,
     "allowSyntheticDefaultImports": true,
-    "types": [],
+    "types": ["node"],
+    "typeRoots": ["../paseo-plugin/node_modules/@types"],
     "paths": {
       "paseo-sdk/client": ["../paseo-plugin/node_modules/@getpaseo/plugin/dist/client/index.d.ts"],
       "paseo-sdk/host": ["../paseo-plugin/node_modules/@getpaseo/plugin/dist/client/host.d.ts"],
