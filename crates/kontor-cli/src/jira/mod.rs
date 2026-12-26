@@ -28,12 +28,12 @@ pub(crate) fn capture_completion_context() {
     completion::capture_completion_context();
 }
 
-pub(crate) fn issue_candidates(current: &OsStr) -> Vec<CompletionCandidate> {
-    completion::issue_candidates(current)
-}
-
 pub(crate) fn captured_config_dir() -> Option<String> {
     completion::captured_config_dir()
+}
+
+pub(crate) fn issue_candidates(current: &OsStr) -> Vec<CompletionCandidate> {
+    completion::issue_candidates(current)
 }
 
 pub(crate) fn captured_project_root() -> Option<String> {

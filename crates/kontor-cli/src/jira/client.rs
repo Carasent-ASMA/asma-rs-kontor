@@ -45,36 +45,47 @@ pub(crate) fn sanitize(text: &str) -> String {
 }
 
 /// Remove tokens and any joined or encoded login form from one server-supplied
-/// plain or JSON value while keeping user names and e-mail addresses readable.
-/// Static command text is not passed through this.
+/// plain or JSON value while keeping Jira user names and e-mail addresses
+/// readable; Confluence logins stay redacted. Static command text is not passed
+/// through this.
 pub(crate) fn redact_secrets(text: &str) -> String {
-    let email = env_nonempty("JIRA_EMAIL").unwrap_or_default();
-    let token = env_nonempty("JIRA_API_TOKEN").unwrap_or_default();
-    let bearer = env_nonempty("JIRA_TOKEN").unwrap_or_default();
-    let normalized = email
-        .split_once('@')
-        .map(|(before, _)| before.trim())
-        .unwrap_or(email.as_str());
     let mut secrets: Vec<String> = Vec::new();
     let mut add = |value: String| {
         if !value.is_empty() && !secrets.iter().any(|existing| existing == &value) {
             secrets.push(value);
         }
     };
-    add(bearer);
-    if !token.is_empty() {
-        add(token.clone());
-        if !normalized.is_empty() {
-            for user in [normalized, email.as_str()] {
-                if user.is_empty() {
-                    continue;
+    add(env_nonempty("JIRA_TOKEN").unwrap_or_default());
+    for (email_var, token_var, hide_user) in [
+        ("JIRA_EMAIL", "JIRA_API_TOKEN", false),
+        ("CONFLUENCE_API_EMAIL", "CONFLUENCE_API_TOKEN", true),
+    ] {
+        let email = env_nonempty(email_var).unwrap_or_default();
+        let token = env_nonempty(token_var).unwrap_or_default();
+        let normalized = email
+            .split_once('@')
+            .map(|(before, _)| before.trim())
+            .unwrap_or(email.as_str());
+        if !token.is_empty() {
+            add(token.clone());
+            if !normalized.is_empty() {
+                for user in [normalized, email.as_str()] {
+                    if user.is_empty() {
+                        continue;
+                    }
+                    let joined = format!("{user}:{token}");
+                    let encoded = base64(joined.as_bytes());
+                    add(format!("Bearer {encoded}"));
+                    add(format!("Basic {encoded}"));
+                    add(encoded);
+                    add(joined);
                 }
-                let joined = format!("{user}:{token}");
-                let encoded = base64(joined.as_bytes());
-                add(format!("Bearer {encoded}"));
-                add(format!("Basic {encoded}"));
-                add(encoded);
-                add(joined);
+            }
+        }
+        if hide_user {
+            add(email.clone());
+            if normalized != email {
+                add(normalized.to_owned());
             }
         }
     }
