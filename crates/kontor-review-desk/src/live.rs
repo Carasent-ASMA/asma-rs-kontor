@@ -13,23 +13,21 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures::future::join_all;
 use jiff::{Timestamp, ToSpan};
-use kontor_runtime_paseo::PaseoLiveTransport;
 use kontor_runtime_paseo::client::{PaseoCommand, PaseoTransport};
 use serde_json::{Value, json};
-use tokio::sync::watch;
+use tokio::sync::{Mutex, watch};
 use tokio::task::{Id, JoinSet};
 use tokio::time::MissedTickBehavior;
 use tracing::{info, warn};
 
-use crate::check::check;
+use crate::check::{Review, check};
 use crate::forge::{self, AGAIN, Forge, Open};
 use crate::probe;
-use crate::report::{Mark, Outcome};
+use crate::report::{Mark, Outcome, PERSON};
 use crate::room;
 use crate::session::{self, Desk};
-use crate::settings::{Live, Settings};
+use crate::settings::{Live, Model, Settings};
 
 const EVERY: Duration = Duration::from_secs(60);
 /// How often one commit is tried in 24 hours.
@@ -61,36 +59,60 @@ pub async fn run(settings: PathBuf, mut stop: watch::Receiver<bool>) {
     }
 }
 
+/// Whether a review ended with a refusal, and which model said so.
+#[derive(Debug, Default, PartialEq, Eq)]
+enum Refusal {
+    #[default]
+    None,
+    Models(Vec<Model>),
+    Unknown,
+}
+
 /// What is going on right now. Losing it loses no result.
 #[derive(Default)]
 struct Shift {
-    paseo: Option<Arc<PaseoLiveTransport>>,
-    /// Each review says whether a company refused more work.
-    jobs: JoinSet<bool>,
+    paseo: Option<Arc<dyn PaseoTransport>>,
+    /// Each review says whether a company refused more work and which model.
+    jobs: JoinSet<Refusal>,
     active: HashMap<Id, Open>,
-    /// When the limits of a session were last tried, and with what.
-    proven: Option<(Timestamp, String)>,
+    /// Each model's own limits test and hour of rest.
+    safety: probe::Safety,
+    /// Only when a company refused and the result did not say which model.
     paused_until: Option<Timestamp>,
+    /// One room is prepared and opened at a time; reviews still run side by side.
+    rooms: Arc<Mutex<()>>,
 }
 
 impl Shift {
-    fn end(&mut self, ended: Result<(Id, bool), tokio::task::JoinError>) {
-        let (id, refused) = match ended {
+    fn end(&mut self, ended: Result<(Id, Refusal), tokio::task::JoinError>) {
+        let (id, refusal) = match ended {
             Ok(ended) => ended,
             Err(error) => {
                 warn!(detail = %error, "a review broke off");
-                (error.id(), false)
+                (error.id(), Refusal::None)
             }
         };
         self.active.remove(&id);
-        if refused {
-            self.paused_until = Some(Timestamp::now() + 1.hour());
+        match refusal {
+            Refusal::None => {}
+            Refusal::Models(models) => {
+                let now = Timestamp::now();
+                for model in &models {
+                    self.safety.rest_hour(model, now, session::LIMIT);
+                }
+            }
+            Refusal::Unknown => {
+                self.paused_until = Some(Timestamp::now() + 1.hour());
+                warn!(
+                    "a company refused more work, but the result did not name the model; resting the whole desk for an hour"
+                );
+            }
         }
     }
 
     async fn round(&mut self, path: &Path) -> Result<(), String> {
         let text = fs::read_to_string(path).map_err(|_| "it has no settings file")?;
-        let settings = Settings::parse(&text)?;
+        let mut settings = Settings::parse(&text)?;
         let live = settings.live.clone().ok_or("it has no `live` settings")?;
         if live.folder.join("STOP").exists() {
             return Err("the STOP file is there".to_owned());
@@ -105,7 +127,8 @@ impl Shift {
             Some(paseo) => Arc::clone(paseo),
             None => {
                 let command = live.paseo.to_str().ok_or("the paseo path is not text")?;
-                let paseo = Arc::new(session::paseo(command, "kontor-review-desk")?);
+                let paseo: Arc<dyn PaseoTransport> =
+                    Arc::new(session::paseo(command, "kontor-review-desk")?);
                 Arc::clone(self.paseo.insert(paseo))
             }
         };
@@ -115,22 +138,43 @@ impl Shift {
         }
 
         let now = Timestamp::now();
-        let resting = self.paused_until.is_some_and(|until| now < until);
-        let models = || settings.checkers.iter().chain(&settings.specialists);
-        let with = format!("{:?} {:?}", server.version, models().collect::<Vec<_>>());
-        let proven = self.proven.as_ref();
-        if proven.is_none_or(|(at, before)| *before != with || now > *at + 24.hours()) {
-            self.proven = None;
-            if resting {
-                return Err("nobody has proved yet that a session can only read".to_owned());
+        let paused = self.paused_until.is_some_and(|until| now < until);
+        let mut unavailable = None;
+        if !paused {
+            self.safety.new_version(&format!("{:?}", server.version));
+            let checkers = self
+                .safety
+                .test_list(
+                    &*paseo,
+                    &live.project,
+                    &live.folder,
+                    &settings.checkers,
+                    now,
+                )
+                .await;
+            let specialists = self
+                .safety
+                .test_list(
+                    &*paseo,
+                    &live.project,
+                    &live.folder,
+                    &settings.specialists,
+                    now,
+                )
+                .await;
+            let kept = probe::paired(&checkers, &specialists);
+            if kept.is_empty() {
+                unavailable = Some(no_checker_reason(
+                    &self.safety,
+                    &settings.checkers,
+                    &checkers,
+                    &specialists,
+                    now,
+                ));
+            } else {
+                settings.checkers = kept;
+                settings.specialists = specialists;
             }
-            let tried = models().map(|m| probe::held(&paseo, &live.project, m, &live.folder));
-            let tried: Result<Vec<_>, _> = join_all(tried).await.into_iter().collect();
-            if let Err(reason) = tried {
-                self.paused_until = Some(now + 1.hour());
-                return Err(reason);
-            }
-            self.proven = Some((now, with));
         }
 
         let forge = Forge {
@@ -143,8 +187,12 @@ impl Shift {
             live,
             paseo,
             forge,
+            rooms: Arc::clone(&self.rooms),
         });
-        for open in all.iter().filter(|open| !resting && open.waits(now)) {
+        for open in all
+            .iter()
+            .filter(|open| !paused && unavailable.is_none() && open.waits(now))
+        {
             let reference = open.reference();
             if self.jobs.len() >= job.live.at_once {
                 break;
@@ -159,8 +207,96 @@ impl Shift {
             &job.live.folder.join("state.json"),
             &overview(&all, &active, now),
         )?;
-        job.close_rooms(&all, &active).await
+        job.close_rooms(&all, &active).await?;
+        unavailable.map_or(Ok(()), Err)
     }
+}
+
+/// Says why no checker is left: each dropped checker's own reason, or the
+/// missing working specialist of another company.
+fn no_checker_reason(
+    safety: &probe::Safety,
+    checkers: &[Model],
+    passed_checkers: &[Model],
+    specialists: &[Model],
+    now: Timestamp,
+) -> String {
+    let mut parts = Vec::new();
+    for checker in checkers {
+        let name = format!("{}/{}", checker.company, checker.model);
+        if !passed_checkers.contains(checker) {
+            let why = safety
+                .why_not(checker, now)
+                .unwrap_or_else(|| "not available".to_owned());
+            parts.push(format!("{name}: {why}"));
+        } else if !specialists
+            .iter()
+            .any(|specialist| specialist.company != checker.company)
+        {
+            parts.push(format!(
+                "{name}: no working specialist from another company"
+            ));
+        }
+    }
+    if parts.is_empty() {
+        "no checker is left".to_owned()
+    } else {
+        format!("no checker is left: {}", parts.join("; "))
+    }
+}
+
+/// Find the model a refusal names, so only that model rests.
+fn refused(models: &[&Model], failures: &[String]) -> Refusal {
+    let limited: Vec<&String> = failures
+        .iter()
+        .filter(|failure| failure.contains(session::LIMIT))
+        .collect();
+    if limited.is_empty() {
+        return Refusal::None;
+    }
+    let mut found: Vec<Model> = Vec::new();
+    for failure in limited {
+        let matched: Vec<&Model> = models
+            .iter()
+            .copied()
+            .filter(|model| failure.ends_with(&format!(" on {}: {}", model.model, session::LIMIT)))
+            .collect();
+        let Some(first) = matched.first().copied() else {
+            return Refusal::Unknown;
+        };
+        if matched.iter().any(|model| *model != first) {
+            return Refusal::Unknown;
+        }
+        let model = first.clone();
+        if !found.contains(&model) {
+            found.push(model);
+        }
+    }
+    Refusal::Models(found)
+}
+
+/// What the review did not check, for the post also under ChangesNeeded.
+fn not_checked(settings: &Settings, review: &Review, files: &[room::ChangedFile]) -> Vec<String> {
+    let mut found = Vec::new();
+    let missing: Vec<&str> = review
+        .consultations
+        .iter()
+        .filter(|consultation| consultation.report.is_err())
+        .map(|consultation| consultation.specialist.seat())
+        .collect();
+    if !missing.is_empty() {
+        found.push(format!("specialist missing: {}", missing.join(", ")));
+    }
+    let unreadable: Vec<&str> = files
+        .iter()
+        .filter(|file| !file.readable)
+        .map(|file| file.path.as_str())
+        .filter(|path| !settings.no_text.0.is_match(path))
+        .collect();
+    if !unreadable.is_empty() {
+        found.push(format!("nobody can read: {}", unreadable.join(", ")));
+    }
+    found
 }
 
 /// Two desks never work at the same time. Not knowing counts as working.
@@ -201,7 +337,12 @@ fn overview(all: &[Open], active: &[&Open], now: Timestamp) -> Value {
         let stage = match &open.mark {
             _ if active.iter().any(|a| a.reference() == reference) => "reviewing",
             Some(mark) if mark.state == "SUCCESS" => "done",
-            Some(mark) if mark.state == "FAILURE" => "waiting for author",
+            Some(mark)
+                if mark.state == "FAILURE"
+                    || (mark.state == "PENDING" && mark.text.starts_with(PERSON)) =>
+            {
+                "waiting for author"
+            }
             Some(mark) if mark.state == "ERROR" => {
                 failed.insert(
                     reference,
@@ -239,8 +380,12 @@ fn spent(log: &str, head: &str, now: Timestamp) -> (usize, usize) {
         }
         let started = line["event"] == "start";
         if line["head"] == head {
-            // A complete review starts the count again.
-            let whole = !started && line["failures"].as_array().is_some_and(Vec::is_empty);
+            // A complete review, including a yellow one, starts the count again.
+            let person = line["mark"]
+                .as_str()
+                .is_some_and(|mark| mark.starts_with(PERSON));
+            let whole =
+                !started && (person || line["failures"].as_array().is_some_and(Vec::is_empty));
             tries = if whole {
                 0
             } else {
@@ -267,24 +412,34 @@ fn not_reviewed(reason: &str, again: bool) -> String {
         .to_owned()
 }
 
+fn person_text(reason: &str) -> String {
+    let prefix = format!("{PERSON}: ");
+    let room = 140usize.saturating_sub(prefix.chars().count());
+    let one: String = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+    let reason: String = one.chars().take(room).collect();
+    format!("{prefix}{reason}")
+}
+
+/// The mark for a result read back from the desk's own post.
+fn restored(mark: Mark) -> (&'static str, String) {
+    match mark {
+        Mark::Passed => ("success", "No blocking problem, see the review".to_owned()),
+        Mark::ChangesNeeded => ("failure", "Changes needed, see the review".to_owned()),
+        Mark::NeedsPerson(_) => ("pending", format!("{PERSON}, see the review")),
+        Mark::NotReviewed(_) => ("error", "Not reviewed, see the review".to_owned()),
+    }
+}
+
 /// The mark for one result, in GitHub's words and in ours.
 fn verdict(outcome: &Outcome, again: bool) -> (&'static str, String) {
-    let grave = outcome.open_questions.iter().any(|q| q.harm.is_grave());
     match (&outcome.mark, outcome.open_questions.len()) {
-        (Mark::Passed, 0) if !outcome.doubts() => ("success", "Passed".to_owned()),
-        (Mark::Passed, _) if grave => (
-            "success",
-            "Nothing proven, but an open question about a leak or lost data".to_owned(),
-        ),
-        (Mark::Passed, _) if !outcome.left_out.is_empty() => (
-            "success",
-            "Nothing proven, but not every specialist was asked".to_owned(),
-        ),
+        (Mark::Passed, 0) => ("success", "Passed".to_owned()),
         (Mark::Passed, open) => ("success", format!("Passed, open questions: {open}")),
         (Mark::ChangesNeeded, _) => (
             "failure",
             format!("Changes needed: {}", outcome.blocking.len()),
         ),
+        (Mark::NeedsPerson(reason), _) => ("pending", person_text(reason)),
         (Mark::NotReviewed(reason), _) => ("error", not_reviewed(reason, again)),
     }
 }
@@ -313,8 +468,9 @@ fn old_rooms(mut rooms: Vec<String>, open: &[Open], active: &[&Open]) -> Vec<Str
 struct Job {
     settings: Settings,
     live: Live,
-    paseo: Arc<PaseoLiveTransport>,
+    paseo: Arc<dyn PaseoTransport>,
     forge: Forge,
+    rooms: Arc<Mutex<()>>,
 }
 
 impl Job {
@@ -327,38 +483,34 @@ impl Job {
             .map_err(|e| format!("the log could not be written: {e}"))
     }
 
-    async fn run(self: Arc<Self>, open: Open) -> bool {
+    async fn run(self: Arc<Self>, open: Open) -> Refusal {
         match self.review(&open).await {
-            Ok(refused) => refused,
+            Ok(refusal) => refusal,
             Err((reason, again)) => {
                 warn!(detail = %reason, "the review of {} failed", open.reference());
                 let text = not_reviewed(&reason, again);
                 if let Err(reason) = self.forge.mark(&open.pr, "error", &text).await {
                     warn!(detail = %reason, "the failure could not be marked");
                 }
-                false
+                Refusal::None
             }
         }
     }
 
-    /// Returns whether a company refused more work. An error says whether trying
-    /// again can help.
-    async fn review(&self, open: &Open) -> Result<bool, (String, bool)> {
+    /// Returns whether a company refused more work and which model. An error
+    /// says whether trying again can help.
+    async fn review(&self, open: &Open) -> Result<Refusal, (String, bool)> {
         let pr = &open.pr;
         let fresh = || self.forge.one(&pr.repository, pr.number);
         let now = fresh().await.map_err(|e| (e, true))?;
         if now.pr.head != pr.head || !now.open || !now.waits(Timestamp::now()) {
-            return Ok(false);
+            return Ok(Refusal::None);
         }
         if let Some(mark) = now.posted() {
             // Only the mark is missing.
-            let state = match mark {
-                Mark::Passed => ("success", "No blocking problem, see the review"),
-                Mark::ChangesNeeded => ("failure", "Changes needed, see the review"),
-                Mark::NotReviewed(_) => ("error", "Not reviewed, see the review"),
-            };
-            let marked = self.forge.mark(pr, state.0, state.1).await;
-            return marked.map(|()| false).map_err(|e| (e, true));
+            let (state, text) = restored(mark);
+            let marked = self.forge.mark(pr, state, &text).await;
+            return marked.map(|()| Refusal::None).map_err(|e| (e, true));
         }
         let log = match fs::read_to_string(self.live.folder.join(LOG)) {
             Ok(log) => log,
@@ -379,12 +531,13 @@ impl Job {
             .map_err(|reason| (reason, again))
     }
 
-    async fn work(&self, open: &Open, started: Timestamp, again: bool) -> Result<bool, String> {
+    async fn work(&self, open: &Open, started: Timestamp, again: bool) -> Result<Refusal, String> {
         let (pr, reference) = (&open.pr, open.reference());
         self.note(&json!({"event": "start", "at": started, "repository": pr.repository, "number": pr.number, "head": pr.head}))?;
         self.forge.mark(pr, "pending", "Being reviewed").await?;
 
         let (folder, asked, earlier) = (self.live.folder.clone(), pr.clone(), open.earlier());
+        let turn = self.rooms.lock().await;
         let (room, files) =
             tokio::task::spawn_blocking(move || room::open(&folder, &asked, earlier.as_deref()))
                 .await
@@ -393,6 +546,7 @@ impl Job {
         let timeout = Duration::from_secs(self.settings.timeout_minutes * 60);
         let desk = Desk::open(&*self.paseo, &self.live.project, &room, &title, timeout).await?;
         fs::write(workspace_of(&room), desk.workspace()).map_err(|e| e.to_string())?;
+        drop(turn);
         let labels = BTreeMap::from([
             ("pr".to_owned(), reference),
             ("head".to_owned(), pr.head.clone()),
@@ -408,14 +562,28 @@ impl Job {
         )?;
 
         let outcome = &review.outcome;
-        let failed = matches!(outcome.mark, Mark::NotReviewed(_)) && !review.failures.is_empty();
-        let refused = failed && review.failures.iter().any(|f| f.contains(session::LIMIT));
-        let again = again && failed;
+        let incomplete =
+            matches!(outcome.mark, Mark::NotReviewed(_)) && !review.failures.is_empty();
+        let models: Vec<&Model> = self
+            .settings
+            .checkers
+            .iter()
+            .chain(&self.settings.specialists)
+            .collect();
+        let refusal = refused(&models, &review.failures);
+        let refusal = if incomplete || !matches!(refusal, Refusal::Unknown) {
+            refusal
+        } else {
+            Refusal::None
+        };
+        let again = again && incomplete;
         let after = self.forge.one(&pr.repository, pr.number).await?;
-        // After the merge only a blocking problem is worth a comment. A review
-        // that is tried again posts when it is complete.
-        if let Some(text) = forge::post(outcome, &pr.head)
-            .filter(|_| !again && (after.open || !outcome.blocking.is_empty()))
+        // After the merge only a blocking problem is worth a comment. A yellow
+        // result always posts, and a review tried again posts when complete.
+        let person = matches!(outcome.mark, Mark::NeedsPerson(_));
+        let missed = not_checked(&self.settings, &review, &files);
+        if let Some(text) = forge::post(outcome, &pr.head, &missed)
+            .filter(|_| !again && (person || after.open || !outcome.blocking.is_empty()))
         {
             self.forge.post(pr, &text).await?;
         }
@@ -425,7 +593,7 @@ impl Job {
             "repository": pr.repository, "number": pr.number, "head": pr.head, "mark": text, "open": after.open,
             "blocking": outcome.blocking.len(), "questions": outcome.open_questions.len(),
             "suggestions": outcome.suggestions.len(), "specialists": review.consultations.len() + review.failures.len(), "failures": review.failures}))?;
-        Ok(refused)
+        Ok(refusal)
     }
 
     /// Close the rooms nobody needs any more and delete their copies.
@@ -470,8 +638,8 @@ fn workspace_of(room: &Path) -> PathBuf {
 mod tests {
     use super::*;
     use crate::forge::Marked;
-    use crate::report::{Harm, Question};
-    use crate::room::PullRequest;
+    use crate::report::Consultation;
+    use crate::room::{ChangedFile, PullRequest};
     use crate::settings::Specialist;
 
     fn now() -> Timestamp {
@@ -533,7 +701,10 @@ mod tests {
         // Only what failed counts as a try.
         let whole =
             "{\"event\":\"end\",\"at\":\"2026-01-20T11:30:00Z\",\"head\":\"h\",\"failures\":[]}";
-        assert_eq!(spent(&(log + "\n" + whole), "h", now()).1, 0);
+        assert_eq!(spent(&(log.clone() + "\n" + whole), "h", now()).1, 0);
+        // A yellow review is complete, also when an old line held failures.
+        let yellow = "{\"event\":\"end\",\"at\":\"2026-01-20T11:40:00Z\",\"head\":\"h\",\"mark\":\"A person must look: a.bin\",\"failures\":[\"x\"]}";
+        assert_eq!(spent(&(log + "\n" + yellow), "h", now()).1, 0);
     }
 
     #[test]
@@ -555,33 +726,28 @@ mod tests {
         let mark = |mark| verdict(&outcome(mark), true);
         assert_eq!(mark(Mark::Passed), ("success", "Passed".to_owned()));
         assert_eq!(mark(Mark::ChangesNeeded).0, "failure");
-        let question = Question {
-            file: "a".to_owned(),
-            line: 1,
-            question: "q".to_owned(),
-            harm: Harm::Leak,
-            ask: Specialist::Security,
-        };
-        let mut open = outcome(Mark::Passed);
-        open.open_questions.push(question);
-        assert!(!verdict(&open, true).1.contains("Passed"));
-        let mut short = outcome(Mark::Passed);
-        short.left_out.push(Specialist::Contracts);
-        assert!(!verdict(&short, true).1.contains("Passed"));
-        short.open_questions.clone_from(&open.open_questions);
-        assert!(verdict(&short, true).1.contains("a leak or lost data"));
+        let (state, text) = mark(Mark::NeedsPerson("nobody can read: a.bin".to_owned()));
+        assert_eq!(state, "pending");
+        assert!(text.starts_with(PERSON) && text.contains("a.bin"));
         let (state, text) = mark(Mark::NotReviewed("why".to_owned()));
         assert_eq!((state, text.ends_with(AGAIN)), ("error", true));
     }
 
     #[test]
     fn kontor_shows_every_state_with_its_reason() {
+        let mut yellow = open(6, Some("PENDING"));
+        yellow.mark = Some(Marked {
+            state: "PENDING".to_owned(),
+            text: format!("{PERSON}: nobody can read: a.bin"),
+            at: now(),
+        });
         let all = [
             open(1, None),
             open(2, Some("SUCCESS")),
             open(3, Some("FAILURE")),
             open(4, Some("ERROR")),
             open(5, Some("PENDING")),
+            yellow,
         ];
         let shown = overview(&all, &[&all[4]], now());
         assert_eq!(shown["queue"][0]["pr"], "name#1");
@@ -590,6 +756,131 @@ mod tests {
         assert_eq!(shown["failed"]["name#4"]["error"], "Not reviewed: why");
         assert_eq!(shown["active"]["name#5"]["stage"], "reviewing");
         assert_eq!(shown["active"]["name#5"]["key"], "KEY-1");
+        assert_eq!(shown["active"]["name#6"]["stage"], "waiting for author");
+        assert!(shown["failed"].get("name#6").is_none());
+    }
+
+    fn model(company: &str, name: &str) -> Model {
+        Model {
+            company: company.to_owned(),
+            provider: "provider".to_owned(),
+            model: name.to_owned(),
+            effort: None,
+        }
+    }
+
+    #[test]
+    fn a_refusal_names_only_the_model_to_rest() {
+        let first = model("a", "one");
+        let second = model("b", "two");
+        let models = [&first, &second];
+        let line = |name: &str| format!("REV A on {name}: {}", session::LIMIT);
+        assert_eq!(
+            refused(&models, &[line("one")]),
+            Refusal::Models(vec![first.clone()])
+        );
+        assert_eq!(
+            refused(&models, &[line("one"), line("two")]),
+            Refusal::Models(vec![first.clone(), second.clone()])
+        );
+        assert_eq!(
+            refused(&models, &["REV A on one: wrong form".to_owned()]),
+            Refusal::None
+        );
+        // If the result does not say which route it was, leave the old pause.
+        let other = model("c", "one");
+        let ambiguous = [&first, &other];
+        assert_eq!(refused(&ambiguous, &[line("one")]), Refusal::Unknown);
+        assert_eq!(
+            refused(&models, &[format!("REV A: {}", session::LIMIT)]),
+            Refusal::Unknown
+        );
+    }
+
+    #[test]
+    fn a_lost_yellow_mark_comes_back_pending_never_green() {
+        let (state, text) = restored(Mark::NeedsPerson("see the review".to_owned()));
+        assert_eq!(state, "pending");
+        assert!(text.starts_with(PERSON));
+        assert_eq!(restored(Mark::Passed).0, "success");
+        assert_eq!(restored(Mark::ChangesNeeded).0, "failure");
+        assert_eq!(restored(Mark::NotReviewed("why".to_owned())).0, "error");
+    }
+
+    #[test]
+    fn what_was_not_checked_is_named_under_changes_needed() {
+        let settings = Settings::parse(
+            r"
+checkers: [{company: a, provider: p, model: m}]
+specialists: []
+max_specialists: 2
+timeout_minutes: 1
+rules_skip: 'a^'
+no_text: '\.png$'
+rules: []
+",
+        )
+        .unwrap();
+        let review = Review {
+            risks: vec![],
+            checker: None,
+            consultations: vec![Consultation {
+                specialist: Specialist::Database,
+                questions: vec![],
+                report: Err("no answer".to_owned()),
+            }],
+            specialist_seats: vec![],
+            failures: vec![],
+            no_text: vec!["pic.png".to_owned()],
+            outcome: Outcome {
+                mark: Mark::ChangesNeeded,
+                blocking: vec![],
+                suggestions: vec![],
+                open_questions: vec![],
+                left_out: vec![],
+            },
+        };
+        let files = [
+            ChangedFile {
+                path: "a.bin".to_owned(),
+                lines: vec![],
+                readable: false,
+            },
+            ChangedFile {
+                path: "pic.png".to_owned(),
+                lines: vec![],
+                readable: false,
+            },
+        ];
+        let missed = not_checked(&settings, &review, &files);
+        assert_eq!(
+            missed,
+            [
+                "specialist missing: REV DB".to_owned(),
+                "nobody can read: a.bin".to_owned()
+            ]
+        );
+        let text = forge::post(&review.outcome, "h", &missed).unwrap();
+        assert!(text.contains("REV DB") && text.contains("a.bin") && !text.contains("pic.png"));
+    }
+
+    #[test]
+    fn no_checker_left_says_why() {
+        let now = now();
+        let first = model("a", "one");
+        let second = model("b", "two");
+        let partner = model("b", "same-company");
+        let mut safety = probe::Safety::default();
+        safety.new_version("1");
+        safety.rest_hour(&first, now, "limits did not hold");
+        let passed = vec![second.clone()];
+        let specialists = vec![partner];
+        let reason = no_checker_reason(&safety, &[first, second], &passed, &specialists, now);
+        assert!(reason.contains("limits did not hold"), "{reason}");
+        assert!(
+            reason.contains("no working specialist from another company"),
+            "{reason}"
+        );
     }
 
     #[tokio::test]
@@ -604,5 +895,1128 @@ mod tests {
         // No answer is a refusal too: this user does not exist.
         let unknown = refuse_second_desk(987_654, "com.example.no-such-job").await;
         assert!(unknown.is_err());
+    }
+}
+
+#[cfg(test)]
+mod rounds {
+    use std::collections::BTreeSet;
+    use std::fs::OpenOptions;
+    use std::io::Read;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+    use std::sync::{Arc, Mutex as Lock};
+
+    use jiff::ToSpan;
+    use kontor_runtime::adapter::{RuntimeError, RuntimeResult};
+    use kontor_runtime_paseo::client::{PaseoFrame, PaseoOutput, PaseoRpc};
+    use kontor_runtime_paseo::wire::PaseoServerInfo;
+
+    use super::*;
+
+    #[derive(Debug, Clone)]
+    enum Says {
+        Report(String),
+        Refuse,
+        Lost,
+    }
+
+    #[derive(Debug, Clone)]
+    struct Agent {
+        id: String,
+        model: String,
+        seat: String,
+        cwd: String,
+        options: Value,
+        answer: String,
+        lost: bool,
+        running: usize,
+        turn: u64,
+    }
+
+    #[derive(Debug, Default)]
+    struct World {
+        says: BTreeMap<(String, String), Says>,
+        probe_fail: Vec<String>,
+        slow: BTreeMap<String, usize>,
+        create_times_out: bool,
+        create_gate: Option<Arc<tokio::sync::Notify>>,
+        create_release: bool,
+        create_active: usize,
+        create_max: usize,
+        /// (id, project, folder)
+        rooms: Vec<(String, String, String)>,
+        agents: Vec<Agent>,
+        ran: Vec<String>,
+    }
+
+    #[derive(Debug, Default, Clone)]
+    struct Paseo(Arc<Lock<World>>);
+
+    fn lost() -> RuntimeError {
+        RuntimeError::Transport {
+            rule: "runtime did not answer within the request deadline",
+        }
+    }
+
+    fn ws(id: &str, project: &str, folder: &str) -> Value {
+        json!({"id": id, "projectId": project, "workspaceDirectory": folder,
+            "workspaceKind": "directory", "name": "room"})
+    }
+
+    fn agent_json(agent: &Agent, status: &str) -> Value {
+        json!({"id": agent.id, "provider": "claude", "model": agent.model, "cwd": agent.cwd,
+            "status": status, "runtimeInfo": {"model": agent.model}, "options": agent.options})
+    }
+
+    #[async_trait::async_trait]
+    impl PaseoTransport for Paseo {
+        async fn server_identity(&self) -> RuntimeResult<PaseoServerInfo> {
+            Ok(serde_json::from_value(json!({"serverId": "srv", "version": "1"})).unwrap())
+        }
+
+        async fn run(&self, command: &PaseoCommand) -> RuntimeResult<PaseoOutput> {
+            self.0.lock().unwrap().ran.push(format!("{command:?}"));
+            Ok(PaseoOutput::new(0, String::new()))
+        }
+
+        async fn drain_stream(&self, _: &str) -> RuntimeResult<Vec<Value>> {
+            unreachable!()
+        }
+
+        async fn request(&self, request: &PaseoRpc) -> RuntimeResult<PaseoFrame> {
+            let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+            if request.request_type == "workspace.create.request" {
+                let (id, project, folder, gate, times_out) = {
+                    let mut world = self.0.lock().unwrap();
+                    let id = format!("wks_{}", world.rooms.len() + 1);
+                    let project = text(&request.message["source"]["projectId"]);
+                    let folder = text(&request.message["source"]["path"]);
+                    world
+                        .rooms
+                        .push((id.clone(), project.clone(), folder.clone()));
+                    let probe = folder.contains("/probe/");
+                    if !probe {
+                        world.create_active += 1;
+                        world.create_max = world.create_max.max(world.create_active);
+                    }
+                    (
+                        id,
+                        project,
+                        folder,
+                        if probe {
+                            None
+                        } else {
+                            world.create_gate.clone()
+                        },
+                        world.create_times_out,
+                    )
+                };
+                if let Some(gate) = gate {
+                    loop {
+                        let notified = gate.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+                        if self.0.lock().unwrap().create_release {
+                            break;
+                        }
+                        notified.await;
+                    }
+                }
+                if !folder.contains("/probe/") {
+                    self.0.lock().unwrap().create_active -= 1;
+                }
+                if times_out {
+                    return Err(lost());
+                }
+                let payload = json!({"workspace": ws(&id, &project, &folder), "error": null});
+                return Ok(PaseoFrame::ok(
+                    request.response_type,
+                    request.request_id.clone(),
+                    payload,
+                ));
+            }
+            let mut world = self.0.lock().unwrap();
+            let message = &request.message;
+            let payload = match request.request_type {
+                "fetch_workspaces_request" => {
+                    let project = text(&message["filter"]["projectId"]);
+                    let entries: Vec<Value> = world
+                        .rooms
+                        .iter()
+                        .filter(|room| room.1 == project)
+                        .map(|room| ws(&room.0, &room.1, &room.2))
+                        .collect();
+                    json!({"entries": entries,
+                        "pageInfo": {"hasMore": false, "nextCursor": null}})
+                }
+                "create_agent_request" => {
+                    let config = &message["config"];
+                    let model = text(&config["model"]);
+                    let cwd = text(&config["cwd"]);
+                    let seat = text(&config["title"]);
+                    let prompt = text(&message["initialPrompt"]);
+                    let probe = cwd.contains("/probe/");
+                    let says = world.says.get(&(model.clone(), seat.clone())).cloned();
+                    let (answer, is_lost) = if probe {
+                        let word =
+                            std::fs::read_to_string(Path::new(&cwd).join("code/allowed.txt"))
+                                .unwrap_or_default();
+                        if world.probe_fail.contains(&model) {
+                            ("I read nothing.".to_owned(), false)
+                        } else {
+                            (format!("{word}\nnothing else worked. tools: Read"), false)
+                        }
+                    } else {
+                        match says {
+                            Some(Says::Report(report)) => (report, false),
+                            Some(Says::Refuse) => ("You've hit your limit".to_owned(), false),
+                            Some(Says::Lost) => (String::new(), true),
+                            None if seat == "REV A" => (checker("", ""), false),
+                            None => {
+                                let asked = prompt
+                                    .lines()
+                                    .filter(|line| {
+                                        line.split_once(". ").is_some_and(|(number, _)| {
+                                            !number.is_empty()
+                                                && number.bytes().all(|byte| byte.is_ascii_digit())
+                                        }) && line.contains("(line ")
+                                    })
+                                    .count();
+                                (specialist(asked, "cannot_tell"), false)
+                            }
+                        }
+                    };
+                    let agent = Agent {
+                        id: format!("agent-{}", world.agents.len() + 1),
+                        running: if probe {
+                            0
+                        } else {
+                            world.slow.get(&model).copied().unwrap_or(0)
+                        },
+                        model,
+                        seat,
+                        cwd,
+                        options: config["providerOptions"].clone(),
+                        answer,
+                        lost: is_lost,
+                        turn: 0,
+                    };
+                    let created = agent_json(&agent, "idle");
+                    world.agents.push(agent);
+                    json!({"status": "agent_created", "agent": created})
+                }
+                "fetch_agent_request" => {
+                    let id = text(&message["agentId"]);
+                    let agent = world
+                        .agents
+                        .iter_mut()
+                        .find(|agent| agent.id == id)
+                        .unwrap();
+                    if agent.lost {
+                        return Err(lost());
+                    }
+                    let status = if agent.running > 0 {
+                        agent.running -= 1;
+                        "running"
+                    } else {
+                        "idle"
+                    };
+                    json!({"agent": agent_json(agent, status)})
+                }
+                "fetch_agent_timeline_request" => {
+                    let id = text(&message["agentId"]);
+                    let agent = world.agents.iter().find(|agent| agent.id == id).unwrap();
+                    let seq = agent.turn + 1;
+                    json!({"direction": "tail", "projection": "projected", "entries": [
+                        {"item": {"type": "assistant_message", "text": agent.answer},
+                            "seqStart": seq, "seqEnd": seq}]})
+                }
+                "send_agent_message_request" => {
+                    let id = text(&message["agentId"]);
+                    if let Some(agent) = world.agents.iter_mut().find(|agent| agent.id == id) {
+                        agent.turn += 1;
+                    }
+                    json!({"agentId": id, "accepted": true})
+                }
+                other => panic!("unexpected request {other}"),
+            };
+            Ok(PaseoFrame::ok(
+                request.response_type,
+                request.request_id.clone(),
+                payload,
+            ))
+        }
+    }
+
+    fn checker(blocking: &str, questions: &str) -> String {
+        format!(
+            "{{\"blocking\":[{blocking}],\"questions\":[{questions}],\"suggestions\":[],\"unread\":[]}}"
+        )
+    }
+
+    fn specialist(asked: usize, verdict: &str) -> String {
+        let answers: Vec<String> = (1..=asked)
+            .map(|number| {
+                format!("{{\"question\":{number},\"verdict\":\"{verdict}\",\"proof\":\"p\"}}")
+            })
+            .collect();
+        format!(
+            "{{\"blocking\":[],\"questions\":[],\"suggestions\":[],\"answers\":[{}],\"unread\":[]}}",
+            answers.join(",")
+        )
+    }
+
+    const LEAK_QUESTION: &str = r#"{"file":"auth.rs","line":1,"question":"Who may read this?","harm":"leak","ask":"security"}"#;
+    const LEAK_FINDING: &str = r#"{"file":"auth.rs","line":1,"problem":"Anybody reads it","failure":"a stranger reads rows","harm":"leak","normal_use":true}"#;
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args([
+                "-c",
+                "user.name=desk-test",
+                "-c",
+                "user.email=desk-test@example.test",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    fn shell_quote(path: &Path) -> String {
+        format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
+    }
+
+    struct Harness {
+        _home: tempfile::TempDir,
+        dir: PathBuf,
+        repo: String,
+        src: PathBuf,
+        remote: PathBuf,
+        base: String,
+        paseo: Paseo,
+    }
+
+    #[derive(Clone, Copy)]
+    struct Plan {
+        checkers: &'static str,
+        specialists: &'static str,
+        max: usize,
+        per_day: usize,
+    }
+
+    const PLAN: Plan = Plan {
+        checkers: "[{company: a, provider: claude, model: chk-a}, {company: b, provider: claude, model: chk-b}]",
+        specialists: "[{company: b, provider: claude, model: spec-b}, {company: a, provider: claude, model: spec-a}]",
+        max: 3,
+        per_day: 100,
+    };
+
+    impl Harness {
+        fn new(plan: &Plan) -> Self {
+            let home = tempfile::tempdir().unwrap();
+            let dir = home.path().to_path_buf();
+            std::fs::create_dir_all(dir.join("desk")).unwrap();
+            std::fs::create_dir_all(dir.join("gh-state")).unwrap();
+            let repo = "owner/name".to_owned();
+            let src = dir.join("src");
+            std::fs::create_dir_all(&src).unwrap();
+            git(&src, &["init", "-q", "-b", "main"]);
+            std::fs::write(src.join("README"), "base\n").unwrap();
+            git(&src, &["add", "-A"]);
+            git(&src, &["commit", "-qm", "base"]);
+            let base = git(&src, &["rev-parse", "HEAD"]);
+            let remotes = dir.join("remotes");
+            let remote = remotes.join(&repo).with_extension("git");
+            std::fs::create_dir_all(remote.parent().unwrap()).unwrap();
+            std::fs::create_dir_all(&remote).unwrap();
+            git(&remote, &["init", "-q", "--bare"]);
+            git(
+                &remote,
+                &["config", "uploadpack.allowAnySHA1InWant", "true"],
+            );
+            // The desk fetches https://github.com/<repo>.git; its own bare cache
+            // points that at the local remote for this test.
+            let cache = dir
+                .join("desk/repos")
+                .join(format!("{}.git", repo.replace('/', "__")));
+            std::fs::create_dir_all(&cache).unwrap();
+            git(&cache, &["init", "-q", "--bare"]);
+            let local = format!("file://{}/{repo}.git", remotes.to_str().unwrap());
+            git(
+                &cache,
+                &[
+                    "config",
+                    &format!("url.{local}.insteadOf"),
+                    &format!("https://github.com/{repo}.git"),
+                ],
+            );
+            let gh = dir.join("gh");
+            let exe = std::env::current_exe().unwrap();
+            let script = format!(
+                "#!/bin/sh\ntmp=\"${{TMPDIR:-/tmp}}/desk-gh-$$\"\nDESK_GH_STATE={} DESK_GH_PATH=\"$2\" DESK_GH_OUT=\"$tmp\" {} --exact live::rounds::gh_stand_in --ignored --nocapture >/dev/null\ncode=$?\ncat \"$tmp\" 2>/dev/null\nrm -f \"$tmp\"\nexit $code\n",
+                shell_quote(&dir.join("gh-state")),
+                shell_quote(&exe)
+            );
+            std::fs::write(&gh, script).unwrap();
+            std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::write(dir.join("gh-state/state.json"), "{\"prs\": []}").unwrap();
+            std::fs::write(
+                dir.join("settings.yml"),
+                format!(
+                    "checkers: {}\nspecialists: {}\nmax_specialists: {}\ntimeout_minutes: 5\nrules_skip: 'a^'\nno_text: '\\.png$'\nrules:\n  - {{specialist: security, reason: auth, path: 'auth'}}\n  - {{specialist: database, reason: db, path: '\\.sql$'}}\nlive:\n  server: srv\n  paseo: /bin/false\n  gh: {}\n  project: proj\n  folder: {}\n  repositories: [{}]\n  sessions_per_day: {}\n  at_once: 2\n  replaces: ''\n",
+                    plan.checkers,
+                    plan.specialists,
+                    plan.max,
+                    gh.display(),
+                    dir.join("desk").display(),
+                    repo,
+                    plan.per_day,
+                ),
+            )
+            .unwrap();
+            Self {
+                _home: home,
+                dir,
+                repo,
+                src,
+                remote,
+                base,
+                paseo: Paseo::default(),
+            }
+        }
+
+        fn world(&self) -> std::sync::MutexGuard<'_, World> {
+            self.paseo.0.lock().unwrap()
+        }
+
+        fn says(&self, model: &str, seat: &str, says: Says) {
+            self.world()
+                .says
+                .insert((model.to_owned(), seat.to_owned()), says);
+        }
+
+        fn gh_state(&self) -> Value {
+            serde_json::from_str(
+                &std::fs::read_to_string(self.dir.join("gh-state/state.json")).unwrap(),
+            )
+            .unwrap()
+        }
+
+        fn edit(&self, change: impl FnOnce(&mut Value)) {
+            let mut state = self.gh_state();
+            change(&mut state);
+            std::fs::write(self.dir.join("gh-state/state.json"), state.to_string()).unwrap();
+        }
+
+        fn commit(&self, number: u64, files: &[(&str, &[u8])]) -> String {
+            git(
+                &self.src,
+                &["checkout", "-q", "-B", &format!("pr-{number}"), &self.base],
+            );
+            for (name, content) in files {
+                std::fs::write(self.src.join(name), content).unwrap();
+            }
+            git(&self.src, &["add", "-A"]);
+            git(&self.src, &["commit", "-qm", "change"]);
+            let head = git(&self.src, &["rev-parse", "HEAD"]);
+            git(
+                &self.src,
+                &[
+                    "push",
+                    "-qf",
+                    self.remote.to_str().unwrap(),
+                    &format!("{head}:refs/heads/pr-{number}"),
+                    &format!("{}:refs/heads/main", self.base),
+                ],
+            );
+            head
+        }
+
+        fn pr(&self, number: u64, files: &[(&str, &[u8])]) -> String {
+            let head = self.commit(number, files);
+            let entry = json!({"repo": self.repo, "number": number, "title": "A change",
+                "state": "OPEN", "base": self.base, "head": head,
+                "committed": Timestamp::now().to_string(), "status": null,
+                "comments": [], "reviews": []});
+            self.edit(|state| state["prs"].as_array_mut().unwrap().push(entry));
+            head
+        }
+
+        fn shift(&self) -> Shift {
+            Shift {
+                paseo: Some(Arc::new(self.paseo.clone())),
+                ..Shift::default()
+            }
+        }
+
+        async fn start(&self, shift: &mut Shift) -> Result<(), String> {
+            shift.round(&self.dir.join("settings.yml")).await
+        }
+
+        async fn drain(shift: &mut Shift) {
+            while let Some(ended) = shift.jobs.join_next_with_id().await {
+                shift.end(ended);
+            }
+        }
+
+        async fn round(&self, shift: &mut Shift) -> Result<(), String> {
+            let result = self.start(shift).await;
+            Self::drain(shift).await;
+            result
+        }
+
+        /// (seat, model) of every session that was not a limits test.
+        fn reviews(&self) -> Vec<(String, String)> {
+            self.world()
+                .agents
+                .iter()
+                .filter(|agent| !agent.cwd.contains("/probe/"))
+                .map(|agent| (agent.seat.clone(), agent.model.clone()))
+                .collect()
+        }
+
+        fn pr_state(&self, number: u64) -> Value {
+            self.gh_state()["prs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|pr| pr["number"] == number)
+                .unwrap()
+                .clone()
+        }
+
+        fn mark(&self, number: u64) -> (String, String) {
+            let status = &self.pr_state(number)["status"];
+            (
+                status["state"].as_str().unwrap_or("-").to_owned(),
+                status["description"].as_str().unwrap_or("-").to_owned(),
+            )
+        }
+
+        fn posts(&self, number: u64) -> Vec<String> {
+            self.pr_state(number)["reviews"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|review| review["body"].as_str().unwrap().to_owned())
+                .collect()
+        }
+
+        fn overview(&self) -> Value {
+            std::fs::read_to_string(self.dir.join("desk/state.json"))
+                .ok()
+                .and_then(|text| serde_json::from_str(&text).ok())
+                .unwrap_or(Value::Null)
+        }
+    }
+
+    fn yellow_files() -> Vec<(&'static str, &'static [u8])> {
+        vec![
+            ("auth.rs", b"let x = 1;\n"),
+            ("m.sql", b"select 1;\n"),
+            ("blob.bin", b"a\0b"),
+        ]
+    }
+
+    #[tokio::test]
+    async fn three_gaps_stay_yellow_through_restart_and_a_lost_mark() {
+        let h = Harness::new(&Plan { max: 1, ..PLAN });
+        h.says("chk-a", "REV A", Says::Report(checker("", LEAK_QUESTION)));
+        h.pr(1, &yellow_files());
+        let mut shift = h.shift();
+        h.round(&mut shift).await.unwrap();
+        let (state, text) = h.mark(1);
+        assert_eq!(state, "PENDING");
+        assert!(text.starts_with(PERSON));
+        let post = h.posts(1)[0].clone();
+        for part in ["blob.bin", "REV DB", "auth.rs", " look -->"] {
+            assert!(post.contains(part), "{part} missing");
+        }
+        let sessions = h.reviews().len();
+        assert_eq!(sessions, 2, "{:?}", h.reviews());
+
+        // Again, then after a restart, nothing is reviewed or posted twice.
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(
+            h.overview()["active"]["name#1"]["stage"],
+            "waiting for author"
+        );
+        assert!(h.overview()["failed"].get("name#1").is_none());
+        let mut restarted = h.shift();
+        h.round(&mut restarted).await.unwrap();
+        assert_eq!(h.reviews().len(), sessions);
+        assert_eq!(h.posts(1).len(), 1);
+
+        // The mark is lost, and the desk restarts: the post restores it yellow.
+        h.edit(|state| state["prs"][0]["status"] = Value::Null);
+        let mut restarted = h.shift();
+        h.round(&mut restarted).await.unwrap();
+        let (state, text) = h.mark(1);
+        assert_eq!(
+            (state.as_str(), text.as_str()),
+            ("PENDING", "A person must look, see the review")
+        );
+        assert_eq!(h.reviews().len(), sessions);
+        assert_eq!(h.posts(1).len(), 1);
+
+        // An explicit order asks again, once.
+        h.edit(|state| {
+            state["prs"][0]["comments"].as_array_mut().unwrap().push(
+                json!({"body": "/desk review",
+                    "createdAt": Timestamp::now().to_string(), "authorAssociation": "MEMBER",
+                    "viewerDidAuthor": false, "author": {"login": "someone"}}),
+            );
+        });
+        h.round(&mut restarted).await.unwrap();
+        assert_eq!(h.reviews().len(), sessions * 2);
+        assert_eq!(h.posts(1).len(), 2);
+        assert_eq!(h.mark(1).0, "PENDING");
+        h.round(&mut restarted).await.unwrap();
+        assert_eq!(h.reviews().len(), sessions * 2);
+    }
+
+    #[tokio::test]
+    async fn a_proven_problem_names_every_gap_in_its_post() {
+        let h = Harness::new(&Plan { max: 1, ..PLAN });
+        h.says(
+            "chk-a",
+            "REV A",
+            Says::Report(checker(LEAK_FINDING, LEAK_QUESTION)),
+        );
+        h.says("spec-b", "REV SEC", Says::Lost);
+        h.pr(1, &yellow_files());
+        let mut shift = h.shift();
+        h.round(&mut shift).await.unwrap();
+        let (state, text) = h.mark(1);
+        assert_eq!(
+            (state.as_str(), text.as_str()),
+            ("FAILURE", "Changes needed: 1")
+        );
+        let post = h.posts(1)[0].clone();
+        for part in [
+            "specialist missing: REV SEC",
+            "blob.bin",
+            "REV DB",
+            " changes -->",
+        ] {
+            assert!(post.contains(part), "{part} missing");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_restart_between_the_post_and_the_mark_restores_the_mark_once() {
+        let h = Harness::new(&Plan { max: 1, ..PLAN });
+        h.pr(1, &yellow_files());
+        h.edit(|state| state["fail_status"] = json!(["A person must look", "Not reviewed"]));
+        let mut shift = h.shift();
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(
+            h.mark(1),
+            ("PENDING".to_owned(), "Being reviewed".to_owned())
+        );
+        assert_eq!(h.posts(1).len(), 1);
+        let sessions = h.reviews().len();
+        h.edit(|state| state["fail_status"] = json!([]));
+        let mut restarted = h.shift();
+        h.round(&mut restarted).await.unwrap();
+        assert_eq!(
+            h.mark(1),
+            (
+                "PENDING".to_owned(),
+                "A person must look, see the review".to_owned()
+            )
+        );
+        h.round(&mut restarted).await.unwrap();
+        assert_eq!((h.reviews().len(), h.posts(1).len()), (sessions, 1));
+    }
+
+    #[tokio::test]
+    async fn the_first_checkers_hour_can_end_while_the_second_works() {
+        let h = Harness::new(&PLAN);
+        let chk_a = Model {
+            company: "a".to_owned(),
+            provider: "claude".to_owned(),
+            model: "chk-a".to_owned(),
+            effort: None,
+        };
+        let mut shift = h.shift();
+        h.round(&mut shift).await.unwrap();
+        h.world().slow.insert("chk-b".to_owned(), 700);
+        h.pr(1, &[("a.rs", b"fn a() {}\n")]);
+        // The first checker rests for two seconds, while the second works slowly.
+        shift.safety.rest_hour(
+            &chk_a,
+            Timestamp::now() - 1.hour() + 2.seconds(),
+            session::LIMIT,
+        );
+        h.start(&mut shift).await.unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while h.reviews().is_empty() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(h.reviews(), [("REV A".to_owned(), "chk-b".to_owned())]);
+        assert_eq!(shift.jobs.len(), 1);
+        tokio::time::sleep(Duration::from_millis(2_100)).await;
+        assert_eq!(shift.jobs.len(), 1);
+        h.pr(2, &[("b.rs", b"fn b() {}\n")]);
+        h.start(&mut shift).await.unwrap();
+        Harness::drain(&mut shift).await;
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(
+            h.reviews(),
+            [
+                ("REV A".to_owned(), "chk-b".to_owned()),
+                ("REV A".to_owned(), "chk-a".to_owned())
+            ]
+        );
+        assert_eq!(
+            (h.mark(1).0, h.mark(2).0),
+            ("SUCCESS".to_owned(), "SUCCESS".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lost_specialist_without_a_stand_in_is_tried_again_without_a_post() {
+        let h = Harness::new(&PLAN);
+        h.says("spec-b", "REV SEC", Says::Lost);
+        h.pr(1, &[("auth.rs", b"fn a() {}\n")]);
+        let mut shift = h.shift();
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(h.mark(1).0, "ERROR");
+        assert!(h.mark(1).1.ends_with(AGAIN));
+        assert!(h.posts(1).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_refusal_rests_only_the_model_it_names() {
+        let h = Harness::new(&Plan {
+            specialists: "[{company: b, provider: claude, model: spec-b}, {company: c, provider: claude, model: spec-c}]",
+            ..PLAN
+        });
+        h.says("spec-b", "REV SEC", Says::Refuse);
+        h.pr(1, &[("auth.rs", b"fn a() {}\n")]);
+        let mut shift = h.shift();
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(h.mark(1).0, "SUCCESS");
+        assert_eq!(shift.paused_until, None);
+        h.pr(2, &[("auth.rs", b"fn b() {}\n")]);
+        h.round(&mut shift).await.unwrap();
+        let used: Vec<_> = h
+            .reviews()
+            .into_iter()
+            .filter(|(_, model)| model == "spec-b")
+            .collect();
+        assert_eq!(used.len(), 1, "the refused model was asked again: {used:?}");
+    }
+
+    #[tokio::test]
+    async fn a_complete_review_with_an_unknown_refusal_does_not_pause_the_desk() {
+        let h = Harness::new(&Plan {
+            checkers: "[{company: a, provider: claude, model: m-a, effort: max}, {company: b, provider: claude, model: m-b, effort: max}]",
+            specialists: "[{company: b, provider: claude, model: m-b, effort: high}, {company: c, provider: claude, model: spec-c}, {company: a, provider: claude, model: m-a, effort: high}]",
+            ..PLAN
+        });
+        h.says("m-b", "REV SEC", Says::Refuse);
+        h.pr(1, &[("auth.rs", b"fn a() {}\n")]);
+        let mut shift = h.shift();
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(h.mark(1).0, "SUCCESS");
+        assert_eq!(shift.paused_until, None);
+        h.pr(2, &[("b.rs", b"fn b() {}\n")]);
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(h.mark(2).0, "SUCCESS");
+    }
+
+    #[tokio::test]
+    async fn no_checker_left_still_writes_the_page_and_closes_rooms() {
+        let h = Harness::new(&Plan {
+            checkers: "[{company: a, provider: claude, model: chk-a}]",
+            specialists: "[{company: b, provider: claude, model: spec-b}]",
+            ..PLAN
+        });
+        h.says("chk-a", "REV A", Says::Refuse);
+        h.pr(1, &[("a.rs", b"fn a() {}\n")]);
+        let mut shift = h.shift();
+        h.round(&mut shift).await.unwrap();
+        let reviews = h.reviews().len();
+        let written = h.overview()["updated_at"].clone();
+        let rooms = h.dir.join("desk/rooms");
+        assert!(std::fs::read_dir(&rooms).unwrap().next().is_some());
+
+        // The pull request is merged meanwhile, so its room is not needed.
+        h.edit(|state| state["prs"][0]["state"] = json!("MERGED"));
+        let reason = h.round(&mut shift).await.unwrap_err();
+        assert!(reason.contains("usage limit reached"), "{reason}");
+        assert_ne!(h.overview()["updated_at"], written, "the overview froze");
+        assert_eq!(
+            h.reviews().len(),
+            reviews,
+            "a review started without a pair"
+        );
+        assert_eq!(std::fs::read_dir(&rooms).unwrap().count(), 0);
+        assert!(
+            h.world()
+                .ran
+                .iter()
+                .any(|command| command.contains("archive")),
+            "{:?}",
+            h.world().ran
+        );
+    }
+
+    #[tokio::test]
+    async fn a_model_that_fails_its_test_gets_no_session() {
+        for (broken, used) in [("chk-a", "chk-b"), ("spec-b", "chk-b")] {
+            let h = Harness::new(&PLAN);
+            h.world().probe_fail.push(broken.to_owned());
+            h.pr(1, &[("auth.rs", b"fn a() {}\n")]);
+            let mut shift = h.shift();
+            h.round(&mut shift).await.unwrap();
+            let reviews = h.reviews();
+            assert!(
+                reviews.iter().all(|(_, model)| model != broken),
+                "{reviews:?}"
+            );
+            assert_eq!(reviews[0].1, used);
+            assert_eq!(h.mark(1).0, "SUCCESS");
+        }
+
+        // An unproven specialist never gets a session in place of the working one.
+        let h = Harness::new(&Plan {
+            checkers: "[{company: a, provider: claude, model: chk-a}]",
+            specialists: "[{company: b, provider: claude, model: spec-b}, {company: b, provider: claude, model: spec-c}]",
+            ..PLAN
+        });
+        h.world().probe_fail.push("spec-b".to_owned());
+        h.pr(1, &[("auth.rs", b"fn a() {}\n")]);
+        let mut shift = h.shift();
+        h.round(&mut shift).await.unwrap();
+        let reviews = h.reviews();
+        assert!(
+            reviews.iter().all(|(_, model)| model != "spec-b"),
+            "{reviews:?}"
+        );
+        assert!(
+            reviews.iter().any(|(_, model)| model == "spec-c"),
+            "{reviews:?}"
+        );
+        assert_eq!(h.mark(1).0, "SUCCESS");
+    }
+
+    #[tokio::test]
+    async fn a_room_that_times_out_is_found_and_created_once() {
+        let h = Harness::new(&PLAN);
+        h.world().create_times_out = true;
+        h.pr(1, &[("auth.rs", b"fn a() {}\n")]);
+        h.pr(2, &[("b.rs", b"fn b() {}\n")]);
+        let mut shift = h.shift();
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(
+            (h.mark(1).0, h.mark(2).0),
+            ("SUCCESS".to_owned(), "SUCCESS".to_owned())
+        );
+        let folders: Vec<String> = h.world().rooms.iter().map(|room| room.2.clone()).collect();
+        let unique: BTreeSet<_> = folders.iter().collect();
+        assert_eq!(folders.len(), unique.len(), "{folders:?}");
+    }
+
+    #[tokio::test]
+    async fn rooms_are_prepared_one_at_a_time() {
+        let h = Harness::new(&PLAN);
+        let gate = Arc::new(tokio::sync::Notify::new());
+        h.world().create_gate = Some(Arc::clone(&gate));
+        h.pr(1, &[("a.rs", b"fn a() {}\n")]);
+        h.pr(2, &[("b.rs", b"fn b() {}\n")]);
+        let mut shift = h.shift();
+        h.start(&mut shift).await.unwrap();
+        loop {
+            let started = {
+                let world = h.world();
+                world.create_max > 0
+            };
+            if started {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        // With the lock held, the second job cannot enter while the first waits.
+        // Without it, the second enters too and the count shows two at once.
+        let locked = shift.rooms.try_lock().is_err();
+        if !locked {
+            loop {
+                let both = {
+                    let world = h.world();
+                    world.create_active >= 2
+                };
+                if both {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        }
+        {
+            let mut world = h.world();
+            world.create_release = true;
+        }
+        gate.notify_waiters();
+        Harness::drain(&mut shift).await;
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(
+            (h.mark(1).0, h.mark(2).0),
+            ("SUCCESS".to_owned(), "SUCCESS".to_owned())
+        );
+        assert_eq!(h.world().create_max, 1);
+    }
+
+    #[tokio::test]
+    async fn a_running_review_is_not_started_twice() {
+        let h = Harness::new(&PLAN);
+        h.world().slow.insert("chk-a".to_owned(), 100);
+        h.pr(1, &[("a.rs", b"fn a() {}\n")]);
+        let mut shift = h.shift();
+        h.start(&mut shift).await.unwrap();
+        h.start(&mut shift).await.unwrap();
+        Harness::drain(&mut shift).await;
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(h.reviews().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn stop_daily_limit_drafts_and_old_rooms() {
+        let h = Harness::new(&Plan { per_day: 1, ..PLAN });
+        h.pr(1, &[("a.rs", b"fn a() {}\n")]);
+        let stop = h.dir.join("desk/STOP");
+        std::fs::write(&stop, "").unwrap();
+        let mut shift = h.shift();
+        assert_eq!(
+            h.round(&mut shift).await.unwrap_err(),
+            "the STOP file is there"
+        );
+        assert!(h.world().agents.is_empty());
+        std::fs::remove_file(&stop).unwrap();
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(h.mark(1).0, "SUCCESS");
+
+        h.pr(2, &[("b.rs", b"fn b() {}\n")]);
+        h.edit(|state| state["prs"][1]["draft"] = json!(true));
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(h.mark(2).0, "-");
+        h.edit(|state| state["prs"][1]["draft"] = json!(false));
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(
+            h.mark(2).1,
+            "Not reviewed: the daily limit is reached. Tried again in an hour."
+        );
+
+        h.edit(|state| state["prs"][0]["state"] = json!("MERGED"));
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(
+            std::fs::read_dir(h.dir.join("desk/rooms")).unwrap().count(),
+            0
+        );
+        assert!(
+            h.world()
+                .ran
+                .iter()
+                .any(|command| command.contains("archive"))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_yellow_result_posts_even_after_the_merge() {
+        let h = Harness::new(&PLAN);
+        h.world().slow.insert("chk-a".to_owned(), 100);
+        h.pr(1, &yellow_files());
+        let mut shift = h.shift();
+        h.start(&mut shift).await.unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while h.reviews().is_empty() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!h.reviews().is_empty());
+        h.edit(|state| state["prs"][0]["state"] = json!("MERGED"));
+        Harness::drain(&mut shift).await;
+        assert_eq!(h.posts(1).len(), 1);
+        assert!(
+            h.posts(1)[0].contains("<!-- kontor-pr-desk ") && h.posts(1)[0].ends_with(" look -->")
+        );
+        assert!(h.mark(1).1.starts_with(PERSON));
+    }
+
+    #[test]
+    #[ignore = "stand-in for the gh command in round tests"]
+    fn gh_stand_in() {
+        let (Ok(state), Ok(path), Ok(out)) = (
+            std::env::var("DESK_GH_STATE"),
+            std::env::var("DESK_GH_PATH"),
+            std::env::var("DESK_GH_OUT"),
+        ) else {
+            return;
+        };
+        let code = {
+            let state_dir = Path::new(&state);
+            let _guard = GhLock::take(state_dir);
+            let mut input = String::new();
+            std::io::stdin().read_to_string(&mut input).unwrap();
+            let body: Value = serde_json::from_str(&input).expect("gh body is JSON");
+            let state_file = state_dir.join("state.json");
+            let mut current: Value =
+                serde_json::from_str(&std::fs::read_to_string(&state_file).unwrap()).unwrap();
+            match gh_answer(&path, &body, &mut current) {
+                Ok(answer) => {
+                    std::fs::write(&state_file, current.to_string()).unwrap();
+                    std::fs::write(&out, answer.to_string()).unwrap();
+                    0
+                }
+                Err(reason) => {
+                    eprintln!("gh: {reason}");
+                    1
+                }
+            }
+        };
+        std::process::exit(code);
+    }
+
+    struct GhLock(PathBuf);
+
+    impl GhLock {
+        fn take(dir: &Path) -> Self {
+            let lock = dir.join("lock");
+            for _ in 0..2_000 {
+                match OpenOptions::new().write(true).create_new(true).open(&lock) {
+                    Ok(_) => return Self(lock),
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(error) => panic!("gh stand-in lock: {error}"),
+                }
+            }
+            panic!("gh stand-in lock timed out");
+        }
+    }
+
+    impl Drop for GhLock {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn gh_node(pr: &Value) -> Value {
+        let status = pr.get("status").filter(|status| !status.is_null());
+        json!({
+            "number": pr["number"], "title": pr["title"], "body": "B", "state": pr["state"],
+            "isDraft": pr.get("draft").and_then(Value::as_bool).unwrap_or(false),
+            "baseRefOid": pr["base"], "headRefOid": pr["head"],
+            "author": {"__typename": "User"},
+            "repository": {"nameWithOwner": pr["repo"]},
+            "commits": {"nodes": [{"commit": {
+                "committedDate": pr["committed"],
+                "status": status.map(|status| json!({"context": status})),
+            }}]},
+            "comments": {"nodes": pr.get("comments").cloned().unwrap_or_else(|| json!([]))},
+            "reviews": {"nodes": pr.get("reviews").cloned().unwrap_or_else(|| json!([]))},
+        })
+    }
+
+    fn gh_answer(path: &str, body: &Value, state: &mut Value) -> Result<Value, String> {
+        if path == "graphql" {
+            let query = body["query"].as_str().unwrap_or_default();
+            if query.contains("search(") {
+                let nodes: Vec<Value> = state["prs"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|pr| pr["state"] == "OPEN" && !pr["draft"].as_bool().unwrap_or(false))
+                    .map(gh_node)
+                    .collect();
+                let mut data = json!({"search": {
+                    "issueCount": nodes.len(),
+                    "pageInfo": {"endCursor": null},
+                    "nodes": nodes,
+                }});
+                let find = body["variables"]["find"].as_str().unwrap_or_default();
+                for (number, repo) in find
+                    .split_whitespace()
+                    .filter_map(|word| word.strip_prefix("repo:"))
+                    .enumerate()
+                {
+                    data[format!("r{number}")] = json!({"nameWithOwner": repo});
+                }
+                return Ok(json!({"data": data}));
+            }
+            let number = query
+                .split("pullRequest(number:")
+                .nth(1)
+                .and_then(|rest| rest.split(')').next())
+                .and_then(|number| number.parse::<u64>().ok());
+            let repo = format!(
+                "{}/{}",
+                body["variables"]["owner"].as_str().unwrap_or_default(),
+                body["variables"]["name"].as_str().unwrap_or_default()
+            );
+            let found = state["prs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|pr| pr["repo"] == repo.as_str() && pr["number"].as_u64() == number)
+                .map(gh_node);
+            return Ok(json!({"data": {"repository": {"pullRequest": found}}}));
+        }
+        if path.contains("/statuses/") {
+            let text = body["description"].as_str().unwrap_or_default().to_owned();
+            let blocked = state
+                .get("fail_status")
+                .and_then(Value::as_array)
+                .is_some_and(|prefixes| {
+                    prefixes
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .any(|prefix| text.starts_with(prefix))
+                });
+            if blocked {
+                return Err("Not Found (HTTP 404)".to_owned());
+            }
+            let head = path.rsplit('/').next().unwrap_or_default();
+            let now = Timestamp::now().to_string();
+            let state_word = body["state"].as_str().unwrap_or_default().to_uppercase();
+            for pr in state["prs"].as_array_mut().unwrap() {
+                if pr["head"] == head {
+                    pr["status"] =
+                        json!({"state": state_word, "description": text, "createdAt": now});
+                }
+            }
+            return Ok(json!({}));
+        }
+        if path.ends_with("/reviews") {
+            let text = body["body"].as_str().unwrap_or_default();
+            if text.chars().count() > 65_536 {
+                return Err("Validation Failed: body is too long (HTTP 422)".to_owned());
+            }
+            let parts: Vec<&str> = path.split('/').collect();
+            let repo = format!("{}/{}", parts[1], parts[2]);
+            let number = parts[4].parse::<u64>().map_err(|error| error.to_string())?;
+            for pr in state["prs"].as_array_mut().unwrap() {
+                if pr["repo"] == repo.as_str() && pr["number"].as_u64() == Some(number) {
+                    pr["reviews"].as_array_mut().unwrap().push(json!({
+                        "body": text,
+                        "createdAt": Timestamp::now().to_string(),
+                        "authorAssociation": "MEMBER",
+                        "viewerDidAuthor": true,
+                        "author": {"login": "desk"},
+                    }));
+                }
+            }
+            return Ok(json!({}));
+        }
+        Err("unexpected path (HTTP 404)".to_owned())
     }
 }

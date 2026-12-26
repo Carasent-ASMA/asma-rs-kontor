@@ -331,6 +331,11 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- The pull request review desk shows "A person must look" as pending when a file
+  nobody can read, a specialist left out or an open question about a leak or
+  lost data remains. It tests each model's limits alone with its own hour of
+  rest, looks up a slow review room instead of creating a second one, and lets a
+  session go on after a cut connection (ASMA-9741).
 - The fleet program reads each settings text once per command instead of up to
   50 times (ASMA-9802).
 - Kontor's worker continuation accepts ZeroSub 1.46.0 and every later 1.x

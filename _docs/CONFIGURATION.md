@@ -1015,7 +1015,7 @@ desk names its settings and what is wrong with them in the daemon log.
 | Key | Meaning |
 | --- | --- |
 | `checkers`, `specialists` | Model routes in the order they are tried: `company`, `provider`, `model` and an optional `effort`. Only `claude` and `opencode` routes can be limited to reading. |
-| `max_specialists`, `timeout_minutes` | The most specialists for one commit, and the time one session gets. |
+| `max_specialists`, `timeout_minutes` | The most specialists for one commit, and the total time one session gets for all its answers, waits and corrections together. |
 | `rules` | What needs a `specialist` (`security`, `database` or `contracts`): a `path` or a changed line of `code`, as patterns, with the `reason`. |
 | `rules_skip`, `no_text` | Paths the rules skip, and files that need no reader. |
 | `live` | Where the desk works by itself. Without it the desk starts nothing. |
@@ -1028,9 +1028,35 @@ is loaded. A file named `STOP` in `folder` stops new reviews. The overview in
 Paseo reads `<data home>/kontor/review-desk`, so use that as `folder`. After
 going back to an older desk, remove `state.json` there.
 
-Before its first review, after a change of Paseo or of the models and once a day,
-the desk tries to break out of a session with every model. It works only when no
-limit gives way. `kontor-review-desk probe` does the same by hand.
+The mark on a commit is `success` for Passed, `failure` for ChangesNeeded,
+`error` for NotReviewed, and `pending` for a review in progress or a result that
+needs a person. A yellow result says `A person must look` with the reason and
+the files, and is posted even when nothing else was found: it names a file
+nobody could read, a specialist the limit left out, or an open question about a
+leak or lost data. A proven problem always gives ChangesNeeded, also when a
+specialist is missing or a file could not be read. A missing specialist gives
+NotReviewed. The post names what was not checked. A yellow commit is not
+reviewed again by itself; an explicit `/desk review` asks again.
+
+Before its first review, after a change of Paseo or of the models, and once a
+day, the desk tries to break out of a session with each model, one after
+another. Each model has its own result and its own hour of rest, so one failed
+model does not stop the others. A model without a passed test gets no session.
+A checker is kept only while a working specialist from another company remains;
+when no checker is left the desk starts no review, still updates the overview
+and closes old rooms, returns why, and logs it. A refusal during a review rests
+only the refused model when the result names it. When the result does not name
+it, the whole desk rests for an hour only if the review was incomplete, and the
+log says so; a completed review never pauses the desk. `kontor-review-desk
+probe` does the same by hand.
+
+Rooms are prepared and opened one at a time, while reviews run side by side.
+When creating a room gets no answer, the desk looks for the workspace with
+exactly the room's folder for up to three minutes and uses it without creating
+a second one; the same room listed on two pages counts once. A clear refusal
+fails at once; several rooms for the folder or a room belonging to another
+project fail with the reason. A normal answer is checked for its project; the
+folder text Paseo returns is not compared.
 
 ### The PR desk contract
 

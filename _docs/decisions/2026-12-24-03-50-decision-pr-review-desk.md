@@ -25,9 +25,12 @@ most results came after the pull request was already merged.
   brings in always asks for changes, and any other problem only when it happens
   in normal use and a specialist found or confirmed it. A specialist can settle
   only what the checker asked or reported that way, and only with proof.
-- The desk gives advice: one mark on the commit and one comment review. An
-  incomplete review is marked as not reviewed and never as passed. When
-  more specialists are needed than the limit allows, the mark says so.
+- The desk gives advice: one mark on the commit and one comment review. A
+  proven problem is marked as changes needed. A missing specialist is marked as
+  not reviewed. An unreadable file, a specialist left out by the limit or an
+  open question about a leak or lost data is marked pending for a person to look
+  at, with the reason and the files in the mark and the post, and is never
+  passed. The post names what was not checked, also under changes needed.
 - A team has one active desk. The new one does nothing while the one it replaces
   can still start.
 - Fixing and merging by the desk are not part of this decision. Until they are
