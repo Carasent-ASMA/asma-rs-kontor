@@ -151,6 +151,35 @@ Scripts in [`operations/`](operations) serve a running Kontor installation and i
 | [`operations/scripts/install-launchd-agents.sh`](operations/scripts/install-launchd-agents.sh) | Installs or removes the daily snapshot and log-rotation host agents | [Deploy, readback, rollback and host repair](operations/DEPLOY-READBACK-ROLLBACK.md) |
 | [`operations/scripts/kontor-log-rotate.sh`](operations/scripts/kontor-log-rotate.sh) | Rotates the daemon log in place without restarting it | [Deploy, readback, rollback and host repair](operations/DEPLOY-READBACK-ROLLBACK.md) |
 
+## Helper programs
+
+`kontor NAME ...` starts an extra program named `kontor-NAME` found on `PATH`
+when `kontor` has no command or group called `NAME`. The program receives the
+arguments after `NAME` unchanged, without a shell, inherits standard input,
+output, error and the environment, and returns its exit status (a signal ending
+returns `128 + signal`). A real `kontor` command always wins.
+
+For example, put this executable `kontor-hello` on `PATH`:
+
+```sh
+#!/bin/sh
+printf 'hello %s\n' "$*"
+```
+
+Then `kontor hello world` runs `kontor-hello world` and prints `hello world`.
+No configuration key is needed. Helper names match `^[a-z][a-z0-9-]*$`;
+anything with `/`, `..`, uppercase letters, spaces or control characters is
+never a helper. Only `PATH` is searched: empty entries and the current folder
+are skipped. A non-executable `kontor-NAME` anywhere on `PATH` blocks the
+helper, even if an executable copy exists elsewhere, and the diagnostic names
+that file. Two different executables with the same name on `PATH` also print
+one diagnostic line on standard error and exit 2 without running the helper.
+Global options before `NAME` are consumed by
+`kontor` as usual and are not passed to the helper. `kontor help --all` lists
+executable `kontor-NAME` programs found on `PATH`, and Tab completion offers
+their names in zsh and fish. Without a helper, the unknown-command answer is
+unchanged.
+
 ## Architecture
 
 Kontor connects the plan, the work and the evidence. Each system remains responsible for the facts it can verify.

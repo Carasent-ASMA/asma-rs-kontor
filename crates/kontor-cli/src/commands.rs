@@ -31,9 +31,11 @@ pub(crate) const EXPLICIT_GROUPS: &[&str] = &[
     "git",
     "jira",
     "plan",
+    "prompt",
     "session",
     "sync",
     "worktree",
+    "workspace",
     "acp",
     "acpupr",
 ];
@@ -95,7 +97,42 @@ pub(crate) fn build() -> Command {
 pub(crate) fn all_help() -> String {
     let mut command = build_tree(false);
     command.build();
-    command.render_long_help().to_string()
+    let mut text = command.render_long_help().to_string();
+    let helpers: Vec<String> = crate::helper::names_on_path()
+        .into_iter()
+        .filter(|name| name != "help" && !command_has_name(&command, name))
+        .collect();
+    if !helpers.is_empty() {
+        text.push_str("\nHelper programs found on PATH:\n");
+        for name in helpers {
+            text.push_str(&format!("  {name}  (kontor-{name})\n"));
+        }
+    }
+    text
+}
+
+/// Whether the built command tree already has a command or group called `name`.
+pub(crate) fn has_command(name: &str) -> bool {
+    command_has_name(&build(), name)
+}
+
+fn command_has_name(command: &clap::Command, name: &str) -> bool {
+    command
+        .get_subcommands()
+        .any(|subcommand| subcommand.get_name() == name)
+}
+
+/// The completion command tree: the real tree plus the helper names found on
+/// `PATH`. A real command keeps its own candidate.
+pub(crate) fn completion_build() -> Command {
+    let root = build();
+    let helpers: Vec<String> = crate::helper::names_on_path()
+        .into_iter()
+        .filter(|name| name != "help" && !command_has_name(&root, name))
+        .collect();
+    helpers
+        .into_iter()
+        .fold(root, |root, name| root.subcommand(Command::new(leak(name))))
 }
 
 /// Render the help that `kontor help [TOPIC...]` asks for, as clap would
@@ -182,9 +219,11 @@ fn explicit_command(name: &str) -> Command {
         "git" => git_group(),
         "jira" => jira_group(),
         "plan" => crate::fleet::plan_group(),
+        "prompt" => prompt_command(),
         "session" => session_group(),
         "sync" => sync_command(),
         "worktree" => worktree_group(),
+        "workspace" => workspace_group(),
         "acp" => acp_command(false),
         "acpupr" => acp_command(true),
         other => panic!("explicit command group {other} is not declared"),
@@ -512,6 +551,108 @@ fn jira_group() -> Command {
                         .help("Jira issue key or bare numeric id"),
                 ),
         )
+}
+
+/// The `workspace` group: VS Code workspace shortcuts driven by selected config.
+fn workspace_group() -> Command {
+    Command::new("workspace")
+        .about("List, open and check VS Code workspaces for the selected project.")
+        .subcommand_required(true)
+        .arg_required_else_help(true)
+        .subcommand(
+            Command::new("list")
+                .about("List .code-workspace names in the configured workspace folder.")
+                .arg(jira_config_dir_arg())
+                .arg(jira_project_root_arg()),
+        )
+        .subcommand(
+            Command::new("open")
+                .about("Open one workspace in VS Code with the code command.")
+                .arg(
+                    Arg::new("name")
+                        .value_name("NAME")
+                        .required(true)
+                        .action(ArgAction::Set)
+                        .allow_hyphen_values(true)
+                        .add(ArgValueCompleter::new(|current: &std::ffi::OsStr| {
+                            crate::workspace::open_candidates(current)
+                        }))
+                        .help("Workspace name, with or without .code-workspace"),
+                )
+                .arg(jira_config_dir_arg())
+                .arg(jira_project_root_arg()),
+        )
+        .subcommand(
+            Command::new("doctor")
+                .about("Check .code-workspace files and optionally remove duplicate folders.")
+                .arg(
+                    Arg::new("fix")
+                        .long("fix")
+                        .action(ArgAction::SetTrue)
+                        .help("Remove duplicate folder entries byte-preservingly"),
+                )
+                .arg(jira_config_dir_arg())
+                .arg(jira_project_root_arg()),
+        )
+}
+
+/// The `prompt` command: generate a Jira work-start prompt with no daemon.
+fn prompt_command() -> Command {
+    Command::new("prompt")
+        .about("Generate a work-start prompt from a Jira issue.")
+        .arg(
+            Arg::new("from")
+                .long("from")
+                .value_name("KEY_OR_SEARCH")
+                .required(true)
+                .action(ArgAction::Set)
+                .allow_hyphen_values(true)
+                .add(ArgValueCompleter::new(|current: &std::ffi::OsStr| {
+                    crate::jira::issue_candidates(current)
+                }))
+                .help("Jira issue key or search query"),
+        )
+        .arg(
+            Arg::new("append")
+                .long("append")
+                .value_name("TEXT")
+                .action(ArgAction::Append)
+                .allow_hyphen_values(true)
+                .help("Append custom steering text to the rendered prompt input (repeatable)"),
+        )
+        .arg(
+            Arg::new("print_prompt")
+                .long("print-prompt")
+                .alias("print-input")
+                .action(ArgAction::SetTrue)
+                .help("Print the rendered model input to stderr before generating"),
+        )
+        .arg(
+            Arg::new("write_field")
+                .long("write-field")
+                .alias("write-ai-interpretation")
+                .action(ArgAction::SetTrue)
+                .help("Write the generated prompt into the configured Jira field"),
+        )
+        .arg(
+            Arg::new("force")
+                .long("force")
+                .action(ArgAction::SetTrue)
+                .help("Replace existing field content without a matching top heading"),
+        )
+        .arg(
+            Arg::new("copy")
+                .long("copy")
+                .action(ArgAction::SetTrue)
+                .help("Copy the generated prompt to the system clipboard"),
+        )
+        .arg(
+            Arg::new("stdout")
+                .long("stdout")
+                .action(ArgAction::SetTrue)
+                .help("Print the generated prompt to stdout even when --copy is used"),
+        )
+        .arg(jira_config_dir_arg())
 }
 
 /// The `confluence` group: publish, pull, sync and spaces with no daemon.

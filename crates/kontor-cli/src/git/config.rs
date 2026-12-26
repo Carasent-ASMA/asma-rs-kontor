@@ -203,7 +203,7 @@ fn base_settings(project: &serde_yaml_ng::Mapping) -> Result<Settings, String> {
     })
 }
 
-fn commit_message_settings(
+pub(crate) fn commit_message_settings(
     project: &serde_yaml_ng::Mapping,
 ) -> Result<CommitMessageSettings, String> {
     let Some(value) = project
@@ -313,7 +313,7 @@ fn branch_settings(project: &serde_yaml_ng::Mapping) -> Result<BranchSettings, S
     })
 }
 
-fn valid_relative_path(path: &str) -> bool {
+pub(crate) fn valid_relative_path(path: &str) -> bool {
     if path.is_empty()
         || path.starts_with('/')
         || path.contains('\\')

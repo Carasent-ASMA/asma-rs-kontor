@@ -767,6 +767,17 @@ for a program with the alias's name (for example
 suggestions. An older daemon ignores the setting, and an older `kontor` has no
 `shell-init`.
 
+Local commands, local operations and `kontor-NAME` helpers also load an
+optional project login environment file when the selected project sets
+`project.cli.env_file`, for example `project.cli.env_file: tools/cli/.env`.
+The relative path resolves against the project root found by walking up from
+the selected config folder to the folder holding `project.repository_catalog`;
+variables already exported in the process environment always win, and the file
+is skipped by `help`, completion, `shell-init` and `project-init`. A missing or
+invalid configured file stops the command with one value-free line and exit 2;
+see [Configuration](CONFIGURATION.md#the-selected-config-folder-yaml-only) for
+the path and file rules.
+
 `kontor --help` lists only the commands people type; `kontor help` prints the
 same list, `kontor help <command>` prints that command's help (including hidden
 commands), and `kontor help --all` lists every command. A hidden command still

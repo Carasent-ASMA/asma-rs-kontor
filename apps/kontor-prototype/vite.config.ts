@@ -48,6 +48,7 @@ export default defineConfig({
       { find: /^react-native$/, replacement: host("react-native.ts") },
       { find: /^captured:sessions$/, replacement: capturedFile("captured-session-data.json") },
       { find: /^captured:catalog$/, replacement: capturedFile("captured-model-catalog.json") },
+      { find: /^captured:fleet$/, replacement: process.env.KONTOR_PROTOTYPE_FLEET ? path.resolve(process.env.KONTOR_PROTOTYPE_FLEET) : path.join(here, "src/fixtures/captured-empty.json") },
       { find: /^captured:features$/, replacement: capturedFile("captured-codex-features.json") },
     ],
     dedupe: ["react", "react-dom", "react-native-web", "@tanstack/react-query", "zod"],

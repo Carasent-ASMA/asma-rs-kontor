@@ -698,7 +698,12 @@ For a private local fleet, edit the selected config folder and run
 that change and each changed project setting in `orchestration/orchestration.yml`
 by key with its old and new value, asks the operator, activates the bundle and
 restores the previous one on failure. A comment or layout only edit is shown as
-such and still applied. The service restarts only when a changed project
+such and still applied. It also shows changes in `orchestration/review-desk.yml`
+and each changed key in `packs/advisors.yml` without its role text, copies both
+files to the service folder, and refuses to remove either file from that folder;
+switch the desk off with `live` or the `STOP` file. The desk reads both files
+within a minute, starts no review when it cannot use them, and writes the
+reason to the daemon log. The service restarts only when a changed project
 setting is not read only by command-line programs, or when accounts changed. The
 operator's yes covers only the shown files; a change to the roster, team pack,
 operational domain or realm policy is refused with the file named. An

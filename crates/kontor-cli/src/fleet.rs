@@ -117,6 +117,16 @@ struct CommandSpec {
     options: &'static [OptionSpec],
 }
 
+/// Whether a fleet action may run from an exact selected saved history snapshot
+/// without discovering the project login file at startup.
+///
+/// A history snapshot outside the checkout has no `project.repository_catalog`
+/// ancestor for `project.cli.env_file`. This only suppresses login discovery;
+/// `kontor-fleet` still verifies the selection, snapshot and any authority.
+pub(crate) fn uses_saved_history_snapshot(action: &str) -> bool {
+    matches!(action, "recover" | "show" | "result")
+}
+
 /// The one command and option table for the `fleet` group.
 const COMMANDS: &[CommandSpec] = &[
     CommandSpec {

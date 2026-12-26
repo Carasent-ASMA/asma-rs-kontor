@@ -2,7 +2,7 @@
 //! optionally publish the branch to its own remote branch.
 
 mod attestation;
-mod auto;
+pub(crate) mod auto;
 mod checks;
 mod flow;
 mod merged;

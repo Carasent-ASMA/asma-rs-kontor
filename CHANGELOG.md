@@ -9,6 +9,22 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Upgrade notes
 
+- The `project.cli` block accepts an optional `env_file`, for example
+  `project.cli.env_file: tools/cli/.env`, naming one relative path with normal
+  components only under the project root found by walking up from the selected
+  config folder to the folder holding `project.repository_catalog`. Local
+  `kontor` command groups, local operations and `kontor-NAME` helper dispatch
+  load its `KEY=VALUE` login variables before the multi-threaded runtime
+  starts; blank lines and `#` comments are skipped, optional leading `export `
+  is accepted, value whitespace is trimmed and one matching pair of surrounding
+  single or double quotes is stripped. Existing process environment variables
+  always win and no value is ever printed. Malformed lines, invalid keys,
+  duplicate keys, an escaping path, and a missing, non-regular, unreadable,
+  non-UTF-8 or oversized (over 1 MiB) file print one value-free line naming
+  `project.cli.env_file` and exit 2 without running the command. `help`,
+  completion, `shell-init`, `project-init` and commands needing no selected
+  config folder skip it; a project without the setting behaves as before. An
+  older daemon ignores the setting and an older `kontor` does not read it.
 - The `project.cli` block accepts an optional `alias` for `kontor shell-init`.
   The alias must match `^[a-z][a-z0-9-]{0,31}$` and must not be `kontor`, and it
   exists only in interactive shells; scripts and non-interactive shells leave
@@ -17,6 +33,13 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   word is left unchanged with a warning. An older daemon ignores the setting,
   and an older `kontor` has no `shell-init`; without the setting or a selected
   folder, completion is still emitted without an alias.
+- Agreed work goes to a Kontor team by default in the lead prompts, the
+  workflow guide and the seat cards; the lead works personally only for the
+  named exceptions and sends corrections with `fleet dispatch` and a new goal
+  ID. Lead dispatch and guidance-result receipts carry the correction hint.
+  Existing sessions keep their prompt until a supported successor; rerun
+  `install.mjs`, `project-governed` and the bundle publish path for the new
+  default (ASMA-9804).
 - **Install and upgrade the Paseo plugin with `apps/paseo-plugin/scripts/install.mjs
   --config-dir "$CONFIG" --paseo-project <id>`.** It plans and validates first,
   installs through `paseo plugin install`, then seeds, activates and binds the
@@ -31,7 +54,9 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Every LSA role card (desk chat, ad hoc, ticket, epic and the governed LSA)
   now treats the operator's own explicit request in that session as sufficient
   task authority to implement, merge, release and install it, with no
-  delivery-seat handoff or PR review desk. The TPM cards, the project chat and
+  delivery-seat handoff or PR review desk (ASMA-9804 later makes a Kontor team
+  the default and keeps personal delivery for its named exceptions). The TPM
+  cards, the project chat and
   the governed TPM prompt are byte-identical. A session pinned to the ASMA-9561
   default is recognised only with the exact template that default issued for
   its kind, and takeover reissues it as the current default. Existing sessions
@@ -69,6 +94,17 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `kontor NAME ...` starts the program `kontor-NAME` found on `PATH` when
+  `kontor` has no command or group called `NAME`, with the arguments after
+  `NAME` unchanged, no shell, and standard input, output, error, environment
+  and exit status passed through (a signal ending returns 128 plus the signal).
+  A real `kontor` command always wins. Helper names match
+  `^[a-z][a-z0-9-]*$`; empty `PATH` entries and the current folder are never
+  searched, and a non-executable or ambiguous helper prints one line on
+  standard error and exits 2 without running. For example, an executable
+  `kontor-hello` on `PATH` makes `kontor hello world` run `kontor-hello world`.
+  `kontor help --all` lists executable helper names found on `PATH`, and Tab
+  completion offers them in zsh and fish. No configuration key is needed.
 - `kontor git`, `kontor jira`, `kontor fleet`, `kontor plan`, `kontor worktree`,
   `kontor sync`, `kontor acp`, `kontor acpupr`, completion and `kontor shell-init`
   now select the private project folder registered on this computer when neither
@@ -86,6 +122,41 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The Kontor Paseo plugin's **More → Settings → Hide chat tabs** device setting
   hides Paseo's workspace tab row while a chat is open and the Kontor sidebar
   view is shown; the row stays for a file or terminal (ASMA-9792).
+- **More → Fleet** shows each team and role with ordered model steps, free
+  fallbacks and each vendor's room, and lets a person edit steps or replace one
+  model in every role without hand-editing YAML. Wide screens show full model
+  names and aligned steps; phones show compact chips. Review groups roles that
+  get the same change once with all their names before **Apply**, which uses
+  an exact approval digest, enrollment and selection locks. A check writes
+  nothing. The YAML rewrite touches only changed chains, bindings and name
+  comments, preserves comments, alternatives, effort-less models and shared
+  anchors, refuses any strict-parse mismatch, keeps a hand edit saved during
+  a replacement, and restores the previous fleet on failure or `SIGTERM`.
+  Replacement keeps a model already present once at its first place, leaves
+  no empty step and changes shared chains once (ASMA-9809).
+- `kontor workspace list|open|doctor` and `kontor prompt` replace the present
+  project commands, with values read from the selected config folder:
+  `project.workspaces` (default `workspaces`) and optional `project.work_prompt`
+  keys `service`, `prompt_file`, `user_env`, `token_env` (falling back to
+  `project.commit_message`), `field`, `field_title` (default `Start text`),
+  `design_note` and `leave_out`, each documented with its omission behavior.
+  Workspace name completion is case-insensitive (including non-ASCII names),
+  symlink/name refusals protect `workspace open`, and a symlinked workspaces
+  folder is refused consistently by `list`, `open`, `doctor` and `--fix` with
+  exit 2. `workspace doctor [--fix]` accepts JSONC comments/trailing commas and
+  big-integer numbers, blocks overly deep nesting, counts and reports a
+  duplicate fix only after a successful write, and removes only duplicate
+  folder entries byte-preservingly through a temporary file. `prompt` renders
+  the same comments, linked designs, attachment insights and sanitized issue
+  sections, now as compact JSON with single-pass placeholders, bounded
+  same-origin OCR, a `--write-field` guard that recognises the configured
+  heading marker (or `--force` replaces anything else), and read-back
+  verification that always reports an unclear write answer as unverified even
+  when the read-back matches. Tokens, joined login forms and encoded credential
+  forms are redacted from output, errors, completion help, redirects and child
+  environments, while user names and e-mail addresses stay readable.
+  `project.cli.operations` may name `workspace` and `prompt` to hand the
+  commands to kontor; an older `kontor` has neither.
 - `kontor git commit --auto [--auto-provider ai|heuristic]`, `kontor acp` and
   `kontor acpupr` can write the commit message through
   `project.commit_message` (`service`, `prompt_file`, `user_env`, `token_env`)
@@ -412,6 +483,11 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- The pull request review desk takes its reviewer and advisors from the active
+  fleet and `packs/advisors.yml`; `orchestration/review-desk.yml` names roles,
+  companies and limits, falls through chains automatically, retries at once
+  while a working pair remains, and `kontor fleet apply` shows and copies the
+  desk settings and role file (ASMA-9822).
 - The pull request review desk shows "A person must look" as pending when a file
   nobody can read, a specialist left out or an open question about a leak or
   lost data remains. It tests each model's limits alone with its own hour of

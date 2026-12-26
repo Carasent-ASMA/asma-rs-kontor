@@ -106,10 +106,12 @@ For Windows config selection and the WSL2 vs native plugin boundary, see
     tpm-supervision.yml        autonomous TPM cadence profile
     pr-desk.yml                PR desk policy: start budget, active-PR policy, silence windows, round limits
     pr-desk-fleet.yml          neutral PR desk route overlay
+    review-desk.yml            optional review desk settings: roles, companies, limits
     fix-consent.yml            neutral author correction preference
     merge-permissions.yml      empty merge-grant registry
     tooling.yml                project tooling namespaces
   packs/team.yml               selected pack manifest
+  packs/advisors.yml           optional review desk role texts, skills and harms
   packs/profiles.yml           neutral profile/team candidates
   packs/operational-domain.yml topology, roles and delivery correspondence
   packs/committee-presets.yml  neutral committee candidates
@@ -245,7 +247,9 @@ the project overlay.
   in the `project:` block.
 - Set the `project.pr_desk` command, settings reference and history root.
   Review the start budget, active-PR policy, silence windows and round limits
-  in `orchestration/pr-desk.yml`.
+  in `orchestration/pr-desk.yml`. Review the review desk's roles, companies
+  and limits in `orchestration/review-desk.yml` and its role texts and skills
+  in `packs/advisors.yml`; the fleet binds those roles to chains.
 - Replace example markers in `quota-signals.yml` with actual vendor wording.
 - For an optional GitHub App, set the IDs, repository and external PEM path
   in `forge/github-app.yml`. Match `project.project_id` and add the

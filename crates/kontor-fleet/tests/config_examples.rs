@@ -81,6 +81,31 @@ fn is_safe_relative_path(path: &str) -> bool {
             .any(|component| matches!(component, std::path::Component::ParentDir))
 }
 
+fn validate_cli_env_file(path: &str) -> Result<(), &'static str> {
+    if path.is_empty() {
+        return Err("must not be empty");
+    }
+    if path.chars().any(char::is_control) {
+        return Err("must not contain control characters");
+    }
+    if path.starts_with('/') {
+        return Err("must be relative, not absolute");
+    }
+    if path.contains('\\') {
+        return Err("must not contain a backslash");
+    }
+    if path.split('/').any(|part| matches!(part, "" | "." | "..")) {
+        return Err("must contain only normal path components");
+    }
+    if !Path::new(path)
+        .components()
+        .all(|component| matches!(component, std::path::Component::Normal(_)))
+    {
+        return Err("must contain only normal path components");
+    }
+    Ok(())
+}
+
 fn resource_roots<'a>(project: &'a Value, path: &str) -> &'a Mapping {
     required_map(project, "resource_roots", path)
 }
@@ -450,6 +475,15 @@ fn validate_project(value: &Value, path: &str) -> Mapping {
         )
         .is_empty()
     );
+    if let Some(cli) = value.get("cli").and_then(Value::as_mapping)
+        && let Some(env_file) = cli.get("env_file")
+    {
+        let env_file = env_file
+            .as_str()
+            .unwrap_or_else(|| panic!("{path}.cli.env_file must be a relative path string"));
+        validate_cli_env_file(env_file)
+            .unwrap_or_else(|reason| panic!("{path}.cli.env_file {reason}"));
+    }
 
     for key in ["role", "policy"] {
         assert!(
@@ -582,6 +616,38 @@ fn the_neutral_orchestration_matches_the_project_schema() {
 }
 
 #[test]
+fn examples_accept_a_safe_cli_env_file_and_refuse_bad_paths() {
+    let mut document = read("config/examples/orchestration/orchestration.yml");
+    let cli = document["project"]["cli"]
+        .as_mapping_mut()
+        .expect("project.cli is a mapping");
+    cli.insert(
+        Value::String("env_file".to_owned()),
+        Value::String("tools/cli/.env".to_owned()),
+    );
+    validate_project(&document["project"], "project");
+
+    for accepted in ["tools/cli/.env", "a", "tools/a-b_c.env"] {
+        assert!(validate_cli_env_file(accepted).is_ok(), "{accepted:?}");
+    }
+    for refused in [
+        "",
+        "/etc/login.env",
+        "../login.env",
+        "tools/../login.env",
+        "tools/./login.env",
+        "tools\\login.env",
+        "tools/\tlogin.env",
+        "tools//login.env",
+        "tools/login.env/",
+        ".",
+        "..",
+    ] {
+        assert!(validate_cli_env_file(refused).is_err(), "{refused:?}");
+    }
+}
+
+#[test]
 fn publication_is_an_optional_explicit_project_policy_in_the_same_schema() {
     use kontor_core::id::{ExternalName, ProjectId};
     use kontor_core::publication::PublicationPolicy;
@@ -597,6 +663,8 @@ fn publication_is_an_optional_explicit_project_policy_in_the_same_schema() {
             "repository_catalog",
             "commit_message",
             "repository_scopes",
+            "workspaces",
+            "work_prompt",
         ]
     );
     assert_eq!(
@@ -606,6 +674,37 @@ fn publication_is_an_optional_explicit_project_policy_in_the_same_schema() {
         ),
         ["service", "prompt_file", "user_env", "token_env"]
     );
+    assert_eq!(
+        schema_keys(
+            &schema["project"]["nested"]["work_prompt"]["optional"],
+            "project.nested.work_prompt.optional"
+        ),
+        [
+            "service",
+            "prompt_file",
+            "user_env",
+            "token_env",
+            "field",
+            "field_title",
+            "design_note",
+            "leave_out",
+        ]
+    );
+    let work_prompt_rule = string(
+        &schema["project"]["nested"]["work_prompt"]["rule"],
+        "project.nested.work_prompt.rule",
+    );
+    assert!(work_prompt_rule.contains("project.commit_message"));
+    assert!(work_prompt_rule.contains("Start text"));
+    assert!(work_prompt_rule.contains("design_note"));
+    assert!(work_prompt_rule.contains("leave_out"));
+    assert!(work_prompt_rule.contains("--force"));
+    assert!(work_prompt_rule.contains("redirects"));
+    assert!(work_prompt_rule.contains("project.work_prompt.service is not configured"));
+    assert!(work_prompt_rule.contains("project.work_prompt.token_env is not configured"));
+    assert!(work_prompt_rule.contains("project.work_prompt.field is not configured"));
+    assert!(work_prompt_rule.contains("marker the command recognises"));
+    assert!(work_prompt_rule.contains("user names and e-mail addresses stay readable"));
     let commit_message_rule = string(
         &schema["project"]["nested"]["commit_message"]["rule"],
         "project.nested.commit_message.rule",
@@ -675,12 +774,16 @@ fn the_schema_file_and_both_examples_agree() {
             &project_schema["nested"]["cli"]["optional"],
             "project.nested.cli.optional"
         ),
-        ["operations", "alias"]
+        ["operations", "alias", "env_file"]
     );
     let cli_rule = string(
         &project_schema["nested"]["cli"]["rule"],
         "project.nested.cli.rule",
     );
+    assert!(cli_rule.contains("env_file"));
+    assert!(cli_rule.contains("1 MiB"));
+    assert!(cli_rule.contains("repository_catalog"));
+    assert!(cli_rule.contains("existing process variables always win"));
     assert!(cli_rule.contains("^[a-z][a-z0-9-]{0,31}$"));
     assert!(cli_rule.contains("git-checkout"));
     assert!(cli_rule.contains("git-branch"));
@@ -702,6 +805,8 @@ fn the_schema_file_and_both_examples_agree() {
     assert!(cli_rule.contains("verify-pointer"));
     assert!(cli_rule.contains("git sync-check"));
     assert!(cli_rule.contains("one setting"));
+    assert!(cli_rule.contains("workspace"));
+    assert!(cli_rule.contains("prompt"));
     assert!(cli_rule.contains("confluence"));
     assert!(cli_rule.contains("kontor"));
     assert!(cli_rule.contains("interactive shells"));
@@ -750,6 +855,7 @@ fn the_schema_file_and_both_examples_agree() {
             "project.tracker.spec",
             "project.pr_desk.settings",
             "project.commit_message.prompt_file",
+            "project.work_prompt.prompt_file",
         ]
     );
     assert_eq!(
@@ -766,7 +872,12 @@ fn the_schema_file_and_both_examples_agree() {
             &paths["workspace_root_relative_paths"]["keys"],
             "workspace-root paths"
         ),
-        ["project.repository_catalog", "project.repository_scopes"]
+        [
+            "project.repository_catalog",
+            "project.repository_scopes",
+            "project.workspaces",
+            "project.cli.env_file"
+        ]
     );
     assert_eq!(
         schema_keys(
@@ -900,11 +1011,13 @@ fn every_folder_reference_resolves_inside_the_example() {
         "orchestration/tpm-supervision.yml",
         "orchestration/pr-desk.yml",
         "orchestration/pr-desk-fleet.yml",
+        "orchestration/review-desk.yml",
         "orchestration/fix-consent.yml",
         "orchestration/merge-permissions.yml",
         "orchestration/tooling.yml",
         "paseo-supervision.yml",
         "packs/team.yml",
+        "packs/advisors.yml",
         "tracker/jira.yml",
         "tracker/ticket-fields.yml",
         "tracker/external-workflow.yml",
@@ -1475,6 +1588,7 @@ fn the_remaining_neutral_files_are_well_formed_yaml() {
         "config/examples/quota-signals.yml",
         "config/examples/tracker/jira.yml",
         "config/examples/packs/team.yml",
+        "config/examples/packs/advisors.yml",
         "config/examples/packs/profiles.yml",
         "config/examples/packs/operational-domain.yml",
         "config/examples/packs/committee-presets.yml",

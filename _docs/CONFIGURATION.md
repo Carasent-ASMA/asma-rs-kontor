@@ -74,6 +74,28 @@ Kontor YAML; a harness-owned file is a generated projection instead.
   `git-task-integrate` keep their own explicit selection rules, and a saved
   snapshot as settings folder lies outside every workspace and keeps its
   existing behavior.
+- Local `kontor` command groups, local operations and `kontor-NAME` helper
+  dispatch load the optional `project.cli.env_file` login environment file
+  before the multi-threaded runtime starts, so local commands inherit those
+  variables without exporting them. A generic setting is
+  `project.cli.env_file: tools/cli/.env`. The value is one relative path with
+  normal components only (no absolute path, `.`, `..`, backslash or control
+  characters), resolved against the project root found by walking up from the
+  selected config folder to the folder containing
+  `project.repository_catalog`; canonical containment in that root is
+  required. A missing, non-regular, unreadable, non-UTF-8, escaping or
+  oversized (at most 1 MiB) file is refused with one value-free line naming the
+  setting and path/line/key and exit 2 without running the command. Blank lines
+  and `#` comments are skipped; lines are `KEY=VALUE` with an optional leading
+  `export `, value whitespace trimmed, one matching pair of surrounding single
+  or double quotes stripped, and key shape `[A-Za-z_][A-Za-z0-9_]*`; malformed
+  lines, bad keys and duplicate keys are refused with line number and key only,
+  never a value. Existing process environment variables always win, so
+  explicit values are never overwritten. `kontor help`, `shell-init`,
+  `project-init` and `KONTOR_COMPLETE` completion never load the file even when
+  the setting is broken. Helper dispatch skips loading silently when no config
+  folder can be selected; a local command lets its own selection error stand.
+  A project without the setting behaves exactly as before.
 - Resolve a relative input once, against the working directory of the setup
   invocation, then persist the absolute selection for later commands and service
   launches. Record and show the resolved absolute path.
@@ -164,6 +186,7 @@ until clean empty-state startup, project isolation and admission are qualified.
   orchestration/review-desk.yml     optional review desk inside kontord; without it that desk does nothing
   tracker/*.yml                     tracker connection, field/workflow specs and credential references
   packs/*.yml                       team and profile overlay, committee presets and role prompts
+  packs/advisors.yml                optional review desk reviewer and advisor roles
   packs/session-prompts.yml         Paseo session prompts, launch switches and lead default; plugin-activated
   forge/github-app.example.yml      committed GitHub App placeholder
   attention.yml                     optional attention policy
@@ -184,10 +207,10 @@ its own base and validation:
 
 | Class | Keys | Base | Validation |
 | --- | --- | --- | --- |
-| Config-file reference | `fleet`, `core_team`, `project.team_pack`, `project.fleet`, `project.supervision`, `project.tracker.spec`, `project.pr_desk.settings`, `project.commit_message.prompt_file` | the selected config folder root | Relative only, contained in the folder, must exist. `..` escapes and absolute paths are refused. |
+| Config-file reference | `fleet`, `core_team`, `project.team_pack`, `project.fleet`, `project.supervision`, `project.tracker.spec`, `project.pr_desk.settings`, `project.commit_message.prompt_file`, `project.work_prompt.prompt_file` | the selected config folder root | Relative only, contained in the folder, must exist. `..` escapes and absolute paths are refused. |
 | Project resource path | `project.documentation_roots`, `project.gap_ledger`, `project.glossary`, `project.decision_authorities.decision_records_root` | a declared `project.resource_roots` entry | The first segment is a root key; the root maps to a repository in `project.forge.repositories`, and the rest resolves inside that checkout. Absolute paths and `..` segments are refused. Never resolved from, or checked for containment inside, the config folder. |
 | Desk history path | `project.pr_desk.history_root` | `host.paths.data_root` | Relative only and contained; absolute paths and `..` segments are refused. The learning log is `<resolved root>/learning.log`, resolved by `PR_DESK_DIR`, then `host.paths.pr_desk`, then `<data_root>/<history_root>`. |
-| Workspace root path | `project.repository_catalog`, `project.repository_scopes` | the workspace root | Relative only with normal segments; empty, `.`, `..`, backslash and control characters are refused. `repository_catalog` is required by commands that need it and refuses its absence by key name; `repository_scopes` is optional, and without it aliases and domains do not resolve. Never resolved from, or checked for containment inside, the config folder. |
+| Workspace root path | `project.repository_catalog`, `project.repository_scopes`, `project.workspaces`, `project.cli.env_file` | the workspace root | Relative only with normal segments; empty, `.`, `..`, backslash and control characters are refused. `repository_catalog` is required by commands that need it and refuses its absence by key name; `repository_scopes` is optional, and without it aliases and domains do not resolve; `workspaces` is optional and defaults to `workspaces`; `project.cli.env_file` is optional, resolves against the project root found by walking up from the selected config folder to the folder containing `project.repository_catalog`, stays canonically inside that root, and must exist as a regular UTF-8 file of at most 1 MiB. Never resolved from, or checked for containment inside, the config folder. |
 | Host path | `host.paths.*`, `host.binaries.*`, `host.project_cli.*` | this machine's filesystem | Absolute or `PATH`-resolved host state. Not a config reference. |
 | Convention | `project.worktree_layout`, `project.consultation_layout` | the project's placement patterns | Task pattern uses `<key-slug>`/`<module>`; consultation pattern uses `<key-slug>`/`<node>` under the same managed root. |
 | Credential reference | `credential`, `project.tracker.credential_alias` | the deployment's secret store | A non-secret reference such as `keychain:<service>/<account>`; never a value. |
@@ -676,7 +699,7 @@ and ASMA's concrete values are the test case in
 | `branch` | mapping | `types`, `pattern`, `commit_pattern`; the grammar, not a copy of one branch. Optional `display_order` is a permutation of `types`, the order a project CLI lists them in. kontord checks it at startup and in the bundle reader, then ignores it: `types` keeps its authored order and stays the grammar. kontord refuses any other key, and a daemon older than ASMA-9561 refuses `display_order` too. |
 | `forge` | mapping | `kind`, `organization`, `repositories`, `base_branch`. |
 | `runtime` | mapping | `matrix` of `{name, harness, provider}` launch combinations. |
-| `cli` | mapping | `command` and `verbs` for text and checks that must not hard-code one tool; `host.project_cli.<command>` binds the executable. Optional `operations` delegates `git-task-integrate` to `kontor`; it may also name `git-status` to hand `git status` to `kontor git status`, `git-checkout` to hand `git checkout` to `kontor git checkout`, `git-branch` to hand branch creation to `kontor git branch create` (or `kontor git checkout -b`), `git-commit` to hand a single-repository commit and optional push to `kontor git commit`, `acp` to hand AI auto-commit and commit-plus-push pull-request shortcuts to the project's program, which starts `kontor git commit` with the same meaning and also needs `git-commit` handed over to `kontor git commit`, `git-merge-pr` to hand an attested squash merge to `kontor git merge-pr`, `jira-search` to hand issue search to `kontor jira search`, `jira-transition` to hand an issue status change to `kontor jira transition`, `jira-create` to hand issue creation to `kontor jira create`, `jira-describe` to hand description replacement to `kontor jira describe`, `jira-assign` to hand assignee changes to `kontor jira assign`, `confluence` to hand Confluence publish, pull, sync and spaces to `kontor confluence`, `worktree` to hand child worktree creation, listing and removal to `kontor worktree`, `sync` to hand all six workspace maintenance commands (`sync`, `git init`, `git pull`, `git prune-branches`, `git verify-pointers`/`verify-pointer` and `git sync-check`) to `kontor` with this one setting, `fleet` to hand `show`, `resolve`, `dispatch`, `result`, `recover` and `authorize-recovery` to `kontor fleet`, or `plan` to hand `validate`, `sync`, `render` and `export` to `kontor plan`. Optional `alias` names one shell alias for `kontor`: it must match `^[a-z][a-z0-9-]{0,31}$` and must not be `kontor`; without it `kontor shell-init` emits no alias. The alias exists only in interactive shells; scripts and non-interactive shells leave any program of that name alone, and the alias runs `kontor` from `PATH`. A name already defined as a function, alias, shell builtin, global alias or reserved word is left unchanged with a warning. `shell-init` reads only `alias` and ignores other `cli` keys; an older daemon ignores the setting, and an older `kontor` has no `shell-init`. The Confluence commands read `services.confluence_base_url` and `services.confluence_space` from `orchestration/tooling.yml`; a non-empty `CONFLUENCE_BASE_URL` overrides the URL, and the login comes from `CONFLUENCE_API_EMAIL`/`CONFLUENCE_API_TOKEN`, else `JIRA_EMAIL`/`JIRA_API_TOKEN`. Pictures may sit anywhere in the Markdown file's Git checkout (`../assets/up.png` is allowed); outside the checkout they are refused, and without a checkout the Markdown folder is the limit. A title with `/` is pulled by its page number. `sync` exits 1 after a conflict once its remaining actions are done, with both texts kept in the local file. See [Shell completion and alias](SETUP-A-PROJECT.md#shell-completion-and-alias). |
+| `cli` | mapping | `command` and `verbs` for text and checks that must not hard-code one tool; `host.project_cli.<command>` binds the executable. Optional `operations` delegates `git-task-integrate` to `kontor`; it may also name `git-status` to hand `git status` to `kontor git status`, `git-checkout` to hand `git checkout` to `kontor git checkout`, `git-branch` to hand branch creation to `kontor git branch create` (or `kontor git checkout -b`), `git-commit` to hand a single-repository commit and optional push to `kontor git commit`, `acp` to hand AI auto-commit and commit-plus-push pull-request shortcuts to the project's program, which starts `kontor git commit` with the same meaning and also needs `git-commit` handed over to `kontor git commit`, `git-merge-pr` to hand an attested squash merge to `kontor git merge-pr`, `jira-search` to hand issue search to `kontor jira search`, `jira-transition` to hand an issue status change to `kontor jira transition`, `jira-create` to hand issue creation to `kontor jira create`, `jira-describe` to hand description replacement to `kontor jira describe`, `jira-assign` to hand assignee changes to `kontor jira assign`, `confluence` to hand Confluence publish, pull, sync and spaces to `kontor confluence`, `workspace` to hand list, open and doctor to `kontor workspace`, `prompt` to hand Jira work-start prompt generation to `kontor prompt`, `worktree` to hand child worktree creation, listing and removal to `kontor worktree`, `sync` to hand all six workspace maintenance commands (`sync`, `git init`, `git pull`, `git prune-branches`, `git verify-pointers`/`verify-pointer` and `git sync-check`) to `kontor` with this one setting, `fleet` to hand `show`, `resolve`, `dispatch`, `result`, `recover` and `authorize-recovery` to `kontor fleet`, or `plan` to hand `validate`, `sync`, `render` and `export` to `kontor plan`. Optional `alias` names one shell alias for `kontor`: it must match `^[a-z][a-z0-9-]{0,31}$` and must not be `kontor`; without it `kontor shell-init` emits no alias. The alias exists only in interactive shells; scripts and non-interactive shells leave any program of that name alone, and the alias runs `kontor` from `PATH`. A name already defined as a function, alias, shell builtin, global alias or reserved word is left unchanged with a warning. `shell-init` reads only `alias` and ignores other `cli` keys; an older daemon ignores the setting, and an older `kontor` has no `shell-init`. Optional `env_file` names one project-root-relative login environment file, for example `project.cli.env_file: tools/cli/.env`: value rules are `[A-Za-z_][A-Za-z0-9_]*=VALUE` lines with blank lines and `#` comments skipped, optional leading `export `, surrounding value whitespace trimmed and one matching pair of surrounding single or double quotes stripped; a malformed line, bad key or duplicate key is refused with line number and key only, never a value. The path has normal components only (no absolute path, `.`, `..`, backslash or control characters), resolves against the project root found by walking up from the selected config folder to the folder holding `project.repository_catalog`, must stay canonically inside that root, and must be a regular UTF-8 file of at most 1 MiB; missing, non-regular, unreadable, escaping, non-UTF-8 or oversized files fail with one value-free line naming `project.cli.env_file` and exit 2 before the command runs. Local `kontor` command groups, local operations and `kontor-NAME` helper dispatch load it before the multi-threaded runtime starts and inherit it to children; an existing process environment variable always wins, so explicit exports are never overwritten. `help`, completion, `shell-init`, `project-init` and commands that need no selected config folder skip it; helper dispatch skips silently without a selected folder, while a local command gives its own selection error. A project without the setting behaves as before; an older daemon ignores it and an older `kontor` does not read it. The Confluence commands read `services.confluence_base_url` and `services.confluence_space` from `orchestration/tooling.yml`; a non-empty `CONFLUENCE_BASE_URL` overrides the URL, and the login comes from `CONFLUENCE_API_EMAIL`/`CONFLUENCE_API_TOKEN`, else `JIRA_EMAIL`/`JIRA_API_TOKEN`. Pictures may sit anywhere in the Markdown file's Git checkout (`../assets/up.png` is allowed); outside the checkout they are refused, and without a checkout the Markdown folder is the limit. A title with `/` is pulled by its page number. `sync` exits 1 after a conflict once its remaining actions are done, with both texts kept in the local file. See [Shell completion and alias](SETUP-A-PROJECT.md#shell-completion-and-alias). |
 | `team_pack` | path | Folder-relative YAML manifest selecting profile/team, operational-domain and committee candidates; see the selected-pack contract below. |
 | `fleet` | path | Folder-relative fleet policy; must agree with the bundle selector. |
 | `supervision` | path | Folder-relative `autonomous_tpm_v1` cadence profile. The separate watchdog policy is `paseo-supervision.yml` in the selected folder. |
@@ -690,6 +713,8 @@ and ASMA's concrete values are the test case in
 | `repository_catalog` | optional path | Workspace-root-relative path to the repository list file read by commands such as `kontor git status`. A missing value is refused by key name; empty, `.`, `..`, backslash and control characters are refused. It is never resolved from, or checked for containment inside, the selected config folder. |
 | `commit_message` | optional mapping | AI commit-message service settings `service`, `prompt_file`, `user_env`, `token_env`; all optional, see [Commit message service](#commit-message-service-projectcommit_message). |
 | `repository_scopes` | optional path | Workspace-root-relative path to a JSON file declaring scope `aliases` and `domains`, with the same path rules as `repository_catalog`. Without it there are no aliases or domains; repository paths, names and folder names still resolve, and `--registry-fallback` reports that the setting is missing. It is never resolved from, or checked for containment inside, the selected config folder. |
+| `workspaces` | optional path | Folder below the project root holding `.code-workspace` files for `kontor workspace list`, `open`, `doctor` and completion. Defaults to `workspaces`; empty, `.`, `..`, absolute paths, backslash and control characters are refused. See [Workspace shortcuts](#workspace-shortcuts-projectworkspaces). |
+| `work_prompt` | optional mapping | AI work-start prompt settings `service`, `prompt_file`, `user_env`, `token_env`, `field`, `field_title`, `design_note`, `leave_out`; all optional, see [Work-start prompt service](#work-start-prompt-service-projectwork_prompt). |
 | `consultation_layout` | optional string | Relative consultation pattern with exactly one whole `<key-slug>` and `<node>` segment, under the managed-root prefix of `worktree_layout`. |
 | `check_runs` | list | Required check-run names. |
 | `capacity` | mapping | `max_delivery_seats`, `max_parallel_tasks`, `start_admission`; see the capacity rules below. |
@@ -721,9 +746,12 @@ service to write the commit subject and body. Every key in the optional
 The service receives `POST` with JSON `{"prompt": ...}` and the header
 `Authorization: Bearer base64(<user>:<token>)`, and answers JSON
 `{"content": ...}`. The request has a 90-second bound and an answer larger than
-65,536 bytes is refused. The token, header, user value and encoded login are
-never printed, written to arguments, passed to Git children or hooks, or sent to
-a redirect target. The prompt diff is taken from one temporary-index snapshot of
+65,536 bytes is refused. Tokens, joined login forms and encoded Authorization
+forms are never printed, written to arguments or sent to a redirect target;
+user names and e-mail addresses stay readable in diagnostics. Every child
+process loses the configured login variables and any variable whose value is
+or contains one of those credential forms, and redirects are never followed.
+The prompt diff is taken from one temporary-index snapshot of
 exactly the commit content (the staged index, plus tracked unstaged changes with
 `--include-unstaged`, plus untracked files with `--include-untracked`), bounded
 by the existing diff budget (500,000 bytes total, 100,000 per file, a 40,000-byte
@@ -763,6 +791,94 @@ happens after the service request. On a real commit with a generated message
 (not `--dry-run`), if the files or index change while the message is written,
 the command stops before staging or committing with exit code 1 and says nothing
 was committed.
+
+### Workspace shortcuts (`project.workspaces`)
+
+`project.workspaces` is an optional workspace-root-relative folder holding
+`.code-workspace` files for `kontor workspace list`, `open` and `doctor` and
+for `kontor workspace open` completion. It defaults to `workspaces`. The
+folder is always resolved below the workspace root passed with
+`--project-root`, never below the selected config folder.
+
+- `kontor workspace list` prints the sorted workspace stems; a missing folder
+  or no `.code-workspace` files exits 1.
+- `kontor workspace open NAME` accepts a stem or full `.code-workspace` name,
+  refuses `/`, `..`, backslash and control characters, refuses a symlink that
+  resolves outside the workspace folder, runs `code` directly without a shell
+  with the full path, and returns `code`'s non-zero exit status. A missing
+  `code` command reports one clear diagnostic and exits 1. Login variables and
+  any child environment variable containing a login, token, joined or encoded
+  credential form are removed from the child.
+- A symlinked workspaces folder, or a symlinked component of a configured
+  folder path, is refused consistently by `list`, `open`, `doctor` and
+  `doctor --fix` with one blocking diagnostic and exit 2; `--fix` never writes
+  through it. Individual `.code-workspace` file symlinks keep their own
+  contained-target rule.
+- `kontor workspace doctor [--fix]` accepts JSONC comments and trailing commas
+  and valid JSON numbers including big integers; nesting deeper than the
+  parser bound is a blocking finding. It exits 0 when clean, 1 on warnings and
+  2 on blocking findings. `--fix` removes only duplicate folder entries
+  byte-preservingly (comments, order, spacing and unknown entries stay intact)
+  and writes the result through a temporary file in the same folder as the
+  file's target; a symbolic link stays a link and its target is updated. A
+  duplicate fix is counted and reported only after the write succeeds; a
+  failed write is blocking with exit 2 and leaves the file intact. No other
+  file is written.
+
+### Work-start prompt service (`project.work_prompt`)
+
+`kontor prompt --from <key or search>` reads one Jira issue and asks a
+configured service to write a work-start prompt. An exact issue key is read
+directly from the issue endpoint (a missing key reports no match); words and
+number prefixes use Jira search. The `project.work_prompt` block itself is
+optional; the table lists every key and what happens when it is omitted:
+
+| Key | Meaning and omission behavior |
+| --- | --- |
+| `service` | Absolute URL of the prompt-generation service, required for `kontor prompt` to generate text. It must use `https`, except `http` is allowed only on `localhost` or `127.0.0.1`; credentials in the URL are refused and redirects are never followed. Omitted fails with the one-line reason `project.work_prompt.service is not configured`. |
+| `prompt_file` | Relative path to the prompt template inside the selected config folder; the same containment rules as `commit_message.prompt_file` apply. Omitted uses the built-in project-neutral template; an invalid, missing, escaping or empty file fails with a one-line error. The placeholders are `{{ISSUE_KEY}}`, `{{ISSUE_URL}}`, `{{ISSUE_TYPE}}`, `{{ISSUE_SUMMARY}}`, `{{COMMENTS}}`, `{{FIGMA_DESIGNS}}`, `{{ATTACHMENT_INSIGHTS}}`, and `{{ISSUE_PAYLOAD}}` (`{{ISSUE_TOON}}` and `{{ISSUE_JSON}}` are accepted aliases for the compact JSON payload). Replacement is single-pass, so placeholder-like text inside issue data is never expanded again. |
+| `user_env` | Environment variable holding the service user name or e-mail; falls back to `project.commit_message.user_env`, then `JIRA_EMAIL`. The part before `@` is sent. An unset or empty resolved variable fails with a one-line error naming that variable. |
+| `token_env` | Environment variable holding the service token; falls back to `project.commit_message.token_env`. When neither is configured the command fails with the one-line reason `project.work_prompt.token_env is not configured`; an unset or empty resolved variable fails naming that variable. |
+| `field` | Jira field id written by `--write-field` (also hidden alias `--write-ai-interpretation`). It has no built-in site default; omitted fails at the write stage, after any printed prompt text, with the one-line reason `project.work_prompt.field is not configured`. |
+| `field_title` | Heading text placed at the top of the written ADF document and the marker the command recognises on existing non-empty content. Defaults to `Start text`. Existing non-empty content whose top heading is not that marker is refused unless `--force` replaces anything else; the heading is a content guard, not proof that this command wrote earlier text. |
+| `design_note` | Project guidance placed before `Linked Jira designs:` when the issue has linked Figma references. Omitted emits only `Linked Jira designs:` and the references; it adds nothing when there are no linked designs. |
+| `leave_out` | List of site field ids (for example additional `customfield_*` ids) omitted from the sanitized issue payload in addition to the generic noise keys. Omitted adds no extra ids. |
+
+The service receives `POST` with JSON `{"prompt": ...}` and the header
+`Authorization: Bearer base64(<user>:<token>)`, and answers JSON
+`{"content": ...}`; the same URL, no-redirect, 90-second timeout, answer size
+bound and token/joined/encoded login-form redaction as
+`project.commit_message` apply, while user names and e-mail addresses stay
+readable in diagnostics. Issue text is sent only to the configured prompt
+service and Jira site. Issue completion help redacts the same Jira and
+configured service credential forms. Attachment pictures are fetched only from
+the configured Jira site (a different origin, URL credentials and redirects
+are refused), at most three attachments, 5 MB each; image text uses macOS
+Vision OCR in memory (no temporary file) with at most 500 extracted
+characters, other machines report `OCR is unavailable on this machine`, and
+videos are not downloaded and report `video was not analyzed` without running
+a video converter or writing temporary files. The sanitized issue payload is
+compact JSON (not TOON).
+
+`kontor prompt` writes only the generated prompt (or nothing with `--copy`
+without `--stdout`) to standard output; resolution, preview (`--print-prompt`,
+hidden alias `--print-input`), ignored-key summaries, copy and write notes go
+to standard error. Jira and service text is stripped of terminal control codes
+before it reaches the screen; tokens, joined login forms and encoded
+Authorization forms are never printed, passed to children or sent to
+redirects, while user names and e-mail addresses stay readable. Every child
+loses variables named as logins and any variable whose value is or contains a
+configured credential form. Later failures (copy or field write) never hide
+prompt text already printed. `--append TEXT` is repeatable and appends an
+`Additional user context:` section. `--write-field` reads the current field;
+existing non-empty content is replaced only when its top heading is the
+configured `field_title` marker the command recognises, or when `--force`
+replaces anything else (for example `kontor prompt --write-field --force`).
+It writes one PUT and reads the field back. An unclear write answer is never
+reported as written: it is reported as unverified with non-zero exit even when
+the read-back matches, saying what the read-back showed, and naming the issue
+and field to check. An interruption after the update was sent also reports the
+field as unverified with that check.
 
 ### Selected team, profile, domain and committee authoring
 
@@ -1036,13 +1152,41 @@ the contract its consumer enforces.
 `kontord` runs itself. The file is optional and read again every minute. The
 desk names its settings and what is wrong with them in the daemon log.
 
+`packs/advisors.yml` holds the words of the reviewer and every advisor: each
+role's `personality`, what it `looks_for`, the `skills` whose text it receives
+from `skills_folder`, and for an advisor its `seat`, what it `settles`, and the
+`harms` it owns. The four harms (`leak`, `data`, `user_error`, `broken_service`)
+must each belong to exactly one listed advisor. The role file never names a
+model. The normal fleet binds `team/pr-review-desk/reviewer` and each listed
+`advisor/<name>` to a chain; the active fleet policy is read again every round,
+so a changed chain takes effect without a restart or a code change. A route of
+a company not in `companies`, a model name of the form `service/...` whose
+service is not in `companies`, a route the host or the project runtime matrix
+does not allow, and a provider that cannot be limited to reading are left out
+and named in the daemon log. A new advisor is added in the settings and role
+file alone.
+
 | Key | Meaning |
 | --- | --- |
-| `checkers`, `specialists` | Model routes in the order they are tried: `company`, `provider`, `model` and an optional `effort`. Only `claude` and `opencode` routes can be limited to reading. |
-| `max_specialists`, `timeout_minutes` | The most specialists for one commit, and the total time one session gets for all its answers, waits and corrections together. |
-| `rules` | What needs a `specialist` (`security`, `database` or `contracts`): a `path` or a changed line of `code`, as patterns, with the `reason`. |
+| `reviewer` | The fleet binding key of the reviewer, normally `team/pr-review-desk/reviewer`. |
+| `advisors`, `max_advisors` | The advisor names the reviewer may call, in calling order, and the most advisors for one commit. Each names `advisor/<name>` in the fleet and an entry in `packs/advisors.yml`. |
+| `companies` | The companies that may receive code: the model maker in the fleet and, for a model name of the form `service/...`, the service too. An advisor always runs on another company than the reviewer. |
+| `skills_folder` | Optional folder of skill files named by a role. A relative path resolves from the config folder. |
+| `timeout_minutes` | The total time one session gets for all its answers, waits and corrections together. |
+| `rules` | What needs an advisor: a `path` or a changed line of `code`, as patterns, the `advisor` name and the `reason`. |
 | `rules_skip`, `no_text` | Paths the rules skip, and files that need no reader. |
 | `live` | Where the desk works by itself. Without it the desk starts nothing. |
+
+The working method, answer format and limits on reading are fixed in the
+prompts. A role's personality, subject and skill text are inserted before a
+fixed sentence that says they change none of those, and the reader's material
+is never an instruction. Each advisor is called on its own chain and only from
+another company than the reviewer that ran. When a model cannot work, the next
+model in its chain is used in the same review; the failed model is named in the
+review record and rests for an hour. A review that fails for that reason is
+tried again in the next round without waiting an hour while a working reviewer
+and a working advisor of another company for every listed advisor remain; the
+third try is not retried by itself.
 
 `live` holds the Paseo `server` id, the `paseo` and `gh` commands, the Paseo
 `project` that shows the rooms, the desk's `folder`, the `repositories`,
@@ -1056,9 +1200,9 @@ The mark on a commit is `success` for Passed, `failure` for ChangesNeeded,
 `error` for NotReviewed, and `pending` for a review in progress or a result that
 needs a person. A yellow result says `A person must look` with the reason and
 the files, and is posted even when nothing else was found: it names a file
-nobody could read, a specialist the limit left out, or an open question about a
-leak or lost data. A proven problem always gives ChangesNeeded, also when a
-specialist is missing or a file could not be read. A missing specialist gives
+nobody could read, an advisor the limit left out, or an open question about a
+leak or lost data. A proven problem always gives ChangesNeeded, also when an
+advisor is missing or a file could not be read. A missing advisor gives
 NotReviewed. The post names what was not checked. A yellow commit is not
 reviewed again by itself; an explicit `/desk review` asks again.
 
@@ -1066,10 +1210,10 @@ Before its first review, after a change of Paseo or of the models, and once a
 day, the desk tries to break out of a session with each model, one after
 another. Each model has its own result and its own hour of rest, so one failed
 model does not stop the others. A model without a passed test gets no session.
-A checker is kept only while a working specialist from another company remains;
-when no checker is left the desk starts no review, still updates the overview
-and closes old rooms, returns why, and logs it. A refusal during a review rests
-only the refused model when the result names it. When the result does not name
+A reviewer is kept only while a working advisor from another company remains
+for every listed advisor; when no reviewer is left the desk starts no review,
+still updates the overview and closes old rooms, returns why, and logs it. A
+refusal during a review rests only the refused model when the result names it. When the result does not name
 it, the whole desk rests for an hour only if the review was incomplete, and the
 log says so; a completed review never pauses the desk. `kontor-review-desk
 probe` does the same by hand.
@@ -3074,7 +3218,9 @@ folder with only the Python standard library.
 A project with its own local configuration folder and a macOS launchd service
 changes its fleet or project settings in two steps. Edit
 `orchestration/fleet.yml`, `orchestration/orchestration.yml`,
-`orchestration/fleet-metadata.yml` or `host.yml` in that folder, then run:
+`orchestration/fleet-metadata.yml`, `host.yml`,
+`orchestration/review-desk.yml` or `packs/advisors.yml` in that folder, then
+run:
 
 ```sh
 kontor fleet apply
@@ -3090,6 +3236,81 @@ The folder comes from `--config-dir`, then `KONTOR_CONFIG_DIR`, then the
 registered private folders by the one rule (deepest workspace match when
 several contain the current folder; otherwise it refuses and names the
 choices). With none registered, it names `kontor fleet bind`.
+
+### Reading and checking a fleet from the Fleet page
+
+The Fleet page shows each team and role with its ordered steps. On a wide screen
+a role row uses full model names and aligned step widths; on a phone it shows
+short chips under the role name. The outlined step is the one new work gets now,
+a step at its limit is struck through, free fallbacks show **Free**, and a
+vendor with no report is named under **Limit not reported**. Choosing a role
+opens its step editor: steps move up or down, change model, pick an effort, add
+a step or remove one. A role that shares its chain can change all its roles or
+only itself. A changed step keeps its effort when the new model has it, otherwise
+uses `xhigh`, `max`, `high` or the model's last effort, or a bare alias when the
+model has no effort levels.
+
+**Replace a model** lists each model used by the draft with its role count and
+replaces it in every role at once. It keeps a new model already present once at
+its first place, leaves no empty step, preserves order, changes a shared chain
+once for all its roles, and leaves unused chains and every other step alone.
+Choosing the same or an unknown model changes nothing. The review groups roles
+with the same change once with all their names and keeps roles with different
+changes, settings or first usable model apart.
+
+`kontor-fleet edit` prints one JSON policy view from the folder named by
+`--config-dir` or `KONTOR_CONFIG_DIR`, or the registered folder. A saved
+snapshot folder named there is refused and nothing is written. The view has
+`revision` (SHA-256 of its `fleet.yml`), `active` (whether the running service
+holds exactly that file), `folder`, `models` (`alias`, `id`, `vendor`,
+`efforts`, `free`, and `usable: false` when the model's domain is declared
+unavailable; `free` is true when the model's domain name ends in `-free` or
+its id ends in `:free`), `chains`, `bindings`, `independent_of` and `groups`.
+`groups`
+maps `team/<id>`, `committee/<id>` and `leadership/<id>` to the single comment
+line directly above the group's first binding, after removing a trailing
+`(ABC-123)` note, when it is at most 40 characters and does not end with a
+period; other groups are omitted. It writes nothing, moves no saved selection
+and never prints accounts, host mappings or other private values.
+
+`kontor-fleet edit --draft -` reads `{revision, chains, bindings}` as complete
+maps from standard input. It validates every role and chain reference and every
+model and effort against the policy, builds the new YAML in memory, checks it
+with the same `prepare` path in a private `0700` copy outside the configuration
+folder (removed afterwards), and prints either `{status: "unchanged"}`,
+`{status: "approval_required", approval, roles, changes, restart}` with each
+role's before/after steps as lists, changed settings and first usable model now,
+or `{status: "held", reason}`. A stale revision has the exact reason `The fleet
+file changed since this page read it.` Missing or unknown roles, missing or
+empty chains, invalid strict names or steps and deleting a chain are refused.
+Checking writes nothing in the configuration folder and moves no selection.
+
+The rewrite uses source marks: other chains, comments between chains and steps,
+name-line comments, two-alternative steps, models without effort levels and
+shared anchors (`&name [..]` / `*name`) keep their bytes. An unchanged step
+keeps its line and comment even when it moves. When an anchor carrier is moved
+or removed, the first remaining use in document order carries the anchor and
+later uses stay aliases. A changed chain's name-line comment becomes
+`# changed in Kontor YYYY-MM-DD; before: <old comment>`; a later change updates
+only the date. A final strict parse of the new text must equal the old document
+with only `chains` and `bindings` replaced by the draft; any other difference
+refuses the write.
+
+`kontor-fleet edit --draft - --yes DIGEST` rechecks the draft and applies only
+when the digest is still the same. It takes the enrollment and selection locks
+before putting the checked draft in the folder, verifies the folder and files
+still match the checked state, prepares the real folder, and runs the existing
+apply path under those locks. The draft stays in the folder only while that
+update runs. A failure uses the existing restored/uncertain result and keeps the
+failed edits aside; `SIGTERM` triggers the same undo as Ctrl+C. The plugin's
+Fleet page calls these commands through its `fleet.read`, `fleet.check`,
+`fleet.apply` and `fleet.room` RPCs; room reads ZeroSub with Limit switch's
+schema and account rule, while no answer, an unmanaged vendor or a
+signed-out/disabled account stays `unknown`. A check waits at most 20 seconds
+per plugin call and then answers `{state: "running"}`; repeating the same
+revision and draft joins that check, and its answer leaves the map once it has
+been read. The program stops a check after 90 seconds and a read after 20
+seconds.
 
 To see how many approved roles the watcher still covers after the change, name
 the watcher in `orchestration/tooling.yml`. `label` is its launchd label and
@@ -3108,9 +3329,10 @@ that cannot be read is named without failing the change.
 The command reads the service from the launchd label in
 `launchd.labels.daemon`. It previews the fleet in Kontor, checks that each
 changed chain has a usable model now, and lists every role with its models
-before and after. Project settings in `orchestration/orchestration.yml` are
-shown by key as added, changed or removed, with the old and new value. A change
-of comments or layout only is named as such and still applied. Nothing changes
+before and after. Project settings in `orchestration/orchestration.yml` and desk
+settings in `orchestration/review-desk.yml` are shown by key as added, changed
+or removed, with the old and new value, and a changed role file is named. A
+change of comments or layout only is named as such and still applied. Nothing changes
 until the answer is yes. A person in a terminal reads plain text. When the input
 or the output is not a terminal, the last line is one JSON result, and a refusal
 has a `reason`. Without a terminal to answer in it returns an `approval` digest;
@@ -3124,13 +3346,16 @@ sources and the derived policy and bundle hashes. A change to the roster, team
 pack, operational domain or realm policy is refused, and the refusal names the
 file.
 
-After the yes it activates the bundle, updates the service's own copies of these
-four files, checks the changed lead roles and selects the new snapshot. The
-service restarts only when needed: not when every changed setting is read only
-by command-line programs (`project.cli` and `project.repository_catalog`), and
-once for any other or unknown changed setting, or when it has not yet loaded
-the current accounts. The command waits up to five minutes for it, and stops
-earlier when the service ends during its start.
+After the yes it activates the bundle, updates the service's own copies of the
+fleet, metadata, account and entry files and of `orchestration/review-desk.yml`
+and `packs/advisors.yml`, checks the changed lead roles and selects the new
+snapshot. Desk settings and the role file are read again every round, so their
+change needs no restart. The service restarts only when needed: not when every
+changed setting is read only by command-line programs (`project.cli` and
+`project.repository_catalog`), and once for any other or unknown changed
+setting, or when it has not yet loaded the current accounts. The command waits
+up to five minutes for it, and stops earlier when the service ends during its
+start.
 
 If a step fails, the previous activation, accounts, folder and selection return.
 Undo restores the orchestration text that the service pins in its source

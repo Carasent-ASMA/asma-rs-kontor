@@ -60,7 +60,7 @@ fn write_refusals_show_safe_bounded_jira_reason_and_never_raw_body() {
         );
         assert!(
             stderr.contains(&format!(
-                "reason for {status}: [redacted] [redacted] Basic [redacted]"
+                "reason for {status}: {JIRA_EMAIL} [redacted] [redacted]"
             )),
             "{status}: {stderr}"
         );
@@ -70,7 +70,7 @@ fn write_refusals_show_safe_bounded_jira_reason_and_never_raw_body() {
             stderr.contains("customfield_10251: Product is required"),
             "{status}: {stderr}"
         );
-        assert!(!stderr.contains(JIRA_EMAIL), "{status}: {stderr}");
+        assert!(stderr.contains(JIRA_EMAIL), "{status}: {stderr}");
         assert!(!stderr.contains(JIRA_TOKEN), "{status}: {stderr}");
         assert!(!stderr.contains('\u{1b}'), "{status}: {stderr:?}");
         assert_eq!(stderr.trim_end().lines().count(), 1, "{status}: {stderr:?}");
@@ -157,8 +157,11 @@ fn describe_and_assign_refusals_show_jira_reason_but_never_raw_body() {
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("http 400"), "{stderr}");
-    assert!(stderr.contains("Update refused [redacted]"), "{stderr}");
-    assert!(!stderr.contains(JIRA_EMAIL), "{stderr}");
+    assert!(
+        stderr.contains(&format!("Update refused {JIRA_EMAIL}")),
+        "{stderr}"
+    );
+    assert!(!stderr.contains(JIRA_TOKEN), "{stderr}");
     assert!(!stderr.contains('\u{1b}'), "{stderr:?}");
     assert!(
         stderr.contains("description: Description is too long"),

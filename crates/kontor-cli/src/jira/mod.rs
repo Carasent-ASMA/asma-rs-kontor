@@ -36,6 +36,10 @@ pub(crate) fn issue_candidates(current: &OsStr) -> Vec<CompletionCandidate> {
     completion::issue_candidates(current)
 }
 
+pub(crate) fn captured_project_root() -> Option<String> {
+    completion::captured_project_root()
+}
+
 pub(crate) fn transition_candidates(current: &OsStr) -> Vec<CompletionCandidate> {
     completion::transition_candidates(current)
 }
