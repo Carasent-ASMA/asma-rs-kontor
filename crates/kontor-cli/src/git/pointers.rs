@@ -206,9 +206,15 @@ fn run_verification(
 fn execute(options: Options) -> ExitClass {
     process::install_interrupt_handler();
     let started = Instant::now();
+    let change = if options.fix {
+        super::WorkspaceChange::Change(options.scope.as_deref())
+    } else {
+        super::WorkspaceChange::Read
+    };
     let workspace = match workspace::load_workspace(
         options.config_dir.as_deref(),
         options.project_root.as_deref(),
+        change,
     ) {
         Ok(workspace) => workspace,
         Err(problem) => {

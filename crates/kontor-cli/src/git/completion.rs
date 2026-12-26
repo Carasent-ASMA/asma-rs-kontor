@@ -14,6 +14,7 @@ fn load_completion_workspace() -> Option<workspace::Workspace> {
     workspace::load_workspace(
         context.config_dir.as_deref(),
         context.project_root.as_deref(),
+        super::WorkspaceChange::Read,
     )
     .ok()
 }

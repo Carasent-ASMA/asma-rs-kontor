@@ -257,6 +257,7 @@ impl Fixture {
         command
             .env("HOME", &self.home)
             .env("XDG_CONFIG_HOME", &self.xdg)
+            .env("XDG_STATE_HOME", self.temp.path().join("state"))
             .env("KONTOR_CONFIG_DIR", &self.config);
     }
 

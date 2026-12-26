@@ -54,12 +54,20 @@ pub(crate) fn repo_option(git_matches: &ArgMatches, matches: &ArgMatches) -> Opt
 pub(crate) fn load_workspace(
     config_dir: Option<&str>,
     project_root: Option<&str>,
+    change: super::WorkspaceChange<'_>,
 ) -> Result<Workspace, String> {
     let cwd = std::env::current_dir()
         .and_then(|path| path.canonicalize())
         .map_err(|_| "the current folder cannot be read".to_owned())?;
-    let settings = config::load(config_dir)?;
-    let root = resolve_workspace_root(&cwd, project_root, &settings.repository_catalog)?;
+    let selected = crate::selection::selected_config(config_dir.map(Path::new))?;
+    let settings = config::load_from_root(&selected.root)?;
+    let root = resolve_workspace_root(
+        &cwd,
+        project_root,
+        &selected.root,
+        &settings.repository_catalog,
+        change,
+    )?;
     let root_alias = selection::root_alias(&root, &settings);
     Ok(Workspace {
         settings,

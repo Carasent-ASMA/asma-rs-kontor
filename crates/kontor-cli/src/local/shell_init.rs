@@ -38,21 +38,35 @@ pub(super) fn run(_tool: &'static ToolSpec, arguments: &Value) -> ExitClass {
     }
 }
 
-fn render(arguments: &Value) -> Result<String, &'static str> {
+fn render(arguments: &Value) -> Result<String, String> {
     let shell = arguments["shell"]
         .as_str()
         .ok_or("shell setup needs --shell zsh or fish")?;
-    let alias = match selected_config(arguments)? {
-        Some(root) => read_alias(&root)?,
-        None => None,
+    let flag = arguments
+        .get("config_dir")
+        .and_then(Value::as_str)
+        .map(PathBuf::from);
+    let explicit = flag
+        .as_deref()
+        .is_some_and(|path| !path.as_os_str().is_empty())
+        || (flag.is_none()
+            && std::env::var_os("KONTOR_CONFIG_DIR").is_some_and(|value| !value.is_empty()));
+    let alias = match crate::selection::selected_config(flag.as_deref()) {
+        Ok(selected) => match read_alias(&selected.root) {
+            Ok(alias) => alias,
+            Err(problem) if explicit => return Err(problem.to_owned()),
+            Err(_) => None,
+        },
+        Err(problem) if explicit => return Err(problem),
+        Err(_) => None,
     };
     let completer = std::env::current_exe()
-        .map_err(|_| "the installed kontor path could not be determined")?
+        .map_err(|_| "the installed kontor path could not be determined".to_owned())?
         .into_os_string()
         .into_string()
-        .map_err(|_| "the installed kontor path could not be determined")?;
+        .map_err(|_| "the installed kontor path could not be determined".to_owned())?;
     if completer.is_empty() {
-        return Err("the installed kontor path could not be determined");
+        return Err("the installed kontor path could not be determined".to_owned());
     }
 
     let mut code = Vec::new();
@@ -66,7 +80,7 @@ fn render(arguments: &Value) -> Result<String, &'static str> {
                 &completer,
                 &mut registration,
             )
-            .map_err(|_| "shell completion registration could not be rendered")?;
+            .map_err(|_| "shell completion registration could not be rendered".to_owned())?;
             code.extend_from_slice(ZSH_COMPINIT_GUARD.as_bytes());
             code.extend_from_slice(&registration);
             append_zsh_path_fallback(&mut code)?;
@@ -80,9 +94,10 @@ fn render(arguments: &Value) -> Result<String, &'static str> {
                 append_fish_alias(&mut code, &alias)?;
             }
         }
-        _ => return Err("shell setup supports only zsh and fish"),
+        _ => return Err("shell setup supports only zsh and fish".to_owned()),
     }
-    String::from_utf8(code).map_err(|_| "shell completion registration could not be rendered")
+    String::from_utf8(code)
+        .map_err(|_| "shell completion registration could not be rendered".to_owned())
 }
 
 fn append_zsh_path_fallback(code: &mut Vec<u8>) -> Result<(), &'static str> {
@@ -142,15 +157,6 @@ fn fish_quote(value: &str) -> String {
     }
     quoted.push('\'');
     quoted
-}
-
-/// Apply the same flag-over-environment selection as the shared config readers.
-fn selected_config(arguments: &Value) -> Result<Option<PathBuf>, &'static str> {
-    let flag = arguments
-        .get("config_dir")
-        .and_then(Value::as_str)
-        .map(PathBuf::from);
-    crate::selection::selected_config_dir(flag.as_deref())
 }
 
 fn read_alias(root: &Path) -> Result<Option<String>, &'static str> {

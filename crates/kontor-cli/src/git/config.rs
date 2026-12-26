@@ -11,7 +11,7 @@ use std::path::Path;
 use kontor_core::branch::{BranchType, ProjectBranchRules};
 use serde_yaml_ng::Value as Yaml;
 
-use crate::jira::config::{read_project, tracker_settings};
+use crate::jira::config::{read_project, read_project_at, tracker_settings};
 
 #[derive(Debug, Clone)]
 pub(crate) struct Settings {
@@ -83,15 +83,24 @@ pub(crate) struct BranchSettings {
     pub commit_message: CommitMessageSettings,
 }
 
-pub(crate) fn load(config_dir: Option<&str>) -> Result<Settings, String> {
-    let project = read_project(config_dir)?;
-    base_settings(&project)
-}
-
 /// Read the base configuration plus the tracker and branch policy only branch
 /// creation needs.
 pub(crate) fn load_branch(config_dir: Option<&str>) -> Result<(Settings, BranchSettings), String> {
     let project = read_project(config_dir)?;
+    let settings = base_settings(&project)?;
+    let branch = branch_settings(&project)?;
+    Ok((settings, branch))
+}
+
+/// Read settings from an already selected config folder.
+pub(crate) fn load_from_root(root: &Path) -> Result<Settings, String> {
+    let project = read_project_at(root)?;
+    base_settings(&project)
+}
+
+/// Read base and branch settings from an already selected config folder.
+pub(crate) fn load_branch_from_root(root: &Path) -> Result<(Settings, BranchSettings), String> {
+    let project = read_project_at(root)?;
     let settings = base_settings(&project)?;
     let branch = branch_settings(&project)?;
     Ok((settings, branch))

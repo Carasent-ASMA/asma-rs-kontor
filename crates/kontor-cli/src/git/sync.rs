@@ -158,6 +158,7 @@ fn execute_sync(scope: Option<String>, options: SyncOptions, infer: bool) -> Exi
     let workspace = match workspace::load_workspace(
         options.config_dir.as_deref(),
         options.project_root.as_deref(),
+        super::WorkspaceChange::WholeWorkspace,
     ) {
         Ok(workspace) => workspace,
         Err(problem) => {

@@ -253,6 +253,7 @@ fn execute(options: PullOptions, with_dependents: bool) -> ExitClass {
     let workspace = match workspace::load_workspace(
         options.config_dir.as_deref(),
         options.project_root.as_deref(),
+        super::WorkspaceChange::Change(options.repo.as_deref()),
     ) {
         Ok(workspace) => workspace,
         Err(problem) => {
