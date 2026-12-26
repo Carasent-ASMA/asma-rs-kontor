@@ -321,6 +321,87 @@ def test_standalone_cli_guarded_side_work_keeps_the_callers_key(local):
     assert local.sends == [delivery.PROMPT]
 
 
+def forwarding_worker(channel, *args, marker, **options):
+    """Real spawned worker: the real delivery reaches _dispatch with side_work."""
+    seen = {}
+
+    def record(*_args, **kwargs):
+        seen.update(kwargs)
+        return {"status": "accepted"}
+
+    with patch.object(dispatch, "_dispatch", record):
+        foreground._worker(channel, *args, **options)
+    Path(marker).write_text(json.dumps({
+        "options": sorted(options),
+        "side_work": seen.get("side_work", False),
+        "side_work_kwarg": "side_work" in seen,
+    }))
+
+
+def crashing_worker(channel, *args, marker, side_work=False):
+    with channel:
+        socket.recv_fds(channel, 1, 1)
+        Path(marker).write_text(json.dumps({"side_work": side_work}))
+        os.kill(os.getpid(), signal.SIGKILL)
+
+
+@pytest.mark.parametrize("flag, expected", [(["--side-work"], True), ([], False)])
+def test_guard_dispatch_spawns_side_work_to_delivery(local, flag, expected):
+    marker = local.cwd / "child.json"
+    args = cli._commands().parse_args(
+        [
+            "--config-dir",
+            str(local.project.config),
+            "dispatch",
+            "--binding-key",
+            delivery.BINDING,
+            "--assignment",
+            str(local.assignment),
+            "--placement",
+            str(local.place),
+            "--host-file",
+            str(local.host),
+            "--excluded-vendor",
+            "excluded",
+            "--guard-dispatch",
+            *flag,
+        ]
+    )
+    with (
+        patch.object(foreground, "_worker", partial(forwarding_worker, marker=str(marker))),
+        patch.object(dispatch.continuation, "enroll", return_value=None),
+    ):
+        result = cli.run(args)
+    assert result["status"] == "accepted" and result["snapshot"] == local.root.name
+    seen = json.loads(marker.read_text())
+    assert seen["options"] == (["side_work"] if expected else [])
+    assert seen["side_work_kwarg"] is True
+    assert seen["side_work"] is expected
+
+
+@pytest.mark.parametrize("side_work", [True, False])
+def test_crash_reconcile_keeps_side_work(local, side_work):
+    marker = local.cwd / "crash.json"
+    seen = {}
+
+    def reconcile(*_args, **kwargs):
+        seen.update(kwargs)
+        return {"status": "reconciled"}
+
+    with (
+        owner(local) as request,
+        patch.object(foreground, "_worker", partial(crashing_worker, marker=str(marker))),
+        patch.object(foreground, "_deliver", reconcile),
+    ):
+        result = foreground._protect(
+            *request, **({"side_work": True} if side_work else {})
+        )
+    assert result == {"status": "reconciled", "dispatcher_exit": -signal.SIGKILL}
+    assert json.loads(marker.read_text())["side_work"] is side_work
+    assert seen.get("side_work", False) is side_work
+    assert ("side_work" in seen) is side_work
+
+
 @pytest.mark.parametrize(
     "flag", [["--observe"], ["--pin", "old"], ["--label", "watch"]]
 )
