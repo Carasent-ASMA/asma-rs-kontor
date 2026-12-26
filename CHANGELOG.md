@@ -96,7 +96,13 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   folder or two folders instead of guessing. Group headings and readable names
   replace IDs, roles and groups keep file order with leadership first, settled
   apply and room jobs reset on the next check or opening, and vendor labels use
-  proper names without free-only vendors. The Fleet page and contract omit the
+  proper names. Advisors share one `Advisors` group, a model is free when its
+  domain name ends in `-free` or its id ends in `:free`, and the room line asks
+  only for non-free vendors that a role's current chain uses, Claude then
+  ChatGPT then file order. A busy check answers `running` after 20 seconds and
+  joins the same draft, its answer leaves the map once read, the program stops
+  checks after 90 seconds and reads after 20, and an edit made during a check is
+  never approved with the old answer. The Fleet page and contract omit the
   earlier placeholder chats and at-limit fields (ASMA-9809).
 - `kontor fleet show`, `resolve`, `dispatch`, `result`, `recover` and
   `authorize-recovery` hand over to the workflow pack's `kontor-fleet` program

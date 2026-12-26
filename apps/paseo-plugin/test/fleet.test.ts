@@ -1,5 +1,5 @@
-import { describe, expect, it } from "vitest";
-import { applyErrorResult, changedRoles, draftOf, editSteps, firstOpen, isChanged, orderedTeams, roomVendors, stepRoom, stepsOf, vendorLabel, type FleetView } from "../shared/fleet";
+import { describe, expect, it, vi } from "vitest";
+import { applyErrorResult, changedRoles, draftOf, editSteps, firstOpen, isChanged, orderedTeams, pollCheck, roomVendors, stepRoom, stepsOf, vendorLabel, type FleetCheckResult, type FleetView } from "../shared/fleet";
 
 const role = (ref: string, name: string, chain: string) => ({ ref, team: "Team", name, chain, avoids: null });
 const VIEW: FleetView = {
@@ -42,6 +42,26 @@ describe("fleet draft", () => {
 it("names vendors from the shared maps and leaves unknown vendors as written", async () => {
   expect([vendorLabel("anthropic"), vendorLabel("claude"), vendorLabel("openai"), vendorLabel("codex"), vendorLabel("deepseek"), vendorLabel("xai"), vendorLabel("acme")])
     .toEqual(["Claude", "Claude", "ChatGPT", "ChatGPT", "DeepSeek", "xAI", "acme"]);
+});
+
+it("round2 point1 polls the same draft and rejects an answer for an edited draft", async () => {
+  const checked = draftOf(VIEW);
+  const replies: FleetCheckResult[] = [
+    { state: "running" },
+    { approval: "digest-1", changes: [], restart: false, problems: [] },
+  ];
+  const request = vi.fn(async (_input: { revision: string; draft: typeof checked }) => replies.shift()!);
+  const delays: number[] = [];
+  const accepted = await pollCheck(request, { revision: "r1", draft: checked },
+    () => ({ revision: "r1", draft: checked }), async (ms) => { delays.push(ms); });
+  expect(accepted).toMatchObject({ approval: "digest-1" });
+  expect(request).toHaveBeenCalledTimes(2);
+  expect(request.mock.calls[0]).toEqual(request.mock.calls[1]);
+  expect(delays).toEqual([1000]);
+  const edited = editSteps(VIEW, checked, VIEW.roles[2]!, [["c"]], false);
+  const stale = await pollCheck(async () => ({ approval: "digest-1", changes: [], restart: false, problems: [] }),
+    { revision: "r1", draft: checked }, () => ({ revision: "r1", draft: edited }), async () => {});
+  expect(stale).toEqual({ stale: true });
 });
 
 it("point9 orders the leadership group first and keeps file order for the rest", () => {
@@ -89,5 +109,22 @@ it("point15 uses proper vendor names and leaves out a vendor used only through f
     { alias: "c2", id: "c2", vendor: "cursor", efforts: [], free: false, usable: true },
     { alias: "f", id: "f", vendor: "free-only", efforts: [], free: true, usable: true },
   ];
-  expect(roomVendors(models)).toEqual(["meta", "cursor"]);
+  const view: FleetView = { ...VIEW, models, chains: { used: [["m"], ["c1"], ["c2"], ["f"]] }, roles: [role("x/use", "Use", "used")] };
+  expect(roomVendors(view)).toEqual(["meta", "cursor"]);
+});
+
+it("round2 point4 shows only used non-free vendors in Claude, ChatGPT then file order", () => {
+  const models = [
+    { alias: "zhipu-model", id: "zhipu/glm", vendor: "zhipu", efforts: [], free: false, usable: true },
+    { alias: "free-used", id: "cursor/free", vendor: "cursor", efforts: [], free: true, usable: true },
+    { alias: "meta-used", id: "meta/m", vendor: "meta", efforts: [], free: false, usable: true },
+    { alias: "deep-used", id: "deepseek/d", vendor: "deepseek", efforts: [], free: false, usable: true },
+    { alias: "gpt-used", id: "gpt", vendor: "openai", efforts: [], free: false, usable: true },
+    { alias: "claude-used", id: "claude", vendor: "anthropic", efforts: [], free: false, usable: true },
+    { alias: "unknown-model", id: "unknown/u", vendor: "unknown", efforts: [], free: false, usable: true },
+  ];
+  const view: FleetView = { ...VIEW, models,
+    chains: { used: [["free-used"], ["meta-used"], ["deep-used"], ["gpt-used"], ["claude-used"]] },
+    roles: [role("x/use", "Use", "used")] };
+  expect(roomVendors(view)).toEqual(["anthropic", "openai", "meta", "deepseek"]);
 });

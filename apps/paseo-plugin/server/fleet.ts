@@ -3,8 +3,8 @@ import { dirname, join } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import {
-  applyFleet, checkFleet, familyForVendor, fleetChainsSchema, readFleet, readFleetRoom, vendorLabel,
-  type FleetApplied, type FleetView, type VendorRoom,
+  applyFleet, checkFleet, draftKey, familyForVendor, fleetChainsSchema, readFleet, readFleetRoom, vendorLabel,
+  type FleetApplied, type FleetCheck, type FleetDraft, type FleetView, type VendorRoom,
 } from "../shared/fleet";
 import { teamsSourceBindings } from "../shared/teams-source-bindings";
 import type { TeamsTemplatesData } from "../shared/teams-source-snapshot";
@@ -16,8 +16,10 @@ import { zerosubAccountReady, zerosubState, type ZeroSubAccount } from "./limit-
 
 export const FLEET_OUTPUT_LIMIT = 256 * 1024;
 export const FLEET_CALL_WAIT_MS = 20_000;
-/** The program is local; a read or check that hangs is stopped well inside one plugin call. */
-export const FLEET_COMMAND_BUDGET_MS = 20_000;
+/** The program is local; a read stops inside one plugin call, a check gets 90 seconds and answers running while busy. */
+export const FLEET_READ_BUDGET_MS = 20_000;
+export const FLEET_CHECK_BUDGET_MS = 90_000;
+export const FLEET_COMMAND_BUDGET_MS = FLEET_READ_BUDGET_MS;
 export const FLEET_COMMAND_KILL_MS = 3_000;
 export const FLEET_ROOM_TIMEOUT_MS = 50_000;
 
@@ -76,12 +78,13 @@ export const runEditCommand: RunEdit = (command, args, stdin) => new Promise((re
     if (killTimer) clearTimeout(killTimer);
     resolve({ stdout, stderr, code, failure });
   };
+  const budget = args.includes("--draft") ? FLEET_CHECK_BUDGET_MS : FLEET_READ_BUDGET_MS;
   timer = setTimeout(() => {
     if (done) return;
     failure = "timeout";
     child.kill("SIGTERM");
     killTimer = setTimeout(() => { if (!done) child.kill("SIGKILL"); }, FLEET_COMMAND_KILL_MS);
-  }, FLEET_COMMAND_BUDGET_MS);
+  }, budget);
   child.stdout?.on("data", (chunk: Buffer) => {
     if (done) return;
     size += chunk.length;
@@ -224,12 +227,14 @@ export function rolesFromBindings(
   groups: Readonly<Record<string, string>> = {},
 ): FleetView["roles"] {
   const ordered = [...templates].sort((a, b) => b.version - a.version);
-  const fallback = (kind: GroupKind) => kind === "team" ? "Team" : kind === "committee" ? "Committee" : kind === "leadership" ? "Leadership" : "Advisor";
+  const fallback = (kind: GroupKind) => kind === "team" ? "Team" : kind === "committee" ? "Committee" : kind === "leadership" ? "Leadership" : "Advisors";
+  const keyOf = (group: GroupRef) => group.kind === "advisor" ? "advisor" : `${group.kind}/${group.groupId}`;
   const baseName = (group: GroupRef) => {
+    if (group.kind === "advisor") return "Advisors";
     const template = ordered.find((item) => item.id === group.groupId);
     if (template?.name.trim()) return template.name.trim();
     const heading = groups[`${group.kind}/${group.groupId}`];
-    if (group.kind !== "advisor" && typeof heading === "string" && heading.trim()) return capital(heading.trim());
+    if (typeof heading === "string" && heading.trim()) return capital(heading.trim());
     if (!opaqueId(group.groupId)) {
       const readable = displayRole(group.groupId);
       if (readable) return readable;
@@ -241,7 +246,7 @@ export function rolesFromBindings(
   const bases = new Map<string, string>();
   for (const { group } of parsed) {
     if (!group) continue;
-    const key = `${group.kind}/${group.groupId}`;
+    const key = keyOf(group);
     if (!bases.has(key)) { keys.push(key); bases.set(key, baseName(group)); }
   }
   const counts = new Map<string, number>();
@@ -260,7 +265,7 @@ export function rolesFromBindings(
       const last = ref.split("/").at(-1) ?? "";
       return { ref, team: "Other", name: !opaqueId(last) && displayRole(last) ? displayRole(last) : "Role", chain, avoids: independentOf[ref] ?? null };
     }
-    const team = names.get(`${group.kind}/${group.groupId}`)!;
+    const team = names.get(keyOf(group))!;
     let name = group.kind === "advisor"
       ? (opaqueId(group.groupId) ? displayRole(chain) : displayRole(group.groupId))
       : (group.slotId && !opaqueId(group.slotId) ? displayRole(group.slotId) : displayRole(chain));
@@ -337,6 +342,7 @@ export function contributeFleet(server: PluginServerContext, deps: FleetDependen
   const command = fleetCommand(config);
   const checked = new Map<string, { revision: string; chains: Record<string, string[][]>; bindings: Record<string, string> }>();
   const jobs = new Map<string, { promise: Promise<FleetApplied>; settled: boolean }>();
+  const checkJobs = new Map<string, Promise<FleetCheck>>();
   const roomJobs = new Map<string, Promise<Record<string, VendorRoom>>>();
 
   async function readView(): Promise<FleetView> {
@@ -356,7 +362,7 @@ export function contributeFleet(server: PluginServerContext, deps: FleetDependen
   }
 
   server.handle(readFleet, async () => readView());
-  server.handle(checkFleet, async (input) => {
+  async function runCheck(input: { revision: string; draft: FleetDraft }): Promise<FleetCheck> {
     const outcome = await runEdit(command, ["edit", "--draft", "-"], JSON.stringify({
       revision: input.revision, chains: input.draft.chains, bindings: input.draft.bindings,
     }));
@@ -384,6 +390,23 @@ export function contributeFleet(server: PluginServerContext, deps: FleetDependen
       })),
       restart: approval.restart, problems: [], unchanged: false,
     };
+  }
+  server.handle(checkFleet, async (input) => {
+    const key = JSON.stringify([input.revision, draftKey(input.draft)]);
+    let job = checkJobs.get(key);
+    if (!job) {
+      job = runCheck(input);
+      remember(checkJobs, key, job);
+    }
+    try {
+      const result = await waitOrRunning(job, waitMs);
+      if (result === RUNNING) return { state: "running" as const };
+      if (checkJobs.get(key) === job) checkJobs.delete(key);
+      return result;
+    } catch (error) {
+      if (checkJobs.get(key) === job) checkJobs.delete(key);
+      throw error;
+    }
   });
   server.handle(applyFleet, async (input) => {
     const draft = checked.get(input.approval);

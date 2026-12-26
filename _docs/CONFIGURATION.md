@@ -2973,7 +2973,9 @@ more registered folders it asks for `--config-dir`.
 `revision` (SHA-256 of its `fleet.yml`), `active` (whether the running service
 holds exactly that file), `folder`, `models` (`alias`, `id`, `vendor`,
 `efforts`, `free`, and `usable: false` when the model's domain is declared
-unavailable), `chains`, `bindings`, `independent_of` and `groups`. `groups`
+unavailable; `free` is true when the model's domain name ends in `-free` or
+its id ends in `:free`), `chains`, `bindings`, `independent_of` and `groups`.
+`groups`
 maps `team/<id>`, `committee/<id>` and `leadership/<id>` to the single comment
 line directly above the group's first binding, after removing a trailing
 `(ABC-123)` note, when it is at most 40 characters and does not end with a
@@ -3013,7 +3015,11 @@ failed edits aside; `SIGTERM` triggers the same undo as Ctrl+C. The plugin's
 Fleet page calls these commands through its `fleet.read`, `fleet.check`,
 `fleet.apply` and `fleet.room` RPCs; room reads ZeroSub with Limit switch's
 schema and account rule, while no answer, an unmanaged vendor or a
-signed-out/disabled account stays `unknown`.
+signed-out/disabled account stays `unknown`. A check waits at most 20 seconds
+per plugin call and then answers `{state: "running"}`; repeating the same
+revision and draft joins that check, and its answer leaves the map once it has
+been read. The program stops a check after 90 seconds and a read after 20
+seconds.
 
 To see how many approved roles the watcher still covers after the change, name
 the watcher in `orchestration/tooling.yml`. `label` is its launchd label and

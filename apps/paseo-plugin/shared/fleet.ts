@@ -43,9 +43,12 @@ const change = z.object({
 });
 export const readFleet = defineRpc({ name: "fleet.read", input: z.object({}), output: fleetViewSchema });
 /** Writes nothing. `approval` names exactly the change that was shown. */
+const fleetCheckSchema = z.object({ approval: z.string().nullable(), changes: z.array(change), restart: z.boolean(), problems: z.array(z.string()), unchanged: z.boolean().optional() });
+/** A check that is still busy after the plugin wait answers running; the page asks again with the same draft. */
 export const checkFleet = defineRpc({ name: "fleet.check", input: z.object({ revision: z.string(), draft: fleetDraftSchema }),
-  output: z.object({ approval: z.string().nullable(), changes: z.array(change), restart: z.boolean(), problems: z.array(z.string()), unchanged: z.boolean().optional() }) });
-export type FleetCheck = z.infer<typeof checkFleet.output>;
+  output: z.union([z.object({ state: z.literal("running") }), fleetCheckSchema]) });
+export type FleetCheck = z.infer<typeof fleetCheckSchema>;
+export type FleetCheckResult = z.infer<typeof checkFleet.output>;
 export const fleetAppliedSchema = z.object({ state: z.enum(["applied", "restored", "uncertain"]), message: z.string() });
 export type FleetApplied = z.infer<typeof fleetAppliedSchema>;
 export const fleetApplyResultSchema = z.union([z.object({ state: z.literal("running") }), fleetAppliedSchema]);
@@ -59,6 +62,23 @@ export type FleetRoomResult = z.infer<typeof readFleetRoom.output>;
 
 export const draftOf = (view: FleetView): FleetDraft => ({ chains: view.chains,
   bindings: Object.fromEntries(view.roles.map((role) => [role.ref, role.chain])) });
+/** Stable identity of one page draft; a check and its pollers share it. */
+export const draftKey = (draft: FleetDraft) => JSON.stringify({ chains: draft.chains, bindings: draft.bindings });
+/** Waits on one check until it answers; an answer for another current draft is never accepted. */
+export async function pollCheck(
+  request: (input: { revision: string; draft: FleetDraft }) => Promise<FleetCheckResult>,
+  input: { revision: string; draft: FleetDraft },
+  current: () => { revision: string; draft: FleetDraft } | null,
+  wait: (ms: number) => Promise<void> = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+): Promise<FleetCheck | { stale: true }> {
+  for (;;) {
+    const reply = await request(input);
+    if ("state" in reply) { await wait(1000); continue; }
+    const now = current();
+    if (!now || now.revision !== input.revision || draftKey(now.draft) !== draftKey(input.draft)) return { stale: true };
+    return reply;
+  }
+}
 export const stepsOf = (draft: FleetDraft, ref: string): readonly string[][] => draft.chains[draft.bindings[ref] ?? ""] ?? [];
 export const sharedWith = (view: FleetView, draft: FleetDraft, ref: string): FleetRole[] =>
   view.roles.filter((role) => role.ref !== ref && draft.bindings[role.ref] === draft.bindings[ref]);
@@ -93,11 +113,21 @@ export const orderedTeams = (view: FleetView): string[] => {
   return [...teams.filter((team) => leadership.has(team)), ...teams.filter((team) => !leadership.has(team))];
 };
 
-/** Vendors the room line reports: proper vendor names, never one used only by free models. */
-export const roomVendors = (models: readonly FleetModel[]): string[] => {
-  const paid = new Set(models.filter((model) => !model.free).map((model) => model.vendor));
-  return [...new Set(models.map((model) => model.vendor))].filter((vendor) => paid.has(vendor));
-};
+type RoomVendorsInput = { models: readonly FleetModel[]; roles?: readonly FleetRole[]; chains?: FleetView["chains"] };
+/** Vendors the room line reports: used by a role now, not free, Claude then ChatGPT first, then file order. */
+export function roomVendors(input: RoomVendorsInput): string[];
+export function roomVendors(models: readonly FleetModel[]): string[];
+export function roomVendors(input: RoomVendorsInput | readonly FleetModel[]): string[] {
+  const view = Array.isArray(input) ? null : input as RoomVendorsInput;
+  const models = view ? view.models : input as readonly FleetModel[];
+  const used = view?.roles && view.chains
+    ? new Set(view.roles.flatMap((role) => (view.chains![role.chain] ?? []).flat().map((name) => parseStep(name).alias)))
+    : null;
+  const vendors = [...new Set(models.filter((model) => !model.free && (!used || used.has(model.alias))).map((model) => model.vendor))];
+  const rank = (vendor: string) => familyForVendor(vendor) === "claude" ? 0 : familyForVendor(vendor) === "codex" ? 1 : 2;
+  return vendors.map((vendor, index) => ({ vendor, index, rank: rank(vendor) }))
+    .sort((left, right) => left.rank - right.rank || left.index - right.index).map(({ vendor }) => vendor);
+}
 
 /** An apply error means restored only before any poll; once work may have started it is uncertain. */
 export const applyErrorResult = (message: string, first: boolean): FleetApplied =>

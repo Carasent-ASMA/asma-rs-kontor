@@ -62,16 +62,23 @@ describe("Fleet page fixture", () => {
     expect(check.problems).toEqual([]);
   });
 
-  it("shows the naming and vendor label rules without raw IDs or free-only vendors", async () => {
+  it("shows the round-two naming and vendor label rules without raw IDs or unused vendors", async () => {
     const { fleetRpc } = await fixture("");
     const view = await fleetRpc("fleet.read", {}) as FleetView;
     const visible = view.roles.map((role) => `${role.team} · ${role.name}`).join("\n");
     for (const line of ["Leadership · LSA", "Leadership · TPM", "Standard work · Implement", "Standard work · Verify",
       "Team 1 · Browser verify", "Team 2 · PR check", "Independent review Committee · Reviewer A", "Hard decision · Judge",
-      "Advisor · LSA advisor", "Hard question · Hard question"]) expect(visible).toContain(line);
+      "Advisors · LSA advisor", "Advisors · Hard question"]) expect(visible).toContain(line);
+    expect(visible).not.toContain("Advisor · LSA advisor");
+    expect(visible).not.toContain("Hard question · Hard question");
     expect(visible).not.toMatch(/[0-9a-f]{8}-[0-9a-f]{4}-|0123456789abcdef|01a02d00/);
-    const vendors = roomVendors(view.models);
-    expect(vendors).toEqual(["anthropic", "openai", "deepseek", "xai", "meta", "cursor", "nvidia"]);
-    expect(vendors.map(vendorLabel)).toEqual(["Claude", "ChatGPT", "DeepSeek", "xAI", "Meta", "Cursor", "NVIDIA"]);
+    const advisors = view.roles.filter((role) => role.ref.startsWith("advisor/"));
+    expect(advisors.map((role) => [role.team, role.name])).toEqual([["Advisors", "LSA advisor"], ["Advisors", "Hard question"]]);
+    const vendors = roomVendors(view);
+    expect(vendors).toEqual(["anthropic", "openai", "deepseek", "meta", "cursor", "xai", "nvidia"]);
+    expect(vendors.map(vendorLabel)).toEqual(["Claude", "ChatGPT", "DeepSeek", "Meta", "Cursor", "xAI", "NVIDIA"]);
+    expect(vendors).not.toContain("unknown");
+    expect(vendors).not.toContain("zhipu");
+    expect(vendors).not.toContain("example");
   });
 });

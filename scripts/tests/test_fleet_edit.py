@@ -203,6 +203,25 @@ def test_read_is_a_policy_view_without_writes_or_selection_move(kontor, monkeypa
     assert view["active"] is False and state_of(kontor) == before
 
 
+def test_round2_point3_free_models_follow_domain_suffix_and_id_suffix(tmp_path, monkeypatch):
+    raw = FLEET.replace(
+        "  cursor: {provider: cursor, accounts: [cursor-a]}\n",
+        "  cursor: {provider: cursor, accounts: [cursor-a]}\n"
+        "  opencode-free: {provider: opencode, accounts: [opencode-free], model_prefix: \"opencode-free/\"}\n",
+    ).replace(
+        "  old: {domain: retired, id: retired/old, vendor: xai, efforts: []}\n",
+        "  old: {domain: retired, id: retired/old, vendor: xai, efforts: []}\n"
+        "  free-domain: {domain: opencode-free, id: opencode-free/model, vendor: opencode, efforts: []}\n"
+        "  paid-service: {domain: opencode, id: opencode-free/model, vendor: opencode, efforts: []}\n",
+    )
+    kontor = custom_service(tmp_path, monkeypatch, raw)
+    view = edit.read(kontor.config)
+    models = {item["alias"]: item for item in view["models"]}
+    assert models["free-domain"]["free"] is True
+    assert models["paid-service"]["free"] is False
+    assert models["free-a"]["free"] is True
+
+
 def test_check_writes_nothing_then_apply_activates_the_rewritten_file(
     kontor, monkeypatch, capsys
 ):

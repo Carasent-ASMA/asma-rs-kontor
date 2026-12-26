@@ -86,7 +86,7 @@ describe("fleet server program and view", () => {
         avoids: "team/01936f5a-0000-7000-8000-000000000001/builder" },
     ]);
     const fallback = rolesFromBindings({ "committee/t/rev-a": "review", "advisor/helper": "lead" }, {}, TEMPLATES);
-    expect(fallback.map((role) => [role.team, role.name])).toEqual([["T", "Rev A"], ["Helper", "Helper"]]);
+    expect(fallback.map((role) => [role.team, role.name])).toEqual([["T", "Rev A"], ["Advisors", "Helper"]]);
   });
 
   it("point8 names roles and groups from headings and readable parts without showing IDs or hashes", () => {
@@ -126,13 +126,21 @@ describe("fleet server program and view", () => {
     expect(visible["team/01936f5a-0000-7000-8000-000000000001/builder"]).toEqual(["Plan and build", "Builder"]);
     expect(visible["committee/01991c00-0000-7000-8000-000000000001/reviewer-a"]).toEqual(["Independent review Committee", "Reviewer A"]);
     expect(visible["committee/hard-decision/judge"]).toEqual(["Hard decision", "Judge"]);
-    expect(visible["advisor/01a02d00-0000-7000-8000-00000000ad01"]).toEqual(["Advisor", "LSA advisor"]);
-    expect(visible["advisor/hard-question"]).toEqual(["Hard question", "Hard question"]);
+    expect(visible["advisor/01a02d00-0000-7000-8000-00000000ad01"]).toEqual(["Advisors", "LSA advisor"]);
+    expect(visible["advisor/hard-question"]).toEqual(["Advisors", "Hard question"]);
     expect(visible["leadership/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/lsa"]).toEqual(["Core leadership", "LSA"]);
     expect(visible["leadership/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/tpm"]).toEqual(["Core leadership", "TPM"]);
     const text = roles.map((role) => `${role.team} ${role.name}`).join(" ");
     expect(text).not.toMatch(/[0-9a-f]{8}-[0-9a-f]{4}-|0123456789abcdef|01a02d00/);
     expect(visible["team/01936f5a-0000-7000-8000-000000000102/verify"]![0]).not.toBe(visible["team/01936f5a-0000-7000-8000-000000000002/researcher-a"]![0]);
+  });
+
+  it("round2 point2 puts every advisor in one Advisors group", () => {
+    const roles = rolesFromBindings({
+      "advisor/01a02d00-0000-7000-8000-00000000ad01": "lsa-advisor",
+      "advisor/hard-question": "audit",
+    }, {}, []);
+    expect(roles.map((role) => [role.team, role.name])).toEqual([["Advisors", "LSA advisor"], ["Advisors", "Hard question"]]);
   });
 
   it("reads the policy view from the configured program without extra environment", async () => {
@@ -231,6 +239,29 @@ describe("fleet server check and apply", () => {
     const result = await missing.call("fleet.apply", { approval: "digest-1" }) as { state: string; message: string };
     expect(result).toEqual({ state: "uncertain", message: FLEET_MISSING_MESSAGE });
     expect(result.state).not.toBe("applied");
+  });
+
+  it("round2 point1 answers running for a busy check, joins the same draft, and drops the answer once read", async () => {
+    vi.useFakeTimers();
+    try {
+      const runEdit = vi.fn(() => new Promise<EditOutcome>((resolve) => {
+        setTimeout(() => resolve(editOutcome(approvalDocument())), 30_000);
+      }));
+      const { call } = setup({ waitMs: 20_000, runEdit });
+      const input = { revision: REVISION, draft: DRAFT };
+      const first = call("fleet.check", input);
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(await first).toEqual({ state: "running" });
+      expect(runEdit).toHaveBeenCalledTimes(1);
+      expect(await call("fleet.check", { revision: REVISION, draft: structuredClone(DRAFT) })).toMatchObject({ approval: "digest-1" });
+      expect(runEdit).toHaveBeenCalledTimes(1);
+      const third = call("fleet.check", input);
+      expect(runEdit).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(await third).toEqual({ state: "running" });
+      expect(await call("fleet.check", input)).toMatchObject({ approval: "digest-1" });
+      expect(runEdit).toHaveBeenCalledTimes(2);
+    } finally { vi.useRealTimers(); }
   });
 
   it("point11 clears a settled apply job on a new check but never clears a running one", async () => {

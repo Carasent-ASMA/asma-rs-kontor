@@ -2372,18 +2372,19 @@ without editing the file by hand. It shows each team and role with its ordered
 steps, free models and the room each vendor reports, and keeps unavailable
 domains (`usable: false`) out of the model choices. Group names prefer the
 template name, then the `groups` heading, then a readable last part, then
-`Team`, `Committee`, `Leadership` or `Advisor`; IDs and hashes are never
-shown, duplicate group names are told apart, and leadership comes first. Role
-names are sentence case with known abbreviations (`LSA`, `TPM`, `PR`, `QA`,
-`UX`) and single letters upper case; an advisor with an ID takes its name from
-its chain. The fleet is shown immediately; vendor room arrives later from
-`fleet.room`, which reads ZeroSub through the same schema and account rule as
-Limit switch. The room line uses proper vendor labels (`Meta`, `Cursor`,
-`NVIDIA`, `xAI`, `DeepSeek`, with Limit switch's Claude and ChatGPT), leaves
-out vendors used only through free models, and treats an unmanaged vendor, a
-signed-out or disabled account, malformed state or no answer as `unknown`,
-never `ready`. A settled room read is dropped once read so the next opening
-asks again.
+`Team`, `Committee` or `Leadership`, while every advisor belongs to one
+`Advisors` group; IDs and hashes are never shown, duplicate group names are
+told apart, and leadership comes first. Role names are sentence case with known
+abbreviations (`LSA`, `TPM`, `PR`, `QA`, `UX`) and single letters upper case; an
+advisor with an ID takes its name from its chain. The fleet is shown
+immediately; vendor room arrives later from `fleet.room`, which reads ZeroSub
+through the same schema and account rule as Limit switch. The room line asks
+only for vendors of non-free models that a role's current chain uses, in the
+order Claude, ChatGPT, then as the models appear in the file, using proper
+labels (`Meta`, `Cursor`, `NVIDIA`, `xAI`, `DeepSeek`, with Limit switch's
+Claude and ChatGPT). It treats an unmanaged vendor, a signed-out or disabled
+account, malformed state or no answer as `unknown`, never `ready`. A settled
+room read is dropped once read so the next opening asks again.
 
 `fleet.read`, `fleet.check`, `fleet.apply` and `fleet.room` call
 `kontor-fleet` beside the configured `KONTOR_PLUGIN_CLI_COMMAND` (or
@@ -2395,14 +2396,19 @@ the page instead of guessing.
 
 A check keeps the draft under its approval digest, writes nothing, and lists
 each changed role before and after with changed settings and the first usable
-model now. Applying sends the same draft and digest; the detached process
-outlives a plugin reload and keeps the exit code's JSON reason. Repeated calls
-with the same approval join that one process; a call that is still busy after
-20 seconds answers `running`, so the page asks again without holding any single
-plugin call past 25 seconds. A new check giving the same approval clears a
-settled apply job, never a running one. A read or check that hangs is stopped
-with `SIGTERM` first and `SIGKILL` a few seconds later so the program can remove
-its private copy. The program's answer maps to `applied` only for `applied` or
+model now. Repeated calls with the same revision and draft join that one
+program; a check that is still busy after 20 seconds answers
+`{state: "running"}`, the page asks again with the same draft while showing
+that it is checking, and the answer leaves the map once it has been read.
+Edits made while a check runs are never approved with the old answer. Applying
+sends the same draft and digest; the detached process outlives a plugin reload
+and keeps the exit code's JSON reason. Repeated calls with the same approval
+join that one process; a call that is still busy after 20 seconds answers
+`running`, so the page asks again without holding any single plugin call past
+Paseo's 25-second limit. A new check giving the same approval clears a settled
+apply job, never a running one. A read is stopped after 20 seconds and a check
+after 90 seconds, with `SIGTERM` first and `SIGKILL` a few seconds later so the
+program can remove its private copy. The program's answer maps to `applied` only for `applied` or
 `unchanged`, `restored` for a refusal or restored fleet, and `uncertain` for
 anything unclear; `reason` is shown as given. After `uncertain` the page reads
 the active fleet again; `Review the change again.` is restored only on the

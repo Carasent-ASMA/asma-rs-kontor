@@ -668,14 +668,15 @@ def _read(config: Path) -> dict:
         raise ApplyError("Invalid fleet policy.")
     for alias, raw in raw_models.items():
         model = direct._mapping(raw)
-        model_id, efforts = model.get("id"), model.get("efforts", [])
+        model_id, domain, efforts = model.get("id"), model.get("domain"), model.get("efforts", [])
         models.append({
             "alias": alias,
             "id": model_id,
             "vendor": model.get("vendor"),
             "efforts": [str(item) for item in efforts] if isinstance(efforts, list) else [],
-            "free": isinstance(model_id, str) and model_id.endswith(":free"),
-            "usable": model.get("domain") not in disabled,
+            "free": ((isinstance(model_id, str) and model_id.endswith(":free"))
+                     or (isinstance(domain, str) and domain.endswith("-free"))),
+            "usable": domain not in disabled,
         })
     rules = direct._mapping(policy.get("rules", {}))
     independent = rules.get("independent_of", {})

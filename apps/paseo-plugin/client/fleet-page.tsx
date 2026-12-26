@@ -1,8 +1,8 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import { TextInput } from "@getpaseo/plugin/client/react-native";
 import { useRpc } from "@getpaseo/plugin/client";
-import { applyErrorResult, applyFleet, changedRoles, checkFleet, draftOf, editSteps, firstOpen, isChanged, orderedTeams, parseStep, readFleet, readFleetRoom, roomVendors, sharedWith, stepRoom, stepsOf, vendorLabel,
+import { applyErrorResult, applyFleet, changedRoles, checkFleet, draftOf, editSteps, firstOpen, isChanged, orderedTeams, parseStep, pollCheck, readFleet, readFleetRoom, roomVendors, sharedWith, stepRoom, stepsOf, vendorLabel,
   type FleetApplied, type FleetApplyResult, type FleetCheck, type FleetDraft, type FleetRole, type FleetRoomResult, type FleetView } from "../shared/fleet";
 import { Choices } from "./model-picker";
 import { Action, Card, CONTROL_HEIGHT, Copy, Disclosure, IconButton, pressFeedback, type Colors } from "./page-controls";
@@ -128,14 +128,23 @@ export function FleetPage({ colors, compact, hostId }: { colors: Colors; compact
   const [view, setView] = useState<FleetView | null>(null), [draft, setDraft] = useState<FleetDraft | null>(null);
   const [selected, setSelected] = useState<string | null>(null), [review, setReview] = useState<FleetCheck | null>(null);
   const [busy, setBusy] = useState(false), [message, setMessage] = useState<{ text: string; good: boolean } | null>(null);
+  const latest = useRef<{ revision: string | null; draft: FleetDraft | null }>({ revision: null, draft: null });
+  latest.current = { revision: view?.revision ?? null, draft };
   const load = async () => {
-    try { const next = await read({}); setView((current) => ({ ...next, room: current && current.revision === next.revision ? current.room : [] })); setDraft(draftOf(next)); }
-    catch (error) { setView(null); setDraft(null); setMessage({ text: problemOf(error, "The fleet could not be read. Try again."), good: false }); }
+    try {
+      const next = await read({}), nextDraft = draftOf(next);
+      latest.current = { revision: next.revision, draft: nextDraft };
+      setView((existing) => ({ ...next, room: existing && existing.revision === next.revision ? existing.room : [] }));
+      setDraft(nextDraft);
+    } catch (error) {
+      latest.current = { revision: null, draft: null };
+      setView(null); setDraft(null); setMessage({ text: problemOf(error, "The fleet could not be read. Try again."), good: false });
+    }
   };
   useEffect(() => { void load(); }, []);
   useEffect(() => {
     if (!view) return;
-    const vendors = roomVendors(view.models);
+    const vendors = roomVendors(view);
     if (!vendors.length) return;
     let active = true, revision = view.revision;
     const loadRoom = async () => {
@@ -159,11 +168,23 @@ export function FleetPage({ colors, compact, hostId }: { colors: Colors; compact
   if (!view || !draft) return <View style={{ padding: 12, gap: 8 }}><Copy colors={colors}>{message?.text ?? "Reading the fleet…"}</Copy>{message ? <Action small label="Try again" colors={colors} onPress={() => { setMessage(null); void load(); }} /> : null}</View>;
   const changed = changedRoles(view, draft), pending = isChanged(view, draft) || !view.active;
   const role = view.roles.find((item) => item.ref === selected);
-  const edit = (next: FleetDraft) => { setDraft(next); setMessage(null); };
+  const edit = (next: FleetDraft) => { latest.current = { ...latest.current, draft: next }; setDraft(next); setMessage(null); };
   const prepare = async () => {
+    const sent = draft, revision = view.revision;
     setBusy(true);
-    try { setReview(await check({ revision: view.revision, draft })); setMessage(null); }
-    catch (error) { setMessage({ text: problemOf(error, "Kontor could not check this change. Nothing changed."), good: false }); }
+    try {
+      const reply = await pollCheck(check, { revision, draft: sent }, () => {
+        const now = latest.current;
+        return now.revision !== null && now.draft !== null ? { revision: now.revision, draft: now.draft } : null;
+      });
+      if ("stale" in reply) {
+        setReview(null);
+        setMessage({ text: "The fleet changed while Kontor checked it. Review the change again.", good: false });
+        return;
+      }
+      setReview(reply);
+      setMessage(null);
+    } catch (error) { setMessage({ text: problemOf(error, "Kontor could not check this change. Nothing changed."), good: false }); }
     finally { setBusy(false); }
   };
   const commit = async () => {
