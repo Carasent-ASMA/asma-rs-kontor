@@ -9800,6 +9800,9 @@ impl SqliteStore {
                         completion.project_id,
                         pin.task_id,
                     )?);
+                    present.extend(
+                        self.list_settled_turn_artifact_keys(completion.project_id, pin.task_id)?,
+                    );
                     for previous in next.historical_evidence[..index]
                         .iter()
                         .filter(|record| record.generation == next.generation)
@@ -10970,6 +10973,11 @@ impl SqliteStore {
                     "the completion run moved since the caller read it",
                 ));
             }
+            self.guard_completion_history(
+                &transaction,
+                next,
+                CompletionWrite::Advance(expected_revision),
+            )?;
             let changed = transaction
                 .execute(
                     "UPDATE epic_completion

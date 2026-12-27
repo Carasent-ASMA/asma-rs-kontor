@@ -9894,6 +9894,325 @@ fn a_completion_commit_refuses_command_scope_and_unchanged_state_mismatches() {
     ));
 }
 
+/// The store's transactional historical-evidence fence is as strong as the
+/// daemon admission predicate: a key already claimed by a settled role turn is
+/// present evidence and cannot be dispositioned as historically missing.
+#[test]
+fn completion_history_fence_treats_settled_turn_claims_as_present() {
+    let fixture = fixture();
+    let epic = MiniProjectId::generate();
+    fixture
+        .store
+        .create_mini_project(&NewMiniProject {
+            id: epic,
+            project_id: fixture.project,
+            name: name("Historical fence epic"),
+            created_at: now(),
+        })
+        .expect("the epic exists");
+    let workflow = with_workflow(&fixture);
+    fixture
+        .store
+        .append_gate_evaluation(&NewGateEvaluation {
+            project_id: fixture.project,
+            workflow_id: workflow,
+            gate: GateKey::parse("zz.gate").expect("the gate"),
+            verdict: GateVerdict::Passed,
+            evaluator_role: role("zz.reviewer"),
+            evaluator_account: fixture.account,
+            evidence: vec![artifact("zz.output")],
+            agent_run_id: None,
+            session_evidence: None,
+            reviewer_principal: None,
+            policy_evaluation_id: None,
+            recorded_at: now(),
+        })
+        .expect("the gate passes");
+
+    let team_run = with_team_run(&fixture, now());
+    let run = AgentRunId::generate();
+    fixture
+        .store
+        .create_agent_run(&NewAgentRun {
+            id: run,
+            project_id: fixture.project,
+            team_run_id: team_run,
+            parent_agent_run_id: None,
+            role: role("zz.maker"),
+            account_profile_id: Some(fixture.account),
+            binding: None,
+            created_at: now(),
+        })
+        .expect("the seat is created");
+    fixture
+        .store
+        .settle_role_turn(&kontor_store::NewRoleTurn {
+            id: kontor_core::id::RoleTurnId::generate(),
+            project_id: fixture.project,
+            task_id: fixture.task,
+            team_run_id: team_run,
+            agent_run_id: run,
+            role_slot_id: kontor_core::id::RoleSlotId::parse("zz.maker").expect("a slot"),
+            idempotency_key: "turn-completion-history-fence".to_owned(),
+            task_revision: AggregateRevision::INITIAL,
+            binding_generation: 1,
+            runtime_proof: Some(runtime_turn_proof()),
+            authority_tier: "operator",
+            account_profile: Some(fixture.account),
+            artifacts: [artifact("zz.output")].into_iter().collect(),
+            evidence_hash: ContentHash::of(b"settled claim"),
+            settled_at: now(),
+        })
+        .expect("the turn settles with the declared key");
+
+    let connection = Connection::open(&fixture.path).expect("the database opens");
+    connection
+        .execute(
+            "UPDATE tasks
+                SET mini_project_id = ?2, state = 'done', imported_state = NULL,
+                    revision = revision + 1
+              WHERE id = ?1",
+            rusqlite::params![fixture.task.to_string(), epic.to_string()],
+        )
+        .expect("the task is natively done in the epic");
+    let task = fixture
+        .store
+        .get_task(fixture.project, fixture.task)
+        .expect("the task reads")
+        .expect("the task exists");
+    let workflow = fixture
+        .store
+        .get_active_task_workflow(fixture.project, fixture.task)
+        .expect("the workflow reads")
+        .expect("the workflow exists");
+    let compiled =
+        kontor_scheduler::compile(kontor_scheduler::operational_default().expect("a profile"))
+            .expect("the profile compiles");
+    let mut state = kontor_scheduler::start(
+        &compiled,
+        SeatBindingId::generate(),
+        vec![kontor_policy::TicketRequirement {
+            task_id: fixture.task,
+            goals: BTreeSet::new(),
+            evidence: BTreeSet::from([name("zz.output")]),
+        }],
+    )
+    .expect("the completion starts");
+    let packet = "Verified current-source packet";
+    state
+        .historical_evidence
+        .push(kontor_scheduler::HistoricalCompletionEvidence {
+            disposition: kontor_scheduler::HistoricalEvidenceDisposition::ProvenanceUnavailable,
+            evidence_hash: ContentHash::of(b"historical-disposition"),
+            generation: state.generation,
+            reason: "Historical provenance is unavailable".to_owned(),
+            recorded_by: kontor_scheduler::HistoricalEvidenceAuthority::Admin,
+            git_dir: "/tmp/project-a/.git".to_owned(),
+            commit: "a".repeat(40),
+            path: "evidence.md".to_owned(),
+            sha256: ContentHash::of(packet.as_bytes()),
+            packet: packet.to_owned(),
+            tasks: vec![kontor_scheduler::HistoricalTaskEvidence {
+                task_id: fixture.task,
+                expected_task_revision: task.revision,
+                workflow_id: workflow.id,
+                expected_workflow_revision: workflow.revision,
+                workflow_hash: workflow.snapshot.definition_hash.clone(),
+                artifact_keys: BTreeSet::from([name("zz.output")]),
+            }],
+        });
+    let completion = StoredEpicCompletion {
+        project_id: fixture.project,
+        mini_project_id: epic,
+        profile_id: state.profile.id.clone(),
+        profile_version: state.profile.version,
+        definition_hash: state.profile.definition_hash.clone(),
+        state: serde_json::to_value(&state).expect("the state serializes"),
+        revision: state.revision,
+        updated_at: now(),
+    };
+    let refusal = fixture
+        .store
+        .create_epic_completion(&completion)
+        .expect_err("a settled turn's claimed key is not historically missing");
+    assert!(
+        matches!(
+            &refusal,
+            RepositoryError::Conflict { subject, rule }
+                if *subject == "completion historical evidence" && rule.contains("still missing")
+        ),
+        "expected the historical-evidence fence, got {refusal:?}"
+    );
+    assert!(
+        fixture
+            .store
+            .get_epic_completion(fixture.project, epic)
+            .expect("the completion reads")
+            .is_none(),
+        "the refused completion wrote nothing"
+    );
+}
+
+/// A remediation-route write is not a back door around the append-only
+/// historical-evidence fence.
+#[test]
+fn remediation_route_refuses_removed_or_rewritten_completion_history() {
+    let fixture = fixture();
+    let epic = MiniProjectId::generate();
+    fixture
+        .store
+        .create_mini_project(&NewMiniProject {
+            id: epic,
+            project_id: fixture.project,
+            name: name("Route history epic"),
+            created_at: now(),
+        })
+        .expect("the epic exists");
+    let base_state = serde_json::json!({
+        "phase": "await_remediation",
+        "generation": 1,
+        "revision": 1,
+        "historical_evidence": [],
+    });
+    let base = StoredEpicCompletion {
+        project_id: fixture.project,
+        mini_project_id: epic,
+        profile_id: name("operational_default"),
+        profile_version: SpecVersion::parse(1).expect("a version"),
+        definition_hash: ContentHash::of(b"operational_default@1"),
+        state: base_state.clone(),
+        revision: AggregateRevision::INITIAL,
+        updated_at: now(),
+    };
+    fixture
+        .store
+        .create_epic_completion(&base)
+        .expect("the completion starts");
+    let seeded_state = serde_json::json!({
+        "phase": "await_remediation",
+        "generation": 1,
+        "revision": 1,
+        "historical_evidence": [{"reason": "retained disposition"}],
+    });
+    let connection = Connection::open(&fixture.path).expect("the database opens");
+    connection
+        .execute(
+            "UPDATE epic_completion SET state = ?3
+              WHERE project_id = ?1 AND mini_project_id = ?2",
+            rusqlite::params![
+                fixture.project.to_string(),
+                epic.to_string(),
+                seeded_state.to_string()
+            ],
+        )
+        .expect("historical history is seeded");
+    drop(connection);
+
+    for (case, history) in [
+        ("removed", serde_json::json!([])),
+        (
+            "rewritten",
+            serde_json::json!([{"reason": "rewritten disposition"}]),
+        ),
+    ] {
+        let revision = AggregateRevision::parse(2).expect("a revision");
+        let next = StoredEpicCompletion {
+            profile_id: base.profile_id.clone(),
+            profile_version: base.profile_version,
+            definition_hash: base.definition_hash.clone(),
+            state: serde_json::json!({
+                "phase": "remediating",
+                "generation": 1,
+                "revision": 2,
+                "historical_evidence": history,
+            }),
+            revision,
+            updated_at: now(),
+            ..base.clone()
+        };
+        let key = IdempotencyKey::parse(&format!("route-history-{case}")).expect("a key");
+        let intent = CanonicalDocument::from_serializable(&serde_json::json!({
+            "schema_version": 1,
+            "operation": "completion_remediate_route",
+            "round": 1,
+            "route": ContentHash::of(case.as_bytes()).as_str(),
+        }))
+        .expect("the route intent canonicalizes");
+        let command = ReceiptEnvelope::new(
+            fixture.store.realm(),
+            NewLocalCommand {
+                project_id: fixture.project,
+                receipt_id: CommandReceiptId::generate(),
+                idempotency_key: key.clone(),
+                kind: CommandKind::RemediateCompletion,
+                target: AggregateRef::MiniProject {
+                    mini_project_id: epic,
+                },
+                target_revision: AggregateRevision::INITIAL,
+                intent,
+                created_at: now(),
+            },
+        );
+        let wake = StoredCompletionWake {
+            project_id: fixture.project,
+            mini_project_id: epic,
+            completion_revision: revision,
+            reason: name("remediation_routed"),
+            seat_binding_id: SeatBindingId::generate(),
+            receipt: base.definition_hash.clone(),
+            appended_at: now(),
+            acknowledged_at: None,
+        };
+        let refusal = fixture
+            .store
+            .commit_remediation_route(
+                &command,
+                1,
+                1,
+                &next,
+                AggregateRevision::INITIAL,
+                revision,
+                &wake,
+                false,
+            )
+            .expect_err("a remediation route may not alter completion history");
+        assert!(
+            matches!(
+                &refusal,
+                RepositoryError::Conflict { subject, .. }
+                    if *subject == "completion historical evidence"
+            ),
+            "{case}: expected the historical-evidence fence, got {refusal:?}"
+        );
+        assert_eq!(
+            fixture
+                .store
+                .get_epic_completion(fixture.project, epic)
+                .expect("the completion reads")
+                .expect("it exists")
+                .state,
+            seeded_state,
+            "{case}: a refused route changes nothing"
+        );
+        assert!(
+            fixture
+                .store
+                .get_receipt_by_key(&key)
+                .expect("the receipt reads")
+                .is_none(),
+            "{case}: a refused route writes no receipt"
+        );
+        assert!(
+            fixture
+                .store
+                .list_completion_wakes(fixture.project, epic)
+                .expect("the wakes read")
+                .is_empty(),
+            "{case}: a refused route writes no wake"
+        );
+    }
+}
+
 /// One observation wakes the TPM once, however many times it is delivered.
 #[test]
 fn a_replayed_completion_wake_reuses_its_intent_instead_of_adding_a_second() {
