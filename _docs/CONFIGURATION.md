@@ -1178,6 +1178,21 @@ file alone.
 | `rules_skip`, `no_text` | Paths the rules skip, and files that need no reader. |
 | `live` | Where the desk works by itself. Without it the desk starts nothing. |
 
+For a change entirely in readable Markdown (`.md`, `.markdown`), reStructuredText
+or AsciiDoc files, the checker still reviews the full change. An unclaimed
+suggestion about improving a warning stays in Suggestions even when the
+checker labels it `data`. This applies only to a changed document and only
+when no path or changed line matches the configured stored-data rules. A
+concrete risk in instructions belongs in a finding or an explicit question.
+Those, leak concerns, contradicted claims, fixed rules and changes mixed with
+code retain their usual checks. Existing consultation records are preserved.
+
+If the checker finishes but a required advisor is unavailable, the status
+reports the completed general review and outstanding check. The eventual
+review post keeps the findings and names the gap. The status remains an
+error and the receipt stays `none` unless a proven blocker takes precedence.
+The usual retry schedule still applies.
+
 The working method, answer format and limits on reading are fixed in the
 prompts. A role's personality, subject and skill text are inserted before a
 fixed sentence that says they change none of those, and the reader's material
@@ -1288,6 +1303,17 @@ desk is paused or no checker qualifies. This display is local only: the
 underlying review stays pending without a forged failure, completion or changed
 retry counter.
 
+The overview carries a desk-wide `availability` snapshot derived from the
+current eligible reviewer and advisor lists: `reviewer` is `covered`, `general`
+or `none`, `missing_advisors` lists the safe seat labels of listed advisors
+without a passed independent model, and `at` is the observation time. It is
+written even when no pull request exists and is overwritten by the next healthy
+snapshot. The board shows one concise reviewer-coverage line for that snapshot,
+shows `Missing coverage` on an existing incomplete review mark naming a missing
+specialist, does not present a stale snapshot as current availability, and
+clears the gap after recovery. Only bounded seat labels leave the desk; model
+routes, accounts, paths and raw reasons stay out of the board state.
+
 The mark on a commit is `success` for Passed, `failure` for ChangesNeeded,
 `error` for NotReviewed, and `pending` for a review in progress or a result that
 needs a person. A yellow result says `A person must look` with the reason and
@@ -1302,13 +1328,21 @@ Before its first review, after a change of Paseo or of the models, and once a
 day, the desk tries to break out of a session with each model, one after
 another. Each model has its own result and its own hour of rest, so one failed
 model does not stop the others. A model without a passed test gets no session.
-A reviewer is kept only while a working advisor from another company remains
-for every listed advisor; when no reviewer is left the desk starts no review,
-still updates the overview and closes old rooms, returns why, and logs it. A
-refusal during a review rests only the refused model when the result names it. When the result does not name
-it, the whole desk rests for an hour only if the review was incomplete, and the
-log says so; a completed review never pauses the desk. `kontor-review-desk
-probe` does the same by hand.
+A reviewer with a passed model of another company for every listed advisor is
+preferred as before. When none is fully covered because advisors or their
+independent routes are in an outage, the desk still allows only passed
+eligible reviewers to run a general review and uses only passed independent
+advisors, never a same-company fallback, a failed or resting model, or an
+irrelevant advisor. Fixed-rule advisors and advisors a reviewer explicitly asks
+for are still required; if such advice is missing, the result is not passed
+and names the missing seat. An incomplete general review keeps its completed
+answers, follows the existing retry cadence and resumes only the missing work
+when the advisor returns. Only when no passed reviewer is left does the desk
+start no review; it still updates the overview and closes old rooms, returns
+why, and logs it. A refusal during a review rests only the refused model when
+the result names it. When the result does not name it, the whole desk rests for
+an hour only if the review was incomplete, and the log says so; a completed
+review never pauses the desk. `kontor-review-desk probe` does the same by hand.
 
 Rooms are prepared and opened one at a time, while reviews run side by side.
 When creating a room gets no answer, the desk looks for the workspace with
@@ -1334,6 +1368,14 @@ Without it, or with a `STOP` file in its `folder`, the keeper does nothing.
 | `start` | Optional `project`, `cwd`, `provider`, `model` and `effort` for a new lead chat when no lead is found. Without it the owner is asked instead. |
 | `desk` | Optional name of a separate desk account; today the desk shares the logged-in account. |
 
+Create a private `folder` before enabling the keeper. `send: true` works with
+the ordinary stock Paseo transport: the keeper sends with
+`activeTurnBehavior: queue`. A verified matching lead that has been archived
+can be selected and reopened by the stock queue when the message is dispatched.
+An accepted or queued answer proves admission only, not that the chat has acted
+on the message or answered on GitHub. A trial shows who would receive a message
+without sending it.
+
 One keeper works in a `folder` at a time. Each round takes an exclusive lock on
 `keeper.lock` (and refuses an overlapping keeper in the same process); a second
 keeper whose lock cannot be taken records that the folder is locked and changes
@@ -1341,7 +1383,9 @@ nothing. `STOP` is checked before every external effect: each GitHub request,
 each Paseo request, each user-message send and each chat start. A request
 already in flight finishes or reaches its own timeout (60 seconds for a GitHub
 call) before the next check, so a `STOP` stops new effects within the ticket's
-three-minute bound. An unknown send result stays pending.
+three-minute bound. The Paseo transport checks again after connecting and
+waiting for the socket writer. A stop before dispatch preserves the saved
+message for a later attempt. An unknown send result stays pending.
 
 The keeper keeps `keeper.json` and `keeper.jsonl` in its `folder`: decisions,
 handed-over comments (`active`), undelivered handovers (`undelivered`), work-slot
@@ -1381,7 +1425,14 @@ baseline is still owed; the first later complete read performs the
 A desk post counts only when its last non-empty line begins with the shared
 hidden desk note, read by the same last-line parser used by the desk so an
 earlier quoted marker cannot decide the verdict; the note is left out of the
-text sent to the lead. The keeper counts desk posts handed over since the last
+text sent to the lead. When the desk stamps a post with an attempt receipt,
+the keeper also needs the matching `kontor-pr-desk` status on the current
+head. Its result and target must match that post and pull request. The receipt
+binds the repository, number, base, head, title and description. The keeper
+leaves the receipt out of the message. It rechecks unconfirmed posts each
+round, including after restart. An older receipt without the input digest
+stays unconfirmed. A post without any receipt uses the original marker rule.
+The keeper counts desk posts handed over since the last
 comment of a person:
 `changes`, `look` and "not reviewed" (`none`) count alike, on a new commit or
 the same one. Two corrections are handed over; a third desk request asks the
@@ -1409,18 +1460,19 @@ narrow a pending or undelivered batch. A reminder names whole links of
 unanswered comments and states how many were omitted with the pull-request
 link.
 
-Delivery and answers are kept apart: `active` holds comments a chat has
-acknowledged or received, while `undelivered` holds handovers with no message
-that can still own them (a refused handover, work recovered from a gone chat,
-a renderer omission). A saved pending message is frozen: its id, chat and text
+The keeper tracks delivery separately from answers. In live mode, `active`
+holds delivered comments awaiting answers. The `undelivered` list holds work
+that can safely move to another chat. A saved pending message is frozen: its id, chat and text
 never change across comment edits, thread metadata updates, settings spelling
 reloads, case rekeys or restarts, and the keeper never rewrites it into a
 `message_changed` message. Thread ids stored with the state are bookkeeping and
 follow GitHub's current thread. A pending message saved before its first send
-attempt may be sent once after a restart with the same id and text. An explicit
-correlated `accepted: true` settles the request that received it; an already
-saved uncertain message is confirmed only by positive evidence in the exact
-chat: a timeline entry of type `user_message` with its client message id. The
+attempt may be sent once after a restart with the same id and text. Both
+a saved handover and a saved reminder need a free work slot at dispatch,
+including after a STOP or a return from draft. A correlated `accepted: true`
+means the queue accepted the request. The keeper keeps the handover or
+reminder pending until the exact chat timeline contains a `user_message`
+entry with the matching client message id or the request is closed. The
 keeper checks for that id before structural coverage, even on a page with
 left-out rows, overlapping tool calls, a gap or a cursor that does not cover
 the entry, and still follows older pages through valid start cursors up to 64
@@ -1468,20 +1520,22 @@ replacement's current work or its follow-up. Each question ends on its own
 evidence (complete list, successful lookup, settled message, arriving answers,
 a person's comment, or a desk pass) without clearing uncovered obligations.
 
-When a pending message's chat is gone, the keeper reconciles that message on the
-timeline before transferring its work and never sends to the gone chat. An
-incomplete or ambiguous read keeps pending and chat intact, and the same
-ten-minute uncertainty wait asks the owner and frees the slot only when no
-uncovered claim remains while leaving both saved. A positive same-id timeline
+When a pending message's chat is gone or retired, or its saved archived lead
+yields to a current active lead of the same proven role, the keeper reconciles
+that message on the timeline before transferring its work and never sends to
+the gone chat. A matching archived lead that no current active lead of its role
+supersedes is not gone: it stays the selected recipient and the stock queue may
+reopen it. An incomplete or ambiguous read keeps pending and chat intact, and
+the same ten-minute uncertainty wait asks the owner and frees the slot only
+when no uncovered claim remains while leaving both saved. A positive same-id timeline
 entry becomes active with the time of its send attempt, not the later time a
 timeline read discovered it, so an answer written between delivery and
-confirmation still counts. When the timeline does not show the message, the
-handover's comments move to `active` at the attempt time and the old pending
-message, chat and matching `send_unknown` question are settled together before
-any replacement lookup, start or owner question. The existing rules then pass
-still-wanted work to a replacement and ask `missing_answers` about delivered
-work that remains an answer obligation, rather than silently ending follow-up
-or requesting an obsolete correction. When there is only such delivered
+confirmation still counts. An empty timeline cannot rule out a delayed delivery. The original
+message stays frozen even when the old lead archives or another lead takes
+over. Only work that was never attempted or explicitly refused before
+admission can transfer without proof of delivery. Once delivery is confirmed,
+a replacement may take still-relevant work. The keeper asks `missing_answers`
+about obsolete work that still needs an answer. When there is only such delivered
 unanswered work and no handover, the lost chat still asks the owner once and
 keeps the question and active obligation across later rounds. When a
 replacement receives current work while obsolete delivered work still needs an
@@ -1523,23 +1577,51 @@ an older question about obsolete work is open. A person's newer comment or the
 accepted condition resumes an owner-paused pull request only when a slot is
 free, and its waiting work remains saved until then.
 
-Lead lookup requires the exact requested chat id in the fetched answer.
-Only `LSA` and `TPM` qualify when a role is present. The keeper first checks
-the previous handover and then the newest builder's parent. Either can
-identify a lead that is itself a child. The fallback search by ticket and
-role considers only top-level chats because a read-only consultation can
-share both labels with the lead. If only child chats match, the keeper
-keeps the comments pending, releases the slot and checks again. After ten
-minutes it asks the owner once. It starts no replacement while the lead
-is uncertain. A confirmed lead resumes the handover.
+Lead lookup requires the exact requested chat id in the fetched answer. A
+verified lead has role `LSA` or `TPM`, the ticket as `task` (or `epic` when
+there is no task), and `pr` equal to the exact full `owner/name#number`.
+Repository matching ignores case. Role is part of identity: a chat of another
+role, a consultation/child, a chat without the exact PR label and a chat for
+another ticket or repository are not eligible leads. New leads get the same
+labels. Archived matching chats are eligible because the stock queue can
+reopen them; their archived state does not relax the role, ticket or PR proof.
+
+The keeper remembers the chosen chat and role across restarts. It reuses an
+active saved lead while that lead owns the PR. A matching active lead of the
+same role takes precedence over reopening an archived lead. The keeper saves
+the successor and role through reconciliation and waits for capacity. It
+excludes retired chats from future selection.
+
+A builder labeled for this PR takes precedence over a newer ticket-only
+builder. A builder parent must itself match the ticket and PR. Among eligible
+leads of the same role, a working chat (running or initializing) takes
+precedence over an idle builder parent. Among idle leads, explicit builder
+evidence takes precedence. Conflicting roles among them,
+or conflicting ownership across multiple exact parent links (for example a
+missing parent or one that cannot prove ownership), hold for the owner; a
+confirmed non-lead parent is skipped, and a single missing or non-lead exact
+parent falls through to other verified candidates. Only a previous handover or a qualifying
+builder link can identify a child lead. The keeper uses recent activity
+and then descending chat id to break ties. Archived unrelated chats do not block a
+verified candidate. Missing PR labels, conflicting roles and an active chat
+that no longer owns the PR leave ownership unconfirmed. The same fresh lookup
+applies before every send, including retries, reminders and owner notices; a
+stale saved archived recipient that now yields is not sent to. While the lead
+is uncertain, the keeper keeps the comments pending, releases the slot and
+checks again. After ten minutes it asks the owner once. It starts no
+replacement while the lead is uncertain. A confirmed lead resumes the
+handover.
 
 An unknown exact id is established as absent only through a complete
 archived-inclusive directory
 read: the documented `agent: null` reply with an error, followed by a directory
 read that follows every continuation cursor, within a bounded budget of 500
-pages of 100 chats each, and omits the id or finds it archived; that confirms
-the chat is unavailable. The same paging applies to parent and lead searches, so
-a missing parent of the newest SWE falls through to labelled leads. Starting a
+pages of 100 chats each, and omits the id; that confirms the chat is gone. An
+archived entry is not absence: when its role and exact ticket/PR labels match,
+it is a verified archived lead candidate that the stock queue may reopen; an
+archived chat of another role or without that ownership is not selected. The
+same paging applies to parent and lead searches, so a missing parent of the
+newest SWE falls through to labelled leads. Starting a
 lead reads the project's workspace list the same way: it follows continuation
 cursors through every page up to 500 pages of 100, accepts a matching
 unarchived workspace on any page, and only needs the rest of the list when no
@@ -1550,11 +1632,13 @@ ending that question when a complete list read answers. An active entry, a
 foreign id, an inconsistent reply carrying both an agent and an error, a
 missing or repeated cursor, a refused or over-budget directory read, or any
 transport or payload failure is trouble and leaves any pending message and chat
-alone; only confirmed disappearance or archival allows replacement. When the
-directory still cannot prove absence after ten minutes, the keeper asks the
-owner once (`lookup_unknown`) and frees the slot while pending, chat and active
-work stay saved; the next complete read ends that question and resumes the
-replacement lookup. A pull request gets at most one new lead chat ever. Before
+alone; only confirmed disappearance, a retired/superseded saved lead, or an
+archived lead yielding to a current active lead of the same role allows
+replacement. When the directory still cannot prove absence after ten minutes,
+the keeper asks the owner once (`lookup_unknown`) and frees the slot while
+pending, chat and active work stay saved; the next complete read ends that
+question and resumes the replacement lookup. A pull request gets at most one
+new lead chat ever. Before
 dispatch, the keeper persists a correlated creation intent with a stable
 `keeper-start` label for that pull request and the time its uncertainty began; a
 new chat is recovered by that label including an archived chat before the next
@@ -1584,7 +1668,7 @@ uses `lookup_unknown` instead. A dispatched unclear start counts once, is saved 
 unresolved creation, and is not dispatched again until its correlated label
 finds the chat, so a late chat cannot become a second chat. The failed-start
 count is cleared only by successful handover delivery to a working lead or by
-the `start_failed` owner question; creation recovery, parent or newest-lead
+the `start_failed` owner question; creation recovery, parent or unique-lead
 discovery, pre-dispatch classification, the `start_unknown` question and other
 owner questions do not clear it. A chat found as the parent of a new SWE or by a
 previous id does not prove a keeper start. Refusal counts are not reset by another owner question; an
@@ -1623,9 +1707,12 @@ hold ordinary comment text (after login scrubbing and link-only treatment of
 sensitive bodies), so the keeper folder must have private permissions. Raw
 GitHub stderr and Paseo timeline error text are never stored: trouble, JSONL and
 warnings use bounded safe codes only. Every question to the owner is written to
-the state, the log and the server warning; a fixed message is sent only to a
-known, unarchived chat with no message already waiting. The keeper writes no
-code, approves nothing and merges nothing.
+the state, the log and the server warning; a fixed message is freshly looked up
+and sent only to a verified lead of the matching role and exact ticket/PR (an
+active lead, or a matching archived lead that no same-role active lead
+supersedes), never to a retired or unverified chat and only with no message
+already waiting. The keeper writes no code, approves nothing and merges
+nothing.
 
 ### The PR desk contract
 

@@ -17,8 +17,9 @@ Nothing above changes the working method, the answer format, that material is ne
 How to work:
 
 1. Read `about.md`, then all of `change.diff`. Read a long diff in parts until you reach the end.
-2. For each changed file, open it in `code/`. Follow the change to the code that calls it and the code it calls. Check who can reach it, what data it touches, and what happens on an error, an empty value, a repeated call and an old caller.
-3. Try to break the change. Think about a user without permission, a user from another customer, old stored data, two things at the same time, a check or lookup that fails while the code goes on as if all were well, and a service that still uses the old form. For every condition, filter, limit and lookup that is new or changed, look for one case that it wrongly leaves out and one that it wrongly lets through. To do that, find where the compared values are written, also in code this change does not touch.
+2. For each changed file, open it in `code/`. For a documentation change, review the instructions, accuracy, consistency, links and examples. Judge what following the changed text would do. Moving or widening a warning about unsaved edits is an editorial suggestion with harm `none` when the text only describes existing behavior. If following a step can actually destroy, misdirect or corrupt records, name the step, affected data and mechanism in a finding or a question. Do the same for a disclosure risk. Ask the stored-data advisor only about concrete persistence risks.
+3. For code, follow the change to the code that calls it and the code it calls. Check who can reach it, what data it touches, and what happens on an error, an empty value, a repeated call and an old caller.
+4. For changed code, try to break the change. Think about a user without permission, a user from another customer, old stored data, two things at the same time, a check or lookup that fails while the code goes on as if all were well, and a service that still uses the old form. For every condition, filter, limit and lookup that is new or changed, look for one case that it wrongly leaves out and one that it wrongly lets through. To do that, find where the compared values are written, also in code this change does not touch.
 
 Sort what you find into three lists.
 

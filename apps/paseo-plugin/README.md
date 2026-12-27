@@ -565,12 +565,43 @@ an answer loads or fails, the last one stays with the selection it belongs to. A
 host without the file says so, and the other pages keep working. CSV export holds
 every row of the current grouping.
 
-**Agent hours** add up the working time of every session, also when sessions run at
-the same time. The collector writes the seconds as `active`, one value per usage
-row: the recorded answer time where the tool keeps one, otherwise the time since the
-session's previous request, at most five minutes. Sub-agents inside one session
-share its clock. The list is optional. Without it
-the page shows tokens and cost only.
+**Agent hours and role time** add up the working time of every session, also when
+sessions run at the same time. The collector writes the seconds as `active`, one
+value per usage row: the recorded answer time where the tool keeps one, otherwise
+the time since the session's previous request, at most five minutes. Sub-agents
+inside one session share its clock. The list is optional. Without it the page shows
+Tokens and Cost only, defaults to Tokens and omits role timing. A timed host opens on
+**Hours** and **Role** and retains Tokens and Cost behavior.
+
+For a timed host the Overview draws one slim segmented role-time bar under the
+selected scope and under every Workstream, Epic and Task row (and above sessions for
+a selected task). Each line expands its named role durations and share, including
+small or missing roles, epic-only time and unattributed time. A shared scale spans
+the visible scope, the Hours + Role legend shows exact durations for the period or
+the selected daily bar, and the lower role lines stay independent of the selected
+bar. Role keys/colours group unknown roles under the shared `Other` colour while
+keeping distinct role names (`No role` for an empty session role) separate in the
+role-time detail. Role timing is reconciled with the ledger's `active` seconds and
+computed on the host as compact validated aggregates for the selected period, path
+and visible rows; raw ledger records are never sent. Ledgers without `active` stay
+supported.
+
+On task queries and selected-task paths the host also reads the validated delivery
+snapshot through the existing live report reader and joins PRs by exact issue key
+(PRs only, excluding bots). A task timeline shows recorded role totals and grouped
+Oslo-day activity from ledger hours (latest 120 active days), plus verified UTC PR
+opened/merged timestamps (at most 12 PRs per task; at most 50 visible or selected
+task timelines, with omitted rows stated). On a merged PR where both verified
+timestamps exist in order it also shows elapsed time to merge, labelled as
+`Opened to merge · 3 h 30 m`, and states that this is elapsed clock time, not
+recorded active role time. Positive sub-minute durations stay in seconds and are
+never rounded to zero. Timestamps require a precise date, time and timezone;
+date-only, ambiguous, impossible or out-of-order values are rejected at the live
+reader and shared validation boundary and remain missing. Missing, truncated or
+incomplete delivery metadata and missing PR timestamps are stated explicitly once
+while the role view stays usable. Hourly ledger buckets never imply exact work
+spans, QA waits or release times. No verified release timestamp is collected for
+live timelines, so release time is never inferred.
 
 Progress uses each captured check's aggregates; other Tokenomics pages re-cut the
 current extract at the selected cut. All usage ignores the main filters and
@@ -609,8 +640,12 @@ Reports older than 48 hours, absent/malformed live data, partial collection and
 offline/failed reads remain visible. An offline retained snapshot is marked stale
 and cannot be refreshed/exported. This is prototype support; browser rendering in
 the review harness does not qualify a physical phone or an installed Paseo build.
-The existing `apps/kontor-prototype` harness exposes synthetic `tokenomics` and
-`tokenomics-offline` scenarios without installation.
+The existing `apps/kontor-prototype` harness exposes synthetic `tokenomics`,
+`tokenomics-stages` and `tokenomics-offline` scenarios without installation.
+Timed scenarios use the production live role-time and PR-only task-timeline paths.
+Only `tokenomics-stages` attaches the optional rich `stages` fixture with synthetic
+QA rounds, waits, verified releases and seeded missing records; production reads
+return `roleTime` and `timelines` and never populate `stages`.
 
 ## Saved session summaries on stock Paseo
 
@@ -2194,6 +2229,16 @@ A merge order alone cannot. Alerts match open requests on the current commit
 and round. The 24-hour quiet filter measures time since the last desk event
 and cannot establish whether a reviewer is running. Changes compare current
 PRs with the previous visit on this host in this app session.
+
+A desk availability snapshot names whether reviewers are fully covered, only
+passed general reviewers are available, or no reviewer is available, together
+with the safe seat labels of advisors that lack independent coverage. The board
+shows one concise reviewer-coverage line for it. An incomplete review mark
+naming a missing specialist appears as missing coverage instead of a blocked
+start. The snapshot is shown even when the desk has no pull requests, clears on
+the next healthy read, is not shown for a stale snapshot, and never carries
+model routes, accounts, paths or raw desk reasons. Only bounded seat labels are
+projected.
 
 The seven Oslo days count distinct PRs per day. Retained stage records and
 dated findings provide lower bounds for reviews. Fixed findings and merged

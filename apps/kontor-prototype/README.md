@@ -98,6 +98,42 @@ bounded scrolling and complete exports. Copy CSV explicitly writes to this
 browser’s clipboard when supported; errors are shown and the harness never reads
 the clipboard. Other fixture host effects remain simulated.
 
+Timed Overview previews use the production live-style role timing derived from the
+usage ledger's `active` seconds and open on **Hours** and **Role** by default; an
+older ledger without `active` falls back to Tokens and omits role timing. It draws
+one slim segmented role bar under the selected scope and under every Workstream,
+Epic and Task row, with one exact-by-role legend and a shared scale. Each line
+toggles its own named role durations and share independently of the row name; role
+colours reuse the usage Role palette, with same-colour `Other` roles kept distinct
+in the role-time detail. Drill through All work → Workstream → Epic → Task, or group
+directly by Epics or Tickets; the selected task keeps its line above sessions.
+Open each row's **Role detail** for small or missing roles, epic-only time and
+unattributed time. **Coverage & method** holds the scale and method; the rich
+scenario also lists seeded missing records and epic-only notes.
+
+Ordinary timed task queries carry bounded PR-only live timelines: recorded role
+totals, grouped Oslo-day activity from ledger hours, verified PR opened/merged UTC
+timestamps joined by exact issue key from the validated delivery snapshot, and
+explicit missing-evidence notes. No spans, QA waits or release timestamps are
+inferred from hourly buckets.
+
+`?scenario=tokenomics-stages` additionally attaches the rich synthetic `stages`
+fixture — QA rounds, waits, verified releases and seeded missing records — and
+keeps its ticket timeline, including QA, PRs, release and missing records, behind a
+quiet **Ticket timeline** disclosure. Only this synthetic scenario populates
+`stages`; production reads and the plain `tokenomics` scenario use only the live
+role-time and PR-only timeline path without demo stages. To reproduce after the frozen install and build:
+
+```sh
+pnpm --filter @carasent/kontor-paseo-plugin-prototype build
+pnpm --filter @carasent/kontor-paseo-plugin-prototype exec vite preview --host 127.0.0.1 --port 58142 --strictPort
+```
+
+Open `http://127.0.0.1:58142/?embed=1&scenario=tokenomics-stages`. Add
+`&theme=dark` for the dark palette. All ticket, PR and release records are
+fictional; no live source is read. `?scenario=tokenomics` shows the same Overview
+with live-style role timing and PR-only task timelines but no synthetic stages.
+
 For report layout diagnostics, append `&textScale=1.3`, `1.5` or `2`. The default
 is `1`. The banner labels **SIMULATED TEXT SCALE**; native plugin Text
 props and layout scale are emulated, including Kontor’s own navigation. Paseo
@@ -238,7 +274,8 @@ All reference scenario IDs remain available. Each uses fictional data only.
 | `limit-chat-resume` | Limit chat: fictional resumed chat after the wait (simulated) |
 | `limit-chat-ask` | Limit chat: fictional Continue on sol / Stay question and messages after a press (simulated) |
 | `limit-chat-back` | Limit chat: fictional Claude has room again back offer and messages after a press (simulated) |
-| `tokenomics` | Native Tokenomics: all 19 report pages, synthetic usage/review/delivery data |
+| `tokenomics` | Native Tokenomics: all 19 report pages, synthetic usage/review/delivery data; timed Overview opens on Hours and Role with live-type role timing and bounded PR-only task timelines |
+| `tokenomics-stages` | Synthetic Overview: interactive role time by row on Hours and Role, coverage, and rich synthetic ticket timelines with QA rounds, waits, verified releases and missing-release example |
 | `tokenomics-scroll` | 73 synthetic delivery rows, continuous bounded reads and complete CSV |
 | `tokenomics-local` | The same native client over the explicit bounded server-side local report source |
 | `tokenomics-offline` | Tokenomics source becomes stale when the synthetic host disconnects |

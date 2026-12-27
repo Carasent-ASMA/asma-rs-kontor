@@ -24,7 +24,7 @@ from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import continuation, direct, follow, guidance, notice, reply, supervision
+from . import continuation, direct, follow, guidance, notice, reply, supervision, verified_qa
 
 # Only these native adapters provide independent first-turn payload evidence.
 _POOL_PROVIDERS = frozenset({"codex", "claude"})
@@ -207,17 +207,47 @@ def _named_place(place, settings):
     return dict(place, project_name=name)
 
 
-def _resolved_place(placement, settings):
+def _placement(placement):
     common = {"project_id", "workspace_id", "cwd", "commit", "task", "expires_at"}
     epic, ticket = common | {"epic"}, common | {"ticket_topic"}
-    place = guidance._fields(
+    return guidance._fields(
         placement,
         epic,
         ticket,
         epic | {"instruction_digest"},
         ticket | {"instruction_digest"},
+        epic | {"qa_bundle", "qa_digest"},
+        ticket | {"qa_bundle", "qa_digest"},
+        epic | {"aud_bundle", "aud_digest"},
+        ticket | {"aud_bundle", "aud_digest"},
     )
+
+
+def _resolved_place(placement, settings):
+    place = _placement(placement)
     return _named_place(place, settings)
+
+
+def _verified_bundle(place: dict) -> bool:
+    return verified_qa.bundle_role(place) is not None
+
+
+def _check_verified_qa(place: dict) -> None:
+    """Recheck the owner pin and clean exact linked checkout before an effect."""
+    if not _verified_bundle(place):
+        return
+    try:
+        verified_qa.require_pin(place)
+        verified_qa.checkout(
+            Path(place["cwd"]), place["commit"], timeout=_CHECKOUT_SECONDS
+        )
+    except ValueError as error:
+        reason = str(error)
+        if reason == "Checkout read timed out.":
+            raise DispatchError(_CHECKOUT_TIMEOUT + ".") from None
+        if reason in ("Checkout or branch changed.", "Checkout is not clean."):
+            raise DispatchError("Checkout changed. Preserve work.") from None
+        raise DispatchError(reason) from None
 
 
 def _checkout_changed_reason(place):
@@ -246,6 +276,9 @@ def _checkout_changed_reason(place):
 
 
 def _require_clean_checkout(place):
+    if _verified_bundle(place):
+        _check_verified_qa(place)
+        return
     try:
         _, status = continuation.snapshot(place, timeout=_CHECKOUT_SECONDS)
     except Exception as error:
@@ -310,6 +343,9 @@ def _checkout(place: dict) -> None:
         ),
         "Inherited Git checkout override.",
     )
+    if _verified_bundle(place):
+        _check_verified_qa(place)
+        return
     command = ["git", "-C", place["cwd"], "--no-optional-locks"]
     try:
         head = subprocess.check_output(
@@ -1385,6 +1421,8 @@ def _wait_turn(info, place, attempt):
 def _guard_work(place, attempt, info, rows, recovery, pool=None, *, allow_descendant=False):
     if not info["placement_unchanged"]:
         raise DispatchError("Seat changed or permission pending.")
+    if _verified_bundle(place):
+        allow_descendant = False
     anchor, work = continuation.snapshot(place, allow_descendant=allow_descendant)
     require(anchor == recovery["checkout"], "Checkout identity changed.")
     last_input = next(
@@ -1703,7 +1741,8 @@ def _supervise(
                         and (checkpoint["work"], checkpoint["seq"])
                         == _guard_work(
                             place, attempt, info, rows, recovery,
-                            allow_descendant=_recovery_descendant(recovery),
+                            allow_descendant=False if _verified_bundle(place)
+                            else _recovery_descendant(recovery),
                         ),
                         "Checkpoint changed.",
                     )
@@ -1718,7 +1757,8 @@ def _supervise(
             try:
                 work, _ = _guard_work(
                     place, attempt, info, rows, recovery,
-                    allow_descendant=_recovery_descendant(recovery),
+                    allow_descendant=False if _verified_bundle(place)
+                    else _recovery_descendant(recovery),
                 )
                 receipt["worktree_changed"] = work != recovery["attempts"][-1]["work"]
             except (OSError, ValueError):
@@ -1852,7 +1892,9 @@ def _supervise(
         if reason == "provider_exit" and attempt["provider"] != "codex":
             return receipt
         previous = recovery["attempts"]
-        allow_descendant = _allows_descendant(reason, state, info, rows)
+        allow_descendant = (
+            False if _verified_bundle(place) else _allows_descendant(reason, state, info, rows)
+        )
         restart = False
         try:
             before = guidance._hash(rows)
@@ -2120,7 +2162,17 @@ def _supervise(
                     == (recovery["checkout"], work),
                     "Work changed.",
                 )
+                if _verified_bundle(place):
+                    require(
+                        time.monotonic() - slow_started <= _SLOW_READS_LIMIT,
+                        _SLOW_CHECKS_EXPIRED,
+                    )
                 _release_guarded(project, goal, state, authorize)
+                # The last checkout and authorization reads can exhaust the budget.
+                require(
+                    time.monotonic() - slow_started <= _SLOW_READS_LIMIT,
+                    _SLOW_CHECKS_EXPIRED,
+                )
                 require(datetime.now(timezone.utc) < deadline, "Continuation expired.")
 
             try:
@@ -2513,11 +2565,7 @@ def _dispatch(
     )
     supervise = supervise and not observe
     fields = guidance._fields(assignment, guidance._ASSIGNMENT)
-    common = {"project_id", "workspace_id", "cwd", "commit", "task", "expires_at"}
-    epic, ticket = common | {"epic"}, common | {"ticket_topic"}
-    declared = guidance._fields(
-        placement, epic, ticket, epic | {"instruction_digest"}, ticket | {"instruction_digest"}
-    )
+    declared = _placement(placement)
     if "instruction_digest" in declared:
         require(
             bind_review is None and sealed_review is None and (observe or watch)
@@ -2546,6 +2594,47 @@ def _dispatch(
         re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}", goal),
         "Invalid operation ID.",
     )
+    bundle_role = verified_qa.bundle_role(declared)
+    if bundle_role:
+        if bundle_role == "AUD":
+            require(
+                role == "AUD" and fields["operation"] == "evidence-audit"
+                and binding.startswith("team/")
+                and binding.rsplit("/", 1)[-1] in {"audit", "inspector"},
+                "Verified AUD requires an ordinary team evidence-audit assignment.",
+            )
+        else:
+            require(
+                role == "QA" and fields["operation"] == "independent-verification",
+                "Verified QA requires the QA independent-verification operation.",
+            )
+        require(
+            observe or (supervise and watch),
+            f"Verified {bundle_role} requires a watched supervised placement.",
+        )
+        require(
+            bind_review is None and sealed_review is None and review_target is None,
+            f"Verified {bundle_role} cannot be combined with a formal review.",
+        )
+        try:
+            digest = verified_qa.require_pin(declared)
+            line = verified_qa.directive(
+                Path(declared[f"{bundle_role.lower()}_bundle"]), digest, role=bundle_role
+            )
+            verified_qa.checkout(
+                Path(declared["cwd"]), declared["commit"], timeout=_CHECKOUT_SECONDS
+            )
+        except ValueError as error:
+            reason = str(error)
+            if reason == "Checkout read timed out.":
+                raise DispatchError(_CHECKOUT_TIMEOUT + ".") from None
+            if reason in ("Checkout or branch changed.", "Checkout is not clean."):
+                raise DispatchError("Checkout changed. Preserve work.") from None
+            raise DispatchError(reason) from None
+        require(
+            fields["brief"].endswith("\n" + line),
+            f"Verified {bundle_role} brief must end with the exact directive line.",
+        )
     title = fields["brief"].splitlines()[0]
     require(
         fields["risk"] == "routine"
@@ -2573,7 +2662,8 @@ def _dispatch(
     except direct.yaml.YAMLError:
         raise DispatchError("Invalid fleet policy.") from None
     rules = direct._mapping(definition.get("rules", {}))
-    if binding in direct._mapping(rules.get("independent_of", {})):
+    independent = direct._mapping(rules.get("independent_of", {}))
+    if bundle_role == "AUD" or binding in independent:
         require(
             direct._names(excluded),
             "Exclude all contributor vendors for independent work.",
@@ -2604,6 +2694,9 @@ def _dispatch(
             # The initiating caller owns its lease directly, without a watch grant.
             check_inputs()
             return _release_guarded(project, goal, state, authorize)
+        recovering = state.get("phase") in ("checking", "resuming")
+        if observing or recovering:
+            check_inputs()
         if watch and owner:
             require(
                 owner == watch.get("parent")
@@ -2611,7 +2704,9 @@ def _dispatch(
                 "Original parent changed.",
             )
         check_owner = authorize()
-        if require_watch or orphan is not None or checkpoint_watch or observing:
+        # Enrollment stays binding even when the foreground caller did not require it.
+        enrolled_recovery = recovering and "watch_intent" in state
+        if bundle_role or require_watch or orphan is not None or checkpoint_watch or observing or enrolled_recovery:
             if orphan is None:
                 require(eligible(), "Watch authorization changed.")
                 require(
@@ -2623,8 +2718,6 @@ def _dispatch(
                     _check_watch(db, goal, watch)
                     if observing:
                         _check_pending(db, goal, slot, state)
-        if observing or state.get("phase") in ("checking", "resuming"):
-            check_inputs()
         return check_owner
 
     def watched_by_parent():
@@ -3015,6 +3108,11 @@ def _dispatch(
                     and candidate.get("id") == attempt_value["agent_id"],
                     "The worker changed. Run the command again.",
                 )
+                if bundle_role:
+                    check_handoff(path, host, route_value)
+                    guard()
+                    check_inputs()
+                    _deadline(place)
             except Exception as error:
                 release_error = error
                 raise
@@ -3102,7 +3200,10 @@ def _dispatch(
                 {s.get("id") for s in _native(goal)} == {a["agent_id"] for a in attempts},
                 "Existing operation needs reconciliation.",
             )
-            _checkout(place)
+            if bundle_role:
+                _workspace(place)
+            else:
+                _checkout(place)
             allow_correction = bool(
                 not attempts and correction_allowed() and not skip_correction
             )
@@ -3318,9 +3419,19 @@ def _dispatch(
             )
         labels.update(attempt=attempt["nonce"], guidance=attempt["level"])
         if placing:
+            if bundle_role and "reuse" not in attempt:
+                _check_verified_qa(place)
             check_handoff(path, host, route)
+            if bundle_role and "reuse" not in attempt:
+                # The handoff read can outlive an instruction or checkout change.
+                _require_clean_checkout(place)
             if require_watch:
                 guard()
+            if bundle_role and watch and not require_watch:
+                require(
+                    eligible() and state.get("watch_intent") == guidance._hash(watch),
+                    "Watch authorization changed.",
+                )
             check_inputs()
             _deadline(place)
             attempt["placement_expiry"] = place["expires_at"]
@@ -3332,9 +3443,13 @@ def _dispatch(
                 with guidance._history(project, wait=False) as db:
                     _check_pending(db, goal, slot, state)
                 _release_guarded(project, goal, state, authorize)
+            if initiator is not None or bundle_role:
                 _deadline(place)
                 route_window = route["receipt"]["body"]["selected_validity"]
-                _deadline({"expires_at": route_window["valid_until"]})
+                _deadline(
+                    {"expires_at": route_window["valid_until"]},
+                    _CHECKS_EXPIRED if bundle_role else "Placement window expired.",
+                )
             if "reuse" not in attempt:
                 if "correction" in attempt:
                     if correction_ready(
@@ -3431,7 +3546,11 @@ def _dispatch(
             if enrolled and not require_watch:
                 require(eligible(), "Watch authorization changed.")
             slow_started = time.monotonic()
-            _checkout(place)
+            if bundle_role:
+                _workspace(place)
+                _check_verified_qa(place)
+            else:
+                _checkout(place)
             if "reuse" in attempt:
                 _same_checkout(place, attempt["reuse"])
             expected = {a["agent_id"] for a in attempts}
@@ -3479,6 +3598,9 @@ def _dispatch(
             ):
                 require(route[key] == fresh[key], "Placement changed before delivery.")
             check_handoff(path, host, fresh)
+            if bundle_role:
+                # Recheck after native readiness and route reads, before final authorization.
+                _require_clean_checkout(place)
             if enrolled:
                 guard()
                 if not require_watch:
