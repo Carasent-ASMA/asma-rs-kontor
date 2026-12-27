@@ -123,9 +123,41 @@ function breakdownOf(acc: RoleAccumulator, plan: RoleDetailPlan): RoleTimeBreakd
   };
 }
 const validTimestamp = (value: string | null | undefined): string | null => typeof value === "string" && parseTimestamp(value) !== null ? value : null;
+const LIVE_PR_REF_LIMIT = 120;
+type RawLiveTimelinePr = Omit<LiveTimelinePr, "ref"> & { rawRef: string };
+/** Human-readable head…tail display within the schema bound; the trailing PR number stays at the end. */
+function livePrRefLabel(raw: string, collision = 0): string {
+  if (raw.length <= LIVE_PR_REF_LIMIT) return raw;
+  const marker = collision ? `~${collision}` : "", hashAt = raw.lastIndexOf("#");
+  const number = hashAt >= 0 ? raw.slice(hashAt) : "", stem = number ? raw.slice(0, hashAt) : raw;
+  const available = LIVE_PR_REF_LIMIT - 1 - marker.length;
+  const tailBudget = Math.min(available - 1, Math.max(60, number.length + 1));
+  const numberPart = number.length <= tailBudget ? number : number.slice(-tailBudget);
+  const tailStemBudget = tailBudget - numberPart.length;
+  const tailStem = tailStemBudget > 0 ? stem.slice(-tailStemBudget) : "";
+  return `${stem.slice(0, available - tailBudget)}…${marker}${tailStem}${numberPart}`;
+}
+/** Disambiguate only labels that actually collide among the displayed PRs for one timeline. */
+function livePrRefLabels(rawRefs: readonly string[]): string[] {
+  const base = rawRefs.map((raw) => livePrRefLabel(raw)), groups = new Map<string, string[]>();
+  rawRefs.forEach((raw, index) => { const label = base[index]!, group = groups.get(label); if (group) group.push(raw); else groups.set(label, [raw]); });
+  const assigned = new Map<string, string>(), used = new Set<string>();
+  for (const [label, refs] of groups) if (refs.length === 1) { assigned.set(refs[0]!, label); used.add(label); }
+  for (const [, refs] of groups) if (refs.length > 1) {
+    for (const raw of [...refs].sort((a, b) => a.localeCompare(b))) {
+      let label = "";
+      for (let collision = 1; !label; collision += 1) {
+        const candidate = livePrRefLabel(raw, collision);
+        if (!used.has(candidate)) { label = candidate; used.add(label); }
+      }
+      assigned.set(raw, label);
+    }
+  }
+  return rawRefs.map((raw) => assigned.get(raw)!);
+}
 /** Checks run once a day; after a day and a half one was missed, as in the collector's own list of gaps. */
 const CHECK_LATE_MS = 36 * 3600_000;
-export function usageView(d: UsageLedger, q: TokenomicsQuery, revision: string, limit = q.usage.rows, now = Date.now(), delivery?: TokenomicsLive["delivery"] | null): UsageView {
+function usageViewInternal(d: UsageLedger, q: TokenomicsQuery, revision: string, limit: number, now: number, delivery: TokenomicsLive["delivery"] | null | undefined, projectRoleTimeline: boolean): UsageView {
   const { by, split, path } = q.usage, measure = measureOf(d, q), generated = Date.parse(d.generated), today = dayOf(generated);
   const first = d.facts.length ? dayOf(d.facts[0]![0] * 3600000) : today;
   const chosen = periodDays({ period: q.usage.period }, today), from = chosen?.[0] ?? first, to = chosen && chosen[1] < today ? chosen[1] : today;
@@ -163,7 +195,7 @@ export function usageView(d: UsageLedger, q: TokenomicsQuery, revision: string, 
   const total = blank(), prior = blank(), rows = new Map<string, { sum: Sum; prior: number; parts: Map<string, number>; session: Session; last: number; role?: RoleAccumulator }>();
   const tools = new Map<string, { tokens: number; last: number }>(), unpriced = new Map<string, number>();
   const roleSupportedByPath = !path.some((step) => !ROLE_SCOPE_SET.has(step.by)), unsupportedRoleStep = path.find((step) => !ROLE_SCOPE_SET.has(step.by));
-  const roleRowsSupported = roleSupportedByPath && ROLE_SCOPE_SET.has(by);
+  const roleRowsSupported = projectRoleTimeline && roleSupportedByPath && ROLE_SCOPE_SET.has(by);
   const roleScope = emptyRoleAccumulator(), roleCache = new Map<string, { key: string; label: string }>(), roleLabelsByIdentity = new Map<string, string>();
   let hasActiveTime = false, epic = 0, workstream = 0;
   for (const [i, f] of d.facts.entries()) {
@@ -175,7 +207,7 @@ export function usageView(d: UsageLedger, q: TokenomicsQuery, revision: string, 
     if (f[0] < lo) { add(prior, f, hours); r.prior += size(f, hours); continue; }
     const part = partOf(s, f), value = size(f, hours), tokens = tokensOf(f);
     add(total, f, hours); add(r.sum, f, hours); r.last = Math.max(r.last, f[0]); r.parts.set(part, (r.parts.get(part) ?? 0) + value);
-    if (roleSupportedByPath && activeSeconds > 0) {
+    if (projectRoleTimeline && roleSupportedByPath && activeSeconds > 0) {
       const rawRole = s[8] || "OTHER";
       let role = roleCache.get(rawRole);
       if (!role) { role = roleOfRaw(rawRole); roleCache.set(rawRole, role); }
@@ -194,9 +226,9 @@ export function usageView(d: UsageLedger, q: TokenomicsQuery, revision: string, 
     : [key && (by === "epic" || by === "ticket") ? d.issues[key]?.[1] ?? "" : "", `${r.sum.ids.size.toLocaleString("en-US")} ${r.sum.ids.size === 1 ? "session" : "sessions"}`].filter(Boolean).join(" · ");
   const months: string[] = []; for (let m = today.slice(0, 7); m >= first.slice(0, 7); m = addDays(`${m}-01`, -1).slice(0, 7)) months.push(m);
   const visibleRows = ranked.slice(0, limit);
-  const rolePlan = planRoleDetails(roleLabelsByIdentity);
+  const rolePlan = projectRoleTimeline && d.active !== undefined ? planRoleDetails(roleLabelsByIdentity) : null;
   let roleTime: LiveRoleTiming | undefined;
-  if (d.active !== undefined) {
+  if (rolePlan) {
     const roleRows = roleRowsSupported ? visibleRows.map(([key, r]) => ({ key, ...breakdownOf(r.role ?? emptyRoleAccumulator(), rolePlan) })) : [];
     const scope = roleSupportedByPath ? breakdownOf(roleScope, rolePlan) : emptyRoleBreakdown();
     roleTime = {
@@ -208,32 +240,33 @@ export function usageView(d: UsageLedger, q: TokenomicsQuery, revision: string, 
   }
   const selectedTicketKey = path.find((step) => step.by === "ticket" && step.value)?.value ?? null;
   let timelines: LiveTimelines | undefined;
-  if (roleTime && roleSupportedByPath && (by === "ticket" || selectedTicketKey !== null)) {
-    const visibleTicketKeys = by === "ticket" && roleRowsSupported ? visibleRows.map(([key]) => key).filter((key) => key !== "") : [];
-    const orderedKeys: string[] = [];
-    if (selectedTicketKey !== null && roleTime.supported) orderedKeys.push(selectedTicketKey);
-    for (const key of visibleTicketKeys) if (!orderedKeys.includes(key)) orderedKeys.push(key);
-    const includedKeys = orderedKeys.slice(0, LIVE_TIMELINE_LIMIT), includedSet = new Set(includedKeys);
-    const omitted = visibleTicketKeys.filter((key) => !includedSet.has(key)).length;
+  if (roleTime && rolePlan && roleSupportedByPath && (by === "ticket" || selectedTicketKey !== null)) {
+    const includedKeys: string[] = [], includedSet = new Set<string>();
+    if (selectedTicketKey !== null) { includedKeys.push(selectedTicketKey); includedSet.add(selectedTicketKey); }
+    let omitted = 0;
+    if (by === "ticket" && roleRowsSupported) for (const [key] of visibleRows) {
+      if (!key || includedSet.has(key)) continue;
+      if (includedKeys.length < LIVE_TIMELINE_LIMIT) { includedKeys.push(key); includedSet.add(key); } else omitted += 1;
+    }
     if (includedKeys.length) {
       const deliverySource = delivery ?? null, available = deliverySource !== null;
       const deliveryAsOf = available ? validTimestamp(deliverySource.asOf) : null;
       const deliveryIncomplete = Boolean(deliverySource && (!deliverySource.jira || deliverySource.errors.length > 0 || deliveryAsOf === null));
-      const bots = new Set(deliverySource?.bots ?? []), prsByKey = new Map<string, { items: LiveTimelinePr[]; shipped: Set<string>; total: number }>();
+      const bots = new Set(deliverySource?.bots ?? []), prsByKey = new Map<string, { items: RawLiveTimelinePr[]; shipped: Set<string>; total: number }>();
       if (deliverySource) for (const p of deliverySource.prs) {
         if (bots.has(p.a)) continue;
         const matchingKeys = [...new Set(p.keys)].filter((key) => includedSet.has(key));
         if (!matchingKeys.length) continue;
-        const ref = p.ref.trim().slice(0, 120); if (!ref) continue;
+        const rawRef = p.ref.trim(); if (!rawRef) continue;
         const openedAt = validTimestamp(p.hc);
         let mergedAt = p.st === "merged" ? validTimestamp(p.hm) : null;
         if (openedAt && mergedAt && Date.parse(mergedAt) < Date.parse(openedAt)) mergedAt = null;
-        const item: LiveTimelinePr = { ref, title: p.t.slice(0, 200), state: p.st.slice(0, 40), openedAt, mergedAt };
+        const item: RawLiveTimelinePr = { rawRef, title: p.t.slice(0, 200), state: p.st.slice(0, 40), openedAt, mergedAt };
         for (const key of matchingKeys) {
           let acc = prsByKey.get(key);
           if (!acc) { acc = { items: [], shipped: new Set<string>(), total: 0 }; prsByKey.set(key, acc); }
-          if (acc.shipped.has(ref)) continue;
-          acc.shipped.add(ref); acc.total += 1; if (acc.items.length < LIVE_TIMELINE_PRS) acc.items.push(item);
+          if (acc.shipped.has(rawRef)) continue;
+          acc.shipped.add(rawRef); acc.total += 1; if (acc.items.length < LIVE_TIMELINE_PRS) acc.items.push(item);
         }
       }
       const pathWs = path.find((step) => step.by === "ws")?.value ?? "", pathEpic = path.find((step) => step.by === "epic")?.value ?? null;
@@ -255,11 +288,15 @@ export function usageView(d: UsageLedger, q: TokenomicsQuery, revision: string, 
         let acc = byDay.get(day); if (!acc) byDay.set(day, acc = { totalSeconds: 0, roleSeconds: new Map() });
         acc.totalSeconds += activeSeconds; addSeconds(acc.roleSeconds, role.key, activeSeconds);
       }
-      if ([...includedSet].some((key) => !meta.has(key))) {
+      const missingMeta = new Set([...includedSet].filter((key) => !meta.has(key)));
+      if (missingMeta.size) {
         for (const s of d.sessions) {
           const key = s[7] ?? "";
-          if (key && includedSet.has(key) && !meta.has(key)) meta.set(key, { ws: s[5] ?? "", epic: s[6] ?? null });
-          if ([...includedSet].every((candidate) => meta.has(candidate))) break;
+          if (key && missingMeta.has(key)) {
+            meta.set(key, { ws: s[5] ?? "", epic: s[6] ?? null });
+            missingMeta.delete(key);
+            if (!missingMeta.size) break;
+          }
         }
       }
       const workstreams = new Map(d.workstreams.map(([key, name]) => [key, name]));
@@ -269,7 +306,9 @@ export function usageView(d: UsageLedger, q: TokenomicsQuery, revision: string, 
         const info = meta.get(key) ?? { ws: pathWs, epic: pathEpic }, ws = info.ws ?? "", epic = info.epic ?? null;
         const allDays = [...(dayMaps.get(key) ?? new Map())].sort(([a], [b]) => a.localeCompare(b));
         const keptDays = allDays.length > LIVE_TIMELINE_DAYS ? allDays.slice(-LIVE_TIMELINE_DAYS) : allDays;
-        const prs = [...(prsByKey.get(key)?.items ?? [])].sort((a, b) => (a.openedAt === null ? Infinity : Date.parse(a.openedAt)) - (b.openedAt === null ? Infinity : Date.parse(b.openedAt)) || a.ref.localeCompare(b.ref));
+        const rawPrs = prsByKey.get(key)?.items ?? [], labels = livePrRefLabels(rawPrs.map((entry) => entry.rawRef));
+        const prs = rawPrs.map((entry, index) => ({ ref: labels[index]!, title: entry.title, state: entry.state, openedAt: entry.openedAt, mergedAt: entry.mergedAt }))
+          .sort((a, b) => (a.openedAt === null ? Infinity : Date.parse(a.openedAt)) - (b.openedAt === null ? Infinity : Date.parse(b.openedAt)) || a.ref.localeCompare(b.ref));
         return {
           key, summary: (d.issues[key]?.[0] ?? deliverySource?.issues[key]?.sum ?? "").slice(0, 240),
           ws: ws.slice(0, 64), wsLabel: (workstreams.get(ws) ?? ws).slice(0, 120), epic: epic ? epic.slice(0, 64) : null,
@@ -303,9 +342,13 @@ export function usageView(d: UsageLedger, q: TokenomicsQuery, revision: string, 
   };
 }
 
+export function usageView(d: UsageLedger, q: TokenomicsQuery, revision: string, limit = q.usage.rows, now = Date.now(), delivery?: TokenomicsLive["delivery"] | null): UsageView {
+  return usageViewInternal(d, q, revision, limit, now, delivery, true);
+}
+
 /** Every row of the current grouping, not just the ones on screen. */
 export function usageCsv(d: UsageLedger, q: TokenomicsQuery, revision: string): string {
-  const v = usageView(d, q, revision, Infinity), group = USAGE_GROUPS[q.usage.by];
+  const v = usageViewInternal(d, q, revision, Infinity, Date.now(), undefined, false), group = USAGE_GROUPS[q.usage.by];
   return tokenomicsCsv({ tiles: [], notes: [], tables: [{ id: "usage", title: `Usage by ${group.toLowerCase()}`, note: "", chart: false,
     columns: ["Key", "Name", "Tokens", "Uncached input", "Cache read", "Cache write", "Output", "Requests", "Sessions", "API-equivalent cost ($)", "Tokens without a price", ...(v.timed ? ["Agent hours"] : []), ...(v.prior ? [`${{ tok: "Tokens", cost: "Cost", act: "Agent hours" }[measureOf(d, q)]} in the previous period`] : [])],
     rows: v.rows.map((r) => ({ key: r.key, cells: [r.key, r.key === r.label ? r.title : r.label, r.totals.tokens, r.totals.fresh, r.totals.read, r.totals.write, r.totals.output, r.totals.requests, r.totals.sessions, r.totals.cost, r.totals.unpriced, ...(v.timed ? [r.totals.hours] : []), ...(v.prior ? [r.prior] : [])], detail: [] })) }] },

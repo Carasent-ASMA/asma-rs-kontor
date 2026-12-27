@@ -1,7 +1,8 @@
-import { useState } from "react";
+import { useRef, useState, type Ref } from "react";
 import { Pressable, Text, View } from "react-native";
 import { CONTROL_HEIGHT, DisclosureChevron, type Colors } from "./page-controls";
 import { chartColors } from "./tokenomics-charts";
+import { focusControl } from "./mobile-filters";
 import {
   formatElapsedSeconds,
   formatRoleSeconds,
@@ -57,10 +58,10 @@ const quietButtonStyle = (colors: Colors, compact: boolean, pressed: boolean, fo
   backgroundColor: pressed ? colors.surface2 : "transparent",
 });
 
-function QuietButton({ testID, label, openLabel, open, onPress, accessibilityLabel, colors, compact }: {
-  testID: string; label: string; openLabel: string; open: boolean; onPress: () => void; accessibilityLabel: string; colors: Colors; compact: boolean;
+function QuietButton({ testID, label, openLabel, open, onPress, accessibilityLabel, colors, compact, buttonRef }: {
+  testID: string; label: string; openLabel: string; open: boolean; onPress: () => void; accessibilityLabel: string; colors: Colors; compact: boolean; buttonRef?: Ref<View>;
 }) {
-  return <Pressable testID={testID} accessibilityRole="button" accessibilityLabel={accessibilityLabel} accessibilityState={{ expanded: open }} aria-expanded={open} onPress={onPress}
+  return <Pressable ref={buttonRef} testID={testID} accessibilityRole="button" accessibilityLabel={accessibilityLabel} accessibilityState={{ expanded: open }} aria-expanded={open} onPress={onPress}
     style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => quietButtonStyle(colors, compact, pressed, focused)}>
     <View style={{ flexDirection: "row", alignItems: "center", gap: 2 }}>
       <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16, fontWeight: "500" }}>{open ? openLabel : label}</Text>
@@ -301,11 +302,12 @@ function TicketTimeline({ ticket, colors, compact, asOfMs, onClose }: { ticket: 
 export function TicketTimelineDisclosure({ ticket, colors, compact, asOfMs, testID }: {
   ticket: StageTicketView; colors: Colors; compact: boolean; asOfMs: number; testID?: string;
 }) {
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(false), toggle = useRef<View | null>(null);
+  const close = () => { setOpen(false); focusControl(toggle.current); };
   return <View style={{ marginTop: 2 }}>
-    <QuietButton testID={testID ?? `ticket-timeline-toggle-${ticket.key}`} label="Ticket timeline" openLabel="Hide ticket timeline" open={open} onPress={() => setOpen(!open)}
+    <QuietButton buttonRef={toggle} testID={testID ?? `ticket-timeline-toggle-${ticket.key}`} label="Ticket timeline" openLabel="Hide ticket timeline" open={open} onPress={() => setOpen(!open)}
       accessibilityLabel={`${open ? "Hide" : "Show"} ticket timeline for ${ticket.key}: QA, PRs, release and missing records`} colors={colors} compact={compact} />
-    {open ? <TicketTimeline ticket={ticket} colors={colors} compact={compact} asOfMs={asOfMs} onClose={() => setOpen(false)} /> : null}
+    {open ? <TicketTimeline ticket={ticket} colors={colors} compact={compact} asOfMs={asOfMs} onClose={close} /> : null}
   </View>;
 }
 
@@ -464,11 +466,12 @@ export function LiveTicketTimeline({ timeline, colors, compact, onClose, roleLab
 export function LiveTicketTimelineDisclosure({ timeline, colors, compact, testID, roleLabels }: {
   timeline: LiveTicketTimeline; colors: Colors; compact: boolean; testID?: string; roleLabels?: Readonly<Record<string, string>>;
 }) {
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(false), toggle = useRef<View | null>(null);
+  const close = () => { setOpen(false); focusControl(toggle.current); };
   return <View style={{ marginTop: 2 }}>
-    <QuietButton testID={testID ?? `ticket-timeline-toggle-${timeline.key}`} label="Ticket timeline" openLabel="Hide ticket timeline" open={open} onPress={() => setOpen(!open)}
+    <QuietButton buttonRef={toggle} testID={testID ?? `ticket-timeline-toggle-${timeline.key}`} label="Ticket timeline" openLabel="Hide ticket timeline" open={open} onPress={() => setOpen(!open)}
       accessibilityLabel={`${open ? "Hide" : "Show"} ticket timeline for ${timeline.key}: recorded daily activity, PR timestamps and missing evidence`} colors={colors} compact={compact} />
-    {open ? <LiveTicketTimeline timeline={timeline} colors={colors} compact={compact} onClose={() => setOpen(false)} roleLabels={roleLabels} /> : null}
+    {open ? <LiveTicketTimeline timeline={timeline} colors={colors} compact={compact} onClose={close} roleLabels={roleLabels} /> : null}
   </View>;
 }
 
@@ -493,10 +496,12 @@ export function RoleTimeScope({ summary, stageSummary, liveTimeline, scopeName, 
 }) {
   const [coverageOpen, setCoverageOpen] = useState(false);
   const [openTicketKey, setOpenTicketKey] = useState<string | null>(null);
+  const selectedTimelineToggle = useRef<View | null>(null);
   const selectedTicket = stageSummary && ticketKey ? stageSummary.tickets.find((ticket) => ticket.key === ticketKey) : undefined;
   const liveSelected = !stageSummary && liveTimeline && ticketKey && liveTimeline.key === ticketKey ? liveTimeline : undefined;
   const selectedKey = selectedTicket?.key ?? liveSelected?.key ?? null;
   const ticketOpen = Boolean(selectedKey && openTicketKey === selectedKey);
+  const closeSelectedTimeline = () => { setOpenTicketKey(null); focusControl(selectedTimelineToggle.current); };
   const coverage = stageSummary?.coverage;
   const missingRecords = stageSummary ? missingRecordLines(stageSummary) : [];
   const ticketCounts = coverage ? `${coverage.lsa}/${coverage.tickets}, Implementation ${coverage.implementation}/${coverage.tickets}, QA ${coverage.qa}/${coverage.tickets}` : "";
@@ -514,7 +519,7 @@ export function RoleTimeScope({ summary, stageSummary, liveTimeline, scopeName, 
     {(summary.roleOverflow ?? 0) > 0 ? <Text testID="role-time-overflow" style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>{`Per-role detail is unavailable for ${summary.roleOverflow} more ${summary.roleOverflow === 1 ? "role" : "roles"} beyond the ${ROLE_TIME_DETAIL_LIMIT - 1} shown; ${summary.roleOverflow === 1 ? "it is" : "they are"} grouped under "Other roles (${summary.roleOverflow})" with exact totals.`}</Text> : null}
     <View style={{ flexDirection: "row", flexWrap: "wrap", columnGap: 10, rowGap: 0, alignItems: "center" }}>
       <QuietButton testID="stage-coverage-toggle" label="Coverage & method" openLabel="Hide coverage & method" open={coverageOpen} onPress={() => setCoverageOpen(!coverageOpen)} accessibilityLabel="Coverage, method and missing records" colors={colors} compact={compact} />
-      {selectedKey ? <QuietButton testID={`ticket-scope-timeline-toggle-${selectedKey}`} label="Ticket timeline" openLabel="Hide ticket timeline" open={ticketOpen} onPress={() => setOpenTicketKey((current) => current === selectedKey ? null : selectedKey)} accessibilityLabel={stageSummary ? `${ticketOpen ? "Hide" : "Show"} ticket timeline for ${selectedKey}: QA, PRs, release and missing records` : `${ticketOpen ? "Hide" : "Show"} ticket timeline for ${selectedKey}: recorded daily activity, PR timestamps and missing evidence`} colors={colors} compact={compact} /> : null}
+      {selectedKey ? <QuietButton buttonRef={selectedTimelineToggle} testID={`ticket-scope-timeline-toggle-${selectedKey}`} label="Ticket timeline" openLabel="Hide ticket timeline" open={ticketOpen} onPress={() => setOpenTicketKey((current) => current === selectedKey ? null : selectedKey)} accessibilityLabel={stageSummary ? `${ticketOpen ? "Hide" : "Show"} ticket timeline for ${selectedKey}: QA, PRs, release and missing records` : `${ticketOpen ? "Hide" : "Show"} ticket timeline for ${selectedKey}: recorded daily activity, PR timestamps and missing evidence`} colors={colors} compact={compact} /> : null}
     </View>
     {!stageSummary && ticketKey && !liveSelected ? <Text testID={`ticket-timeline-missing-${ticketKey}`} style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>{`Ticket timeline evidence is unavailable for ${ticketKey}; role time above remains the recorded ledger total.`}</Text> : null}
     {liveSelected && liveSelected.delivery.status === "unavailable" ? <Text testID={`ticket-timeline-missing-evidence-${liveSelected.key}`} style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>Delivery metadata is unavailable; PR timestamps and release evidence are missing.</Text> : null}
@@ -532,7 +537,7 @@ export function RoleTimeScope({ summary, stageSummary, liveTimeline, scopeName, 
         <Text selectable style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>No verified release timestamp is collected for live timelines; release time is not inferred.</Text>
       </>}
     </View> : null}
-    {selectedTicket && ticketOpen && stageSummary ? <TicketTimeline ticket={selectedTicket} colors={colors} compact={compact} asOfMs={stageSummary.asOfMs} onClose={() => setOpenTicketKey(null)} /> : null}
-    {liveSelected && ticketOpen ? <LiveTicketTimeline timeline={liveSelected} colors={colors} compact={compact} onClose={() => setOpenTicketKey(null)} roleLabels={summary.roleLabels} /> : null}
+    {selectedTicket && ticketOpen && stageSummary ? <TicketTimeline ticket={selectedTicket} colors={colors} compact={compact} asOfMs={stageSummary.asOfMs} onClose={closeSelectedTimeline} /> : null}
+    {liveSelected && ticketOpen ? <LiveTicketTimeline timeline={liveSelected} colors={colors} compact={compact} onClose={closeSelectedTimeline} roleLabels={summary.roleLabels} /> : null}
   </View>;
 }

@@ -11,7 +11,7 @@ import { REPORT_MAX_BYTES, usageCsvExport } from "../server/tokenomics";
 import { readUsageView } from "../server/usage-ledger";
 import { tokenomicsLiveSchema, tokenomicsQuerySchema, type TokenomicsQuery } from "../shared/tokenomics";
 import { nextGroup, splitName, usageCsv, usageLedgerSchema, usageView, usageViewSchema, type UsageLedger } from "../shared/usage-ledger";
-import { formatElapsedSeconds, livePrOpenToMergeSeconds, ROLE_TIME_OVERFLOW_KEY, roleIdentityLabel, roleTimeLabel } from "../shared/tokenomics-stages";
+import { formatElapsedSeconds, LIVE_TIMELINE_LIMIT, LIVE_TIMELINE_PRS, livePrOpenToMergeSeconds, ROLE_TIME_OVERFLOW_KEY, roleIdentityLabel, roleTimeLabel } from "../shared/tokenomics-stages";
 import { usageLedgerFixture } from "./fixtures/usage-ledger";
 import { tokenomicsLiveFixture } from "./fixtures/tokenomics";
 
@@ -469,6 +469,112 @@ describe("live Tokenomics role timing and task timeline", () => {
     expect(view.roleTime!.scope).toMatchObject({ totalSeconds: 3600, roleSeconds: { SWE: 3600 } });
     expect(view.timelines!.rows.map((row) => row.key)).toEqual(["DEMO-2"]);
     expect(view.timelines!.rows[0]!.roleSeconds).toEqual({ SWE: 3600 });
+  });
+
+  it("deduplicates long PR references by their complete source while keeping distinct displays and PR numbers", () => {
+    const fixture = usageLedgerFixture();
+    const live = liveDeliveryFixture(), base = live.delivery!.prs[0]!;
+    const prefix = "r".repeat(120);
+    const first = `${prefix}a#101`, second = `${prefix}b#102`, query = tokenomicsQuerySchema.parse({ page: "ledger", usage: { period: "30", measure: "act", split: "role", by: "ticket" } });
+    live.delivery!.prs = [
+      { ...base, ref: first, t: "Long first", keys: ["DEMO-2"], hc: "2026-11-11T08:30:00Z", hm: "2026-11-11T12:00:00Z" },
+      { ...base, ref: first, t: "Duplicate source", keys: ["DEMO-2"], hc: "2026-11-11T08:35:00Z", hm: "2026-11-11T12:00:00Z" },
+      { ...base, ref: second, t: "Long second", keys: ["DEMO-2"], hc: "2026-11-11T09:00:00Z", hm: "2026-11-11T10:00:00Z" },
+    ];
+    const view = usageViewSchema.parse(usageView(usageLedgerSchema.parse(fixture), query, "fixture", undefined, NOW, live.delivery));
+    const timeline = view.timelines!.rows.find((row) => row.key === "DEMO-2")!;
+    expect(timeline.delivery.prs).toHaveLength(2);
+    expect(timeline.delivery.prsTruncated).toBe(false);
+    const refs = timeline.delivery.prs.map((pr) => pr.ref);
+    expect(new Set(refs).size).toBe(2);
+    expect(refs.every((ref) => ref.length <= 120 && ref.startsWith("r".repeat(20)))).toBe(true);
+    expect(timeline.delivery.prs.map((pr) => [pr.title, pr.ref.endsWith("#101"), pr.ref.endsWith("#102")])).toEqual([
+      ["Long first", true, false], ["Long second", false, true],
+    ]);
+    expect(refs[0]).not.toBe(first.slice(0, 120));
+    expect(refs[1]).not.toBe(first.slice(0, 120));
+    expect(refs.every((ref) => !/[0-9a-f]{16}/.test(ref))).toBe(true);
+    const collidingA = `${prefix}c${"x".repeat(160)}#303`, collidingB = `${prefix}d${"x".repeat(160)}#303`;
+    live.delivery!.prs = [
+      { ...base, ref: collidingA, t: "Collision first", keys: ["DEMO-2"], hc: "2026-11-11T08:30:00Z", hm: "2026-11-11T12:00:00Z" },
+      { ...base, ref: collidingB, t: "Collision second", keys: ["DEMO-2"], hc: "2026-11-11T09:00:00Z", hm: "2026-11-11T10:00:00Z" },
+    ];
+    const collisionRefs = usageViewSchema.parse(usageView(usageLedgerSchema.parse(fixture), query, "fixture", undefined, NOW, live.delivery)).timelines!.rows[0]!.delivery.prs.map((pr) => pr.ref);
+    expect(collisionRefs).toHaveLength(2);
+    expect(new Set(collisionRefs).size).toBe(2);
+    expect(collisionRefs.every((ref) => ref.length <= 120 && ref.endsWith("#303") && ref.includes("~"))).toBe(true);
+    const many = Array.from({ length: LIVE_TIMELINE_PRS + 1 }, (_, index) => ({
+      ...base, ref: `${prefix}${String(index).padStart(2, "0")}#${String(200 + index)}`, keys: ["DEMO-2"],
+      hc: `2026-11-11T${String(8 + (index % 10)).padStart(2, "0")}:${String(index % 60).padStart(2, "0")}:00Z`,
+      hm: `2026-11-11T${String(18 + (index % 3)).padStart(2, "0")}:${String(index % 60).padStart(2, "0")}:00Z`,
+    }));
+    live.delivery!.prs = many;
+    const capped = usageViewSchema.parse(usageView(usageLedgerSchema.parse(fixture), query, "fixture", undefined, NOW, live.delivery)).timelines!.rows[0]!;
+    expect(capped.delivery.prs).toHaveLength(LIVE_TIMELINE_PRS);
+    expect(capped.delivery.prsTruncated).toBe(true);
+    expect(new Set(capped.delivery.prs.map((pr) => pr.ref)).size).toBe(LIVE_TIMELINE_PRS);
+    expect(capped.delivery.prs.every((pr) => pr.ref.length <= 120 && /#2\d\d$/.test(pr.ref))).toBe(true);
+  });
+
+  it("exports all 40,000 tickets without projection work and keeps interactive timelines bounded in one pass", () => {
+    const count = 40_000, base = usageLedgerFixture(), sessions: UsageLedger["sessions"] = [], issues: UsageLedger["issues"] = {}, facts: UsageLedger["facts"] = [], active: number[] = [];
+    const at = hour("2026-11-20T10:00:00Z");
+    for (let index = 0; index < count; index += 1) {
+      const ticket = `T-${String(index).padStart(5, "0")}`;
+      sessions.push([`s-${index}`, `Ticket ${index}`, "Workspace", "Codex", "work", "build", "DEMO-1", ticket, "SWE"]);
+      issues[ticket] = [`Ticket ${index}`, "In Progress"];
+      facts.push([at, index, 0, 100, 0, 0, 0, 1, 1, 0]);
+      active.push(60);
+    }
+    const ledger = usageLedgerSchema.parse({ ...base, issues, sessions, facts, active });
+    const query = tokenomicsQuerySchema.parse({ page: "ledger", usage: { period: "30", measure: "act", split: "role", by: "ticket", rows: 10 } });
+    const started = Date.now(), csv = usageCsv(ledger, query, "rev");
+    expect(Date.now() - started).toBeLessThan(3_000);
+    expect(csv.match(/^"T-\d{5}"/gm)).toHaveLength(count);
+    expect(csv).toContain('"T-00000","Ticket 0"');
+    expect(csv).toContain('"T-39999","Ticket 39999"');
+    const interactive = tokenomicsQuerySchema.parse({ page: "ledger", usage: { period: "30", measure: "act", split: "role", by: "ticket", rows: count } });
+    let largeScans = 0;
+    const originalIncludes = Array.prototype.includes;
+    Array.prototype.includes = function (this: unknown[], value: unknown, fromIndex?: number) {
+      if (this.length > LIVE_TIMELINE_LIMIT && typeof value === "string" && value.startsWith("T-")) largeScans += 1;
+      return originalIncludes.call(this, value, fromIndex);
+    } as typeof Array.prototype.includes;
+    const viewStarted = Date.now();
+    let rawView: ReturnType<typeof usageView>;
+    try { rawView = usageView(ledger, interactive, "rev", undefined, NOW); }
+    finally { Array.prototype.includes = originalIncludes; }
+    expect(Date.now() - viewStarted).toBeLessThan(3_000);
+    expect(largeScans).toBe(0);
+    const view = usageViewSchema.parse(rawView!);
+    expect(view.rows).toHaveLength(count);
+    expect(view.timelines!.rows.map((row) => row.key)).toEqual(view.rows.slice(0, LIVE_TIMELINE_LIMIT).map((row) => row.key));
+    expect(view.timelines!.omitted).toBe(count - LIVE_TIMELINE_LIMIT);
+  }, 15_000);
+
+  it("skips role and timeline projection for CSV while interactive views keep it", () => {
+    const ledger = usageLedgerFixture();
+    let roleReads = 0;
+    for (const session of ledger.sessions) {
+      const role = session[8];
+      Object.defineProperty(session, 8, { configurable: true, enumerable: true, get() { roleReads += 1; return role; } });
+    }
+    const query = tokenomicsQuerySchema.parse({ page: "ledger", usage: { period: "30", measure: "act", split: "tool", by: "ticket", rows: 10 } });
+    expect(usageCsv(ledger, query, "rev")).toContain('"DEMO-2","Cache the compiler"');
+    expect(roleReads).toBe(0);
+    const view = usageViewSchema.parse(usageView(ledger, query, "rev", undefined, NOW));
+    expect(roleReads).toBeGreaterThan(0);
+    expect(view.roleTime?.supported).toBe(true);
+    expect(view.timelines?.rows.length).toBeGreaterThan(0);
+  });
+
+  it("bounds interactive timeline rows and counts omitted ticket rows exactly", () => {
+    const entries = Array.from({ length: 60 }, (_, index) => ({ role: "SWE", at: "2026-11-20T10:00:00Z", active: 60, ticket: `T-${String(index).padStart(2, "0")}`, tokens: 1000 - index }));
+    const query = tokenomicsQuerySchema.parse({ page: "ledger", usage: { period: "30", measure: "act", split: "role", by: "ticket", rows: 100 } });
+    const view = usageViewSchema.parse(usageView(usageLedgerSchema.parse(roleLedger(entries)), query, "fixture", undefined, NOW));
+    expect(view.rows).toHaveLength(60);
+    expect(view.timelines!.rows.map((row) => row.key)).toEqual(view.rows.slice(0, LIVE_TIMELINE_LIMIT).map((row) => row.key));
+    expect(view.timelines!.omitted).toBe(60 - LIVE_TIMELINE_LIMIT);
   });
 
   it("bounds PR evidence and active-day lists while keeping exact verified timestamps", () => {

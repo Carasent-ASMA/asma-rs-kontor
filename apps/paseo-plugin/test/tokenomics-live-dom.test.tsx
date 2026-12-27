@@ -14,7 +14,7 @@ const runtime = await vi.hoisted(async () => {
   for (const name of ["window", "document", "Node", "ShadowRoot", "requestAnimationFrame", "cancelAnimationFrame"])
     vi.stubGlobal(name, name === "window" ? dom.window : dom.window[name]);
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
-  return { React, dom, createRoot: renderer("react-dom/client").createRoot, native: renderer("react-native-web") };
+  return { React, dom, JSDOM: tools("jsdom").JSDOM, createRoot: renderer("react-dom/client").createRoot, native: renderer("react-native-web") };
 });
 vi.mock("react", () => ({ ...runtime.React, default: runtime.React }));
 vi.mock("react-native", () => runtime.native);
@@ -23,7 +23,9 @@ vi.mock("@getpaseo/plugin/client", () => ({ useRpc: () => async () => null }));
 vi.mock("@getpaseo/plugin/client/ui", () => ({ Icon: () => null, Modal: Object.assign(() => null, { Content: () => null }) }));
 vi.mock("@getpaseo/plugin/client/react-native", () => ({ Icon: () => null }));
 
-import { LiveTicketTimelineDisclosure, RoleTimeLine } from "../client/tokenomics-stages";
+import { LiveTicketTimelineDisclosure, RoleTimeLine, RoleTimeScope, TicketTimelineDisclosure } from "../client/tokenomics-stages";
+import { deriveRoleTiming, deriveStageTiming } from "../shared/tokenomics-stages";
+import { usageStagesFixture } from "./fixtures/usage-stages";
 
 const COLORS = { surface0: "#ffffff", surface1: "#fafafa", surface2: "#eeeeee", foreground: "#111111", foregroundMuted: "#666666", border: "#dddddd", accent: "#2255cc", accentForeground: "#ffffff", statusSuccess: "#00aa00", statusWarning: "#cc8800", statusDanger: "#aa0000" } as never;
 const TIMELINE = {
@@ -31,6 +33,9 @@ const TIMELINE = {
   days: [{ day: "2026-11-11", totalSeconds: 7200, roleSeconds: { SWE: 7200 } }], daysTruncated: false,
   delivery: { status: "available" as const, asOf: "2026-11-30T15:00:00Z", incomplete: false, issueFound: true, prs: [{ ref: "repo#10", title: "Cache compiler", state: "merged", openedAt: "2026-11-11T08:30:00Z", mergedAt: "2026-11-11T12:00:00Z" }], prsTruncated: false },
 };
+const STAGE_SUMMARY = deriveStageTiming(usageStagesFixture(), { path: [{ by: "ticket", value: "DEMO-2" }], period: { from: "2026-11-01", to: "2026-11-30" } });
+const STAGE_TICKET = STAGE_SUMMARY.tickets[0]!;
+const ROLE_SUMMARY = deriveRoleTiming(usageStagesFixture(), { path: [{ by: "ticket", value: "DEMO-2" }], period: { from: "2026-11-01", to: "2026-11-30" }, group: "session" });
 
 it("draws live timeline and role detail toggles as native buttons that keys never toggle twice", async () => {
   const { React, dom, createRoot } = runtime;
@@ -78,6 +83,46 @@ it("draws live timeline and role detail toggles as native buttons that keys neve
     expect(roleToggle().getAttribute("aria-expanded")).toBe("true");
     await click(roleToggle());
     expect(rolePanel()).toBeNull();
+  } finally {
+    await React.act(async () => root.unmount());
+    dom.window.close();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("restores focus to the disclosure when Close dismisses inline and selected live or synthetic timelines", async () => {
+  const { React, createRoot } = runtime;
+  const dom = new runtime.JSDOM("<!doctype html><div id='root'></div>", { pretendToBeVisual: true, url: "https://example.test/" });
+  for (const name of ["window", "document", "Node", "ShadowRoot", "requestAnimationFrame", "cancelAnimationFrame"])
+    vi.stubGlobal(name, name === "window" ? dom.window : dom.window[name]);
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const doc = dom.window.document, root = createRoot(doc.getElementById("root"));
+  type TestNode = { focus(): void; dispatchEvent(event: unknown): boolean };
+  const click = (node: TestNode) => React.act(async () => { node.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true, cancelable: true })); });
+  const byId = (id: string) => doc.querySelector(`[data-testid="${id}"]`) as unknown as TestNode | null;
+  const closeAndCheck = async (toggleId: string, panelId: string, closeId: string) => {
+    const toggle = byId(toggleId)!;
+    await click(toggle);
+    expect(byId(panelId)).not.toBeNull();
+    const close = byId(closeId)!;
+    close.focus();
+    expect(doc.activeElement === close).toBe(true);
+    await click(close);
+    expect(byId(panelId)).toBeNull();
+    expect(doc.activeElement === toggle).toBe(true);
+    toggle.focus();
+  };
+  try {
+    await React.act(async () => root.render(<>
+      <LiveTicketTimelineDisclosure timeline={TIMELINE} colors={COLORS} compact={false} testID="live-inline-toggle" />
+      <TicketTimelineDisclosure ticket={STAGE_TICKET} colors={COLORS} compact={false} asOfMs={STAGE_SUMMARY.asOfMs} testID="synthetic-inline-toggle" />
+    </>));
+    await closeAndCheck("live-inline-toggle", "live-ticket-timeline-DEMO-2", "live-timeline-close-DEMO-2");
+    await closeAndCheck("synthetic-inline-toggle", "stage-timeline-DEMO-2", "timeline-close-DEMO-2");
+    await React.act(async () => root.render(<RoleTimeScope key="live" summary={ROLE_SUMMARY} stageSummary={null} liveTimeline={TIMELINE} scopeName="DEMO-2 · Cache the compiler" ticketKey="DEMO-2" colors={COLORS} compact={false} />));
+    await closeAndCheck("ticket-scope-timeline-toggle-DEMO-2", "live-ticket-timeline-DEMO-2", "live-timeline-close-DEMO-2");
+    await React.act(async () => root.render(<RoleTimeScope key="synthetic" summary={ROLE_SUMMARY} stageSummary={STAGE_SUMMARY} liveTimeline={null} scopeName="DEMO-2 · Cache the compiler" ticketKey="DEMO-2" colors={COLORS} compact={false} />));
+    await closeAndCheck("ticket-scope-timeline-toggle-DEMO-2", "stage-timeline-DEMO-2", "timeline-close-DEMO-2");
   } finally {
     await React.act(async () => root.unmount());
     dom.window.close();
