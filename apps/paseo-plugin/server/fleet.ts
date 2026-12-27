@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import {
-  applyFleet, checkFleet, draftKey, familyForVendor, fleetChainsSchema, readFleet, readFleetRoom, vendorLabel,
+  applyFleet, chatProviders, checkFleet, draftKey, familyForVendor, fleetChainsSchema, readFleet, readFleetRoom, vendorLabel,
   type FleetApplied, type FleetCheck, type FleetDraft, type FleetView, type VendorRoom,
 } from "../shared/fleet";
 import { teamsSourceBindings } from "../shared/teams-source-bindings";
@@ -342,6 +342,18 @@ async function zerosubAccounts(hostId: string, open: Open): Promise<ZeroSubAccou
   }
 }
 
+function activePolicyOf(policy: PolicyView): ActiveFleetPolicy | null {
+  if (policy.active_policy) return policy.active_policy;
+  // An older reader has no separate active projection; its file fields represent the active fleet only while fresh.
+  if (policy.active) {
+    const fallback = activePolicySchema.safeParse({
+      models: policy.models, chains: policy.chains, bindings: policy.bindings,
+    });
+    if (fallback.success) return fallback.data;
+  }
+  return null;
+}
+
 /** Reads the active fleet's plain steps and model providers fresh, for a chat that reached a usage limit. */
 export async function readActiveFleetPolicy(config: Pick<KontorPluginConfig, "cliCommand">, runEdit: RunEdit = runEditCommand): Promise<ActiveFleetPolicy> {
   const outcome = await runEdit(fleetCommand(config), ["edit"], "");
@@ -350,14 +362,8 @@ export async function readActiveFleetPolicy(config: Pick<KontorPluginConfig, "cl
   if (result.document.status === "held") throw new Error(messageOf(result.document.reason, READ_UNCLEAR_MESSAGE));
   const parsed = policySchema.safeParse(result.document);
   if (!parsed.success) throw new Error(READ_UNCLEAR_MESSAGE);
-  if (parsed.data.active_policy) return parsed.data.active_policy;
-  // An older reader has no separate active projection; its file fields represent the active fleet only while fresh.
-  if (parsed.data.active) {
-    const fallback = activePolicySchema.safeParse({
-      models: parsed.data.models, chains: parsed.data.chains, bindings: parsed.data.bindings,
-    });
-    if (fallback.success) return fallback.data;
-  }
+  const active = activePolicyOf(parsed.data);
+  if (active) return active;
   throw new Error(READ_UNCLEAR_MESSAGE);
 }
 
@@ -382,10 +388,11 @@ export function contributeFleet(server: PluginServerContext, deps: FleetDependen
     if (document.status === "held") throw new Error(messageOf(document.reason, READ_UNCLEAR_MESSAGE));
     const parsed = policySchema.safeParse(document);
     if (!parsed.success) throw new Error(READ_UNCLEAR_MESSAGE);
-    const policy: PolicyView = parsed.data;
+    const policy: PolicyView = parsed.data, active = activePolicyOf(policy);
     return {
       revision: policy.revision, active: policy.active, activeSince: null, folder: policy.folder,
       models: policy.models, chains: policy.chains,
+      ...(active ? { activeProviders: chatProviders(active) } : {}),
       roles: rolesFromBindings(policy.bindings, policy.independent_of, await templates(), policy.groups ?? {}), room: [],
     };
   }

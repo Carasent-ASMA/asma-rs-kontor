@@ -159,10 +159,14 @@ describe("fleet server program and view", () => {
     const edited = {
       ...POLICY, active: false,
       models: POLICY_MODELS.map((model) => model.alias === "opus" ? { ...model, id: "edited-opus" } : model),
-      chains: { ...POLICY_CHAINS, lead: [["flash"]] },
+      chains: { ...POLICY_CHAINS, lead: [["flash"]], review: [["sol"]] },
       active_policy: { models: POLICY_MODELS, chains: POLICY_CHAINS, bindings: POLICY_BINDINGS },
     };
     const runEdit = vi.fn(async () => editOutcome(edited));
+    const editedView = await setup({ runEdit }).call("fleet.read", {}) as FleetView;
+    expect(editedView.active).toBe(false);
+    expect(editedView.chains.review).toEqual([["sol"]]);
+    expect(editedView.activeProviders).toEqual(["codex", "claude"]);
     const active = await readActiveFleetPolicy(CONFIG, runEdit);
     expect(runEdit).toHaveBeenCalledWith("/opt/kontor-fleet", ["edit"], "");
     expect(active.models.find((model) => model.alias === "opus")).toMatchObject({ provider: "claude", domain: "claude", id: "claude-opus" });

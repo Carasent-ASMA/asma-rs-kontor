@@ -34,13 +34,13 @@ const visible = (value: ReactNode): string => {
   return visible((value as Element).props.children as ReactNode);
 };
 const COLORS = { foreground: "#111", foregroundMuted: "#555", border: "#ddd", statusWarning: "#850", surface2: "#eee", accent: "#080" } as never;
-const tree = (compact = false) => elements(harness.current.render(() => YourChatsCard({ view: VIEW, compact, colors: COLORS })));
+const tree = (compact = false, view = VIEW) => elements(harness.current.render(() => YourChatsCard({ view, compact, colors: COLORS })));
 const text = (nodes = tree()) => nodes.flatMap(({ type, props }) => type === "Copy" || type === "Text" ? [visible(props.children as ReactNode)]
   : type === "Card" ? [String(props.title)] : []).join("\n");
 const choice = (label: string, nodes = tree()) => nodes.find(({ type, props }) => type === "Choices" && props.label === label);
 const chip = (label: string, nodes = tree()) => nodes.find(({ type, props }) => type === "Pressable" && props.accessibilityLabel === label);
 const flush = async () => { for (let i = 0; i < 12; i += 1) await Promise.resolve(); };
-const load = async (compact = false) => { tree(compact); await flush(); return tree(compact); };
+const load = async (compact = false, view = VIEW) => { tree(compact, view); await flush(); return tree(compact, view); };
 
 const PROVIDERS = [
   { id: "codex", label: "Codex", modes: [
@@ -68,6 +68,7 @@ const VIEW: FleetView = {
     tpm: [["flash@high"], ["old"], ["composer@high"]],
     other: [["tiny"]],
   },
+  activeProviders: ["claude", "codex", "opencode", "cursor"],
   roles: [
     { ref: "leadership/core/lsa", team: "Leadership", name: "LSA", chain: "lead", avoids: null },
     { ref: "leadership/core/tpm", team: "Leadership", name: "TPM", chain: "tpm", avoids: null },
@@ -150,6 +151,18 @@ describe("Fleet page Your chats card", () => {
     await flush();
     expect(save).toHaveBeenLastCalledWith({ atLimit: "wait", modes: { claude: "bypassPermissions", codex: "auto-review" } }, "r1");
     expect(chip("Claude: bypassPermissions", tree())).toBeTruthy();
+  });
+
+  it("builds the Moves to chips from the active fleet policy, not an unapplied file edit", async () => {
+    const edited: FleetView = {
+      ...VIEW,
+      chains: { ...VIEW.chains, lead: [["opus@high"], ["flash@high"]], tpm: [["flash@high"]] },
+      activeProviders: ["claude", "codex"],
+    };
+    const nodes = await load(false, edited);
+    expect(chip("Claude: auto", nodes)).toBeTruthy();
+    expect(chip("ChatGPT: choose mode", nodes)).toBeTruthy();
+    expect(chip("OpenCode: choose mode", nodes)).toBeUndefined();
   });
 
   it("reports a failed save and an unreadable host mode list", async () => {

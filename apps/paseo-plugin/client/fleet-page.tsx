@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import { Icon, TextInput } from "@getpaseo/plugin/client/react-native";
 import { useRpc, useSettings } from "@getpaseo/plugin/client";
-import { applyErrorResult, applyFleet, changedRoles, checkFleet, draftOf, editSteps, firstOpen, isChanged, orderedTeams, parseStep, pollCheck, readFleet, readFleetRoom, replaceModel, rolesWith, roomVendors, sharedWith, stepRoom, stepsOf, stepWith, vendorLabel,
+import { applyErrorResult, applyFleet, changedRoles, chatProviders, checkFleet, draftOf, editSteps, firstOpen, isChanged, orderedTeams, parseStep, pollCheck, readFleet, readFleetRoom, replaceModel, rolesWith, roomVendors, sharedWith, stepRoom, stepsOf, stepWith, vendorLabel,
   type FleetApplied, type FleetApplyResult, type FleetCheck, type FleetDraft, type FleetModel, type FleetRole, type FleetRoomResult, type FleetView } from "../shared/fleet";
 import { Choices, modeLabel } from "./model-picker";
 import { Action, Card, CONTROL_HEIGHT, Copy, IconButton, pressFeedback, type Colors } from "./page-controls";
@@ -184,16 +184,12 @@ export function Review({ view, check, wide, colors }: { view: FleetView; check: 
   </Card>;
 }
 
-/** Providers of the non-free, usable models in the LSA and TPM chains, in step order. */
-function chatProviders(view: FleetView): string[] {
-  const providers = view.roles.filter((role) => /\/(?:lsa|tpm)$/i.test(role.ref))
-    .flatMap((role) => (view.chains[role.chain] ?? []).flatMap((names) => names.map((name) => {
-      const model = view.models.find((entry) => entry.alias === parseStep(name).alias);
-      return model && !model.free && model.usable ? model.provider ?? null : null;
-    })));
-  return [...new Set(providers.filter((provider): provider is string => !!provider))]
-    .sort((left, right) => providerLabel(left).localeCompare(providerLabel(right)));
-}
+/** Older views without the active projection fall back to the file's LSA and TPM chains. */
+const fileChatProviders = (view: FleetView): string[] => chatProviders({
+  models: view.models,
+  chains: view.chains,
+  bindings: Object.fromEntries(view.roles.map((role) => [role.ref, role.chain])),
+});
 const rankedModes = (provider: CreateProvider | undefined) =>
   provider ? provider.modes.filter((mode) => permissionLevel(provider, mode.id) >= 0) : [];
 
@@ -214,7 +210,7 @@ export function YourChatsCard({ view, compact, colors }: { view: FleetView; comp
     return () => { active = false; };
   }, [ready]);
   const labelFor = (provider: string) => providerLabel(provider, hostProviders?.find((entry) => entry.id === provider)?.label);
-  const providers = chatProviders(view);
+  const providers = view.activeProviders ?? fileChatProviders(view);
   const rankedFor = (provider: string) => rankedModes(hostProviders?.find((entry) => entry.id === provider));
   const chips = providers.filter((provider) => rankedFor(provider).length > 0);
   const unranked = providers.filter((provider) => rankedFor(provider).length === 0);

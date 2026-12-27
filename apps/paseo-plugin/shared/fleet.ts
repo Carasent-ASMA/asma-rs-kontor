@@ -1,6 +1,6 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
-import { VENDORS } from "./limit-switch";
+import { providerLabel, VENDORS } from "./limit-switch";
 export { atLimitSchema, type AtLimit } from "./limit-switch";
 
 /** One step holds one model, or alternatives of equal rank. Each is `alias@effort`, or a bare alias without effort levels. */
@@ -34,6 +34,8 @@ export const fleetViewSchema = z.object({
   revision: z.string(), active: z.boolean(), activeSince: z.string().nullable(), folder: z.string(),
   models: z.array(model),
   chains: fleetChainsSchema,
+  /** Providers of the active fleet's LSA and TPM chains, for the chat limit setting. */
+  activeProviders: z.array(z.string()).optional(),
   roles: z.array(z.object({ ref: z.string(), team: z.string(), name: z.string(), chain: z.string(), avoids: z.string().nullable() })),
   room: z.array(vendorRoomSchema),
 });
@@ -89,6 +91,21 @@ export const stepsOf = (draft: FleetDraft, ref: string): readonly string[][] => 
 export const sharedWith = (view: FleetView, draft: FleetDraft, ref: string): FleetRole[] =>
   view.roles.filter((role) => role.ref !== ref && draft.bindings[role.ref] === draft.bindings[ref]);
 export const parseStep = (name: string) => { const [alias = "", effort = null] = name.split("@"); return { alias, effort }; };
+/** Providers of the non-free, usable models in the LSA and TPM chains, in step order. */
+export function chatProviders(policy: {
+  models: readonly FleetModel[];
+  chains: Readonly<Record<string, readonly (readonly string[])[]>>;
+  bindings: Readonly<Record<string, string>>;
+}): string[] {
+  const providers = Object.entries(policy.bindings)
+    .filter(([ref]) => /\/(?:lsa|tpm)$/i.test(ref))
+    .flatMap(([, chain]) => (policy.chains[chain] ?? []).flatMap((names) => names.map((name) => {
+      const model = policy.models.find((entry) => entry.alias === parseStep(name).alias);
+      return model && !model.free && model.usable ? model.provider ?? null : null;
+    })));
+  return [...new Set(providers.filter((provider): provider is string => !!provider))]
+    .sort((left, right) => providerLabel(left).localeCompare(providerLabel(right)));
+}
 
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 export const changedRoles = (view: FleetView, draft: FleetDraft): FleetRole[] => {
