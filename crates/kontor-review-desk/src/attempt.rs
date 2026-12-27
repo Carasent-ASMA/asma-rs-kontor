@@ -289,6 +289,9 @@ pub struct Record {
     pub publication: Option<Publication>,
     /// Whether the result was posted and marked, or became final without retry.
     pub finished: bool,
+    /// Required advice for which no independent session could even start.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waiting_for: Vec<String>,
 }
 
 impl Record {
@@ -554,6 +557,7 @@ impl Journal {
             advisors: Vec::new(),
             publication: None,
             finished: false,
+            waiting_for: vec![],
         };
         record.check()?;
         let bytes = serde_json::to_vec(&record)
@@ -595,6 +599,7 @@ impl Journal {
             advisors: Vec::new(),
             publication: None,
             finished: false,
+            waiting_for: vec![],
         };
         record.check()?;
         let bytes = serde_json::to_vec(&record)
@@ -839,6 +844,14 @@ impl Journal {
     /// Refuses a second pending publication, a finished record, an inconsistent
     /// identity, or a save that cannot complete.
     pub fn begin_publication(&self, publication: Publication) -> Result<(), String> {
+        self.publish_waiting_for(publication, vec![])
+    }
+
+    pub(crate) fn publish_waiting_for(
+        &self,
+        publication: Publication,
+        waiting: Vec<String>,
+    ) -> Result<(), String> {
         let mut record = self.lock();
         if record.publication.is_some() {
             return Err("a publication is already pending for this attempt".to_owned());
@@ -847,6 +860,7 @@ impl Journal {
             return Err("a settled attempt cannot publish again".to_owned());
         }
         let before = record.clone();
+        record.waiting_for = waiting;
         record.publication = Some(publication);
         if let Err(error) = record.check() {
             *record = before;
