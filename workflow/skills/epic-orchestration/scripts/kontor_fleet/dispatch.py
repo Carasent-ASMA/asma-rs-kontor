@@ -2705,7 +2705,9 @@ def _dispatch(
                 "Original parent changed.",
             )
         check_owner = authorize()
-        if qa or require_watch or orphan is not None or checkpoint_watch or observing:
+        # Enrollment stays binding even when the foreground caller did not require it.
+        enrolled_recovery = recovering and "watch_intent" in state
+        if qa or require_watch or orphan is not None or checkpoint_watch or observing or enrolled_recovery:
             if orphan is None:
                 require(eligible(), "Watch authorization changed.")
                 require(
