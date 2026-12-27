@@ -399,7 +399,6 @@ fn only_an_omitted_permission_field_preserves_legacy_access() {
 fn codec_metadata_drops_non_boolean_feature_values() {
     for mut features in [
         json!({"frameCodecs": null}),
-        json!({"frameCodecs": true}),
         json!({"frameCodecs": ["deflate-raw", 1]}),
         json!({"frameCodecs": [""]}),
         json!({"agentRequestReceipts": ["deflate-raw"]}),
@@ -412,6 +411,11 @@ fn codec_metadata_drops_non_boolean_feature_values() {
         assert!(info.supports(PaseoFeature::ProjectList));
         assert_eq!(info.features.len(), 1);
     }
+
+    let boolean_codec_flag: PaseoServerInfo =
+        serde_json::from_value(json!({"features": {"frameCodecs": true}}))
+            .expect("boolean value is kept");
+    assert_eq!(boolean_codec_flag.features.get("frameCodecs"), Some(&true));
 }
 
 #[tokio::test]
