@@ -934,11 +934,13 @@ class SweepFollow(unittest.TestCase):
         case.current_map[case.worker] = moved
         case.status_result["value"] = status_snapshot(moved, status="running", minutes=1)
         with patch.object(d, "_dispatch") as send:
-            for _ in range(2):
+            for observed in (moved, None, moved):
+                case.current_map[moved] = observed
                 self.assertEqual(d.supervision.sweep(
                     case.root, lambda *args: None, lambda: None,
                     watch_grant=lambda *args: fixture.DIGEST,
                 ), [{"goal_id": fixture.GOAL, "status": "provider_continuation"}])
+                case.current_map[case.worker] = None
             send.assert_not_called()
         self.assertEqual(case.subscribe_calls, [(self.parent, moved)])
         self.assertEqual(self.counts()["supervised"], 1)

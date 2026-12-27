@@ -183,13 +183,20 @@ def _follow_job(project, goal, request, state, expired, verify, until, *, moved)
         return False
     if until is not None and time.monotonic() >= until:
         return False
-    worker = follow.current(raw_worker, until)
+    worker = follow.current(moved.get(goal, raw_worker), until)
     if worker is None:
         return False
-    if worker != raw_worker:
+    if worker != moved.get(goal, raw_worker):
         # The provider already moved this operation. Follow its lead and
         # status, but never resume or switch the old worker as well.
-        moved.add(goal)
+        if worker == raw_worker or not follow.valid_agent_id(worker):
+            return False
+        moved[goal] = worker
+        with guidance._history(project, wait=False) as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS provider_moves (
+                goal TEXT PRIMARY KEY, original TEXT NOT NULL, worker TEXT NOT NULL)""")
+            db.execute("INSERT OR REPLACE INTO provider_moves VALUES (?,?,?)",
+                       (goal, raw_worker, worker))
     if until is not None and time.monotonic() >= until:
         return False
     lead = follow.current(request["parent"], until)
@@ -327,7 +334,7 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, revie
         jobs = db.execute("SELECT goal, request FROM supervised ORDER BY rowid").fetchall()
     results = []
     listing = {}
-    moved = set()
+    moved = {}
     for goal, raw in jobs:
         if time.monotonic() >= scan_until:
             break
@@ -372,6 +379,17 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, revie
                         or recovery.get("watch") != guidance._hash(request)
                     ):
                         raise ValueError("Changed direct watch.")
+                    # A missing listing on a later scan cannot make the old
+                    # worker current again. A fresh placement has its own ID.
+                    if "parent" in request and "review_binding" not in state and db.execute(
+                        "SELECT 1 FROM sqlite_master WHERE name='provider_moves' AND type='table'"
+                    ).fetchone():
+                        prior = db.execute(
+                            "SELECT worker FROM provider_moves WHERE goal=? AND original=?",
+                            (goal, dispatch._effective(state).get("agent_id")),
+                        ).fetchone()
+                        if prior:
+                            moved[goal] = prior[0]
                     done = db.execute(
                         "SELECT 1 FROM pins JOIN results USING (assignment_id) WHERE goal_id=?",
                         (goal,),
