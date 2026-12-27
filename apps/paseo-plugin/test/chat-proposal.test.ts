@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { chatApproval, chatHoldReason, chatProposal } from "../server/chat-proposal";
@@ -67,6 +67,25 @@ it("offers the exact native alias and configured mode, then verifies the receipt
   expect(await f.choose("d".repeat(64))).toHaveProperty("problem");
   await writeFile(approval().hostFile, "changed host");
   expect(await f.choose(offer.pin)).toHaveProperty("problem");
+});
+
+it("starts the real direct-route child with its folder first on PATH and the XDG roots", async () => {
+  const f = fixture();
+  const binDir = await mkdtemp(join(tmpdir(), "chat-proposal-bin-"));
+  const envFile = join(binDir, "env.txt"), rowFile = join(binDir, "row.json"), script = join(binDir, "asma");
+  await writeFile(rowFile, JSON.stringify(f.row));
+  await writeFile(script, `#!/bin/sh\nprintf '%s\\n' "$PATH" > '${envFile}'\nprintf '%s\\n' "$XDG_CONFIG_HOME" >> '${envFile}'\nprintf '%s\\n' "$XDG_STATE_HOME" >> '${envFile}'\ncat '${rowFile}'\n`);
+  await chmod(script, 0o755);
+  vi.stubEnv("KONTOR_PLUGIN_ASMA_COMMAND", script);
+  vi.stubEnv("PATH", "/usr/bin:/bin");
+  const configHome = join(root, "config"), stateHome = join(root, "state");
+  vi.stubEnv("XDG_CONFIG_HOME", configHome);
+  vi.stubEnv("XDG_STATE_HOME", stateHome);
+  try {
+    const { offer } = await chatProposal(approval(), f.fleet, f.providers, {}, f.problem);
+    expect(offer.pin).toMatch(/^[a-f0-9]{64}$/);
+    expect((await readFile(envFile, "utf8")).trim().split("\n")).toEqual([`${dirname(script)}:/usr/bin:/bin`, configHome, stateHome]);
+  } finally { await rm(binDir, { recursive: true, force: true }); }
 });
 
 it.each(["account", "unsupported", "held", "vendor", "policy", "seat", "future", "expired", "too long",

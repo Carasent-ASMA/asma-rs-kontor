@@ -7,7 +7,7 @@ import { dirname, isAbsolute, join } from "node:path";
 import { parseDocument } from "yaml";
 import { z } from "zod";
 import { createChoiceProblem, type CreateProvider } from "../shared/session-create";
-import { resolveAsmaCommand } from "./asma-cli";
+import { asmaCliEnvironment, resolveAsmaCommand } from "./asma-cli";
 import { readConfig } from "./config";
 import { harnessBase, type ProviderOverrides, type ProviderCatalog } from "./provider-catalog";
 import { boundedRead } from "./read-sources";
@@ -16,10 +16,10 @@ import type { chatFleet } from "./chat-route";
 
 const runDirect: ResolverRun = async (file, args) => {
   const config = readConfig();
-  const env = { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "",
+  const env = asmaCliEnvironment(file, {
     ...(config.paseoHome && { PASEO_HOME: config.paseoHome }),
-    ...(config.paseoHost && { PASEO_HOST: config.paseoHost }) };
-  const { stdout } = await promisify(execFile)(file, args, { env, timeout: 20_000, maxBuffer: 256 * 1024, encoding: "utf8" });
+    ...(config.paseoHost && { PASEO_HOST: config.paseoHost }) });
+  const { stdout } = await promisify(execFile)(file, args, { env, timeout: 20_000, killSignal: "SIGKILL", maxBuffer: 256 * 1024, encoding: "utf8" });
   return stdout;
 };
 const id = z.string().min(1).max(200);

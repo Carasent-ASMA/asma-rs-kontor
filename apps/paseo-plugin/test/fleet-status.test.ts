@@ -1,11 +1,20 @@
 import { createHash } from "node:crypto";
-import { expect, it, vi } from "vitest";
+import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { afterEach, expect, it, vi } from "vitest";
 import type { PaseoApi } from "@getpaseo/client";
 import { fleetStatus } from "../server/fleet-status";
 import { readFleetStatus } from "../shared/ai-capacity";
 
 const digest = (text: string) => createHash("sha256").update(text).digest("hex");
 const request = { hostId: "host", projectId: "project", workspaceId: "space", agentId: "session", updatedAt: "2026-12-20T09:30:00Z" };
+const dirs: string[] = [];
+afterEach(async () => {
+  vi.useRealTimers();
+  vi.unstubAllEnvs();
+  for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true });
+});
 
 function fixture() {
   const agent = { id: "session", updatedAt: request.updatedAt, cwd: "/fixture/checkout", workspaceId: "space",
@@ -64,4 +73,31 @@ it("rejects stale, unrelated, malformed or overbroad workflow results", async ()
     expect(await read(changed)).toBeNull();
   for (const bad of [{ schema: "other" }, { account: "private" }, { reason: "invented" }])
     await expect(read(bad)).rejects.toThrow();
+});
+
+it("accepts a canonical second-precision observation made during the read", async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(Date.parse("2026-12-20T09:30:00.750Z"));
+  const { paseo, row } = fixture();
+  const data = await fleetStatus(paseo, request, async () => JSON.stringify({ ...row, observedAt: "2026-12-20T09:30:00Z" }));
+  expect(data).toMatchObject({ reason: "pool_exhausted", recovery: "switch" });
+});
+
+it("starts the real fleet child with its folder first on PATH and the XDG roots", async () => {
+  const { paseo, args, row } = fixture();
+  const binDir = await mkdtemp(join(tmpdir(), "fleet-status-bin-"));
+  dirs.push(binDir);
+  const script = join(binDir, "asma"), envFile = join(binDir, "env.txt");
+  const body = JSON.stringify(row).slice(0, -1) + ",\"observedAt\":\"%s\"}";
+  await writeFile(script, `#!/bin/sh\nprintf '%s\\n' "$PATH" > '${envFile}'\nprintf '%s\\n' "$XDG_CONFIG_HOME" >> '${envFile}'\nprintf '%s\\n' "$XDG_STATE_HOME" >> '${envFile}'\nprintf '${body}' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"\n`);
+  await chmod(script, 0o755);
+  vi.stubEnv("KONTOR_PLUGIN_ASMA_COMMAND", script);
+  vi.stubEnv("PATH", "/usr/bin:/bin");
+  const configHome = join(binDir, "config"), stateHome = join(binDir, "state");
+  vi.stubEnv("XDG_CONFIG_HOME", configHome);
+  vi.stubEnv("XDG_STATE_HOME", stateHome);
+  const data = await fleetStatus(paseo, request);
+  expect(data).toMatchObject({ reason: "pool_exhausted", recovery: "switch" });
+  expect((await readFile(envFile, "utf8")).trim().split("\n")).toEqual([`${dirname(script)}:/usr/bin:/bin`, configHome, stateHome]);
+  expect(args).toEqual(["project", "space", "session", digest("/fixture/checkout")]);
 });

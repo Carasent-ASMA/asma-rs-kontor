@@ -5,16 +5,15 @@ import { promisify } from "node:util";
 import type { PaseoApi } from "@getpaseo/client";
 import { z } from "zod";
 import { fleetObservation, type FleetScope } from "../shared/ai-capacity";
-import { resolveAsmaCommand } from "./asma-cli";
+import { asmaCliEnvironment, resolveAsmaCommand } from "./asma-cli";
 
 const digest = (text: string) => createHash("sha256").update(text).digest("hex");
 const receipt = fleetObservation.extend({ schema: z.literal("kontor/session-status@1"), scope: z.string().regex(/^[a-f0-9]{64}$/) }).strict();
 
 async function installed(args: string[]) {
-  const env = { HOME: process.env.HOME, PATH: process.env.PATH, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
-    XDG_STATE_HOME: process.env.XDG_STATE_HOME, PYTHONDONTWRITEBYTECODE: "1", GIT_NO_LAZY_FETCH: "1" };
-  const { stdout } = await promisify(execFile)(await resolveAsmaCommand(), args, {
-    env, encoding: "utf8", timeout: 8000, maxBuffer: 8192,
+  const file = await resolveAsmaCommand();
+  const { stdout } = await promisify(execFile)(file, args, {
+    env: asmaCliEnvironment(file), encoding: "utf8", timeout: 8000, killSignal: "SIGKILL", maxBuffer: 8192,
   });
   return stdout;
 }
@@ -37,7 +36,8 @@ export async function fleetStatus(paseo: PaseoApi, scope: FleetScope, run = inst
   const cwd = await identity();
   if (!cwd || Date.now() - opened >= 6000) return null;
   const request = [projectId, workspaceId, agentId, cwd];
-  const started = Date.now();
+  // Workflow timestamps are canonical UTC seconds; compare at the same precision.
+  const started = Math.floor(Date.now() / 1000) * 1000;
   // Older adapters reject the option on this existing no-refresh command before any callback.
   const { schema: _schema, scope: source, ...data } = receipt.parse(JSON.parse(await run(["fleet", "selection", "--session-status", ...request])));
   if ((data.phase === "resuming") !== (data.recovery === "pending") ||
