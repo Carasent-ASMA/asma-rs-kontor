@@ -291,6 +291,46 @@ pub fn paired_reviewers(
     probe::paired(reviewers, &lists)
 }
 
+/// Pick the reviewers one round may launch: fully covered reviewers first as
+/// before, otherwise only passed eligible reviewers for a general review.
+/// Every model here already passed its limits test and may run now.
+#[must_use]
+pub fn select_reviewers(
+    settings: &Settings,
+    passed_reviewers: &[Model],
+    passed_advisors: &BTreeMap<String, Vec<Model>>,
+) -> (Vec<Model>, bool) {
+    let covered = paired_reviewers(settings, passed_reviewers, passed_advisors);
+    if covered.is_empty() {
+        (passed_reviewers.to_vec(), false)
+    } else {
+        (covered, true)
+    }
+}
+
+/// Listed advisors that no selected reviewer can consult from another company
+/// with the passed advisor models. An advisor irrelevant to a change is still
+/// never required by the review itself.
+#[must_use]
+pub fn missing_advisors(
+    settings: &Settings,
+    reviewers: &[Model],
+    passed_advisors: &BTreeMap<String, Vec<Model>>,
+) -> Vec<String> {
+    settings
+        .advisors
+        .iter()
+        .filter(|name| {
+            !reviewers.iter().any(|reviewer| {
+                passed_advisors.get(*name).is_some_and(|models| {
+                    models.iter().any(|model| model.company != reviewer.company)
+                })
+            })
+        })
+        .cloned()
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -907,6 +947,45 @@ routes:
             model("meta", "opencode-secondary", "meta/ember"),
         ];
         assert!(!pair_left(&settings, &plan.models, &resting));
+    }
+
+    #[test]
+    fn general_reviewers_are_used_only_without_a_fully_covered_reviewer() {
+        let settings = Settings::parse(SETTINGS).unwrap();
+        let first = model("a", "p", "first");
+        let second = model("b", "p", "second");
+        let foreign_for_first = model("b", "p", "foreign-first");
+        let foreign_for_second = model("a", "p", "foreign-second");
+        let mut all_foreign = BTreeMap::new();
+        for advisor in ["security", "database", "contracts"] {
+            all_foreign.insert(advisor.to_owned(), vec![foreign_for_first.clone()]);
+        }
+        let (selected, covered) =
+            select_reviewers(&settings, &[first.clone(), second.clone()], &all_foreign);
+        assert!(covered);
+        assert_eq!(selected, [first.clone()]);
+
+        let mut split = BTreeMap::new();
+        split.insert("security".to_owned(), vec![foreign_for_second.clone()]);
+        split.insert("database".to_owned(), vec![foreign_for_first.clone()]);
+        split.insert("contracts".to_owned(), vec![first.clone(), second.clone()]);
+        let (selected, covered) =
+            select_reviewers(&settings, &[first.clone(), second.clone()], &split);
+        assert!(!covered);
+        assert_eq!(selected, [first.clone(), second.clone()]);
+        assert!(missing_advisors(&settings, &selected, &split).is_empty());
+
+        let mut same_company = BTreeMap::new();
+        same_company.insert("security".to_owned(), vec![first.clone()]);
+        same_company.insert("database".to_owned(), vec![foreign_for_first.clone()]);
+        same_company.insert("contracts".to_owned(), vec![foreign_for_first]);
+        let (selected, covered) = select_reviewers(&settings, &[first.clone()], &same_company);
+        assert!(!covered);
+        assert_eq!(selected, [first.clone()]);
+        assert_eq!(
+            missing_advisors(&settings, &selected, &same_company),
+            ["security"]
+        );
     }
 
     #[test]

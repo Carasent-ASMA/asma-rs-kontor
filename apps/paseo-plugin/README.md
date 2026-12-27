@@ -2159,6 +2159,16 @@ and round. The 24-hour quiet filter measures time since the last desk event
 and cannot establish whether a reviewer is running. Changes compare current
 PRs with the previous visit on this host in this app session.
 
+A desk availability snapshot names whether reviewers are fully covered, only
+passed general reviewers are available, or no reviewer is available, together
+with the safe seat labels of advisors that lack independent coverage. The board
+shows one concise reviewer-coverage line for it. An incomplete review mark
+naming a missing specialist appears as missing coverage instead of a blocked
+start. The snapshot is shown even when the desk has no pull requests, clears on
+the next healthy read, is not shown for a stale snapshot, and never carries
+model routes, accounts, paths or raw desk reasons. Only bounded seat labels are
+projected.
+
 The seven Oslo days count distinct PRs per day. Retained stage records and
 dated findings provide lower bounds for reviews. Fixed findings and merged
 corrections provide lower bounds for corrections. Delivery supplies observed

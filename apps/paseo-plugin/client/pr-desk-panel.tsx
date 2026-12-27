@@ -13,11 +13,12 @@ const stages = [
   ["waiting for author", "With author", "#a79bdc"], ["re-review", "Re-review", "#8ac6ed"],
   ["reviewing", "Reviewing", "#6499dc"], ["fixing", "Fixing", "#e2ae63"],
   ["judge", "Judging", "#d8afee"], ["posted", "Posted", "#82cdc0"],
-  ["starting", "Starting", "#e68d70"], ["done", "Review done", "#69cba3"], ["other", "Other", "#939693"],
+  ["starting", "Starting", "#e68d70"], ["incomplete", "Incomplete review", "#e2ae63"],
+  ["done", "Review done", "#69cba3"], ["other", "Other", "#939693"],
 ] as const;
 const labels = { ready: "Marked ready", orders: "Merge orders", setup: "Blocked starts", queue: "Queued",
   decisions: "PR decisions", blockers: "Blockers", quiet: "Quiet 24h+", changed: "New commit", aged: "Age 24h+",
-  relevance: "Still needed?", alerts: "Desk alerts", exhausted: "Limits reached", failed: "Failed starts", held: "Held starts" };
+  relevance: "Still needed?", alerts: "Desk alerts", exhausted: "Limits reached", failed: "Failed starts", held: "Held starts", coverage: "Missing coverage" };
 type Filter = keyof typeof deskFilters | typeof stages[number][0] | "all";
 export const initialDeskView = { filter: null as Filter | "updates" | null, search: "", page: 0, selected: "", stages: false };
 type Props = { initial: typeof initialDeskView; onView: (view: typeof initialDeskView) => void; colors: Colors; compact: boolean; hostId: string; online: boolean; onLink: (url: string) => void };
@@ -30,6 +31,7 @@ const stamp = (t: string | null) => t && Number.isFinite(Date.parse(t)) ? new Da
 function next(r: DeskRow): [string, string] {
   if (r.setup) return ["Desk operator", "Inspect workspace setup"];
   if (r.changed) return ["AI review coordinator", "Reconcile the new GitHub commit"];
+  if (r.coverageMissing.length) return ["Desk owner", "Review missing coverage"];
   if (r.takeover) return ["Desk owner", "Review the requested takeover"];
   if (r.correctionExhausted) return ["Desk owner", "Choose how to proceed after the correction limit"];
   if (r.reviewExhausted) return ["Desk owner", "Decide whether to allow another review"];
@@ -54,9 +56,12 @@ function DeskItem({ row: r, colors, onLink, compact, open, toggle }: Pick<Props,
   const jira = r.key && r.trackerSite ? `${r.trackerSite}/browse/${r.key}` : null;
   const basis = r.stage === "failed" ? "Start failed" : r.stage === "queued" ? "Queued" : "Last event";
   const matched = !!r.head && !!r.github && !r.changed;
-  const state = [r.stage === "done" ? "Review done" : r.stage, r.draft && "Draft", r.ready && "Marked ready",
+  const state = [r.stage === "done" ? "Review done" : r.stage === "incomplete" ? "Incomplete review" : r.stage,
+    r.draft && "Draft", r.ready && "Marked ready",
     r.ordered && "Merge ordered", r.flagged && "Relevance flagged"].filter(Boolean).join(" · ");
-  const reason = [r.setup, r.changed && "New GitHub commit", r.takeover && "Takeover requested",
+  const reason = [r.setup, r.changed && "New GitHub commit",
+    r.coverageMissing.length > 0 && "Missing coverage: " + r.coverageMissing.join(", "),
+    r.takeover && "Takeover requested",
     r.reviewExhausted && ("Review limit" + (r.limit?.spent != null && r.limit.allowed != null
       ? " " + compactCount(r.limit.spent) + "/" + compactCount(r.limit.allowed) : "")),
     r.correctionExhausted && "Correction limit", r.blockers > 0 && quantity(r.blockers) + " open blocking",
@@ -88,6 +93,7 @@ function DeskItem({ row: r, colors, onLink, compact, open, toggle }: Pick<Props,
         <View style={{ flex: compact ? undefined : 1, gap: 4 }}>
           <Copy colors={colors}>Recorded evidence</Copy>
           {r.limit ? <Copy colors={colors}>Review rounds · {r.limit.spent ?? "unknown"} used of {r.limit.allowed ?? "unknown"} allowed · limit reached {stamp(r.limit.at)}</Copy> : null}
+          {r.coverageMissing.length ? <Copy colors={colors}>Advisor coverage · missing {r.coverageMissing.join(", ")}</Copy> : null}
           <Copy small colors={colors}>Desk {r.head || "unknown"} · GitHub {r.github || "unknown"}</Copy>
           {matched ? <>
             <Copy small colors={colors}>Checks · {r.ci || "unknown"} · {r.round}</Copy>
@@ -138,7 +144,8 @@ function Trends({ colors, trend, compact }: { compact: boolean; colors: Colors; 
 const visits = new Map<string, Map<string, string>>();
 function signature(r: DeskRow) {
   return [r.head, r.github, r.stage, r.ready, r.ordered, r.attempted, r.setup, r.blockers, r.takeover,
-    r.reviewExhausted, r.correctionExhausted, r.ci, r.flagged, r.draft, r.alerts, r.limit?.spent, r.limit?.allowed, r.reviewedAt].join("/");
+    r.reviewExhausted, r.correctionExhausted, r.ci, r.flagged, r.draft, r.alerts, r.limit?.spent, r.limit?.allowed, r.reviewedAt,
+    r.coverageMissing.join(",")].join("/");
 }
 
 export function DeskPanel(props: Props) {
@@ -178,7 +185,7 @@ function DeskView({ colors, compact, data, onLink, previous, refresh, initial, o
   const matches = (f: NonNullable<typeof filter>, r: DeskRow) =>
     f === "all" || (f === "updates" ? changed(r) : Object.hasOwn(deskFilters, f) ? deskFilters[f as keyof typeof deskFilters](r) : r.stage === f);
   const count = (f: NonNullable<typeof filter>) => rows.filter(r => matches(f, r)).length;
-  const rank = (r: DeskRow) => r.ready ? 0 : deskFilters.decisions(r) ? 1 : r.setup ? 2 : r.ordered ? 3 : r.blockers ? 4 : 5;
+  const rank = (r: DeskRow) => r.ready ? 0 : r.coverageMissing.length ? 1 : deskFilters.decisions(r) ? 2 : r.setup ? 3 : r.ordered ? 4 : r.blockers ? 5 : 6;
   const filtered = filter ? rows.filter(r => matches(filter, r) && (r.ref + " " + r.key).toLowerCase().includes(search.trim().toLowerCase()))
     .sort((a, b) => rank(a) - rank(b) || (b.minutes ?? -1) - (a.minutes ?? -1)) : [];
   const pipeline = stages.filter(([k]) => count(k));
@@ -193,7 +200,13 @@ function DeskView({ colors, compact, data, onLink, previous, refresh, initial, o
   const start = page * pageSize;
   const heading = { color: colors.foreground, fontSize: 16, fontWeight: "600" } as const;
   const wrap = { ...filterRow, justifyContent: "space-between", alignItems: "center" } as const;
-  const secondary = filter === "relevance" || filter === "alerts" || filter === "exhausted" || filter === "quiet";
+  const secondary = filter === "relevance" || filter === "alerts" || filter === "exhausted" || filter === "quiet" || filter === "coverage";
+  const availability = data.availability;
+  const coverage = stale || !availability ? null
+    : availability.reviewer === "covered" ? "Reviewer coverage · complete"
+    : availability.reviewer === "general" ? "Reviewer coverage · general reviews only"
+      + (availability.missing.length ? " · missing " + availability.missing.join(", ") : "")
+    : "Reviewer coverage · no reviewer available";
   const stageList = view.stages && pipeline.some(([k]) => k === filter && k !== "waiting for author");
   const list = filter ? <View style={{ gap: 6 }}>
     <View style={wrap}>
@@ -219,11 +232,15 @@ function DeskView({ colors, compact, data, onLink, previous, refresh, initial, o
       {refresh}
     </View>
     <Copy small muted colors={colors}>Updated {stamp(data.asOf)}</Copy>
+    {coverage ? <Text accessibilityRole={availability?.reviewer === "none" ? "alert" : undefined}
+      style={{ color: availability?.reviewer === "covered" ? colors.foregroundMuted : readableInk(amber, colors, 4.5),
+        fontSize: 12, lineHeight: 16 }}>{coverage}</Text> : null}
     {stale ? <Text accessibilityRole="alert" style={{ color: readableInk(amber, colors, 4.5) }}>Stale or ahead of clock · Last recorded counts only. Readiness unknown.</Text> : null}
     <View style={filterRow}>
       {tile("decisions", labels.decisions, amber)}
       {tile("blockers", labels.blockers, "#e97974")}
       {tile("waiting for author", "With author", "#a79bdc")}
+      {tile("coverage", labels.coverage, amber)}
       {tile("failed", labels.failed, amber)}
       {tile("orders", labels.orders)}
       {tile("ready", labels.ready, mint, stale)}

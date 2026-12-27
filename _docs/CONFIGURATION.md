@@ -1288,6 +1288,17 @@ desk is paused or no checker qualifies. This display is local only: the
 underlying review stays pending without a forged failure, completion or changed
 retry counter.
 
+The overview carries a desk-wide `availability` snapshot derived from the
+current eligible reviewer and advisor lists: `reviewer` is `covered`, `general`
+or `none`, `missing_advisors` lists the safe seat labels of listed advisors
+without a passed independent model, and `at` is the observation time. It is
+written even when no pull request exists and is overwritten by the next healthy
+snapshot. The board shows one concise reviewer-coverage line for that snapshot,
+shows `Missing coverage` on an existing incomplete review mark naming a missing
+specialist, does not present a stale snapshot as current availability, and
+clears the gap after recovery. Only bounded seat labels leave the desk; model
+routes, accounts, paths and raw reasons stay out of the board state.
+
 The mark on a commit is `success` for Passed, `failure` for ChangesNeeded,
 `error` for NotReviewed, and `pending` for a review in progress or a result that
 needs a person. A yellow result says `A person must look` with the reason and
@@ -1302,13 +1313,21 @@ Before its first review, after a change of Paseo or of the models, and once a
 day, the desk tries to break out of a session with each model, one after
 another. Each model has its own result and its own hour of rest, so one failed
 model does not stop the others. A model without a passed test gets no session.
-A reviewer is kept only while a working advisor from another company remains
-for every listed advisor; when no reviewer is left the desk starts no review,
-still updates the overview and closes old rooms, returns why, and logs it. A
-refusal during a review rests only the refused model when the result names it. When the result does not name
-it, the whole desk rests for an hour only if the review was incomplete, and the
-log says so; a completed review never pauses the desk. `kontor-review-desk
-probe` does the same by hand.
+A reviewer with a passed model of another company for every listed advisor is
+preferred as before. When none is fully covered because advisors or their
+independent routes are in an outage, the desk still allows only passed
+eligible reviewers to run a general review and uses only passed independent
+advisors, never a same-company fallback, a failed or resting model, or an
+irrelevant advisor. Fixed-rule advisors and advisors a reviewer explicitly asks
+for are still required; if such advice is missing, the result is not passed
+and names the missing seat. An incomplete general review keeps its completed
+answers, follows the existing retry cadence and resumes only the missing work
+when the advisor returns. Only when no passed reviewer is left does the desk
+start no review; it still updates the overview and closes old rooms, returns
+why, and logs it. A refusal during a review rests only the refused model when
+the result names it. When the result does not name it, the whole desk rests for
+an hour only if the review was incomplete, and the log says so; a completed
+review never pauses the desk. `kontor-review-desk probe` does the same by hand.
 
 Rooms are prepared and opened one at a time, while reviews run side by side.
 When creating a room gets no answer, the desk looks for the workspace with

@@ -279,10 +279,12 @@ impl Shift {
         let paused = self.paused_until.is_some_and(|until| now < until);
         let mut unavailable = None;
         let mut models = plan.models.clone();
+        let passed_reviewers;
+        let mut passed_advisors: BTreeMap<String, Vec<Model>> = BTreeMap::new();
         if !paused {
             self.safety.new_version(&format!("{:?}", server.version));
             let companies = &config.settings.companies;
-            let passed_reviewers = self
+            passed_reviewers = self
                 .safety
                 .test_list(
                     &*paseo,
@@ -293,7 +295,6 @@ impl Shift {
                     companies,
                 )
                 .await;
-            let mut passed_advisors = BTreeMap::new();
             for advisor in &config.settings.advisors {
                 let list = plan
                     .models
@@ -307,22 +308,50 @@ impl Shift {
                     .await;
                 passed_advisors.insert(advisor.clone(), passed);
             }
-            let kept =
-                plan::paired_reviewers(&config.settings, &passed_reviewers, &passed_advisors);
-            if kept.is_empty() {
+        } else {
+            passed_reviewers = self.safety.passed(&plan.models.reviewer, now);
+            for advisor in &config.settings.advisors {
+                let list = plan
+                    .models
+                    .advisors
+                    .get(advisor)
+                    .cloned()
+                    .unwrap_or_default();
+                passed_advisors.insert(advisor.clone(), self.safety.passed(&list, now));
+            }
+        }
+        let (selected, fully_covered) =
+            plan::select_reviewers(&config.settings, &passed_reviewers, &passed_advisors);
+        if !paused {
+            if selected.is_empty() {
                 unavailable = Some(no_checker_reason(
                     &self.safety,
-                    &config,
                     &plan,
                     &passed_reviewers,
-                    &passed_advisors,
                     now,
                 ));
             } else {
-                models.reviewer = kept;
-                models.advisors = passed_advisors;
+                models.reviewer = selected.clone();
+                models.advisors = passed_advisors.clone();
             }
         }
+        let reviewer_mode = if selected.is_empty() {
+            "none"
+        } else if fully_covered {
+            "covered"
+        } else {
+            "general"
+        };
+        let missing_advisors = if reviewer_mode == "none" {
+            Vec::new()
+        } else {
+            plan::missing_advisors(&config.settings, &selected, &passed_advisors)
+        };
+        let availability = Availability {
+            reviewer: reviewer_mode.to_owned(),
+            missing_advisors: seats_for(&config, &missing_advisors),
+            at: now,
+        };
 
         let policy = policy_token(&config, &plan.models);
         let forge = Forge {
@@ -430,21 +459,60 @@ impl Shift {
         let active: Vec<&Open> = self.active.values().collect();
         replace(
             &job.live.folder.join("state.json"),
-            &overview(&all, &active, &held, now),
+            &overview(&all, &active, &held, now, &availability),
         )?;
         job.close_rooms(&all, &active).await?;
         unavailable.map_or(Ok(()), Err)
     }
 }
 
-/// Says why no reviewer is left: each dropped route's own reason, or the
-/// missing working advisor of another company.
+/// One desk-wide availability snapshot derived fresh from the current eligible
+/// reviewer and advisor lists. A later healthy snapshot overwrites every gap.
+#[derive(Debug, Clone, serde::Serialize)]
+struct Availability {
+    reviewer: String,
+    missing_advisors: Vec<String>,
+    at: Timestamp,
+}
+
+/// A seat label safe to show on the board: bounded ASCII tokens only, never
+/// arbitrary role text, model names, hosts or paths. Anything outside the
+/// closed shape is replaced by a generic word, never copied through.
+fn safe_seat(text: &str) -> String {
+    let trimmed = text.trim();
+    let valid = !trimmed.is_empty()
+        && trimmed.chars().count() <= 24
+        && trimmed
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == ' ' || c == '_' || c == '-');
+    if valid {
+        trimmed.to_owned()
+    } else {
+        "specialist".to_owned()
+    }
+}
+
+fn seats_for(config: &DeskConfig, advisors: &[String]) -> Vec<String> {
+    let mut seats = Vec::new();
+    for advisor in advisors {
+        let seat = safe_seat(config.book.seat(advisor));
+        if !seats.contains(&seat) {
+            seats.push(seat);
+        }
+    }
+    seats
+}
+
+/// Says why no reviewer passed the current limits checks. Route and model
+/// detail stays in the daemon log and is never written to the board state.
 fn no_checker_reason(
     safety: &probe::Safety,
-    config: &DeskConfig,
     plan: &Plan,
     passed_reviewers: &[Model],
-    passed_advisors: &BTreeMap<String, Vec<Model>>,
     now: Timestamp,
 ) -> String {
     let mut parts: Vec<String> = plan.omitted.iter().map(plan::Omitted::line).collect();
@@ -455,24 +523,6 @@ fn no_checker_reason(
                 .why_not(reviewer, now)
                 .unwrap_or_else(|| "not available".to_owned());
             parts.push(format!("{name}: {why}"));
-        } else {
-            let missing: Vec<&str> = config
-                .settings
-                .advisors
-                .iter()
-                .filter(|advisor| {
-                    !passed_advisors.get(*advisor).is_some_and(|list| {
-                        list.iter().any(|model| model.company != reviewer.company)
-                    })
-                })
-                .map(String::as_str)
-                .collect();
-            if !missing.is_empty() {
-                parts.push(format!(
-                    "{name}: no working advisor from another company for {}",
-                    missing.join(", ")
-                ));
-            }
         }
     }
     if parts.is_empty() {
@@ -567,6 +617,7 @@ fn overview(
     active: &[&Open],
     held: &BTreeMap<String, Held>,
     now: Timestamp,
+    availability: &Availability,
 ) -> Value {
     let (mut shown, mut seen, mut failed, mut held_out) = (
         BTreeMap::new(),
@@ -628,7 +679,7 @@ fn overview(
         );
     }
     json!({"schema_version": 1, "updated_at": now, "active": shown, "seen": seen, "queue": queue,
-        "failed": failed, "held": held_out})
+        "failed": failed, "held": held_out, "availability": availability})
 }
 
 /// A stable fingerprint of everything in the review policy that can change a
@@ -1365,8 +1416,8 @@ impl Job {
         let daily = matches!(&outcome.mark, Mark::NotReviewed(reason) if reason == DAILY_LIMIT);
         let stopped =
             matches!(&outcome.mark, Mark::NotReviewed(reason) if reason == check::STOPPED);
-        let incomplete =
-            matches!(outcome.mark, Mark::NotReviewed(_)) && !review.failures.is_empty();
+        let incomplete = matches!(outcome.mark, Mark::NotReviewed(_))
+            && (!review.failures.is_empty() || check::missing_work(&review));
         let mut used: Vec<&Model> = self.models.reviewer.iter().collect();
         for advisor in &self.config.settings.advisors {
             if let Some(list) = self.models.advisors.get(advisor) {
@@ -1394,7 +1445,10 @@ impl Job {
             }
         };
         let partial = check::missing_work(&review) && self.config.settings.max_advisors > 0;
-        let mut complete = retry == Retry::Never && !partial;
+        // A partial result retried for the last time is as final as any other
+        // third failure, so it cannot keep retrying the spend check every hour.
+        let exhausted = incomplete && !again;
+        let mut complete = retry == Retry::Never && (!partial || exhausted);
         if journal.snapshot().has_started() {
             complete = false;
         }
@@ -1793,7 +1847,12 @@ mod tests {
                 error: UNCONFIRMED_ERROR,
             },
         );
-        let shown = overview(&all, &[&all[4]], &held, now());
+        let availability = Availability {
+            reviewer: "covered".to_owned(),
+            missing_advisors: vec![],
+            at: now(),
+        };
+        let shown = overview(&all, &[&all[4]], &held, now(), &availability);
         assert!(shown["queue"].as_array().unwrap().is_empty());
         assert_eq!(shown["failed"]["name#1"]["error"], UNCONFIRMED_ERROR);
         assert_eq!(
@@ -1813,6 +1872,13 @@ mod tests {
         assert_eq!(shown["active"]["name#5"]["key"], "KEY-1");
         assert_eq!(shown["active"]["name#6"]["stage"], "waiting for author");
         assert!(shown["failed"].get("name#6").is_none());
+        assert_eq!(shown["availability"]["reviewer"], "covered");
+        assert!(
+            shown["availability"]["missing_advisors"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -2063,12 +2129,9 @@ mod tests {
         let now = now();
         let first = model("a", "one");
         let second = model("b", "two");
-        let partner = model("b", "same-company");
         let mut safety = probe::Safety::default();
         safety.new_version("1");
         safety.rest_hour(&first, now, "limits did not hold");
-        let passed = vec![second.clone()];
-        let config = config();
         let plan = Plan {
             models: Models {
                 reviewer: vec![first, second],
@@ -2076,16 +2139,25 @@ mod tests {
             },
             omitted: vec![],
         };
-        let mut passed_advisors = BTreeMap::new();
-        passed_advisors.insert("security".to_owned(), vec![partner]);
-        passed_advisors.insert("database".to_owned(), vec![]);
-        passed_advisors.insert("contracts".to_owned(), vec![]);
-        let reason = no_checker_reason(&safety, &config, &plan, &passed, &passed_advisors, now);
+        let reason = no_checker_reason(&safety, &plan, &[], now);
         assert!(reason.contains("limits did not hold"), "{reason}");
         assert!(
-            reason.contains("no working advisor from another company"),
-            "{reason}"
+            !reason.contains("no working advisor from another company"),
+            "an advisor shortage must not prevent a general review: {reason}"
         );
+    }
+
+    #[test]
+    fn a_seat_on_the_board_is_bounded_ascii_without_role_text() {
+        let config = config();
+        assert_eq!(seats_for(&config, &["database".to_owned()]), ["REV DB"]);
+        let mut odd = config.clone();
+        odd.book.advisors.get_mut("database").unwrap().seat =
+            "  REV\tDB /private/path@example  ".to_owned();
+        assert_eq!(seats_for(&odd, &["database".to_owned()]), ["specialist"]);
+        assert_eq!(safe_seat("--"), "specialist");
+        assert_eq!(safe_seat("/private/path"), "specialist");
+        assert_eq!(safe_seat("REV API"), "REV API");
     }
 
     #[tokio::test]
@@ -3547,6 +3619,209 @@ bindings:
             &h.reviews()[first.len()..],
             &[("REV SEC".to_owned(), "spec-b".to_owned())],
             "the checker or prior refusal was duplicated"
+        );
+    }
+
+    #[tokio::test]
+    async fn general_reviews_run_during_an_advisor_outage_and_recover_without_repeating_work() {
+        let plan = Plan {
+            reviewer: &["chk-a", "chk-b"],
+            security: &["spec-b"],
+            database: &["spec-c"],
+            contracts: &["spec-c"],
+            ..PLAN
+        };
+        let h = Harness::new(&plan);
+        let settings = h.settings_text(&plan).replace("at_once: 2", "at_once: 4");
+        h.write("orchestration/review-desk.yml", &settings);
+        h.world().probe_fail.push("spec-b".to_owned());
+        h.world().probe_fail.push("chk-b".to_owned());
+
+        // The outage is visible even while no pull request exists.
+        h.round(&mut h.shift()).await.unwrap();
+        let empty = h.overview();
+        assert_eq!(empty["availability"]["reviewer"], "general");
+        assert_eq!(
+            empty["availability"]["missing_advisors"],
+            json!(["REV SEC"])
+        );
+
+        h.pr(1, &[("auth.rs", b"fn a() {}\n")]);
+        h.pr(2, &[("m.sql", b"select 1;\n")]);
+        h.pr(3, &[("plain.rs", b"fn p() {}\n")]);
+        h.round(&mut h.shift()).await.unwrap();
+        let first = h.reviews();
+        assert_eq!(first.len(), 4, "{first:?}");
+        assert_eq!(
+            first
+                .iter()
+                .filter(|(seat, model)| seat == "REV A" && model == "chk-a")
+                .count(),
+            3,
+            "one checker session per pull request: {first:?}"
+        );
+        assert_eq!(
+            first
+                .iter()
+                .filter(|(seat, model)| seat == "REV DB" && model == "spec-c")
+                .count(),
+            1,
+            "{first:?}"
+        );
+        assert!(
+            first
+                .iter()
+                .all(|(_, model)| model != "spec-b" && model != "chk-b"),
+            "a failed model received work: {first:?}"
+        );
+        assert!(
+            !first.iter().any(|(seat, _)| seat == "REV SEC"),
+            "an unavailable advisor session started: {first:?}"
+        );
+        assert!(
+            !first.iter().any(|(seat, _)| seat == "REV API"),
+            "an irrelevant advisor was required: {first:?}"
+        );
+
+        let (state, text) = h.mark(1);
+        assert_eq!(state, "ERROR", "{text}");
+        assert!(text.contains("specialist missing: REV SEC"), "{text}");
+        assert!(text.ends_with(AGAIN), "{text}");
+        assert!(h.posts(1).is_empty());
+        assert_eq!(h.mark(2), ("SUCCESS".to_owned(), "Passed".to_owned()));
+        assert_eq!(h.mark(3), ("SUCCESS".to_owned(), "Passed".to_owned()));
+
+        // The next round refreshes the visible state without repeating work.
+        h.round(&mut h.shift()).await.unwrap();
+        assert_eq!(h.reviews().len(), first.len());
+        let partial = h.overview();
+        assert_eq!(partial["availability"]["reviewer"], "general");
+        assert_eq!(
+            partial["availability"]["missing_advisors"],
+            json!(["REV SEC"])
+        );
+        assert!(
+            partial["failed"]["name#1"]["error"]
+                .as_str()
+                .unwrap()
+                .contains("specialist missing: REV SEC"),
+            "{partial}"
+        );
+        assert_eq!(partial["active"]["name#2"]["stage"], "done");
+        assert_eq!(partial["active"]["name#3"]["stage"], "done");
+
+        // Once the advisor passes its test again, only the missing advisor resumes.
+        h.world().probe_fail.clear();
+        h.edit(|state| {
+            state["prs"][0]["status"]["createdAt"] = json!(test_timestamp_old());
+        });
+        let before = h.reviews().len();
+        h.round(&mut h.shift()).await.unwrap();
+        assert_eq!(
+            &h.reviews()[before..],
+            &[("REV SEC".to_owned(), "spec-b".to_owned())],
+            "the checker or completed work was repeated"
+        );
+        assert_eq!(h.mark(1), ("SUCCESS".to_owned(), "Passed".to_owned()));
+        h.round(&mut h.shift()).await.unwrap();
+        let recovered = h.overview();
+        assert_eq!(recovered["availability"]["reviewer"], "covered");
+        assert!(
+            recovered["availability"]["missing_advisors"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(recovered["active"]["name#1"]["stage"], "done");
+        assert!(recovered["failed"].get("name#1").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_reviewer_question_still_requires_advice_when_that_advisor_is_out() {
+        let plan = Plan {
+            reviewer: &["chk-a"],
+            security: &["spec-b"],
+            database: &["spec-c"],
+            contracts: &["spec-c"],
+            ..PLAN
+        };
+        let h = Harness::new(&plan);
+        h.world().probe_fail.push("spec-b".to_owned());
+        let question = r#"{"file":"plain.rs","line":1,"question":"Who may read this?","harm":"leak","ask":"security"}"#;
+        h.says("chk-a", "REV A", Says::Report(checker("", question)));
+        h.pr(1, &[("plain.rs", b"fn p() {}\n")]);
+        h.round(&mut h.shift()).await.unwrap();
+        let first = h.reviews();
+        assert_eq!(first, [("REV A".to_owned(), "chk-a".to_owned())]);
+        let (state, text) = h.mark(1);
+        assert_eq!(state, "ERROR", "{text}");
+        assert!(text.contains("specialist missing: REV SEC"), "{text}");
+        h.round(&mut h.shift()).await.unwrap();
+        assert_eq!(h.reviews(), first);
+        assert_eq!(h.overview()["availability"]["reviewer"], "general");
+        assert_eq!(
+            h.overview()["availability"]["missing_advisors"],
+            json!(["REV SEC"])
+        );
+    }
+
+    #[tokio::test]
+    async fn no_reviewer_is_visible_and_recovers_to_a_review() {
+        let h = Harness::new(&PLAN);
+        h.world().probe_fail.push("chk-a".to_owned());
+        h.world().probe_fail.push("chk-b".to_owned());
+        let error = h.round(&mut h.shift()).await.unwrap_err();
+        assert!(error.contains("no checker is left"), "{error}");
+        let none = h.overview();
+        assert_eq!(none["availability"]["reviewer"], "none");
+        assert!(
+            none["availability"]["missing_advisors"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(h.reviews().is_empty());
+
+        h.pr(1, &[("plain.rs", b"fn p() {}\n")]);
+        let error = h.round(&mut h.shift()).await.unwrap_err();
+        assert!(error.contains("no checker is left"), "{error}");
+        assert!(h.reviews().is_empty());
+        assert_eq!(h.mark(1).0, "-");
+
+        h.world().probe_fail.clear();
+        h.round(&mut h.shift()).await.unwrap();
+        assert_eq!(h.mark(1), ("SUCCESS".to_owned(), "Passed".to_owned()));
+        assert_eq!(h.reviews(), [("REV A".to_owned(), "chk-a".to_owned())]);
+        h.round(&mut h.shift()).await.unwrap();
+        assert_eq!(h.overview()["availability"]["reviewer"], "covered");
+        assert_eq!(h.overview()["active"]["name#1"]["stage"], "done");
+    }
+
+    #[tokio::test]
+    async fn a_general_review_never_uses_a_same_company_or_irrelevant_advisor_session() {
+        let plan = Plan {
+            reviewer: &["chk-a"],
+            security: &["spec-a"],
+            database: &["spec-c"],
+            contracts: &["spec-c"],
+            ..PLAN
+        };
+        let h = Harness::new(&plan);
+        h.pr(1, &[("auth.rs", b"fn a() {}\n")]);
+        h.round(&mut h.shift()).await.unwrap();
+        assert_eq!(
+            h.reviews(),
+            [("REV A".to_owned(), "chk-a".to_owned())],
+            "a same-company or irrelevant advisor received work"
+        );
+        let (state, text) = h.mark(1);
+        assert_eq!(state, "ERROR", "{text}");
+        assert!(text.contains("specialist missing: REV SEC"), "{text}");
+        h.round(&mut h.shift()).await.unwrap();
+        assert_eq!(h.overview()["availability"]["reviewer"], "general");
+        assert_eq!(
+            h.overview()["availability"]["missing_advisors"],
+            json!(["REV SEC"])
         );
     }
 
