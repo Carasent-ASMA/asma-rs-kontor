@@ -3011,14 +3011,27 @@ def _dispatch(
                         rejected.add(key)
                 elif alias not in destinations:
                     rejected.add(key)
-        excluded_accounts = tuple(sorted(rejected))
-        route = direct.resolve_direct(
-            path,
-            host,
-            binding,
-            unavailable_accounts=excluded_accounts,
-            excluded_vendors=excluded,
-        )
+        def select():
+            proposal = direct.resolve_direct(
+                path, host, binding, unavailable_accounts=tuple(sorted(rejected)),
+                excluded_vendors=excluded,
+            )
+            if switching:
+                selected = direct._mapping(proposal["receipt"]["body"].get("selected"))
+                require(guidance._text(selected.get("vendor")) not in excluded,
+                        "The proposed replacement is an excluded contributor.")
+            return proposal
+
+        route = select()
+        if (switching and retired and route["provider"] == active["provider"]
+                and route["model"] == active["model"]):
+            # A native switch can only cross providers. A second account on
+            # the same alias must not hide a usable alternative down the chain.
+            same = {k for k, v in accounts.items()
+                    if direct._mapping(v).get("native_alias") == active["provider"]}
+            if route["account"] in same - rejected:
+                rejected.update(same)
+                route = select()
         require(
             route["policy_hash"] == policy_hash
             and route["host_hash"] == host_hash
@@ -3036,13 +3049,7 @@ def _dispatch(
 
         def refresh_route():
             # Choose the route again after slow checks, never transfer the pin.
-            latest = direct.resolve_direct(
-                path,
-                host,
-                binding,
-                unavailable_accounts=excluded_accounts,
-                excluded_vendors=excluded,
-            )
+            latest = select()
             require(
                 all(
                     latest[k] == route[k]

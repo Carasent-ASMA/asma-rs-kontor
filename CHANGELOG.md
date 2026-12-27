@@ -7,6 +7,14 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-27
+
+### Fixed
+
+- The review desk keeps completed work while a required advisor is offline and resumes missing checks when independent coverage returns. New findings on a corrected commit can be addressed without repeating a settled review.
+- Fleet recovery follows the active worker, respects provider exclusions and moves past a retired model. The session switcher leaves managed work and availability probes to their own recovery paths.
+- Fleet updates validate review settings before activation and verify the installed files.
+
 ## [0.4.0] - 2026-12-27
 
 ### Upgrade notes
@@ -1134,7 +1142,8 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Marked calendar exposure, post-delivery profile packs, automatic stale-evidence
   rejection and the supervision engine as unfinished capabilities.
 
-[Unreleased]: https://github.com/Carasent-ASMA/asma-rs-kontor/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/Carasent-ASMA/asma-rs-kontor/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/Carasent-ASMA/asma-rs-kontor/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/Carasent-ASMA/asma-rs-kontor/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/Carasent-ASMA/asma-rs-kontor/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/Carasent-ASMA/asma-rs-kontor/compare/v0.2.0...v0.2.1

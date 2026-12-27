@@ -928,6 +928,39 @@ class SweepFollow(unittest.TestCase):
             ).fetchone()
             self.assertIsNone(table)
 
+    def test_provider_continuation_is_followed_without_resending_to_original(self):
+        case = self.case
+        moved = identity(42)
+        case.current_map[case.worker] = moved
+        case.status_result["value"] = status_snapshot(moved, status="running", minutes=1)
+        with patch.object(d, "_dispatch") as send:
+            for observed in (moved, None, moved):
+                case.current_map[moved] = observed
+                self.assertEqual(d.supervision.sweep(
+                    case.root, lambda *args: None, lambda: None,
+                    watch_grant=lambda *args: fixture.DIGEST,
+                ), [{"goal_id": fixture.GOAL, "status": "provider_continuation"}])
+                case.current_map[case.worker] = None
+            send.assert_not_called()
+        self.assertEqual(case.subscribe_calls, [(self.parent, moved)])
+        self.assertEqual(self.counts()["supervised"], 1)
+
+    def test_slow_rejected_grant_does_not_starve_the_next_enrollment(self):
+        case = self.case
+        add_second_job(case)
+        clock = SimpleNamespace(value=1000.0)
+        clock.monotonic = lambda: clock.value
+
+        def expired_grant(*args):
+            clock.value += 70
+            return None
+
+        with patch.object(d.supervision, "time", clock):
+            first = d.supervision.sweep(case.root, lambda *args: None, lambda: None,
+                                        watch_grant=expired_grant)
+            self.assertEqual(first, [{"goal_id": fixture.GOAL, "status": "held"}])
+            self.assertEqual(scan_live(case)[0], {"goal_id": "second", "status": "accepted"})
+
     def test_sweep_subscribes_the_moved_lead_and_worker(self):
         moved_lead = identity(41)
         moved_worker = identity(42)

@@ -49,7 +49,7 @@ static OWNED_FOLDERS: OnceLock<StdMutex<BTreeSet<PathBuf>>> = OnceLock::new();
 /// this process. It is dropped when the last job holding it ends.
 #[derive(Debug)]
 struct FolderLock {
-    _file: File,
+    file: File,
     key: PathBuf,
 }
 
@@ -95,7 +95,7 @@ impl FolderLock {
             Ok(file)
         })();
         match result {
-            Ok(file) => Ok(Self { _file: file, key }),
+            Ok(file) => Ok(Self { file, key }),
             Err(error) => {
                 if let Ok(mut set) = owned.lock() {
                     set.remove(&key);
@@ -121,6 +121,9 @@ impl FolderLock {
 
 impl Drop for FolderLock {
     fn drop(&mut self) {
+        // A concurrent fork can temporarily inherit the open file description.
+        // Relinquish the OS lease before making the in-process slot available.
+        let _ = self.file.unlock();
         if let Some(owned) = OWNED_FOLDERS.get()
             && let Ok(mut set) = owned.lock()
         {
@@ -394,7 +397,7 @@ impl Shift {
             if (self.active.values()).any(|active| active.reference() == reference) {
                 continue;
             }
-            let mut found = decision(&job.live.folder, &job.policy, open, now, false);
+            let mut found = decision(&job.live.folder, &job.policy, open, now, false, &job.models);
             if !available {
                 match found {
                     Decision::Blocked { reason, error } => {
@@ -427,7 +430,8 @@ impl Shift {
             if matches!(found, Decision::CheckPublication) {
                 match job.forge.one(&open.pr.repository, open.pr.number).await {
                     Ok(deep) => {
-                        found = decision(&job.live.folder, &job.policy, &deep, now, true);
+                        found =
+                            decision(&job.live.folder, &job.policy, &deep, now, true, &job.models);
                     }
                     Err(error) => {
                         warn!(
@@ -889,7 +893,14 @@ fn publication_matches(
 }
 
 /// The single admission and recovery decision for a pull request.
-fn decision(folder: &Path, policy: &str, open: &Open, now: Timestamp, deep: bool) -> Decision {
+fn decision(
+    folder: &Path,
+    policy: &str,
+    open: &Open,
+    now: Timestamp,
+    deep: bool,
+    models: &Models,
+) -> Decision {
     if !open.open || !open.ready {
         return Decision::Skip;
     }
@@ -1011,6 +1022,25 @@ fn decision(folder: &Path, policy: &str, open: &Open, now: Timestamp, deep: bool
             Decision::Skip
         };
     }
+    // An outage is not a failed session. Only wake when a previously
+    // missing role can run independently of the accepted reviewer.
+    if !newer_order
+        && !record.waiting_for.is_empty()
+        && let Some(seat) = record.checker.as_ref().and_then(|c| c.seat.as_ref())
+    {
+        let ready = record.waiting_for.iter().any(|role| {
+            models.advisors.get(role).is_some_and(|routes| {
+                routes
+                    .iter()
+                    .any(|route| route.company != seat.model.company)
+            })
+        });
+        return if ready {
+            Decision::Work
+        } else {
+            Decision::Skip
+        };
+    }
     if newer_order || waiting || retry_due || record.checker.is_none() {
         Decision::Work
     } else {
@@ -1060,6 +1090,10 @@ fn incomplete_text(prefix: &str, reason: &str, retry: Retry) -> String {
         Retry::Hour => AGAIN,
         Retry::Soon => SOON,
     };
+    retry_text(prefix, reason, end)
+}
+
+fn retry_text(prefix: &str, reason: &str, end: &str) -> String {
     // GitHub refuses a longer text, and the end must stay readable.
     let room = 140usize.saturating_sub(prefix.chars().count() + 4 + end.chars().count());
     let reason: String = reason.chars().take(room).collect();
@@ -1190,6 +1224,7 @@ impl Job {
             &now,
             Timestamp::now(),
             true,
+            &self.models,
         ) {
             Decision::Skip => return Ok(Refusal::None),
             Decision::Blocked { reason, .. } => {
@@ -1440,7 +1475,31 @@ impl Job {
         } else {
             Refusal::None
         };
-        let retry = if daily || stopped {
+        let mut waiting_for = Vec::new();
+        if incomplete
+            && !daily
+            && !stopped
+            && review.failures.is_empty()
+            && let Some((seat, _)) = &review.checker
+        {
+            for missing in review.consultations.iter().filter(|c| c.report.is_err()) {
+                if self
+                    .models
+                    .advisors
+                    .get(&missing.specialist)
+                    .is_some_and(|routes| {
+                        routes
+                            .iter()
+                            .any(|route| route.company != seat.model.company)
+                    })
+                {
+                    waiting_for.clear();
+                    break;
+                }
+                waiting_for.push(missing.specialist.clone());
+            }
+        }
+        let retry = if daily || stopped || !waiting_for.is_empty() {
             Retry::Hour
         } else if !incomplete || !again {
             Retry::Never
@@ -1463,7 +1522,7 @@ impl Job {
             complete = false;
         }
         // After the merge only a blocking problem is worth a comment. A yellow
-        // result always posts, and a review tried again posts when complete.
+        // result always posts. Share actionable feedback once during a gap.
         let person = matches!(outcome.mark, Mark::NeedsPerson(_));
         let missed = not_checked(&self.config, &review, &files);
         // A partial review still has an error status and the same receipt word.
@@ -1475,7 +1534,11 @@ impl Job {
                 } else {
                     reason.clone()
                 };
-                Some(incomplete_text(PARTIAL_REVIEW, &detail, retry))
+                Some(if waiting_for.is_empty() {
+                    incomplete_text(PARTIAL_REVIEW, &detail, retry)
+                } else {
+                    retry_text(PARTIAL_REVIEW, &detail, "Waiting for coverage.")
+                })
             }
             _ => None,
         };
@@ -1487,7 +1550,13 @@ impl Job {
             progress.as_deref(),
         )
         .filter(|_| {
-            retry == Retry::Never && (person || after.open || !outcome.blocking.is_empty())
+            (retry == Retry::Never && (person || after.open || !outcome.blocking.is_empty()))
+                || (progress.is_some()
+                    && !daily
+                    && !stopped
+                    && after.open
+                    && (!outcome.suggestions.is_empty() || !outcome.open_questions.is_empty())
+                    && !after.has_own_post(&pr.head))
         });
         let (state, text) =
             progress.map_or_else(|| verdict(outcome, retry), |text| ("error", text));
@@ -1517,7 +1586,7 @@ impl Job {
             body: pr.body.clone(),
             policy: self.policy.clone(),
         };
-        if let Err(error) = journal.begin_publication(publication.clone()) {
+        if let Err(error) = journal.publish_waiting_for(publication.clone(), waiting_for) {
             return Err(format!(
                 "the review publication could not be recorded: {error}"
             ));
@@ -1961,11 +2030,18 @@ mod tests {
             token: None,
         });
         assert_eq!(
-            decision(folder, "policy-a", &current, now(), false),
+            decision(
+                folder,
+                "policy-a",
+                &current,
+                now(),
+                false,
+                &Models::default()
+            ),
             Decision::CheckPublication
         );
         assert!(matches!(
-            decision(folder, "policy-a", &current, now(), true),
+            decision(folder, "policy-a", &current, now(), true, &Models::default()),
             Decision::Blocked { reason, .. } if reason.contains("post could not be confirmed")
         ));
 
@@ -1984,7 +2060,7 @@ mod tests {
             own: true,
         });
         assert_eq!(
-            decision(folder, "policy-a", &buried, now(), true),
+            decision(folder, "policy-a", &buried, now(), true, &Models::default()),
             Decision::Recover
         );
         // A newer order waits for this matching publication; recovery does not consume it.
@@ -1996,17 +2072,17 @@ mod tests {
             own: false,
         });
         assert_eq!(
-            decision(folder, "policy-a", &buried, now(), true),
+            decision(folder, "policy-a", &buried, now(), true, &Models::default()),
             Decision::Recover
         );
         let mut changed = buried.clone();
         changed.pr.title = "Changed title".to_owned();
         assert!(matches!(
-            decision(folder, "policy-a", &changed, now(), false),
+            decision(folder, "policy-a", &changed, now(), false, &Models::default()),
             Decision::Blocked { reason, .. } if reason.contains("pull request changed")
         ));
         assert!(matches!(
-            decision(folder, "policy-b", &buried, now(), false),
+            decision(folder, "policy-b", &buried, now(), false, &Models::default()),
             Decision::Blocked { reason, .. } if reason.contains("policy changed")
         ));
         journal.publication_refused().unwrap();
@@ -2018,7 +2094,7 @@ mod tests {
             token: None,
         });
         assert!(matches!(
-            decision(folder, "policy-a", &old_mark, now(), true),
+            decision(folder, "policy-a", &old_mark, now(), true, &Models::default()),
             Decision::Blocked { error, .. } if error == REFUSED_RETRY_ERROR
         ));
         assert_eq!(
@@ -2027,7 +2103,8 @@ mod tests {
                 "policy-a",
                 &old_mark,
                 Timestamp::now() + 2.hours(),
-                true
+                true,
+                &Models::default()
             ),
             Decision::Recover
         );
@@ -2047,8 +2124,11 @@ mod tests {
             FolderLock::claimed(folder),
             "a refused claim removed the owner"
         );
+        let inherited = first.file.try_clone().unwrap();
         drop(first);
         assert!(!FolderLock::claimed(folder));
+        drop(FolderLock::acquire(folder).unwrap());
+        drop(inherited);
 
         let external = OpenOptions::new()
             .read(true)
@@ -3737,6 +3817,46 @@ bindings:
     }
 
     #[tokio::test]
+    async fn database_outage_does_not_exhaust_or_repeat_the_checker() {
+        let plan = Plan {
+            reviewer: &["chk-a", "chk-b"],
+            security: &["spec-c"],
+            database: &["spec-b", "chk-a"],
+            contracts: &["spec-c"],
+            ..PLAN
+        };
+        let h = Harness::new(&plan);
+        h.world()
+            .probe_fail
+            .extend(["spec-b".to_owned(), "chk-b".to_owned()]);
+        h.pr(1, &[("migration.sql", b"select 1;\n")]);
+        h.pr(2, &[("plain.rs", b"fn p() {}\n")]);
+        h.round(&mut h.shift()).await.unwrap();
+        assert_eq!(h.mark(2).0, "SUCCESS");
+        assert_eq!(h.mark(1).0, "ERROR");
+        assert_eq!(
+            h.overview()["availability"]["missing_advisors"],
+            json!(["REV DB"])
+        );
+        let first = h.reviews();
+        let log = h.log();
+        for _ in 0..4 {
+            h.edit(|state| state["prs"][0]["status"]["createdAt"] = json!(test_timestamp_old()));
+            h.round(&mut h.shift()).await.unwrap();
+        }
+        assert_eq!(h.reviews(), first);
+        assert_eq!(h.log(), log);
+        h.world().probe_fail.clear();
+        h.round(&mut h.shift()).await.unwrap();
+        h.round(&mut h.shift()).await.unwrap();
+        assert_eq!(h.mark(1).0, "SUCCESS");
+        assert_eq!(
+            &h.reviews()[first.len()..],
+            &[("REV DB".to_owned(), "spec-b".to_owned())]
+        );
+    }
+
+    #[tokio::test]
     async fn general_reviews_run_during_an_advisor_outage_and_recover_without_repeating_work() {
         let plan = Plan {
             reviewer: &["chk-a", "chk-b"],
@@ -3800,7 +3920,7 @@ bindings:
         let (state, text) = h.mark(1);
         assert_eq!(state, "ERROR", "{text}");
         assert!(text.contains("specialist missing: REV SEC"), "{text}");
-        assert!(text.ends_with(AGAIN), "{text}");
+        assert!(text.ends_with("Waiting for coverage."), "{text}");
         assert!(h.posts(1).is_empty());
         assert_eq!(h.mark(2), ("SUCCESS".to_owned(), "Passed".to_owned()));
         assert_eq!(h.mark(3), ("SUCCESS".to_owned(), "Passed".to_owned()));
@@ -3824,11 +3944,8 @@ bindings:
         assert_eq!(partial["active"]["name#2"]["stage"], "done");
         assert_eq!(partial["active"]["name#3"]["stage"], "done");
 
-        // Once the advisor passes its test again, only the missing advisor resumes.
+        // No timer advance. The very first healthy round resumes only missing advice.
         h.world().probe_fail.clear();
-        h.edit(|state| {
-            state["prs"][0]["status"]["createdAt"] = json!(test_timestamp_old());
-        });
         let before = h.reviews().len();
         h.round(&mut h.shift()).await.unwrap();
         assert_eq!(
@@ -4601,6 +4718,7 @@ bindings:
             ],
             publication: None,
             finished: false,
+            waiting_for: vec![],
         };
         record.check().unwrap();
         let file = h.attempt_path(1);
@@ -4644,6 +4762,7 @@ bindings:
             advisors: vec![],
             publication: None,
             finished: false,
+            waiting_for: vec![],
         };
         stale.check().unwrap();
         let stale_file = h.attempt_path(2);
