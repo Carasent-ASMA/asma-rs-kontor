@@ -7,6 +7,7 @@ use serde::Deserialize;
 use std::sync::{Arc, Mutex};
 use tokio::{net::TcpListener, sync::oneshot};
 use url::Url;
+use zeroize::Zeroizing;
 
 const SCOPE: &str = "offline_access https://graph.microsoft.com/Chat.Read https://graph.microsoft.com/ChatMessage.Send";
 const AUTH: Failure = (
@@ -140,11 +141,29 @@ pub(super) async fn refresh(http: &reqwest::Client, account: &mut Account) -> Re
     .await
 }
 
+fn zeroizing_string<'de, D>(deserializer: D) -> std::result::Result<Zeroizing<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    String::deserialize(deserializer).map(Zeroizing::new)
+}
+
+fn optional_zeroizing_string<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Zeroizing<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(|value| value.map(Zeroizing::new))
+}
+
 #[derive(Deserialize)]
 struct Tokens {
-    access_token: String,
+    #[serde(deserialize_with = "zeroizing_string")]
+    access_token: Zeroizing<String>,
     token_type: String,
-    refresh_token: Option<String>,
+    #[serde(default, deserialize_with = "optional_zeroizing_string")]
+    refresh_token: Option<Zeroizing<String>>,
     scope: String,
 }
 
@@ -153,15 +172,17 @@ async fn exchange(
     account: &mut Account,
     fields: &[(&str, &str)],
 ) -> Result<SecretString> {
-    let form = url::form_urlencoded::Serializer::new(String::new())
-        .append_pair("client_id", &account.client)
-        .append_pair("scope", SCOPE)
-        .extend_pairs(fields.iter().copied())
-        .finish();
+    let form = Zeroizing::new(
+        url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("client_id", &account.client)
+            .append_pair("scope", SCOPE)
+            .extend_pairs(fields.iter().copied())
+            .finish(),
+    );
     let response = http
         .post(authority(account, "token")?)
         .header("content-type", "application/x-www-form-urlencoded")
-        .body(form)
+        .body(form.as_bytes().to_vec())
         .send()
         .await
         .map_err(|_| NETWORK)?;
@@ -173,8 +194,8 @@ async fn exchange(
 }
 
 fn accept(account: &mut Account, bytes: &[u8]) -> Result<SecretString> {
-    let tokens: Tokens = serde_json::from_slice(bytes).map_err(|_| AUTH)?;
-    let access = SecretString::from(tokens.access_token);
+    let mut tokens: Tokens = serde_json::from_slice(bytes).map_err(|_| AUTH)?;
+    let access = SecretString::from(std::mem::take(&mut *tokens.access_token));
     if !tokens.token_type.eq_ignore_ascii_case("Bearer")
         || access.expose_secret().is_empty()
         || !["Chat.Read", "ChatMessage.Send"].iter().all(|required| {
@@ -186,12 +207,12 @@ fn accept(account: &mut Account, bytes: &[u8]) -> Result<SecretString> {
     {
         return Err(AUTH);
     }
-    if let Some(next) = tokens.refresh_token {
+    if let Some(mut next) = tokens.refresh_token {
         if next.is_empty() {
             return Err(AUTH);
         }
         account.refresh.zeroize();
-        account.refresh = next;
+        account.refresh = std::mem::take(&mut *next);
     }
     Ok(access)
 }
