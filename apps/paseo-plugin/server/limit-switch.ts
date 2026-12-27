@@ -12,7 +12,7 @@ import {
 import { parseStep } from "../shared/fleet";
 import { createChoiceProblem, createProviders, type CreateProvider } from "../shared/session-create";
 import { bounded, connected, openLocal } from "./capacity-host";
-import { hasKontorLabels, type AgentLabels } from "./labels";
+import { hasRouteOwner } from "./labels";
 import type { SwitchSession } from "./session-switch";
 import type { ActiveFleetPolicy } from "./fleet";
 import { zerosubAccountReady, zerosubState } from "./zerosub";
@@ -81,7 +81,7 @@ const pause = (ms: number, signal: AbortSignal) => new Promise<void>((resolve) =
 });
 const clockTime = (ms: number) => new Date(ms).toTimeString().slice(0, 5);
 const currentMode = (agent: Agent) => agent.currentModeId ?? agent.runtimeInfo?.modeId ?? null;
-const untouched = (agent: Agent) => !!agent.labels?.fleet?.trim() || hasKontorLabels(agent.labels);
+const untouched = (agent: Agent) => hasRouteOwner(agent.labels);
 const alive = (agent: Agent | undefined, agentId: string): agent is Agent =>
   !!agent && agent.id === agentId && !agent.archivedAt && !agent.background && !untouched(agent);
 const live = (agent: Agent | undefined, agentId: string, provider: string): agent is Agent =>
@@ -320,8 +320,11 @@ export function contributeLimitSwitch(server: PluginServerContext, switchSession
         message: `Every ${plan.fromLabel} account is used up. Continue this chat on ${target.alias}?` }, id);
       return null;
     }
-    const outcome = await trySwitch(paseo, agent, target, handoff(agent.id, plan.fromLabel, target.label), async () =>
-      rowOpen(await tail(paseo, agent.id), agent.provider, row.id, maxAge) ? null : "The chat changed.");
+    const outcome = await trySwitch(paseo, agent, target, handoff(agent.id, plan.fromLabel, target.label), async () => {
+      const freshSettings = await readSettings();
+      if (!freshSettings || freshSettings.modes[target.provider] !== target.mode) return "The selected fallback changed.";
+      return rowOpen(await tail(paseo, agent.id), agent.provider, row.id, maxAge) ? null : "The chat changed.";
+    });
     if (outcome.state === "switched") { await setMoveKey(paseo, agent.id, { from: agent.provider, to: target.provider }); return null; }
     if (outcome.state === "queued") return queued(`to ${target.label}`);
     return rowOpen(await tail(paseo, agent.id), agent.provider, row.id, maxAge)

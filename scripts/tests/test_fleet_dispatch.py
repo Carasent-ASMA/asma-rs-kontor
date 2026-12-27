@@ -112,7 +112,7 @@ class Dispatch(unittest.TestCase):
             effort="high",
             policy_hash=DIGEST,
             host_hash=d._sha("host"),
-            receipt={"body": {"selected_validity": {"valid_until": self.placement["expires_at"]}}},
+            receipt={"body": {"selected": {"vendor": "allowed"}, "selected_validity": {"valid_until": self.placement["expires_at"]}}},
         )
 
     def guide(self, path, route, assignment):
@@ -2498,6 +2498,29 @@ class LimitFollowUps(unittest.TestCase):
                 "plan",
             )
 
+    def test_stopped_local_opencode_server_is_a_transport_interruption(self):
+        fields = dict(goal_id="goal", brief="Task")
+        text = (
+            "[System Error] OpenCode server at http://127.0.0.1:45678 stopped accepting connections\n"
+            "caused by: fetch failed\ncaused by: connect ECONNREFUSED 127.0.0.1:45678\n"
+            "exit code: ECONNREFUSED"
+        )
+
+        def reason(message, provider="opencode", status="error"):
+            row = dict(type="assistant_message", text=message)
+            return d.continuation.trigger(fields, status, [row], provider=provider)
+
+        self.assertEqual(reason(text), "transport")
+        self.assertIsNone(reason(text, provider="codex"))
+        self.assertIsNone(reason(text, status="idle"))
+        for changed in (
+            text.replace("45678", "45679", 1), text.replace("45678", "99999"),
+            text.replace("127.0.0.1", "example.org"), text + " retry",
+            text.removeprefix("[System Error] "), "[System Error] ECONNREFUSED",
+        ):
+            with self.subTest(message=changed):
+                self.assertIsNone(reason(changed))
+
     def test_opencode_timeout_is_transport_only_for_the_exact_message(self):
         fields = dict(goal_id="goal", brief="Task")
         for suffix in ("", "\n\ncode: unknown", "\n\ncode: rate_limit"):
@@ -3167,7 +3190,7 @@ class NativeRecovery(unittest.TestCase):
         route.update(
             policy_hash=d._sha((self.root / "orchestration/fleet.yml").read_text()),
             host_hash=d._sha(args[1].read_text()),
-            receipt={"body": {"selected_validity": {"valid_until": self.placement["expires_at"]}}},
+            receipt={"body": {"selected": {"vendor": "allowed"}, "selected_validity": {"valid_until": self.placement["expires_at"]}}},
         )
         if kwargs["unavailable_accounts"]:
             self.assertIn("one", kwargs["unavailable_accounts"])
@@ -3279,6 +3302,35 @@ class NativeRecovery(unittest.TestCase):
 
     def scan(self, authority=lambda: None):
         return d.supervision.sweep(self.root, lambda *_: None, authority)
+
+    def test_exclusion_changed_on_last_lookup_blocks_the_switch(self):
+        self.start()
+        lookups = []
+        def select(*args, **kwargs):
+            route = self.resolve(*args, **kwargs)
+            lookups.append(kwargs["excluded_vendors"])
+            if len(lookups) > 1:
+                route["receipt"]["body"]["selected"]["vendor"] = "excluded"
+            return route
+        with patch.object(d.direct, "resolve_direct", side_effect=select):
+            with self.assertRaises(ValueError):
+                self.deliver(supervise=True)
+        self.assertNotIn("switch", self.calls)
+        self.assertEqual(self.sends, [PROMPT])
+        self.assertGreaterEqual(len(lookups), 2)
+
+    def test_unusable_same_provider_does_not_hide_the_next_eligible_provider(self):
+        self.start()
+        self.a["rows"][-1]["text"] = "[System Error] Model retired"
+        def select(*args, **kwargs):
+            route = self.resolve(*args, **kwargs)
+            if "same-provider" not in kwargs["unavailable_accounts"]:
+                route.update(provider=self.source, account="same-provider")
+            return route
+        with patch.object(d.direct, "resolve_direct", side_effect=select):
+            self.assertEqual(self.scan()[0]["status"], "reply_observed")
+        self.assertEqual(self.calls, ["plan", "switch", "proof"])
+        self.assertEqual(self.sends, [PROMPT])
 
     def test_watcher_scan_keeps_short_checkout_read_limit(self):
         self.start()

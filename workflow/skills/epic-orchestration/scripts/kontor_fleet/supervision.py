@@ -158,7 +158,7 @@ def _verified(verify):
         raise _VerifyRaised(error) from error
 
 
-def _follow_job(project, goal, request, state, expired, verify, until):
+def _follow_job(project, goal, request, state, expired, verify, until, *, moved):
     """Keep the lead pair current, notify stuck background work, allow withdrawal."""
     from . import dispatch
 
@@ -183,9 +183,20 @@ def _follow_job(project, goal, request, state, expired, verify, until):
         return False
     if until is not None and time.monotonic() >= until:
         return False
-    worker = follow.current(raw_worker, until)
+    worker = follow.current(moved.get(goal, raw_worker), until)
     if worker is None:
         return False
+    if worker != moved.get(goal, raw_worker):
+        # The provider already moved this operation. Follow its lead and
+        # status, but never resume or switch the old worker as well.
+        if worker == raw_worker or not follow.valid_agent_id(worker):
+            return False
+        moved[goal] = worker
+        with guidance._history(project, wait=False) as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS provider_moves (
+                goal TEXT PRIMARY KEY, original TEXT NOT NULL, worker TEXT NOT NULL)""")
+            db.execute("INSERT OR REPLACE INTO provider_moves VALUES (?,?,?)",
+                       (goal, raw_worker, worker))
     if until is not None and time.monotonic() >= until:
         return False
     lead = follow.current(request["parent"], until)
@@ -323,7 +334,10 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, revie
         jobs = db.execute("SELECT goal, request FROM supervised ORDER BY rowid").fetchall()
     results = []
     listing = {}
+    moved = {}
     for goal, raw in jobs:
+        if time.monotonic() >= scan_until:
+            break
         try:
             request = json.loads(raw)
             pin = Path(request["config"])
@@ -331,13 +345,6 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, revie
                 if not acquired:
                     continue
 
-                # The live supervisor checks its delegation on every call.
-                # Adapters without a digest must validate the retained binding.
-                grant = check_authority()
-                if grant is None:
-                    grant = (watch_grant or registration)(pin, request["binding"])
-                if not grant or request["grant"] != grant:
-                    raise ValueError("Watch enrollment changed.")
                 # Defer a busy ledger to the next scan instead of using a stale check.
                 with guidance._history(project, wait=False) as db:
                     if not db.execute(
@@ -357,12 +364,40 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, revie
                         or recovery.get("watch") != guidance._hash(request)
                     ):
                         raise ValueError("Changed direct watch.")
-                    # Keep later work reachable when a slow native read consumes a scan.
+                    # Rotate only verified reservations. A slow grant check
+                    # must not starve a later job, even when the grant fails.
                     if len(jobs) > 1:
                         db.execute(
-                            "UPDATE supervised SET rowid=(SELECT MAX(rowid)+1 FROM supervised) WHERE goal=?",
-                            (goal,),
+                            "UPDATE supervised SET rowid=(SELECT MAX(rowid)+1 FROM supervised) "
+                            "WHERE goal=? AND request=?", (goal, raw),
                         )
+                # The live supervisor checks its delegation on every call.
+                # Adapters without a digest must validate the retained binding.
+                grant = check_authority()
+                if grant is None:
+                    grant = (watch_grant or registration)(pin, request["binding"])
+                if not grant or request["grant"] != grant:
+                    raise ValueError("Watch enrollment changed.")
+                with guidance._history(project, wait=False) as db:
+                    # The grant check ran outside the transaction. Reconfirm
+                    # both stored inputs before retiring or following work.
+                    if not db.execute(
+                        "SELECT 1 FROM supervised JOIN dispatch USING(goal) "
+                        "WHERE goal=? AND request=? AND revision=? AND body=?",
+                        (goal, raw, row[0], row[1]),
+                    ).fetchone():
+                        continue
+                    # A missing listing on a later scan cannot make the old
+                    # worker current again. A fresh placement has its own ID.
+                    if "parent" in request and "review_binding" not in state and db.execute(
+                        "SELECT 1 FROM sqlite_master WHERE name='provider_moves' AND type='table'"
+                    ).fetchone():
+                        prior = db.execute(
+                            "SELECT worker FROM provider_moves WHERE goal=? AND original=?",
+                            (goal, dispatch._effective(state).get("agent_id")),
+                        ).fetchone()
+                        if prior:
+                            moved[goal] = prior[0]
                     done = db.execute(
                         "SELECT 1 FROM pins JOIN results USING (assignment_id) WHERE goal_id=?",
                         (goal,),
@@ -429,6 +464,7 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, revie
                         expired,
                         verify,
                         follow_started + min(follow_left, 4.0),
+                        moved=moved,
                     )
                 except _VerifyRaised as failure:
                     raise failure.error
@@ -444,6 +480,9 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, revie
                     continue
                 verify()
 
+                if goal in moved:
+                    results.append({"goal_id": goal, "status": "provider_continuation"})
+                    continue
                 shared = dispatch._listing.set(listing)
                 try:
                     receipt = dispatch._dispatch(

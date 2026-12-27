@@ -590,6 +590,29 @@ def _route(config: Path, binding: str) -> str:
     return f"{route['model']} ({route['effort'] or 'default effort'})"
 
 
+def _check_desk(service: Service, config: Path) -> list[str]:
+    """Use the installed service parser before publishing any draft bytes."""
+    try:
+        result = subprocess.run(
+            [str(service.kontor.with_name("kontor-daemon")), "--config-dir", str(config),
+             "check-review-desk"],
+            capture_output=True, timeout=30, check=False,
+            env={"HOME": str(Path.home()), "PATH": os.defpath},
+        )
+        # On rejection the daemon prints the JSON diagnostic, then logs
+        # its process exit on stdout. Keep successful responses strict.
+        report = json.loads(result.stdout.partition(b"\n")[0] if result.returncode else result.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        raise ApplyError("Cannot validate the review desk with the installed daemon.") from None
+    if isinstance(report, dict) and isinstance(report.get("error"), str):
+        raise ApplyError(f"Review desk: {report['error'][:500]}")
+    warnings = report.get("warnings") if isinstance(report, dict) else None
+    _require(result.returncode == 0 and isinstance(warnings, list)
+             and all(isinstance(line, str) for line in warnings),
+             "The installed daemon did not confirm the review desk settings.")
+    return warnings
+
+
 def prepare(config: Path) -> Plan:
     """Check the edited folder against the running service, without any change."""
     try:
@@ -665,6 +688,10 @@ def prepare(config: Path) -> Plan:
         changes, changed_keys, _ = _changed_settings(active_entry, files[_ENTRY])
         for name in _DESK:
             changes += _desk_changes(copies.get(name), files.get(name), name)
+        if _DESK[0] in files and (activate or moved or any(
+            files.get(name) != copies.get(name) for name in _DESK
+        )):
+            changes.extend(_check_desk(service, project.config))
         restart_keys = set(changed_keys)
         baselines = [active_entry, copies[_ENTRY]]
         try:
@@ -820,6 +847,8 @@ def execute(plan: Plan, approval: str, *, locked: bool = False) -> dict:
                 plan, plan.project.config, _sha(plan.files[_FLEET]), _sha(plan.files[_ENTRY])
             )
             _copy(plan, plan.files)
+            _require(_load(plan.service.folder) == plan.files,
+                     "Service settings changed during the update.")
             if plan.restart:
                 restarted = True
                 plan.service.restart(plan.realm)

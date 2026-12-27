@@ -297,14 +297,35 @@ describe("limit switch fleet order", () => {
     expect(none.appended).toMatchObject([{ data: { message: expect.stringContaining("not known to be as strict") } }]);
   });
 
-  it("seeded defect: a worker or kontord chat is never moved or noted", async () => {
-    for (const labels of [{ fleet: "policy" }, { "kontor.seat_binding_id": "seat" }] as Record<string, string>[]) {
-      const f = fixture({ labels });
+  it("leaves a review turn, direct assignment, route owner, worker, kontord seat or unmanaged vendor alone", async () => {
+    for (const options of [
+      { labels: { pr: "example", head: "abc" } },
+      { labels: { orchestration: "paseo-direct" } },
+      { labels: { "review-desk": "probe" } },
+      { labels: { fleet: "policy" } },
+      { labels: { "kontor.seat_binding_id": "seat" } },
+      { provider: "opencode" },
+    ] as Array<{ labels?: Record<string, string>; provider?: string }>) {
+      const f = fixture(options);
       f.entries.push(zerosubRow());
       await f.end();
       expect(f.switchSession).not.toHaveBeenCalled();
       expect(f.appended).toEqual([]);
     }
+  });
+
+  it("refuses a move when the selected fallback mode changes before dispatch", async () => {
+    const f = fixture({ atLimit: "move" });
+    f.entries.push(zerosubRow());
+    const switchNow = f.switchSession.getMockImplementation()!;
+    f.switchSession.mockImplementationOnce((...args) => {
+      f.setSettings({ modes: { ...MODES, codex: "full-access" } });
+      return switchNow(...args);
+    });
+    await f.end();
+    expect(f.switchSession).toHaveBeenCalledOnce();
+    expect(f.agent.provider).toBe("claude");
+    expect(f.appended).toMatchObject([{ kind: limitNoteKind, data: { message: expect.stringContaining("The selected fallback changed.") } }]);
   });
 
   it.each([

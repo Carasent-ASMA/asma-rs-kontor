@@ -204,7 +204,9 @@ dispatches ready delivery ([epic-orchestration](../epic-orchestration/SKILL.md))
 both. Dispatch must preserve **one plan publisher** and **one admission
 writer** per surface. Ready independent work proceeds; work blocked on undecided
 dependencies waits. Same-module collisions require verified isolated ownership
-or serialization; integrated candidates need recheck after merge.
+or serialization. Reuse evidence when the operation, inputs, criteria and
+reviewed tree still match. Check affected integration paths after a merge
+and retain required host checks and independent verdicts.
 
 ## Qualification reference
 
