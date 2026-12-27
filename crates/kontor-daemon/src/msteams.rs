@@ -3,6 +3,9 @@ mod graph;
 mod oauth;
 mod receipt;
 
+use kontor_accounts::{
+    KeychainBackend, KeychainFailure, KeychainTarget, KeychainWriter, SystemKeychain,
+};
 use kontor_api::{
     error::ApiErrorCode,
     msteams::{Connector, Operation},
@@ -19,7 +22,7 @@ use std::{
     time::Duration,
 };
 use tokio::io::AsyncWriteExt;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroize;
 
 type Failure = (ApiErrorCode, &'static str);
 type Result<T> = std::result::Result<T, Failure>;
@@ -85,29 +88,74 @@ impl Account {
     }
 }
 
+trait TeamsKeychain: Send + Sync {
+    fn secret(&self, target: &KeychainTarget)
+    -> std::result::Result<SecretString, KeychainFailure>;
+    fn set_secret(
+        &self,
+        target: &KeychainTarget,
+        secret: &SecretString,
+    ) -> std::result::Result<(), KeychainFailure>;
+    fn delete_secret(&self, target: &KeychainTarget) -> std::result::Result<(), KeychainFailure>;
+}
+
+impl<T: KeychainBackend + KeychainWriter> TeamsKeychain for T {
+    fn secret(
+        &self,
+        target: &KeychainTarget,
+    ) -> std::result::Result<SecretString, KeychainFailure> {
+        KeychainBackend::secret(self, target)
+    }
+
+    fn set_secret(
+        &self,
+        target: &KeychainTarget,
+        secret: &SecretString,
+    ) -> std::result::Result<(), KeychainFailure> {
+        KeychainWriter::set_secret(self, target, secret)
+    }
+
+    fn delete_secret(&self, target: &KeychainTarget) -> std::result::Result<(), KeychainFailure> {
+        KeychainWriter::delete_secret(self, target)
+    }
+}
+
 pub(super) struct Teams {
     root: PathBuf,
     realm: RealmId,
     serial: tokio::sync::Mutex<()>,
-    keychain: std::sync::Arc<tokio::sync::Mutex<()>>,
+    keychain_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+    keychain: std::sync::Arc<dyn TeamsKeychain>,
 }
 
 impl Teams {
     pub(super) fn new(root: &Path, realm: RealmId) -> Self {
+        Self::with_backend(root, realm, std::sync::Arc::new(SystemKeychain))
+    }
+
+    fn with_backend(
+        root: &Path,
+        realm: RealmId,
+        keychain: std::sync::Arc<dyn TeamsKeychain>,
+    ) -> Self {
         Self {
             root: root.into(),
             realm,
             serial: tokio::sync::Mutex::new(()),
-            keychain: Default::default(),
+            keychain_lock: Default::default(),
+            keychain,
         }
     }
 
-    fn service(&self) -> Result<String> {
+    fn target(&self) -> Result<KeychainTarget> {
         let path = self.root.canonicalize().map_err(|_| KEYCHAIN)?;
-        Ok(format!(
-            "kontor-msteams:{}:{}",
-            self.realm,
-            digest(path.as_os_str().as_encoded_bytes())
+        Ok(KeychainTarget::new(
+            format!(
+                "kontor-msteams:{}:{}",
+                self.realm,
+                digest(path.as_os_str().as_encoded_bytes())
+            ),
+            "connection",
         ))
     }
 
@@ -116,18 +164,18 @@ impl Teams {
     async fn with_keychain<T: Send + 'static>(
         &self,
         failure: Failure,
-        work: impl FnOnce(keyring::Entry) -> Result<T> + Send + 'static,
+        work: impl FnOnce(&dyn TeamsKeychain, &KeychainTarget) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        let service = self.service()?;
+        let target = self.target()?;
+        let keychain = std::sync::Arc::clone(&self.keychain);
         let guard = self
-            .keychain
+            .keychain_lock
             .clone()
             .try_lock_owned()
             .map_err(|_| KEYCHAIN)?;
         let task = tokio::task::spawn_blocking(move || {
             let _guard = guard;
-            let entry = keyring::Entry::new(&service, "connection").map_err(|_| KEYCHAIN)?;
-            work(entry)
+            work(keychain.as_ref(), &target)
         });
         tokio::time::timeout(Duration::from_secs(20), task)
             .await
@@ -135,13 +183,14 @@ impl Teams {
             .map_err(|_| failure)?
     }
 
-    // Use the in-process OS API: do not grant a generic shell utility access.
     async fn load(&self) -> Result<Option<Account>> {
-        self.with_keychain(KEYCHAIN, |entry| match entry.get_secret() {
-            Ok(raw) => serde_json::from_slice(&Zeroizing::new(raw))
+        self.with_keychain(KEYCHAIN, |keychain, target| match keychain.secret(target) {
+            Ok(raw) => serde_json::from_str(raw.expose_secret())
                 .map(Some)
                 .map_err(|_| KEYCHAIN),
-            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(KeychainFailure::NotFound) => Ok(None),
+            Err(KeychainFailure::Denied) => Err(DENIED),
+            Err(KeychainFailure::Unavailable) => Err(KEYCHAIN),
             Err(_) => Err(KEYCHAIN),
         })
         .await
@@ -149,26 +198,42 @@ impl Teams {
 
     async fn save(&self, account: Option<&Account>) -> Result<()> {
         let data = account
-            .map(serde_json::to_vec)
+            .map(serde_json::to_string)
             .transpose()
             .map_err(|_| KEYCHAIN)?
-            .map(Zeroizing::new);
-        self.with_keychain(UNCERTAIN, move |entry| {
-            match data {
+            .map(SecretString::from);
+        self.with_keychain(UNCERTAIN, move |keychain, target| {
+            match &data {
                 Some(bytes) => {
-                    entry.set_secret(&bytes).map_err(|_| UNCERTAIN)?;
-                    let check = Zeroizing::new(entry.get_secret().map_err(|_| UNCERTAIN)?);
-                    if *check != *bytes {
+                    keychain
+                        .set_secret(target, bytes)
+                        .map_err(|failure| match failure {
+                            KeychainFailure::Denied => DENIED,
+                            KeychainFailure::NotFound => UNCERTAIN,
+                            KeychainFailure::Unavailable => UNCERTAIN,
+                            _ => UNCERTAIN,
+                        })?;
+                    let check = keychain.secret(target).map_err(|failure| match failure {
+                        KeychainFailure::Denied => DENIED,
+                        KeychainFailure::NotFound => UNCERTAIN,
+                        KeychainFailure::Unavailable => UNCERTAIN,
+                        _ => UNCERTAIN,
+                    })?;
+                    if check.expose_secret() != bytes.expose_secret() {
                         return Err(UNCERTAIN);
                     }
                 }
                 None => {
-                    match entry.delete_credential() {
-                        Ok(()) | Err(keyring::Error::NoEntry) => (),
+                    match keychain.delete_secret(target) {
+                        Ok(()) | Err(KeychainFailure::NotFound) => (),
+                        Err(KeychainFailure::Denied) => return Err(DENIED),
                         Err(_) => return Err(UNCERTAIN),
                     }
-                    if !matches!(entry.get_secret(), Err(keyring::Error::NoEntry)) {
-                        return Err(UNCERTAIN);
+                    match keychain.secret(target) {
+                        Err(KeychainFailure::NotFound) => (),
+                        Err(KeychainFailure::Denied) => return Err(DENIED),
+                        Err(_) => return Err(UNCERTAIN),
+                        Ok(_) => return Err(UNCERTAIN),
                     }
                 }
             }
@@ -479,6 +544,92 @@ mod tests {
         assert_ne!(first.grant("id".into(), "sample".into()).unwrap(), handle);
         assert_eq!(first.resolve(&handle), Err(DENIED));
     }
+    #[derive(Default)]
+    struct FakeKeychain {
+        stored: std::sync::Mutex<BTreeMap<String, SecretString>>,
+        failure: Option<KeychainFailure>,
+    }
+
+    impl KeychainBackend for FakeKeychain {
+        fn secret(
+            &self,
+            target: &KeychainTarget,
+        ) -> std::result::Result<SecretString, KeychainFailure> {
+            if let Some(failure) = self.failure {
+                return Err(failure);
+            }
+            self.stored
+                .lock()
+                .unwrap()
+                .get(target.service())
+                .cloned()
+                .ok_or(KeychainFailure::NotFound)
+        }
+    }
+
+    impl KeychainWriter for FakeKeychain {
+        fn set_secret(
+            &self,
+            target: &KeychainTarget,
+            secret: &SecretString,
+        ) -> std::result::Result<(), KeychainFailure> {
+            if let Some(failure) = self.failure {
+                return Err(failure);
+            }
+            self.stored
+                .lock()
+                .unwrap()
+                .insert(target.service().to_owned(), secret.clone());
+            Ok(())
+        }
+
+        fn delete_secret(
+            &self,
+            target: &KeychainTarget,
+        ) -> std::result::Result<(), KeychainFailure> {
+            if let Some(failure) = self.failure {
+                return Err(failure);
+            }
+            self.stored.lock().unwrap().remove(target.service());
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn msteams_keychain_roundtrips_and_maps_backend_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let realm = RealmId::generate();
+        let fake = std::sync::Arc::new(FakeKeychain::default());
+        let teams = Teams::with_backend(dir.path(), realm, fake);
+        let mut account = empty();
+        account.refresh = "synthetic-refresh".into();
+        teams.save(Some(&account)).await.unwrap();
+        let loaded = teams.load().await.unwrap().unwrap();
+        assert_eq!(loaded.tenant, account.tenant);
+        assert_eq!(loaded.client, account.client);
+        assert_eq!(loaded.refresh, "synthetic-refresh");
+        teams.save(None).await.unwrap();
+        assert!(teams.load().await.unwrap().is_none());
+
+        for (failure, expected) in [
+            (KeychainFailure::Denied, DENIED),
+            (KeychainFailure::Unavailable, KEYCHAIN),
+        ] {
+            let broken = std::sync::Arc::new(FakeKeychain {
+                failure: Some(failure),
+                ..Default::default()
+            });
+            let teams = Teams::with_backend(dir.path(), realm, broken);
+            assert_eq!(teams.load().await.err(), Some(expected));
+        }
+        let denied = std::sync::Arc::new(FakeKeychain {
+            failure: Some(KeychainFailure::Denied),
+            ..Default::default()
+        });
+        let teams = Teams::with_backend(dir.path(), realm, denied);
+        assert_eq!(teams.save(Some(&account)).await, Err(DENIED));
+    }
+
     #[test]
     fn msteams_rejects_misleading_or_oversized_confirmation() {
         for text in [

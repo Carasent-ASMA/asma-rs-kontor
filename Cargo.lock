@@ -2815,7 +2815,6 @@ dependencies = [
  "httpdate",
  "icu_properties",
  "jiff",
- "keyring",
  "kontor-accounts",
  "kontor-api",
  "kontor-catalog",

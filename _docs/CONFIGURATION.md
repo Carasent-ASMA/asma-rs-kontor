@@ -2244,10 +2244,11 @@ kontor --state-root "$ROOT" --tier admin msteams-disconnect \
 ```
 
 The local Keychain entry is scoped to the realm ID and canonical state root.
-macOS may ask to authorize Keychain access again after a binary upgrade.
-Verify the running application before approving. The caller waits up to 20
-seconds. A pending system prompt can still block further access until resolved.
-Disconnect removes the local renewal credential and all selections. To withdraw
+It is read and written through the bounded `/usr/bin/security` path, so an
+Apple-signed helper's grant survives daemon rebuilds and the caller waits at
+most 20 seconds for a keychain read. A pending system prompt can still block
+further access until resolved. Disconnect removes the local renewal credential
+and all selections. To withdraw
 Microsoft consent as well, revoke the app's access in Microsoft Entra.
 Previously delivered content can remain in provider transcripts. Status reports
 local configuration only. If sign-in expires, disconnect and reconnect with

@@ -2,6 +2,7 @@
 //! bodies nor OAuth state. Commit the single-use intent before any effect.
 use super::*;
 use rusqlite::{Connection, OptionalExtension, params};
+use zeroize::Zeroizing;
 
 pub(super) enum Begin {
     Fresh(Receipt),
