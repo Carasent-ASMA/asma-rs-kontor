@@ -1462,7 +1462,12 @@ class WatchedAuditRecovery(WatchedReviewFixture):
             {"operation": "audit"}, {"brief": self.qa_brief + "\nextra"},
         ):
             self.assignment.write_text(json.dumps(self.order | change))
-            with self.subTest(change=tuple(change)), self.assertRaises(ValueError):
+            reason = {
+                "role": "role is not enabled",
+                "operation": "ordinary team",
+                "brief": "exact directive",
+            }[next(iter(change))]
+            with self.subTest(change=tuple(change)), self.assertRaisesRegex(ValueError, reason):
                 self._deliver(supervise=True)
         self.assignment.write_text(json.dumps(self.order))
         with self.assertRaises(ValueError):
