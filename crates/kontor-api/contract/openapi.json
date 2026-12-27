@@ -1024,6 +1024,9 @@
           "409": {
             "description": ""
           },
+          "422": {
+            "description": ""
+          },
           "503": {
             "description": ""
           }
@@ -1077,6 +1080,9 @@
           "409": {
             "description": ""
           },
+          "422": {
+            "description": ""
+          },
           "503": {
             "description": ""
           }
@@ -1120,6 +1126,9 @@
           "409": {
             "description": ""
           },
+          "422": {
+            "description": ""
+          },
           "503": {
             "description": ""
           }
@@ -1151,6 +1160,9 @@
             "description": ""
           },
           "409": {
+            "description": ""
+          },
+          "422": {
             "description": ""
           },
           "503": {
@@ -1194,6 +1206,9 @@
             "description": ""
           },
           "409": {
+            "description": ""
+          },
+          "422": {
             "description": ""
           },
           "503": {
@@ -1249,6 +1264,9 @@
           "409": {
             "description": ""
           },
+          "422": {
+            "description": ""
+          },
           "503": {
             "description": ""
           }
@@ -1300,6 +1318,9 @@
             "description": ""
           },
           "409": {
+            "description": ""
+          },
+          "422": {
             "description": ""
           },
           "503": {
@@ -1355,6 +1376,9 @@
           "409": {
             "description": ""
           },
+          "422": {
+            "description": ""
+          },
           "503": {
             "description": ""
           }
@@ -1386,6 +1410,9 @@
             "description": ""
           },
           "409": {
+            "description": ""
+          },
+          "422": {
             "description": ""
           },
           "503": {
