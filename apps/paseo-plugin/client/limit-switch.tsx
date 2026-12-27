@@ -52,7 +52,7 @@ function ChoiceCard({ agentId, message, chooseLabel, stayLabel, run, theme, test
     } finally { busy.current = false; }
   }
 
-  const open = !result || result.state === "open";
+  const open = !result || result.state === "open" || result.state === "refused";
   const shown = result?.message ?? message;
   return <View testID={testID} style={{ backgroundColor: colors.surface1, padding: 12, borderRadius: 10, gap: 8 }}>
     <Text selectable style={{ color: colors.foreground }}>{shown}</Text>

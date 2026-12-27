@@ -158,4 +158,24 @@ describe("limit switch timeline renderers", () => {
     expect(visible(tree)).toContain("This chat is working. Press again when it is idle.");
     expect(elements(tree).filter(({ type }) => type === "Action")).toHaveLength(2);
   });
+
+  it("keeps the buttons after a refused press so the offer can be tried again", async () => {
+    harness.fresh();
+    host.rpc.mockImplementation(async (name: string, input: { action?: string }) =>
+      name === "limit-switch.back" && input.action === "back"
+        ? { state: "refused", message: "Claude has no room now." } : { state: "open", message: null });
+    const { registered } = renderers();
+    const Back = registered.get("kontor-limit-back")!.Component;
+    const back = { id: "back-1", provider: "claude", label: "Claude", message: "Claude has room again" };
+    let tree = renderComponent(Back, { agentId: "agent-1", item: { data: back }, theme });
+    await flush();
+    tree = renderComponent(Back, { agentId: "agent-1", item: { data: back }, theme });
+    const actions = elements(tree).filter(({ type }) => type === "Action");
+    (actions[0]!.props.onPress as () => void)();
+    await flush();
+    tree = renderComponent(Back, { agentId: "agent-1", item: { data: back }, theme });
+    expect(visible(tree)).toContain("Claude has no room now.");
+    expect(elements(tree).filter(({ type }) => type === "Action").map(({ props }) => props.label)).toEqual(["Back to Claude", "Stay here"]);
+    expect(host.rpc).toHaveBeenCalledWith("limit-switch.back", { agentId: "agent-1", id: "back-1", action: "back" });
+  });
 });
