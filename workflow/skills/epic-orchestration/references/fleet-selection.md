@@ -214,6 +214,25 @@ exact original commit, with no hidden index flags, ignored native instruction
 entries, staged, unstaged or untracked changes. The verified QA option allows
 no descendant commit; ordinary writer progress keeps its existing rules.
 
+For an ordinary supervised read-only audit, use a separate verified bundle.
+The `AUD` role uses `evidence-audit` on the selected team's `audit` or
+`inspector` slot. Supply contributor exclusions and preserve the approved
+reviewer separation. Check the watch grant, account, effective model, effort,
+permissions and access to frozen inputs before releasing work. The directive
+instructs the auditor to work read-only. It grants no permissions and cannot
+establish runtime containment.
+
+The project checker creates `AUD.md` beginning with `Verified AUD v1`,
+the same two checkout and commit lines, and a separate `links` directory.
+Call `verified_qa.pin(bundle, cwd, commit, role="AUD")` and
+`verified_qa.directive(bundle, digest, role="AUD")`. Pass only `aud_bundle`
+and `aud_digest` as additional placement fields and end the original brief
+with that exact directive. The normal watch, eligibility, freshness and
+recovery checks apply. Keep the same original instruction files, links,
+checkout and digest through recovery. Reconcile uncertain sends before any
+retry. Never substitute the QA fields, mix instruction pins or use this
+route for writers, advisory assignments, committees or formal review.
+
 The command checks the binding, records intent, asks for readiness and
 verifies the native session before sending the original guided task.
 Only an exact capacity refusal on the readiness exchange with no work or
