@@ -25,6 +25,10 @@ _OUTCOMES = {"verified", "failed", "intervention", "inconclusive"}
 _LEVELS = {"minimal", "guided", "structured"}
 _DEFAULTS = {"minimum": "minimal", "revision": "1", "verified_streak": 2}
 _MAX_EVIDENCE_BYTES = 1024 * 1024
+_LEAD_CORRECTION_NOTE = (
+    "Send a correction to the same worker with `fleet dispatch` and a new goal ID; "
+    "a chat message is only for a hint while the job is open."
+)
 
 
 class GuidanceError(ValueError):
@@ -55,7 +59,7 @@ def _config(config_dir: Path, *, include_settings: bool = False) -> tuple[str, d
     try:
         root = config_dir.resolve(strict=True)
         path = direct._reference(root, "orchestration/orchestration.yml")
-        data = direct._mapping(direct.yaml.load(path.read_bytes(), Loader=direct._UniqueKeyLoader))
+        data = direct._mapping(direct.load_settings(path.read_bytes()))
         project = direct._mapping(data.get("project"))
         roots = direct._mapping(project.get("resource_roots"))
         if data.get("schema_version") != 1 or not roots:
@@ -74,7 +78,7 @@ def _config(config_dir: Path, *, include_settings: bool = False) -> tuple[str, d
                 return identity, settings
             path = direct._reference(root, "orchestration/tooling.yml")
             tooling = direct._mapping(
-                direct.yaml.load(path.read_bytes(), Loader=direct._UniqueKeyLoader)
+                direct.load_settings(path.read_bytes())
             )
             # Keep existing empty-settings pins. Never hide a type error such
             # as 2.0 in place of 2 from the native evaluator.
@@ -300,6 +304,28 @@ def prepare(config_dir: Path, route: dict, assignment: Path) -> dict:
         return {**body, "assignment_id": identity}
 
 
+def _lead_note(db: sqlite3.Connection, goal: str) -> dict:
+    if not goal:
+        return {}
+    try:
+        if not db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='dispatch'"
+        ).fetchone():
+            return {}
+        job = db.execute("SELECT body FROM dispatch WHERE goal=?", (goal,)).fetchone()
+    except sqlite3.Error:
+        return {}
+    if not job:
+        return {}
+    try:
+        state = json.loads(job[0])
+    except (TypeError, ValueError):
+        return {}
+    if isinstance(state, dict) and state.get("parent_delivery") is True:
+        return {"note": _LEAD_CORRECTION_NOTE}
+    return {}
+
+
 def _reassess(db: sqlite3.Connection, fields: dict, digest: str, payload_hash: str) -> dict:
     """Append a counterexample to a verified result. It cannot reopen the goal."""
     identity = fields["assignment_id"]
@@ -339,12 +365,14 @@ def _reassess(db: sqlite3.Connection, fields: dict, digest: str, payload_hash: s
             )
         except sqlite3.IntegrityError:
             raise GuidanceError("Evidence already recorded for a reassessment.") from None
+    goal = db.execute("SELECT goal_id FROM pins WHERE assignment_id=?", (identity,)).fetchone()
     return {
         "assignment_id": identity,
         "original_evidence_hash": original,
         "outcome": "failed",
         "evidence_hash": digest,
         "recorded": previous is None,
+        **_lead_note(db, goal[0] if goal else None),
     }
 
 
@@ -462,4 +490,5 @@ def record(config_dir: Path, result: Path) -> dict:
             "outcome": outcome,
             "evidence_hash": digest,
             "recorded": previous is None,
+            **_lead_note(db, goal),
         }

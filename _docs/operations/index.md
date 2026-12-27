@@ -5,6 +5,7 @@ Choose the runbook matching the operation. Verify prerequisites before acting.
 
 | Document | Summary | Status | When to Load |
 | --- | --- | --- | --- |
+| [Is macOS slowing down Paseo?](2026-12-26-04-06-runbook-macos-slows-down-paseo.md) | Recognise the slowdown, run one read-only check, back up and repair the start file, restart the Mac, check again and undo | 🟡 In Review (ASMA-9817) | New chat says "The host did not answer", builds crawl or Paseo and its helpers feel slow on a Mac |
 | [Adopting Kontor, one conversation at a time](2026-12-16-21-29-runbook-adopt-kontor.md) | Six fictional conversations, small requests for advice and examples of human decisions | Approved | Choosing how much to delegate, from a single question to ongoing ownership |
 | [Prepare Kontor for work](2026-12-16-20-10-runbook-prepare-kontor-for-work.md) | Conversational delivery, project setup, fleet selection, calibration, fallback order and Tokenomics | Approved | Setting up a project or qualifying a new host, account or model |
 | [Publication identity Actions event policy runbook](2026-12-06-12-10-runbook-publication-identity-actions-policy.md) | ASMA-9263: the one repository- and workflow-path-scoped Actions event policy that admits `pull_request_target` for the publication identity workflow, with its read-back, run verification and rollback | 🟡 In Review (ASMA-9263); policy `24719` active and verified on run 2037 (PR #607) | The publication check is missing or the run fails at `startup_failure`; reading back, changing or rolling back the repository's Actions policy |

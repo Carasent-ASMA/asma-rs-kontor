@@ -16,7 +16,7 @@ use kontor_runtime_paseo::client::{
     PaseoCommand, PaseoFrame, PaseoOutput, PaseoRpc, PaseoTransport,
 };
 use kontor_runtime_paseo::fixture::RecordedPaseo;
-use kontor_runtime_paseo::wire::PaseoServerInfo;
+use kontor_runtime_paseo::wire::{PaseoFeature, PaseoServerInfo};
 use secrecy::SecretString;
 use serde_json::json;
 
@@ -396,8 +396,8 @@ fn only_an_omitted_permission_field_preserves_legacy_access() {
 }
 
 #[test]
-fn codec_metadata_never_coerces_malformed_or_unknown_feature_types() {
-    for features in [
+fn codec_metadata_drops_non_boolean_feature_values() {
+    for mut features in [
         json!({"frameCodecs": null}),
         json!({"frameCodecs": true}),
         json!({"frameCodecs": ["deflate-raw", 1]}),
@@ -406,7 +406,11 @@ fn codec_metadata_never_coerces_malformed_or_unknown_feature_types() {
         json!({"frameCodecs": ["deflate-raw"], "projectList": "true"}),
         json!({"other": {"enabled": true}}),
     ] {
-        assert!(serde_json::from_value::<PaseoServerInfo>(json!({"features": features})).is_err());
+        features["projectList"] = json!(true);
+        let info: PaseoServerInfo =
+            serde_json::from_value(json!({"features": features})).expect("non-boolean dropped");
+        assert!(info.supports(PaseoFeature::ProjectList));
+        assert_eq!(info.features.len(), 1);
     }
 }
 

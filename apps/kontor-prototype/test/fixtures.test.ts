@@ -197,4 +197,13 @@ describe("current plugin contracts", () => {
     expect(lifecycleReviewSchema.parse(await invoke("sessions.lifecycle-review", {})).unresolved).toEqual([ref]);
     expect(update).not.toHaveBeenCalled();
   });
+
+  it("gives the Times fixture different prompt ages beside origins of different lengths, so the asked column compares", async () => {
+    const { timeSessions } = await import("../src/fixtures/sessions");
+    const rows = timeSessions();
+    const ages = rows.map(row => row.agent.lastUserMessageAt).filter((value): value is string => typeof value === "string" && Number.isFinite(Date.parse(value)))
+      .map(value => Math.round((Date.now() - Date.parse(value)) / 60_000));
+    expect(new Set(ages).size).toBeGreaterThanOrEqual(5);
+    expect(new Set(rows.map(row => row.project?.workspaceName).filter(Boolean)).size).toBeGreaterThanOrEqual(3);
+  });
 });

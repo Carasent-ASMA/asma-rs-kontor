@@ -53,22 +53,22 @@ function SourceBlock({ source, colors }: { source: WorkCatalogSource; colors: Co
 export function WorkCatalogStatus({ state, colors }: { state: WorkCatalogRead | null; colors: Colors }) {
   if (state === null) {
     return <View testID="work-catalog-status" style={{ gap: 2 }}>
-      <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>Shared catalog: not read on this screen yet. Direct source readers remain active.</Text>
+      <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>Shared catalog: not read on this screen yet. Direct source readers remain active.</Text>
     </View>;
   }
   if (state.view === null) {
     return <View testID="work-catalog-status" style={{ gap: 2 }}>
-      <Text style={{ color: colors.foreground, fontSize: 12, lineHeight: 18, fontWeight: "600" }}>Shared catalog unavailable. Direct source readers remain active.</Text>
-      {state.error !== null ? <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>{state.error}</Text> : null}
+      <Text style={{ color: colors.foreground, fontSize: 12, lineHeight: 16, fontWeight: "600" }}>Shared catalog unavailable. Direct source readers remain active.</Text>
+      {state.error !== null ? <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{state.error}</Text> : null}
     </View>;
   }
   const snapshot = state.mode === "snapshot";
   const freshness = state.sourceAsOf === null ? "no complete source observation" : `oldest source as of ${state.sourceAsOf}`;
   return <View testID="work-catalog-status" style={{ gap: 4 }}>
-    <Text style={{ color: colors.foreground, fontSize: 12, lineHeight: 18, fontWeight: "600" }}>
+    <Text style={{ color: colors.foreground, fontSize: 12, lineHeight: 16, fontWeight: "600" }}>
       {snapshot ? "Shared catalog: last-known snapshot. Direct source readers remain active." : "Shared catalog: live through the observer credential."}
     </Text>
-    <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>
+    <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>
       {snapshot && state.snapshot !== null
         ? `Snapshot saved ${state.snapshot.savedAt}; ${freshness}.`
         : freshness.charAt(0).toUpperCase() + freshness.slice(1) + "."}

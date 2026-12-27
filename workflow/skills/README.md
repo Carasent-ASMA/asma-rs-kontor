@@ -82,7 +82,7 @@ other two.
 | [`long-task-commit-checkpoints`](long-task-commit-checkpoints/SKILL.md) | Branch, checkpoint, publish and land a long or multi-phase job. |
 | [`kontor-communication`](kontor-communication/SKILL.md) | Write comments, notices, reviews, fix requests, status messages and handoffs. |
 | [`kontor-product-ux`](kontor-product-ux/SKILL.md) | Design or review the Kontor product interface. |
-| [`pr-review`](pr-review/SKILL.md) | Review, re-review, fix and merge a pull request through the PR review desk. |
+| [`pr-review`](pr-review/SKILL.md) | Review a PR directly, distinguish desk advice from keeper handoffs and verify acceptance before merge. |
 | [`committee-protocol`](committee-protocol/SKILL.md) | Run a formal committee with read-only seats, contrasting reviewers and a fresh judge. |
 | [`seat-cards`](seat-cards/SKILL.md) | Brief a role from its card, map role code, fleet slot, seed role and seat label, and apply the release installation boundary. |
 | [`experience-memory`](experience-memory/SKILL.md) | Propose and verify an evidence-backed experience from settled work. |
@@ -143,7 +143,7 @@ unchanged.
 | WP04-INV-04 | `pr-review`, `epic-orchestration` | Fixed: capacity stays owned by the placement rule (`{{ project.capacity.max_parallel_tasks }}`, `{{ project.capacity.start_admission }}`); the PR desk command, pinned policy and both round limits resolve from `project.pr_desk.command` and `project.pr_desk.settings` (`orchestration/pr-desk.yml`). The skill copies no limit. |
 | WP04-INV-05 | `pr-review`, `long-task-commit-checkpoints`, `create-implementation-plan` | Base-branch references resolve from `{{ project.forge.base_branch }}`; branch grammar resolves from `{{ project.branch.pattern }}`. The PR review skill names no default branch. |
 | WP04-INV-06 | `pr-review` | Organization scope is `{{ project.forge.organization }}`; the runtime port is a fact read from the runtime, not a copied project value. |
-| WP04-INV-07 | `experience-memory`, `pr-review` | The review checklist owns 11 checks including Done means; the judge card, the comment format and the memory skill refer to check (11) instead of keeping a second count or a dated time. |
+| WP04-INV-07 | `experience-memory`, `pr-review` | The review checklist owns 11 checks including Done means; the checker, the comment format and the memory skill refer to check (11) instead of keeping a second count or a dated time. |
 
 WP04-INV-02 and WP04-INV-04 are fixed by the merged `project.pr_desk` block:
 the command, pinned settings and history root are read from the project, and

@@ -53,12 +53,16 @@ Use the project's canonical CLI commands from the owning checkout. They call
 the same validator used by the commit hook, CI and graph readers; there is no
 second validation implementation.
 
-The CLI resolves that validator from the caller's checkout, not from the plan's
-path or the CLI installation. Before validating across worktrees, verify the
-selected validator matches the revision agreed for the migration or handoff. If
-the candidate checkout carries an older validator, run from the checkout
-containing the agreed revision and pass absolute candidate paths. Do not switch
-branches or overwrite another owner's checkout to do this.
+Projects using Kontor call `kontor plan`, which hands the operation to the
+workflow pack's `kontor-fleet` program and its `plan_graph.py` validator. The
+project key is the selected config folder's `project.tracker.project_key`; an
+explicit `--project-key` wins. The commit hook and pull request check can run
+that validator directly with `--project-key KEY` before the command. Before
+validating across worktrees, verify the selected validator matches the revision
+agreed for the migration or handoff. If the candidate checkout carries an older
+validator, run from the checkout containing the agreed revision and pass
+absolute candidate paths. Do not switch branches or overwrite another owner's
+checkout to do this.
 
 ```sh
 {{ project.cli.command }} plan sync path/to/plan.md

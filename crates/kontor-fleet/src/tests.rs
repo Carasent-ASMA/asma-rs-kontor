@@ -146,13 +146,7 @@ fn the_neutral_example_is_a_schema_2_policy_with_placeholder_accounts() {
         FleetSnapshot::parse_policy(NEUTRAL_EXAMPLE).expect("the neutral example is valid");
     assert_eq!(snapshot.schema_version(), 2);
     assert!(NEUTRAL_EXAMPLE.contains("leadership/"));
-    for alias in [
-        "claude-primary",
-        "claude-secondary",
-        "codex-primary",
-        "cursor",
-        "opencode",
-    ] {
+    for alias in ["opencode-deepseek", "opencode-meta"] {
         assert!(
             NEUTRAL_EXAMPLE.contains(alias),
             "the neutral example names {alias}"

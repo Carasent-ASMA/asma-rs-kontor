@@ -6,6 +6,8 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import { readConfig } from "./config";
 import { exportTokenomics, readTokenomics, tokenomicsDataSchema, tokenomicsLiveSchema, tokenomicsQuerySchema, type TokenomicsData, type TokenomicsLive, type TokenomicsQuery, type TokenomicsView } from "../shared/tokenomics";
+import { readUsage, usageCsv } from "../shared/usage-ledger";
+import { readUsageLedger, readUsageView } from "./usage-ledger";
 import { buildTokenomics, matchesTokenomicsSearch, paginateTokenomics, pivotRows, tokenomicsCsv, tokenomicsOptions, tokenomicsNotices, tokenomicsSummary, usageModel } from "../shared/tokenomics-model";
 
 export const REPORT_MAX_BYTES = 32 * 1024 * 1024;
@@ -41,11 +43,12 @@ export async function configuredRoot(): Promise<{ root: string | null; sourceKin
   catch (error) { if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") return { root: null, sourceKind: "unconfigured" }; throw error; }
 }
 /** Private reports must stay inside the configured root, including through directory links. */
-export async function readLiveReport(directory: string): Promise<string> {
-  const stats = await realpath(join(directory, "_stats")), within = relative(directory, stats);
+export async function statsPath(root: string, name: string): Promise<string> {
+  const directory = await realpath(root), stats = await realpath(join(directory, "_stats")), within = relative(directory, stats);
   if (within === ".." || within.startsWith(`..${sep}`) || isAbsolute(within)) throw new Error("Live source escapes its configured root");
-  return readReportFile(join(stats, "live.js"), LIVE_MAX_BYTES);
+  return join(stats, name);
 }
+export const readLiveReport = async (directory: string): Promise<string> => readReportFile(await statsPath(directory, "live.js"), LIVE_MAX_BYTES);
 export type ReportSnapshot = { data: TokenomicsData | null; live: TokenomicsLive; revision: string | null; diagnostics: string[]; readAt: string; sourceKind?: TokenomicsView["sourceKind"] };
 export async function readTokenomicsSnapshot(root: string | null, now = new Date()): Promise<ReportSnapshot> {
   const result: ReportSnapshot = { data: null, live: tokenomicsLiveSchema.parse({}), revision: null, diagnostics: [], readAt: now.toISOString() };
@@ -96,9 +99,15 @@ export function tokenomicsView(snapshot: ReportSnapshot, input: TokenomicsQuery)
 export function contributeTokenomics(server: PluginServerContext): void {
   const read = async (): Promise<ReportSnapshot> => { try { const source = await configuredRoot(); return { ...await readTokenomicsSnapshot(source.root), sourceKind: source.sourceKind }; } catch { return { data: null, live: tokenomicsLiveSchema.parse({}), revision: null, sourceKind: "invalid", diagnostics: ["Tokenomics host configuration is invalid or unreadable."], readAt: new Date().toISOString() }; } };
   server.handle(readTokenomics, async (input) => tokenomicsView(await read(), input));
-  server.handle(exportTokenomics, async (input) => tokenomicsCsvExport(await read(), input));
+  server.handle(exportTokenomics, async (input) => input.page === "ledger" ? usageCsvExport((await configuredRoot()).root, input) : tokenomicsCsvExport(await read(), input));
+  server.handle(readUsage, async (input) => readUsageView(await configuredRoot().then((s) => s.root, () => null), input));
 }
 
+export async function usageCsvExport(root: string | null, input: TokenomicsQuery) {
+  if (!root) throw new Error("Tokenomics export is unavailable; refresh the source status.");
+  const { data, revision } = await readUsageLedger(root);
+  return { filename: `usage-by-${input.usage.by}.csv`, content: usageCsv(data, input, revision), revision };
+}
 /** Shared by the native RPC and the optional local review harness; neither writes report data. */
 export function tokenomicsCsvExport(snapshot: ReportSnapshot, input: TokenomicsQuery) {
   const view = tokenomicsView(snapshot, input);

@@ -1,8 +1,8 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const harness = await vi.hoisted(async () => {
   const { deferredReact } = await import("./hermes-scoping");
-  return { current: deferredReact() };
+  return { current: deferredReact(), fresh: deferredReact };
 });
 
 const model = vi.hoisted(() => ({
@@ -11,13 +11,24 @@ const model = vi.hoisted(() => ({
   directoryCalls: [] as unknown[],
 }));
 
-vi.mock("react", () => harness.current.react);
+// The sidebar and the bare directory hook are separate mounts, with independent hook state.
+beforeEach(() => { harness.current = harness.fresh(); });
+vi.mock("react", () => ({
+  useSyncExternalStore: (_subscribe: unknown, read: () => unknown) => read(),
+  useState: (initial: unknown) => harness.current.react.useState(initial),
+  useRef: (initial: unknown) => harness.current.react.useRef(initial),
+  useCallback: (fn: unknown) => fn,
+  useMemo: (fn: () => unknown) => fn(),
+  useEffect: (fn: () => void, deps: unknown[]) => harness.current.react.useEffect(fn, deps),
+}));
+vi.mock("../client/anchored-menu", () => ({ AnchoredMenu: "AnchoredMenu", MenuItem: "MenuItem" }));
 vi.mock("react-native", () => ({ Text: "Text", View: "View" }));
 vi.mock("@getpaseo/plugin/client", () => ({
   getPaseoClient: model.getPaseoClient,
   useHosts: () => model.hosts,
   useAgents: () => [],
   useWorkspaces: () => [],
+  useSettings: () => ({ status: "loading" }),
 }));
 vi.mock("@getpaseo/plugin/client/react-native", () => ({ useToast: () => ({ error: () => {}, show: () => {} }) }));
 vi.mock("../client/use-session-directory", () => ({
@@ -26,6 +37,7 @@ vi.mock("../client/use-session-directory", () => ({
     return { state: { entries: [] } };
   },
 }));
+vi.mock("../client/sidebar-failure", () => ({ SidebarFailureBoundary: "SidebarFailureBoundary" }));
 vi.mock("../client/control-help", () => ({ ControlHelpProvider: "ControlHelpProvider" }));
 vi.mock("../client/start-switch-sheet", () => ({ useStartSwitch: () => ({ header: null, body: null, footer: null }) }));
 vi.mock("../client/recent-sessions", () => ({ recordVisit: () => {} }));
@@ -51,10 +63,10 @@ describe("Kontor sidebar view directory ownership", () => {
     model.hosts = [{ serverId: "srv_b", label: "TEST", status: "online" }];
     model.directoryCalls = [];
     harness.current.render(() => {
-      const element = KontorSidebarView(VIEW_PROPS) as unknown as {
+      const { children: element } = KontorSidebarView(VIEW_PROPS)!.props as { children: {
         type: (props: unknown) => unknown;
         props: unknown;
-      };
+      } };
       return element.type(element.props);
     });
     expect(model.directoryCalls).toEqual([

@@ -27,6 +27,7 @@ import {
 
 const ICON_SIZE = 14;
 const FONT_SIZE = 12;
+const LINE_HEIGHT = 16;
 const ICON_GAP = 6;
 const METRIC_GAP = 10;
 const COMPACT_METRIC_GAP = 6;
@@ -192,7 +193,7 @@ function MetricLine({
     const valueColor = metric.severity !== undefined && metric.severity !== "normal"
       ? severityColor(theme, metric.severity)
       : theme.colors.foreground;
-    const textStyle = { color: valueColor, fontSize: FONT_SIZE, fontVariant: ["tabular-nums" as const] };
+    const textStyle = { color: valueColor, fontSize: FONT_SIZE, lineHeight: LINE_HEIGHT, fontVariant: ["tabular-nums" as const] };
     const [first] = metric.texts;
     return (
       <View
@@ -209,7 +210,7 @@ function MetricLine({
         {layout.labels && metric.label ? (
           <Text
             numberOfLines={1}
-            style={{ marginLeft: textGap, color: theme.colors.foregroundMuted, fontSize: FONT_SIZE }}
+            style={{ marginLeft: textGap, color: theme.colors.foregroundMuted, fontSize: FONT_SIZE, lineHeight: LINE_HEIGHT }}
           >
             {metric.label}
           </Text>
@@ -289,12 +290,12 @@ export function HostMonitorFooterItem({ theme, host, openPopover }: PluginSideba
       <View pointerEvents="none" accessibilityElementsHidden importantForAccessibility="no-hide-descendants"
         style={{ position: "absolute", top: 0, left: 0, width: 10_000, opacity: 0 }}>
         {SLOT_TEMPLATES.map((template) => (
-          <Text key={template} onLayout={onTemplate} style={{ alignSelf: "flex-start", fontSize: FONT_SIZE, fontVariant: ["tabular-nums"] }}>
+          <Text key={template} onLayout={onTemplate} style={{ alignSelf: "flex-start", fontSize: FONT_SIZE, lineHeight: LINE_HEIGHT, fontVariant: ["tabular-nums"] }}>
             {template}
           </Text>
         ))}
         {externalLabel ? (
-          <Text key={`label:${externalLabel}`} onLayout={onLabelTemplate} style={{ alignSelf: "flex-start", fontSize: FONT_SIZE }}>
+          <Text key={`label:${externalLabel}`} onLayout={onLabelTemplate} style={{ alignSelf: "flex-start", fontSize: FONT_SIZE, lineHeight: LINE_HEIGHT }}>
             {externalLabel}
           </Text>
         ) : null}
