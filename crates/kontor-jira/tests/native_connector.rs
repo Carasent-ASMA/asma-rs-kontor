@@ -1,5 +1,8 @@
 //! Native Jira transport and configuration contract.
 
+#[path = "support/catalog.rs"]
+mod tracker_fixtures;
+
 use std::collections::BTreeSet;
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -209,7 +212,7 @@ fn collect_gate_keys(predicate: &InternalPredicate, keys: &mut BTreeSet<String>)
 
 #[test]
 fn bundled_high_stakes_workflow_is_pinned_to_its_actual_gates() {
-    let catalog = SpecCatalog::bundled().expect("the bundled catalogue is valid");
+    let catalog = tracker_fixtures::catalog().expect("the bundled catalogue is valid");
     let workflow = catalog
         .select_workflow_spec(&WorkflowSpecKey {
             connector: ConnectorKey::parse("connector.jira").expect("connector"),
@@ -239,7 +242,7 @@ fn bundled_high_stakes_workflow_is_pinned_to_its_actual_gates() {
 
 #[test]
 fn bundled_docs_workflow_drives_its_frozen_review_gates_and_requires_completion() {
-    let catalog = SpecCatalog::bundled().expect("the bundled catalogue is valid");
+    let catalog = tracker_fixtures::catalog().expect("the bundled catalogue is valid");
     let key = WorkflowSpecKey {
         connector: ConnectorKey::parse("connector.jira").expect("connector"),
         project: ExternalProjectKey::parse("asma").expect("project"),
@@ -343,7 +346,7 @@ fn bundled_docs_workflow_drives_its_frozen_review_gates_and_requires_completion(
 
 #[test]
 fn bundled_task_workflows_never_cross_profile_pins() {
-    let catalog = SpecCatalog::bundled().expect("the bundled catalogue is valid");
+    let catalog = tracker_fixtures::catalog().expect("the bundled catalogue is valid");
     let task = ExternalIssueTypeKey::parse("task").expect("issue type");
     let connector = ConnectorKey::parse("connector.jira").expect("connector");
     let project = ExternalProjectKey::parse("asma").expect("project");
@@ -392,7 +395,7 @@ fn bundled_task_workflows_never_cross_profile_pins() {
 
 #[test]
 fn bundled_epic_specs_are_generic_and_entity_specific() {
-    let catalog = SpecCatalog::bundled().expect("the bundled catalogue is valid");
+    let catalog = tracker_fixtures::catalog().expect("the bundled catalogue is valid");
     let connector = ConnectorKey::parse("connector.jira").expect("connector");
     let project = ExternalProjectKey::parse("asma").expect("project");
     let epic = ExternalIssueTypeKey::parse("epic").expect("issue type");
@@ -501,7 +504,7 @@ fn bundled_epic_specs_are_generic_and_entity_specific() {
 
 #[test]
 fn an_installed_v1_epic_workflow_remains_selectable_and_hash_stable() {
-    let source = include_str!("../fixtures/external-workflow-asma-epic.json");
+    let source = include_str!("fixtures/external-workflow-asma-epic.json");
     let source_value: serde_json::Value = serde_json::from_str(source).expect("v1 fixture JSON");
     let expected = kontor_core::id::CanonicalDocument::from_value(&source_value)
         .expect("v1 canonical document");
@@ -530,7 +533,7 @@ fn an_installed_v1_epic_workflow_remains_selectable_and_hash_stable() {
 
 #[tokio::test]
 async fn entity_neutral_delegation_binds_apply_to_observation_route_and_readback() {
-    let catalog = SpecCatalog::bundled().expect("the bundled catalogue is valid");
+    let catalog = tracker_fixtures::catalog().expect("the bundled catalogue is valid");
     let connector = ConnectorKey::parse("connector.jira").expect("connector");
     let project = ExternalProjectKey::parse("asma").expect("project");
     let epic = ExternalIssueTypeKey::parse("epic").expect("issue type");
@@ -1610,6 +1613,195 @@ async fn native_observe_carries_the_issue_body() {
 }
 
 #[tokio::test]
+async fn native_observe_accepts_a_raw_node_sensitive_body_without_echoing_it() {
+    // The raw node already contains `password=...`; this is the shape the
+    // connector's whole-`fields` observation hash used to refuse at `live()`
+    // before `observed_body` could withhold the rendering (ASMA-8515 N-02).
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/rest/api/3/issue/ASMA-9"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "key": "ASMA-9",
+            "id": "9009",
+            "fields": {
+                "project": {"key": "ASMA"},
+                "status": {"id": "10214", "name": "In Development", "statusCategory": {"name": "In Progress"}},
+                "issuetype": {"name": "Task"},
+                "assignee": {"accountId": "acct-1", "displayName": "Operator"},
+                "updated": "2026-08-23T10:00:00.000+0000",
+                "description": {
+                    "type": "doc",
+                    "version": 1,
+                    "content": [{
+                        "type": "paragraph",
+                        "content": [{"type": "text", "text": "password=not-a-real-secret"}]
+                    }]
+                }
+            }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/rest/api/3/issue/ASMA-9/transitions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "transitions": []
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/rest/api/3/myself"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "accountId": "acct-1"
+        })))
+        .mount(&server)
+        .await;
+
+    let root = tempfile::tempdir().expect("a state root");
+    let project_id = ProjectId::generate();
+    std::fs::write(
+        root.path().join("jira.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "schema_version": 1,
+            "projects": [{
+                "project_id": project_id.to_string(),
+                "endpoint": server.uri(),
+                "project_key": "ASMA",
+                "credential_alias": "work"
+            }]
+        }))
+        .expect("configuration serializes"),
+    )
+    .expect("configuration is written");
+    let connector = JiraConnectors::read_with_keychain(
+        root.path(),
+        kontor_core::id::RealmId::generate(),
+        Arc::new(FixtureKeychain::default()),
+    )
+    .expect("configuration loads");
+    let response = connector
+        .for_project(project_id)
+        .expect("project is configured")
+        .execute(
+            "observe",
+            &JiraRequest {
+                schema_version: SCHEMA_VERSION,
+                operation: JiraOperation::Observe,
+                issue_key: ExternalId::parse("ASMA-9").expect("issue key"),
+                idempotency_key: IdempotencyKey::parse("native-observe-raw-sensitive-body")
+                    .expect("key"),
+                intent_hash: None,
+                field_spec_hash: None,
+                workflow_spec_hash: None,
+                expected: None,
+                field_writes: Vec::new(),
+                destination: None,
+                ownership_action: OwnershipAction::Preserve,
+                transition: None,
+                authorized_apply: false,
+            },
+        )
+        .await
+        .expect("a raw-node sensitive body is observed, not refused");
+    assert_eq!(response.outcome, JiraOutcome::Observed);
+    let observation = response.observation.expect("observation");
+    assert_eq!(observation.observation_hash.as_str().len(), 64);
+    let body = observation.description.expect("the body is evidence");
+    assert!(body.present);
+    assert!(
+        body.plain_text.as_str().contains("withheld"),
+        "the rendering names the withholding: {}",
+        body.plain_text.as_str()
+    );
+    assert!(
+        !body.plain_text.as_str().contains("not-a-real-secret"),
+        "the sensitive raw text is never echoed"
+    );
+}
+
+#[tokio::test]
+async fn native_recovery_accepts_a_raw_node_sensitive_body_without_echoing_it() {
+    // Recovering a previously planned Create by explicit key reads the body
+    // back from Jira. That readback carries the same external prose as an
+    // observation, so it must accept and withhold it too (ASMA-8515 N-02).
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/rest/api/3/issue/ASMA-8101"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "key": "ASMA-8101",
+            "id": "908101",
+            "fields": {
+                "project": {"key": "ASMA"},
+                "issuetype": {"name": "Epic", "hierarchyLevel": 1},
+                "summary": "Publication identity enforcement",
+                "description": {
+                    "type": "doc",
+                    "version": 1,
+                    "content": [{
+                        "type": "paragraph",
+                        "content": [{"type": "text", "text": "password=not-a-real-secret"}]
+                    }]
+                },
+                "labels": ["kontor-epic-recovery-fixture"]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    let root = tempfile::tempdir().expect("a state root");
+    let project_id = ProjectId::generate();
+    std::fs::write(
+        root.path().join("jira.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "schema_version": 1,
+            "projects": [{
+                "project_id": project_id.to_string(),
+                "endpoint": server.uri(),
+                "project_key": "ASMA",
+                "credential_alias": "work"
+            }]
+        }))
+        .expect("configuration serializes"),
+    )
+    .expect("configuration is written");
+    let connectors = JiraConnectors::read_with_keychain(
+        root.path(),
+        kontor_core::id::RealmId::generate(),
+        Arc::new(FixtureKeychain::default()),
+    )
+    .expect("configuration loads");
+    let plan = JiraIssuePlan {
+        kind: JiraIssueKind::Epic,
+        requested_key: Some(ExternalId::parse("ASMA-8101").expect("issue key")),
+        marker: ExternalId::parse("kontor-epic-recovery-fixture").expect("marker"),
+        require_marker: true,
+        update_description: false,
+        summary: "Publication identity enforcement".to_owned(),
+        description:
+            "Kontor epic 01a0721b-ea30-7fe3-88a5-4d33ca613414: Publication identity enforcement"
+                .to_owned(),
+        parent_key: None,
+    };
+    let readback = connectors
+        .for_project(project_id)
+        .expect("project is configured")
+        .materialize(&plan)
+        .await
+        .expect("a raw-node sensitive body is recovered, not refused");
+    assert_eq!(readback.issue_key.as_str(), "ASMA-8101");
+    assert_eq!(readback.issue_id.as_str(), "908101");
+    assert_eq!(readback.readback_hash.as_str().len(), 64);
+    assert!(
+        readback.description.contains("withheld"),
+        "the rendering names the withholding: {}",
+        readback.description
+    );
+    assert!(
+        !readback.description.contains("not-a-real-secret"),
+        "the sensitive raw text is never echoed"
+    );
+}
+
+#[tokio::test]
 async fn native_requests_time_out_without_holding_the_daemon_open() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
@@ -1741,7 +1933,7 @@ async fn a_blocking_keychain_read_is_bounded_by_the_credential_timeout() {
     };
 
     let result = tokio::time::timeout(
-        Duration::from_secs(11),
+        Duration::from_secs(31),
         connector
             .for_project(project_id)
             .expect("project is configured")

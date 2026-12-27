@@ -124,10 +124,76 @@ pub trait SuccessionSupervisionCoordinator: Send + Sync {
         &self,
         intent: SuccessionSupervisionIntent,
     ) -> Result<SuccessionCoordinationOutcome, SuccessionCoordinationError>;
+
+    /// Read-only decisions for held, unissued independent reviews, asked once
+    /// per scan after its coordination settled, with the number of rows whose
+    /// evidence could not be read. The default reports none. An
+    /// implementation writes, claims, charges, wakes and messages nothing.
+    ///
+    /// # Errors
+    /// A content-free operational category when no row can be read at all.
+    async fn review_successions(
+        &self,
+    ) -> Result<(Vec<ReviewSuccessionDecision>, u32), SuccessionCoordinationError> {
+        Ok((Vec::new(), 0))
+    }
+}
+
+/// One read-only succession decision for a held, unissued independent review.
+///
+/// It is neither authority nor credit and records nothing. Replacing the live
+/// reviewer still needs separate lifecycle authority, consent to replace
+/// active work, a fresh context, capability and limit, and the scheduler's
+/// recheck at effect; the original operation stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewSuccessionDecision {
+    /// Project that owns the pending dispatch row.
+    pub project_id: ProjectId,
+    /// Team whose frozen handoff owes the review.
+    pub team_run_id: TeamRunId,
+    /// The settled source turn that owes the review.
+    pub settled_turn_id: String,
+    /// The pending row's original message id, still unissued.
+    pub message_id: String,
+    /// The live current reviewer the review is held for.
+    pub target: String,
+    /// What the review could do now.
+    pub outcome: ReviewSuccessionOutcome,
+    /// Whether this wait was the last scan's, reused for an identical full
+    /// input key without a placement read. A recommendation never is.
+    pub reused: bool,
+}
+
+/// What one held, unissued independent review could do now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReviewSuccessionOutcome {
+    /// The live reviewer's proven vendor conflicts, and the real ordered
+    /// placement of the slot's declared rungs admits an independent route.
+    Alternative {
+        /// Provider of the admitted rung.
+        provider: String,
+        /// Model of the admitted rung.
+        model: String,
+        /// Effort of the admitted rung, when it declares one.
+        effort: Option<String>,
+        /// Account the admitted rung would be placed on.
+        account_profile_id: String,
+        /// Digest of every input the decision was read under.
+        evidence: String,
+    },
+    /// No independent route can be admitted now; the review stays owed.
+    Wait {
+        /// The typed reason.
+        reason: &'static str,
+        /// The change that can lift it.
+        wake: &'static str,
+        /// Digest of every input the decision was read under.
+        evidence: String,
+    },
 }
 
 /// Observable totals from one bounded supervision scan.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SuccessionSupervisionReport {
     /// Active nonterminal team runs found by the lifecycle guard.
     pub active_team_runs: u32,
@@ -147,6 +213,12 @@ pub struct SuccessionSupervisionReport {
     pub failed: u32,
     /// Eligible intents left for a later scan because the configured cap bound.
     pub capped: u32,
+    /// Read-only decisions for held, unissued independent reviews. None of
+    /// them is counted above, recorded or acted on.
+    pub review_successions: Vec<ReviewSuccessionDecision>,
+    /// Review succession rows, or a whole review read, that could not be
+    /// read; none of them has a decision.
+    pub review_failed: u32,
 }
 
 /// Why one supervision inventory or scan could not complete.
@@ -474,6 +546,16 @@ pub async fn reconcile_once(
             Ok(Err(_)) | Err(_) => report.failed = report.failed.saturating_add(1),
         }
     }
+    // After the quota coordination above has settled: read-only decisions
+    // for held, unissued independent reviews. Nothing here is an attempt, an
+    // effect or one of the counters above.
+    match coordinator.review_successions().await {
+        Ok((decisions, failed)) => {
+            report.review_successions = decisions;
+            report.review_failed = failed;
+        }
+        Err(_) => report.review_failed = report.review_failed.saturating_add(1),
+    }
     Ok(report)
 }
 
@@ -488,6 +570,7 @@ pub async fn poll_until_stopped(
     coordinator: Arc<dyn SuccessionSupervisionCoordinator>,
     state: ApiState,
     policy: SupervisionPolicy,
+    attention: Option<Arc<crate::attention::AttentionChannel>>,
 ) {
     if policy.max_concurrent_successions().is_none()
         || policy.watchdog.lifecycle != WatchdogLifecycle::WhileTeamRunsActive
@@ -564,6 +647,32 @@ pub async fn poll_until_stopped(
                 detail = %error,
                 "automatic succession supervision could not read its durable inventory"
             ),
+        }
+
+        // The waiting-seat class has no writer to push it: nothing tells Kontor
+        // when Paseo silently suppresses a permission alert or never raises an
+        // idle seat. This rides the deployment's existing supervision cadence
+        // rather than adding a resident task (CON-006), and the channel
+        // suppresses a repeat on the same unchanged evidence.
+        if let Some(channel) = &attention {
+            match crate::attention::observe_waiting_seats(
+                &state,
+                policy.watchdog.stale_after_seconds,
+                channel,
+            )
+            .await
+            {
+                Ok(emitted) if emitted > 0 => info!(
+                    realm_id = %state.realm_id(),
+                    emitted,
+                    "waiting-seat attention emitted"
+                ),
+                Ok(_) => {}
+                Err(_) => warn!(
+                    realm_id = %state.realm_id(),
+                    "waiting-seat observation could not read its durable inventory"
+                ),
+            }
         }
     }
 }

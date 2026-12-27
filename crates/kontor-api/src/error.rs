@@ -91,6 +91,14 @@ closed_enum! {
         StaleBinding => "stale_binding",
         /// The requested position is outside the retained control-plane history.
         ResnapshotRequired => "resnapshot_required",
+        /// The cursor names a catalog generation that is no longer active.
+        ///
+        /// Distinct from `revision_conflict`: the caller's filter was valid and
+        /// the catalog is healthy, but the generation a previous page came from
+        /// has completed and been replaced. A page may not be assembled from two
+        /// generations, so the only correct action is to read again from the
+        /// first page.
+        StaleCursor => "stale_cursor",
         /// The session's content must be read again from the runtime.
         TimelineRefetchRequired => "timeline_refetch_required",
         /// Startup reconciliation has not finished, so scheduling is still shut.
@@ -207,7 +215,7 @@ impl ApiErrorCode {
                 StatusCode::UNPROCESSABLE_ENTITY
             }
             // The position the caller wants is genuinely gone.
-            Self::ResnapshotRequired => StatusCode::GONE,
+            Self::ResnapshotRequired | Self::StaleCursor => StatusCode::GONE,
             // The request is well formed and the state it presented is current;
             // what is missing is an accounting the caller must supply or excuse.
             // Same reasoning as `UnsupportedCapability`: not a server defect.
@@ -272,6 +280,9 @@ impl ApiErrorCode {
             }
             Self::StaleBinding => "settle the run to learn what its runtime now reports",
             Self::ResnapshotRequired => "read a fresh snapshot and resume from its cursor",
+            Self::StaleCursor => {
+                "read the catalog again without a cursor; a page may not span two generations"
+            }
             Self::TimelineRefetchRequired => "read the session timeline again from the runtime",
             Self::ReconciliationPending => "wait for startup reconciliation to finish, then retry",
             Self::CapacityExhausted => {
@@ -423,6 +434,10 @@ pub struct ErrorDiagnostic {
     pub subject: Option<&'static str>,
     /// The structural path of the offending node. Never its value.
     pub at: Option<String>,
+    /// Set only when the control-plane store itself could not answer, so a
+    /// caller can tell that from a runtime or deadline refusal sharing the
+    /// same code. Internal: never serialized into the refusal body.
+    store_backend: bool,
 }
 
 impl ApiError {
@@ -471,12 +486,24 @@ impl ApiError {
             .and_then(|diagnostic| diagnostic.at.as_deref())
     }
 
+    /// Whether the control-plane store itself could not answer: the
+    /// repository's backend failure, and nothing else that shares its
+    /// `Unavailable` code, such as an unreachable runtime or a read deadline.
+    /// Internal metadata, never part of [`Self::body`].
+    #[must_use]
+    pub fn is_store_unavailable(&self) -> bool {
+        self.diagnostic
+            .as_ref()
+            .is_some_and(|diagnostic| diagnostic.store_backend)
+    }
+
     fn diagnostic_mut(&mut self) -> &mut ErrorDiagnostic {
         self.diagnostic.get_or_insert_with(|| {
             Box::new(ErrorDiagnostic {
                 retry_after_seconds: None,
                 subject: None,
                 at: None,
+                store_backend: false,
             })
         })
     }
@@ -730,11 +757,17 @@ impl ApiError {
                 "the reference names a row in another project",
             ),
             // The detail carries SQLite's own text. It stays out of the envelope.
-            RepositoryError::Backend { .. } => Self::new(
-                realm_id,
-                ApiErrorCode::Unavailable,
-                "the control-plane store could not answer",
-            ),
+            // The internal mark lets a caller tell the store failing from an
+            // unreachable runtime with the same code; it is never serialized.
+            RepositoryError::Backend { .. } => {
+                let mut refusal = Self::new(
+                    realm_id,
+                    ApiErrorCode::Unavailable,
+                    "the control-plane store could not answer",
+                );
+                refusal.diagnostic_mut().store_backend = true;
+                refusal
+            }
             // `RepositoryError` is `#[non_exhaustive]`, so this arm exists to
             // keep a newer store from breaking this crate. It must not pretend
             // to have classified anything: it says so, and it writes the detail
@@ -1227,6 +1260,38 @@ mod tests {
         assert!(
             !body.contains("secret_token"),
             "a backend detail may name a column, and a column may name anything"
+        );
+    }
+
+    #[test]
+    fn only_a_backend_failure_is_marked_store_unavailable_and_the_mark_never_serializes() {
+        let realm = RealmId::generate();
+        let backend = ApiError::from_repository(
+            realm,
+            &RepositoryError::Backend {
+                detail: "disk I/O error".to_owned(),
+            },
+        );
+        assert!(
+            backend.is_store_unavailable(),
+            "the store failing is told apart"
+        );
+        assert!(
+            backend.clone().about("timeline").is_store_unavailable(),
+            "naming a subject keeps the mark"
+        );
+        // The same code and rule from anywhere else, such as a read deadline
+        // or an unreachable runtime, carries no mark.
+        let shared = ApiError::new(
+            realm,
+            ApiErrorCode::Unavailable,
+            "the control-plane store could not answer",
+        );
+        assert!(!shared.is_store_unavailable());
+        assert_eq!(
+            serde_json::to_value(backend.body()).expect("the envelope serializes"),
+            serde_json::to_value(shared.body()).expect("the envelope serializes"),
+            "the internal mark never reaches the wire"
         );
     }
 

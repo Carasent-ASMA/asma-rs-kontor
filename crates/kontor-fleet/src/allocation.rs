@@ -143,6 +143,12 @@ pub enum AllocationExclusion {
     /// The selected protocol holds this slot to a rung limit and no
     /// authoritative source states this route's rung (step `0`).
     RungUnknown,
+    /// The allocation has no positive exhaustion proof for the prior routes.
+    ExhaustionUnproven,
+    /// This formal review route would use paid OpenRouter.
+    PaidOpenRouter,
+    /// The restricted routes do not occupy a complete final step.
+    RestrictedStepOrder,
 }
 
 /// One candidate a slot considered, and why it was passed over if it was.
@@ -256,6 +262,43 @@ pub fn allocate_constrained(
     slots: &[AllocationSlot],
     constraints: &AllocationConstraints,
 ) -> JointAllocation {
+    constraints.allocate_with_positions(diversity, slots, |_, _| None)
+}
+
+impl AllocationConstraints {
+    /// Whether this model is held by the formal review's non-free release.
+    #[must_use]
+    pub fn formal_model_exclusion(model: &str) -> Option<AllocationExclusion> {
+        let (namespace, _) = model.split_once('/')?;
+        if !namespace.eq_ignore_ascii_case("openrouter") {
+            return None;
+        }
+        Some(if model.ends_with(":free") {
+            AllocationExclusion::ExhaustionUnproven
+        } else {
+            AllocationExclusion::PaidOpenRouter
+        })
+    }
+    /// Allocate using the same search after a caller has checked route occurrences
+    /// against its immutable placement authority. `None` retains the legacy
+    /// ceiling. A proved occurrence may pass the ceiling or carry a refusal.
+    #[must_use]
+    pub fn allocate_with_positions(
+        &self,
+        diversity: AllocationDiversity,
+        slots: &[AllocationSlot],
+        position: impl Fn(usize, usize) -> Option<Result<(), AllocationExclusion>>,
+    ) -> JointAllocation {
+        allocate_positions(diversity, slots, self, position)
+    }
+}
+
+fn allocate_positions(
+    diversity: AllocationDiversity,
+    slots: &[AllocationSlot],
+    constraints: &AllocationConstraints,
+    position: impl Fn(usize, usize) -> Option<Result<(), AllocationExclusion>>,
+) -> JointAllocation {
     let constrained: Vec<bool> = slots
         .iter()
         .map(|slot| {
@@ -270,11 +313,20 @@ pub fn allocate_constrained(
     let verdicts: Vec<Vec<Option<AllocationExclusion>>> = slots
         .iter()
         .zip(constrained.iter().zip(&governed))
-        .map(|(slot, (constrained, governed))| {
+        .enumerate()
+        .map(|(slot_index, (slot, (constrained, governed)))| {
             slot.candidates
                 .iter()
-                .map(|candidate| {
-                    static_exclusion(slot, candidate, *constrained, *governed, constraints)
+                .enumerate()
+                .map(|(index, candidate)| {
+                    static_exclusion(
+                        slot,
+                        candidate,
+                        *constrained,
+                        *governed,
+                        constraints,
+                        position(slot_index, index),
+                    )
                 })
                 .collect()
         })
@@ -363,6 +415,7 @@ fn static_exclusion(
     constrained: bool,
     governed: bool,
     constraints: &AllocationConstraints,
+    position: Option<Result<(), AllocationExclusion>>,
 ) -> Option<AllocationExclusion> {
     if slot
         .eligibility
@@ -383,10 +436,23 @@ fn static_exclusion(
     }
     if governed {
         if let Some(deepest) = constraints.max_rung {
-            if candidate.step == 0 {
+            if candidate.step == 0 || candidate.sub_step == 0 {
                 return Some(AllocationExclusion::RungUnknown);
             }
-            if candidate.step > deepest {
+            if let Some(Err(reason)) = position {
+                return Some(reason);
+            }
+            if deepest == VERDICT_RUNG_LIMIT
+                && constraints.vendor_cap.as_ref().is_some_and(|cap| {
+                    cap.vendor == INDEPENDENT_REVIEW_CAPPED_VENDOR
+                        && cap.max == INDEPENDENT_REVIEW_CAPPED_SEATS
+                })
+                && let Some(reason) =
+                    AllocationConstraints::formal_model_exclusion(&candidate.rung.model.0)
+            {
+                return Some(reason);
+            }
+            if position.is_none() && candidate.step > deepest {
                 return Some(AllocationExclusion::RungBeyondVerdict);
             }
         }

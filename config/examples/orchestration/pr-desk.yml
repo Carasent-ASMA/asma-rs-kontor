@@ -1,0 +1,49 @@
+# Neutral PR desk policy. The project's `project.pr_desk.settings` names this
+# file from the selected config folder. These are sample values, not a copy of
+# any deployment's policy. `history_root: pr-review` in the orchestration
+# example is intentional: it yields <data_root>/pr-review/learning.log.
+schema_version: 1
+poll_start_budget: 1
+active_pr_policy: one_active
+ready_silence_days: 5
+draft_silence_days: 14
+fix_round_limit: 1
+revise_round_limit: 1
+
+# Synthetic direct-consumer values. They demonstrate the complete selected
+# config contract without activating a desk or naming a real installation.
+runtime:
+  time_zone: UTC
+  # Choose evidence for new PRs only on a capable desk with an approved policy.
+  review_admission: legacy
+  limits:
+    max_starts: 1
+    start_retries: 1
+    facts_bytes: 40000
+    stale_after_seconds: 600
+    poll_interval_seconds: 180
+    review_budget: 1
+    push_timeout_seconds: 600
+    max_revisions: 1
+    route_limit: 1
+    notices_per_pass: 1
+    notices_per_day: 1
+  notices:
+    desk_note: Example desk note.
+    legacy_desk_note: Example legacy desk note.
+    not_enabled: Example desk is not enabled.
+    one_desk_warning: Example permits one desk.
+    draft: Example draft notice.
+    granted: Example grant on {date}.
+    not_granted: Example refusal on {date}.
+    out_of_scope: Example out-of-scope notice on {date}.
+
+desk:
+  org: example-org
+  project: Example PR Desk
+  tpm_workspace: Example TPM
+  owner: Example Owner
+  decided_by: Example Operator
+  date: '2026-01-01'
+
+check_areas: {}

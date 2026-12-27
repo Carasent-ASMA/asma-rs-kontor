@@ -1,7 +1,7 @@
 # Qualify and release durable desk support
 
 > **Date:** 2026-10-11 15:28
-> **Status:** 🟡 In Review
+> **Status:** 🟡 Merged in PR #299 (`813135fd`, 2026-10-11); the hosted desk MCP repair followed in PR #300 (`0971674d`). Merged is not deployed (see the [router](../index.md)), and no record of release steps 3–8 below exists in this repository.
 > **Author:** Codex — ASMA-8454 qualification owner
 > **Category:** runbook
 > **Scope:** ASMA-8454 / ASMA-8449; disposable qualification realms only
@@ -30,11 +30,14 @@ Same-vendor LSA→TPM and `keep_native` binding remain refused pending Igor's se
 Run from the isolated qualification checkout, containing all four merged implementations. Keep adapter installs out of commits. The recorder writes logs and JSON receipts under ignored `.qualification/`; it places fixture repositories and the Cargo target inside this checkout and removes inherited `KONTOR_AUTH` from test processes.
 
 ```sh
-python3 scripts/qualify-durable-desks.py baseline
-python3 scripts/qualify-durable-desks.py declarations \
-  --declaration-source /Users/igor/.paseo/worktrees/0vl4ss0m/asma-8419-pr-draft-status-checker/config/orchestration/pr-desk.yml
-python3 scripts/qualify-durable-desks.py mutations
+python3 _docs/evidence/ASMA-8454-qualify-durable-desks.py baseline
+python3 _docs/evidence/ASMA-8454-qualify-durable-desks.py declarations \
+  --declaration-source "$DECLARATION_SOURCE"
+python3 _docs/evidence/ASMA-8454-qualify-durable-desks.py mutations
 ```
+
+`DECLARATION_SOURCE` is the operator-supplied private declaration path; the path is
+deliberately not recorded.
 
 The first command runs the four daemon acceptance suites, including the integrated four-structure snapshot/restore/replay/rollback rehearsal. The second reads the explicitly named source without writing it and compares its exact hash, titles, roles, skills and dated owner with the fixture's supported seat report. `premium` stays a source chain declaration; the comparison does not resolve it into a model route or launch/adopt either permanent seat.
 

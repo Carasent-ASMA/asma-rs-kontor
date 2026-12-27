@@ -203,17 +203,81 @@ mod tests {
     use kontor_core::id::parse_utc_timestamp;
     use kontor_core::spec::ProviderQuotaKind;
 
-    const EXAMPLE: &str = include_str!("../../../config/examples/quota-signals.yml");
+    const EXAMPLE: &str = include_str!("../../../tests/fixtures/config/quota-signals.yml");
+
+    const NEUTRAL_EXAMPLE: &str = include_str!("../../../config/examples/quota-signals.yml");
 
     /// The message Claude actually produced on 2026-08-30, verbatim.
     const CLAUDE_LIMIT: &str = "You've hit your individual spend limit · ask your admin to raise \
          it at claude.ai/settings/usage?from=cc_cli_limit_message · your session limit resets \
          10:40pm (Europe/Chisinau)";
 
-    /// The text Codex actually produced on 2026-08-21, from the report Igor filed.
+    /// The text Codex actually produced on 2026-08-21, from the operator's report.
     const CODEX_LIMIT: &str = "[System Error] You've hit your usage limit. Visit \
          https://chatgpt.com/codex/settings/usage to purchase more credits or try \
          again at Aug 23rd, 2026 9:35 AM.";
+
+    #[test]
+    fn the_neutral_example_parses_without_real_vendor_copy() {
+        let document = parse(NEUTRAL_EXAMPLE).expect("the neutral example is valid");
+        assert_eq!(document.schema_version, 1);
+        assert!(!document.signals.is_empty());
+        for signal in &document.signals {
+            assert!(
+                signal
+                    .markers
+                    .iter()
+                    .all(|marker| !marker.contains("claude.ai")),
+                "the neutral example carries no captured vendor wording"
+            );
+        }
+        for provider in ["claude-primary", "codex-primary", "opencode"] {
+            assert!(
+                document
+                    .signals
+                    .iter()
+                    .any(|signal| signal.provider == provider),
+                "the neutral example declares {provider}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_neutral_example_does_not_classify_live_credit_wording() {
+        let document = parse(NEUTRAL_EXAMPLE).expect("the neutral example is valid");
+        let opencode: Vec<QuotaSignal> = document
+            .signals
+            .iter()
+            .filter(|signal| signal.provider == "opencode")
+            .cloned()
+            .collect();
+        assert!(
+            !opencode.is_empty(),
+            "the neutral example declares opencode"
+        );
+        assert!(
+            opencode
+                .iter()
+                .flat_map(|signal| &signal.markers)
+                .all(|marker| marker != "insufficient" && marker != "credits"),
+            "the neutral example carries no active credit fingerprint"
+        );
+
+        let at = parse_utc_timestamp("2026-08-21T07:00:00Z").expect("a canonical instant");
+        let synthetic = "example credit balance exhausted; see example.invalid/billing";
+        let observed = classify(synthetic, &opencode, at).expect("the synthetic marker classifies");
+        assert_eq!(observed.kind, ProviderQuotaKind::Drained);
+
+        for live in [
+            "This request failed because of insufficient credits",
+            "402 Payment Required: insufficient credits for this request",
+        ] {
+            assert!(
+                classify(live, &opencode, at).is_none(),
+                "the neutral example must not classify live credit wording: {live}"
+            );
+        }
+    }
 
     #[test]
     fn the_shipped_example_names_exact_catalog_aliases_not_vendor_families() {
@@ -224,13 +288,7 @@ mod tests {
             .iter()
             .map(|signal| signal.provider.as_str())
             .collect();
-        for alias in [
-            "claude-work",
-            "claude-personal",
-            "codex-work",
-            "codex-personal",
-            "opencode",
-        ] {
+        for alias in ["claude-b", "claude-a", "codex-b", "codex-a", "opencode"] {
             assert!(providers.contains(&alias), "missing {alias}: {providers:?}");
         }
         assert!(
@@ -251,10 +309,10 @@ mod tests {
     fn every_active_alias_classifies_its_own_vendor_wording() {
         let document = parse(EXAMPLE).expect("valid document");
         for (alias, text) in [
-            ("claude-work", CLAUDE_LIMIT),
-            ("claude-personal", CLAUDE_LIMIT),
-            ("codex-work", CODEX_LIMIT),
-            ("codex-personal", CODEX_LIMIT),
+            ("claude-b", CLAUDE_LIMIT),
+            ("claude-a", CLAUDE_LIMIT),
+            ("codex-b", CODEX_LIMIT),
+            ("codex-a", CODEX_LIMIT),
             ("opencode", "insufficient credits remaining"),
         ] {
             let eligible: Vec<QuotaSignal> = document
@@ -283,7 +341,7 @@ mod tests {
         let codex: Vec<QuotaSignal> = document
             .signals
             .iter()
-            .filter(|signal| signal.provider == "codex-work")
+            .filter(|signal| signal.provider == "codex-b")
             .cloned()
             .collect();
         for innocuous in [
@@ -309,7 +367,7 @@ mod tests {
         let eligible: Vec<QuotaSignal> = document
             .signals
             .iter()
-            .filter(|signal| signal.provider == "codex-work")
+            .filter(|signal| signal.provider == "codex-b")
             .cloned()
             .collect();
         let observed = classify(
@@ -318,7 +376,7 @@ mod tests {
             parse_utc_timestamp("2026-08-21T07:00:00Z").expect("a canonical instant"),
         )
         .expect("a quota refusal");
-        assert_eq!(observed.provider, "codex-work");
+        assert_eq!(observed.provider, "codex-b");
         assert_eq!(observed.kind, ProviderQuotaKind::Exhausted);
     }
 
@@ -330,7 +388,7 @@ mod tests {
         let eligible: Vec<QuotaSignal> = document
             .signals
             .iter()
-            .filter(|signal| signal.provider == "codex-work")
+            .filter(|signal| signal.provider == "codex-b")
             .cloned()
             .collect();
         assert_eq!(
@@ -356,9 +414,9 @@ mod tests {
 
     #[test]
     fn a_non_ascii_marker_is_refused_because_the_matcher_is_ascii_exact() {
-        let document = "schema_version: 1\nsignals:\n  - id: t-codex-work\n    version: 1\n    provider: codex-work\n    basis: plan_allowance\n    markers: ['brukergrense']\n";
+        let document = "schema_version: 1\nsignals:\n  - id: t-codex-b\n    version: 1\n    provider: codex-b\n    basis: plan_allowance\n    markers: ['brukergrense']\n";
         assert!(parse(document).is_ok(), "plain ASCII is fine");
-        let non_ascii = "schema_version: 1\nsignals:\n  - id: t-codex-work\n    version: 1\n    provider: codex-work\n    basis: plan_allowance\n    markers: ['kvote overskredet \u{e5}']\n";
+        let non_ascii = "schema_version: 1\nsignals:\n  - id: t-codex-b\n    version: 1\n    provider: codex-b\n    basis: plan_allowance\n    markers: ['kvote overskredet \u{e5}']\n";
         assert!(matches!(
             parse(non_ascii),
             Err(QuotaSignalsError::Invalid {
@@ -369,7 +427,7 @@ mod tests {
 
     #[test]
     fn an_unknown_iana_zone_is_refused_rather_than_degrading_every_reset() {
-        let document = "schema_version: 1\nsignals:\n  - id: t-codex-work\n    version: 1\n    provider: codex-work\n    basis: plan_allowance\n    markers: ['usage limit']\n    reset_prefix: 'try again at '\n    reset_zone: 'Europe/Nowhere'\n";
+        let document = "schema_version: 1\nsignals:\n  - id: t-codex-b\n    version: 1\n    provider: codex-b\n    basis: plan_allowance\n    markers: ['usage limit']\n    reset_prefix: 'try again at '\n    reset_zone: 'Europe/Nowhere'\n";
         assert!(matches!(
             parse(document),
             Err(QuotaSignalsError::Invalid {
@@ -391,7 +449,7 @@ mod tests {
 
     #[test]
     fn a_zone_without_a_prefix_is_refused_as_intent_that_never_applies() {
-        let document = "schema_version: 1\nsignals:\n  - id: t-codex-work\n    version: 1\n    provider: codex-work\n    basis: plan_allowance\n    markers: ['usage limit']\n    reset_zone: Europe/Oslo\n";
+        let document = "schema_version: 1\nsignals:\n  - id: t-codex-b\n    version: 1\n    provider: codex-b\n    basis: plan_allowance\n    markers: ['usage limit']\n    reset_zone: Europe/Oslo\n";
         assert!(matches!(
             parse(document),
             Err(QuotaSignalsError::Invalid {
@@ -449,7 +507,7 @@ mod tests {
         let root = tempfile::tempdir().expect("temporary state root");
         std::fs::write(
             root.path().join(QUOTA_SIGNALS_FILE),
-            "schema_version: 1\nsignals:\n  - id: t-codex-work\n    version: 1\n    provider: codex-work\n    basis: plan_allowance\n    markers: []\n",
+            "schema_version: 1\nsignals:\n  - id: t-codex-b\n    version: 1\n    provider: codex-b\n    basis: plan_allowance\n    markers: []\n",
         )
         .expect("the document is written");
         assert!(
@@ -527,15 +585,15 @@ mod tests {
     fn signal_yaml(id: &str, version: u32, marker: &str) -> String {
         format!(
             "schema_version: 1\nsignals:\n  - id: {id}\n    version: {version}\n    \
-             provider: codex-work\n    basis: plan_allowance\n    markers: ['{marker}']\n"
+             provider: codex-b\n    basis: plan_allowance\n    markers: ['{marker}']\n"
         )
     }
 
     #[test]
     fn two_signals_may_not_share_one_id() {
-        let document = "schema_version: 1\nsignals:\n  - id: same\n    version: 1\n    provider: codex-work\n    \
+        let document = "schema_version: 1\nsignals:\n  - id: same\n    version: 1\n    provider: codex-b\n    \
              basis: plan_allowance\n    markers: ['usage limit']\n  - id: same\n    version: 2\n    \
-             provider: codex-personal\n    basis: plan_allowance\n    markers: ['usage limit']\n";
+             provider: codex-a\n    basis: plan_allowance\n    markers: ['usage limit']\n";
         assert!(matches!(
             parse(document),
             Err(QuotaSignalsError::Invalid {
@@ -560,7 +618,7 @@ mod tests {
         for bad in ["", "  untrimmed", "has\u{7}control"] {
             let document = format!(
                 "schema_version: 1\nsignals:\n  - id: \"{bad}\"\n    version: 1\n    \
-                 provider: codex-work\n    basis: plan_allowance\n    markers: ['usage limit']\n"
+                 provider: codex-b\n    basis: plan_allowance\n    markers: ['usage limit']\n"
             );
             assert!(
                 matches!(
@@ -587,10 +645,10 @@ mod tests {
         for changed in [
             signal_yaml("codex-usage-limit", 1, "hit your usage limit"),
             "schema_version: 1\nsignals:\n  - id: codex-usage-limit\n    version: 1\n    \
-             provider: codex-personal\n    basis: plan_allowance\n    markers: ['usage limit']\n"
+             provider: codex-a\n    basis: plan_allowance\n    markers: ['usage limit']\n"
                 .to_owned(),
             "schema_version: 1\nsignals:\n  - id: codex-usage-limit\n    version: 1\n    \
-             provider: codex-work\n    basis: plan_allowance\n    markers: ['usage limit']\n    \
+             provider: codex-b\n    basis: plan_allowance\n    markers: ['usage limit']\n    \
              reset_prefix: 'try again at '\n"
                 .to_owned(),
         ] {
@@ -616,9 +674,9 @@ mod tests {
     #[test]
     fn reordering_markers_changes_the_definition_hash() {
         let ordered = "schema_version: 1\nsignals:\n  - id: codex-usage-limit\n    version: 1\n    \
-             provider: codex-work\n    basis: plan_allowance\n    markers: ['a', 'b']\n";
+             provider: codex-b\n    basis: plan_allowance\n    markers: ['a', 'b']\n";
         let reversed = "schema_version: 1\nsignals:\n  - id: codex-usage-limit\n    version: 1\n    \
-             provider: codex-work\n    basis: plan_allowance\n    markers: ['b', 'a']\n";
+             provider: codex-b\n    basis: plan_allowance\n    markers: ['b', 'a']\n";
         assert_ne!(
             parse(ordered).expect("valid").signals[0]
                 .definition_hash()
@@ -634,8 +692,8 @@ mod tests {
     #[test]
     fn one_provider_may_hold_several_fingerprints_under_distinct_ids() {
         let document = "schema_version: 1\nsignals:\n  - id: claude-spend-limit\n    version: 1\n    \
-             provider: claude-work\n    basis: plan_allowance\n    markers: ['individual spend limit']\n  \
-             - id: claude-rate-limit\n    version: 1\n    provider: claude-work\n    \
+             provider: claude-b\n    basis: plan_allowance\n    markers: ['individual spend limit']\n  \
+             - id: claude-rate-limit\n    version: 1\n    provider: claude-b\n    \
              basis: plan_allowance\n    markers: ['rate limit']\n";
         let parsed = parse(document).expect("distinct ids on one provider are valid");
         assert_eq!(parsed.signals.len(), 2);

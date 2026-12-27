@@ -16,6 +16,11 @@
 //!   and launch. Nothing here fabricates a binding, because a fabricated one is
 //!   exactly what the API is supposed to refuse.
 
+pub(crate) mod historical_runtime;
+pub(crate) mod legacy_epic;
+#[path = "../../../kontor-jira/tests/support/catalog.rs"]
+pub(super) mod tracker_fixtures;
+
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
@@ -36,6 +41,8 @@ use kontor_core::repository::{
 use kontor_core::repository::{TeamDefinitionRepository, TopologyRepository};
 use kontor_core::spec::{TeamRunSnapshot, TopologySnapshot};
 use kontor_core::state::{NativeRuntimeIdentity, ObservedContainerKind, TaskState};
+use kontor_daemon::succession::SuccessionSummarizerTransport;
+use kontor_daemon::succession_summarizer::CONFIG_FILE as SUCCESSION_SUMMARIZER_FILE;
 use kontor_daemon::usage::{ExactProviderUsageReporter, UsagePoller};
 use kontor_daemon::{DATABASE_FILE, DEFAULT_CAPACITY, Daemon, DaemonConfig};
 use kontor_profiles::pack::{PackAvailability, resolve_profile};
@@ -170,6 +177,8 @@ fn install_migrated_database(directory: &Path) {
 
 /// One started Realm, its router and the runtime behind it.
 pub(crate) struct World {
+    /// Explicit pre-domain graph construction for historical migration tests.
+    pub(crate) historical_epics: bool,
     /// Kept for its `Drop`: the state root outlives every request in a test.
     pub(crate) directory: TempDir,
     pub(crate) daemon: Daemon,
@@ -216,11 +225,27 @@ struct WorldComposition {
     jira_connectors: Option<kontor_jira::JiraConnectors>,
     quota_signals: Option<String>,
     memory_cognee: Option<kontor_memory_cognee::Client>,
+    /// An exactly composed governed summarizer transport for succession.
+    succession_summarizer: Option<Arc<dyn SuccessionSummarizerTransport>>,
+    /// The summary the configured runtime returns from the startup-composed
+    /// transport. Writing this also installs the selection document, so the
+    /// daemon reaches the transport through ordinary startup.
+    runtime_summarizer: Option<String>,
     /// Start from an empty state root and let the daemon create the Realm.
     created_realm: bool,
+    /// A test-owned `attention.yml` written before the daemon starts.
+    attention: Option<String>,
+    native_consultations: bool,
+    selected_config: bool,
+    native_route_policy: Option<String>,
+    native_role_catalog: Option<kontor_core::spec::RoleCatalogRevision>,
 }
 
 impl World {
+    pub(crate) fn with_historical_epics(mut self) -> Self {
+        self.historical_epics = true;
+        self
+    }
     /// Trusted synthetic startup composition through the ordinary client seam.
     pub(crate) async fn open_with_memory_cognee(client: kontor_memory_cognee::Client) -> Self {
         Self::compose_with_connector(
@@ -278,12 +303,43 @@ impl World {
         Self::compose_with(every_capability(), true, false, false, DEFAULT_CAPACITY).await
     }
 
-    /// Start an empty Realm with the shipped runtime-refusal quota signals.
-    pub(crate) async fn open_empty_with_quota_signals() -> Self {
-        Self::open_empty_with_quota_signal_document(include_str!(
-            "../../../../config/examples/quota-signals.yml"
-        ))
+    pub(crate) async fn open_empty_with_selected_config() -> Self {
+        Self::compose_with_connector(
+            every_capability(),
+            true,
+            false,
+            false,
+            DEFAULT_CAPACITY,
+            WorldComposition {
+                selected_config: true,
+                ..WorldComposition::default()
+            },
+        )
         .await
+    }
+
+    /// Start an empty Realm with the test-owned runtime-refusal quota signals.
+    ///
+    /// The test packs and signal document use the same synthetic account ids;
+    /// markers, reset prefixes and zones remain the exact fixture bytes.
+    pub(crate) async fn open_empty_with_quota_signals() -> Self {
+        let document = Self::catalogued_quota_signal_document();
+        Self::open_empty_with_quota_signal_document(&document).await
+    }
+
+    fn catalogued_quota_signal_document() -> String {
+        let document =
+            include_str!("../../../../tests/fixtures/config/quota-signals.yml").to_owned();
+        for alias in ["codex-b", "codex-a"] {
+            assert_eq!(
+                document
+                    .matches(&format!("    provider: {alias}\n"))
+                    .count(),
+                1,
+                "the fixture declares {alias} once"
+            );
+        }
+        document
     }
 
     /// Start an empty Realm with an exact test-owned signal document.
@@ -327,6 +383,59 @@ impl World {
         .await
     }
 
+    /// Start an empty Realm with a native Jira boundary and a test-owned
+    /// `attention.yml` installed before the daemon reads it.
+    pub(crate) async fn open_empty_with_jira_and_attention(
+        connectors: kontor_jira::JiraConnectors,
+        attention: &str,
+    ) -> Self {
+        Self::compose_with_connector(
+            every_capability(),
+            true,
+            false,
+            false,
+            DEFAULT_CAPACITY,
+            WorldComposition {
+                jira_connectors: Some(connectors),
+                attention: Some(attention.to_owned()),
+                ..WorldComposition::default()
+            },
+        )
+        .await
+    }
+
+    /// Start an empty Realm with a test-owned `attention.yml`.
+    pub(crate) async fn open_empty_with_attention(attention: &str) -> Self {
+        Self::compose_with_connector(
+            every_capability(),
+            true,
+            false,
+            false,
+            DEFAULT_CAPACITY,
+            WorldComposition {
+                attention: Some(attention.to_owned()),
+                ..WorldComposition::default()
+            },
+        )
+        .await
+    }
+
+    /// Start the seeded Realm with a test-owned `attention.yml`.
+    pub(crate) async fn open_with_attention(attention: &str) -> Self {
+        Self::compose_with_connector(
+            every_capability(),
+            true,
+            true,
+            false,
+            DEFAULT_CAPACITY,
+            WorldComposition {
+                attention: Some(attention.to_owned()),
+                ..WorldComposition::default()
+            },
+        )
+        .await
+    }
+
     /// Start an empty Realm whose exact-provider calls use a non-secret scripted
     /// reporter. The legacy/background poller remains composed from the empty
     /// temporary state root.
@@ -347,6 +456,60 @@ impl World {
         .await
     }
 
+    /// Start an empty Realm whose succession handoffs dispatch through an
+    /// exactly configured governed summarizer transport.
+    ///
+    /// The shipped refusal signals are installed for the same reason the
+    /// quota-signal world installs them: a quota succession needs the runtime
+    /// refusal classified into a blocking row before any walk can run. The
+    /// declared-chain headroom walk still decides whether a dispatch is
+    /// admitted; this only composes the transport that executes an admitted
+    /// route, which is the exact production path minus the still-unavailable
+    /// runtime-backed implementation.
+    pub(crate) async fn open_empty_with_succession_summarizer(
+        summarizer: Arc<dyn SuccessionSummarizerTransport>,
+    ) -> Self {
+        Self::compose_with_connector(
+            // The production handoff reads one bounded page of 256 events, and
+            // a runtime that declares less would refuse the read rather than
+            // shorten it. The fake declares a page that admits the read.
+            capabilities_with_history_page(512),
+            true,
+            false,
+            false,
+            DEFAULT_CAPACITY,
+            WorldComposition {
+                quota_signals: Some(Self::catalogued_quota_signal_document()),
+                succession_summarizer: Some(summarizer),
+                ..WorldComposition::default()
+            },
+        )
+        .await
+    }
+
+    /// Start an empty Realm whose ordinary startup composes the governed
+    /// summarizer from its configured runtime.
+    ///
+    /// The selection document and the runtime's staged answer are installed
+    /// before `Daemon::start`, so nothing here injects a transport: the daemon
+    /// reads the state root and composes the runtime-backed transport exactly as
+    /// the executable does.
+    pub(crate) async fn open_empty_with_runtime_summarizer(summary: &str) -> Self {
+        Self::compose_with_connector(
+            capabilities_with_history_page(512),
+            true,
+            false,
+            false,
+            DEFAULT_CAPACITY,
+            WorldComposition {
+                quota_signals: Some(Self::catalogued_quota_signal_document()),
+                runtime_summarizer: Some(summary.to_owned()),
+                ..WorldComposition::default()
+            },
+        )
+        .await
+    }
+
     /// Start an empty Realm whose runtime holds a **plane-level container**.
     ///
     /// This is the shipped Paseo shape and the one no in-process fake had: every
@@ -356,6 +519,85 @@ impl World {
     /// if the composition root actually prepares the plane.
     pub(crate) async fn open_empty_with_a_plane() -> Self {
         Self::compose_with(every_capability(), true, false, true, DEFAULT_CAPACITY).await
+    }
+
+    /// Explicit selected-folder source/layout for new consultation effects.
+    pub(crate) async fn open_native_consultations() -> Self {
+        Self::compose_with_connector(
+            every_capability(),
+            true,
+            false,
+            true,
+            DEFAULT_CAPACITY,
+            WorldComposition {
+                native_consultations: true,
+                ..WorldComposition::default()
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn open_native_consultations_with_routes(policy: &str) -> Self {
+        Self::open_native_consultations_with_catalog(policy, None).await
+    }
+
+    pub(crate) async fn open_native_consultations_with_catalog(
+        policy: &str,
+        catalog: Option<&kontor_core::spec::RoleCatalogRevision>,
+    ) -> Self {
+        Self::compose_with_connector(
+            every_capability(),
+            true,
+            false,
+            true,
+            DEFAULT_CAPACITY,
+            WorldComposition {
+                native_consultations: true,
+                native_route_policy: Some(policy.to_owned()),
+                native_role_catalog: catalog.cloned(),
+                ..WorldComposition::default()
+            },
+        )
+        .await
+    }
+
+    /// Restart only this disposable test Realm, retaining the supported runtime transport.
+    pub(crate) async fn restart_native_consultations(self) -> Self {
+        let Self {
+            historical_epics,
+            directory,
+            daemon,
+            router,
+            fake,
+            project,
+            task,
+            team_run,
+        } = self;
+        drop(router);
+        drop(daemon);
+        let registry = RuntimeRegistry::new()
+            .with(fake_family(), Arc::clone(&fake) as Arc<dyn RuntimeAdapter>);
+        let daemon = Daemon::start(
+            DaemonConfig::at(directory.path())
+                .with_config_dir(directory.path().join("selected config with spaces"))
+                .with_port(0)
+                .with_derived_read_deadline_seconds(1),
+            registry,
+        )
+        .expect("disposable selected Realm restarts");
+        let router = daemon.router();
+        let world = Self {
+            historical_epics,
+            directory,
+            daemon,
+            router,
+            fake,
+            project,
+            task,
+            team_run,
+        };
+        world.daemon.reconcile().await;
+        world
     }
 
     /// The same Realm, admitting work under ceilings the operator configured.
@@ -464,11 +706,26 @@ impl World {
             )
             .expect("the quota signals fixture is installed");
         }
+        if let Some(document) = composition.attention.as_deref() {
+            std::fs::write(directory.path().join("attention.yml"), document)
+                .expect("the attention fixture is installed");
+        }
         let fake = Arc::new(if planed {
             ScriptedFakeRuntime::requiring_a_plane(capabilities)
         } else {
             ScriptedFakeRuntime::new(capabilities)
         });
+        if let Some(summary) = composition.runtime_summarizer.as_deref() {
+            fake.answering_succession_summaries_with([summary]);
+            std::fs::write(
+                directory.path().join(SUCCESSION_SUMMARIZER_FILE),
+                format!(
+                    r#"{{"schema_version":1,"runtime_family":"{}"}}"#,
+                    fake_family()
+                ),
+            )
+            .expect("the succession summarizer selection is installed");
+        }
         let registry = if configured {
             RuntimeRegistry::new().with(fake_family(), Arc::clone(&fake) as Arc<dyn RuntimeAdapter>)
         } else {
@@ -482,18 +739,76 @@ impl World {
             // proves an unanswerable session is refused *by the deadline* has
             // to wait it out, and the property is identical at one second.
             .with_derived_read_deadline_seconds(1);
+        if composition.native_consultations {
+            config = config.with_config_dir(native_consultation_config(
+                directory.path(),
+                composition.native_route_policy.as_deref(),
+                composition.native_role_catalog.as_ref(),
+            ));
+        } else if composition.selected_config {
+            let folder = native_config_fixture::write_config_folder(directory.path());
+            let entry = folder.join("orchestration/orchestration.yml");
+            let mut selected: serde_json::Value =
+                serde_yaml_ng::from_str(&std::fs::read_to_string(&entry).unwrap()).unwrap();
+            selected["project"]["forge"]["base_branch"] = native_checkout_fixture::BASE.into();
+            std::fs::write(entry, serde_yaml_ng::to_string(&selected).unwrap()).unwrap();
+            let profiles = folder.join("packs/profiles.yml");
+            let mut selected: serde_json::Value =
+                serde_yaml_ng::from_str(&std::fs::read_to_string(&profiles).unwrap()).unwrap();
+            for team in selected["teams"].as_array_mut().unwrap() {
+                for slot in team["slots"].as_array_mut().unwrap() {
+                    slot["model_chain"] = serde_json::json!({
+                        "rungs": [{
+                            "provider": "codex-primary",
+                            "model": "gpt-example",
+                            "effort": "xhigh"
+                        }]
+                    });
+                }
+            }
+            std::fs::write(profiles, serde_yaml_ng::to_string(&selected).unwrap()).unwrap();
+            let project_root =
+                native_checkout_fixture::repository(&directory.path().join("journey-repository"));
+            std::fs::write(
+                folder.join("host.yml"),
+                serde_yaml_ng::to_string(&serde_json::json!({
+                    "schema_version": 1,
+                    "checkouts": {
+                        "root": native_checkout_fixture::source(&project_root),
+                        "modules": {}
+                    },
+                    "provider_accounts": {
+                        "codex-primary": {
+                            "provider": "codex",
+                            "native_alias": "synthetic-codex",
+                            "harness": "paseo",
+                            "credential": "env:SYNTHETIC_REFERENCE",
+                            "serves": {"sol-example": "gpt-example"}
+                        }
+                    },
+                    "routes": {"codex": ["codex-primary"]}
+                }))
+                .unwrap(),
+            )
+            .expect("the selected host binding is written");
+            config = config.with_config_dir(folder);
+        } else {
+            config =
+                config.with_connector_specs(tracker_fixtures::catalog().expect("test catalog"));
+        }
         if let Some(connectors) = composition.jira_connectors {
             config = config.with_jira_connectors(connectors);
         }
         if let Some(client) = composition.memory_cognee {
             config = config.with_memory_cognee(client);
         }
-        let daemon = match composition.usage_reporter {
-            Some(reporter) => {
-                let poller = UsagePoller::with_exact_reporter(directory.path(), reporter);
-                Daemon::start_with_usage_poller(config, registry, poller)
-            }
-            None => Daemon::start(config, registry),
+        let daemon = if let Some(summarizer) = composition.succession_summarizer {
+            Daemon::start_with_succession_summarizer(config, registry, summarizer)
+        } else if let Some(reporter) = composition.usage_reporter {
+            let poller = UsagePoller::with_exact_reporter(directory.path(), reporter);
+            Daemon::start_with_usage_poller(config, registry, poller)
+        } else {
+            Daemon::start(config, registry)
         }
         .expect("the realm starts");
         let router = daemon.router();
@@ -599,6 +914,7 @@ impl World {
                 store
                     .set_project_team_definition_default(
                         &kontor_core::repository::ProjectTeamDefinitionDefault {
+                            operational_domain_bundle_hash: None,
                             project_id: project,
                             expected: None,
                             definition: kontor_core::spec::TeamDefinitionSnapshot::from_revision(
@@ -607,6 +923,7 @@ impl World {
                             .expect("a snapshot"),
                             selected_at: at("2026-08-10T09:00:00Z"),
                         },
+                        None,
                     )
                     .expect("the world selects its own naming authority");
 
@@ -638,6 +955,7 @@ impl World {
         }
 
         Self {
+            historical_epics: false,
             directory,
             daemon,
             router,
@@ -1226,3 +1544,308 @@ impl Answer {
         frames
     }
 }
+
+/// Explicit fixture authority for project selection. Removing this temporary
+/// activation afterwards also exercises that a durable selection outlives it.
+/// No business aggregate is seeded by this authoring/publication helper.
+pub(crate) struct DomainSelectionFixture {
+    activation: std::path::PathBuf,
+    previous: Option<Vec<u8>>,
+}
+impl DomainSelectionFixture {
+    pub(crate) fn activate(world: &World, project: ProjectId) -> Self {
+        let activation = world
+            .directory
+            .path()
+            .join(kontor_fleet_activation::FLEET_ACTIVATION_FILE);
+        let previous = std::fs::read(&activation).ok();
+        let bundle = Self::candidate(world, project);
+        let source = kontor_daemon::fleet::FleetSource::at(world.directory.path());
+        let published = source.publish_bundle(&bundle).expect("fixture publication");
+        let standing = kontor_fleet_activation::read_activation(world.directory.path()).ok();
+        source
+            .activate_bundle(
+                &published.bundle_hash,
+                &kontor_daemon::fleet::ActivationFence {
+                    policy_hash: standing.as_ref().map(|r| r.policy_hash.clone()),
+                    source_bundle_hash: standing.and_then(|r| r.source_bundle_hash),
+                },
+            )
+            .expect("fixture explicit activation");
+        Self {
+            activation,
+            previous,
+        }
+    }
+    /// Explicit test installation: publish/activate exact bytes, then select and
+    /// publish the roster. It creates no business graph and retains old epic pins.
+    pub(crate) fn bind(world: &World, project: ProjectId) {
+        use kontor_core::repository::{ProjectTeamDefinitionDefault, StoredCoreTeamRevision};
+        let domain = kontor_profiles::bundled_operational_domain().unwrap();
+        world.daemon.state().with_store(|store| {
+            for topology in &domain.topology_specs {
+                if store
+                    .get_topology_spec(project, topology.spec_id, topology.version)
+                    .unwrap()
+                    .is_none()
+                {
+                    store
+                        .publish_topology_spec(
+                            project,
+                            topology,
+                            &kontor_core::spec::Shareability::default_for(
+                                kontor_core::spec::ShareabilityTier::ProjectKnowledge,
+                            )
+                            .unwrap(),
+                            kontor_api::now(),
+                        )
+                        .unwrap();
+                }
+            }
+            for definition in &domain.team_definitions {
+                if store
+                    .get_team_definition(project, definition.definition_id, definition.version)
+                    .unwrap()
+                    .is_none()
+                {
+                    store
+                        .publish_team_definition(project, definition, kontor_api::now())
+                        .unwrap();
+                }
+            }
+            if store
+                .get_project_team_definition_default(project)
+                .unwrap()
+                .is_none()
+            {
+                store
+                    .set_project_team_definition_default(
+                        &ProjectTeamDefinitionDefault {
+                            project_id: project,
+                            expected: None,
+                            definition: kontor_core::spec::TeamDefinitionSnapshot::from_revision(
+                                &domain.team_definitions[0],
+                            )
+                            .unwrap(),
+                            operational_domain_bundle_hash: None,
+                            selected_at: kontor_api::now(),
+                        },
+                        None,
+                    )
+                    .unwrap();
+            }
+        });
+        let bundle = Self::candidate(world, project);
+        let _activation = Self::activate(world, project);
+        let hash = kontor_fleet_activation::read_activation(world.directory.path())
+            .unwrap()
+            .source_bundle_hash
+            .unwrap();
+        let domain: kontor_profiles::OperationalDomainPack =
+            serde_yaml_ng::from_str(bundle.operational_domain.as_ref().unwrap()).unwrap();
+        world.daemon.state().with_store(|store| {
+            if store.get_current_core_team(project).unwrap().is_none() {
+                store
+                    .publish_core_team_revision(
+                        &StoredCoreTeamRevision {
+                            project_id: project,
+                            version: bundle.revision.version,
+                            catalog_hash: bundle.revision.catalog_hash.clone(),
+                            seats: serde_json::to_value(&bundle.revision.seats).unwrap(),
+                            published_at: kontor_api::now(),
+                        },
+                        &domain.role_catalogs[0],
+                    )
+                    .unwrap();
+            }
+            let held = store
+                .get_project_team_definition_default(project)
+                .unwrap()
+                .unwrap();
+            if held.operational_domain_bundle_hash.as_ref() != Some(&hash) {
+                store
+                    .set_project_team_definition_default(
+                        &ProjectTeamDefinitionDefault {
+                            project_id: project,
+                            expected: Some(held.definition.clone()),
+                            definition: held.definition,
+                            operational_domain_bundle_hash: Some(hash),
+                            selected_at: kontor_api::now(),
+                        },
+                        held.operational_domain_bundle_hash.as_ref(),
+                    )
+                    .unwrap();
+            }
+        });
+    }
+    pub(crate) fn candidate(
+        world: &World,
+        project: ProjectId,
+    ) -> kontor_daemon::orchestration::ResolvedBundle {
+        use kontor_core::id::ContentHash;
+        let mut domain = kontor_profiles::bundled_operational_domain().expect("fixture domain");
+        world.daemon.state().with_store(|store| {
+            if let Some(roster) = store.get_current_core_team(project).unwrap() {
+                let seats: Vec<kontor_teams::CoreTeamSeat> =
+                    serde_json::from_value(roster.seats).unwrap();
+                if let Some(seat) = seats.first() {
+                    domain.role_catalogs = vec![
+                        store
+                            .get_role_catalog(seat.role.catalog_id, seat.role.catalog_revision)
+                            .unwrap()
+                            .unwrap(),
+                    ];
+                }
+            }
+            domain.team_definitions = store
+                .list_team_definitions(project)
+                .expect("published definitions");
+            domain.topology_specs = store
+                .list_topology_specs(project)
+                .expect("published topologies");
+        });
+        let catalog = &domain.role_catalogs[0];
+        domain.delivery.role_bindings.retain(|binding| {
+            catalog
+                .role(&binding.role_code)
+                .is_some_and(|role| role.lifecycle == kontor_core::spec::CodeLifecycle::Current)
+        });
+        domain.role_prompts.retain(|prompt| {
+            catalog
+                .role(&prompt.role_code)
+                .is_some_and(|role| role.lifecycle == kontor_core::spec::CodeLifecycle::Current)
+        });
+        domain
+            .validate()
+            .expect("fixture domain agrees with its published revisions");
+        let catalog = &domain.role_catalogs[0];
+        let core_team = kontor_daemon::orchestration::propose_core_team(catalog, &domain)
+            .expect("explicit fixture roster");
+        let selected = world
+            .directory
+            .path()
+            .join("selected config with spaces/orchestration/orchestration.yml");
+        let orchestration = if selected.exists() {
+            std::fs::read_to_string(selected).unwrap()
+        } else {
+            kontor_daemon::orchestration::propose_orchestration().unwrap()
+        };
+        let fleet = include_str!("../../../../config/examples/orchestration/fleet.yml");
+        let mut bundle = kontor_daemon::orchestration::resolve_bundle(
+            &kontor_daemon::orchestration::BundleSources {
+                orchestration: &orchestration,
+                fleet,
+                core_team: &core_team,
+            },
+            catalog,
+            &domain,
+        )
+        .expect("fixture bundle resolves");
+        let yaml = serde_yaml_ng::to_string(&domain).unwrap();
+        let descriptor = kontor_fleet_activation::OperationalDomainPin {
+            source: "packs/test-domain.yml".to_owned(),
+            source_hash: ContentHash::of(yaml.as_bytes()),
+        };
+        bundle
+            .manifest
+            .sources
+            .insert(descriptor.source.clone(), descriptor.source_hash.clone());
+        bundle.manifest.operational_domain = Some(descriptor);
+        bundle.operational_domain = Some(yaml);
+        bundle
+    }
+}
+impl Drop for DomainSelectionFixture {
+    fn drop(&mut self) {
+        if let Some(previous) = &self.previous {
+            std::fs::write(&self.activation, previous)
+                .expect("restore prior disposable activation");
+        } else {
+            std::fs::remove_file(&self.activation).expect("remove temporary fixture activation");
+        }
+    }
+}
+
+/// Authored test inputs and a real source checkout, all under one disposable owner.
+fn native_consultation_config(
+    root: &Path,
+    route_policy: Option<&str>,
+    catalog: Option<&kontor_core::spec::RoleCatalogRevision>,
+) -> std::path::PathBuf {
+    let checkout = native_checkout_fixture::repository(&root.join("checkout"));
+    let folder = native_config_fixture::write_config_folder(root);
+    if let Some(catalog) = catalog {
+        let path = folder.join("packs/operational-domain.yml");
+        let mut domain: serde_json::Value =
+            serde_yaml_ng::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        domain["role_catalogs"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::to_value(catalog).unwrap());
+        std::fs::write(path, serde_yaml_ng::to_string(&domain).unwrap()).unwrap();
+    }
+    let entry = folder.join("orchestration/orchestration.yml");
+    let mut yaml: serde_yaml_ng::Value =
+        serde_yaml_ng::from_str(&std::fs::read_to_string(&entry).unwrap()).unwrap();
+    yaml["project"]["key"] = "ASMA".into();
+    yaml["project"]["tracker"]["project_key"] = "ASMA".into();
+    yaml["project"]["forge"]["base_branch"] = native_checkout_fixture::BASE.into();
+    yaml["project"]["worktree_layout"] = "managed/trees/<key-slug>/<module>".into();
+    std::fs::write(entry, serde_yaml_ng::to_string(&yaml).unwrap()).unwrap();
+    let tracker = folder.join("tracker/jira.yml");
+    let mut yaml: serde_yaml_ng::Value =
+        serde_yaml_ng::from_str(&std::fs::read_to_string(&tracker).unwrap()).unwrap();
+    yaml["project_key"] = "ASMA".into();
+    std::fs::write(tracker, serde_yaml_ng::to_string(&yaml).unwrap()).unwrap();
+    std::fs::write(folder.join("host.yml"),serde_yaml_ng::to_string(&serde_json::json!({"schema_version":1,"runtime":{"planes":{"schema_version":5,"runtimes":[]}},"checkouts":{"root":native_checkout_fixture::source(&checkout),"modules":{}}})).unwrap()).unwrap();
+    if let Some(policy) = route_policy {
+        // This same-provider fixture has no cross-provider qualification; the
+        // copied example record names a different synthetic fleet model.
+        std::fs::remove_file(folder.join("orchestration/route-qualifications.yml")).unwrap();
+        let policy: serde_json::Value = serde_yaml_ng::from_str(policy).unwrap();
+        let mut pairs = std::collections::BTreeSet::new();
+        let matrix: Vec<_> = policy["domains"]
+            .as_object()
+            .unwrap()
+            .values()
+            .filter_map(|domain| {
+                let provider = domain["provider"].as_str().unwrap();
+                pairs
+                    .insert(provider.to_owned())
+                    .then(|| serde_json::json!({"provider":provider,"harness":"paseo"}))
+            })
+            .collect();
+        let entry = folder.join("orchestration/orchestration.yml");
+        let mut source: serde_json::Value =
+            serde_yaml_ng::from_str(&std::fs::read_to_string(&entry).unwrap()).unwrap();
+        source["project"]["runtime"]["matrix"] = matrix.into();
+        std::fs::write(entry, serde_yaml_ng::to_string(&source).unwrap()).unwrap();
+        let path = folder.join("host.yml");
+        let mut host: serde_json::Value =
+            serde_yaml_ng::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let mut accounts = serde_json::Map::new();
+        let mut routes = serde_json::Map::new();
+        for (domain, definition) in policy["domains"].as_object().unwrap() {
+            routes.insert(domain.clone(), definition["accounts"].clone());
+            let serves: serde_json::Map<String, serde_json::Value> = policy["models"]
+                .as_object()
+                .unwrap()
+                .iter()
+                .filter(|(_, model)| model["domain"].as_str() == Some(domain.as_str()))
+                .map(|(symbolic, model)| (symbolic.clone(), model["id"].clone()))
+                .collect();
+            for slot in definition["accounts"].as_array().unwrap() {
+                let slot = slot.as_str().unwrap();
+                accounts.insert(slot.to_owned(), serde_json::json!({"provider":definition["provider"],"harness":"paseo","native_alias":format!("synthetic-{slot}"),"credential":"env:SYNTHETIC_REFERENCE","serves":serves}));
+            }
+        }
+        host["provider_accounts"] = accounts.into();
+        host["routes"] = routes.into();
+        std::fs::write(path, serde_yaml_ng::to_string(&host).unwrap()).unwrap();
+    }
+    folder
+}
+#[path = "../support/checkouts.rs"]
+mod native_checkout_fixture;
+#[path = "../support/config.rs"]
+pub(crate) mod native_config_fixture;

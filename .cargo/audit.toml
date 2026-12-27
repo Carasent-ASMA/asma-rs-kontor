@@ -1,0 +1,6 @@
+# cargo-audit configuration for the Kontor workspace, read from the repository
+# root. deny.toml separately keeps the documented RUSTSEC-2024-0429 glib
+# exception: cargo-deny fails on it (`unsound = "all"`), while cargo audit only
+# reports it as a warning, so it is deliberately not listed here.
+[advisories]
+ignore = []

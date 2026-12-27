@@ -18,13 +18,20 @@ use kontor_daemon::orchestration::{
 use kontor_fleet::Eligibility;
 use kontor_fleet_activation::rule;
 
+#[path = "local_resolve/direct_policy.rs"]
+mod direct_policy;
+#[path = "local_resolve/named_chain.rs"]
+mod named_chain;
+#[path = "local_resolve/prestart.rs"]
+mod prestart;
+
 const TEAM: &str = "team/01936f5a-0000-7000-8000-000000000102/implement";
 
 /// A v2 policy: both leadership slots of `roster`, and one delivery key.
 fn policy(roster: &str) -> String {
     format!(
         "schema_version: 2\n\
-         domains:\n  codex: {{ provider: codex, accounts: [codex-work] }}\n  claude: {{ provider: claude, accounts: [claude-personal] }}\n\
+         domains:\n  codex: {{ provider: codex, accounts: [codex-b] }}\n  claude: {{ provider: claude, accounts: [claude-a] }}\n\
          models:\n  sol: {{ domain: codex, id: gpt-5.6-sol, vendor: openai, efforts: [xhigh], vision: true, calibrated: true }}\n  opus: {{ domain: claude, id: claude-opus-5, vendor: anthropic, efforts: [xhigh], vision: true, calibrated: true }}\n\
          chains:\n  codex-first:\n    - [sol@xhigh]\n    - [opus@xhigh]\n\
          bindings:\n  leadership/{roster}/lsa: codex-first\n  leadership/{roster}/tpm: codex-first\n  {TEAM}: codex-first\n"
@@ -40,13 +47,27 @@ struct Realm {
 
 impl Realm {
     fn aligned() -> Self {
+        Self::aligned_with(policy)
+    }
+
+    /// Like [`Self::aligned`], under the fleet policy `policy` writes for a
+    /// roster hash; inside, `policy` is that builder.
+    fn aligned_with(policy: impl Fn(&str) -> String) -> Self {
+        Self::aligned_policy(policy, false)
+    }
+
+    fn aligned_policy(policy: impl Fn(&str) -> String, formal: bool) -> Self {
         let root = tempfile::tempdir().expect("state root");
         let catalog = kontor_profiles::bundled_operational_domain()
             .expect("the bundled domain")
             .role_catalogs
             .remove(0);
         let orchestration = propose_orchestration().expect("selector");
-        let core_team = propose_core_team(&catalog).expect("proposal");
+        let core_team = propose_core_team(
+            &catalog,
+            &kontor_profiles::bundled_operational_domain().unwrap(),
+        )
+        .expect("proposal");
         // The roster hash the policy's leadership keys name comes from the
         // proposal itself, resolved once with a policy binding no leadership.
         let roster = resolve_bundle(
@@ -56,24 +77,45 @@ impl Realm {
                 core_team: &core_team,
             },
             &catalog,
+            &kontor_profiles::bundled_operational_domain().unwrap(),
         )
         .expect("the proposal resolves")
         .roster
         .hash()
         .to_string();
         let fleet = policy(&roster);
-        let bundle = resolve_bundle(
+        let mut bundle = resolve_bundle(
             &BundleSources {
                 orchestration: &orchestration,
                 fleet: &fleet,
                 core_team: &core_team,
             },
             &catalog,
+            &kontor_profiles::bundled_operational_domain().unwrap(),
         )
         .expect("the bundle resolves");
         assert_eq!(bundle.roster.hash().as_str(), roster);
         let source = FleetSource::at(root.path());
-        let published = source.publish_bundle(&bundle).expect("published");
+        let published = if formal {
+            let presets = kontor_profiles::seeds::bundled_consultation_presets().unwrap();
+            let sources = std::collections::BTreeMap::from([(
+                "committee-presets.yml".to_owned(),
+                ContentHash::of(b"selected synthetic preset source"),
+            )]);
+            bundle.manifest.sources.extend(sources.clone());
+            let definition = kontor_fleet_activation::commit_formal_review(
+                &mut bundle.manifest,
+                &bundle.policy,
+                &presets,
+                &sources,
+            )
+            .unwrap()
+            .unwrap();
+            source.publish_bundle_with_formal_review(&bundle, Some(&definition))
+        } else {
+            source.publish_bundle(&bundle)
+        }
+        .expect("published");
         source
             .activate_bundle(&published.bundle_hash, &ActivationFence::default())
             .expect("activated");
@@ -160,26 +202,20 @@ fn an_aligned_bundle_resolves_every_seat_class_without_a_daemon() {
             "the CLI prints the one resolver's selection verbatim"
         );
         assert_eq!(envelope["body"]["provenance"]["binding_key"], key.as_str());
-        assert_eq!(
-            envelope["body"]["selected"]["rung"]["provider"],
-            "codex-work"
-        );
+        assert_eq!(envelope["body"]["selected"]["rung"]["provider"], "codex-b");
     }
 
     // The stated eligibility is what the choice is made under, and is echoed.
     let (exit, envelope) = resolve(
         realm.path(),
         &realm.leadership("lsa"),
-        &["--unavailable-accounts", r#"["codex-work"]"#],
+        &["--unavailable-accounts", r#"["codex-b"]"#],
     );
     assert_eq!(exit, 0, "{envelope}");
-    assert_eq!(
-        envelope["body"]["selected"]["rung"]["provider"],
-        "claude-personal"
-    );
+    assert_eq!(envelope["body"]["selected"]["rung"]["provider"], "claude-a");
     assert_eq!(
         envelope["body"]["eligibility"]["unavailable_accounts"],
-        serde_json::json!(["codex-work"])
+        serde_json::json!(["codex-b"])
     );
 
     // Nothing eligible is the defined block result: printed in full, refused.
@@ -333,7 +369,7 @@ fn the_local_read_keeps_its_tier_its_schema_and_takes_no_base_url() {
     let (exit, document) = resolve(
         realm.path(),
         &key,
-        &["--unavailable-accounts", r#"{"codex-work": true}"#],
+        &["--unavailable-accounts", r#"{"codex-b": true}"#],
     );
     assert_eq!(exit, 2, "{document}");
     assert_eq!(document["code"], "invalid_request");
@@ -396,9 +432,9 @@ fn a_joint_allocation_is_one_snapshot_through_the_shared_allocator() {
     assert_eq!(
         providers,
         [
-            serde_json::json!("codex-work"),
-            serde_json::json!("claude-personal"),
-            serde_json::json!("codex-work"),
+            serde_json::json!("codex-b"),
+            serde_json::json!("claude-a"),
+            serde_json::json!("codex-b"),
         ],
         "reviewers take distinct vendors; the judge is unconstrained"
     );
@@ -417,9 +453,9 @@ fn a_joint_allocation_is_one_snapshot_through_the_shared_allocator() {
         "diversity": "distinct_vendor_per_reviewer",
         "slots": [
             {"slot_id": "reviewer-a", "role": "reviewer", "binding_key": TEAM,
-             "unavailable_accounts": ["claude-personal"]},
+             "unavailable_accounts": ["claude-a"]},
             {"slot_id": "reviewer-b", "role": "reviewer", "binding_key": realm.leadership("lsa"),
-             "unavailable_accounts": ["claude-personal"]},
+             "unavailable_accounts": ["claude-a"]},
         ],
     });
     let (exit, envelope) = allocate(realm.path(), &request, &[]);
@@ -439,6 +475,197 @@ fn a_joint_allocation_is_one_snapshot_through_the_shared_allocator() {
     );
 }
 
+#[test]
+fn local_formal_allocation_proposes_the_activated_deep_occurrences() {
+    let template = kontor_fleet::INDEPENDENT_REVIEW_TEMPLATE_ID;
+    for (second_case, expected) in [
+        (
+            false,
+            [
+                ("openai", 1, 1, 1),
+                ("anthropic", 1, 1, 1),
+                ("deepseek", 3, 1, 2),
+            ],
+        ),
+        (
+            true,
+            [
+                ("openai", 1, 1, 1),
+                ("deepseek", 4, 1, 3),
+                ("zhipu", 1, 1, 1),
+            ],
+        ),
+    ] {
+        let build = |_: &str| {
+            let (reviewer_b, judge, unavailable) = if second_case {
+                (
+                    "[ [sol@xhigh], [opus@xhigh], [grok@xhigh], [deepseek] ]",
+                    "[[glm]]",
+                    "[claude, cursor]",
+                )
+            } else {
+                (
+                    "[[opus@xhigh]]",
+                    "[ [opus@xhigh], [grok@xhigh], [deepseek] ]",
+                    "[cursor]",
+                )
+            };
+            format!(
+                "schema_version: 2
+domains:
+  codex: {{provider: codex, accounts: [codex-b, codex-a]}}
+  claude: {{provider: claude, accounts: [claude-b]}}
+  cursor: {{provider: cursor, accounts: [cursor]}}
+  deepseek: {{provider: opencode, accounts: [opencode-b]}}
+  zhipu: {{provider: opencode, accounts: [opencode-a]}}
+models:
+  sol: {{domain: codex, id: gpt-5.6-sol, vendor: openai, efforts: [xhigh]}}
+  opus: {{domain: claude, id: claude-opus-5, vendor: anthropic, efforts: [xhigh]}}
+  grok: {{domain: cursor, id: grok-4.7, vendor: xai, efforts: [xhigh]}}
+  deepseek: {{domain: deepseek, id: deepseek/deepseek-flash, vendor: deepseek}}
+  glm: {{domain: zhipu, id: z-ai/glm-5.3-flash, vendor: zhipu}}
+unavailable: {{domains: {unavailable}}}
+chains:
+  review-a: [[sol@xhigh]]
+  review-b: {reviewer_b}
+  judge: {judge}
+bindings:
+  committee/{template}/reviewer-a: review-a
+  committee/{template}/reviewer-b: review-b
+  committee/{template}/judge: judge
+"
+            )
+        };
+        let realm = Realm::aligned_policy(build, true);
+        let legacy = Realm::aligned_policy(build, false);
+        let request = serde_json::json!({
+            "diversity":"distinct_vendor_per_reviewer",
+            "slots":[
+                {"slot_id":"reviewer-a","role":"reviewer","binding_key":format!("committee/{template}/reviewer-a")},
+                {"slot_id":"reviewer-b","role":"reviewer","binding_key":format!("committee/{template}/reviewer-b")},
+                {"slot_id":"judge","role":"judge","binding_key":format!("committee/{template}/judge")}
+            ],
+        });
+        let (exit, envelope) = allocate(realm.path(), &request, &[]);
+        assert_eq!(exit, 0, "{envelope}");
+        let body = &envelope["body"];
+        for (index, (vendor, step, sub_step, rank)) in expected.into_iter().enumerate() {
+            let slot = &body["slots"][index];
+            assert_eq!(slot["selected"]["vendor"], vendor);
+            assert_eq!(slot["selected"]["step"], step);
+            assert_eq!(slot["selected"]["sub_step"], sub_step);
+            assert_eq!(slot["formal_review_position"]["rank"], rank);
+            let occurrence = if second_case && index == 1 {
+                5
+            } else if !second_case && index == 2 {
+                3
+            } else {
+                1
+            };
+            assert_eq!(slot["formal_review_position"]["occurrence"], occurrence);
+            assert_eq!(slot["formal_review_position"]["declared_sub_step"], 1);
+            assert_eq!(
+                slot["formal_review_position"]["issuer"],
+                body["provenance"]["source_bundle_hash"]
+            );
+            assert_eq!(
+                slot["formal_review_position"]["binding_key"],
+                slot["binding_key"]
+            );
+        }
+        let (exit, legacy_body) = allocate(legacy.path(), &request, &[]);
+        assert_eq!(exit, 3, "{legacy_body}");
+        assert_eq!(legacy_body["status"], 409);
+        let deep = if second_case { 1 } else { 2 };
+        let mut reordered = request.clone();
+        reordered["slots"].as_array_mut().unwrap().swap(0, deep);
+        assert_eq!(allocate(realm.path(), &reordered, &[]).0, 3);
+        let mut swapped_keys = request.clone();
+        swapped_keys["slots"][deep]["binding_key"] = request["slots"][0]["binding_key"].clone();
+        swapped_keys["slots"][0]["binding_key"] = request["slots"][deep]["binding_key"].clone();
+        let (exit, refused) = allocate(realm.path(), &swapped_keys, &[]);
+        assert_eq!(exit, 3, "{refused}");
+        assert_eq!(refused["status"], 409);
+    }
+}
+
+#[test]
+fn local_formal_review_refuses_paid_and_holds_the_whole_free_tail() {
+    let template = kontor_fleet::INDEPENDENT_REVIEW_TEMPLATE_ID;
+    for (tail, refused_reason) in [
+        ("", None),
+        ("    - [fallback]\n", Some("exhaustion_unproven")),
+        ("    - [paid]\n", Some("paid_open_router")),
+    ] {
+        let realm = Realm::aligned_policy(
+            |_| {
+                format!(
+                    "schema_version: 2
+domains:
+  codex: {{provider: codex, accounts: [codex-b]}}
+  claude: {{provider: claude, accounts: [claude-b]}}
+  router: {{provider: opencode, accounts: [opencode-a]}}
+models:
+  sol: {{domain: codex, id: gpt-5.6-sol, vendor: openai, efforts: [xhigh]}}
+  opus: {{domain: claude, id: claude-opus-5, vendor: anthropic, efforts: [xhigh]}}
+  fallback: {{domain: router, id: OpenRouter/example/review:free, vendor: deepseek}}
+  paid: {{domain: router, id: OpEnRoUtEr/example/review, vendor: deepseek}}
+chains:
+  reviewer-a: [[sol@xhigh]]
+  reviewer-b: [[opus@xhigh]]
+  judge:
+    - [sol@xhigh]
+{tail}bindings:
+  committee/{template}/reviewer-a: reviewer-a
+  committee/{template}/reviewer-b: reviewer-b
+  committee/{template}/judge: judge
+"
+                )
+            },
+            true,
+        );
+        let mut request = serde_json::json!({
+            "diversity": "distinct_vendor_per_reviewer",
+            "slots": [
+                {"slot_id":"reviewer-a","role":"reviewer","binding_key":format!("committee/{template}/reviewer-a")},
+                {"slot_id":"reviewer-b","role":"reviewer","binding_key":format!("committee/{template}/reviewer-b")},
+                {"slot_id":"judge","role":"judge","binding_key":format!("committee/{template}/judge")},
+            ],
+        });
+        let (exit, document) = allocate(realm.path(), &request, &[]);
+        assert_eq!(exit, 0, "{document}");
+        for slot in document["body"]["slots"].as_array().unwrap() {
+            assert_eq!(slot["selected"]["step"], 1);
+        }
+        request["slots"][2]["unavailable_accounts"] = serde_json::json!(["codex-b"]);
+        let (exit, document) = allocate(realm.path(), &request, &[]);
+        assert_eq!(exit, 3, "{document}");
+        assert_eq!(document["status"], 409);
+        let judge = &document["body"]["allocation"]["slots"][2];
+        assert!(judge["selected"].is_null());
+        if let Some(reason) = refused_reason {
+            assert_eq!(judge["considered"][1]["excluded"], reason);
+        } else {
+            assert_eq!(judge["considered"].as_array().unwrap().len(), 1);
+        }
+        for slot in 0..3 {
+            let mut claimed = request.clone();
+            claimed["slots"][slot]["fallback_evidence"] = serde_json::json!({
+                "schema_version": 1, "unavailable": true, "coverage": "exhausted",
+            });
+            let (exit, refusal) = allocate(realm.path(), &claimed, &[]);
+            assert_eq!(exit, 2, "{refusal}");
+            assert_eq!(refusal["code"], "invalid_request");
+            assert!(
+                refusal["rule"]
+                    .as_str()
+                    .unwrap()
+                    .contains("fallback_evidence")
+            );
+            assert_eq!(refusal["dispatched"], false);
+        }
+    }
+}
 #[test]
 fn a_joint_request_names_one_mode_and_the_declared_shape() {
     let realm = Realm::aligned();
@@ -466,7 +693,7 @@ fn a_joint_request_names_one_mode_and_the_declared_shape() {
     let (exit, document) = allocate(
         realm.path(),
         &slots(serde_json::json!({})),
-        &["--unavailable-accounts", r#"["codex-work"]"#],
+        &["--unavailable-accounts", r#"["codex-b"]"#],
     );
     assert_refused(&(exit, document), 2, "invalid_request", rule::J02);
     // A repeated slot id is ambiguous.
@@ -601,12 +828,8 @@ fn a_planning_pair_is_one_placement_through_the_shared_reader() {
     assert_eq!(
         picked,
         [
-            ("seat-a".into(), "codex-work".into(), "openai".into()),
-            (
-                "seat-b".into(),
-                "claude-personal".into(),
-                "anthropic".into()
-            ),
+            ("seat-a".into(), "codex-b".into(), "openai".into()),
+            ("seat-b".into(), "claude-a".into(), "anthropic".into()),
         ]
     );
     assert_eq!(
@@ -663,8 +886,8 @@ fn a_planning_pair_on_one_actual_vendor_is_blocked_whole() {
         ]}),
         // The same, stated as the Claude account being unavailable now.
         serde_json::json!({"members": [
-            {"slot": "seat-a", "binding_key": TEAM, "unavailable_accounts": ["claude-personal"]},
-            {"slot": "seat-b", "binding_key": TEAM, "unavailable_accounts": ["claude-personal"]},
+            {"slot": "seat-a", "binding_key": TEAM, "unavailable_accounts": ["claude-a"]},
+            {"slot": "seat-b", "binding_key": TEAM, "unavailable_accounts": ["claude-a"]},
         ]}),
     ] {
         let (exit, envelope) = place(realm.path(), &request, &[]);
@@ -770,7 +993,7 @@ fn the_three_request_forms_are_mutually_exclusive() {
     assert_refused(&run(&[]), 2, "invalid_request", rule::J01);
     // Each member states its own eligibility; the top level belongs to a single binding.
     for extra in [
-        ["--unavailable-accounts", r#"["codex-work"]"#],
+        ["--unavailable-accounts", r#"["codex-b"]"#],
         ["--excluded-vendors", r#"["openai"]"#],
     ] {
         assert_refused(
@@ -880,4 +1103,161 @@ fn a_planning_pair_request_carries_no_caller_or_native_authority() {
         BTreeSet::from(["members", "placement_hash", "protocol", "selection"]),
         "placement evidence only"
     );
+}
+
+/// One `default`-mode xhigh observation for single-mode route health.
+fn observation(account: &str, model: &str, state: &str, at: &str) -> serde_json::Value {
+    serde_json::json!({
+        "account": account, "model": model, "effort": "xhigh", "mode": "default",
+        "state": state, "observed_at": at, "revision": format!("{account}@{at}"),
+    })
+}
+
+fn route_health(observations: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "as_of": "2026-10-25T09:00:00Z", "max_age_seconds": 60, "mode": "default",
+        "observations": observations,
+    })
+}
+
+fn excluded(envelope: &serde_json::Value, path: &str) -> Vec<serde_json::Value> {
+    envelope["body"]
+        .pointer(path)
+        .and_then(serde_json::Value::as_array)
+        .expect("considered routes")
+        .iter()
+        .map(|considered| considered["excluded"].clone())
+        .collect()
+}
+
+#[test]
+fn stated_route_health_is_the_only_availability_and_fails_closed() {
+    let realm = Realm::aligned();
+    let key = realm.leadership("lsa");
+    let with = |health: &serde_json::Value| {
+        resolve(realm.path(), &key, &["--route-health", &health.to_string()])
+    };
+
+    // No observation is not availability: the defined block, not a route.
+    let (exit, envelope) = with(&route_health(&serde_json::json!([])));
+    assert_eq!(exit, 3, "{envelope}");
+    assert_eq!(envelope["body"]["code"], "placement_blocked");
+    assert_eq!(
+        excluded(&envelope, "/selection/considered"),
+        ["route_unobserved", "route_unobserved"]
+    );
+
+    // An unknown first route is passed over; a fresh positive one is chosen,
+    // and the stated health is echoed so the receipt reproduces the choice.
+    let health = route_health(&serde_json::json!([
+        observation("codex-b", "gpt-5.6-sol", "unknown", "2026-10-25T08:59:59Z"),
+        observation(
+            "claude-a",
+            "claude-opus-5",
+            "available",
+            "2026-10-25T08:59:00Z"
+        ),
+    ]));
+    let (exit, envelope) = with(&health);
+    assert_eq!(exit, 0, "{envelope}");
+    assert_eq!(envelope["body"]["selected"]["rung"]["provider"], "claude-a");
+    assert_eq!(
+        excluded(&envelope, "/considered"),
+        [
+            serde_json::json!("route_health_unknown"),
+            serde_json::Value::Null
+        ]
+    );
+    assert_eq!(envelope["body"]["route_health"], health);
+    assert_eq!(
+        envelope["body"]["selected_validity"],
+        serde_json::json!({ "observed_at": "2026-10-25T08:59:00Z", "valid_until": "2026-10-25T09:00:00Z" })
+    );
+
+    // Stale, unavailable and later-dated observations admit nothing.
+    let (exit, envelope) = with(&route_health(&serde_json::json!([
+        observation(
+            "codex-b",
+            "gpt-5.6-sol",
+            "available",
+            "2026-10-25T08:58:59Z"
+        ),
+        observation(
+            "claude-a",
+            "claude-opus-5",
+            "available",
+            "2026-10-25T09:00:01Z"
+        ),
+    ])));
+    assert_eq!(exit, 3, "{envelope}");
+    assert_eq!(
+        excluded(&envelope, "/selection/considered"),
+        ["route_health_stale", "route_health_unknown"]
+    );
+    let (exit, envelope) = with(&route_health(&serde_json::json!([observation(
+        "codex-b",
+        "gpt-5.6-sol",
+        "unavailable",
+        "2026-10-25T08:59:59Z"
+    )])));
+    assert_eq!(exit, 3, "{envelope}");
+    assert_eq!(
+        excluded(&envelope, "/selection/considered"),
+        ["route_unavailable_now", "route_unobserved"]
+    );
+
+    // An observer is still refused; the tier is unchanged.
+    let (exit, document) = kontor(
+        realm.path(),
+        &[
+            "--tier",
+            "observer",
+            "fleet-policy-resolve",
+            "--binding-key",
+            &key,
+            "--route-health",
+            &health.to_string(),
+        ],
+    );
+    assert_eq!(exit, 3, "{document}");
+    assert_eq!(document["code"], "forbidden");
+
+    // Out-of-range age, and route health outside single mode, are refused.
+    for age in [0, 3601] {
+        let mut wide = health.clone();
+        wide["max_age_seconds"] = serde_json::json!(age);
+        assert_refused(&with(&wide), 2, "invalid_request", rule::H02);
+    }
+    let allocation = serde_json::json!({
+        "diversity": "distinct_vendor_per_reviewer",
+        "slots": [{"slot_id": "judge", "role": "judge", "binding_key": TEAM}],
+    })
+    .to_string();
+    let (exit, document) = kontor(
+        realm.path(),
+        &[
+            "--tier",
+            "admin",
+            "fleet-policy-resolve",
+            "--allocation",
+            &allocation,
+            "--route-health",
+            &health.to_string(),
+        ],
+    );
+    assert_eq!(exit, 2, "{document}");
+    assert_eq!(document["rule"], rule::H01);
+
+    // Undeclared fields and non-canonical times never reach the selector.
+    for (field, value) in [
+        ("policy", serde_json::json!({})),
+        ("as_of", serde_json::json!("2026-10-25T10:00:00+01:00")),
+    ] {
+        let mut smuggled = health.clone();
+        smuggled[field] = value;
+        let (exit, document) = with(&smuggled);
+        assert_eq!(exit, 2, "{document}");
+        assert_eq!(document["code"], "invalid_request", "{document}");
+        assert_eq!(document["dispatched"], false);
+    }
 }

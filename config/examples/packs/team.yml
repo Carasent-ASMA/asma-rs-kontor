@@ -1,0 +1,4 @@
+schema_version: 1
+profile_pack: "packs/profiles.yml"
+operational_domain: "packs/operational-domain.yml"
+committee_presets: "packs/committee-presets.yml"

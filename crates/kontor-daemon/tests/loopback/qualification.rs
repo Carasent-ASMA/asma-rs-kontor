@@ -6,24 +6,25 @@ use kontor_store::backup::{create_snapshot, export_realm};
 
 /// Create the old-pin control before any desk vocabulary is selected.
 async fn legacy_realm() -> Review {
-    let world = World::open_empty_with_a_plane().await;
+    let world = World::open_empty_with_a_plane()
+        .await
+        .with_historical_epics();
     assert_eq!(world.daemon.reconcile().await, BarrierState::Open);
     let root = world.directory.path().join("qualification-repository");
     let project = ensure_governed_project(&world, root.to_str().expect("path"));
     let category = first_category(&world).await;
     let name = "Qualification legacy";
-    let applied = Call::post(
-        format!("/v1/projects/{project}/epics:apply"),
+    let applied = apply_fixture_epic(
+        &world,
+        &project,
         &epic_body(
             current_project_revision(&world, &project).await,
             name,
             &category,
             serde_json::json!([{"title": "Legacy fixture", "module": "_tools/asma-rs-kontor"}]),
         ),
+        "qualification-legacy",
     )
-    .signed_as(&world, "admin")
-    .with_key("qualification-legacy")
-    .send(&world)
     .await;
     assert_eq!(applied.status, 200, "{}", applied.body);
     let epic = applied.json()["epic_id"].as_str().expect("epic").to_owned();
@@ -52,6 +53,8 @@ fn pin(realm: &Review) -> kontor_core::spec::TeamDefinitionSnapshot {
 }
 
 async fn select(realm: &Review, definition: &TeamDefinitionSpec, key: &str) {
+    let _domain_selection =
+        harness::DomainSelectionFixture::activate(&realm.world, realm.project_id);
     let preview = Call::post(
         format!(
             "/v1/projects/{}/team-definition-selection:preview",
@@ -225,6 +228,12 @@ async fn a_new_desk_under_a_parent_that_already_knows_an_older_desk_kind_refuses
 async fn four_structures_restore_replay_and_selection_rollback_keep_old_pins_and_natives() {
     // Start desk-less: an existing legacy epic is a positive old-pin control.
     let realm = legacy_realm().await;
+    activate_through_the_registry(
+        &realm.world,
+        &unbound_fixture_catalog(),
+        "qualification-explicit-catalog",
+    )
+    .await;
     let old_pin = pin(&realm);
     let original = realm.world.daemon.state().with_store(|store| {
         store
@@ -235,6 +244,24 @@ async fn four_structures_restore_replay_and_selection_rollback_keep_old_pins_and
     let original_bytes = original.canonicalize().expect("canonical");
     // Remove desks too for the rollback control; the bundled old revision is v1.
     let deskless = realm.world.daemon.state().with_store(|store| {
+        let historical = kontor_profiles::bundled_operational_domain()
+            .unwrap()
+            .team_definitions
+            .remove(0);
+        if store
+            .get_team_definition(
+                realm.project_id,
+                historical.definition_id,
+                historical.version,
+            )
+            .unwrap()
+            .is_none()
+        {
+            store
+                .publish_team_definition(realm.project_id, &historical, kontor_api::now())
+                .unwrap();
+        }
+
         store
             .get_team_definition(
                 realm.project_id,
@@ -294,7 +321,7 @@ async fn four_structures_restore_replay_and_selection_rollback_keep_old_pins_and
         let mut body = serde_json::json!({"expected_revision":
             current_project_revision(&realm.world, &realm.project).await,
             "seat_key": key, "role_code": "LSA", "seat_label": label,
-            "recovery_owner": owner, "decided_by": "Igor", "decided_on": "2026-10-08"});
+            "recovery_owner": owner, "decided_by": "Test Owner", "decided_on": "2026-10-08"});
         if owner == "daemon" {
             body["model_route"] = codex_route();
         } else {
@@ -413,6 +440,9 @@ async fn four_structures_restore_replay_and_selection_rollback_keep_old_pins_and
     .send(&realm.world)
     .await;
     assert_eq!(ad_hoc.status, 200, "{}", ad_hoc.body);
+    // Legacy leadership retains its original routing and pins. The publication
+    // journey below explicitly activates its own repository authority.
+    activate_publication_policy(&realm.world, &realm.project);
     let bodies = [
         open_body(&realm.epic_key, MODULE_REPOSITORY, 101, Some(routes())),
         open_body(&realm.epic_key, MODULE_REPOSITORY, 102, Some(routes())),
@@ -453,6 +483,7 @@ async fn four_structures_restore_replay_and_selection_rollback_keep_old_pins_and
         task_key,
     } = realm;
     let World {
+        historical_epics,
         directory,
         daemon,
         router,
@@ -463,16 +494,14 @@ async fn four_structures_restore_replay_and_selection_rollback_keep_old_pins_and
     } = world;
     drop(router);
     daemon.shutdown();
-    // Match recovery_security's stopped in-process fixture: drain committed WAL.
-    let database =
-        rusqlite::Connection::open(directory.path().join(DATABASE_FILE)).expect("database");
-    let (busy, _, _): (i64, i64, i64) = database
-        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-        })
-        .expect("checkpoint");
-    assert_eq!(busy, 0, "the disposable fixture has no writer");
-    drop(database);
+    // A clean stop must release the store connection, not just the state-root
+    // lock: a retained handle leaves committed frames in the WAL, and restore
+    // refuses that rather than discarding them.
+    let wal = directory.path().join(format!("{DATABASE_FILE}-wal"));
+    assert!(
+        !wal.exists() || std::fs::metadata(&wal).expect("wal metadata").len() == 0,
+        "the stopped fixture leaves no WAL frames behind"
+    );
     let restored = kontor_daemon::recovery::restore(directory.path(), &snapshot.snapshot, now)
         .expect("verified same-realm restore");
     assert!(restored.reconciliation_required);
@@ -499,6 +528,7 @@ async fn four_structures_restore_replay_and_selection_rollback_keep_old_pins_and
     let router = daemon.router();
     let realm = Review {
         world: World {
+            historical_epics,
             directory,
             daemon,
             router,

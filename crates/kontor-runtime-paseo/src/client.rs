@@ -18,8 +18,8 @@
 //! `ws://127.0.0.1:6767/ws`:
 //!
 //! 1. connect, then send exactly one `hello` carrying
-//!    [`PASEO_WS_PROTOCOL_VERSION`] and [`PASEO_APP_VERSION`] as separate
-//!    fields;
+//!    [`PASEO_WS_PROTOCOL_VERSION`] and the client capabilities, with no client
+//!    application version;
 //! 2. wait for the daemon's pushed `status/server_info` and gate on it — no
 //!    operational request is written before that push agrees with both pins;
 //! 3. wrap every request as `{"type":"session","message":{…}}`, and accept an
@@ -52,7 +52,11 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
-use std::sync::Arc;
+use std::path::Path;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -68,10 +72,9 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use crate::wire::{
-    MAX_FRAME_BYTES, MAX_OUTPUT_BYTES, MAX_STREAM_QUEUE, PASEO_APP_VERSION,
-    PASEO_CAP_SELECTIVE_AGENT_TIMELINE, PASEO_CAP_TIMELINE_REPLACEMENT_INVALIDATION,
-    PASEO_CLIENT_TYPE, PASEO_WS_PROTOCOL_VERSION, PaseoDirection, PaseoProjection, PaseoServerInfo,
-    PaseoTimelineCursor,
+    MAX_FRAME_BYTES, MAX_OUTPUT_BYTES, MAX_STREAM_QUEUE, PASEO_CAP_SELECTIVE_AGENT_TIMELINE,
+    PASEO_CAP_TIMELINE_REPLACEMENT_INVALIDATION, PASEO_CLIENT_TYPE, PASEO_WS_PROTOCOL_VERSION,
+    PaseoDirection, PaseoProjection, PaseoServerInfo, PaseoTimelineCursor,
 };
 
 /// The JSON flag every lifecycle command carries.
@@ -188,72 +191,53 @@ pub(crate) fn consultation_permission_mode(provider: &str) -> RuntimeResult<Opti
     }
 }
 
-/// Resolve a consultation route under its immutable policy provenance.
-///
-/// OpenCode is not added to the ordinary provider table above. The sole
-/// exception is the exact ASMA-8001 progression fallback accepted by an
-/// operator in an Admin-authorized initial recovery profile, under either the
-/// historical `deepseek/deepseek-v4-flash` id or its 2026-09-12 renamed
-/// successor `deepseek/deepseek-flash`. Its `plan` mode is behavioral
-/// guidance, not OS-level containment; the qualified canary proved shell
-/// writes remain possible. Every other OpenCode provider alias, model,
-/// effort, template route and future recovery source remains refused.
-///
-/// Cursor carries the same class of risk acceptance (operator exception,
-/// 2026-09-23): its `plan` mode refuses direct file tools but, per the Grok 4.6
-/// canary, not shell writes. Only the exact `cursor`/`gpt-5.6-sol`/`xhigh`
-/// route under an operator-accepted recovery profile is admitted, never a
-/// template route; the composed consultation MCP remains the only write path
-/// Kontor hands the seat.
-///
-/// A route whose source is the live fleet configuration runs Cursor and
-/// OpenCode in `plan` for any model the owner-only `fleet.yml` lists, except
-/// `cursor`/`auto-smart`, whose vendor is unknown and never eligible for a
-/// reviewer slot. Claude and Codex modes are unchanged. The file accepts the
-/// same risk as the two accepted fallbacks above: `plan` is behavioral
-/// guidance, not an OS-level boundary.
+/// Resolve permission from the exact immutable policy, independently of route lineage.
+/// Profile-only historical evidence never supplies a permission grant.
 pub(crate) fn consultation_route_permission_mode(
     rung: &ModelRung,
     provenance: &ConsultationRouteProvenance,
 ) -> RuntimeResult<Option<&'static str>> {
-    if built_in_provider(&rung.provider.0) == "cursor" {
-        if provenance.is_fleet_configuration() && rung.model.0 != "auto-smart" {
-            return Ok(Some("plan"));
-        }
-        let exact_route = rung.provider.0 == "cursor"
-            && rung.model.0 == "gpt-5.6-sol"
-            && rung.effort.is_some_and(|effort| effort.as_str() == "xhigh");
-        if exact_route && provenance.is_operator_accepted_recovery() {
-            return Ok(Some("plan"));
-        }
-        return Err(RuntimeError::PermissionModeUnsupported {
-            provider: rung.provider.0.clone(),
-        });
-    }
-    if rung.provider.0 == "opencode" {
-        if provenance.is_fleet_configuration() {
-            return Ok(Some("plan"));
-        }
-        let exact_model = matches!(
-            rung.model.0.as_str(),
-            "deepseek/deepseek-v4-flash" | "deepseek/deepseek-flash"
-        );
-        let exact_effort = rung.effort.is_some_and(|effort| effort.as_str() == "max");
-        if exact_model && exact_effort && provenance.is_operator_accepted_initial_recovery_profile()
+    consultation_route_permission_for_provider(rung, provenance, &rung.provider.0)
+}
+
+pub(crate) fn consultation_route_permission_for_provider(
+    rung: &ModelRung,
+    provenance: &ConsultationRouteProvenance,
+    working_provider: &str,
+) -> RuntimeResult<Option<&'static str>> {
+    let provider = built_in_provider(working_provider);
+    if matches!(provider, "cursor" | "opencode")
+        || matches!(built_in_provider(&rung.provider.0), "cursor" | "opencode")
+    {
+        let authorized_source = provenance.is_fleet_configuration()
+            || (provenance.legacy_recovery && provenance.is_operator_accepted_recovery());
+        let pinned = provenance.permission_policy_hash.as_ref();
+        if authorized_source
+            && (!provenance.is_fleet_configuration() || pinned == Some(&provenance.evidence_hash))
+            && pinned.is_some_and(|hash| {
+                provenance
+                    .fleet_permissions
+                    .as_ref()
+                    .is_some_and(|permissions| permissions.permits(hash, rung))
+            })
         {
-            return Ok(Some("plan"));
+            return if matches!(provider, "cursor" | "opencode") {
+                Ok(Some("plan"))
+            } else {
+                consultation_permission_mode(working_provider)
+            };
         }
         return Err(RuntimeError::PermissionModeUnsupported {
             provider: rung.provider.0.clone(),
         });
     }
-    consultation_permission_mode(&rung.provider.0)
+    consultation_permission_mode(working_provider)
 }
 
 /// The built-in Paseo provider an id resolves to.
 ///
 /// A second account for the same provider is an ordinary `agents.providers`
-/// entry that `extends` a built-in one, so `codex-work` and `codex-personal` are
+/// entry that `extends` a built-in one, so `codex-b` and `codex-a` are
 /// two provider ids over one harness. The mode tables above are keyed by the
 /// built-in because the mode vocabulary belongs to the harness, not to the
 /// account; `--provider` still carries the full id, which is what selects the
@@ -268,26 +252,101 @@ pub(crate) fn consultation_route_permission_mode(
 /// A Paseo provider id matches `^[a-z][a-z0-9-]*$`, so a colon cannot appear in
 /// one: the `codex:team` spelling the fleet policy uses for an account is a
 /// label, never a provider id.
-pub(crate) fn built_in_provider(provider: &str) -> &str {
-    const BUILT_INS: [&str; 7] = [
-        "claude", "codex", "copilot", "cursor", "opencode", "pi", "omp",
-    ];
-    for built_in in BUILT_INS {
-        if provider == built_in {
-            return built_in;
-        }
-        if let Some(account) = provider.strip_prefix(built_in)
-            && account.starts_with('-')
-        {
-            return built_in;
-        }
-    }
-    provider
-}
+// One normalization vocabulary; account/route authority remains exact policy data.
+pub(crate) use kontor_fleet::provider_family as built_in_provider;
 
 // ---------------------------------------------------------------------------
 // CLI commands
 // ---------------------------------------------------------------------------
+
+/// Everything one read-only review session is created from.
+#[derive(Debug)]
+pub struct ReviewCreate<'a> {
+    /// The correlation id of this request.
+    pub request_id: String,
+    /// The workspace that shows the session.
+    pub workspace_id: &'a str,
+    /// The folder the session starts in and may read.
+    pub room: &'a str,
+    /// The Paseo provider id.
+    pub provider: &'a str,
+    /// The model id inside that provider.
+    pub model: &'a str,
+    /// The reasoning effort, when the model takes one.
+    pub effort: Option<&'a str>,
+    /// The visible title.
+    pub title: &'a str,
+    /// Plain labels. A review session carries no credential and no Kontor scope.
+    pub labels: &'a BTreeMap<String, String>,
+    /// The whole assignment.
+    pub prompt: &'a str,
+}
+
+/// Whether review sessions on this provider can be limited to reading files.
+///
+/// This asks [`review_containment`], so there is only one list of providers.
+#[must_use]
+pub fn review_containment_supported(provider: &str) -> bool {
+    review_containment(provider).is_ok()
+}
+
+/// The mode and provider options that leave a review session nothing but
+/// reading files in its own folder.
+///
+/// The session gets no command line, no writing tool, no network tool and no
+/// MCP server, so there is no login it could use. What the harness would ask a
+/// person about, such as a file outside the folder, is refused by the
+/// `toolPolicy` the caller sends with these options. A provider that is not
+/// listed has not been proved and is refused: Codex, for one, keeps a shell
+/// that can read the whole disk.
+fn review_containment(provider: &str) -> RuntimeResult<(&'static str, serde_json::Value)> {
+    match built_in_provider(provider) {
+        "claude" => Ok((
+            "default",
+            serde_json::json!({
+                "extraArgs": {
+                    "tools": "Read,Glob,Grep",
+                    // No personal instructions, plugins or helpers of the user.
+                    "safe-mode": null,
+                    "strict-mcp-config": null,
+                    // Personal hooks and a silent change of model stay out.
+                    "settings": "{\"disableAllHooks\":true,\"switchModelsOnFlag\":false}",
+                },
+                "disallowedTools": [
+                    "Bash", "Write", "Edit", "NotebookEdit", "WebFetch", "WebSearch",
+                    "Agent", "Task", "Skill", "AskUserQuestion", "mcp__paseo"
+                ],
+            }),
+        )),
+        // The last matching rule wins and keys are written in alphabetical
+        // order, so `*` is read first. Every other tool is named too, because
+        // the user's own settings may allow it by name. `edit` covers every
+        // tool that writes a file.
+        "opencode" => Ok((
+            "build",
+            serde_json::json!({ "permission": {
+                "*": "deny",
+                "bash": "deny",
+                "edit": "deny",
+                "external_directory": "deny",
+                "glob": "allow",
+                "grep": "allow",
+                "list": "allow",
+                "lsp": "deny",
+                "question": "deny",
+                "read": "allow",
+                "skill": "deny",
+                "task": "deny",
+                "todowrite": "deny",
+                "webfetch": "deny",
+                "websearch": "deny",
+            }}),
+        )),
+        _ => Err(RuntimeError::PermissionModeUnsupported {
+            provider: provider.to_owned(),
+        }),
+    }
+}
 
 /// Everything one delivery `create_agent_request` is built from.
 ///
@@ -306,6 +365,8 @@ pub struct DeliveryCreate<'a> {
     pub canonical_cwd: &'a str,
     /// The frozen route.
     pub model_rung: &'a ModelRung,
+    /// Private binding from Kontor's durable launch intent.
+    pub resolved_route: Option<&'a kontor_core::launch_route::ResolvedRoute>,
     /// The declared posture.
     pub autonomy: SeatAutonomy,
     /// The visible seat title.
@@ -326,6 +387,13 @@ pub struct DeliveryCreate<'a> {
     pub role_slot_id: &'a str,
     /// The first turn, carried on the create itself.
     pub prompt: &'a str,
+    /// Whether this daemon journals keyed creation with a durable lifecycle.
+    ///
+    /// When true the create is `agent.create.request` with the launch key and
+    /// a caller-supplied native id. When false it keeps the legacy
+    /// `create_agent_request` shape proven against daemons that do not
+    /// advertise the lifecycle.
+    pub idempotent: bool,
 }
 
 /// One built delivery create, with the labels a census must match.
@@ -339,6 +407,9 @@ pub struct DeliveryCreateRequest {
     pub intent_digest: String,
     /// The deterministic client message id the first turn carries.
     pub client_message_id: String,
+    /// The launch key this create is journaled under, when the daemon can
+    /// journal one.
+    pub idempotency_key: Option<String>,
 }
 
 /// One Paseo CLI invocation, as an argv array.
@@ -948,6 +1019,19 @@ impl PaseoRpc {
         )
     }
 
+    /// `plugin.rpc.invoke.request` for ZeroSub's `zerosub.state` read
+    /// (Paseo 0.11, ZeroSub 1.2): its Claude/Codex accounts and which
+    /// provider ids it routes. Read-only, so no other plugin method is exposed.
+    #[must_use]
+    pub fn zerosub_state(request_id: String) -> Self {
+        Self::read(
+            "plugin.rpc.invoke.request",
+            "plugin.rpc.invoke.response",
+            request_id,
+            serde_json::json!({ "pluginId": "zerosub", "method": "zerosub.state", "input": {} }),
+        )
+    }
+
     /// `project.list.request`.
     #[must_use]
     pub fn project_list(request_id: String) -> Self {
@@ -1044,6 +1128,26 @@ impl PaseoRpc {
         )
     }
 
+    /// `fetch_workspaces_request` for the host-wide directory census.
+    ///
+    /// No project filter: the headless census must see every workspace,
+    /// including the ones outside every governed project. The daemon returns
+    /// project metadata on each workspace, and the first page also carries
+    /// projects whose workspace list is empty.
+    #[must_use]
+    pub fn workspace_census_page(request_id: String, limit: u32, cursor: Option<&str>) -> Self {
+        let mut page = serde_json::json!({ "limit": limit });
+        if let Some(cursor) = cursor {
+            page["cursor"] = serde_json::json!(cursor);
+        }
+        Self::read(
+            "fetch_workspaces_request",
+            "fetch_workspaces_response",
+            request_id,
+            serde_json::json!({ "page": page }),
+        )
+    }
+
     /// Read terminals in one exact workspace and directory; both selectors are required.
     #[must_use]
     pub fn workspace_terminals(request_id: String, workspace_id: &str, cwd: &str) -> Self {
@@ -1101,7 +1205,9 @@ impl PaseoRpc {
     pub fn delivery_agent_create(
         parts: DeliveryCreate<'_>,
     ) -> RuntimeResult<DeliveryCreateRequest> {
-        let provider = parts.model_rung.provider.0.as_str();
+        crate::launch_route::validate(parts.model_rung, parts.resolved_route)?;
+        let native = crate::launch_route::native_rung(parts.model_rung, parts.resolved_route);
+        let provider = crate::launch_route::family(parts.model_rung, parts.resolved_route);
         let posture = crate::posture::render_posture(provider, parts.autonomy, parts.allowances)?;
 
         // Derived from the launch, never generated: a retry must ask about the
@@ -1116,9 +1222,9 @@ impl PaseoRpc {
         // session config carries what belongs to the session — route, title,
         // mode, provider options, MCP surface.
         let mut config = serde_json::json!({
-            "provider": parts.model_rung.provider.0,
+            "provider": native.provider.0,
             "cwd": parts.canonical_cwd,
-            "model": parts.model_rung.model.0,
+            "model": native.model.0,
             "title": parts.title,
         });
         if let Some(mode) = posture.mode {
@@ -1146,12 +1252,17 @@ impl PaseoRpc {
             "clientMessageId": client_message_id,
         });
 
+        let digest_input = parts.resolved_route.map(|route| {
+            serde_json::json!({
+                "launch": message, "resolved_route": route,
+            })
+        });
         let digest = crate::posture::LaunchIntent {
             binding_id: parts.binding_id,
             agent_run_id: parts.agent_run_id,
             workspace_id: parts.workspace_id,
             role_slot_id: parts.role_slot_id,
-            config: &message,
+            config: digest_input.as_ref().unwrap_or(&message),
             prompt: parts.prompt,
             client_message_id: &client_message_id,
         }
@@ -1162,17 +1273,109 @@ impl PaseoRpc {
         labels.insert(crate::wire::label::LAUNCH_INTENT.to_owned(), digest.clone());
         message["labels"] = serde_json::json!(labels);
 
+        // Keyed creation is added *after* the digest on purpose. The key and the
+        // caller-supplied id are the same launch identity every attempt uses,
+        // so they must not make the intent label differ between an attempt on a
+        // lifecycle daemon and one on a legacy daemon; a census that matched
+        // less would stop recognising this launch's own prior effect.
+        let idempotency_key = parts.idempotent.then(|| parts.binding_id.to_owned());
+        if let Some(key) = &idempotency_key {
+            message["idempotencyKey"] = serde_json::json!(key);
+            // The contract for a keyed creation accepts the caller's native id.
+            // Using the launch's own binding id means a retry can address the
+            // very agent the first attempt may have made, without a census.
+            message["agentId"] = serde_json::json!(parts.binding_id);
+        }
+        let (request_type, response_type) = if idempotency_key.is_some() {
+            ("agent.create.request", "agent.create.response")
+        } else {
+            ("create_agent_request", "status")
+        };
+
         Ok(DeliveryCreateRequest {
             rpc: Self::mutate(
-                "create_agent_request",
-                "status",
+                request_type,
+                response_type,
                 parts.request_id.to_owned(),
                 message,
             ),
             labels,
             intent_digest: digest,
             client_message_id,
+            idempotency_key,
         })
+    }
+
+    /// `workspace.create.request` for the room of one review.
+    ///
+    /// Paseo starts every session in its workspace's folder and ignores another
+    /// folder in the create request, so a room needs a workspace of its own.
+    #[must_use]
+    pub fn review_room_create(
+        request_id: String,
+        project_id: &str,
+        folder: &str,
+        title: &str,
+    ) -> Self {
+        Self::mutate(
+            "workspace.create.request",
+            "workspace.create.response",
+            request_id,
+            serde_json::json!({
+                "title": title,
+                "source": { "kind": "directory", "path": folder, "projectId": project_id },
+            }),
+        )
+    }
+
+    /// `create_agent_request` for one read-only review session.
+    ///
+    /// # Errors
+    /// Refuses a provider whose containment has not been proved.
+    pub fn review_agent_create(parts: ReviewCreate<'_>) -> RuntimeResult<Self> {
+        let (mode, options) = review_containment(parts.provider)?;
+        let mut config = serde_json::json!({
+            "provider": parts.provider,
+            "cwd": parts.room,
+            "model": parts.model,
+            "title": parts.title,
+            "modeId": mode,
+            "providerOptions": options,
+            "toolPolicy": { "preapproved": [], "unmatched": "deny" },
+        });
+        if let Some(effort) = parts.effort {
+            config["thinkingOptionId"] = serde_json::json!(effort);
+        }
+        Ok(Self::mutate(
+            "create_agent_request",
+            "status",
+            parts.request_id,
+            serde_json::json!({
+                "config": config,
+                "workspaceId": parts.workspace_id,
+                "initialPrompt": parts.prompt,
+                "labels": parts.labels,
+            }),
+        ))
+    }
+
+    /// `creation.subscribe.request` — the durable snapshot for one launch key.
+    ///
+    /// Available only on a daemon that advertises the creation lifecycle. The
+    /// request is a read: it returns what the journal recorded, and never
+    /// starts or repeats a creation.
+    #[must_use]
+    pub fn creation_subscribe(request_id: String, idempotency_key: &str) -> Self {
+        Self::read(
+            "creation.subscribe.request",
+            "creation.subscribe.response",
+            request_id,
+            serde_json::json!({
+                "kind": "agent",
+                "idempotencyKey": idempotency_key,
+                "subscribe": false,
+            }),
+        )
     }
 
     /// `fetch_agents_request`, narrowed by exact labels and one bounded page.
@@ -1229,7 +1432,41 @@ impl PaseoRpc {
         prompt: &str,
         credential: &str,
     ) -> RuntimeResult<Self> {
-        let mode = consultation_route_permission_mode(model_rung, route_provenance)?;
+        Self::consultation_agent_create_bound(
+            request_id,
+            workspace_id,
+            canonical_cwd,
+            model_rung,
+            route_provenance,
+            title,
+            labels,
+            prompt,
+            credential,
+            None,
+        )
+    }
+
+    /// Create from a private frozen binding while checking permissions on the logical slot.
+    ///
+    /// # Errors
+    /// A mismatched binding or unsupported permission mode refuses before transport.
+    #[allow(clippy::too_many_arguments)]
+    pub fn consultation_agent_create_bound(
+        request_id: String,
+        workspace_id: &str,
+        canonical_cwd: &str,
+        model_rung: &ModelRung,
+        route_provenance: &ConsultationRouteProvenance,
+        title: &str,
+        labels: &BTreeMap<String, String>,
+        prompt: &str,
+        credential: &str,
+        resolved_route: Option<&kontor_core::launch_route::ResolvedRoute>,
+    ) -> RuntimeResult<Self> {
+        crate::launch_route::validate(model_rung, resolved_route)?;
+        let family = crate::launch_route::family(model_rung, resolved_route);
+        let mode =
+            consultation_route_permission_for_provider(model_rung, route_provenance, family)?;
         let prompt = format!(
             "{prompt}\nThis is a consultation, not an implementation planning session. Use file-reading tools to inspect evidence. Discover the injected Kontor tools with ToolSearch when necessary, read your consultation aggregate, and submit your own finding through its scoped MCP tool. The MCP process receives your credential automatically; do not read or print it. Do not request plan approval or delegate the review."
         );
@@ -1244,7 +1481,7 @@ impl PaseoRpc {
             credential,
             mode,
         )?;
-        let provider = built_in_provider(&model_rung.provider.0);
+        let provider = built_in_provider(family);
         if provider == "claude" {
             request.message["config"]["providerOptions"] = claude_contained_tools();
         } else if provider == "codex" {
@@ -1252,6 +1489,7 @@ impl PaseoRpc {
                 "sandbox_mode": "read-only", "approval_policy": "never"
             });
         }
+        crate::launch_route::bind_rpc(&mut request, resolved_route);
         Ok(request)
     }
 
@@ -1300,7 +1538,7 @@ impl PaseoRpc {
     /// operations, generated from the one member surface list.
     pub fn with_planning_pair_member_mcp(&mut self, seat: &crate::seat_mcp::SeatMcp) {
         self.message["config"]["mcpServers"] =
-            seat.server_config(kontor_core::planning_pair::MEMBER_SERVE_PROFILE);
+            seat.server_config(crate::seat_mcp::SeatKind::PlanningPairMember.serve_profile());
         self.message["config"]["toolPolicy"] = serde_json::json!({
             "preapproved": kontor_core::planning_pair::MEMBER_MCP_TOOLS
                 .iter()
@@ -1312,7 +1550,8 @@ impl PaseoRpc {
     /// Inject the credential-scoped consultation MCP and approve only its four
     /// registry operations through Paseo's exact tool-policy contract.
     pub fn with_consultation_mcp(&mut self, seat: &crate::seat_mcp::SeatMcp) {
-        self.message["config"]["mcpServers"] = seat.server_config("consultation");
+        self.message["config"]["mcpServers"] =
+            seat.server_config(crate::seat_mcp::SeatKind::Consultation.serve_profile());
         self.message["config"]["toolPolicy"] = serde_json::json!({"preapproved": [
             {"kind":"mcp", "server":"kontor", "tool":"kontor_advisor_run_get"},
             {"kind":"mcp", "server":"kontor", "tool":"kontor_advisor_run_settle"},
@@ -1325,7 +1564,8 @@ impl PaseoRpc {
     /// provider. This contains no credential: the MCP child inherits the seat's
     /// secret environment from the session frame, never shared configuration.
     pub fn with_leadership_mcp(&mut self, seat: &crate::seat_mcp::SeatMcp) {
-        self.message["config"]["mcpServers"] = seat.server_config("leadership");
+        self.message["config"]["mcpServers"] =
+            seat.server_config(crate::seat_mcp::SeatKind::Leadership.serve_profile());
         self.message["config"]["toolPolicy"] = serde_json::json!({"preapproved": [
             {"kind":"mcp", "server":"kontor", "tool":"kontor_completion_get"},
             {"kind":"mcp", "server":"kontor", "tool":"kontor_completion_remediate"},
@@ -1389,6 +1629,42 @@ impl PaseoRpc {
         if let Some(role_prompt) = role_prompt {
             request.message["config"]["systemPrompt"] = serde_json::json!(role_prompt);
         }
+        Ok(request)
+    }
+
+    /// Create from the exact private route retained by the hosted launch intent.
+    ///
+    /// # Errors
+    /// Unsupported or contradictory bindings and permission modes refuse.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hosted_seat_agent_create_bound(
+        request_id: String,
+        workspace_id: &str,
+        canonical_cwd: &str,
+        model_rung: &ModelRung,
+        title: &str,
+        labels: &BTreeMap<String, String>,
+        prompt: &str,
+        role_prompt: Option<&str>,
+        credential: &str,
+        autonomy: SeatAutonomy,
+        resolved_route: Option<&kontor_core::launch_route::ResolvedRoute>,
+    ) -> RuntimeResult<Self> {
+        crate::launch_route::validate(model_rung, resolved_route)?;
+        let family = crate::launch_route::family_rung(model_rung, resolved_route);
+        let mut request = Self::hosted_seat_agent_create(
+            request_id,
+            workspace_id,
+            canonical_cwd,
+            &family,
+            title,
+            labels,
+            prompt,
+            role_prompt,
+            credential,
+            autonomy,
+        )?;
+        crate::launch_route::bind_rpc(&mut request, resolved_route);
         Ok(request)
     }
 
@@ -1719,6 +1995,28 @@ pub trait PaseoTransport: Send + Sync + fmt::Debug {
     /// As [`PaseoTransport::run`].
     async fn request(&self, request: &PaseoRpc) -> RuntimeResult<PaseoFrame>;
 
+    /// True only if message admission itself rejects an archived destination.
+    /// A lookup before sending cannot provide this guarantee. The stock
+    /// protocol has no such condition and must not be opted in by version.
+    fn rejects_archived_messages(&self) -> bool {
+        false
+    }
+
+    /// Check the local stop file at dispatch, after any reconnect or wait.
+    /// Only a definite stop before transmission returns `Ok(None)`.
+    ///
+    /// # Errors
+    /// Indeterminate delivery stays a transport error, never a safe retry.
+    async fn request_unless_stopped(
+        &self,
+        _request: &PaseoRpc,
+        _stop: &Path,
+    ) -> RuntimeResult<Option<PaseoFrame>> {
+        Err(RuntimeError::Transport {
+            rule: "transport has no dispatch guard",
+        })
+    }
+
     /// Drain the frames the daemon pushed for `agent_id` since the subscription
     /// was activated.
     ///
@@ -1730,6 +2028,29 @@ pub trait PaseoTransport: Send + Sync + fmt::Debug {
     /// # Errors
     /// As [`PaseoTransport::run`].
     async fn drain_stream(&self, agent_id: &str) -> RuntimeResult<Vec<serde_json::Value>>;
+
+    /// Discard the current connection so the next read re-gates from a fresh
+    /// push.
+    ///
+    /// A read-only census calls this before every walk. A socket that survived
+    /// a laptop sleep can look open while every request times out, so a
+    /// transport that only reconnects on a finished reader would retry forever
+    /// on the same dead connection. The stable client id resumes the same
+    /// Paseo session; only the socket is replaced.
+    ///
+    /// The default is a no-op: recorded fixtures have no socket to discard.
+    async fn reset_connection(&self) -> RuntimeResult<()> {
+        Ok(())
+    }
+
+    /// A monotonically increasing identity for the current connection epoch.
+    ///
+    /// A reconnect replaces the socket but not the daemon's stable server id,
+    /// so the census uses this to refuse a walk whose pages span two sockets.
+    /// Recorded fixtures have one epoch and keep the default.
+    fn connection_epoch(&self) -> u64 {
+        0
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1890,6 +2211,7 @@ pub struct PaseoLiveTransport {
     client_id: String,
     timeout_seconds: u64,
     connection: Mutex<Option<LiveConnection>>,
+    connection_epoch: AtomicU64,
 }
 
 /// The default loopback endpoint Kontor 1.0 qualifies.
@@ -1942,14 +2264,14 @@ impl PaseoLiveTransport {
             client_id: client_id.to_owned(),
             timeout_seconds,
             connection: Mutex::new(None),
+            connection_epoch: AtomicU64::new(0),
         })
     }
 
     /// The hello this transport opens every connection with.
     ///
-    /// Protocol and app version are separate fields, because they are separate
-    /// pins: the daemon closes the socket on a protocol number it does not
-    /// implement, and the app version is what this adapter's own gate reads.
+    /// Announce the protocol and capabilities only. The supported server floor
+    /// is checked against server readback, independently of this hello.
     #[must_use]
     pub fn hello(client_id: &str) -> serde_json::Value {
         serde_json::json!({
@@ -1957,7 +2279,6 @@ impl PaseoLiveTransport {
             "clientId": client_id,
             "clientType": PASEO_CLIENT_TYPE,
             "protocolVersion": PASEO_WS_PROTOCOL_VERSION,
-            "appVersion": PASEO_APP_VERSION,
             "capabilities": {
                 PASEO_CAP_SELECTIVE_AGENT_TIMELINE: true,
                 PASEO_CAP_TIMELINE_REPLACEMENT_INVALIDATION: true,
@@ -2042,6 +2363,7 @@ impl PaseoLiveTransport {
                 rule: "channel failed before the runtime answered",
             });
         });
+        self.connection_epoch.fetch_add(1, Ordering::SeqCst);
         Ok(LiveConnection {
             writer,
             multiplex,
@@ -2112,10 +2434,92 @@ fn decode_session_frame(message: &Message) -> Option<serde_json::Value> {
     }
 }
 
+impl PaseoLiveTransport {
+    async fn request_checked(
+        &self,
+        request: &PaseoRpc,
+        stop: Option<&Path>,
+    ) -> RuntimeResult<Option<PaseoFrame>> {
+        let stopped = || stop.is_some_and(|file| file.try_exists().unwrap_or(true));
+        if stopped() {
+            return Ok(None);
+        }
+        // The gate first, always. `gated` establishes the connection if there
+        // is none and re-establishes it if the reader died, so no frame is ever
+        // written before a pushed identity has been read on *this* socket.
+        self.gated().await?;
+        let (answered, waiting) = oneshot::channel();
+        let deadline = Duration::from_secs(self.timeout_seconds);
+        {
+            let mut held = self.connection.lock().await;
+            let connection = held.as_mut().ok_or(RuntimeError::Transport {
+                rule: "the daemon protocol socket is not connected",
+            })?;
+            let message = Message::Text(request.envelope().to_string().into());
+            // The handshake and the writer lock may both have waited.
+            // Refuse before registering a waiter or queuing a frame.
+            if stopped() {
+                return Ok(None);
+            }
+            connection
+                .multiplex
+                .pending
+                .lock()
+                .expect("the transport lock is intact")
+                .insert(request.request_id.clone(), answered);
+            let sent = connection.writer.send(message).await;
+            if sent.is_err() {
+                connection
+                    .multiplex
+                    .pending
+                    .lock()
+                    .expect("the transport lock is intact")
+                    .remove(&request.request_id);
+                return Err(RuntimeError::Transport {
+                    rule: "channel failed before the runtime answered",
+                });
+            }
+        }
+        match tokio::time::timeout(deadline, waiting).await {
+            Ok(Ok(frame)) => frame.map(Some),
+            // The sender was dropped, which means the reader task ended: the
+            // socket died with this request in flight.
+            Ok(Err(_)) => Err(RuntimeError::Transport {
+                rule: "channel failed before the runtime answered",
+            }),
+            Err(_) => {
+                let held = self.connection.lock().await;
+                if let Some(connection) = held.as_ref() {
+                    connection
+                        .multiplex
+                        .pending
+                        .lock()
+                        .expect("the transport lock is intact")
+                        .remove(&request.request_id);
+                }
+                Err(RuntimeError::Transport {
+                    rule: "runtime did not answer within the request deadline",
+                })
+            }
+        }
+    }
+}
+
 #[async_trait]
 impl PaseoTransport for PaseoLiveTransport {
     async fn server_identity(&self) -> RuntimeResult<PaseoServerInfo> {
         self.gated().await
+    }
+
+    async fn reset_connection(&self) -> RuntimeResult<()> {
+        let mut held = self.connection.lock().await;
+        *held = None;
+        self.connection_epoch.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn connection_epoch(&self) -> u64 {
+        self.connection_epoch.load(Ordering::SeqCst)
     }
 
     async fn run(&self, command: &PaseoCommand) -> RuntimeResult<PaseoOutput> {
@@ -2164,61 +2568,19 @@ impl PaseoTransport for PaseoLiveTransport {
     }
 
     async fn request(&self, request: &PaseoRpc) -> RuntimeResult<PaseoFrame> {
-        // The gate first, always. `gated` establishes the connection if there
-        // is none and re-establishes it if the reader died, so no frame is ever
-        // written before a pushed identity has been read on *this* socket.
-        self.gated().await?;
-        let (answered, waiting) = oneshot::channel();
-        let deadline = Duration::from_secs(self.timeout_seconds);
-        {
-            let mut held = self.connection.lock().await;
-            let connection = held.as_mut().ok_or(RuntimeError::Transport {
-                rule: "the daemon protocol socket is not connected",
-            })?;
-            connection
-                .multiplex
-                .pending
-                .lock()
-                .expect("the transport lock is intact")
-                .insert(request.request_id.clone(), answered);
-            let sent = connection
-                .writer
-                .send(Message::Text(request.envelope().to_string().into()))
-                .await;
-            if sent.is_err() {
-                connection
-                    .multiplex
-                    .pending
-                    .lock()
-                    .expect("the transport lock is intact")
-                    .remove(&request.request_id);
-                return Err(RuntimeError::Transport {
-                    rule: "channel failed before the runtime answered",
-                });
-            }
-        }
-        match tokio::time::timeout(deadline, waiting).await {
-            Ok(Ok(frame)) => frame,
-            // The sender was dropped, which means the reader task ended: the
-            // socket died with this request in flight.
-            Ok(Err(_)) => Err(RuntimeError::Transport {
-                rule: "channel failed before the runtime answered",
-            }),
-            Err(_) => {
-                let held = self.connection.lock().await;
-                if let Some(connection) = held.as_ref() {
-                    connection
-                        .multiplex
-                        .pending
-                        .lock()
-                        .expect("the transport lock is intact")
-                        .remove(&request.request_id);
-                }
-                Err(RuntimeError::Transport {
-                    rule: "runtime did not answer within the request deadline",
-                })
-            }
-        }
+        self.request_checked(request, None)
+            .await?
+            .ok_or(RuntimeError::Transport {
+                rule: "request stopped before dispatch",
+            })
+    }
+
+    async fn request_unless_stopped(
+        &self,
+        request: &PaseoRpc,
+        stop: &Path,
+    ) -> RuntimeResult<Option<PaseoFrame>> {
+        self.request_checked(request, Some(stop)).await
     }
 
     async fn drain_stream(&self, agent_id: &str) -> RuntimeResult<Vec<serde_json::Value>> {
@@ -2275,14 +2637,85 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_review_session_can_only_read_and_an_unproved_provider_gets_none() {
+        let labels = BTreeMap::new();
+        let create = |provider: &'static str| {
+            PaseoRpc::review_agent_create(ReviewCreate {
+                request_id: "request-1".to_owned(),
+                workspace_id: "wks_1",
+                room: "/room",
+                provider,
+                model: "model",
+                effort: Some("max"),
+                title: "REV A",
+                labels: &labels,
+                prompt: "Review.",
+            })
+        };
+        for provider in ["claude", "opencode"] {
+            let frame = create(provider).unwrap();
+            let config = &frame.message["config"];
+            assert_eq!(config["cwd"], "/room");
+            assert_eq!(
+                config["toolPolicy"],
+                serde_json::json!({ "preapproved": [], "unmatched": "deny" })
+            );
+        }
+        let claude = create("claude").unwrap().message["config"]["providerOptions"].clone();
+        assert_eq!(claude["extraArgs"]["tools"], "Read,Glob,Grep");
+        for switch in ["strict-mcp-config", "safe-mode"] {
+            assert!(claude["extraArgs"].get(switch).is_some(), "{switch}");
+        }
+        assert_eq!(
+            claude["extraArgs"]["settings"],
+            r#"{"disableAllHooks":true,"switchModelsOnFlag":false}"#
+        );
+        let open =
+            create("opencode").unwrap().message["config"]["providerOptions"]["permission"].clone();
+        let allowed: Vec<_> = open
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(_, rule)| *rule == "allow")
+            .map(|(tool, _)| tool.as_str())
+            .collect();
+        assert_eq!(allowed, ["glob", "grep", "list", "read"]);
+        for tool in ["*", "bash", "edit", "task", "webfetch"] {
+            assert_eq!(open[tool], "deny", "{tool}");
+        }
+        for provider in ["codex", "cursor", "pi"] {
+            assert!(create(provider).is_err(), "{provider}");
+        }
+    }
+
     fn template_provenance() -> ConsultationRouteProvenance {
         ConsultationRouteProvenance::template(ContentHash::of(b"template"))
     }
 
     fn accepted_initial_recovery_provenance() -> ConsultationRouteProvenance {
-        ConsultationRouteProvenance::operator_accepted_initial_recovery_profile(ContentHash::of(
-            b"initial recovery profile",
-        ))
+        let policy = kontor_fleet::FleetSnapshot::parse_policy(
+            &include_str!("../../../tests/fixtures/config/consultation-permissions.yml")
+                .replace("example/review", "deepseek/deepseek-v4-flash")
+                .replace("example/default", "deepseek/deepseek-flash")
+                .replace(
+                    "id: deepseek/deepseek-flash",
+                    "id: deepseek/deepseek-flash\n    efforts: [max]",
+                )
+                .replace(
+                    "account: opencode-secondary, model: open-default, effort: null",
+                    "account: opencode, model: open-default, effort: max",
+                ),
+        )
+        .unwrap();
+        let mut provenance =
+            ConsultationRouteProvenance::operator_accepted_initial_recovery_profile(
+                ContentHash::of(b"initial recovery profile"),
+            )
+            .for_legacy_recovery();
+        provenance.permission_policy_hash = Some(policy.hash().clone());
+        provenance.fleet_permissions = Some(policy.consultation_permissions());
+        provenance
     }
 
     #[test]
@@ -2436,11 +2869,11 @@ mod tests {
     fn an_account_qualified_provider_resolves_its_harness_mode_and_keeps_its_own_id() {
         for (provider, built_in) in [
             ("codex", "codex"),
-            ("codex-work", "codex"),
-            ("codex-personal", "codex"),
+            ("codex-b", "codex"),
+            ("codex-a", "codex"),
             ("claude", "claude"),
-            ("claude-work", "claude"),
-            ("opencode-personal", "opencode"),
+            ("claude-b", "claude"),
+            ("opencode-a", "opencode"),
             ("omp-second", "omp"),
             ("pi-second", "pi"),
             // An `acp` provider whose id merely contains a hyphen, and an id
@@ -2452,15 +2885,15 @@ mod tests {
         }
 
         assert_eq!(
-            permission_mode("codex-work").expect("an account of a supported provider"),
+            permission_mode("codex-b").expect("an account of a supported provider"),
             Some("auto-review")
         );
         assert_eq!(
-            paseo_mode("claude-work", SeatAutonomy::Bounded).expect("an account of Claude"),
+            paseo_mode("claude-b", SeatAutonomy::Bounded).expect("an account of Claude"),
             Some("bypassPermissions")
         );
         assert_eq!(
-            consultation_permission_mode("codex-personal").expect("an account of Codex"),
+            consultation_permission_mode("codex-a").expect("an account of Codex"),
             Some("auto-review")
         );
 
@@ -2473,7 +2906,7 @@ mod tests {
         let command = PaseoCommand::agent_run(
             "wks_1",
             "/w/task-1",
-            &route("codex-work", "gpt-5.6-sol", Some(EffortLevel::Xhigh)),
+            &route("codex-b", "gpt-5.6-sol", Some(EffortLevel::Xhigh)),
             SeatAutonomy::Supervised,
             "KON-OP-13 Implement",
             &labels(),
@@ -2484,7 +2917,7 @@ mod tests {
         let argv = command.argv();
         assert!(
             argv.windows(2)
-                .any(|pair| pair == ["--provider", "codex-work"]),
+                .any(|pair| pair == ["--provider", "codex-b"]),
             "the account id selects the credential home and must reach Paseo verbatim"
         );
         assert!(
@@ -2574,7 +3007,7 @@ mod tests {
         ));
     }
 
-    /// The ASMA-8001 fallback is exact and intentionally risk-accepted.
+    /// A pinned exact fallback remains intentionally risk-accepted.
     ///
     /// OpenCode `plan` describes the seat's expected behavior but does not
     /// claim OS-level containment. The qualified canary demonstrated that a
@@ -2636,7 +3069,7 @@ mod tests {
             ),
             (
                 route(
-                    "opencode-personal",
+                    "opencode-a",
                     "deepseek/deepseek-v4-flash",
                     Some(EffortLevel::Max),
                 ),
@@ -2659,6 +3092,9 @@ mod tests {
                     Some(EffortLevel::Max),
                 ),
                 ConsultationRouteProvenance {
+                    fleet_permissions: None,
+                    permission_policy_hash: None,
+                    legacy_recovery: false,
                     source: ConsultationRouteSource::InitialRecoveryProfile,
                     evidence_hash: profile_hash.clone(),
                     fallback_disposition: None,
@@ -2672,6 +3108,9 @@ mod tests {
                     Some(EffortLevel::Max),
                 ),
                 ConsultationRouteProvenance {
+                    fleet_permissions: None,
+                    permission_policy_hash: None,
+                    legacy_recovery: false,
                     source: ConsultationRouteSource::InitialRecoveryProfile,
                     evidence_hash: profile_hash.clone(),
                     fallback_disposition: Some(ConsultationFallbackDisposition::Rejected),
@@ -2685,6 +3124,9 @@ mod tests {
                     Some(EffortLevel::Max),
                 ),
                 ConsultationRouteProvenance {
+                    fleet_permissions: None,
+                    permission_policy_hash: None,
+                    legacy_recovery: false,
                     source: ConsultationRouteSource::MaterializationRecoveryProfile,
                     evidence_hash: profile_hash,
                     fallback_disposition: Some(ConsultationFallbackDisposition::OperatorAccepted),
@@ -2742,13 +3184,19 @@ mod tests {
         ));
     }
 
-    /// The 2026-09-23 operator exception admits one exact Cursor route under any
-    /// operator-accepted recovery profile, in `plan`, with the scoped credential
-    /// in the frame only. Template data, other routes, aliases and unaccepted
-    /// fallbacks stay refused before an RPC exists.
+    /// Recovery keeps profile lineage and scoped credential transport, but its
+    /// permission comes only from an exact immutable fleet policy pin.
     #[test]
     fn cursor_consultation_admits_only_the_exact_operator_accepted_recovery_route() {
+        let policy = kontor_fleet::FleetSnapshot::parse_policy(
+            &include_str!("../../../tests/fixtures/config/consultation-permissions.yml")
+                .replace("review-model", "gpt-5.6-sol"),
+        )
+        .unwrap();
         let accepted = |source| ConsultationRouteProvenance {
+            fleet_permissions: Some(policy.consultation_permissions()),
+            permission_policy_hash: Some(policy.hash().clone()),
+            legacy_recovery: true,
             source,
             evidence_hash: ContentHash::of(b"recovery profile"),
             fallback_disposition: Some(ConsultationFallbackDisposition::OperatorAccepted),
@@ -2821,7 +3269,7 @@ mod tests {
                 "other model",
             ),
             (
-                route("cursor-work", "gpt-5.6-sol", Some(EffortLevel::Xhigh)),
+                route("cursor-b", "gpt-5.6-sol", Some(EffortLevel::Xhigh)),
                 recovery,
                 "provider alias",
             ),
@@ -2835,13 +3283,15 @@ mod tests {
         }
     }
 
-    /// REQ-016: a consultation route whose source is the live fleet
-    /// configuration runs Cursor and OpenCode in `plan` for any model the file
-    /// lists, while Cursor Auto, template routes and unlisted sources stay
-    /// refused and Claude and Codex keep their ordinary modes.
+    /// Fleet exceptions are exact permissions, never a provider-wide grant.
     #[test]
     fn a_fleet_route_runs_cursor_and_opencode_consultations_in_plan_mode() {
-        let fleet = ConsultationRouteProvenance::fleet_configuration(ContentHash::of(b"fleet"));
+        let policy = kontor_fleet::FleetSnapshot::parse_policy(include_str!(
+            "../../../tests/fixtures/config/consultation-permissions.yml"
+        ))
+        .unwrap();
+        let mut fleet = ConsultationRouteProvenance::fleet_configuration(policy.hash().clone());
+        fleet.fleet_permissions = Some(policy.consultation_permissions());
         let create = |rung: &ModelRung, provenance: &ConsultationRouteProvenance| {
             PaseoRpc::consultation_agent_create(
                 "request-fleet-route".to_owned(),
@@ -2857,22 +3307,54 @@ mod tests {
         };
         for (rung, case) in [
             (
-                route("cursor", "grok-4.7", Some(EffortLevel::Xhigh)),
+                route("cursor", "review-model", Some(EffortLevel::Xhigh)),
                 "a Cursor fleet route",
             ),
             (
-                route(
-                    "opencode",
-                    "openrouter/z-ai/glm-5.3-flash",
-                    Some(EffortLevel::Max),
-                ),
+                route("opencode", "example/review", Some(EffortLevel::Max)),
                 "an OpenCode fleet route",
+            ),
+            (
+                route("opencode-secondary", "example/default", None),
+                "an OpenCode fleet route under a per-service alias",
             ),
         ] {
             let request = create(&rung, &fleet).unwrap_or_else(|error| panic!("{case}: {error:?}"));
             assert_eq!(request.message["config"]["modeId"], "plan", "{case}");
             assert!(request.message.get("env").is_none());
         }
+        // A suffix identifies the same harness, but only an explicit exact
+        // allowance admits that account; the neighboring unlisted suffix refuses.
+        let text = include_str!("../../../tests/fixtures/config/consultation-permissions.yml")
+            .replacen("account: cursor,", "account: cursor-secondary,", 1);
+        let suffixed = kontor_fleet::FleetSnapshot::parse_policy(&text).unwrap();
+        let mut provenance =
+            ConsultationRouteProvenance::fleet_configuration(suffixed.hash().clone());
+        provenance.fleet_permissions = Some(suffixed.consultation_permissions());
+        let request = create(
+            &route("cursor-secondary", "review-model", Some(EffortLevel::Xhigh)),
+            &provenance,
+        )
+        .unwrap();
+        assert_eq!(request.message["config"]["modeId"], "plan");
+        assert!(
+            create(
+                &route("cursor-guessed", "review-model", Some(EffortLevel::Xhigh)),
+                &provenance
+            )
+            .is_err()
+        );
+        assert!(
+            create(
+                &route(
+                    "unknown-secondary",
+                    "review-model",
+                    Some(EffortLevel::Xhigh)
+                ),
+                &provenance
+            )
+            .is_err()
+        );
         for (rung, provenance, case) in [
             (
                 route("cursor", "auto-smart", Some(EffortLevel::Xhigh)),
@@ -2880,7 +3362,7 @@ mod tests {
                 "Cursor Auto has no vendor and is never eligible",
             ),
             (
-                route("cursor", "grok-4.7", Some(EffortLevel::Xhigh)),
+                route("cursor", "review-model", Some(EffortLevel::Xhigh)),
                 template_provenance(),
                 "a template route keeps the fail-closed posture",
             ),
@@ -2890,6 +3372,38 @@ mod tests {
                 matches!(error, RuntimeError::PermissionModeUnsupported { .. }),
                 "{case}: {error:?}"
             );
+        }
+        let mut wrong_hash = fleet.clone();
+        wrong_hash.evidence_hash = ContentHash::of(b"unrelated-policy");
+        let mut missing = fleet.clone();
+        missing.fleet_permissions = None;
+        for (rung, provenance) in [
+            (
+                route("cursor-secondary", "review-model", Some(EffortLevel::Xhigh)),
+                fleet.clone(),
+            ),
+            (
+                route("cursor", "other-model", Some(EffortLevel::Xhigh)),
+                fleet.clone(),
+            ),
+            (
+                route("cursor", "review-model", Some(EffortLevel::High)),
+                fleet.clone(),
+            ),
+            (route("cursor", "review-model", None), fleet.clone()),
+            (
+                route("cursor", "review-model", Some(EffortLevel::Xhigh)),
+                wrong_hash,
+            ),
+            (
+                route("cursor", "review-model", Some(EffortLevel::Xhigh)),
+                missing,
+            ),
+        ] {
+            assert!(matches!(
+                create(&rung, &provenance),
+                Err(RuntimeError::PermissionModeUnsupported { .. })
+            ));
         }
         for (rung, expected) in [
             (
@@ -2907,6 +3421,81 @@ mod tests {
                 request.message["config"]["modeId"], expected,
                 "{} keeps its ordinary consultation mode under a fleet route",
                 rung.provider.0
+            );
+        }
+    }
+
+    #[test]
+    fn fleet_permission_cannot_override_the_existing_automatic_model_exclusion() {
+        let text = include_str!("../../../tests/fixtures/config/consultation-permissions.yml")
+            .replace("id: review-model", "id: auto-smart")
+            .replacen("permission_eligible: true", "permission_eligible: false", 1);
+        assert!(
+            kontor_fleet::FleetSnapshot::parse_policy(&text).is_err(),
+            "the model data excludes automatic selection before a permission projection exists"
+        );
+    }
+
+    #[test]
+    fn profile_permission_pin_is_independent_of_profile_hash_and_exactly_enforced() {
+        let policy = kontor_fleet::FleetSnapshot::parse_policy(include_str!(
+            "../../../tests/fixtures/config/consultation-permissions.yml"
+        ))
+        .unwrap();
+        let rung = route("cursor", "review-model", Some(EffortLevel::Xhigh));
+        let mut profile = ConsultationRouteProvenance::operator_accepted_initial_recovery_profile(
+            ContentHash::of(b"canonical profile evidence"),
+        );
+        profile.source = ConsultationRouteSource::SeatRecoveryProfile;
+        profile.permission_policy_hash = Some(policy.hash().clone());
+        profile.fleet_permissions = Some(policy.consultation_permissions());
+        assert!(
+            consultation_route_permission_mode(&rung, &profile).is_err(),
+            "new admission cannot assert recovery authority"
+        );
+        profile = profile.for_legacy_recovery();
+        assert_ne!(
+            profile.permission_policy_hash.as_ref(),
+            Some(&profile.evidence_hash)
+        );
+        assert_eq!(
+            consultation_route_permission_mode(&rung, &profile).unwrap(),
+            Some("plan")
+        );
+        profile.permission_policy_hash = Some(ContentHash::of(b"unrelated policy"));
+        assert!(consultation_route_permission_mode(&rung, &profile).is_err());
+        profile.permission_policy_hash = None;
+        assert!(
+            consultation_route_permission_mode(&rung, &profile).is_err(),
+            "a profile hash is not a policy pin"
+        );
+    }
+
+    #[test]
+    fn historical_recovery_permissions_cannot_admit_new_consultations() {
+        for (rung, source) in [
+            (
+                route("cursor", "gpt-5.6-sol", Some(EffortLevel::Xhigh)),
+                ConsultationRouteSource::InitialRecoveryProfile,
+            ),
+            (
+                route(
+                    "opencode",
+                    "deepseek/deepseek-flash",
+                    Some(EffortLevel::Max),
+                ),
+                ConsultationRouteSource::InitialRecoveryProfile,
+            ),
+        ] {
+            let mut provenance =
+                ConsultationRouteProvenance::operator_accepted_initial_recovery_profile(
+                    ContentHash::of(b"profile"),
+                );
+            provenance.source = source;
+            assert!(consultation_route_permission_mode(&rung, &provenance).is_err());
+            assert!(
+                consultation_route_permission_mode(&rung, &provenance.for_legacy_recovery())
+                    .is_err()
             );
         }
     }
@@ -2934,7 +3523,7 @@ mod tests {
                 "request-1".to_owned(),
                 "wks_1",
                 "/w/epic",
-                &route("claude-personal", "claude-opus-5", None),
+                &route("claude-a", "claude-opus-5", None),
                 "LSA",
                 &labels(),
                 "continue governed leadership",
@@ -2960,11 +3549,11 @@ mod tests {
     fn hosted_leadership_mcp_has_exact_scope_and_keeps_credentials_out_of_config() {
         for (provider, model) in [
             ("claude", "claude-opus-5"),
-            ("claude-personal", "claude-opus-5"),
-            ("claude-work", "claude-opus-5"),
+            ("claude-a", "claude-opus-5"),
+            ("claude-b", "claude-opus-5"),
             ("codex", "gpt-5.6-sol"),
-            ("codex-personal", "gpt-5.6-sol"),
-            ("codex-work", "gpt-5.6-sol"),
+            ("codex-a", "gpt-5.6-sol"),
+            ("codex-b", "gpt-5.6-sol"),
             ("opencode", "deepseek/deepseek-flash"),
         ] {
             let mut request = PaseoRpc::hosted_seat_agent_create(
@@ -3157,7 +3746,7 @@ mod tests {
         let command = PaseoCommand::agent_run(
             "wks_1",
             "/w/task-1",
-            &route("claude-work", "claude-opus-5", Some(EffortLevel::Xhigh)),
+            &route("claude-b", "claude-opus-5", Some(EffortLevel::Xhigh)),
             SeatAutonomy::Supervised,
             "Architect · ASMA-7681",
             &labels(),
@@ -3276,14 +3865,28 @@ mod tests {
         assert_eq!(request.route(), "rpc fetch_agent_request");
     }
 
+    /// ASMA-8433: the shape the Paseo 0.11.1 app sends (`invokePluginRpc`).
     #[test]
-    fn the_hello_pins_protocol_and_app_version_as_separate_fields() {
+    fn the_zerosub_state_read_is_one_plugin_rpc() {
+        let request = PaseoRpc::zerosub_state("req-1".to_owned());
+        let message = &request.envelope()["message"];
+        assert_eq!(message["type"], "plugin.rpc.invoke.request");
+        assert_eq!(message["requestId"], "req-1");
+        assert_eq!(message["pluginId"], "zerosub");
+        assert_eq!(message["method"], "zerosub.state");
+        assert_eq!(message["input"], serde_json::json!({}));
+        assert_eq!(request.response_type, "plugin.rpc.invoke.response");
+        assert!(!request.mutates);
+    }
+
+    #[test]
+    fn the_hello_announces_protocol_and_capabilities_without_a_client_version() {
         let hello = PaseoLiveTransport::hello("kontor-plane-1");
         assert_eq!(hello["type"], "hello");
         assert_eq!(hello["clientId"], "kontor-plane-1");
         assert_eq!(hello["clientType"], "cli");
         assert_eq!(hello["protocolVersion"], 1);
-        assert_eq!(hello["appVersion"], PASEO_APP_VERSION);
+        assert!(hello.get("appVersion").is_none());
         // The daemon's capability table spells this one snake_case; the
         // camelCase spelling is silently ignored, which is worse than an error.
         assert_eq!(hello["capabilities"]["selective_agent_timeline"], true);
@@ -3403,6 +4006,100 @@ mod tests {
         let printed = format!("{transport:?}");
         assert!(!printed.contains("password=secret"), "got {printed}");
         assert!(!printed.contains("u:p@host"), "got {printed}");
+    }
+
+    #[tokio::test]
+    async fn proof_stop_while_connecting_prevents_the_request_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let stop = dir.path().join("STOP");
+        let marker = stop.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+            ws.next().await.unwrap().unwrap();
+            std::fs::write(marker, b"").unwrap();
+            let info: serde_json::Value = serde_json::from_str(include_str!(
+                "../tests/fixtures/paseo-0.8.0/protocol/server-info.json"
+            ))
+            .unwrap();
+            ws.send(Message::Text(
+                serde_json::json!({"type":"session","message":{"type":"status","payload":info}})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            matches!(ws.next().await, Some(Ok(Message::Text(_))))
+        });
+        let transport = PaseoLiveTransport::new(
+            "paseo",
+            SecretString::from(address.to_string()),
+            &format!("ws://{address}/ws"),
+            "stop-on-connect",
+            3,
+        )
+        .unwrap();
+        let req = PaseoRpc::send_message("id".into(), "chat", "message", "test");
+        assert!(!stop.exists());
+        let outcome = transport.request_unless_stopped(&req, &stop).await;
+        assert!(stop.exists());
+        drop(transport);
+        assert!(
+            !tokio::time::timeout(Duration::from_secs(4), server)
+                .await
+                .unwrap()
+                .unwrap()
+        );
+        assert!(outcome.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn opening_a_live_connection_bumps_the_epoch() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("loopback listener");
+        let address = listener.local_addr().expect("loopback address");
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.expect("client connection");
+            let mut socket = tokio_tungstenite::accept_async(socket)
+                .await
+                .expect("WebSocket handshake");
+            socket.next().await.expect("hello").expect("hello frame");
+            let info: serde_json::Value = serde_json::from_str(include_str!(
+                "../tests/fixtures/paseo-0.8.0/protocol/server-info.json"
+            ))
+            .expect("server identity fixture");
+            socket
+                .send(Message::Text(
+                    serde_json::json!({
+                        "type": "session",
+                        "message": { "type": "status", "payload": info },
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .expect("server identity");
+            let _ = socket.next().await;
+        });
+        let transport = PaseoLiveTransport::new(
+            "paseo",
+            SecretString::from(address.to_string()),
+            &format!("ws://{address}/ws"),
+            "epoch-bump-test",
+            30,
+        )
+        .expect("test transport");
+        assert_eq!(transport.connection_epoch(), 0);
+        transport.server_identity().await.expect("the identity");
+        assert_eq!(
+            transport.connection_epoch(),
+            1,
+            "connect() publishes a new epoch so a mid-walk reconnect is visible"
+        );
+        server.abort();
     }
 
     /// A real socket is necessary here: the recorded transport never passes
@@ -3690,6 +4387,7 @@ mod tests {
         .expect("the evidenced create builds");
 
         let delivery = PaseoRpc::delivery_agent_create(DeliveryCreate {
+            resolved_route: None,
             request_id: "req-1",
             workspace_id: "wks_1",
             canonical_cwd: "/w/task-1",
@@ -3704,6 +4402,7 @@ mod tests {
             agent_run_id: "run-1",
             role_slot_id: "implement-a",
             prompt: "go",
+            idempotent: false,
         })
         .expect("the delivery create builds");
 
@@ -3767,5 +4466,12 @@ mod tests {
                 .parse::<crate::wire::PaseoCliAgentStarted>("x")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn review_containment_supported_answers_claude_opencode_and_codex() {
+        assert!(review_containment_supported("claude"));
+        assert!(review_containment_supported("opencode"));
+        assert!(!review_containment_supported("codex"));
     }
 }

@@ -7,8 +7,9 @@
 //! was kontor at *admin* tier plus two unrelated servers, ~18k tokens of tool
 //! schemas per turn. Composing the config into the seat's own working directory
 //! gives every Claude seat exactly one kontor server at **operator** tier under
-//! a narrow serve profile: `consultation` for independent reviewers and
-//! `leadership` for persistent LSA/TPM seats. The inherited seat credential,
+//! the serve profile its seat kind selects: `worker` for a delivery seat,
+//! `consultation` for an independent Advisor or Committee reviewer and
+//! `leadership` for a persistent LSA/TPM seat. The inherited seat credential,
 //! not the profile, remains the authority and supplies the SeatBinding.
 //!
 //! Three files are touched, all local to the worktree and all kept out of the
@@ -52,8 +53,8 @@
 //! its cwd. Hosted leadership also receives the scoped MCP and exact tool
 //! policy in its creation frame for every provider, including Codex and
 //! OpenCode; their MCP surface must not depend on Claude's local files.
-//! Account-qualified Claude provider ids such as `claude-work` and
-//! `claude-personal` are the same harness boundary and are composed too.
+//! Account-qualified Claude provider ids such as `claude-b` and
+//! `claude-a` are the same harness boundary and are composed too.
 //!
 //! A proved Desk-scoped local directory uses a separate publication path:
 //! settings then MCP, exact originals in a private daemon-owned journal, and
@@ -101,6 +102,58 @@ const MEMBER_GUARD_ARGS: [&str; 3] = [
     "--serve-profile",
     kontor_core::planning_pair::MEMBER_SERVE_PROFILE,
 ];
+
+/// The serve profile every delivery seat composes.
+///
+/// A delivery seat produces the work rather than judging it, so it gets the
+/// registry's 25-tool `worker` surface. It is never the wider `consultation`
+/// surface: that one carries only the five Advisor and Committee operations.
+pub const DELIVERY_SERVE_PROFILE: &str = "worker";
+
+/// The serve profile every Advisor and Committee seat composes.
+pub const CONSULTATION_SERVE_PROFILE: &str = "consultation";
+
+/// The serve profile every hosted leadership, desk and desk-Adam seat composes.
+pub const LEADERSHIP_SERVE_PROFILE: &str = "leadership";
+
+/// The seat kinds Kontor composes an MCP surface for, and the profile each gets.
+///
+/// This is the one mapping the composition sites read. A new seat kind either
+/// selects an existing profile here or is refused by the absence of a variant,
+/// so a delivery seat cannot drift back onto the consultation surface and a
+/// reviewer cannot inherit the worker surface by accident.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeatKind {
+    /// A team-run role that produces the artefact, on any admitted provider.
+    Delivery,
+    /// An independent Advisor or Committee reviewer.
+    Consultation,
+    /// One member of a governed planning pair.
+    PlanningPairMember,
+    /// A persistent LSA, TPM, desk or desk-Adam seat.
+    Leadership,
+}
+
+impl SeatKind {
+    /// Every seat kind that composes a Kontor MCP surface.
+    pub const ALL: [Self; 4] = [
+        Self::Delivery,
+        Self::Consultation,
+        Self::PlanningPairMember,
+        Self::Leadership,
+    ];
+
+    /// The registry serve profile this seat kind composes.
+    #[must_use]
+    pub const fn serve_profile(self) -> &'static str {
+        match self {
+            Self::Delivery => DELIVERY_SERVE_PROFILE,
+            Self::Consultation => CONSULTATION_SERVE_PROFILE,
+            Self::PlanningPairMember => kontor_core::planning_pair::MEMBER_SERVE_PROFILE,
+            Self::Leadership => LEADERSHIP_SERVE_PROFILE,
+        }
+    }
+}
 
 /// Everything seat MCP composition needs to know, resolved once by the daemon.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -198,7 +251,7 @@ impl SeatMcp {
 
     /// Compose the consultation-only tool guard before starting Claude.
     pub fn compose_consultation(&self, cwd: &Path) -> io::Result<()> {
-        self.compose(cwd, "consultation")?;
+        self.compose(cwd, SeatKind::Consultation.serve_profile())?;
         self.compose_guard_hook(cwd, "--consultation-tool-guard")
     }
 
@@ -206,43 +259,16 @@ impl SeatMcp {
     /// member serve profile in `.mcp.json` and the member guard, which permits
     /// only that profile's three tools (ASMA-8282 D-3).
     pub fn compose_planning_pair_member(&self, cwd: &Path) -> io::Result<()> {
-        self.compose(cwd, kontor_core::planning_pair::MEMBER_SERVE_PROFILE)?;
+        self.compose(cwd, SeatKind::PlanningPairMember.serve_profile())?;
         self.compose_guard_hook(cwd, &MEMBER_GUARD_ARGS.join(" "))
     }
 
     /// Merge one Kontor-owned `PreToolUse` guard into the cwd's Claude
     /// settings, preserving unrelated hook events and settings.
     fn compose_guard_hook(&self, cwd: &Path, guard_args: &str) -> io::Result<()> {
-        let command = format!(
-            "'{}' {guard_args} || exit 2",
-            self.command.replace('\'', "'\\''")
-        );
+        let command = format!("{} {guard_args} || exit 2", shell_argument(&self.command));
         merge_json(&cwd.join(".claude/settings.local.json"), |document| {
-            // This worktree is a CSW/ASW. Its consultation hook is owned by
-            // Kontor; preserve unrelated hook events and settings.
-            let hooks = document
-                .entry("hooks")
-                .or_insert_with(|| serde_json::json!({}));
-            let hooks = hooks.as_object_mut().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "Claude hooks must be an object")
-            })?;
-            let entries = hooks
-                .entry("PreToolUse")
-                .or_insert_with(|| serde_json::json!([]));
-            let entries = entries.as_array_mut().ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "Claude PreToolUse hooks must be an array",
-                )
-            })?;
-            let guard = serde_json::json!({
-                "matcher": ".*",
-                "hooks": [{"type": "command", "command": command, "timeout": 10}]
-            });
-            if !entries.contains(&guard) {
-                entries.push(guard);
-            }
-            Ok(())
+            append_pre_tool_use(document, ".*", &command, None)
         })
     }
 
@@ -262,6 +288,168 @@ impl SeatMcp {
         write_mcp_json(cwd, &self.command, &self.state_root, serve_profile)?;
         write_claude_settings(cwd)?;
         exclude_from_git(&exclude_path, CLAUDE_EXCLUDED)
+    }
+}
+
+fn shell_argument(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn append_pre_tool_use(
+    document: &mut serde_json::Map<String, serde_json::Value>,
+    matcher: &str,
+    command: &str,
+    replace_flag: Option<&str>,
+) -> io::Result<()> {
+    let hooks = document
+        .entry("hooks")
+        .or_insert_with(|| serde_json::json!({}));
+    let hooks = hooks.as_object_mut().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "Claude hooks must be an object")
+    })?;
+    let entries = hooks
+        .entry("PreToolUse")
+        .or_insert_with(|| serde_json::json!([]));
+    let entries = entries.as_array_mut().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Claude PreToolUse hooks must be an array",
+        )
+    })?;
+    let guard = serde_json::json!({
+        "matcher": matcher,
+        "hooks": [{"type": "command", "command": command, "timeout": 10}]
+    });
+    if let Some(flag) = replace_flag {
+        entries.retain(|entry| {
+            let owned = entry["matcher"] == matcher
+                && entry["hooks"].as_array().is_some_and(|hooks| {
+                    hooks.len() == 1
+                        && hooks[0]["type"] == "command"
+                        && hooks[0]["timeout"] == 10
+                        && hooks[0]["command"].as_str().is_some_and(|command| {
+                            command.contains(flag) && command.ends_with(" || exit 2")
+                        })
+                });
+            !owned || entry == &guard
+        });
+    }
+    if !entries.contains(&guard) {
+        entries.push(guard);
+    }
+    Ok(())
+}
+
+/// Prepare the exact Git checkout selected for a Claude delivery launch.
+///
+/// This local operation also serves Paseo-direct placement. The caller owns
+/// the checkout and must use it only for the selected delivery seat. It
+/// composes neither a realm credential nor a project MCP surface.
+pub fn prepare_claude_delivery_guard(cwd: &Path, mcp_command: &str) -> io::Result<()> {
+    let cwd = std::fs::canonicalize(cwd)?;
+    let lock = directory_lock(&cwd);
+    let _guard = lock
+        .lock()
+        .map_err(|_| io::Error::other("delivery checkout lock poisoned"))?;
+    let git_path = |args: &[&str]| -> io::Result<PathBuf> {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&cwd)
+            .args(args)
+            .output()?;
+        if !output.status.success() {
+            return Err(io::Error::other("could not resolve the delivery checkout"));
+        }
+        let path = std::str::from_utf8(&output.stdout).map_err(io::Error::other)?;
+        Ok(PathBuf::from(path.trim_end_matches('\n')))
+    };
+    let top = git_path(&["rev-parse", "--show-toplevel"])?;
+    if top != cwd {
+        return Err(io::Error::other(
+            "use the root of the selected delivery checkout",
+        ));
+    }
+    let ignored = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&cwd)
+        .args([
+            "check-ignore",
+            "--quiet",
+            "--",
+            ".claude/settings.local.json",
+        ])
+        .status()?;
+    if !ignored.success() {
+        return Err(io::Error::other(
+            "Claude delivery settings must already be Git-ignored",
+        ));
+    }
+    let common = git_path(&["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
+    let config = common.join("config");
+    let config = config
+        .to_str()
+        .ok_or_else(|| io::Error::other("shared Git config path is not UTF-8"))?;
+    let command = format!(
+        "{} --delivery-command-guard {} || exit 2",
+        shell_argument(mcp_command),
+        shell_argument(config),
+    );
+    let directory = cwd.join(".claude");
+    let settings = directory.join("settings.local.json");
+    let mut files = DirectoryIo::new(&cwd, &cwd)?;
+    let original = files.read(&settings)?;
+    let rendered = render_directory_json(original.as_deref(), |document| {
+        if document
+            .get("disableAllHooks")
+            .is_some_and(|value| value != false)
+        {
+            return Err(io::Error::other("Claude local settings disable hooks"));
+        }
+        append_pre_tool_use(
+            document,
+            "Bash",
+            &command,
+            Some(" --delivery-command-guard "),
+        )
+    })?;
+    if original.as_deref() == Some(rendered.as_slice()) {
+        return Ok(());
+    }
+    if !files.exists(&directory)? {
+        files.create(&directory)?;
+    }
+    let temporary = directory.join(format!(".delivery-settings-{}", uuid::Uuid::now_v7()));
+    files.stage(&temporary, &rendered)?;
+    let result = files.replace(&temporary, &settings, &mut |_| Ok(()));
+    if result.is_err() {
+        files.remove(&temporary, false)?;
+    }
+    result
+}
+
+/// Verify the companion binary before giving the placement owner a hook path.
+pub fn verify_claude_delivery_guard(mcp_command: &str) -> io::Result<()> {
+    if !Path::new(mcp_command).is_absolute() {
+        return Err(io::Error::other(
+            "select an absolute kontor-mcp binary path",
+        ));
+    }
+    let output = std::process::Command::new(mcp_command)
+        .args(["--delivery-command-guard", "/delivery-fixture/config"])
+        .stdin(std::process::Stdio::null())
+        .output()?;
+    let reply = serde_json::from_slice::<serde_json::Value>(&output.stdout).ok();
+    if output.status.success()
+        && reply.as_ref().is_some_and(|value| {
+            value["hookSpecificOutput"]["hookEventName"] == "PreToolUse"
+                && value["hookSpecificOutput"]["permissionDecision"] == "deny"
+        })
+    {
+        Ok(())
+    } else {
+        Err(io::Error::other(
+            "the MCP binary does not implement the delivery command guard",
+        ))
     }
 }
 
@@ -293,12 +481,14 @@ impl SeatMcp {
     }
 }
 
-/// Compose for one seat: a no-op unless composition is configured **and** the
-/// provider is one this composes for.
+/// Compose for one delivery seat: a no-op unless composition is configured
+/// **and** the provider has a worktree file to write.
 ///
-/// Claude gets its MCP files; opencode gets the permission block its declared
-/// posture rendered to. The two are disjoint because neither harness reads the
-/// other's files, and every other provider writes nothing.
+/// Claude gets the `worker` profile in its `.mcp.json` and the Bash guard in
+/// local settings. Codex, Cursor and OpenCode receive
+/// their `worker` profile in the creation frame instead, so this writes nothing
+/// for them. The surfaces are disjoint because no harness reads another's
+/// files, and every other provider writes nothing.
 ///
 /// `posture` arrives already rendered rather than being derived here, so the
 /// block a seat reads and the `--mode` it was launched under are two uses of one
@@ -306,7 +496,7 @@ impl SeatMcp {
 ///
 /// # Errors
 /// As [`SeatMcp::compose`].
-pub fn compose_for_seat(
+pub fn compose_for_delivery_seat(
     seat: Option<&SeatMcp>,
     provider: &str,
     posture: &SeatPosture,
@@ -329,7 +519,10 @@ pub fn compose_for_seat(
     // human did.
     let _ = posture;
     match seat {
-        Some(seat) if harness == "claude" => seat.compose(cwd, "consultation"),
+        Some(seat) if harness == "claude" => {
+            seat.compose(cwd, SeatKind::Delivery.serve_profile())?;
+            prepare_claude_delivery_guard(cwd, &seat.command)
+        }
         _ => Ok(()),
     }
 }
@@ -358,7 +551,7 @@ pub(crate) fn compose_for_hosted_seat(
     }
     match seat {
         Some(seat) if crate::client::built_in_provider(provider) == "claude" => {
-            seat.compose(cwd, "leadership")
+            seat.compose(cwd, SeatKind::Leadership.serve_profile())
         }
         _ => Ok(()),
     }
@@ -730,9 +923,11 @@ impl DirectoryIo {
 
 #[cfg(test)]
 fn directory_file(path: &Path) -> io::Result<Option<Vec<u8>>> {
-    let root = std::fs::canonicalize(path.parent().unwrap_or(Path::new("/")))
-        .or_else(|_| std::fs::canonicalize(path.parent().unwrap().parent().unwrap()))?;
-    DirectoryIo::new(&root, &root)?.read(path)
+    let parent = path.parent().unwrap_or(Path::new("/"));
+    let root = std::fs::canonicalize(parent)
+        .or_else(|_| std::fs::canonicalize(parent.parent().unwrap()))?;
+    let file = root.join(path.strip_prefix(parent).unwrap());
+    DirectoryIo::new(&root, &root)?.read(&file)
 }
 
 fn check_directory(path: &Path) -> io::Result<bool> {
@@ -1024,7 +1219,7 @@ pub(crate) fn validate_recovered_hosted_directory(
             != Some(&mcp_file_entry(
                 &seat.command,
                 &seat.state_root,
-                "leadership",
+                SeatKind::Leadership.serve_profile(),
             ))
     {
         return Err(io::Error::other(
@@ -1053,7 +1248,7 @@ fn compose_hosted_directory(
         return Ok(());
     }
     if hosted_git_worktree(&cwd)? {
-        return seat.compose(&cwd, "leadership");
+        return seat.compose(&cwd, SeatKind::Leadership.serve_profile());
     }
     let (settings_path, mcp_path) = directory_paths(&cwd)?;
     let settings_original = fs.read(&settings_path)?;
@@ -1082,7 +1277,11 @@ fn compose_hosted_directory(
             })?;
             servers.insert(
                 "kontor".to_owned(),
-                mcp_file_entry(&seat.command, &seat.state_root, "leadership"),
+                mcp_file_entry(
+                    &seat.command,
+                    &seat.state_root,
+                    SeatKind::Leadership.serve_profile(),
+                ),
             );
             Ok(())
         })?,
@@ -1368,13 +1567,28 @@ mod tests {
         String::from_utf8_lossy(&output.stdout).into_owned()
     }
 
+    /// KR-29: each composed seat kind names its own profile, so a delivery
+    /// seat cannot drift back onto the reviewer surface.
+    #[test]
+    fn every_composed_seat_kind_selects_its_own_serve_profile() {
+        assert_eq!(
+            SeatKind::ALL.map(SeatKind::serve_profile),
+            [
+                "worker",
+                "consultation",
+                "planning_pair_member",
+                "leadership",
+            ]
+        );
+    }
+
     /// TEST-006: the three files are written, carry the right JSON, and none of
     /// them surfaces in `git status`.
     #[test]
     fn composition_writes_the_files_and_none_of_them_dirty_the_worktree() {
         let repo = repo();
         let cwd = repo.path();
-        compose_for_seat(
+        compose_for_delivery_seat(
             Some(&seat("/realm/state")),
             "claude",
             &SeatPosture::read_only(),
@@ -1394,9 +1608,9 @@ mod tests {
                 "--credential-tier",
                 "operator",
                 "--serve-profile",
-                "consultation"
+                "worker"
             ]),
-            "the seat gets operator tier under the consultation profile, nothing wider"
+            "a delivery seat gets operator tier under the worker profile, nothing wider"
         );
 
         let settings: serde_json::Value = serde_json::from_str(
@@ -1404,6 +1618,14 @@ mod tests {
         )
         .expect("settings are JSON");
         assert_eq!(settings["enableAllProjectMcpServers"], true);
+        let hook = &settings["hooks"]["PreToolUse"][0];
+        assert_eq!(hook["matcher"], "Bash");
+        assert!(
+            hook["hooks"][0]["command"]
+                .as_str()
+                .unwrap()
+                .starts_with("'kontor-mcp' --delivery-command-guard ")
+        );
 
         let status = porcelain(cwd);
         assert!(
@@ -1419,7 +1641,7 @@ mod tests {
         let repo = repo();
         compose_for_hosted_seat(
             Some(&seat("/realm/state")),
-            "claude-personal",
+            "claude-a",
             repo.path(),
             HostedCompositionMode::Worktree,
         )
@@ -1452,8 +1674,9 @@ mod tests {
 
         let repo = repo();
         // The daemon resolves the kill switch to `None` before the adapter sees it.
-        compose_for_seat(None, "claude", &SeatPosture::read_only(), repo.path()).expect("a no-op");
-        compose_for_seat(
+        compose_for_delivery_seat(None, "claude", &SeatPosture::read_only(), repo.path())
+            .expect("a no-op");
+        compose_for_delivery_seat(
             Some(&seat("/realm/state")),
             "codex",
             &SeatPosture::read_only(),
@@ -1519,9 +1742,9 @@ mod tests {
             .expect("advisory"),
         ] {
             for seat_mcp in [None, Some(seat("/realm/state"))] {
-                compose_for_seat(seat_mcp.as_ref(), "opencode", &posture, cwd)
+                compose_for_delivery_seat(seat_mcp.as_ref(), "opencode", &posture, cwd)
                     .expect("an OpenCode seat composes nothing");
-                compose_for_seat(seat_mcp.as_ref(), "opencode-work", &posture, cwd)
+                compose_for_delivery_seat(seat_mcp.as_ref(), "opencode-b", &posture, cwd)
                     .expect("an account alias is still the OpenCode harness");
             }
         }
@@ -1539,9 +1762,9 @@ mod tests {
     #[test]
     fn a_claude_account_alias_composes_the_same_seat_mcp_boundary() {
         let repo = repo();
-        compose_for_seat(
+        compose_for_delivery_seat(
             Some(&seat("/realm/state")),
-            "claude-personal",
+            "claude-a",
             &SeatPosture::read_only(),
             repo.path(),
         )
@@ -1559,7 +1782,7 @@ mod tests {
                 "--credential-tier",
                 "operator",
                 "--serve-profile",
-                "consultation"
+                "worker"
             ])
         );
         assert_eq!(
@@ -1589,7 +1812,7 @@ mod tests {
         )
         .expect("seeded");
 
-        compose_for_seat(
+        compose_for_delivery_seat(
             Some(&seat("/realm/state")),
             "claude",
             &SeatPosture::read_only(),
@@ -1626,9 +1849,9 @@ mod tests {
         let repo = repo();
         let cwd = repo.path();
         let seat = seat("/realm/state");
-        seat.compose(cwd, "consultation")
+        seat.compose(cwd, SeatKind::Consultation.serve_profile())
             .expect("first composition");
-        seat.compose(cwd, "consultation")
+        seat.compose(cwd, SeatKind::Consultation.serve_profile())
             .expect("second composition");
 
         let output = std::process::Command::new("git")
@@ -1661,7 +1884,7 @@ mod tests {
         let cwd = repo.path();
         std::fs::write(cwd.join(".mcp.json"), "not json at all").expect("seeded");
         let error = seat("/realm/state")
-            .compose(cwd, "consultation")
+            .compose(cwd, SeatKind::Consultation.serve_profile())
             .expect_err("a human's broken file is not ours to overwrite");
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert_eq!(
@@ -1676,7 +1899,7 @@ mod tests {
     fn a_non_git_cwd_is_refused() {
         let directory = tempfile::TempDir::new().expect("a temporary directory");
         seat("/realm/state")
-            .compose(directory.path(), "consultation")
+            .compose(directory.path(), SeatKind::Consultation.serve_profile())
             .expect_err("no worktree, no composition");
         assert!(
             !directory.path().join(".mcp.json").exists()
@@ -1709,5 +1932,88 @@ mod tests {
         );
         assert!(settings["hooks"]["Stop"].is_array());
         assert!(porcelain(repo.path()).is_empty());
+    }
+
+    #[test]
+    fn direct_delivery_preparation_updates_only_its_ignored_bash_hook() {
+        let repo = repo();
+        let cwd = repo.path();
+        let exclude = cwd.join(".git/info/exclude");
+        let original_exclude = b".claude/settings.local.json\n";
+        std::fs::write(&exclude, original_exclude).unwrap();
+        std::fs::create_dir(cwd.join(".claude")).unwrap();
+        let settings = cwd.join(".claude/settings.local.json");
+        let existing = serde_json::json!({
+            "permissions": {"allow": ["Read"]},
+            "hooks": {
+                "Stop": [{"hooks":[]}],
+                "PreToolUse": [
+                    {"matcher":"Read","hooks":[{"type":"command","command":"true"}]},
+                    {"matcher":"Bash","hooks":[{"type":"command","command":"true"}]}
+                ]
+            }
+        });
+        std::fs::write(&settings, existing.to_string()).unwrap();
+        prepare_claude_delivery_guard(cwd, "/earlier/kontor-mcp").unwrap();
+        prepare_claude_delivery_guard(cwd, "/candidate's dir/kontor-mcp").unwrap();
+        let first = std::fs::read(&settings).unwrap();
+        prepare_claude_delivery_guard(cwd, "/candidate's dir/kontor-mcp").unwrap();
+        assert_eq!(std::fs::read(&settings).unwrap(), first);
+
+        let composed: serde_json::Value = serde_json::from_slice(&first).unwrap();
+        assert_eq!(composed["permissions"], existing["permissions"]);
+        assert_eq!(composed["hooks"]["Stop"], existing["hooks"]["Stop"]);
+        let hooks = composed["hooks"]["PreToolUse"].as_array().unwrap();
+        assert_eq!(
+            &hooks[..2],
+            existing["hooks"]["PreToolUse"].as_array().unwrap()
+        );
+        assert_eq!(hooks.len(), 3);
+        assert_eq!(hooks[2]["matcher"], "Bash");
+        let common = cwd.canonicalize().unwrap().join(".git/config");
+        assert_eq!(
+            hooks[2]["hooks"][0]["command"],
+            format!(
+                "'/candidate'\\''s dir/kontor-mcp' --delivery-command-guard '{}' || exit 2",
+                common.display()
+            )
+        );
+        assert_eq!(std::fs::read(exclude).unwrap(), original_exclude);
+        assert!(!cwd.join(".mcp.json").exists());
+        assert!(porcelain(cwd).is_empty());
+    }
+
+    #[test]
+    fn direct_delivery_preparation_refuses_unignored_disabled_and_symlinked_settings() {
+        let repo = repo();
+        let cwd = repo.path();
+        let directory = cwd.join(".claude");
+        assert!(prepare_claude_delivery_guard(cwd, "/fixture/kontor-mcp").is_err());
+        assert!(!directory.exists());
+        std::fs::write(
+            cwd.join(".git/info/exclude"),
+            ".claude/settings.local.json\n",
+        )
+        .unwrap();
+        std::fs::create_dir(&directory).unwrap();
+        let settings = directory.join("settings.local.json");
+        for original in [
+            "[]",
+            r#"{"disableAllHooks":true}"#,
+            r#"{"hooks":{"PreToolUse":{}}}"#,
+        ] {
+            std::fs::write(&settings, original).unwrap();
+            assert!(prepare_claude_delivery_guard(cwd, "/fixture/kontor-mcp").is_err());
+            assert_eq!(std::fs::read_to_string(&settings).unwrap(), original);
+        }
+        #[cfg(unix)]
+        {
+            let outside = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(outside.path(), "{}").unwrap();
+            std::fs::remove_file(&settings).unwrap();
+            std::os::unix::fs::symlink(outside.path(), &settings).unwrap();
+            assert!(prepare_claude_delivery_guard(cwd, "/fixture/kontor-mcp").is_err());
+            assert_eq!(std::fs::read_to_string(outside.path()).unwrap(), "{}");
+        }
     }
 }

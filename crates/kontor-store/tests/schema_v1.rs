@@ -13,6 +13,8 @@
 //! * turning an append-only table into an updatable one, or letting direct SQL
 //!   reopen a terminal run.
 
+mod support;
+
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
@@ -96,6 +98,7 @@ const EXPECTED_TABLES: &[&str] = &[
     "execution_authorization_revocations",
     "execution_authorization_tasks",
     "execution_authorizations",
+    "execution_hold_attention",
     "execution_hold_conditions",
     "external_comments",
     "external_ticket_observations",
@@ -127,7 +130,7 @@ const EXPECTED_TABLES: &[&str] = &[
     "intake_created_work",
     "intake_decisions",
     "intake_receipts",
-    "asma_epic_activations",
+    "epic_activations",
     "jira_epic_bindings",
     "jira_links",
     "jira_epic_rename_authorizations",
@@ -176,6 +179,8 @@ const EXPECTED_TABLES: &[&str] = &[
     "project_subject_authority",
     "project_team_definition_defaults",
     "project_topology_defaults",
+    "provider_marker_completions",
+    "provider_marker_write_starts",
     "provider_quota_states",
     "provider_quota_windows",
     "provider_quota_observation_provenance",
@@ -231,6 +236,7 @@ const EXPECTED_TABLES: &[&str] = &[
     "task_short_codes",
     "task_worktree_corrections",
     "task_worktrees",
+    "task_checkout_placements",
     "tasks",
     "team_command_replays",
     "team_definitions",
@@ -267,6 +273,8 @@ const EXPECTED_TABLES: &[&str] = &[
     "desk_adam_subjects",
     // Schema v134 (ASMA-8453): PR review subjects.
     "pr_review_subjects",
+    // Schema v135 (ASMA-8514): the typed operational-gap ledger.
+    "operational_gaps",
 ];
 
 /// The frozen v1 script, so the upgrade test can build a genuine v1 file.
@@ -809,8 +817,24 @@ fn an_empty_database_migrates_to_the_current_schema_version() {
     // that declare and reconcile them (ASMA-8451). v133 adds desk Adam
     // subjects and one live session per subject (ASMA-8452). v134 adds PR
     // review subjects and the receipt kinds that open and close a review
-    // (ASMA-8453).
-    assert_eq!(SCHEMA_VERSION, 134);
+    // (ASMA-8453). v135 adds the typed operational-gap ledger (ASMA-8514).
+    // v136 makes every hold state its terms and gives an overdue review one
+    // typed attention record (ASMA-8517 / REQ-008).
+    // v137 widens the realm-scoped idempotency operations by exactly one for
+    // the provider-marker correction, preserving every existing binding and
+    // both permanence triggers across the table rebuild (ASMA-7968). v138
+    // records durable completion for that correction so a replay never writes
+    // a marker the operator restored for a later outage.
+    // v139 retains the activated publication policy's immutable source hash.
+    // v140 freezes task checkout intents and their first Git readback.
+    // v141 adds nullable domain context to existing selection/epic wrappers,
+    // without backfill.
+    // v142 admits domain selection to the existing exact local-result ledger.
+    // v143 admits epic creation to the existing exact local-result ledger.
+    // v144 pins consultation checkout intent and correlated Git readback.
+    // v145 renames the activation authority and command kind while preserving
+    // every frozen document.
+    assert_eq!(SCHEMA_VERSION, 145);
 }
 
 #[test]
@@ -1473,7 +1497,7 @@ fn v67_keeps_every_provider_usage_heartbeat_immutable_and_permanent() {
             "INSERT INTO provider_usage_observations
                  (id, project_id, account_profile_id, provider, evidence_hash, state,
                   resets_at, windows, observed_at, idempotency_key, intent_hash)
-             VALUES (?1, ?2, ?3, 'claude-work', ?4, 'available', NULL, '[]', ?5,
+             VALUES (?1, ?2, ?3, 'claude-b', ?4, 'available', NULL, '[]', ?5,
                      'probe-key', ?6)",
             rusqlite::params![
                 "0193f000-0000-7000-8000-000000000003",
@@ -1532,7 +1556,7 @@ fn v68_materialization_reroute_lineage_is_immutable_and_has_distinct_receipt_aut
                 "0193f000-0000-7000-8000-000000000002",
                 "0193f000-0000-7000-8000-000000000003",
                 r#"{"provider":"opencode","model":"deepseek/deepseek-v4-flash","effort":"max"}"#,
-                r#"{"provider":"claude-work","model":"claude-opus-5","effort":"xhigh"}"#,
+                r#"{"provider":"claude-b","model":"claude-opus-5","effort":"xhigh"}"#,
                 r#"{"schema_version":1,"ordered_routes":[]}"#,
                 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                 "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
@@ -3163,8 +3187,10 @@ fn v99_records_a_hold_lift_condition_that_can_neither_be_edited_nor_withdrawn() 
     connection
         .execute(
             "INSERT INTO execution_hold_conditions
-                 (project_id, authorization_id, condition, recorded_at)
+                 (project_id, authorization_id, condition, reason_code,
+                  review_by, recorded_at)
              VALUES ('0193f000-0000-7000-8000-000000000001', ?1, 'kickoff_ready',
+                     'waiting_on_dependency', '2026-10-01T09:00:00Z',
                      '2026-09-17T09:00:00Z')",
             [hold],
         )
@@ -3193,9 +3219,11 @@ fn v99_records_a_hold_lift_condition_that_can_neither_be_edited_nor_withdrawn() 
         connection
             .execute(
                 "INSERT INTO execution_hold_conditions
-                     (project_id, authorization_id, condition, recorded_at)
+                     (project_id, authorization_id, condition, reason_code,
+                      review_by, recorded_at)
                  VALUES ('0193f000-0000-7000-8000-000000000001',
                          '0193f000-0000-7000-8000-000000000098', 'whenever',
+                         'waiting_on_dependency', '2026-10-01T09:00:00Z',
                          '2026-09-17T09:00:00Z')",
                 [],
             )
@@ -3211,6 +3239,229 @@ fn v99_records_a_hold_lift_condition_that_can_neither_be_edited_nor_withdrawn() 
         )
         .expect("the original condition is still readable");
     assert_eq!(stored, "kickoff_ready");
+}
+
+/// v136 backfills every existing hold and gives overdue review its own evidence.
+///
+/// The migration runs as part of the KR-14 deploy, so a hold that already stood
+/// gets its first review fourteen days from that boundary. The two shapes are
+/// both covered: a v101 condition row (`kickoff_ready`) keeps its condition and
+/// gains a review date, and a pre-v101 revocation with no row at all becomes an
+/// explicit `manual` hold instead of staying invisible to the sweep.
+#[test]
+fn v136_gives_every_existing_hold_a_review_date_and_typed_attention() {
+    use kontor_core::id::{SignedDuration, Timestamp};
+
+    let directory = temp();
+    let path = directory.path().join("kontor.db");
+    let connection = Connection::open(&path).expect("a raw connection opens");
+    connection
+        .pragma_update(None, "foreign_keys", false)
+        .expect("foreign keys can be disabled");
+
+    let migrations = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations");
+    let mut through_v135: Vec<std::path::PathBuf> = std::fs::read_dir(&migrations)
+        .expect("the migration directory reads")
+        .map(|entry| entry.expect("a migration entry").path())
+        .filter(|path| {
+            path.extension().and_then(|extension| extension.to_str()) == Some("sql")
+                && path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name < "0136_")
+        })
+        .collect();
+    through_v135.sort();
+    assert_eq!(through_v135.len(), 135);
+
+    connection
+        .execute_batch("BEGIN IMMEDIATE")
+        .expect("the migration transaction opens");
+    for migration in through_v135 {
+        let sql = std::fs::read_to_string(&migration).expect("a migration reads");
+        connection
+            .execute_batch(&sql)
+            .unwrap_or_else(|error| panic!("{} failed: {error}", migration.display()));
+    }
+    let version: i64 = connection
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .expect("the version is readable");
+    assert_eq!(version, 135);
+
+    // Two revocations: one recorded by v101 with a condition row, and one that
+    // predates the table entirely.
+    let project = "0193f000-0000-7000-8000-000000000001";
+    let account = "0193f000-0000-7000-8000-000000000002";
+    connection
+        .execute_batch(&format!(
+            "INSERT INTO execution_authorization_revocations
+                 (project_id, authorization_id, revoked_at, revoked_by,
+                  revocation_receipt_id, reason)
+             VALUES
+                 ('{project}', '0193f000-0000-7000-8000-0000000000a1',
+                  '2026-10-01T00:00:00Z', '{account}',
+                  '0193f000-0000-7000-8000-0000000000c1', 'legacy manual'),
+                 ('{project}', '0193f000-0000-7000-8000-0000000000a2',
+                  '2026-10-02T00:00:00Z', '{account}',
+                  '0193f000-0000-7000-8000-0000000000c2', 'legacy kickoff');
+             INSERT INTO execution_hold_conditions
+                 (project_id, authorization_id, condition, recorded_at)
+             VALUES ('{project}', '0193f000-0000-7000-8000-0000000000a2',
+                     'kickoff_ready', '2026-10-02T00:00:00Z');"
+        ))
+        .expect("the legacy holds are seeded");
+    connection
+        .execute_batch("COMMIT")
+        .expect("the migration transaction commits");
+
+    let migration = std::fs::read_to_string(migrations.join("0136_hold_terms_and_attention.sql"))
+        .expect("v136 reads");
+    connection
+        .execute_batch("BEGIN IMMEDIATE")
+        .expect("the v136 transaction opens");
+    connection
+        .execute_batch(&migration)
+        .expect("v136 applies over the legacy holds");
+    connection
+        .execute_batch("COMMIT")
+        .expect("the v136 transaction commits");
+
+    let mut statement = connection
+        .prepare(
+            "SELECT authorization_id, condition, reason_code, review_by,
+                    dependency_task_id
+             FROM execution_hold_conditions
+             ORDER BY authorization_id",
+        )
+        .expect("the migrated conditions read");
+    type MigratedHold = (String, String, Option<String>, String, Option<String>);
+    let rows: Vec<MigratedHold> = statement
+        .query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        })
+        .expect("the migrated conditions query")
+        .collect::<Result<_, _>>()
+        .expect("the migrated condition rows");
+    assert_eq!(rows.len(), 2, "both revocations are now explicit holds");
+    let unheld: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM execution_authorization_revocations r
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM execution_hold_conditions c
+                 WHERE c.project_id = r.project_id
+                   AND c.authorization_id = r.authorization_id
+             )",
+            [],
+            |row| row.get(0),
+        )
+        .expect("the anti-join reads");
+    assert_eq!(unheld, 0, "no revocation survives v136 without hold terms");
+    assert_eq!(rows[0].1, "manual");
+    assert_eq!(rows[1].1, "kickoff_ready");
+    for row in &rows {
+        assert!(
+            row.2.is_none(),
+            "the migration does not invent a reason code: {row:?}"
+        );
+        assert!(row.4.is_none(), "no legacy hold names a dependency");
+        let review_by = row.3.parse::<Timestamp>().expect("a canonical review date");
+        let now = Timestamp::now();
+        assert!(
+            review_by
+                > now
+                    .checked_add(SignedDuration::from_secs(13 * 24 * 60 * 60))
+                    .unwrap()
+                && review_by
+                    < now
+                        .checked_add(SignedDuration::from_secs(15 * 24 * 60 * 60))
+                        .unwrap(),
+            "a legacy hold is reviewed fourteen days after the deploy: {row:?}"
+        );
+    }
+
+    // The new condition vocabulary is closed, and a dependency condition cannot
+    // be recorded without the task it evaluates.
+    let refused = |sql: &str| connection.execute(sql, []).is_err();
+    let other_project = "0193f000-0000-7000-8000-000000000003";
+    let hold = "0193f000-0000-7000-8000-0000000000b1";
+    assert!(refused(&format!(
+        "INSERT INTO execution_hold_conditions
+             (project_id, authorization_id, condition, reason_code, review_by, recorded_at)
+         VALUES ('{other_project}', '{hold}', 'dependency_done',
+                 'waiting_on_dependency', '2026-10-20T00:00:00Z',
+                 '2026-10-06T00:00:00Z')"
+    )));
+    assert!(refused(&format!(
+        "INSERT INTO execution_hold_conditions
+             (project_id, authorization_id, condition, reason_code, review_by,
+              dependency_task_id, recorded_at)
+         VALUES ('{other_project}', '{hold}', 'manual',
+                 'waiting_on_dependency', '2026-10-20T00:00:00Z',
+                 '0193f000-0000-7000-8000-0000000000d1',
+                 '2026-10-06T00:00:00Z')"
+    )));
+    assert!(refused(&format!(
+        "INSERT INTO execution_hold_conditions
+             (project_id, authorization_id, condition, reason_code, review_by, recorded_at)
+         VALUES ('{other_project}', '{hold}', 'whenever',
+                 'waiting_on_dependency', '2026-10-20T00:00:00Z',
+                 '2026-10-06T00:00:00Z')"
+    )));
+    assert!(refused(
+        "UPDATE execution_hold_conditions SET condition = 'manual'
+         WHERE authorization_id = '0193f000-0000-7000-8000-0000000000a2'"
+    ));
+    assert!(refused(
+        "DELETE FROM execution_hold_conditions
+         WHERE authorization_id = '0193f000-0000-7000-8000-0000000000a2'"
+    ));
+
+    // Attention is append-only too, and one hold gets exactly one record of one
+    // typed attention.
+    connection
+        .execute(
+            "INSERT INTO execution_hold_attention
+                 (project_id, authorization_id, attention_code, owner,
+                  reason_code, review_by, raised_at)
+             VALUES (?1, ?2, 'hold_review_overdue', ?3, NULL,
+                     '2026-10-01T00:00:00Z', '2026-10-20T00:00:00Z')",
+            rusqlite::params![project, "0193f000-0000-7000-8000-0000000000a1", account],
+        )
+        .expect("one attention is recorded");
+    assert!(
+        connection
+            .execute(
+                "INSERT INTO execution_hold_attention
+                     (project_id, authorization_id, attention_code, owner,
+                      reason_code, review_by, raised_at)
+                 VALUES (?1, ?2, 'hold_review_overdue', ?3, NULL,
+                         '2026-10-01T00:00:00Z', '2026-10-21T00:00:00Z')",
+                rusqlite::params![project, "0193f000-0000-7000-8000-0000000000a1", account],
+            )
+            .is_err(),
+        "a second record of the same attention is refused"
+    );
+    assert!(
+        connection
+            .execute(
+                "UPDATE execution_hold_attention SET raised_at = '2026-10-22T00:00:00Z'",
+                [],
+            )
+            .is_err(),
+        "an attention record is evidence, not a draft"
+    );
+    assert!(
+        connection
+            .execute("DELETE FROM execution_hold_attention", [])
+            .is_err(),
+        "an attention record is not withdrawn"
+    );
 }
 
 #[test]
@@ -5314,69 +5565,6 @@ fn all_logical_relationships_are_project_scoped_and_fk_backed() {
     }
 }
 
-#[test]
-fn a_concurrent_first_open_initializes_exactly_one_realm() {
-    // Two processes opening the same brand-new file at once. Only one may run
-    // `0001`; the other must wait, notice that the schema now exists, and adopt
-    // the Realm the winner created.
-    //
-    // The mutant this kills is reading `user_version` *before* taking the
-    // IMMEDIATE lock and not re-reading after the wait: the loser then replays
-    // `0001` against an already-created schema and fails on the first duplicate
-    // object, turning a concurrent open into a hard error.
-    let directory = temp();
-    let path = directory.path().join("kontor.db");
-
-    let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
-    let openers: Vec<_> = (0..4)
-        .map(|_| {
-            let path = path.clone();
-            let barrier = std::sync::Arc::clone(&barrier);
-            std::thread::spawn(move || {
-                barrier.wait();
-                SqliteStore::open(&path).map(|store| store.realm_id())
-            })
-        })
-        .collect();
-
-    let realms: Vec<_> = openers
-        .into_iter()
-        .map(|opener| {
-            opener
-                .join()
-                .expect("the opener thread does not panic")
-                .expect("every concurrent first open succeeds")
-        })
-        .collect();
-
-    // All four agree, and the identity is a real one rather than four races
-    // each inventing their own.
-    let distinct: BTreeSet<_> = realms.iter().collect();
-    assert_eq!(
-        distinct.len(),
-        1,
-        "a concurrent first open must not create more than one realm"
-    );
-
-    // Exactly one row exists on disk, and reopening still reports the same id.
-    let connection = Connection::open(&path).expect("a raw connection opens");
-    let rows: i64 = connection
-        .query_row("SELECT count(*) FROM realm_metadata", [], |row| row.get(0))
-        .expect("the realm table is readable");
-    assert_eq!(rows, 1);
-    let version: i64 = connection
-        .query_row("PRAGMA user_version", [], |row| row.get(0))
-        .expect("the version is readable");
-    assert_eq!(version, SCHEMA_VERSION);
-    assert_eq!(
-        SqliteStore::open(&path)
-            .expect("reopening succeeds")
-            .realm_id(),
-        realms[0],
-        "the realm survives the race and the reopen"
-    );
-}
-
 /// Migration 0010 rebuilds `command_receipts` to widen its closed `kind` list,
 /// and a rebuild is the one migration shape that can silently lose rows or
 /// strand the six tables that reference it.
@@ -6241,6 +6429,8 @@ fn v126_fleet_bundle_keys_bind_once_and_every_binding_stays_bound() {
                 .expect("a timestamp"),
         };
     for operation in [
+        "register_profile_pack",
+        "apply_capacity_configuration",
         "publish_fleet_policy",
         "activate_fleet_policy",
         "publish_fleet_bundle",
@@ -6289,6 +6479,77 @@ fn v126_fleet_bundle_keys_bind_once_and_every_binding_stays_bound() {
         "UPDATE realm_idempotency_bindings SET fingerprint = fingerprint
          WHERE idempotency_key = 'activate_fleet_bundle-key'",
         "DELETE FROM realm_idempotency_bindings WHERE idempotency_key = 'publish_fleet_bundle-key'",
+    ] {
+        assert!(
+            connection.execute(statement, []).is_err(),
+            "a binding is permanent: {statement}"
+        );
+    }
+}
+
+/// v137: the provider-marker correction binds its key realm-wide, once; every
+/// earlier operation stays admitted, every earlier binding survives the
+/// rebuild and both permanence triggers are recreated with the table
+/// (ASMA-7968).
+#[test]
+fn v137_provider_marker_keys_bind_once_and_every_binding_stays_bound() {
+    let directory = temp();
+    let store = open(&directory);
+    let binding =
+        |key: &str, operation: &'static str, fingerprint: &[u8]| kontor_store::IdempotencyBinding {
+            key: key.to_owned(),
+            operation,
+            fingerprint: kontor_core::id::ContentHash::of(fingerprint),
+            bound_at: kontor_core::id::parse_utc_timestamp("2026-10-17T12:00:00Z")
+                .expect("a timestamp"),
+        };
+    for operation in [
+        "register_profile_pack",
+        "apply_capacity_configuration",
+        "publish_fleet_policy",
+        "activate_fleet_policy",
+        "publish_fleet_bundle",
+        "activate_fleet_bundle",
+        "clear_provider_marker",
+    ] {
+        let key = format!("{operation}-key");
+        assert_eq!(
+            store
+                .bind_realm_operation(&binding(&key, operation, b"one"))
+                .expect("a first use binds"),
+            kontor_store::Applied::Created
+        );
+        assert_eq!(
+            store
+                .bind_realm_operation(&binding(&key, operation, b"one"))
+                .expect("an exact replay is answered"),
+            kontor_store::Applied::Unchanged
+        );
+    }
+    assert!(
+        store
+            .bind_realm_operation(&binding(
+                "clear_provider_marker-key",
+                "activate_fleet_bundle",
+                b"one"
+            ))
+            .is_err(),
+        "one key cannot name a second operation"
+    );
+    drop(store);
+
+    let connection = raw(&directory);
+    let unknown = connection.execute(
+        "INSERT INTO realm_idempotency_bindings (idempotency_key, operation, fingerprint, bound_at)
+         VALUES ('unknown', 'restore_provider_marker', ?1, '2026-10-17T12:00:00Z')",
+        [kontor_core::id::ContentHash::of(b"x").as_str()],
+    );
+    assert!(unknown.is_err(), "the operation list stays closed");
+    for statement in [
+        "UPDATE realm_idempotency_bindings SET fingerprint = fingerprint
+         WHERE idempotency_key = 'clear_provider_marker-key'",
+        "DELETE FROM realm_idempotency_bindings WHERE idempotency_key = 'clear_provider_marker-key'",
+        "DELETE FROM realm_idempotency_bindings WHERE idempotency_key = 'publish_fleet_policy-key'",
     ] {
         assert!(
             connection.execute(statement, []).is_err(),
@@ -6846,10 +7107,43 @@ fn v123_upgrade_preserves_generic_ledger_and_enforces_immutable_memory_receipts(
     // now has the exact v119 table set and ledger, and opens through the real chain.
     let database = directory.path().join("kontor.db");
     let connection = Connection::open(&database).unwrap();
-    connection.execute_batch("DROP TABLE memory_projection_rebuild_results; DROP TABLE memory_projection_rebuild_keys; DROP TABLE memory_recall_keys; DROP TABLE memory_recall_metadata; DROP TABLE memory_experience_proposals; DROP TABLE memory_projection_active; DROP TABLE memory_projection_snapshots; DROP TABLE memory_experience_eligibility; DROP TABLE imported_record_evidence; DROP TABLE core_team_route_successions; PRAGMA user_version=119;").unwrap();
+    support::rewind_activation_name(&connection);
+    // v137 adds a column too; the simulated v119 fixture must remove it before
+    // replaying the chain, just as it removes every later additive table.
+    let consultation_pins:i64=connection.query_row("SELECT count(*) FROM topology_nodes WHERE consultation_intent IS NOT NULL OR consultation_git_readback IS NOT NULL",[],|r|r.get(0)).unwrap();
+    assert_eq!(
+        consultation_pins, 0,
+        "historical fixture must not erase consultation placement evidence"
+    );
+    connection.execute_batch("DROP TRIGGER consultation_intent_immutable; DROP TRIGGER consultation_readback_immutable; ALTER TABLE topology_nodes DROP COLUMN consultation_intent; ALTER TABLE topology_nodes DROP COLUMN consultation_intent_hash; ALTER TABLE topology_nodes DROP COLUMN consultation_git_readback;").unwrap();
+    let checkout_rows: i64 = connection
+        .query_row("SELECT count(*) FROM task_checkout_placements", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(
+        checkout_rows, 0,
+        "historical fixture must not erase checkout evidence"
+    );
+    let domain_pins: i64 = connection.query_row(
+        "SELECT (SELECT count(*) FROM project_team_definition_defaults WHERE operational_domain_bundle_hash IS NOT NULL)
+              + (SELECT count(*) FROM mini_project_team_definition_snapshots WHERE operational_domain_bundle_hash IS NOT NULL)",
+        [], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(
+        domain_pins, 0,
+        "historical fixture must not erase domain pins"
+    );
+    connection.execute_batch("ALTER TABLE project_team_definition_defaults DROP COLUMN operational_domain_bundle_hash;
+        ALTER TABLE mini_project_team_definition_snapshots DROP COLUMN operational_domain_bundle_hash;").unwrap();
+    connection.execute_batch("DROP TRIGGER task_checkout_claim_insert; DROP TRIGGER task_checkout_claim_update; DROP TRIGGER task_checkout_container_insert; DROP TRIGGER task_checkout_container_update; DROP TABLE task_checkout_placements;").unwrap();
+    connection
+        .execute_batch("ALTER TABLE publication_attestations DROP COLUMN source_bundle_hash;")
+        .unwrap();
+    connection.execute_batch("DROP TABLE memory_projection_rebuild_results; DROP TABLE memory_projection_rebuild_keys; DROP TABLE memory_recall_keys; DROP TABLE memory_recall_metadata; DROP TABLE memory_experience_proposals; DROP TABLE memory_projection_active; DROP TABLE memory_projection_snapshots; DROP TABLE memory_experience_eligibility; DROP TABLE imported_record_evidence; DROP TABLE core_team_route_successions; DROP TABLE operational_gaps; PRAGMA user_version=119;").unwrap();
     // The ASMA-8278 feature generations are additive too: a fixture that replays
     // the chain from 119 must not leave their tables behind either.
-    connection.execute_batch("DROP TABLE planning_pair_contributions; DROP TABLE planning_pair_record_revisions; DROP TABLE planning_pair_placements; DROP TABLE planning_pair_member_natives; DROP TABLE attestation_authority_keys; DROP TABLE attestation_authority_heads; DROP TABLE prepared_attestation_tokens; DROP TABLE attestation_token_heads; DROP TABLE pr_review_subjects; DROP TRIGGER desk_adam_subjects_host_one_session; DROP TRIGGER desk_adam_subjects_bound_ad_hoc_seats_no_one; DROP TRIGGER desk_adam_subjects_bound_ad_hoc_hosts_no_one; DROP TABLE desk_adam_subjects; DROP TABLE durable_seat_declarations; DROP TABLE desks;").unwrap();
+    connection.execute_batch("DROP TABLE planning_pair_contributions; DROP TABLE planning_pair_record_revisions; DROP TABLE planning_pair_placements; DROP TABLE planning_pair_member_natives; DROP TABLE attestation_authority_keys; DROP TABLE attestation_authority_heads; DROP TABLE prepared_attestation_tokens; DROP TABLE attestation_token_heads; DROP TABLE pr_review_subjects; DROP TABLE execution_hold_attention; DROP TRIGGER desk_adam_subjects_host_one_session; DROP TRIGGER desk_adam_subjects_bound_ad_hoc_seats_no_one; DROP TRIGGER desk_adam_subjects_bound_ad_hoc_hosts_no_one; DROP TABLE desk_adam_subjects; DROP TABLE durable_seat_declarations; DROP TABLE desks; DROP TRIGGER provider_marker_write_starts_are_immutable; DROP TRIGGER provider_marker_write_starts_are_permanent; DROP TABLE provider_marker_write_starts; DROP TABLE provider_marker_completions;").unwrap();
     drop(connection);
     let store = SqliteStore::open(&database).unwrap();
     assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);

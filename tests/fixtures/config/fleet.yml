@@ -1,0 +1,132 @@
+schema_version: 1
+
+domains:
+  claude:     { provider: claude,   accounts: [claude-a, claude-b] }
+  codex:      { provider: codex,    accounts: [codex-b, codex-a] }
+  cursor:     { provider: cursor,   accounts: [cursor] }
+  openrouter: { provider: opencode, accounts: [opencode], model_prefix: "openrouter/" }
+  deepseek:   { provider: opencode, accounts: [opencode], model_prefix: "deepseek/" }
+
+unavailable:
+  domains: [openrouter, deepseek]
+  accounts: [claude-b]
+
+models:
+  opus-5.5:       { domain: claude,     id: claude-opus-5-5, vendor: anthropic, efforts: [low, medium, high, xhigh, max, ultracode],        vision: true,  calibrated: false }
+  opus-5:         { domain: claude,     id: claude-opus-5,   vendor: anthropic, efforts: ["off", low, medium, high, xhigh, max, ultracode], vision: true,  calibrated: true }
+  opus-4.8:       { domain: claude,     id: claude-opus-4-8, vendor: anthropic, efforts: ["off", low, medium, high, xhigh, max, ultracode], vision: true,  calibrated: true }
+  sol:            { domain: codex,      id: gpt-5.6-sol,     vendor: openai,    efforts: [low, medium, high, xhigh, max, ultra],            vision: true,  calibrated: true }
+  grok-4.7:       { domain: cursor,     id: grok-4.7,        vendor: xai,       efforts: [low, medium, high, xhigh],                        vision: true,  calibrated: false }
+  grok-4.6:       { domain: cursor,     id: grok-4.6,        vendor: xai,       efforts: [low, medium, high, xhigh],                        vision: true,  calibrated: true }
+  grok-4.5:       { domain: cursor,     id: grok-4.5,        vendor: xai,       efforts: [low, medium, high],                               vision: true,  calibrated: false }
+  composer-2.5:   { domain: cursor,     id: composer-2.5,    vendor: cursor,                                                                vision: false, calibrated: false }
+  cursor-auto:    { domain: cursor,     id: auto-smart,      vendor: unknown,                                                               vision: false, calibrated: false }
+  glm-5.3-flash:  { domain: openrouter, id: openrouter/z-ai/glm-5.3-flash, vendor: zhipu,  efforts: [low, high, max],                       vision: true,  calibrated: true }
+  deepseek-flash: { domain: deepseek,   id: deepseek/deepseek-flash,       vendor: deepseek, efforts: [low, high, max],                     vision: false, calibrated: false }
+
+chains:
+  review-a:
+    - [sol@xhigh]
+    - [grok-4.7@xhigh, grok-4.6@high]
+    - [deepseek-flash@max]
+    - [opus-5.5@xhigh, opus-5@xhigh, opus-4.8@xhigh]
+    - [glm-5.3-flash@max]
+  review-b:
+    - [opus-5.5@xhigh, opus-5@xhigh, opus-4.8@xhigh]
+    - [grok-4.7@xhigh, grok-4.6@high]
+    - [glm-5.3-flash@max]
+    - [sol@xhigh]
+    - [deepseek-flash@max]
+  claude-first:
+    - [opus-5.5@xhigh, opus-5@xhigh, opus-4.8@xhigh]
+    - [sol@xhigh]
+    - [grok-4.7@xhigh, grok-4.6@high]
+    - [deepseek-flash@max]
+    - [glm-5.3-flash@max]
+  claude-first-build:
+    - [opus-5.5@xhigh, opus-5@xhigh, opus-4.8@xhigh]
+    - [sol@xhigh]
+    - [composer-2.5, grok-4.5@high]
+    - [glm-5.3-flash@max]
+    - [deepseek-flash@max]
+  codex-first:
+    - [sol@xhigh]
+    - [opus-5.5@xhigh, opus-5@xhigh, opus-4.8@xhigh]
+    - [grok-4.6@high, grok-4.5@high]
+    - [deepseek-flash@max]
+    - [glm-5.3-flash@max]
+  open-first-build:
+    - [deepseek-flash@max]
+    - [composer-2.5]
+    - [glm-5.3-flash@max]
+    - [sol@high]
+    - [opus-4.8@xhigh]
+  open-first-verify:
+    - [glm-5.3-flash@max]
+    - [deepseek-flash@max]
+    - [grok-4.6@high, composer-2.5]
+    - [sol@high]
+    - [opus-5@high, opus-4.8@xhigh]
+
+bindings:
+  team/01936f5a-0000-7000-8000-000000000101/scope: codex-first
+  team/01936f5a-0000-7000-8000-000000000101/implement: open-first-build
+  team/01936f5a-0000-7000-8000-000000000101/verify: open-first-verify
+  team/01936f5a-0000-7000-8000-000000000101/audit: codex-first
+  team/01936f5a-0000-7000-8000-000000000102/scope: codex-first
+  team/01936f5a-0000-7000-8000-000000000102/implement: claude-first-build
+  team/01936f5a-0000-7000-8000-000000000102/verify: open-first-verify
+  team/01936f5a-0000-7000-8000-000000000102/audit: codex-first
+  team/01936f5a-0000-7000-8000-000000000103/research-design: claude-first
+  team/01936f5a-0000-7000-8000-000000000103/prototype: open-first-build
+  team/01936f5a-0000-7000-8000-000000000103/browser-verify: open-first-verify
+  team/01936f5a-0000-7000-8000-000000000103/audit: codex-first
+  team/01936f5a-0000-7000-8000-000000000104/pr-check: open-first-verify
+  team/01936f5a-0000-7000-8000-000000000105/implement: open-first-build
+  team/01936f5a-0000-7000-8000-000000000105/verify: open-first-verify
+  team/01936f5a-0000-7000-8000-000000000001/architect: codex-first
+  team/01936f5a-0000-7000-8000-000000000001/builder: claude-first-build
+  team/01936f5a-0000-7000-8000-000000000001/tester: open-first-verify
+  team/01936f5a-0000-7000-8000-000000000001/inspector: codex-first
+  team/01936f5a-0000-7000-8000-000000000001/verifier: open-first-verify
+  team/01936f5a-0000-7000-8000-000000000002/researcher-a: codex-first
+  team/01936f5a-0000-7000-8000-000000000002/researcher-b: claude-first
+  team/01936f5a-0000-7000-8000-000000000002/judge: claude-first
+  team/01936f5a-0000-7000-8000-000000000002/synthesizer: claude-first
+  team/01936f5a-0000-7000-8000-000000000002/final-reviewer: codex-first
+  committee/01991c00-0000-7000-8000-000000000001/reviewer-a: review-a
+  committee/01991c00-0000-7000-8000-000000000001/reviewer-b: review-b
+  committee/01991c00-0000-7000-8000-000000000001/judge: claude-first
+  advisor/01a02d00-0000-7000-8000-00000000ad01: codex-first
+
+rules:
+  calibration_required:
+    - team/01936f5a-0000-7000-8000-000000000101/verify
+    - team/01936f5a-0000-7000-8000-000000000101/audit
+    - team/01936f5a-0000-7000-8000-000000000102/verify
+    - team/01936f5a-0000-7000-8000-000000000102/audit
+    - team/01936f5a-0000-7000-8000-000000000103/browser-verify
+    - team/01936f5a-0000-7000-8000-000000000103/audit
+    - team/01936f5a-0000-7000-8000-000000000104/pr-check
+    - team/01936f5a-0000-7000-8000-000000000001/tester
+    - team/01936f5a-0000-7000-8000-000000000001/inspector
+    - team/01936f5a-0000-7000-8000-000000000001/verifier
+    - team/01936f5a-0000-7000-8000-000000000002/judge
+    - team/01936f5a-0000-7000-8000-000000000002/final-reviewer
+    - committee/01991c00-0000-7000-8000-000000000001/reviewer-a
+    - committee/01991c00-0000-7000-8000-000000000001/reviewer-b
+    - committee/01991c00-0000-7000-8000-000000000001/judge
+  vision_required:
+    - team/01936f5a-0000-7000-8000-000000000103/browser-verify
+  independent_of:
+    team/01936f5a-0000-7000-8000-000000000101/verify: team/01936f5a-0000-7000-8000-000000000101/implement
+    team/01936f5a-0000-7000-8000-000000000101/audit: team/01936f5a-0000-7000-8000-000000000101/implement
+    team/01936f5a-0000-7000-8000-000000000102/verify: team/01936f5a-0000-7000-8000-000000000102/implement
+    team/01936f5a-0000-7000-8000-000000000102/audit: team/01936f5a-0000-7000-8000-000000000102/implement
+    team/01936f5a-0000-7000-8000-000000000103/browser-verify: team/01936f5a-0000-7000-8000-000000000103/prototype
+    team/01936f5a-0000-7000-8000-000000000103/audit: team/01936f5a-0000-7000-8000-000000000103/prototype
+    team/01936f5a-0000-7000-8000-000000000105/verify: team/01936f5a-0000-7000-8000-000000000105/implement
+    team/01936f5a-0000-7000-8000-000000000001/tester: team/01936f5a-0000-7000-8000-000000000001/builder
+    team/01936f5a-0000-7000-8000-000000000001/inspector: team/01936f5a-0000-7000-8000-000000000001/builder
+    team/01936f5a-0000-7000-8000-000000000001/verifier: team/01936f5a-0000-7000-8000-000000000001/builder
+    team/01936f5a-0000-7000-8000-000000000002/researcher-b: team/01936f5a-0000-7000-8000-000000000002/researcher-a

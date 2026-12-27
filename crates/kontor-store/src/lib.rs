@@ -30,9 +30,14 @@
 mod artifact_submissions;
 pub use artifact_submissions::NewArtifactSubmission;
 
+mod attention;
+pub use attention::{AttentionObserver, AttentionSignal, AttentionSignalKind, team_run_seat};
+
 pub mod authority;
 pub mod backup;
+pub mod checkouts;
 mod commands;
+pub mod consultation_checkouts;
 mod consultation_permissions;
 mod consultation_releases;
 mod events;
@@ -78,12 +83,14 @@ pub use events::types::{
 };
 pub use graph::{
     Applied, AppliedBacklogImport, AppliedEpic, AppliedLink, AppliedTask, AuthorizationRevocation,
-    BacklogImport, EpicApplication, EpicExecutionScope, EpicExecutionScopeDeclaration, EpicTask,
-    EpicTicketLink, IdempotencyBinding, MessageIssuance, MessageIssuanceOutcome, NewRoleSlotWaiver,
-    NewRoleTurn, ProfileSelection, ProjectEnsure, RegisteredPack, RoleTurnReplay,
-    RoleTurnRuntimeProof, SeatRow, SettledTurn, StoredAuthorization, StoredBindingSnapshot,
-    StoredComment, StoredConflict, StoredProfileSelectionOutcome, StoredTaskWorktreeCorrection,
-    StoredWaiver, TaskWorktreeCorrection, TeamTemplateSource, TurnDispatch,
+    BacklogImport, EpicApplication, EpicApplyCommand, EpicDomainBinding, EpicExecutionScope,
+    EpicExecutionScopeDeclaration, EpicTask, EpicTicketLink, IdempotencyBinding, MessageIssuance,
+    MessageIssuanceOutcome, NewHoldTerms, NewRoleSlotWaiver, NewRoleTurn, ProfileSelection,
+    ProjectEnsure, ProviderMarkerCompletion, RecordedIdempotencyBinding, RegisteredPack,
+    RoleTurnReplay, RoleTurnRuntimeProof, SeatRow, SettledTurn, StoredAuthorization,
+    StoredBindingSnapshot, StoredComment, StoredConflict, StoredHold, StoredHoldAttention,
+    StoredHoldTerms, StoredProfileSelectionOutcome, StoredTaskWorktreeCorrection, StoredWaiver,
+    TaskWorktreeCorrection, TeamTemplateSource, TurnDispatch,
 };
 pub use jira::{
     ConfirmedJiraBinding, ConflictClose, JiraBindingState, JiraBindingSubject, JiraIntentKind,
@@ -180,6 +187,9 @@ pub struct SqliteStore {
     /// Loaded once at open and never mutated, so every ingress check compares
     /// against the same value for the lifetime of the store.
     realm: RealmMetadata,
+    /// The optional post-commit attention observer the daemon installs. It is
+    /// deliberately a plain call and never performs egress here (CON-003).
+    attention: attention::AttentionNotifier,
 }
 
 /// Deterministic crash points a recovery test can stand in.
@@ -267,9 +277,27 @@ impl SqliteStore {
         Ok(Self {
             connection,
             realm,
+            attention: attention::AttentionNotifier::default(),
             #[cfg(feature = "fault-injection")]
             faults: StoreFaults::default(),
         })
+    }
+
+    /// Install the daemon's post-commit attention observer.
+    ///
+    /// `None` disarms it. The observer is called after a settling transaction
+    /// commits and must never call back into this store or block; the daemon
+    /// installs one that formats a channel-neutral payload and spawns a detached
+    /// one-shot delivery.
+    pub fn set_attention_observer(&self, observer: Option<AttentionObserver>) {
+        self.attention.install(observer);
+    }
+
+    /// Hand one settled fact to the installed observer, if any.
+    ///
+    /// Callers invoke this only after the settling transaction has committed.
+    pub(crate) fn notify_attention(&self, signal: AttentionSignal) {
+        self.attention.notify(signal);
     }
 
     /// This database's immutable Realm identity.

@@ -291,6 +291,9 @@ entity_ids! {
     /// firings are append-only children addressed by ordinal within it, so a
     /// correction never needs a new identity to replace an old one.
     OpenQuestionId,
+    /// Identifies one durable operational-gap record: a missing Kontor
+    /// capability a seat had to contain rather than work around silently.
+    OperationalGapId,
     /// Identifies one raw provider/account observation.
     ///
     /// Raw evidence is addressable in its own right because an operator's
@@ -545,6 +548,13 @@ open_keys! {
     /// The key is the seat's identity inside its desk. Its title is declared
     /// beside it and is never parsed back into a key.
     DurableSeatKey,
+    /// Names the failure class of one operational gap, such as
+    /// `capability_missing` or `runtime_unavailable`.
+    ///
+    /// The set is open because the corpus of observed gaps grows with the
+    /// control plane, but the spelling is still a key rather than prose: a
+    /// class can be counted and compared without a taxonomy migration.
+    GapFailureClass,
 }
 
 impl ModuleKey {
@@ -1380,6 +1390,37 @@ impl CanonicalDocument {
     pub fn from_value(value: &serde_json::Value) -> DomainResult<Self> {
         let schema_version = read_schema_version(value)?;
         reject_sensitive_material(value)?;
+        let mut json = String::new();
+        write_canonical(value, 0, &mut String::new(), &mut json)?;
+        if json.len() > MAX_CANONICAL_BYTES {
+            return Err(DomainError::invalid(
+                "CanonicalDocument",
+                OVER_CANONICAL_CEILING,
+            ));
+        }
+        let hash = ContentHash::of(json.as_bytes());
+        Ok(Self {
+            json,
+            hash,
+            schema_version,
+        })
+    }
+
+    /// Canonicalize, validate and hash an externally authored value.
+    ///
+    /// Identical to [`CanonicalDocument::from_value`] except that it does not
+    /// reject sensitive-looking text. It exists for one caller: a Jira body is
+    /// written by a person and may legitimately discuss a token or a URL with
+    /// userinfo, and refusing the whole observation is how one such body wedged
+    /// reconciliation on every pass (ASMA-8515 N-02). Only the digest is kept;
+    /// the human-readable rendering is withheld by the connector, so no matched
+    /// text reaches storage.
+    ///
+    /// # Errors
+    /// Returns [`DomainError`] when the value is not a `schema_version`-bearing
+    /// object, exceeds the depth/size bounds or contains a non-finite number.
+    pub fn from_external_value(value: &serde_json::Value) -> DomainResult<Self> {
+        let schema_version = read_schema_version(value)?;
         let mut json = String::new();
         write_canonical(value, 0, &mut String::new(), &mut json)?;
         if json.len() > MAX_CANONICAL_BYTES {

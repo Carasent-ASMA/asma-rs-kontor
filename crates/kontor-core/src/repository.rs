@@ -510,7 +510,7 @@ pub struct StoredConsultationSeat {
     /// Exact persistent topology seat.
     pub seat_binding_id: SeatBindingId,
     /// Exact selected provider/model/effort rung.
-    pub model_rung: crate::spec::ModelRung,
+    pub model_rung: crate::launch_route::StoredLaunchRoute,
     /// Monotonic native-filler occupancy generation. A scoped credential is
     /// valid only while this exact generation remains active.
     pub occupancy_generation: u64,
@@ -670,7 +670,7 @@ pub struct StoredConsultationRecoveryAttempt {
     /// Digest of the canonical recovery profile.
     pub recovery_profile_hash: ContentHash,
     /// First admissible route selected from the profile.
-    pub selected_model_rung: crate::spec::ModelRung,
+    pub selected_model_rung: crate::launch_route::StoredLaunchRoute,
     /// Forward-only saga state.
     pub state: String,
     /// Exact observed successor, once launched/adopted.
@@ -703,7 +703,7 @@ pub struct NewConsultationRecoveryAttempt {
     /// Canonical ordered recovery profile.
     pub recovery_profile: CanonicalDocument,
     /// First admissible route selected from that profile.
-    pub selected_model_rung: crate::spec::ModelRung,
+    pub selected_model_rung: crate::launch_route::StoredLaunchRoute,
     /// Preparation instant.
     pub prepared_at: Timestamp,
 }
@@ -724,9 +724,9 @@ pub struct StoredConsultationMaterializationReroute {
     /// New active credential generation.
     pub successor_occupancy_generation: u64,
     /// Route that failed before native launch.
-    pub predecessor_model_rung: crate::spec::ModelRung,
+    pub predecessor_model_rung: crate::launch_route::StoredLaunchRoute,
     /// Exact governed replacement route.
-    pub successor_model_rung: crate::spec::ModelRung,
+    pub successor_model_rung: crate::launch_route::StoredLaunchRoute,
     /// Typed recovery reason.
     pub reason: String,
     /// Canonical ordered recovery policy.
@@ -761,7 +761,7 @@ pub struct NewConsultationMaterializationReroute {
     /// Committee revision read by the caller.
     pub expected_revision: AggregateRevision,
     /// Selected governed successor route.
-    pub successor_model_rung: crate::spec::ModelRung,
+    pub successor_model_rung: crate::launch_route::StoredLaunchRoute,
     /// Typed recovery reason.
     pub reason: String,
     /// Canonical ordered recovery policy.
@@ -1165,12 +1165,12 @@ pub struct HostedSeatLaunchIntentSupersession {
     /// Absent for the original never-bound recovery path.
     pub archived_predecessor: Option<StoredHostedTopologySeat>,
     /// The exact inert route being superseded. Compared verbatim.
-    pub expected_model_rung: crate::spec::ModelRung,
+    pub expected_model_rung: crate::launch_route::StoredLaunchRoute,
     /// The exact instant the inert intent was prepared. Compared verbatim, so a
     /// re-prepared intent carrying the same route is still a different intent.
     pub expected_prepared_at: Timestamp,
     /// The catalog-approved route that replaces it.
-    pub replacement_model_rung: crate::spec::ModelRung,
+    pub replacement_model_rung: crate::launch_route::StoredLaunchRoute,
     /// Commit instant.
     pub recorded_at: Timestamp,
 }
@@ -1187,7 +1187,7 @@ pub struct StoredHostedSeatLaunchIntent {
     /// Exact authority resolved before the native call. Immutable once written.
     pub autonomy: SeatAutonomy,
     /// Frozen route the same launch asked for.
-    pub model_rung: crate::spec::ModelRung,
+    pub model_rung: crate::launch_route::StoredLaunchRoute,
     /// Whether the native has been reconciled against this intent.
     pub state: HostedSeatLaunchIntentState,
     /// The native the launch produced, once observed.
@@ -1816,7 +1816,8 @@ pub struct StoredTopologyContainerRecovery {
     pub parent_native_id: ExternalId,
     /// Native shape read back for the replacement.
     pub observed_kind: ObservedContainerKind,
-    /// Preserved canonical working directory.
+    /// Directory the replacement is bound at: the task's current worktree
+    /// claim for a task container, otherwise the stale binding's directory.
     pub canonical_cwd: Option<ExternalName>,
     /// Runtime-reported title observed during the recovery census.
     pub observed_title: ExternalName,
@@ -3217,6 +3218,11 @@ pub struct RunInspection {
     pub project_id: ProjectId,
     /// The run, with its binding, projection and revision.
     pub run: AgentRun,
+    /// The task the run serves. A run is always inside a team run, and a team
+    /// run always serves a task, so this is never absent.
+    pub task_id: TaskId,
+    /// The epic the serving task belongs to, when it belongs to one.
+    pub epic_id: Option<MiniProjectId>,
     /// The team run's pinned template revision, when the team is readable.
     pub team_template: Option<(TeamTemplateId, SpecVersion)>,
     /// Every recorded discontinuity for this run, oldest first.
@@ -3225,6 +3231,31 @@ pub struct RunInspection {
     pub context_policy: Option<crate::spec::ContextPolicySnapshot>,
     /// The most recent recorded attempt to compact this seat.
     pub latest_compaction: Option<crate::compaction::CompactionReceipt>,
+}
+
+/// One persisted native binding in a Realm-wide census.
+///
+/// The binding is durable control-plane evidence; the run lifecycle, task and
+/// epic are the scope it belongs to. Whether this *process* still holds the
+/// frozen session snapshot is deliberately not here: that is a fact about the
+/// running daemon, and the API answers it from the session registry rather than
+/// persisting a second, drifting copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeBindingCensusEntry {
+    /// The project the binding belongs to.
+    pub project_id: ProjectId,
+    /// The agent run the binding serves.
+    pub agent_run_id: AgentRunId,
+    /// The binding as it was persisted.
+    pub binding: RuntimeBinding,
+    /// The run's lifecycle.
+    pub run_lifecycle: RunLifecycle,
+    /// When the run closed, for a retired binding.
+    pub run_closed_at: Option<Timestamp>,
+    /// The task the run's team run serves.
+    pub task_id: TaskId,
+    /// The epic that task belongs to, when it belongs to one.
+    pub epic_id: Option<MiniProjectId>,
 }
 
 /// Everything a cross-boundary reader is told about one task.
@@ -4273,6 +4304,9 @@ pub struct ProjectTeamDefinitionDefault {
     pub expected: Option<TeamDefinitionSnapshot>,
     /// Exact published revision and hash.
     pub definition: TeamDefinitionSnapshot,
+    /// Existing immutable bundle identity that supplies this selection's domain context.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operational_domain_bundle_hash: Option<ContentHash>,
     /// Selection instant.
     pub selected_at: Timestamp,
 }
@@ -4286,6 +4320,9 @@ pub struct MiniProjectTeamDefinitionSnapshot {
     pub mini_project_id: MiniProjectId,
     /// Exact published revision and hash.
     pub definition: TeamDefinitionSnapshot,
+    /// Domain context frozen with the epic, never inferred from a later project default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operational_domain_bundle_hash: Option<ContentHash>,
     /// Pinning instant.
     pub pinned_at: Timestamp,
 }
@@ -4746,12 +4783,15 @@ pub trait TeamDefinitionRepository {
     ///
     /// Existing epic pins are immutable under this call; moving one is the
     /// separate migration authority below.
+    /// `expected_operational_domain_bundle_hash` is the context read with
+    /// `selection.expected`; definition equality alone is not a complete CAS.
     ///
     /// # Errors
     /// Refuses a missing or hash-mismatched revision.
     fn set_project_team_definition_default(
         &self,
         selection: &ProjectTeamDefinitionDefault,
+        expected_operational_domain_bundle_hash: Option<&ContentHash>,
     ) -> RepositoryResult<()>;
 
     /// Read the selected project default.
@@ -6160,6 +6200,20 @@ pub trait RealmRepository {
         project_id: ProjectId,
         task_id: TaskId,
     ) -> RepositoryResult<SnapshotEnvelope<Option<TaskInspection>>>;
+
+    /// Take a Realm-qualified census of every persisted native binding.
+    ///
+    /// The rows and the cursor are read in one transaction, so a reader can
+    /// treat the answer as one consistent moment rather than as a series of
+    /// reads another writer could interleave. Closed runs are included: a
+    /// retired binding is still evidence, and omitting it would make the census
+    /// silently narrower than the table it claims to describe.
+    ///
+    /// # Errors
+    /// Backend failures only.
+    fn snapshot_binding_census(
+        &self,
+    ) -> RepositoryResult<SnapshotEnvelope<Vec<RuntimeBindingCensusEntry>>>;
 
     /// The revision one command target currently stands at, or `None` when the
     /// target does not exist in this project.

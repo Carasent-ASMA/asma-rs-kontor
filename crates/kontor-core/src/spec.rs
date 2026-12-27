@@ -14,6 +14,18 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+crate::closed_enum! {
+    /// Authority resolved from delivery selectors and frozen with a roster.
+    CoreTeamSeatPurpose, "CoreTeamSeatPurpose" {
+        /// Closes architecture and product questions.
+        ArchitectureCloser => "architecture_closer",
+        /// Closes process and routing questions.
+        ProcessCloser => "process_closer",
+        /// Owns the epic's delivery seats.
+        Control => "control",
+    }
+}
+
 use crate::naming::{NameSeparator, NativeNameTemplate, NativeNameToken};
 
 /// Raw reasoning-effort ids exposed by supported runtimes.
@@ -79,29 +91,11 @@ pub struct ModelRung {
 
 impl ModelRung {
     /// Validate one route independently of a live provider catalog.
-    ///
-    /// The DeepSeek V4 Pro family is denied at the domain boundary. It was
-    /// previously reachable through a runtime-only fallback even though the
-    /// governed catalog did not expose it, so catalog omission alone was not a
-    /// sufficient exclusion.
     pub fn validate(&self) -> crate::DomainResult<()> {
         if self.provider.0.trim().is_empty() || self.model.0.trim().is_empty() {
             return Err(crate::DomainError::invalid(
                 "ModelRung",
                 "a model rung must name both provider and model",
-            ));
-        }
-        let normalized: String = self
-            .model
-            .0
-            .chars()
-            .filter(|character| character.is_ascii_alphanumeric())
-            .flat_map(char::to_lowercase)
-            .collect();
-        if normalized.contains("deepseekv4pro") {
-            return Err(crate::DomainError::invalid(
-                "ModelRung",
-                "the model route is excluded by deployment policy",
             ));
         }
         Ok(())
@@ -2184,8 +2178,6 @@ pub struct BudgetBounds {
 
 impl BudgetBounds {
     /// The largest integer the authorization table can store.
-    ///
-    /// ponytail: SQLite INTEGER is signed; `u64::MAX` would clamp on write.
     const STORABLE_MAX: u64 = i64::MAX as u64;
 
     /// No per-run ceiling. Quota headroom and capacity, not this row, govern.
@@ -2202,7 +2194,7 @@ impl BudgetBounds {
         }
     }
 
-    /// Whether this is the omitted-arm sentinel, not a caller-stated ceiling.
+    /// Whether this matches the reserved storage tuple. A receipt must separately prove omission.
     #[must_use]
     pub fn is_unconstrained(self) -> bool {
         self == Self::unconstrained()
@@ -2223,6 +2215,44 @@ impl BudgetBounds {
             return Err(DomainError::invalid(
                 "BudgetBounds",
                 "every bound must be positive",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validate that the bounds fit SQLite's signed integer columns without loss.
+    ///
+    /// # Errors
+    /// Rejects zero bounds and values outside the storage range.
+    pub fn validate_storable(&self) -> DomainResult<()> {
+        self.validate()?;
+        if [
+            self.max_tokens,
+            self.max_commands,
+            self.max_duration_seconds,
+            self.max_cost.minor_units,
+        ]
+        .into_iter()
+        .any(|bound| bound > Self::STORABLE_MAX)
+        {
+            return Err(DomainError::invalid(
+                "BudgetBounds",
+                "every bound must fit a signed 64-bit integer",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validate a caller-stated arming budget.
+    ///
+    /// # Errors
+    /// Rejects bounds that cannot be stored and the tuple reserved for omission.
+    pub fn validate_explicit_arming(&self) -> DomainResult<()> {
+        self.validate_storable()?;
+        if self.is_unconstrained() {
+            return Err(DomainError::invalid(
+                "BudgetBounds",
+                "the omitted-budget values are reserved for omission",
             ));
         }
         Ok(())
@@ -4702,9 +4732,11 @@ closed_enum! {
     HoldLiftCondition, "HoldLiftCondition" {
         /// Only a human lifts it, by arming.
         ///
-        /// The default, and what every existing hold means: a hold recorded
-        /// before this type existed said nothing about lifting, and must not
-        /// acquire a self-lift it was never given.
+        /// This is a stated condition, never a default: a caller must name it,
+        /// and it is accepted only with an owner, a reason code and a review
+        /// date. A hold recorded before this type existed is read as `manual`
+        /// because it said nothing about lifting and must not acquire a
+        /// self-lift it was never given.
         Manual => "manual",
         /// Kickoff finished: the graph is externally bound, and every task it
         /// owns has somewhere to run.
@@ -4720,6 +4752,49 @@ closed_enum! {
         /// fact admission itself produces — so a kickoff hold that waited on
         /// one would be waiting on the thing it is holding back.
         KickoffReady => "kickoff_ready",
+        /// A named dependency task reached `done`.
+        ///
+        /// The hold names the exact task it waits on, so "the dependency is
+        /// done" is a fact about one durable row rather than a judgement about
+        /// a prose reason. A dependency that fails or is cancelled never
+        /// satisfies it: those are outcomes, not completion.
+        DependencyDone => "dependency_done",
+        /// The recorded review date arrived.
+        ///
+        /// This is the self-lifting spelling of a review. At the date the owner
+        /// resumes the work, closes it, or renews it once; a hold that records
+        /// this condition chooses the first instead of waiting to be asked.
+        ReviewDate => "review_date",
+    }
+}
+
+closed_enum! {
+    /// Why work is held, in the closed vocabulary REQ-008 names.
+    ///
+    /// A prose reason reads well and decides nothing. This is the part a
+    /// report, a sweep and an owner can act on without interpreting English.
+    HoldReasonCode, "HoldReasonCode" {
+        /// Waiting on one named dependency.
+        WaitingOnDependency => "waiting_on_dependency",
+        /// Waiting on capacity.
+        WaitingOnCapacity => "waiting_on_capacity",
+        /// Waiting on one named decision.
+        WaitingOnDecision => "waiting_on_decision",
+        /// Waiting on an external party.
+        WaitingOnExternalParty => "waiting_on_external_party",
+        /// Deliberately set aside by the operator.
+        Deprioritised => "deprioritised",
+    }
+}
+
+closed_enum! {
+    /// The typed human attention a hold can raise.
+    ///
+    /// Typed rather than prose so a notification channel, a collector and an
+    /// operator all select on the same value instead of matching a sentence.
+    HoldAttentionCode, "HoldAttentionCode" {
+        /// The hold's review date passed and it is still holding.
+        ReviewOverdue => "hold_review_overdue",
     }
 }
 

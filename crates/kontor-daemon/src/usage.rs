@@ -55,6 +55,7 @@ use kontor_core::repository::{
     NewProviderUsageObservation, ProjectRepository, ProviderUsageObservation, RepositoryError,
 };
 use kontor_core::spec::ProviderQuotaSource;
+use kontor_runtime_paseo::client::{PaseoRpc, PaseoTransport};
 use secrecy::{ExposeSecret, SecretString};
 use tracing::{debug, info, warn};
 
@@ -347,6 +348,8 @@ pub struct UsagePoller {
     homes: ProviderHomes,
     client: reqwest::Client,
     exact_reporter: Option<Arc<dyn ExactProviderUsageReporter>>,
+    /// The Paseo of the plane that opted into the ZeroSub pool, if one did.
+    zerosub: Option<Arc<dyn PaseoTransport>>,
     backoffs: Arc<backoff::ProbeBackoffs>,
 }
 
@@ -389,6 +392,16 @@ impl UsagePoller {
     /// Compose a poller over the accounts registered in a state root.
     #[must_use]
     pub fn discover(state_root: &Path) -> Self {
+        let settings = crate::runtimes::read(state_root).unwrap_or_default();
+        Self::discover_with_runtimes(state_root, &settings)
+    }
+
+    /// Compose from selected host YAML, without re-reading a legacy runtime file.
+    #[must_use]
+    pub fn discover_with_runtimes(
+        state_root: &Path,
+        settings: &crate::runtimes::RuntimeSettings,
+    ) -> Self {
         Self {
             homes: ProviderHomes::discover(state_root),
             // A failed builder falls back to the default client rather than
@@ -399,6 +412,10 @@ impl UsagePoller {
                 .build()
                 .unwrap_or_default(),
             exact_reporter: None,
+            // A runtimes file that does not read is the daemon's own startup
+            // refusal to make; here it only means no pool is opted in.
+            zerosub: crate::runtimes::zerosub_transport(settings)
+                .map(|paseo| Arc::new(paseo) as Arc<dyn PaseoTransport>),
             backoffs: Arc::new(backoff::ProbeBackoffs::load(state_root)),
         }
     }
@@ -480,7 +497,7 @@ impl UsagePoller {
     ///
     /// A home can contain more than one credential document during migration.
     /// Route identity therefore selects the vendor first; token-shape discovery
-    /// cannot silently turn a `claude-work` preflight into a Codex observation.
+    /// cannot silently turn a `claude-b` preflight into a Codex observation.
     pub async fn probe_provider(
         &self,
         profile: &AccountProfile,
@@ -530,6 +547,14 @@ impl UsagePoller {
         if let Some(reporter) = self.exact_reporter.as_ref() {
             return reporter.probe(profile, provider).await;
         }
+        // The plain `claude` spelling selects no login of its own; on an
+        // opted-in host it is the ZeroSub pool, and only ZeroSub can say
+        // whether the pool has room (ASMA-8433).
+        if provider == ProviderApi::Claude.provider()
+            && let Some(paseo) = self.zerosub.as_deref()
+        {
+            return zerosub_pool_reading(paseo).await;
+        }
         if profile.credential_ref.kind != CredentialReferenceKind::ConfigHome {
             return Err(ProviderUsageProbeFailure::Unsupported);
         }
@@ -562,6 +587,97 @@ impl UsagePoller {
             .map_err(|_| ProviderUsageProbeFailure::Unreachable)?;
         decode_usage_response(api, response, strict).await
     }
+}
+
+/// ZeroSub's `zerosub.state` answer, reduced to what admission reads.
+///
+/// Labels, emails, organizations and usage figures are deliberately not
+/// fields: serde drops them, so nothing naming a person is ever held.
+#[derive(Debug, serde::Deserialize)]
+struct ZeroSubAnswer {
+    output: ZeroSubState,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct ZeroSubState {
+    accounts: Vec<ZeroSubAccount>,
+    /// Paseo provider id → the family ZeroSub routes it through.
+    providers: BTreeMap<String, String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ZeroSubAccount {
+    family: String,
+    status: String,
+    limited_until: Option<String>,
+}
+
+/// Ask ZeroSub, through the opted-in plane's Paseo, for the pool's state.
+async fn zerosub_pool_reading(
+    paseo: &dyn PaseoTransport,
+) -> Result<UsageReading, ProviderUsageProbeFailure> {
+    let request = PaseoRpc::zerosub_state(format!("kontor-zerosub-{}", uuid::Uuid::now_v7()));
+    let frame = paseo
+        .request(&request)
+        .await
+        .map_err(|_| ProviderUsageProbeFailure::Unreachable)?;
+    // A refusal here is ZeroSub absent, disabled or of another shape: no
+    // reading, so the pool simply earns no admission evidence.
+    let answer: ZeroSubAnswer = frame
+        .resolve(&request, "ZeroSubState")
+        .map_err(|_| ProviderUsageProbeFailure::Unsupported)?;
+    zerosub_reading(&answer.output)
+}
+
+/// What the pool can take (ASMA-8433, DEC-2/DEC-5 of the ZeroSub record).
+///
+/// The pool counts only while ZeroSub routes plain `claude` itself — a
+/// provider entry with its own login is left alone by ZeroSub, and a pool
+/// reading there would attest an account nobody chose. Then any ready Claude
+/// account means room; otherwise the pool is back when its *earliest*
+/// limited account resets, because ZeroSub moves to whichever returns first.
+/// Signed out, disabled or still checking with no reset to name is no
+/// reading at all, and stale evidence stops admitting on its own.
+fn zerosub_reading(state: &ZeroSubState) -> Result<UsageReading, ProviderUsageProbeFailure> {
+    let claude = ProviderApi::Claude.provider();
+    if state.providers.get(claude).map(String::as_str) != Some(claude) {
+        return Err(ProviderUsageProbeFailure::Unsupported);
+    }
+    let accounts = state
+        .accounts
+        .iter()
+        .filter(|account| account.family == claude);
+    let reading = |limit_reached, windows| UsageReading {
+        provider: claude.to_owned(),
+        limit_reached,
+        windows,
+        credits_exhausted: false,
+    };
+    if accounts.clone().any(|account| account.status == "ready") {
+        return Ok(reading(false, Vec::new()));
+    }
+    accounts
+        .filter(|account| account.status == "limited")
+        .filter_map(|account| {
+            account
+                .limited_until
+                .as_deref()?
+                .parse::<jiff::Timestamp>()
+                .ok()
+        })
+        .min()
+        .map(|resets_at| {
+            reading(
+                true,
+                vec![kontor_core::quota::QuotaWindow {
+                    kind: kontor_core::quota::QuotaWindowKind::Session,
+                    resets_at,
+                    used_percent: 100,
+                }],
+            )
+        })
+        .ok_or(ProviderUsageProbeFailure::Unauthorized)
 }
 
 async fn decode_usage_response(
@@ -604,7 +720,7 @@ async fn decode_usage_response(
 /// compare-and-swap are each logged and stepped over, because the alternative is
 /// one unreachable account stopping the Realm from observing the others.
 pub async fn poll_once(poller: &UsagePoller, state: &ApiState) -> usize {
-    if poller.homes().is_empty() && poller.exact_reporter.is_none() {
+    if poller.homes().is_empty() && poller.exact_reporter.is_none() && poller.zerosub.is_none() {
         return 0;
     }
     let projects = match state.with_store(kontor_store::SqliteStore::list_projects) {
@@ -690,7 +806,7 @@ fn log_poll_failure(profile: &AccountProfile, failure: &impl fmt::Display) {
 /// Record one account reading under the provider aliases that can select it.
 ///
 /// The vendor endpoint names the family (`claude`), while the scheduler routes
-/// a concrete account through its alias (`claude-work`). A profile with no
+/// a concrete account through its alias (`claude-b`). A profile with no
 /// declared aliases keeps the family spelling for backwards compatibility.
 fn record_for_profile(state: &ApiState, profile: &AccountProfile, reading: &UsageReading) -> usize {
     let aliases = match kontor_accounts::selectable_providers(profile) {
@@ -840,7 +956,7 @@ fn unchanged(row: &kontor_core::repository::ProviderQuotaState, evidence: &Conte
 /// has just come up is exactly when its quota rows are most likely to be stale,
 /// because anything that happened while it was down happened unobserved.
 pub async fn poll_until_stopped(poller: UsagePoller, state: ApiState) {
-    if poller.homes().is_empty() {
+    if poller.homes().is_empty() && poller.zerosub.is_none() {
         debug!("no credential homes are registered; the usage poller will not run");
         return;
     }
@@ -887,6 +1003,65 @@ mod tests {
         ProjectRepository,
     };
     use kontor_core::spec::ProviderQuotaKind;
+
+    /// ASMA-8433: one `zerosub.state` answer, shaped as ZeroSub 1.2.1 sends it
+    /// over Paseo 0.11.1, read for the pool route `claude`.
+    #[test]
+    fn the_zerosub_pool_reads_ready_limited_and_unrouted() {
+        let answer = |providers: serde_json::Value, claude: [(&str, Option<&str>); 2]| {
+            let account = |family: &str, (status, until): (&str, Option<&str>)| {
+                serde_json::json!({
+                    "id": "a", "family": family, "label": "Work", "kind": "subscription",
+                    "email": "person@example.com", "plan": "team", "organization": "Org",
+                    "status": status, "isDefault": false, "limitedUntil": until,
+                    "usage": null, "agentCount": 0, "home": "/h",
+                })
+            };
+            let state = serde_json::json!({ "requestId": "r", "output": {
+                "accounts": [
+                    account("codex", ("ready", None)),
+                    account("claude", claude[0]),
+                    account("claude", claude[1]),
+                ],
+                "agents": [], "logins": [], "providers": providers,
+                "canReopen": true, "showComposerPill": true, "warnings": [],
+            }});
+            let answer: ZeroSubAnswer = serde_json::from_value(state).expect("the 1.2.1 shape");
+            zerosub_reading(&answer.output)
+        };
+        let routed = serde_json::json!({ "claude": "claude", "codex": "codex" });
+        let soon = "2026-10-14T03:33:31.000Z";
+        let later = "2026-10-15T00:00:00Z";
+
+        let ready = answer(routed.clone(), [("limited", Some(later)), ("ready", None)])
+            .expect("one ready account is room");
+        assert_eq!(observe(&ready).kind, ProviderQuotaKind::Available);
+        assert_eq!(ready.provider, "claude");
+
+        let limited = answer(
+            routed.clone(),
+            [("limited", Some(later)), ("limited", Some(soon))],
+        )
+        .expect("all limited is a reset to wait for");
+        let observed = observe(&limited);
+        assert_eq!(observed.kind, ProviderQuotaKind::Exhausted);
+        assert_eq!(
+            observed.resets_at,
+            Some(soon.parse().unwrap()),
+            "the earliest reset"
+        );
+
+        assert_eq!(
+            answer(routed, [("signed_out", None), ("disabled", None)]).unwrap_err(),
+            ProviderUsageProbeFailure::Unauthorized
+        );
+        // ZeroSub leaves a `claude` entry with its own login alone.
+        let own_login = serde_json::json!({ "codex": "codex" });
+        assert_eq!(
+            answer(own_login, [("ready", None), ("ready", None)]).unwrap_err(),
+            ProviderUsageProbeFailure::Unsupported
+        );
+    }
 
     fn probe_profile(state: &ApiState, provider: &str) -> AccountProfile {
         let project_id = ProjectId::generate();
@@ -1007,8 +1182,8 @@ mod tests {
         )
         .unwrap();
         let state = daemon.state();
-        let claude = probe_profile(&state, "claude-work");
-        let codex = probe_profile(&state, "codex-personal");
+        let claude = probe_profile(&state, "claude-b");
+        let codex = probe_profile(&state, "codex-a");
         let reporter = Arc::new(ProbeReporter {
             throttle_claude: true,
             ..ProbeReporter::default()
@@ -1034,7 +1209,7 @@ mod tests {
                 .with_store(|store| store.latest_provider_usage_observation(
                     claude.project_id,
                     claude.id,
-                    "claude-work"
+                    "claude-b"
                 ))
                 .unwrap()
                 .is_none()
@@ -1044,7 +1219,7 @@ mod tests {
                 .with_store(|store| store.latest_provider_usage_observation(
                     codex.project_id,
                     codex.id,
-                    "codex-personal"
+                    "codex-a"
                 ))
                 .unwrap()
                 .is_some()
@@ -1053,7 +1228,7 @@ mod tests {
         let restarted =
             UsagePoller::with_exact_reporter(directory.path(), Arc::clone(&reporter) as Arc<_>);
         assert!(matches!(
-            restarted.probe_provider(&claude, "claude-work").await,
+            restarted.probe_provider(&claude, "claude-b").await,
             Err(ProviderUsageProbeFailure::Throttled {
                 retry_after_seconds: 1..=600
             })
@@ -1096,21 +1271,21 @@ mod tests {
             RuntimeRegistry::new(),
         )
         .unwrap();
-        let profile = probe_profile(&daemon.state(), "claude-work");
+        let profile = probe_profile(&daemon.state(), "claude-b");
         let reporter = Arc::new(Once::default());
         let poller =
             UsagePoller::with_exact_reporter(directory.path(), Arc::clone(&reporter) as Arc<_>);
         assert!(matches!(
-            poller.probe_provider(&profile, "claude-work").await,
+            poller.probe_provider(&profile, "claude-b").await,
             Err(ProviderUsageProbeFailure::Throttled { .. })
         ));
         assert!(matches!(
-            poller.probe_provider(&profile, "claude-work").await,
+            poller.probe_provider(&profile, "claude-b").await,
             Err(ProviderUsageProbeFailure::Throttled { .. })
         ));
         assert_eq!(reporter.0.load(std::sync::atomic::Ordering::SeqCst), 1);
         tokio::time::sleep(Duration::from_millis(1100)).await;
-        assert!(poller.probe_provider(&profile, "claude-work").await.is_ok());
+        assert!(poller.probe_provider(&profile, "claude-b").await.is_ok());
         assert_eq!(
             reporter.0.load(std::sync::atomic::Ordering::SeqCst),
             2,
@@ -1121,18 +1296,12 @@ mod tests {
     #[tokio::test]
     async fn usage_collector_refreshes_unchanged_evidence_automatically_inside_the_window() {
         let directory = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(
-            directory
-                .path()
-                .join(PROVIDER_HOMES_DIR)
-                .join("codex-personal"),
-        )
-        .unwrap();
+        std::fs::create_dir_all(directory.path().join(PROVIDER_HOMES_DIR).join("codex-a")).unwrap();
         let mut config = DaemonConfig::at(directory.path()).with_port(0);
         config.evidence_window_seconds = 2;
         let daemon = Daemon::start(config, RuntimeRegistry::new()).unwrap();
         let state = daemon.state();
-        let profile = probe_profile(&state, "codex-personal");
+        let profile = probe_profile(&state, "codex-a");
         let reporter = Arc::new(ProbeReporter::default());
         let poller = UsagePoller::with_exact_reporter(directory.path(), reporter as Arc<_>);
         let mut appends = state.signals().appends();
@@ -1141,7 +1310,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 appends.changed().await.unwrap();
-                let observed = state.with_store(|store| store.latest_provider_usage_observation(profile.project_id,profile.id,"codex-personal")).unwrap().unwrap();
+                let observed = state.with_store(|store| store.latest_provider_usage_observation(profile.project_id,profile.id,"codex-a")).unwrap().unwrap();
                 if let Some((id, at)) = first {
                     if observed.id != id { assert!(observed.observed_at > at); break; }
                 } else { first = Some((observed.id,observed.observed_at)); }
@@ -1170,21 +1339,21 @@ mod tests {
     fn each_subdirectory_is_approved_under_its_own_name_and_files_are_not() {
         let directory = tempfile::tempdir().expect("a temporary directory");
         let root = directory.path().join(PROVIDER_HOMES_DIR);
-        std::fs::create_dir_all(root.join("codex-work")).expect("a home");
-        std::fs::create_dir_all(root.join("codex-personal")).expect("a home");
+        std::fs::create_dir_all(root.join("codex-b")).expect("a home");
+        std::fs::create_dir_all(root.join("codex-a")).expect("a home");
         std::fs::write(root.join("notes.txt"), b"not a home").expect("a stray file");
 
         let homes = ProviderHomes::discover(directory.path());
         assert_eq!(homes.len(), 2);
-        assert!(homes.get(&alias("codex-work")).is_some());
-        assert!(homes.get(&alias("codex-personal")).is_some());
+        assert!(homes.get(&alias("codex-b")).is_some());
+        assert!(homes.get(&alias("codex-a")).is_some());
     }
 
     #[test]
     fn an_alias_is_looked_up_and_never_joined_so_traversal_matches_nothing() {
         let directory = tempfile::tempdir().expect("a temporary directory");
         let root = directory.path().join(PROVIDER_HOMES_DIR);
-        std::fs::create_dir_all(root.join("codex-work")).expect("a home");
+        std::fs::create_dir_all(root.join("codex-b")).expect("a home");
         let homes = ProviderHomes::discover(directory.path());
 
         // The domain refuses the shape outright, and even if it did not there is
@@ -1198,14 +1367,11 @@ mod tests {
     fn the_approved_paths_are_not_printed_at_any_verbosity() {
         let directory = tempfile::tempdir().expect("a temporary directory");
         let root = directory.path().join(PROVIDER_HOMES_DIR);
-        std::fs::create_dir_all(root.join("codex-work")).expect("a home");
+        std::fs::create_dir_all(root.join("codex-b")).expect("a home");
         let homes = ProviderHomes::discover(directory.path());
 
         let rendered = format!("{homes:?}");
-        assert!(
-            rendered.contains("codex-work"),
-            "the alias is safe to print"
-        );
+        assert!(rendered.contains("codex-b"), "the alias is safe to print");
         assert!(rendered.contains("<redacted>"));
         assert!(!rendered.contains(PROVIDER_HOMES_DIR));
     }
@@ -1269,14 +1435,14 @@ mod tests {
     #[test]
     fn a_claude_custom_home_selects_its_scoped_keychain_service() {
         assert_eq!(
-            claude_keychain_service(Path::new("/tmp/kontor/provider-homes/claude-work"))
+            claude_keychain_service(Path::new("/tmp/kontor/provider-homes/claude-b"))
                 .expect("a UTF-8 path"),
-            "Claude Code-credentials-20ebd982"
+            "Claude Code-credentials-2f5908b9"
         );
         assert_eq!(
-            claude_keychain_service(Path::new("/tmp/kontor/provider-homes/claude-personal"))
+            claude_keychain_service(Path::new("/tmp/kontor/provider-homes/claude-a"))
                 .expect("a UTF-8 path"),
-            "Claude Code-credentials-2c102035"
+            "Claude Code-credentials-a859d754"
         );
     }
 
@@ -1300,11 +1466,11 @@ mod tests {
     #[test]
     fn an_exact_account_alias_selects_only_its_vendor_family() {
         assert_eq!(
-            ProviderApi::for_provider("codex-personal"),
+            ProviderApi::for_provider("codex-a"),
             Some(ProviderApi::Codex)
         );
         assert_eq!(
-            ProviderApi::for_provider("claude-work"),
+            ProviderApi::for_provider("claude-b"),
             Some(ProviderApi::Claude)
         );
         assert_eq!(ProviderApi::for_provider("opencode"), None);
@@ -1365,7 +1531,7 @@ mod tests {
                     harness: RuntimeKindKey::parse("paseo").expect("a runtime"),
                     credential_ref: CredentialReference {
                         kind: CredentialReferenceKind::Keychain,
-                        alias: CredentialAlias::parse("codex-work").expect("an alias"),
+                        alias: CredentialAlias::parse("codex-b").expect("an alias"),
                     },
                     environment: empty.clone(),
                     routing: empty.clone(),
@@ -1470,7 +1636,7 @@ mod tests {
             .expect("a document");
         let routing = CanonicalDocument::from_value(&serde_json::json!({
             "schema_version": 1,
-            "selectable_providers": ["claude-work"]
+            "selectable_providers": ["claude-b"]
         }))
         .expect("a routing document");
         let profile = state.with_store(|store| {
@@ -1491,7 +1657,7 @@ mod tests {
                     harness: RuntimeKindKey::parse("paseo").expect("a runtime"),
                     credential_ref: CredentialReference {
                         kind: CredentialReferenceKind::ConfigHome,
-                        alias: CredentialAlias::parse("claude-work").expect("an alias"),
+                        alias: CredentialAlias::parse("claude-b").expect("an alias"),
                     },
                     environment: empty.clone(),
                     routing,
@@ -1505,7 +1671,7 @@ mod tests {
                 .set_provider_quota_state(&NewProviderQuotaState {
                     project_id,
                     account_profile_id,
-                    provider: "claude-work".into(),
+                    provider: "claude-b".into(),
                     state: ProviderQuotaKind::Available,
                     resets_at: None,
                     windows: stale.clone(),
@@ -1549,9 +1715,7 @@ mod tests {
             .with_store(|store| store.list_provider_quota_states(project_id))
             .expect("the read succeeds")
             .into_iter()
-            .find(|row| {
-                row.account_profile_id == account_profile_id && row.provider == "claude-work"
-            })
+            .find(|row| row.account_profile_id == account_profile_id && row.provider == "claude-b")
             .expect("the row is still there");
         assert_eq!(restored.windows, observed, "the live reading wins");
         assert_eq!(restored.source, ProviderQuotaSource::ProviderReport);

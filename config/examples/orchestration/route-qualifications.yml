@@ -1,0 +1,12 @@
+# Route-qualification records. This file is published and activated through the
+# policy path; the activation record binds its exact bytes, so this file carries
+# no activation flag or timestamp. It is not fleet policy and not host.yml.
+#
+# A record proves one working provider/harness route for one canonical fleet
+# model, its canonical id/vendor, its route-native launch id and a stated effort
+# subset. The record hash is SHA-256 over these fields, in order, as
+# `key=value` lines joined by newlines (no trailing newline): route, harness,
+# model, canonical_model_id, canonical_vendor, route_model_id, efforts (declared
+# order, comma-separated), revision.
+schema_version: 1
+records: []

@@ -18,6 +18,7 @@
 use std::path::PathBuf;
 
 mod consultation_guard;
+mod delivery_command_guard;
 
 use clap::Parser;
 use kontor_mcp::{CallerTier, KontorMcp, ServeProfile, connect, serve_stdio};
@@ -82,6 +83,12 @@ async fn main() -> std::process::ExitCode {
     // a hook runner might not treat as a refusal. An argument that is not
     // UTF-8 is malformed the same way.
     let argv: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if argv
+        .first()
+        .is_some_and(|flag| flag == "--delivery-command-guard")
+    {
+        return delivery_command_guard::run(&argv[1..]);
+    }
     if argv
         .first()
         .is_some_and(|flag| flag == "--consultation-tool-guard")

@@ -49,6 +49,158 @@ fn at(text: &str) -> Timestamp {
     parse_utc_timestamp(text).expect("a canonical UTC timestamp")
 }
 
+/// Build a database whose schema is exactly the ordered migration prefix
+/// through `version`.
+///
+/// The fixture reads the same immutable scripts the store applies and runs
+/// them in order, with reference enforcement lifted for the table rebuilds
+/// exactly as the bootstrapper does. `0001` deliberately does not install the
+/// Realm row — the bootstrapper writes it — so the fixture writes the same row
+/// here. Nothing is dropped or hand-edited: the result is the shape a real
+/// database of that generation had.
+fn historical_database(path: &Path, version: i64) -> RealmId {
+    assert!(
+        matches!(version, 128 | 129),
+        "this fixture reconstructs only the two historical prefixes under test"
+    );
+    let connection = rusqlite::Connection::open(path).expect("the historical fixture opens");
+    connection
+        .pragma_update(None, "foreign_keys", false)
+        .expect("reference enforcement is lifted for the prefix");
+    let migrations = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+    let mut scripts: Vec<(i64, PathBuf)> = std::fs::read_dir(&migrations)
+        .expect("the migration directory reads")
+        .map(|entry| entry.expect("a migration entry").path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "sql"))
+        .map(|path| {
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .expect("a migration filename");
+            let number = name
+                .split('_')
+                .next()
+                .and_then(|number| number.parse::<i64>().ok())
+                .expect("a numeric migration prefix");
+            (number, path)
+        })
+        .collect();
+    scripts.sort_by_key(|(number, _)| *number);
+    let mut applied = 0;
+    for (number, path) in scripts {
+        if number > version {
+            break;
+        }
+        applied += 1;
+        assert_eq!(
+            number, applied,
+            "the historical migration prefix must be contiguous"
+        );
+        let script = std::fs::read_to_string(&path).expect("a migration script reads");
+        connection
+            .execute_batch(&script)
+            .expect("the historical migration applies");
+    }
+    assert_eq!(
+        applied, version,
+        "the prefix ends at the requested generation"
+    );
+    let realm = RealmId::generate();
+    connection
+        .execute(
+            "INSERT INTO realm_metadata
+                 (singleton, realm_id, schema_version, created_at, display_label)
+             VALUES (1, ?1, 1, ?2, NULL)",
+            rusqlite::params![realm.to_string(), at("2026-10-03T18:00:00Z").to_string()],
+        )
+        .expect("the fixture Realm row is written");
+    let stored: i64 = connection
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .expect("the historical version reads");
+    assert_eq!(stored, version);
+    connection
+        .pragma_update(None, "foreign_keys", true)
+        .expect("reference enforcement is restored");
+    realm
+}
+
+fn table_exists(connection: &rusqlite::Connection, table: &str) -> bool {
+    connection
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            [table],
+            |row| row.get::<_, i64>(0),
+        )
+        .expect("the schema reads")
+        == 1
+}
+
+fn column_exists(connection: &rusqlite::Connection, table: &str, column: &str) -> bool {
+    connection
+        .query_row(
+            &format!("SELECT count(*) FROM pragma_table_info('{table}') WHERE name = ?1"),
+            [column],
+            |row| row.get::<_, i64>(0),
+        )
+        .expect("the table shape reads")
+        == 1
+}
+
+/// Prove the fixture is the generation it claims, not a newer schema with a
+/// lowered `user_version`.
+fn assert_historical_shape(path: &Path, version: i64) {
+    let connection = rusqlite::Connection::open(path).expect("the historical fixture reads");
+    let stored: i64 = connection
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .expect("the version reads");
+    assert_eq!(stored, version);
+    assert!(
+        table_exists(&connection, "execution_hold_conditions"),
+        "v101 hold conditions exist at both generations"
+    );
+    assert!(
+        !column_exists(&connection, "execution_hold_conditions", "review_by"),
+        "the v136 rebuild must not be present before the upgrade"
+    );
+    // ASMA-8520 rewound these fixtures past 0136 so the retained attention
+    // table could not collide with the replayed migration. #431's ordered
+    // prefix is the stronger form of that repair: the pre-upgrade fixture now
+    // proves the table is absent rather than merely dropping it.
+    assert!(
+        !table_exists(&connection, "execution_hold_attention"),
+        "v136 attention records must not exist before the upgrade"
+    );
+    assert!(
+        !table_exists(&connection, "operational_gaps"),
+        "v135 gaps must not exist before the upgrade"
+    );
+    assert_eq!(
+        table_exists(&connection, "attestation_authority_keys"),
+        version >= 129,
+        "v129 key authority exists only from 129"
+    );
+    assert!(
+        !table_exists(&connection, "prepared_attestation_tokens"),
+        "v130 prepared tokens must not exist at either generation"
+    );
+}
+
+fn assert_v136_shape(path: &Path) {
+    let connection = rusqlite::Connection::open(path).expect("the upgraded fixture reads");
+    let stored: i64 = connection
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .expect("the upgraded version reads");
+    assert_eq!(stored, SCHEMA_VERSION);
+    assert!(
+        table_exists(&connection, "execution_hold_attention"),
+        "the additive open must run v136"
+    );
+    assert!(
+        column_exists(&connection, "execution_hold_conditions", "review_by"),
+        "the additive open must install the v136 hold terms"
+    );
+}
+
 fn register_public_ledger_key(store: &SqliteStore) -> AttestationAuthorityScope {
     let project = ProjectId::generate();
     store
@@ -169,12 +321,8 @@ fn a_nonempty_public_authority_snapshot_is_refused_before_destination_creation()
 fn historical_pre129_files_retain_schema_refusal_and_additive_open_behavior() {
     let home = TempDir::new().expect("home");
     let database = home.path().join("kontor.db");
-    let store = SqliteStore::open(&database).expect("store");
-    let realm = store.realm_id();
-    drop(store);
-    let connection = rusqlite::Connection::open(&database).expect("fixture connection");
-    connection.execute_batch("DROP TABLE pr_review_subjects; DROP TRIGGER desk_adam_subjects_host_one_session; DROP TRIGGER desk_adam_subjects_bound_ad_hoc_seats_no_one; DROP TRIGGER desk_adam_subjects_bound_ad_hoc_hosts_no_one; DROP TABLE desk_adam_subjects; DROP TABLE durable_seat_declarations; DROP TABLE desks; DROP TABLE prepared_attestation_tokens; DROP TABLE attestation_token_heads; DROP TABLE attestation_authority_keys; DROP TABLE attestation_authority_heads; PRAGMA user_version=128;").expect("exact pre129 fixture");
-    drop(connection);
+    let realm = historical_database(&database, 128);
+    assert_historical_shape(&database, 128);
     let manifest = SnapshotManifest::describe(&database, realm, 128, at("2026-10-03T18:00:00Z"))
         .expect("legacy fixture manifest");
     std::fs::write(
@@ -190,13 +338,10 @@ fn historical_pre129_files_retain_schema_refusal_and_additive_open_behavior() {
         Err(BackupError::Verification { .. })
     ));
     assert!(!destination.exists());
-    assert_eq!(
-        SqliteStore::open(&database)
-            .expect("additive open")
-            .schema_version()
-            .expect("version"),
-        SCHEMA_VERSION
-    );
+    let upgraded = SqliteStore::open(&database).expect("additive open");
+    assert_eq!(upgraded.schema_version().expect("version"), SCHEMA_VERSION);
+    drop(upgraded);
+    assert_v136_shape(&database);
 }
 
 #[test]
@@ -335,10 +480,15 @@ fn assert_missing_or_zero_main_with_committed_wal_is_preserved(missing_main: boo
     );
     let names = listing(&directory);
 
-    assert!(matches!(
-        restore_snapshot(&snapshot.snapshot, &destination, at("2026-10-03T19:01:00Z")),
-        Err(BackupError::Verification { .. })
-    ));
+    let refused = restore_snapshot(&snapshot.snapshot, &destination, at("2026-10-03T19:01:00Z"))
+        .expect_err("a nonempty WAL is refused");
+    assert!(matches!(refused, BackupError::Verification { .. }));
+    assert!(
+        refused.to_string().contains("-wal")
+            && refused.to_string().contains("stop")
+            && refused.to_string().contains("retry"),
+        "the refusal tells the operator to stop the owner and retry: {refused}"
+    );
     assert_eq!(std::fs::read(&destination).ok(), main_before);
     assert_eq!(std::fs::read(&destination_wal).expect("preserved WAL"), wal);
     assert_eq!(std::fs::read(&destination_shm).expect("preserved SHM"), shm);
@@ -469,12 +619,8 @@ fn corrupted128_missing_token_tables_refuse_source_and_target_without_mutation()
 fn empty_historical129_token_absence_preserves_schema_refusal_and_additive_open() {
     let home = TempDir::new().expect("home");
     let database = home.path().join("kontor.db");
-    let store = SqliteStore::open(&database).expect("store");
-    let realm = store.realm_id();
-    drop(store);
-    let connection = rusqlite::Connection::open(&database).expect("fixture");
-    connection.execute_batch("DROP TABLE pr_review_subjects; DROP TRIGGER desk_adam_subjects_host_one_session; DROP TRIGGER desk_adam_subjects_bound_ad_hoc_seats_no_one; DROP TRIGGER desk_adam_subjects_bound_ad_hoc_hosts_no_one; DROP TABLE desk_adam_subjects; DROP TABLE durable_seat_declarations; DROP TABLE desks; DROP TABLE prepared_attestation_tokens; DROP TABLE attestation_token_heads; PRAGMA user_version=129;").expect("historical fixture");
-    drop(connection);
+    let realm = historical_database(&database, 129);
+    assert_historical_shape(&database, 129);
     let manifest = SnapshotManifest::describe(&database, realm, 129, at("2026-10-03T20:00:00Z"))
         .expect("manifest");
     std::fs::write(
@@ -488,13 +634,10 @@ fn empty_historical129_token_absence_preserves_schema_refusal_and_additive_open(
         Err(BackupError::Verification { .. })
     ));
     assert!(!destination.exists());
-    assert_eq!(
-        SqliteStore::open(&database)
-            .expect("additive open")
-            .schema_version()
-            .expect("version"),
-        SCHEMA_VERSION
-    );
+    let upgraded = SqliteStore::open(&database).expect("additive open");
+    assert_eq!(upgraded.schema_version().expect("version"), SCHEMA_VERSION);
+    drop(upgraded);
+    assert_v136_shape(&database);
 }
 
 fn name(text: &str) -> ExternalName {
@@ -536,6 +679,19 @@ fn listing(directory: &Path) -> Vec<String> {
         .collect();
     names.sort();
     names
+}
+
+/// No restore copy or its SQLite sidecars may remain in a state root.
+///
+/// `contains` rather than `ends_with(".partial")`: the residue under test is
+/// `.partial-wal` and `.partial-shm`, which a suffix check for `.partial`
+/// would miss.
+fn assert_no_partial_remains(directory: &Path, context: &str) {
+    let names = listing(directory);
+    assert!(
+        !names.iter().any(|entry| entry.contains(".partial")),
+        "{context}: {names:?}"
+    );
 }
 
 fn memory_document(text: &str) -> kontor_core::id::CanonicalDocument {
@@ -1108,13 +1264,7 @@ fn a_restore_refuses_a_taken_superseded_name_and_leaves_the_destination_intact()
         .integrity_check()
         .expect("and it is whole after the refusal");
     drop(reopened);
-    assert!(
-        !listing(&state_root)
-            .iter()
-            .any(|entry| entry.ends_with(".partial")),
-        "a refused restore leaves no copy behind: {:?}",
-        listing(&state_root)
-    );
+    assert_no_partial_remains(&state_root, "a refused restore leaves no copy behind");
 
     // With the collision cleared, the same restore succeeds and sets the
     // occupant aside under a name of its own.
@@ -1128,12 +1278,9 @@ fn a_restore_refuses_a_taken_superseded_name_and_leaves_the_destination_intact()
         7,
         "and the database it replaced is whole, under the superseded name"
     );
-    assert!(
-        !listing(&state_root)
-            .iter()
-            .any(|entry| entry.ends_with(".partial")),
-        "a successful restore leaves no copy behind: {:?}",
-        listing(&state_root)
+    assert_no_partial_remains(
+        &state_root,
+        "a successful restore leaves no copy or sidecar behind",
     );
 }
 
@@ -1190,6 +1337,10 @@ fn a_restore_reinstates_the_same_realm_and_refuses_a_different_one() {
         projects_in(&superseded),
         6,
         "the superseded file is whole, WAL folded in"
+    );
+    assert_no_partial_remains(
+        &source_root,
+        "a same-realm restore leaves no copy or sidecar behind",
     );
 
     // 3. Into a *different* initialized Realm: refused, and refused before the
@@ -1489,4 +1640,74 @@ fn memory_ledger_and_import_evidence_restore_while_fts_is_rebuilt() {
             .expect("receipt count");
         assert_eq!(count, 1, "the native receipt survives");
     }
+}
+
+#[test]
+fn a_restore_that_cannot_rebuild_memory_search_publishes_nothing() {
+    let home = TempDir::new().expect("a temporary directory");
+    let source = home.path().join("source.db");
+    let store = seeded(&source, 2);
+    let realm = store.realm_id();
+    let snapshot = create_snapshot(
+        &source,
+        &home.path().join("backups"),
+        at("2026-08-10T10:00:00Z"),
+    )
+    .expect("the snapshot is taken");
+    drop(store);
+
+    // The destination is the same Realm and has moved on, so a published
+    // snapshot is visibly different from what must remain after a refusal.
+    let destination_root = home.path().join("realm");
+    std::fs::create_dir_all(&destination_root).expect("the destination root");
+    let destination = destination_root.join("kontor.db");
+    std::fs::copy(&source, &destination).expect("the destination is a same-realm database");
+    let moved_on = SqliteStore::open(&destination).expect("the destination opens");
+    moved_on
+        .create_project(&NewProject {
+            id: ProjectId::generate(),
+            name: name("Written after the snapshot"),
+            root_path: name("/tmp/kontor-after-snapshot"),
+            created_at: at("2026-08-10T11:00:00Z"),
+        })
+        .expect("the destination moves on");
+    drop(moved_on);
+    assert_eq!(projects_in(&destination), 3);
+
+    // Make the snapshot unusable as a restore source for the reason under test:
+    // it is whole, same-realm and same-schema, but the disposable projection
+    // this build searches cannot be rebuilt from it. The manifest is rewritten
+    // so the refusal is the rebuild and not a digest mismatch.
+    rusqlite::Connection::open(&snapshot.snapshot)
+        .expect("the snapshot opens")
+        .execute("DROP TABLE memory_fts", [])
+        .expect("the projection is removed from the snapshot");
+    let described = SnapshotManifest::describe(
+        &snapshot.snapshot,
+        realm,
+        SCHEMA_VERSION,
+        at("2026-08-10T10:00:00Z"),
+    )
+    .expect("the altered snapshot is described");
+    std::fs::write(
+        SnapshotManifest::path_for(&snapshot.snapshot),
+        described.to_bytes().expect("the manifest renders"),
+    )
+    .expect("the altered manifest is written");
+
+    let refused = restore_snapshot(&snapshot.snapshot, &destination, at("2026-08-10T12:00:00Z"))
+        .expect_err("a restore that cannot rebuild search is refused");
+    assert!(
+        matches!(refused, BackupError::Verification { .. }),
+        "the refusal is a verification failure: {refused:?}"
+    );
+    assert_eq!(
+        projects_in(&destination),
+        3,
+        "the destination is never replaced by a database whose search index was not rebuilt"
+    );
+    assert_no_partial_remains(
+        &destination_root,
+        "a refused rebuild leaves no partial beside the destination",
+    );
 }

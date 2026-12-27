@@ -9,8 +9,8 @@
 //! contract growing.
 //!
 //! On top of it sits a **snapshot canary**: at this base the contract has exactly
-//! 229 mapped operations and exactly two allowlisted ones. The canary is not a
-//! claim that 229 is forever — it is what makes a later change to the daemon's
+//! 238 mapped operations and exactly two allowlisted ones. The canary is not a
+//! claim that 238 is forever — it is what makes a later change to the daemon's
 //! surface *fail here* rather than pass silently, so somebody has to decide
 //! whether the new operation gets a tool or a recorded deferral.
 //!
@@ -544,12 +544,12 @@ fn the_permission_decisions_match_the_runtimes_own_spelling() {
 
 #[test]
 fn the_snapshot_canary_holds_at_this_base() {
-    // Not "229 forever": this is what makes a later contract change fail here, so a
+    // Not "238 forever": this is what makes a later contract change fail here, so a
     // new operation gets a deliberate tool or a recorded deferral instead of
     // slipping past unreviewed.
     assert_eq!(
         http().count(),
-        229,
+        238,
         "the mapped-operation count changed; map the new operation or record a deferral"
     );
     // ASMA-8280 B-1: the registry's local operations — in-process handlers
@@ -557,7 +557,7 @@ fn the_snapshot_canary_holds_at_this_base() {
     // stand in for a route or slip onto the MCP surface.
     assert_eq!(
         REGISTRY.len() - http().count(),
-        1,
+        7,
         "the local-operation count changed; a local operation is a registry decision"
     );
     // Not every mapped operation is an advertised one. `CLI_ONLY` is subtracted
@@ -565,7 +565,7 @@ fn the_snapshot_canary_holds_at_this_base() {
     // context is actually charged for — and it has to move deliberately too.
     assert_eq!(
         http().count() - CLI_ONLY.len(),
-        228,
+        237,
         "the advertised tool count changed; a tool held off the listing is a budget decision"
     );
     assert_eq!(
@@ -577,7 +577,7 @@ fn the_snapshot_canary_holds_at_this_base() {
     // route serves the document itself and is not self-documented.
     assert_eq!(
         documented().len(),
-        230,
+        239,
         "the contract's operation count changed; parity must be re-decided"
     );
 }
@@ -608,10 +608,17 @@ fn the_tier_of_every_tool_is_the_one_the_daemon_requires() {
     use kontor_mcp::CallerTier;
     let expected: BTreeMap<&str, CallerTier> = BTreeMap::from([
         ("kontor_realm_get", CallerTier::Observer),
+        ("kontor_work_catalog_status", CallerTier::Observer),
+        ("kontor_work_catalog_sources", CallerTier::Observer),
+        ("kontor_work_catalog_entries", CallerTier::Observer),
+        ("kontor_work_catalog_native_status", CallerTier::Observer),
+        ("kontor_work_catalog_native_inventory", CallerTier::Observer),
         ("kontor_run_get", CallerTier::Observer),
+        ("kontor_runtime_bindings_list", CallerTier::Observer),
         ("kontor_task_get", CallerTier::Observer),
         ("kontor_open_questions_list", CallerTier::Observer),
         ("kontor_open_question_record", CallerTier::Operator),
+        ("kontor_operational_gap_record", CallerTier::Operator),
         // Durable desk seats (ASMA-8451): declaring a seat and reconciling a
         // desk's seats are operator work, as every other desk write is.
         ("kontor_desk_seats_list", CallerTier::Observer),
@@ -827,10 +834,23 @@ fn the_tier_of_every_tool_is_the_one_the_daemon_requires() {
         ("kontor_fleet_bundle_publish", CallerTier::Admin),
         ("kontor_fleet_bundle_activate", CallerTier::Admin),
         ("kontor_fleet_bundle_propose", CallerTier::Admin),
+        // Local operations have no route. Their tiers are enforced by the CLI
+        // gate before any handler runs.
+        ("kontor_git_policy", CallerTier::Observer),
+        ("kontor_git_worktree_add", CallerTier::Operator),
+        ("kontor_git_task_integrate", CallerTier::Operator),
+        ("kontor_guidance", CallerTier::Observer),
+        ("kontor_project_init", CallerTier::Operator),
+        ("kontor_shell_init", CallerTier::Observer),
         // The local read has no route. Choosing where a seat runs is operator
         // work, which admin inherits; an observer is not admitted. The CLI
         // enforces it before it reads the state root.
         ("kontor_fleet_policy_resolve", CallerTier::Operator),
+        // The provider-marker correction edits one runtime setting in the
+        // realm's operator-owned `runtimes.json`; it is configuration, so the
+        // whole pair is admin even though the preview writes nothing.
+        ("kontor_provider_marker_preview", CallerTier::Admin),
+        ("kontor_provider_marker_apply", CallerTier::Admin),
         ("kontor_capacity_get", CallerTier::Observer),
         ("kontor_capacity_refresh", CallerTier::Operator),
         ("kontor_capacity_observation_get", CallerTier::Observer),

@@ -1170,7 +1170,7 @@ async fn accounts(bundle: &mut Bundle) {
         .artifact(
             "runtime/account-secrecy.json",
             &json!({
-                "scanned_roots": ["target/kontor-pilot", "docs/evidence"],
+                "scanned_roots": ["target/kontor-pilot", "_docs/evidence"],
                 "needle_classes": [
                     "credential material planted inside each approved home",
                     "the canonical path of each approved home",
@@ -1643,6 +1643,7 @@ fn dispatch_decision(open_replay_gap: bool) -> (usize, Option<String>) {
             allowed_start: at("2026-08-12T00:00:00Z"),
             allowed_end: at("2026-08-20T00:00:00Z"),
             max_concurrency: 8,
+            budget: kontor_scheduler::model::AuthorizationBudget::Omitted,
         }),
         calendar: CalendarAdmission::unrestricted(),
         runtime: RuntimeAdmissionEvidence {

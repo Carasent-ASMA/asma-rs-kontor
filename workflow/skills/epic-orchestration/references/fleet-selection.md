@@ -1,0 +1,764 @@
+# Selected fleet enforcement
+
+Apply before launching, reusing, resuming, changing the brain of, or replacing
+any workflow seat, including supervisors, advisors and reviewers. Recovery and
+release authority do not grant model-selection authority. The selected fleet
+owns provider, account route, model, effort, chain order and eligibility.
+
+## Declare the fleet before placing seats
+
+1. Read the project's explicitly selected config folder and its fleet reference
+   (`{{ project.fleet }}`). Resolve the reference relative to that folder;
+   record the absolute fleet location and content hash, role/slot binding and
+   selection evidence in the owning plan or checkpoint. If the config exposes
+   several fleet references, require them to identify the same selected policy.
+2. Establish which revision governs this operation. On direct work, record the
+   authorized fleet snapshot selected by the plan/config through the supported
+   project procedure; no daemon is required. On governed work, read the selected
+   activated revision through the owning control plane. A file's presence, a
+   repository checkout or an authoring-only header does not prove selection.
+   An explicitly retained valid snapshot remains evidence; do not silently
+   switch to another checkout, newer file or runtime profile.
+3. If selection, file, validity or binding is missing, state the exact gap:
+   **a fleet must be selected, or created and selected, before this seat can
+   proceed**. Name the searched config location and affected role. The owner
+   locates and declares an existing fleet or prepares one through the project's
+   fleet-authoring procedure within existing authority. Ask the operator only
+   for an unresolved choice reserved to them. Never invent a roster or chain
+   from the runtime's model catalog to get past this requirement.
+
+## New Paseo-direct assignments
+
+When the project CLI supports master tracking, start each new team or advisor
+assignment with the saved project selection. Run
+`{{ project.cli.command }} fleet direct --binding-key KEY --host-file HOST`
+using the enrolled host mapping. Supply observed unavailable accounts and
+required vendor exclusions. The command refreshes the approved project
+revision and returns a proposal. Check its source, binding, validity window
+and any replica holds. A proposal grants no launch or review authority.
+
+Record the returned config directory and policy hash. Pass that directory
+as `KONTOR_CONFIG_DIR` to the assigned worker. Verify the native route before
+sending work. Keep the pin for continuations. A new independent assignment
+starts outside its predecessor's temporary environment. For work on a policy
+change or a plan with its own pin, use `--config-dir PATH` before `fleet`.
+Keep the machine default intact. Explicitly governed placements and formal
+reviews continue to use their own selected activation and authority.
+
+## Proportional guidance on Paseo-direct
+
+For a new delivery assignment use the selected route **and** a brief. The
+bare command above is for placement inspection. With assignment support,
+the coordinator runs the following before handing work to a seat.
+
+```sh
+{{ project.cli.command }} fleet direct --binding-key KEY --host-file HOST --assignment assignment.json
+```
+
+Supply one JSON object. Keep the first line of `brief` in the required
+handoff format. Include the complete outcome, scope, preserved work,
+acceptance checks and any required role instructions. The coordinator
+chooses the applicable role, stable operation class and risk from the work.
+A new goal gets a unique ID. Reuse it across retries. Treat consequential
+or uncertain work as consequential.
+
+```json
+{
+  "goal_id": "delivery-42",
+  "role": "SWE",
+  "operation": "behavior-test",
+  "risk": "routine",
+  "brief": "SWE • EXM-42 • Verify retry\nAdd a regression test for duplicate delivery. Preserve existing changes. Return evidence."
+}
+```
+
+After placement readback, send `guidance.prompt` intact as the task
+message. Keep the mandatory system instructions, role card, scope,
+independent review and runtime controls in force. Pin the assignment ID,
+profile, level and prompt digest in the existing handoff. Preserve active
+prompts. Check for an earlier effect before repeating delivery.
+`kontor guidance --request stdin` is a local read used by the workflow.
+It evaluates the context, ordered observations and settings without
+starting a worker or authorizing publication.
+
+For a new combination of project, selected provider, model revision,
+effort, binding, fleet, role, operation, risk and settings, routine work
+starts guided. Consequential work receives structured checks. A verified
+streak allows one minimal trial at a time on routine work. A failure or
+intervention calls for structured support until verified recovery. A verified recovery under that support steps
+back to guided. Inconclusive results break the streak. The latest 20
+completed observations in the same context are eligible. A trial is
+evidence gathering. It cannot establish that shorter instructions cause
+better performance.
+
+If an independent check disproves a verified result, keep the original
+receipt and use the same result command with `outcome` set to `failed`.
+Add `original_evidence_path` (absolute) and `original_evidence_hash`
+(the receipt's SHA-256) to the result file. The new receipt repeats the
+hash, assignment ID, original executor, verifier and outcome from the
+reassessment and supplies fresh `evidence`. Verify the counterexample and
+the reviewer's independence before recording it. Only one adverse
+reassessment is allowed. New comparable assignments see a failure at the
+original observation's position. Prior pins, settlements and delivery
+authority stay unchanged. Replaying either exact submission is safe.
+
+Optional `guidance` settings in `orchestration/tooling.yml` specify
+`minimum` (minimal, guided or structured), `verified_streak` (2 through 20)
+and `revision` (a string). The defaults are minimal, 2 and "1". Increase
+the revision when an alias changes its underlying model or the project
+changes the instructions materially. The minimum applies to the amount
+of support, never to the permission tier.
+
+### Dispatch a new routine assignment
+
+The placement owner can use the project's installed dispatch command for
+an admitted slot in an isolated task workspace. The
+`direct_delivery.roles` map in `orchestration/tooling.yml` pairs enabled
+fleet bindings with their exact roles. Its `modes` map selects a supported
+permission mode by native provider. Without that configuration use the
+project's existing placement procedure. Keep the same ownership, capacity,
+budget, role and checkout checks. Supply all contributor vendor exclusions
+for independent work. This command does not admit work, perform a formal
+review, take over a session or grant a provider change by itself.
+
+For ordinary supervised work from the placement owner outside a Paseo
+agent, dispatch can reuse the same idle seat. Both goals must qualify
+for supervision. The preceding assignment must have a verified terminal
+turn, an independent result and a retired watch. A failed independent
+check can lead to a correction. The selected account, model, effort,
+permission mode, role, checkout and placement must still match.
+
+Keep the physical session and its original labels. Reserve the next
+goal with fresh guidance, supervision and a unique message ID. Verify
+the previous turn again at release and check that the new input starts
+the next turn. On a lost acknowledgement observe the reserved operation.
+A busy session, another input or an unverified predecessor requires
+reconciliation. Never create a replacement to evade that check. Existing
+assignments without a recorded seat scope and separately bound formal
+reviews retain their original procedures.
+
+Send a correction with `fleet dispatch` to the same worker: new goal ID,
+current commit, the findings in the brief. First record the result of the
+job that holds the workspace. Use a chat message only for a hint while the
+job is open. A new goal does not reset a rejection counter. A closed worker
+that cannot take the correction (another lead, another route or no usable
+job record) does not block a new goal: a fresh worker starts.
+
+After a stop before the order is sent, run the same command again. The
+correction starts over with a new readiness message, so the worker may
+answer READY twice. A worker that is still working or has background work
+is never archived: wait until it finishes and run the command again. When
+a message says to archive this worker, archive it and run the same command
+again to start a fresh worker. If the worker was deleted, record the job as
+failed and dispatch a new goal instead. If the worker's newest job was never
+sent, run that job's command again or record it as failed; that recorded
+failure does not block a later correction.
+
+```sh
+{{ project.cli.command }} fleet dispatch --binding-key KEY --host-file HOST \
+  --assignment assignment.json --placement placement.json
+```
+
+Use the same brief and unique goal ID as above. The placement file contains
+`project_id`, `workspace_id`, absolute physical `cwd`, clean checkout
+`commit`, confirmed `epic` and `task`, and the authorized UTC `expires_at`
+in YYYY-MM-DDTHH:MM:SSZ format. Pass `--excluded-vendor` and
+`--unavailable-account` once per exclusion. Save the selected config
+directory with the work order. Never put secrets in the request.
+
+For a standalone ticket confirmed by the placement owner, supply
+`ticket_topic` in place of `epic`. Match the exact `DESK • TICKETS`
+project and its only `TSW • <task> • <ticket_topic>` for that ticket.
+Keep the task label and omit the epic label. A configured project pin
+still applies. This placement cannot authorize an epic review.
+
+For an ordinary watched task that needs untracked instruction adapters,
+first verify the installed project checker, all generated entries and their
+destinations against the trusted workspace. The placement owner may then
+pin the digest from `continuation.instruction_inventory(root)` as
+`instruction_digest`. This binds instruction files and relative links,
+including destination identity. File links must point to regular files.
+Skill links and workspace links to `.github`, `_docs` and `instructions`
+must point to directories. The pin covers the identity of each linked
+directory. The project governs its contents, which are outside the pin.
+A changed pin, projection or tracked path blocks launch.
+Only the exact untracked instruction entries are excluded from progress.
+Keep the pin through recovery. Omit it for a clean checkout.
+
+For an ordinary watched QA placement that reviews an externally generated
+instruction bundle, first have the project checker select the eligible sources
+and create the trusted pin. The placement adds exactly the two flat strings
+`qa_bundle` (the absolute canonical external directory) and `qa_digest` (its
+lowercase SHA-256). Both are mutually exclusive with `instruction_digest`
+and a formal review. This option is only for role `QA` and operation
+`independent-verification`.
+
+The bundle is a separate owned real directory outside the checkout containing
+only a regular UTF-8 `QA.md` and a real directory `links`. `QA.md` starts with
+the exact lines `Verified QA v1`, `Checkout: <canonical cwd>` and
+`Commit: <commit>`, followed by nonempty generated instruction text that
+references every link as `links/NNNN`. `links` holds 1 through 4096 flat
+relative symlinks named `0001`, `0002` and so on in contiguous order. Each
+link points directly to a canonical regular file outside the bundle, never a
+chain, using deterministic relative path text. The bundle supplies no
+executables or commands.
+
+Expose `verified_qa.pin(bundle: Path, cwd: Path, commit: str) -> str` for the
+owner to pin and `verified_qa.directive(bundle: Path, digest: str)` for the
+exact final brief line. The original brief must end with that line, which
+instructs reading the absolute `QA.md` and its linked instructions before
+reviewing, read-only, and includes the digest. The dispatcher does not rewrite
+the prompt. Before any effect and throughout interrupted recovery, the fleet
+rechecks the owner pin and requires a genuine linked checkout clean at the
+exact original commit, with no hidden index flags, ignored native instruction
+entries, staged, unstaged or untracked changes. The verified QA option allows
+no descendant commit; ordinary writer progress keeps its existing rules.
+
+For an ordinary supervised read-only audit, use a separate verified bundle.
+The `AUD` role uses `evidence-audit` on the selected team's `audit` or
+`inspector` slot. Supply contributor exclusions and preserve the approved
+reviewer separation. Check the watch grant, account, effective model, effort,
+permissions and access to frozen inputs before releasing work. The directive
+instructs the auditor to work read-only. It grants no permissions and cannot
+establish runtime containment.
+
+The project checker creates `AUD.md` beginning with `Verified AUD v1`,
+the same two checkout and commit lines, and a separate `links` directory.
+Call `verified_qa.pin(bundle, cwd, commit, role="AUD")` and
+`verified_qa.directive(bundle, digest, role="AUD")`. Pass only `aud_bundle`
+and `aud_digest` as additional placement fields and end the original brief
+with that exact directive. The normal watch, eligibility, freshness and
+recovery checks apply. Keep the same original instruction files, links,
+checkout and digest through recovery. Reconcile uncertain sends before any
+retry. Never substitute the QA fields, mix instruction pins or use this
+route for writers, advisory assignments, committees or formal review.
+
+The command checks the binding, records intent, asks for readiness and
+verifies the native session before sending the original guided task.
+Only an exact capacity refusal on the readiness exchange with no work or
+tool activity can advance to another eligible account. Even with all recovery
+lists empty, a readiness refusal on Claude or an account in a multi-account
+domain holds the placement. A refusal from one login cannot prove that
+its pool is exhausted. This also applies to single aliases explicitly
+managed by ZeroSub. Wait for the pool owner and reconcile the existing
+seat. The terminal pool check below applies only after task admission.
+Exclude failed accounts for this goal when advancing. A retry uses the
+original files and arguments with the pinned `--config-dir` before `fleet`.
+Every dispatch that can start, send or resume work holds the same
+project and goal lock as a watcher, including an asynchronous handoff
+without enrollment. The last holder exiting releases the lock. If another caller
+holds it, use `--observe` for passive readback. It can report newly
+confirmed acceptance or continuation evidence while leaving the durable
+reservation and watch unchanged. It reads the existing ledger without
+creating or migrating it. The standalone command checks the recorded
+selector without refreshing it. Use `--observe --pin DIGEST` for an
+earlier snapshot. Missing state holds observation until the original
+owner reconciles it. Only the owner records the transition.
+
+The standalone local command can protect a fresh foreground assignment
+with `dispatch --guard-dispatch`. The original initiating caller keeps
+the lock and can reconcile an existing work reservation after confirmed
+dispatcher death. The caller listens across dispatcher checks and crashes
+for the original input and same-session resumes. For a running resume,
+match the reserved input and prompt before listening. Confirm native
+admission independently once idle. A stop, changed assignment or recorded
+result prevents an outstanding admission from advancing the reservation.
+Preserve the original inputs and expiry. A later
+invocation may observe the result but cannot resume that caller's work.
+This mode neither enrolls a watcher nor transfers authority to another
+owner. Keep verification separate from the dispatch receipt.
+
+For a live guarded reply or a newly enrolled watcher's own live resume on
+the original session, a shell command that exited with code 1 can be
+matched to a later successful run of the exact command in the same turn
+and checkout. Each failure needs its own later
+success. The CLI and native timeline must agree on the ordered calls.
+Kontor never runs a command from that history. The live completion event
+and independent outcome verification are still required. This observation
+does not authorize another message, a checkpoint or review acceptance.
+For a watched resume, retain the ordered tool digest with the terminal
+observation. Later reads must match that exact evidence. Never infer a
+repair from passive history, an older enrollment or a provider switch.
+
+Observation opens the SQLite ledger in read-only mode and respects
+active writer locks. The workflow uses SQLite's default journal mode.
+If another tool has converted a dormant ledger to write-ahead logging,
+SQLite may create its own `-wal` and `-shm` files even for a reader.
+Never change the goal ID to force a new send.
+
+Fresh reservations bind this lock requirement into their scope. Older
+versions cannot take them over after rollback. Use a compatible version
+to resume them. Existing assignments retain their original scope and
+permissions.
+
+`accepted` identifies one observed native input. For `reply_observed`
+the qualified local timeline must confirm the accepted input ID and
+digest, enrolled session, placement, route and terminal message on the
+same started turn. A later human or peer input cannot authorize a retry or
+supply the original answer. A peer message can appear as a completed
+tool call. Missing identifiers, incomplete history or an unproven turn
+leave the response unconfirmed. `held`,
+`later_input` and `history_unconfirmed` preserve earlier acceptance while
+the owner checks current permissions or intervening work. Only the
+authorized owner may renew the placement deadline. `interrupted`, `uncertain` and
+`capacity` retain the obligation. A previously reserved checkout remains
+occupied until its outcome is recorded. Use the normal seat lifecycle for
+an existing occupant. No message or process status proves completion.
+
+When a lead dispatches a worker, the receipt reports `lead_subscribed`. If it is
+false, the lead calls Paseo's `subscribe_agent` for the worker itself, then
+checks the worker once. Kontor restarts this worker in the same chat after a
+short connection error, normally within 2 minutes; wait that long.
+
+A notice that a worker hit a usage limit usually means ZeroSub moved it. Look
+for the agent labelled `zerosub.continued-from=<worker id>`, subscribe to it and
+check it once. Never start a replacement while it is working.
+
+A worker can wait on a question. The lead answers through Paseo's
+`respond_to_permission` with `updatedInput.answers`: key the question's
+`header` for an OpenCode worker, or its full question text for a Claude
+worker. A wrong key is accepted by Paseo but leaves the worker showing
+"Unanswered"; then send the answer as an ordinary message.
+
+For ordinary building work the lead decides on facts: pull request open at the
+expected commit, tests green, independent QA accepted. `history_unconfirmed` or
+`expired` is not a reason to reject finished work or to repeat it. Formal
+reviews keep the strict reply proof.
+
+A worker whose turn ended with a background command still running is not
+reported by Paseo as finished. If it stays idle with background work for 15
+minutes, Kontor sends the lead one notice starting "Automatic Kontor notice,
+not from a person." The lead checks once whether the work is done and whether
+the command is stuck. The notice does not claim the work is complete. Kontor
+stops following an ordinary job 10 minutes after its worker stopped (or 24
+hours after the deadline), keeping the slot and recording no result.
+
+Kontor also sends one notice when the confirmed current worker is closed with
+no pending permission or background work and its last activity is at least 5
+minutes old. The notice does not claim the worker died or the work is
+unfinished; the lead checks once what was delivered, then records the result
+or messages the same worker to continue (a replacement only if that fails).
+
+A foreground wait on a running, reserved input can observe its native
+`turn_completed` event. It must match the active agent, provider, session
+and turn. The event's previously absent metrics must appear on the exact
+final assistant row. An idle status, an attached footer or a generic
+`send` completion alone is insufficient. For an enrolled original input,
+keep one foreground subscription open during the periodic assignment
+checks. Each check shares a deadline across the placement reads and
+their retries. Recheck authority, the reservation and the input before
+retaining evidence. A lost stream requires immediate readback. Preserve
+an uncertain input without sending again. A restarted foreground owner
+can reattach while that turn is running. A watcher that just issued the
+continuation may also listen once for that reserved input. A new
+non-review watch alone in a scan can keep that listener for a same-session
+resume through the first sixty seconds of the scan, rechecking ownership,
+authority and the input throughout. Other resumes have at most ten seconds.
+Provider switches have at most thirty. All remain within the original
+deadline. A destination may bind its session ID
+late. After an incomplete first transcript, only new activity on that
+turn warrants another read. Keep the observed input ID and verify
+the same running turn before accepting the event. Passive
+scans never subscribe. A compatible adapter can commit the completion
+digest with the saved terminal metrics. A registered observer may recover
+a missed event from that record. Check the original session, payload,
+accepted input, turn, result and saved row. For a switch, also require
+the exact composed handoff admitted by the destination. A canceled turn
+or an unconfirmed save cannot supply this proof. If neither source is
+available, preserve the pending input without replay.
+
+After a restart, the original registered watch may read a committed
+reply from a closed session. Both CLI views must agree on closure. The
+SDK must also show the same finished, unarchived session with no error,
+pending permissions, active work or queued input. Verify the original
+readiness exchange and work input through the exact committed terminal
+row. Keep the existing grant, deadline and separate queue acknowledgment
+requirements. A closed session cannot supply a new live event, authorize
+work or resume a checkpoint. Leave intervening inputs, switches and
+unconfirmed outcomes pending.
+
+When the original response precedes a later user input, an enrolled
+observer may retain only the committed original exchange. It must verify
+the boundary, read adjacent pages back to the original readiness exchange
+if needed, and check the same evidence again. When the latest input has
+no answer, verify the first following input and match the later history
+to the current CLI and SDK views. The session must be idle with no
+pending work. This permits only the earlier receipt. A gap, peer message,
+unresolved pool operation or intervening recovery precludes this lookup.
+A prior watch or receipt cannot confer new authority after rollback.
+
+### Supervised formal review
+
+For a new formal assignment the authorized receiving workflow calls
+`dispatch.dispatch` with `supervise=True`, `require_watch=True` and a
+`bind_review` callback. It must commit or recover the same owner assignment
+after readiness and before work delivery. Use the supplied project, goal,
+scope, assignment ID, epic, task, native ID and input digest. Return the
+verified immutable assignment, including the owner, reviewer placement,
+operation, request key and generation. Retry this step idempotently.
+An existing ordinary assignment cannot acquire a review obligation.
+
+For this opt-in path the local host reserves a message ID before sending.
+The qualified SDK must return that ID in a queue acknowledgment. A
+separate timeline read must confirm the started turn on the same input.
+After a sealed reply, use `reply.review_start` to read this evidence and
+associate it durably with the assignment. A missing acknowledgment
+requires its own evidence even if the reply is visible. A qualified host
+can recover the digest of the actual successful queue response from a
+separate read of the committed turn. The binding must match the original
+server, reviewer, input ID, prompt and completion. If the feature is
+unavailable, the response is missing or the evidence conflicts, hold
+the attempt. Never reconstruct a receipt from message text or send again.
+The current adapter projects peer inputs as tool calls without a matching committed
+turn. Preserve sender provenance. Peer launch stops before placement.
+
+Call `reply.review_return` with that start and its digest. Supply a
+read-only result reader or a live `check_authority` for retrieval from
+the committed native turn. The native reader checks the grant before
+and after retrieval. It keeps the body in memory until the owner archives
+it. A different input, session or continuation cannot inherit the verdict.
+
+An authorized host can use `review.Checkpoint` with the installed
+checkpoint helper, private checkpoint directory, authenticated owner
+and a verifier. The verifier must check the requested action (`bind`,
+`notify`, `receive`, `receive_retired`, `confirm_retired`, `supersede` or
+`cancel_supersession`), current owner,
+project and exact assignment. Refuse unknown actions. No action
+automatically authorizes another.
+It returns a stable authorization digest or refuses. Never select a helper
+or credentials from the assignment. Pass `checkpoint.binder(spec)` as
+`bind_review` with the approved operation, generation, gate, original
+base and reviewed heads and trees, and packet digest.
+
+For an owner notice, pass `checkpoint.target` as `review_target` to
+both dispatch and the watcher. This requires a separate notification
+delegation at dispatch. No previous assignment inherits it. The watcher
+checks the same unresolved operation and idle owner before queuing one
+notice. An unloaded session is eligible only if Paseo reports it finished,
+unarchived and bound to the same persisted session. A busy owner waits.
+After an ambiguous send, reconcile the reserved message with the native
+timeline. Only proof that the call did not occur releases the reservation.
+If the stable history exceeds the 32-page verification window or a
+reserved scan times out before release and the client demonstrably stops,
+defer to the owner's checkpoint without further scans. Preserve uncertainty
+about any outstanding notice.
+
+The owner can run `checkpoint.receive_notice(project, event, watch_grant=...)`
+or resume `checkpoint.receive(project, goal, watch_grant=...)` on restart.
+If the notification or goal ID is unavailable, use the assignment digest
+from the owner's verified checkpoint with
+`checkpoint.receive_assignment(project, assignment_sha256, watch_grant=...)`.
+All three calls must recheck the existing assignment against current
+permissions using `partial(watcher.registration, retained=True)`. Admission
+of a new assignment still requires the current project selection.
+The event only locates an active review. Reception associates the original
+input and records the verified return through owner checkpoint operations.
+It grants no delivery authority. The owner must issue a separate decision
+and repeat reception to confirm it. After retirement an already confirmed
+decision can only be read back by the same authorized owner.
+
+After the decision, pass `reply.confirm_disposition` a reader returning
+the verified disposition audit and archived return as a pair. Confirmation
+checks the original association, receipt and next step. Repeating it cannot
+record a second decision. The watcher retains the checkout and performs
+no more delivery once a reply is sealed. It retires automatically after
+both this confirmation and the independent guidance result, in either
+order. Explicit withdrawal stops observation and requires owner
+reconciliation. No ledger entry reopens a withdrawn watch. These calls
+require an integrated owner and a compatible reader. Ordinary dispatch
+does not infer review status from a role or an advisory outcome.
+
+The first bound reservation also protects that project’s local history
+against older writers. A legacy client cannot settle a bound assignment,
+expire its pending watch or reuse its checkout before disposition. Use a
+compatible reader and writer to reconcile pending reviews before rolling
+back. Leave the history intact. These checks do not enroll older goals.
+
+### Interrupted and unanswered reviews
+
+The deadline limits new sends. Under the original live grant, the watcher
+can retain an independently committed late reply for a bound review.
+Interrupting the local caller suppresses automatic owner notices and
+leaves receipt reconciliation available. Withdrawing the registration
+stops observation. If withdrawal preceded receipt of a sealed, acknowledged
+answer, the authorized owner can call
+`checkpoint.receive_retired(project, goal, read_result=...)` under a new
+permission for this exact owner, operation, assignment and answer. Supply
+an authenticated reader of the original result. Its body must match the
+preserved digest before the owner records the association. If the source
+is unavailable, keep the evidence and hold. This operation cannot reopen
+the watch, contact a provider or make a decision.
+
+If the owner already recorded a decision, only the
+separately authorized `checkpoint.confirm_retired(project, goal)` can
+reconcile its preserved audit after withdrawal. It cannot recover a new
+reply, decide a review or restore a watch.
+
+For an unanswered review, the original owner may use
+`checkpoint.supersede(project, goal, verify_worker=...)` with a compatible
+checkpoint helper. Require independent evidence that the worker has
+stopped, all sends and effects are reconciled, and no return is waiting
+to be received. The trusted verifier checks the exact request and returns
+a stable evidence digest. Preserve the full evidence privately. On any
+uncertainty, retain the hold. The helper must reject pending captures and
+received verdicts. Restore the same authorized operation after a crash.
+If an intent became unusable before any owner publication was staged,
+`checkpoint.cancel_supersession(project, goal)` requires separate current
+permission for that intent. Recheck that the original generation is still
+pending and no capture exists. Keep delivery paused and the checkout
+reserved for observation and owner reconciliation. A staged or committed
+operation must be reconciled with the owner and cannot be cancelled here.
+
+Record the non-verdict receipt as `evidence.review_supersession_sha256`
+in an independent adverse or inconclusive outcome for the original attempt.
+No supersession counts as success. The checkout remains reserved until
+the outcome is recorded. The review gate stays open for the next generation
+of the same task and reviewed changes. Recheck placement, independence and
+permissions before any replacement. Keep compatible checkpoint and workflow
+readers until the outstanding generation has been reconciled.
+
+Supervised dispatch (the project default) waits on the native turn until
+the original deadline. A lead inside Paseo gets the receipt back as soon
+as the work is accepted and is woken later. After a caller restart,
+repeat the command with the original inputs. It checks the existing
+reservation and timeline
+before considering a continuation. Callers outside a Paseo agent may
+use `--no-supervise` for an asynchronous handoff; use `--observe` for
+readback alone. Older or
+unsupervised placements lack the initial session and checkout evidence
+and cannot acquire it retroactively. A lead inside Paseo always
+dispatches supervised; without a verified parent and watcher enrollment
+it refuses before launching or reserving anything, so nothing is started.
+
+A confirmed transient disconnect or provider process exit can continue
+on the original seat. For a deliberate two-stage task, include the
+standalone line `KONTOR_CHECKPOINT GOAL_ID` with the actual goal ID in
+the brief and request that exact reply after saving partial work. A
+`checkpoint` is unfinished. One such continuation requires changed
+files. Repeated worktree evidence stops recovery with `no_progress`.
+
+The qualified local Paseo client must confirm the same provider
+session, started turn, empty queue and absence of pending permissions.
+The original route must still be eligible and the checkout, timeline
+and ownership must reconcile. A null recovery record means automatic
+continuation was unavailable at admission. A `resume_unconfirmed`
+reservation requires readback of the exact follow-up message. Never
+resend the assignment, infer success from an edited file or continue
+past an unknown tool effect.
+
+### Recovery after a supervisor or provider stops
+
+For single-seat recovery set `direct_delivery.recovery_scope` to `fleet` in
+`orchestration/tooling.yml`. Team, advisor and Core Team leadership roles
+then follow the selected fleet. Use `slot_roles` for slot-to-role codes and
+`roles` for exact binding overrides. Other slots use their upper-case name.
+Leadership also needs `activation_realm` naming the local Kontor realm under
+the state directory, with the selected policy and exact roster activated.
+The activated resolver verifies the seat. Committees still require joint
+allocation. New watch registrations require the exact standing grant.
+Changing scope leaves existing assignments pinned.
+
+Alternatively, optional lists under `direct_delivery` name team bindings. All default to empty. Pin the approved
+configuration when dispatching. A new grant cannot expand an older
+assignment. Keep required independent review and lifecycle holds.
+
+- `native_switch_bindings` permits the native Paseo provider switch for
+  a confirmed balance, quota, rate, retirement or provider refusal after
+  turn admission. A pooled quota requires proof of exhaustion. For a
+  planned transfer, the original brief and the idle turn must each contain
+  the standalone line `KONTOR_HANDOFF <goal_id>`. This cannot authorize a
+  transfer outside the original binding. Preserve the role and contributor
+  exclusions. A balance, quota, rate or retirement failure excludes the
+  failed account. A better-ranked account on the same provider holds the
+  switch. A provider outage, verified pool exhaustion or requested handoff
+  excludes the whole source provider. Keep the same agent and require an
+  eligible model, effort and mode. Never create a successor to resolve an
+  ambiguous switch.
+- `zerosub_exhaustion_bindings` is a subset of `native_switch_bindings`.
+  It permits checking a terminal exhaustion event of ZeroSub 1.46.0 or a later 1.x against
+  fresh pool state. Require the same assignment, routed account, future
+  resets for every member and an eligible destination subscription. A
+  single limit message, a ready member, a pending move or uncertain
+  continuation cannot release the source. Never change pool settings.
+- `watch_bindings` registers eligible supervised assignments with the
+  local recovery ledger, including delegated work with a verifiable
+  parent. Require an absolute config pin and recheck the original parent
+  session before each takeover. Use the standalone project worker or
+  an existing project adapter under its own standing authorization.
+  Bind new standalone work to the approved job, project configuration
+  directory and installed runtime. Keep the original grant for earlier
+  assignments. Invoke the sweep only on authorized ticks. The
+  registration hook must return only a non-secret digest or reference.
+  Its value is stored in the private ledger. Never supply a credential.
+  With no hook the foreground caller retains supervision.
+  A scan can resume registered work but
+  cannot create a placement, impersonate a parent or extend the window.
+
+A registered watch keeps the first verified reply's identifiers and
+digests in the private reservation. Subsequent ticks check the local
+result ledger without polling that seat again. The watch stays pending
+until independent settlement. An observed reply, intervening input,
+expiry or lack of progress cannot settle the work.
+
+For a direct review, only a receiver already bound to the original send
+can use `kontor_fleet.reply.review_return`. The receiver verifies its
+assignment and committed start, supplies that exact association and reads
+the full result from its own read-only source. The helper checks the
+retained proof and returns an in-memory evidence packet. Never log or
+publish the body. A continuation cannot satisfy the original review turn.
+This helper sends nothing and grants no authority. The receiver still
+owns verification, recording the handoff and deciding the outcome.
+
+An interrupted `checking` phase has no new send intent. Recompute the route
+and verify the current owner, placement, permissions, work and timeline
+before proceeding. The `resuming` phase records a possible send. Keep its
+original intent and wait for matching acceptance evidence. An empty queue
+or a missing acknowledgement cannot authorize another send. This applies
+to earlier records as well.
+
+For a new same-provider continuation the qualified local client checks
+the original session, prior turn, checkout, permissions and queue before
+the supervisor reserves one message ID. If the supervisor dies before
+this reservation, the client cannot send. After reservation, require the
+same ID and text on a distinct started turn in the original session.
+Queue acceptance alone cannot settle the work. A late reply can settle
+a reserved message only through matching readback. Never assign a new
+ID to a historical send.
+
+Before a switch, reserve one message ID and separate digests for the
+original task, continuation and reconstructed provider prompt. Use the
+qualified runtime's handoff formatter. On Paseo 0.21.6 the formatter's
+`HANDOFF_TAIL_LIMIT` is 80 projected entries. Longer or truncated
+history and an unavailable formatter hold the switch. Observe the source session, segment marker,
+target configuration and first admitted turn on the same host. A settings
+change alone leaves `switch_unconfirmed`. Wait for late evidence without
+issuing the operation again. For Claude and Codex, independently read the first
+native user input and model from the destination SDK session. Its ordered
+handoff and continuation blocks must match the reservation. For fleet recovery,
+OpenCode v2 also supports a destination read through its local API. Match the
+first joined input, directory, session, model, effort and first assistant action.
+A listed route grants no spending or permission change. Keep only
+digests and identifiers. SDK readback proves the recorded input, not the
+remote provider's internal processing. Missing evidence holds recovery.
+
+Watchers must retain the original private configuration and input files.
+Do not schedule a new watcher. A notification-only grant provides no
+permission to resume work. The normal independent verification requirement
+applies after either recovery path.
+
+### Return an independent observation
+
+The coordinator checks actual executor and verifier identities and
+verifies the work independently before recording a result. Use the config
+directory from the original proposal. Supply a JSON file with
+`assignment_id`, `outcome`, `executor`, `verifier` and `evidence_path`.
+`assignment_id` comes from the dispatch receipt. Every field is nonempty
+text except `evidence`, a nonempty object in the verifier's receipt.
+`evidence_path` is the receipt's absolute path; the receipt repeats the
+first four fields and adds `evidence` with the independent checks and
+artifact references. The result file and the receipt belong outside the
+repository, next to the assignment file, when the lead may not write to
+the repository.
+
+```sh
+{{ project.cli.command }} --config-dir "$PIN" fleet guidance-result --result result.json
+```
+
+Example `result.json`:
+
+```json
+{
+  "assignment_id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "outcome": "verified",
+  "executor": "worker-a",
+  "verifier": "reviewer-b",
+  "evidence_path": "/tmp/verify-receipt.json"
+}
+```
+
+Example `/tmp/verify-receipt.json`:
+
+```json
+{
+  "assignment_id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "outcome": "verified",
+  "executor": "worker-a",
+  "verifier": "reviewer-b",
+  "evidence": {"checks": ["tests pass"], "artifacts": ["test-output.txt"]}
+}
+```
+
+Use `verified`, `failed`, `intervention` or `inconclusive` for the original
+goal once its outcome is known. Only one final result counts across all
+models that pursued that goal in the project. Do not count a resource failure before
+work begins as a failed delivery. Preserve unfinished work in the owning
+record. Exact receipt replay is harmless. A conflicting result, changed
+brief for the same pin, reused evidence or same-party verdict is refused.
+Keep the original evidence in its owning store. The local history under
+`$XDG_STATE_HOME/kontor/guidance` (default `~/.local/state/kontor/guidance`)
+retains hashes and selection metadata. This advisory history cannot
+authenticate the parties or replace a formal gate. Roll back by retaining
+the prior pins and using the approved prior workflow for new work.
+
+## Resolve and verify every operation
+
+- Resolve the declared role's chain from that selected revision. Respect its
+  order, provider/account routes, effort, exclusions, capabilities and review
+  independence. Availability can eliminate a route; it cannot authorize one.
+  If no eligible route remains, hold that operation and name its owner and
+  resumption condition. Continue unrelated eligible work.
+- Use the shared resolver when qualified. Otherwise read and apply the same
+  selected fleet explicitly and record the weaker procedural evidence. Never
+  silently fall back to runtime defaults, an inherited session setting, a
+  convenient profile or a model available in a tool's catalog.
+- Supply the resolved route explicitly through the supported runtime operation.
+  Before task effects or acceptance of a verdict, read back the effective
+  provider/account route, model and effort against the selected binding. Missing,
+  different or unverifiable values block that seat's task effects. Preserve its
+  work and correct the route through the supported lifecycle; do not silently
+  change an active writer or launch a duplicate.
+- A resume checks the occupant against its valid recorded fleet revision; it
+  does not inherit permission to use whatever model the session now reports.
+  A replacement resolves its route afresh before retiring the predecessor.
+  Fleet changes do not silently migrate running occupants or erase frozen pins;
+  use the supported policy-selection and lifecycle transition.
+
+## Fallback within the mandate
+
+Check authorized scope, actual capability, contributor independence,
+availability and remaining funds. Follow the selected order among eligible
+routes without asking the operator to choose equivalents. The same role
+has the same obligations at every eligible position. Before a handoff,
+reconcile outstanding effects, preserve work and counters, and verify
+that one owner resumes useful progress. A replacement never creates
+additional authority or budget.
+
+## One policy source
+
+Keep model rosters, allow/deny lists and fallback order in the fleet. Skills,
+templates, heartbeat prompts, recovery mandates and handoffs point to its
+location and revision; they do not hardcode model choices or incident-specific
+blacklists. Record resolved model values as observed evidence, not copied
+policy. A model change requires the owning fleet selection procedure.
+
+For a private local fleet, edit the selected config folder and run
+`{{ project.cli.command }} fleet apply`. It checks the edit, shows the roles
+that change and each changed project setting in `orchestration/orchestration.yml`
+by key with its old and new value, asks the operator, activates the bundle and
+restores the previous one on failure. A comment or layout only edit is shown as
+such and still applied. It also shows changes in `orchestration/review-desk.yml`
+and each changed key in `packs/advisors.yml` without its role text, copies both
+files to the service folder, and refuses to remove either file from that folder;
+switch the desk off with `live` or the `STOP` file. The desk reads both files
+within a minute, starts no review when it cannot use them, and writes the
+reason to the daemon log. The service restarts only when a changed project
+setting is not read only by command-line programs, or when accounts changed. The
+operator's yes covers only the shown files; a change to the roster, team pack,
+operational domain or realm policy is refused with the file named. An
+activation keeps the watch permission of roles whose approved scope did not
+grow.
+
+The evidence is the fleet location/hash and selection reference, role binding,
+considered routes and rejection reasons, resolved route and actual runtime
+readback. These are mandatory workflow checks; skill prose alone does not
+install a runtime validator or prove that an external launcher enforces them.

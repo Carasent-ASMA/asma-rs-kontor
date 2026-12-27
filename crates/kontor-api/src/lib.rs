@@ -48,10 +48,12 @@ pub mod memory;
 mod memory_schema;
 pub mod open_questions;
 pub mod openapi;
+pub mod operational_gaps;
 pub mod planning_pair;
 pub mod pr_reviews;
 pub mod sessions;
 pub mod state;
+pub mod work_catalog;
 
 use crate::auth::ScopedSeatSubject;
 use axum::extract::{FromRequestParts, State};
@@ -308,6 +310,17 @@ pub fn router(state: ApiState) -> Router {
         .route("/v1/projects/{project_id}/desks/{desk_key}/pr-reviews:close", post(pr_reviews::close_pr_review))
         .route("/v1/health", get(control::health))
         .route("/v1/realm", get(control::realm))
+        .route("/v1/work-catalog/status", get(work_catalog::status))
+        .route("/v1/work-catalog/sources", get(work_catalog::sources))
+        .route("/v1/work-catalog/entries", get(work_catalog::entries))
+        .route(
+            "/v1/work-catalog/native/status",
+            get(work_catalog::native_status),
+        )
+        .route(
+            "/v1/work-catalog/native/inventory",
+            get(work_catalog::native_inventory),
+        )
         .route("/v1/projects/{project_id}/memory", get(memory::list))
         .route("/v1/projects/{project_id}/memory/experiences:propose", post(memory::propose_experience))
         .route("/v1/projects/{project_id}/memory/recall:preview", post(memory::recall_preview))
@@ -364,6 +377,11 @@ pub fn router(state: ApiState) -> Router {
         )
         .route("/v1/openapi.json", get(openapi_document))
         .route("/v1/runs/{agent_run_id}", get(control::run_snapshot))
+        .route("/v1/runtime-bindings", get(control::binding_census))
+        .route(
+            "/v1/projects/{project_id}/tasks/{task_id}/operational-gaps:record",
+            post(operational_gaps::record_operational_gap),
+        )
         .route(
             "/v1/projects/{project_id}/tasks/{task_id}",
             get(control::task_snapshot),
@@ -615,6 +633,17 @@ pub fn router(state: ApiState) -> Router {
             .route(
                 "/v1/fleet/bundle:propose",
                 post(applications::propose_fleet_bundle),
+            )
+            // One runtime setting's provider-unavailability marker. The
+            // correction edits `<state-root>/runtimes.json` under
+            // compare-and-swap; it never reaches a seat, a run or a topology.
+            .route(
+                "/v1/provider-markers:preview",
+                post(applications::preview_provider_marker),
+            )
+            .route(
+                "/v1/provider-markers:apply",
+                post(applications::apply_provider_marker),
             )
             .route(
                 "/v1/projects/{project_id}/capacity",

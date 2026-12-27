@@ -1,0 +1,308 @@
+{
+  "purpose": "Coordinator 74250c1e phase-1 heavy admission: name-based Cargo/rustc census wait",
+  "cwd": "$HOME/.paseo/worktrees/0n8yzbno/feat-asma-8155-kontor-experience-memory-and",
+  "bound_seconds": 1200,
+  "interval_seconds": 20,
+  "process_names": [
+    "cargo",
+    "rustc",
+    "rustdoc"
+  ],
+  "status": "CLEAR",
+  "exit_code": 0,
+  "snapshots": [
+    {
+      "timestamp_utc": "2026-10-04T01:22:07.246930+00:00",
+      "process_list": {
+        "argv": [
+          "ps",
+          "-axww",
+          "-o",
+          "pid=,ppid=,stat=,comm="
+        ],
+        "started_at_utc": "2026-10-04T01:22:07.312547+00:00",
+        "exit_code": 0,
+        "stdout": "72874 72862 S    $HOME/.rustup/toolchains/1.97.1-aarch64-apple-darwin/bin/cargo\n",
+        "stderr": ""
+      },
+      "matching_heavy_processes": [
+        {
+          "pid": 72874,
+          "ppid": 72862,
+          "state": "S",
+          "name": "cargo",
+          "comm": "$HOME/.rustup/toolchains/1.97.1-aarch64-apple-darwin/bin/cargo",
+          "cwd_readback": {
+            "argv": [
+              "lsof",
+              "-a",
+              "-p",
+              "72874",
+              "-d",
+              "cwd",
+              "-Fn"
+            ],
+            "started_at_utc": "2026-10-04T01:22:07.391793+00:00",
+            "exit_code": 0,
+            "stdout": "p72874\nfcwd\nn$HOME/.paseo/worktrees/0n8yzbno/asma-8278-module-restart-20261004\n",
+            "stderr": ""
+          }
+        }
+      ]
+    },
+    {
+      "timestamp_utc": "2026-10-04T01:22:27.397712+00:00",
+      "process_list": {
+        "argv": [
+          "ps",
+          "-axww",
+          "-o",
+          "pid=,ppid=,stat=,comm="
+        ],
+        "started_at_utc": "2026-10-04T01:22:27.476295+00:00",
+        "exit_code": 0,
+        "stdout": "72874 72862 S    $HOME/.rustup/toolchains/1.97.1-aarch64-apple-darwin/bin/cargo\n",
+        "stderr": ""
+      },
+      "matching_heavy_processes": [
+        {
+          "pid": 72874,
+          "ppid": 72862,
+          "state": "S",
+          "name": "cargo",
+          "comm": "$HOME/.rustup/toolchains/1.97.1-aarch64-apple-darwin/bin/cargo",
+          "cwd_readback": {
+            "argv": [
+              "lsof",
+              "-a",
+              "-p",
+              "72874",
+              "-d",
+              "cwd",
+              "-Fn"
+            ],
+            "started_at_utc": "2026-10-04T01:22:27.578745+00:00",
+            "exit_code": 0,
+            "stdout": "p72874\nfcwd\nn$HOME/.paseo/worktrees/0n8yzbno/asma-8278-module-restart-20261004\n",
+            "stderr": ""
+          }
+        }
+      ]
+    },
+    {
+      "timestamp_utc": "2026-10-04T01:22:47.585148+00:00",
+      "process_list": {
+        "argv": [
+          "ps",
+          "-axww",
+          "-o",
+          "pid=,ppid=,stat=,comm="
+        ],
+        "started_at_utc": "2026-10-04T01:22:47.650814+00:00",
+        "exit_code": 0,
+        "stdout": "72874 72862 S    $HOME/.rustup/toolchains/1.97.1-aarch64-apple-darwin/bin/cargo\n",
+        "stderr": ""
+      },
+      "matching_heavy_processes": [
+        {
+          "pid": 72874,
+          "ppid": 72862,
+          "state": "S",
+          "name": "cargo",
+          "comm": "$HOME/.rustup/toolchains/1.97.1-aarch64-apple-darwin/bin/cargo",
+          "cwd_readback": {
+            "argv": [
+              "lsof",
+              "-a",
+              "-p",
+              "72874",
+              "-d",
+              "cwd",
+              "-Fn"
+            ],
+            "started_at_utc": "2026-10-04T01:22:47.732025+00:00",
+            "exit_code": 0,
+            "stdout": "p72874\nfcwd\nn$HOME/.paseo/worktrees/0n8yzbno/asma-8278-module-restart-20261004\n",
+            "stderr": ""
+          }
+        }
+      ]
+    },
+    {
+      "timestamp_utc": "2026-10-04T01:23:07.745187+00:00",
+      "process_list": {
+        "argv": [
+          "ps",
+          "-axww",
+          "-o",
+          "pid=,ppid=,stat=,comm="
+        ],
+        "started_at_utc": "2026-10-04T01:23:07.883635+00:00",
+        "exit_code": 0,
+        "stdout": "72874 72862 S    $HOME/.rustup/toolchains/1.97.1-aarch64-apple-darwin/bin/cargo\n",
+        "stderr": ""
+      },
+      "matching_heavy_processes": [
+        {
+          "pid": 72874,
+          "ppid": 72862,
+          "state": "S",
+          "name": "cargo",
+          "comm": "$HOME/.rustup/toolchains/1.97.1-aarch64-apple-darwin/bin/cargo",
+          "cwd_readback": {
+            "argv": [
+              "lsof",
+              "-a",
+              "-p",
+              "72874",
+              "-d",
+              "cwd",
+              "-Fn"
+            ],
+            "started_at_utc": "2026-10-04T01:23:08.187113+00:00",
+            "exit_code": 0,
+            "stdout": "p72874\nfcwd\nn$HOME/.paseo/worktrees/0n8yzbno/asma-8278-module-restart-20261004\n",
+            "stderr": ""
+          }
+        }
+      ]
+    },
+    {
+      "timestamp_utc": "2026-10-04T01:23:28.192459+00:00",
+      "process_list": {
+        "argv": [
+          "ps",
+          "-axww",
+          "-o",
+          "pid=,ppid=,stat=,comm="
+        ],
+        "started_at_utc": "2026-10-04T01:23:28.252640+00:00",
+        "exit_code": 0,
+        "stdout": "72874 72862 S    $HOME/.rustup/toolchains/1.97.1-aarch64-apple-darwin/bin/cargo\n",
+        "stderr": ""
+      },
+      "matching_heavy_processes": [
+        {
+          "pid": 72874,
+          "ppid": 72862,
+          "state": "S",
+          "name": "cargo",
+          "comm": "$HOME/.rustup/toolchains/1.97.1-aarch64-apple-darwin/bin/cargo",
+          "cwd_readback": {
+            "argv": [
+              "lsof",
+              "-a",
+              "-p",
+              "72874",
+              "-d",
+              "cwd",
+              "-Fn"
+            ],
+            "started_at_utc": "2026-10-04T01:23:28.340861+00:00",
+            "exit_code": 0,
+            "stdout": "p72874\nfcwd\nn$HOME/.paseo/worktrees/0n8yzbno/asma-8278-module-restart-20261004\n",
+            "stderr": ""
+          }
+        }
+      ]
+    },
+    {
+      "timestamp_utc": "2026-10-04T01:23:48.347691+00:00",
+      "process_list": {
+        "argv": [
+          "ps",
+          "-axww",
+          "-o",
+          "pid=,ppid=,stat=,comm="
+        ],
+        "started_at_utc": "2026-10-04T01:23:48.405631+00:00",
+        "exit_code": 0,
+        "stdout": "72874 72862 S    $HOME/.rustup/toolchains/1.97.1-aarch64-apple-darwin/bin/cargo\n",
+        "stderr": ""
+      },
+      "matching_heavy_processes": [
+        {
+          "pid": 72874,
+          "ppid": 72862,
+          "state": "S",
+          "name": "cargo",
+          "comm": "$HOME/.rustup/toolchains/1.97.1-aarch64-apple-darwin/bin/cargo",
+          "cwd_readback": {
+            "argv": [
+              "lsof",
+              "-a",
+              "-p",
+              "72874",
+              "-d",
+              "cwd",
+              "-Fn"
+            ],
+            "started_at_utc": "2026-10-04T01:23:48.481554+00:00",
+            "exit_code": 0,
+            "stdout": "p72874\nfcwd\nn$HOME/.paseo/worktrees/0n8yzbno/asma-8278-module-restart-20261004\n",
+            "stderr": ""
+          }
+        }
+      ]
+    },
+    {
+      "timestamp_utc": "2026-10-04T01:24:08.489182+00:00",
+      "process_list": {
+        "argv": [
+          "ps",
+          "-axww",
+          "-o",
+          "pid=,ppid=,stat=,comm="
+        ],
+        "started_at_utc": "2026-10-04T01:24:08.549115+00:00",
+        "exit_code": 0,
+        "stdout": "72874 72862 S    $HOME/.rustup/toolchains/1.97.1-aarch64-apple-darwin/bin/cargo\n",
+        "stderr": ""
+      },
+      "matching_heavy_processes": [
+        {
+          "pid": 72874,
+          "ppid": 72862,
+          "state": "S",
+          "name": "cargo",
+          "comm": "$HOME/.rustup/toolchains/1.97.1-aarch64-apple-darwin/bin/cargo",
+          "cwd_readback": {
+            "argv": [
+              "lsof",
+              "-a",
+              "-p",
+              "72874",
+              "-d",
+              "cwd",
+              "-Fn"
+            ],
+            "started_at_utc": "2026-10-04T01:24:08.633645+00:00",
+            "exit_code": 0,
+            "stdout": "p72874\nfcwd\nn$HOME/.paseo/worktrees/0n8yzbno/asma-8278-module-restart-20261004\n",
+            "stderr": ""
+          }
+        }
+      ]
+    },
+    {
+      "timestamp_utc": "2026-10-04T01:24:28.637750+00:00",
+      "process_list": {
+        "argv": [
+          "ps",
+          "-axww",
+          "-o",
+          "pid=,ppid=,stat=,comm="
+        ],
+        "started_at_utc": "2026-10-04T01:24:28.692621+00:00",
+        "exit_code": 0,
+        "stdout": "",
+        "stderr": ""
+      },
+      "matching_heavy_processes": []
+    }
+  ],
+  "no_signals_sent": true,
+  "elapsed_seconds": 141.447,
+  "cleared_at_utc": "2026-10-04T01:24:28.693373+00:00",
+  "public_redaction": "2026-10-17 (ASMA-8511): each process_list.stdout is cut to the lines of its matching_heavy_processes; the full workstation process lists are not kept in the public tree."
+}

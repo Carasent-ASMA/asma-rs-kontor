@@ -18,8 +18,8 @@ use kontor_core::DomainError;
 use kontor_core::compaction::CompactionReceipt;
 use kontor_core::consultation::ConsultationRunId;
 use kontor_core::id::{
-    BoundedText, ContentHash, ExternalId, ExternalName, RoleSlotId, RuntimeBindingId,
-    SeatBindingId, Timestamp,
+    AccountProfileId, BoundedText, ContentHash, ExternalId, ExternalName, RoleSlotId,
+    RuntimeBindingId, SeatBindingId, Timestamp,
 };
 use kontor_core::repository::RuntimeBinding;
 use kontor_core::spec::{ContextPolicySnapshot, ModelRung, SeatAutonomy};
@@ -45,6 +45,83 @@ use crate::request::{
 use crate::scope::ExecutionScope;
 use crate::timeline::{HistoryPage, LiveSubscription, TimelineBreak, TimelinePosition};
 use crate::workspace::{WorkspaceOutcome, WorkspacePrepareRequest, WorkspaceRoot};
+
+/// The digest-only identity of one launch attempt, fixed at the frame boundary
+/// before its native create can be sent: the binding the create carries, which
+/// is its message id and, when the create is keyed, its native id; the adapter
+/// generation it is sent under; and the digests of its launch intent, its exact
+/// first prompt and its placement context. It never carries a prompt, a route,
+/// a secret or an account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchAttempt {
+    /// The binding the attempt is sent under.
+    pub binding_id: RuntimeBindingId,
+    /// Whether the create is keyed on the binding, so the native id is the
+    /// binding id.
+    pub keyed: bool,
+    /// The adapter generation the attempt is sent under.
+    pub generation: u64,
+    /// The launch-intent digest the native carries.
+    pub intent_digest: ContentHash,
+    /// The digest of the exact first-turn prompt the create sends.
+    pub prompt_digest: ContentHash,
+    /// The digest of the host, runtime, generation, native project, workspace
+    /// and identity labels the attempt is placed under.
+    pub context_digest: ContentHash,
+}
+
+/// A caller's record of a launch attempt, called once immediately before the
+/// first native effect that could send it. `Ok` means the attempt is recorded
+/// and may be sent once; an error refuses it before that effect.
+pub type LaunchAttemptGate<'a> = dyn Fn(&LaunchAttempt) -> RuntimeResult<()> + Send + Sync + 'a;
+
+impl LaunchAttempt {
+    /// The tag that opens this encoding.
+    const TAG: &'static str = "la1";
+
+    /// This attempt as the correlation its dispatch claim records, at most 254
+    /// characters and holding no prompt, route or account.
+    ///
+    /// # Errors
+    /// [`DomainError`] when the encoding is not a valid external id.
+    pub fn to_correlation(&self) -> Result<ExternalId, DomainError> {
+        ExternalId::parse(&format!(
+            "{}.{}.{}.{:x}.{}.{}.{}",
+            Self::TAG,
+            self.binding_id,
+            u8::from(self.keyed),
+            self.generation,
+            self.intent_digest,
+            self.prompt_digest,
+            self.context_digest,
+        ))
+    }
+
+    /// The attempt `correlation` records, or `None` unless it is exactly this
+    /// encoding of one.
+    #[must_use]
+    pub fn from_correlation(correlation: &ExternalId) -> Option<Self> {
+        let parts: Vec<&str> = correlation.as_str().split('.').collect();
+        let [tag, binding, keyed, generation, intent, prompt, context] = parts.as_slice() else {
+            return None;
+        };
+        let keyed = match *keyed {
+            "1" => true,
+            "0" => false,
+            _ => return None,
+        };
+        let attempt = Self {
+            binding_id: RuntimeBindingId::parse(binding).ok()?,
+            keyed,
+            generation: u64::from_str_radix(generation, 16).ok()?,
+            intent_digest: ContentHash::parse(intent).ok()?,
+            prompt_digest: ContentHash::parse(prompt).ok()?,
+            context_digest: ContentHash::parse(context).ok()?,
+        };
+        let exact = attempt.to_correlation().ok()?;
+        (*tag == Self::TAG && exact.as_str() == correlation.as_str()).then_some(attempt)
+    }
+}
 
 /// Everything an adapter operation can refuse.
 ///
@@ -344,7 +421,7 @@ pub enum ConsultationRouteSource {
     MaterializationRecoveryProfile,
     /// Route selected while replacing an already-materialized native filler.
     SeatRecoveryProfile,
-    /// Route listed by the live `fleet.yml` read at placement time.
+    /// Route selected by fleet policy, whose hash admission freezes.
     FleetConfiguration,
 }
 
@@ -380,9 +457,23 @@ pub struct ConsultationRouteProvenance {
     pub evidence_hash: ContentHash,
     /// Operator disposition when this is a fallback rather than template data.
     pub fallback_disposition: Option<ConsultationFallbackDisposition>,
+    /// Exact permission policy, separate from a recovery profile's evidence hash.
+    pub permission_policy_hash: Option<ContentHash>,
+    /// Validated permissions from immutable history at `permission_policy_hash`.
+    /// This is an internal projection, never caller-authored API input.
+    pub fleet_permissions: Option<kontor_fleet::ConsultationPermissions>,
+    /// Only restoration or explicit recovery of an already durable run may set
+    /// this. A profile-only historical row grants no permission exception.
+    pub legacy_recovery: bool,
 }
 
 impl ConsultationRouteProvenance {
+    /// Mark provenance reconstructed for an existing durable consultation.
+    #[must_use]
+    pub fn for_legacy_recovery(mut self) -> Self {
+        self.legacy_recovery = true;
+        self
+    }
     /// Provenance for a published profile/template route.
     #[must_use]
     pub fn template(evidence_hash: ContentHash) -> Self {
@@ -390,6 +481,9 @@ impl ConsultationRouteProvenance {
             source: ConsultationRouteSource::Template,
             evidence_hash,
             fallback_disposition: None,
+            fleet_permissions: None,
+            permission_policy_hash: None,
+            legacy_recovery: false,
         }
     }
 
@@ -400,6 +494,9 @@ impl ConsultationRouteProvenance {
             source: ConsultationRouteSource::InitialRecoveryProfile,
             evidence_hash,
             fallback_disposition: Some(ConsultationFallbackDisposition::OperatorAccepted),
+            fleet_permissions: None,
+            permission_policy_hash: None,
+            legacy_recovery: false,
         }
     }
 
@@ -407,9 +504,12 @@ impl ConsultationRouteProvenance {
     #[must_use]
     pub fn fleet_configuration(evidence_hash: ContentHash) -> Self {
         Self {
+            permission_policy_hash: Some(evidence_hash.clone()),
             source: ConsultationRouteSource::FleetConfiguration,
             evidence_hash,
             fallback_disposition: Some(ConsultationFallbackDisposition::OperatorAccepted),
+            fleet_permissions: None,
+            legacy_recovery: false,
         }
     }
 
@@ -469,6 +569,8 @@ pub struct ConsultationLaunchRequest {
     pub credential: ScopedSeatCredential,
     /// Exact provider/model/effort route.
     pub model_rung: ModelRung,
+    /// Exact private launch binding, read from the owning intent rather than current host data.
+    pub resolved_route: Option<kontor_core::launch_route::ResolvedRoute>,
     /// Immutable policy and disposition that selected the route.
     pub route_provenance: ConsultationRouteProvenance,
     /// The fleet policy's authority for this route, when the activated policy
@@ -541,6 +643,8 @@ pub struct ConsultationSeatRetireRequest {
     pub identity: NativeRuntimeIdentity,
     /// Exact route that predecessor must still report.
     pub model_rung: ModelRung,
+    /// Exact private launch binding, read from the owning intent rather than current host data.
+    pub resolved_route: Option<kontor_core::launch_route::ResolvedRoute>,
     /// Immutable policy and disposition that selected that route.
     pub route_provenance: ConsultationRouteProvenance,
     /// Audited retirement instant.
@@ -598,6 +702,8 @@ pub struct HostedSeatLaunchRequest {
     pub fenced_predecessor_native_ids: Vec<ExternalId>,
     /// Exact provider/model/effort route authorized for this seat.
     pub model_rung: ModelRung,
+    /// Exact private launch binding, read from the owning intent rather than current host data.
+    pub resolved_route: Option<kontor_core::launch_route::ResolvedRoute>,
     /// The activated fleet policy's authority for `model_rung`, when a policy
     /// binds this leadership seat (ASMA-8280 G-3).
     pub fleet_provenance: Option<FleetLaunchProvenance>,
@@ -620,6 +726,8 @@ pub struct HostedSeatLaunchRequest {
 /// Idempotently address an existing persistent leadership seat.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostedSeatMessageRequest {
+    /// Exact private launch authority, when the seat was host-routed.
+    pub resolved_route: Option<kontor_core::launch_route::ResolvedRoute>,
     /// Exact persistent SeatBinding.
     pub seat_binding_id: SeatBindingId,
     /// Exact native identity frozen at launch/recovery.
@@ -672,6 +780,8 @@ pub struct HostedSeatInspectRequest {
     pub identity: NativeRuntimeIdentity,
     /// Persisted route that a live native must still report.
     pub model_rung: ModelRung,
+    /// Exact private launch binding, read from the owning intent rather than current host data.
+    pub resolved_route: Option<kontor_core::launch_route::ResolvedRoute>,
     /// Autonomy the live native must still report, resolved exactly as the
     /// launch resolved it.
     ///
@@ -704,6 +814,8 @@ pub struct HostedSeatRetireRequest {
     pub identity: NativeRuntimeIdentity,
     /// Exact route that predecessor must still report.
     pub model_rung: ModelRung,
+    /// Exact private launch binding, read from the owning intent rather than current host data.
+    pub resolved_route: Option<kontor_core::launch_route::ResolvedRoute>,
     /// Exact autonomy that predecessor must still report.
     pub autonomy: SeatAutonomy,
     /// Audited retirement instant.
@@ -750,6 +862,8 @@ pub struct HostedSeatClaimPredecessor {
 /// persistent Core Team SeatBinding.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostedSeatClaimRequest {
+    /// Frozen private authority for a governed adoption.
+    pub resolved_route: Option<kontor_core::launch_route::ResolvedRoute>,
     /// Logical identity that remains unchanged.
     pub seat_binding_id: SeatBindingId,
     /// Stable Core Team role slot.
@@ -872,6 +986,8 @@ pub struct PersistentSeatInspection {
 /// One idempotently addressed follow-up to an existing consultation seat.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConsultationMessageRequest {
+    /// Exact private launch authority, when the seat was host-routed.
+    pub resolved_route: Option<kontor_core::launch_route::ResolvedRoute>,
     /// Owning consultation, for runtime label verification.
     pub run_id: ConsultationRunId,
     /// Exact persistent seat.
@@ -889,6 +1005,8 @@ pub struct ConsultationMessageRequest {
 /// Inspect the permission requests currently open on one exact consultation seat.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConsultationPermissionInspectRequest {
+    /// Exact private launch authority, when the seat was host-routed.
+    pub resolved_route: Option<kontor_core::launch_route::ResolvedRoute>,
     /// Owning consultation, verified against the runtime label.
     pub run_id: ConsultationRunId,
     /// Persistent logical seat.
@@ -913,6 +1031,8 @@ pub struct ConsultationPermissionInspection {
 /// Answer one permission request on an exact consultation native filler.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConsultationPermissionResponseRequest {
+    /// Exact private launch authority, when the seat was host-routed.
+    pub resolved_route: Option<kontor_core::launch_route::ResolvedRoute>,
     /// Owning consultation, verified against the runtime label.
     pub run_id: ConsultationRunId,
     /// Persistent logical seat.
@@ -996,6 +1116,16 @@ pub struct PermissionAck {
 /// One agent runtime, reduced to what Kontor is willing to depend on.
 #[async_trait]
 pub trait RuntimeAdapter: Send + Sync {
+    /// Prove this adapter can consume the private binding without remapping it.
+    fn validate_launch_route(
+        &self,
+        _route: &kontor_core::launch_route::ResolvedRoute,
+    ) -> RuntimeResult<()> {
+        Err(RuntimeError::UnsupportedCapability {
+            capability: RuntimeCapability::Launch,
+        })
+    }
+
     /// Prove, without a native effect, that a route has an explicitly pinned
     /// consultation permission mode in this runtime.
     fn validate_consultation_model_rung(
@@ -1006,6 +1136,19 @@ pub trait RuntimeAdapter: Send + Sync {
         Err(RuntimeError::UnsupportedCapability {
             capability: crate::capability::RuntimeCapability::Launch,
         })
+    }
+
+    /// Check the logical permission grant and the frozen native surface before effects.
+    fn validate_consultation_launch_route(
+        &self,
+        rung: &ModelRung,
+        provenance: &ConsultationRouteProvenance,
+        route: Option<&kontor_core::launch_route::ResolvedRoute>,
+    ) -> RuntimeResult<()> {
+        if let Some(route) = route {
+            self.validate_launch_route(route)?;
+        }
+        self.validate_consultation_model_rung(rung, provenance)
     }
 
     /// Prove, without a native effect, that this runtime composes the closed
@@ -1900,6 +2043,40 @@ pub trait RuntimeAdapter: Send + Sync {
     /// exists.
     async fn launch(&self, request: &LaunchRequest) -> RuntimeResult<LaunchOutcome>;
 
+    /// [`Self::launch`] for a caller that records each attempt before its native
+    /// effect. Given a `gate`, an adapter that can fix an attempt's digest-only
+    /// identity calls it once, immediately before the first native effect that
+    /// could send it, and makes no effect when it refuses; once it has accepted,
+    /// no later failure of this launch releases the seat it claimed. An adapter
+    /// that cannot launches exactly as [`Self::launch`] does, and the caller's
+    /// record stays unclaimed.
+    async fn launch_attempt(
+        &self,
+        request: &LaunchRequest,
+        _gate: Option<&LaunchAttemptGate<'_>>,
+    ) -> RuntimeResult<LaunchOutcome> {
+        self.launch(request).await
+    }
+
+    /// Reads back, strictly passively, the native a recorded launch attempt made
+    /// for the root `agent_run_id` in `role_slot_id` of `team_run_id`: with no
+    /// request, authority, claim or grant, and never creating, prompting,
+    /// compensating, relabelling, subscribing, adopting or binding. The identity
+    /// is returned only when the native is proved the slot's sole seat exactly as
+    /// recorded, its first turn included; anything less stays unresolved. By
+    /// default nothing can be read back, so the attempt stays unresolved.
+    async fn lookup_launch_attempt(
+        &self,
+        _team_run_id: kontor_core::id::TeamRunId,
+        _agent_run_id: kontor_core::id::AgentRunId,
+        _role_slot_id: &RoleSlotId,
+        _attempt: &LaunchAttempt,
+    ) -> RuntimeResult<NativeRuntimeIdentity> {
+        Err(RuntimeError::DeliveryConfirmationUnknown {
+            rule: "this runtime cannot read a recorded launch attempt back passively, so it stays unresolved",
+        })
+    }
+
     /// Continue an existing native session in place.
     ///
     /// # Errors
@@ -2086,6 +2263,38 @@ pub trait RuntimeAdapter: Send + Sync {
         request: &PermissionResponseRequest,
     ) -> RuntimeResult<PermissionAck>;
 
+    /// Read the permission requests currently open on one exact session.
+    ///
+    /// The native permission lifecycle is not part of a transcript on every
+    /// runtime; Paseo carries it on the agent snapshot and the unsolicited
+    /// stream. A caller that must decide whether a request is addressable asks
+    /// the runtime that raised it rather than inferring it from content.
+    ///
+    /// The default returns nothing, which keeps runtimes that never implemented
+    /// permission ingestion honest instead of inventing ids. An adapter that
+    /// answers must scope the read to the presented binding and return only
+    /// requests still awaiting a decision.
+    async fn pending_permissions(
+        &self,
+        _binding: &RuntimeBindingSnapshot,
+    ) -> RuntimeResult<Vec<ExternalId>> {
+        Ok(Vec::new())
+    }
+
+    /// Read every permission the runtime knows this session raised.
+    ///
+    /// The API's "raised here" fence runs before an answer is dispatched, and it
+    /// must admit an exact replay of an answer this session already gave. A
+    /// runtime that returned only open requests would turn that replay into
+    /// "no such request", so an adapter with a durable answer ledger includes
+    /// its own acknowledgements here as well as the pending set.
+    async fn raised_permissions(
+        &self,
+        binding: &RuntimeBindingSnapshot,
+    ) -> RuntimeResult<Vec<ExternalId>> {
+        self.pending_permissions(binding).await
+    }
+
     /// Compact one live session's context **in place**.
     ///
     /// Three obligations, and the contract suite proves each of them:
@@ -2116,4 +2325,57 @@ pub trait RuntimeAdapter: Send + Sync {
     ///   different content.
     /// * Every preflight failure, refused before any native effect.
     async fn compact(&self, request: &CompactRequest) -> RuntimeResult<CompactionReceipt>;
+
+    /// Whether this runtime implements governed succession summaries.
+    ///
+    /// Startup reads this synchronously to refuse a summarizer selection that
+    /// names a runtime which cannot execute an admitted summary route. The
+    /// answer must agree with [`Self::summarize_succession`]: a runtime that
+    /// claims this and then refuses would make every handoff silently degrade.
+    ///
+    /// The default is `false`. A runtime must override both this and
+    /// [`Self::summarize_succession`] to opt in, so no runtime acquires the
+    /// surface by accident.
+    fn supports_succession_summary(&self) -> bool {
+        false
+    }
+
+    /// Produce one bounded summary from an already-redacted prompt.
+    ///
+    /// The control plane resolves `model_rung` through the same account-before-
+    /// rung headroom walk every launch uses, so an implementation executes
+    /// exactly that route and never re-resolves, retries or substitutes another
+    /// one. `account` is the exact account the walk admitted with that route:
+    /// the summary must run as it, even when the runtime's ambient account is a
+    /// different one, and a runtime that cannot bind the account refuses rather
+    /// than answering as the ambient account. Only the redacted predecessor
+    /// projection crosses this boundary; the derived text it returns is redacted
+    /// and validated again before it can be persisted or handed to a successor.
+    ///
+    /// The daemon drops this call after `SUCCESSION_SUMMARY_TIMEOUT` (sixty
+    /// seconds) while it holds the realm's succession guard. An implementation
+    /// must therefore stop every native effect when this future is dropped: a
+    /// cancelled summary must not keep spending on the admitted account after
+    /// the handoff has already degraded.
+    ///
+    /// The default refuses. A runtime with no governed summary surface must say
+    /// so before it can acquire one by accident, and the handoff then keeps its
+    /// typed degraded outcome.
+    ///
+    /// # Errors
+    /// Returns [`RuntimeError::UnsupportedCapability`] when the runtime does not
+    /// declare [`crate::capability::RuntimeCapability::Summarize`],
+    /// [`RuntimeError::AccountEnvironmentUnavailable`] when it cannot execute as
+    /// the admitted account, and any closed runtime refusal when the exact route
+    /// cannot be executed.
+    async fn summarize_succession(
+        &self,
+        _model_rung: &ModelRung,
+        _account: AccountProfileId,
+        _prompt: &str,
+    ) -> RuntimeResult<String> {
+        Err(RuntimeError::UnsupportedCapability {
+            capability: crate::capability::RuntimeCapability::Summarize,
+        })
+    }
 }

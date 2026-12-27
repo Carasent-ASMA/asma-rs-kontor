@@ -1,0 +1,95 @@
+# Local starter only. Confirm both model IDs, access and effort before use.
+# Keep account identities, provider homes and credentials outside this file.
+# The two vendors share OpenCode. They do not give provider redundancy.
+schema_version: 2
+
+domains:
+  deepseek:
+    provider: opencode
+    accounts: [opencode-deepseek]
+    model_prefix: "deepseek/"
+  meta:
+    provider: opencode
+    accounts: [opencode-meta]
+    model_prefix: "meta/"
+  # Optional examples. Add a matching host route and an approved chain step.
+  # claude: {provider: claude, accounts: [claude-example]}
+  # codex: {provider: codex, accounts: [codex-example]}
+  # cursor: {provider: cursor, accounts: [cursor-example]}
+
+unavailable:
+  domains: []
+  accounts: []
+
+# Keep calibration and visual capabilities off until the relevant trials pass.
+models:
+  deepseek-flash:
+    domain: deepseek
+    id: deepseek/deepseek-flash
+    vendor: deepseek
+    efforts: [max]
+    vision: false
+    calibrated: false
+  muse-ember:
+    domain: meta
+    id: meta/muse-ember-1.1
+    vendor: meta
+    efforts: [max]
+    vision: false
+    calibrated: false
+  # claude-example: {domain: claude, id: claude-example, vendor: anthropic, efforts: [xhigh], calibrated: false}
+  # codex-example: {domain: codex, id: gpt-example, vendor: openai, efforts: [xhigh], calibrated: false}
+  # cursor-example: {domain: cursor, id: grok-example, vendor: xai, efforts: [xhigh], calibrated: false}
+
+# The reviewer must exclude the vendor that actually implemented the change.
+chains:
+  build:
+    - [deepseek-flash@max]
+    - [muse-ember@max]
+  review:
+    - [muse-ember@max]
+    - [deepseek-flash@max]
+    # - [claude-example@xhigh]
+    # - [codex-example@xhigh]
+    # - [cursor-example@xhigh]
+  pr-reviewer:
+    - [muse-ember@max]
+    - [deepseek-flash@max]
+  pr-advisor:
+    - [deepseek-flash@max]
+    - [muse-ember@max]
+
+# Bindings name chains. Replace the team, committee, advisor and leadership
+# ids with the ids the project publishes; leadership keys name a pinned Core
+# Team revision hash, not a role code.
+bindings:
+  team/01936f5a-0000-7000-8000-000000000001/scope: build
+  team/01936f5a-0000-7000-8000-000000000001/implement: build
+  team/01936f5a-0000-7000-8000-000000000001/verify: review
+  team/01936f5a-0000-7000-8000-000000000001/audit: review
+  committee/01991c00-0000-7000-8000-000000000001/reviewer-a: review
+  committee/01991c00-0000-7000-8000-000000000001/reviewer-b: build
+  committee/01991c00-0000-7000-8000-000000000001/judge: review
+  advisor/01a02d00-0000-7000-8000-00000000ad01: review
+  team/pr-review-desk/reviewer: pr-reviewer
+  advisor/security: pr-advisor
+  advisor/database: pr-advisor
+  advisor/contracts: pr-advisor
+  leadership/0000000000000000000000000000000000000000000000000000000000000000/lsa: review
+  leadership/0000000000000000000000000000000000000000000000000000000000000000/tpm: build
+
+rules:
+  # Verdict seats skip models not marked calibrated: true.
+  calibration_required:
+    - team/01936f5a-0000-7000-8000-000000000001/verify
+    - team/01936f5a-0000-7000-8000-000000000001/audit
+    - committee/01991c00-0000-7000-8000-000000000001/reviewer-a
+    - committee/01991c00-0000-7000-8000-000000000001/reviewer-b
+    - committee/01991c00-0000-7000-8000-000000000001/judge
+  vision_required: []
+  # A reviewer's routes must avoid the vendor its partner ran on.
+  independent_of:
+    team/01936f5a-0000-7000-8000-000000000001/verify: team/01936f5a-0000-7000-8000-000000000001/implement
+    team/01936f5a-0000-7000-8000-000000000001/audit: team/01936f5a-0000-7000-8000-000000000001/implement
+
+consultation_permissions: []

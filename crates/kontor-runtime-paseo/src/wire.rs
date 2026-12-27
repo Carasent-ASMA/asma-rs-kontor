@@ -59,26 +59,9 @@ use serde::{Deserialize, Serialize};
 /// this adapter's own refusal.
 pub const PASEO_WS_PROTOCOL_VERSION: u64 = 1;
 
-/// The Paseo application release this adapter's DTOs, fixtures and argv
-/// evidence are recorded from, and the **lowest** release it will drive.
-///
-/// A floor rather than an equality, and the distinction is not cosmetic. An
-/// exact pin cannot tell "a release we have not seen" from "a release we cannot
-/// speak to", so every upgrade of the app degraded the entire fleet at once:
-/// bindings frozen under the previous release assert capabilities the
-/// now-unrecognized daemon is not credited with, and
-/// [`crate::adapter::PaseoAdapter`] then refuses to attest a single one of them.
-/// Paseo `0.4.0` did exactly that, and nothing about the wire had changed.
-///
-/// It tracks the release the fixtures are recorded from, because that is the
-/// oldest daemon this adapter is *proven* against. `0.8.0` is that release: the
-/// recordings in `tests/fixtures/paseo-0.8.0` and the live conformance suite
-/// were taken from it, and the fleet it serves is qualified on it. Builds older
-/// than the floor stay observable — a project can still be discovered and read
-/// back — but nothing is driven on them. A newer one is driven at full
-/// capability until something it actually removed proves otherwise, which is
-/// `REQUIRED_FEATURES`' job: that check is per-feature and per-connection, so a
-/// genuine removal still degrades correctly without a version ever being named.
+/// The minimum supported server release, checked against actual server readback.
+/// This is an admission floor, never an announced client version. Older servers
+/// remain observable, and readiness still requires every advertised capability.
 pub const PASEO_APP_VERSION: &str = "0.8.0";
 
 /// The first Paseo release carrying the correlated project-rename envelope.
@@ -436,6 +419,21 @@ pub enum PaseoFeature {
     WorkspaceMultiplicity,
     /// A subscription can be narrowed to one agent's timeline.
     SelectiveAgentTimeline,
+    /// Message deliveries are journaled by caller id, so a retry of a known
+    /// id returns the recorded outcome instead of delivering twice.
+    ///
+    /// Added in Paseo 0.8.0. The adapter refuses to drive a daemon that does
+    /// not advertise it, because every delivery receipt this plane issues
+    /// rests on that journal.
+    AgentRequestReceipts,
+    /// Creation is keyed and has a durable lifecycle (`agent.create.request`
+    /// and `creation.subscribe.request`), so a lost acknowledgement returns
+    /// the same agent instead of licensing a second create.
+    ///
+    /// Added in Paseo 0.8.0 but not advertised by every 0.8 build; absence
+    /// keeps the legacy `create_agent_request` path this adapter already
+    /// proves.
+    CreationLifecycle,
     /// A project's display name can be changed through a supported operation.
     ///
     /// The supported baseline does **not** advertise this flag; the correlated
@@ -476,6 +474,8 @@ impl PaseoFeature {
             Self::ProjectRemove => "projectRemove",
             Self::WorkspaceMultiplicity => "workspaceMultiplicity",
             Self::SelectiveAgentTimeline => "selectiveAgentTimeline",
+            Self::AgentRequestReceipts => "agentRequestReceipts",
+            Self::CreationLifecycle => "creationLifecycle",
             Self::ProjectRename => "projectRename",
             Self::Compaction => "compaction",
             Self::ProviderOptionsApplied => "providerOptionsApplied",
@@ -490,6 +490,10 @@ pub const REQUIRED_FEATURES: &[PaseoFeature] = &[
     PaseoFeature::ProjectAdd,
     PaseoFeature::WorkspaceMultiplicity,
     PaseoFeature::SelectiveAgentTimeline,
+    // A delivery receipt is the only evidence that a message landed, and the
+    // whole of this adapter's exactly-once send rule rests on the daemon
+    // journaling the caller's id. A daemon without it cannot be driven.
+    PaseoFeature::AgentRequestReceipts,
 ];
 
 /// What the daemon says about itself, pushed as `status/server_info` right
@@ -522,8 +526,20 @@ pub struct PaseoServerInfo {
     /// An object of booleans, so "advertised" means *present and
     /// true*: a daemon that reports `projectList: false` has answered the
     /// question, and reading mere presence as support would drive it anyway.
-    #[serde(default)]
+    /// A newer daemon also lists features that are not booleans, such as its
+    /// frame codecs. Kontor asks for none of those, so they are left out.
+    #[serde(default, deserialize_with = "boolean_features")]
     pub features: BTreeMap<String, bool>,
+}
+
+fn boolean_features<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, bool>, D::Error> {
+    let all = BTreeMap::<String, serde_json::Value>::deserialize(deserializer)?;
+    Ok(all
+        .into_iter()
+        .filter_map(|(name, value)| Some((name, value.as_bool()?)))
+        .collect())
 }
 
 impl PaseoServerInfo {
@@ -573,6 +589,17 @@ impl PaseoServerInfo {
     #[must_use]
     pub fn applies_provider_options(&self) -> bool {
         self.supports(PaseoFeature::ProviderOptionsApplied)
+    }
+
+    /// Whether this daemon journals keyed creation with a durable lifecycle.
+    ///
+    /// When it does, a create can carry the launch key and a caller-supplied
+    /// agent id, and a lost acknowledgement is settled by
+    /// `creation.subscribe.request` instead of by a second create. When it does
+    /// not, the adapter keeps the legacy create path it already proves.
+    #[must_use]
+    pub fn supports_creation_lifecycle(&self) -> bool {
+        self.supports(PaseoFeature::CreationLifecycle)
     }
 
     /// Whether this exact daemon connection supports native project retitle.
@@ -693,6 +720,12 @@ pub struct PaseoProject {
     /// The project's root directory.
     #[serde(default, rename = "projectRootPath")]
     pub root_path: String,
+    /// The native project kind, when the daemon reports one.
+    #[serde(default, rename = "projectKind")]
+    pub project_kind: Option<String>,
+    /// The raw custom display name, when the project has been renamed.
+    #[serde(default, rename = "projectCustomName")]
+    pub custom_name: Option<String>,
 }
 
 /// The answer to `project.list.request`.
@@ -769,6 +802,22 @@ pub struct PaseoWorkspace {
     /// the session readback is mandatory.
     #[serde(default, rename = "projectId")]
     pub project_id: String,
+    /// The resolved project display name carried on the workspace descriptor.
+    ///
+    /// Preserved for the headless census: the workspace is the only read that
+    /// names both a workspace and its project, so dropping this would force a
+    /// second lookup for metadata the daemon already sent.
+    #[serde(default, rename = "projectDisplayName")]
+    pub project_display_name: Option<String>,
+    /// The raw project rename override, when one exists.
+    #[serde(default, rename = "projectCustomName")]
+    pub project_custom_name: Option<String>,
+    /// The project root path carried on the workspace descriptor.
+    #[serde(default, rename = "projectRootPath")]
+    pub project_root_path: Option<String>,
+    /// The native project kind carried on the workspace descriptor.
+    #[serde(default, rename = "projectKind")]
+    pub project_kind: Option<String>,
     /// The absolute working directory.
     #[serde(default, rename = "workspaceDirectory")]
     pub workspace_directory: String,
@@ -781,6 +830,12 @@ pub struct PaseoWorkspace {
     /// The raw title override, when the workspace has one.
     #[serde(default)]
     pub title: Option<String>,
+    /// When Paseo began archiving this workspace, if it is being retired.
+    #[serde(default, rename = "archivingAt")]
+    pub archiving_at: Option<String>,
+    /// The basename Paseo assigned to its own worktree, when it made one.
+    #[serde(default, rename = "worktreeSlug")]
+    pub worktree_slug: Option<String>,
     /// Git facts, including whether Paseo made this tree for itself.
     ///
     /// `true` means Paseo provisioned a tree of its own rather than registering
@@ -788,6 +843,17 @@ pub struct PaseoWorkspace {
     /// one the run was admitted for.
     #[serde(default, rename = "gitRuntime")]
     pub git_runtime: Option<PaseoGitRuntime>,
+}
+
+/// The answer to `workspace.create.request`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaseoWorkspaceCreated {
+    /// The new workspace, present exactly when the create succeeded.
+    #[serde(default)]
+    pub workspace: Option<PaseoWorkspace>,
+    /// The daemon's refusal text, when it refused.
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 impl PaseoWorkspace {
@@ -813,6 +879,13 @@ impl PaseoWorkspace {
 pub struct PaseoWorkspacePage {
     /// The workspaces on this page.
     pub entries: Vec<PaseoWorkspace>,
+    /// Projects with no active workspace, reported on the first page.
+    ///
+    /// This is the daemon's own empty-project projection: a project whose last
+    /// workspace was archived still exists, so a census that only walked
+    /// workspaces would lose it.
+    #[serde(default, rename = "emptyProjects")]
+    pub empty_projects: Vec<PaseoProject>,
     /// Where the next page starts, when there is one.
     #[serde(rename = "pageInfo")]
     pub page_info: PaseoPageInfo,
@@ -1011,6 +1084,21 @@ pub struct PaseoAgent {
     /// The display title.
     #[serde(default)]
     pub title: Option<String>,
+    /// When the session was created.
+    #[serde(default, rename = "createdAt")]
+    pub created_at: Option<String>,
+    /// When the session was last updated.
+    #[serde(default, rename = "updatedAt")]
+    pub updated_at: Option<String>,
+    /// When the last user message arrived.
+    #[serde(default, rename = "lastUserMessageAt")]
+    pub last_user_message_at: Option<String>,
+    /// The native parent session, when the agent snapshot carries the field.
+    ///
+    /// Current daemons also plant the parent in a label, which
+    /// [`Self::parent_agent_id`] falls back to.
+    #[serde(default, rename = "parentAgentId")]
+    pub parent_agent_id: Option<String>,
     /// Every correlation label, verbatim.
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
@@ -1063,7 +1151,9 @@ impl PaseoAgent {
     /// otherwise by reading one value twice would be a check that cannot fail.
     #[must_use]
     pub fn parent_agent_id(&self) -> Option<&str> {
-        self.label(label::PARENT_AGENT)
+        self.parent_agent_id
+            .as_deref()
+            .or_else(|| self.label(label::PARENT_AGENT))
     }
 
     /// The provider's own session id, when Paseo exposes one.
@@ -1155,6 +1245,80 @@ impl PaseoAgentCreated {
     }
 }
 
+/// The durable progress of one keyed creation (`agent.create.request`).
+///
+/// The fields below are the closed part this adapter acts on. `phase` is
+/// Paseo's own word; `agentId` is present once the daemon claimed the identity;
+/// `outcomeUnknown` is the daemon stating that the effect may have landed even
+/// though it could not finish recording the outcome.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaseoCreationSnapshot {
+    /// The resource kind, `agent` for this adapter.
+    #[serde(default)]
+    pub kind: String,
+    /// The launch key this creation is journaled under.
+    #[serde(default, rename = "idempotencyKey")]
+    pub idempotency_key: String,
+    /// The creation's monotonic revision.
+    #[serde(default)]
+    pub revision: u64,
+    /// Paseo's phase word, e.g. `completed` or `failed`.
+    #[serde(default)]
+    pub phase: String,
+    /// The native agent the daemon claimed, once it has one.
+    #[serde(default, rename = "agentId")]
+    pub agent_id: Option<String>,
+    /// Whether the daemon could not prove the effect did or did not land.
+    #[serde(default, rename = "outcomeUnknown")]
+    pub outcome_unknown: bool,
+    /// The daemon's refusal, when the creation failed.
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+impl PaseoCreationSnapshot {
+    /// The wire word for a creation that finished.
+    pub const COMPLETED: &'static str = "completed";
+    /// The wire word for a creation that failed.
+    pub const FAILED: &'static str = "failed";
+
+    /// The claimed native id, when the creation completed successfully.
+    ///
+    /// A failed or unresolved creation is never an agent to adopt, even when
+    /// it names one: the daemon is saying it could not prove what happened.
+    #[must_use]
+    pub fn completed_agent_id(&self) -> Option<&str> {
+        (self.phase == Self::COMPLETED && !self.outcome_unknown)
+            .then_some(self.agent_id.as_deref())
+            .flatten()
+    }
+}
+
+/// The answer to `agent.create.request`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaseoAgentCreateAnswer {
+    /// The created agent, present when the creation completed.
+    #[serde(default)]
+    pub agent: Option<PaseoAgent>,
+    /// The daemon's refusal, when it refused.
+    #[serde(default)]
+    pub error: Option<String>,
+    /// The durable creation snapshot, when the daemon returned one.
+    #[serde(default)]
+    pub creation: Option<PaseoCreationSnapshot>,
+}
+
+/// The answer to `creation.subscribe.request`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaseoCreationSubscription {
+    /// The durable snapshot, or `None` when this key has no creation record.
+    #[serde(default)]
+    pub snapshot: Option<PaseoCreationSnapshot>,
+    /// The daemon's refusal, when it refused.
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
 /// The answer to `send_agent_message_request`.
 ///
 /// `accepted` says the daemon took the turn, and **only** that. It is not
@@ -1187,11 +1351,66 @@ pub struct PaseoAgentAnswer {
     pub error: Option<String>,
 }
 
+/// The checkout facts a directory entry carries for one session.
+///
+/// The remote URL is deliberately absent: Paseo permits credentials in a
+/// remote, and this adapter never needs one to identify a workspace.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaseoDirectoryCheckout {
+    /// The working directory Paseo placed the session in.
+    #[serde(default)]
+    pub cwd: Option<String>,
+    /// Whether Paseo classified the directory as a Git checkout.
+    #[serde(default, rename = "isGit")]
+    pub is_git: Option<bool>,
+    /// The worktree root, when the checkout is a linked worktree.
+    #[serde(default, rename = "worktreeRoot")]
+    pub worktree_root: Option<String>,
+    /// The branch checked out at read time.
+    #[serde(default, rename = "currentBranch")]
+    pub current_branch: Option<String>,
+    /// Whether Paseo provisioned this worktree itself.
+    #[serde(default, rename = "isPaseoOwnedWorktree")]
+    pub is_paseo_owned_worktree: Option<bool>,
+    /// The main repository root for a linked worktree.
+    #[serde(default, rename = "mainRepoRoot")]
+    pub main_repo_root: Option<String>,
+}
+
+/// The project placement a directory entry carries for one session.
+///
+/// `projectKey` is the native `projectId` on the current daemon (Paseo's
+/// session readback uses the term it uses for the project filter); the
+/// workspace read remains the authority for the directory and the project
+/// display name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaseoDirectoryProject {
+    /// The native project id.
+    #[serde(rename = "projectKey")]
+    pub project_key: String,
+    /// The resolved project display name.
+    #[serde(default, rename = "projectName")]
+    pub project_name: String,
+    /// The workspace display name, when the daemon reports one.
+    #[serde(default, rename = "workspaceName")]
+    pub workspace_name: Option<String>,
+    /// Checkout facts for this session's workspace.
+    #[serde(default)]
+    pub checkout: Option<PaseoDirectoryCheckout>,
+}
+
 /// One row of `fetch_agents_response`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PaseoAgentEntry {
     /// The agent.
     pub agent: PaseoAgent,
+    /// The project and workspace placement the directory resolved for it.
+    ///
+    /// Older responses omit it, and a session with no placement is still a
+    /// session: the census records the exact native id with no project rather
+    /// than inventing one.
+    #[serde(default)]
+    pub project: Option<PaseoDirectoryProject>,
 }
 
 /// One page of `fetch_agents_response`.
@@ -1821,7 +2040,6 @@ pub fn normalize_entry(entry: &PaseoTimelineEntry, epoch: u64) -> RuntimeResult<
     };
     let payload = CanonicalDocument::from_value(&serde_json::json!({
         "schema_version": 1,
-        "paseo_version": PASEO_APP_VERSION,
         "message_body_hash": if entry.item.item_type == "user_message" {
             entry.item.text.as_ref().map(|text| kontor_core::id::ContentHash::of(text.as_bytes()).to_string())
         } else { None },
@@ -1898,10 +2116,28 @@ mod tests {
             sub_step: 2,
             vendor: "openai".to_owned(),
             eligibility: Some(kontor_runtime::LaunchEligibility {
-                unavailable_accounts: BTreeSet::from(["codex-work".to_owned()]),
+                unavailable_accounts: BTreeSet::from(["codex-b".to_owned()]),
                 excluded_vendors: BTreeSet::from(["anthropic".to_owned()]),
             }),
         }
+    }
+
+    #[test]
+    fn timeline_evidence_does_not_announce_an_application_version() {
+        let event = normalize_entry(&entry(1, "user_message"), 1).unwrap();
+        let payload: serde_json::Value = event.payload.deserialize().unwrap();
+        assert!(payload.get("paseo_version").is_none());
+        assert_eq!(PASEO_APP_VERSION, "0.8.0");
+        assert_eq!(PASEO_WS_PROTOCOL_VERSION, 1);
+        let at = |version: &str| PaseoServerInfo {
+            version: Some(version.to_owned()),
+            server_id: "fixture".to_owned(),
+            hostname: None,
+            permissions: None,
+            features: Default::default(),
+        };
+        assert!(!at("0.7.9").is_supported_baseline());
+        assert!(at("0.8.0").is_supported_baseline());
     }
 
     /// ASMA-8280 G-3: fleet provenance round-trips through native labels, and a
@@ -1915,7 +2151,7 @@ mod tests {
         assert!(!labels.contains_key(label::FLEET_SOURCE_BUNDLE));
         assert_eq!(
             labels[label::FLEET_ELIGIBILITY],
-            r#"{"unavailable_accounts":["codex-work"],"excluded_vendors":["anthropic"]}"#
+            r#"{"unavailable_accounts":["codex-b"],"excluded_vendors":["anthropic"]}"#
         );
         assert!(
             labels
@@ -2261,6 +2497,10 @@ mod tests {
             workspace_id: Some("wks_1".to_owned()),
             cwd: "/w/task-1".to_owned(),
             title: Some("KON-MVP-11 Implement".to_owned()),
+            created_at: None,
+            updated_at: None,
+            last_user_message_at: None,
+            parent_agent_id: None,
             labels: [
                 (label::ROLE.to_owned(), "implement".to_owned()),
                 (label::ROLE_SLOT.to_owned(), "implement-a".to_owned()),
@@ -2309,6 +2549,10 @@ mod tests {
             workspace_id: Some("wks_1".to_owned()),
             cwd: "/w/task-1".to_owned(),
             title: None,
+            created_at: None,
+            updated_at: None,
+            last_user_message_at: None,
+            parent_agent_id: None,
             labels: [
                 (label::ROLE.to_owned(), "implement".to_owned()),
                 (label::ROLE_SLOT.to_owned(), "implement-a".to_owned()),
@@ -2362,6 +2606,19 @@ mod tests {
             !unversioned.is_supported_baseline(),
             "a daemon that will not say which build it is has not agreed with the pin"
         );
+    }
+
+    #[test]
+    fn a_feature_that_is_not_a_boolean_does_not_hide_the_ones_that_are() {
+        let info: PaseoServerInfo = serde_json::from_value(serde_json::json!({
+            "serverId": "srv_1",
+            "version": "0.22.3",
+            "features": { "projectList": true, "projectAdd": false, "frameCodecs": ["deflate-raw"] },
+        }))
+        .unwrap();
+        assert!(info.supports(PaseoFeature::ProjectList));
+        assert!(!info.supports(PaseoFeature::ProjectAdd));
+        assert!(!info.features.contains_key("frameCodecs"));
     }
 
     #[test]

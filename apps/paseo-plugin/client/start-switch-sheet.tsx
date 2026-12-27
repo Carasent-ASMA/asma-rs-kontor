@@ -1,0 +1,871 @@
+import { openSessionServer, selectSessionServer, useSessionServer } from "./session-server";
+import { directoryReadComplete, useSessionFolder } from "./use-session-folder";
+import { isFolderProject, readProjectHost } from "../shared/project-folders";
+import { ProjectChip, ProjectPanel, type ProjectMode } from "./project-panel";
+import { Capacity } from "./ai-capacity";
+import type { TakeoverOutcome } from "../shared/session-lifecycle";
+import { SummaryAttachmentHelp } from "./summary-attachments";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type Ref, type RefObject } from "react";
+import { Platform, Pressable, ScrollView, Text, View, useWindowDimensions } from "react-native";
+import { Icon, TextInput, useToast } from "@getpaseo/plugin/client/react-native";
+import { getPaseoClient, useHosts, useRpc, type PluginHostProps, type PluginHostSummary, type PluginOpenScreenInput } from "@getpaseo/plugin/client";
+import { organizationPresentation, DEFAULT_ORGANIZATION_SETTINGS } from "../shared/organization";
+import { readCreateOptions, type CreateOptions, type CreateOutcome, type CreateScope } from "../shared/session-create";
+import { handOffOpen, withdrawHandOff, type HandOffTarget, type OpenSessionResult } from "./session-actions";
+import { AnchoredMenu, type MenuPlacement, type MenuSize } from "./anchored-menu";
+import { ControlHelpProvider, useActionHelp } from "./control-help";
+import { DenseSessionRow, ROW_TITLE, rowTimeLines } from "./dense-session-row";
+import { NewLsaForm } from "./new-lsa-form";
+import { focusControl } from "./mobile-filters";
+import { StateToolbar } from "./mobile-quick-toolbar";
+import { quickFilterLabel, QUICK_FILTER_ICONS, QUICK_FILTER_MEANINGS } from "./mobile-quick-filter-options";
+import { ComposerPulse } from "./composer-pulse";
+import { useRowVisibility, type MeasurableView } from "./row-visibility";
+import { nativeFreshnessLabel } from "./native-freshness";
+import { OrganizationRowView } from "./organization-row";
+import { Action, COARSE_POINTER, CONTROL_HEIGHT, IconButton, type Colors } from "./page-controls";
+import { clearRecent, readSavedEntries, recentRows, RECENT_SHOWN, useRecent, type RecentRecord, type RecentState } from "./recent-sessions";
+import { copySessionId, SessionActionsMenu, type SessionAction } from "./session-actions-menu";
+import type { DirectoryEntry, DirectoryState } from "./session-directory";
+import { buildOrganizationTree, flattenOrganizationTree, sessionState, type OrganizationRow } from "./session-organization";
+import { byLastActivity, totalsDetail, type SessionTotals } from "./session-row-format";
+import { heldOrder, type HeldOrder } from "./list-order";
+import { sessionSeparated } from "./organization-order";
+import { backgroundUnavailable, type SessionStateCount } from "./session-state-counts";
+import { SessionPulseContext, SessionStateMarker } from "./session-state-marker";
+import { startSwitchCounts, type SwitchView } from "./session-state-shortcuts";
+import { SessionLayoutControl } from "./session-layout-control";
+import { nativeFocus, outlineFrame, primaryInk, sessionStatusInk } from "./session-status-ink";
+import { ageInWords, useClock, type Clock } from "./session-time";
+import { matchesMembership, matchesQuery, matchesStatus, MORE_STATUS_FILTERS, QUICK_STATUS_FILTERS, type StatusFilter } from "./session-view";
+import { useOrganizationSettings } from "./use-organization-settings";
+import { useSessionDirectory } from "./use-session-directory";
+import { useStartSwitchArchive } from "./start-switch-archive";
+import { ARCHIVE_BATCH_LIMIT } from "../shared/session-lifecycle";
+import { BulkArchiveDialog, useArchiveSelection, useBulkArchiveReview } from "./bulk-archive";
+import { ArchiveChildrenDialog } from "./archive-children";
+import { SwipeToArchive } from "./swipe-archive";
+import type { LeadSource } from "./new-lead-source";
+import { useSessionOperations } from "./session-operations";
+import { SelectionBar, SelectionHeader } from "./session-selection";
+import { useUsageTotals } from "./use-navigator";
+import { OperationSheet, SheetFooter } from "./operation-sheet";
+import { sessionRowDetails } from "./session-compact-content";
+import { SessionDetailSection } from "./session-detail-section";
+import { SessionMetadataGuide, SessionUsageLines } from "./session-usage-view";
+
+/** The Kontor screen param that opens this sheet, from the Command Center item. */
+export const SWITCH_SHEET = "switch";
+/** Six states, Filter and Kontor in Paseo's 320-wide desktop sidebar: 6 tiles of 32, Filter and Kontor as wide as their 12px captions and 7 gaps of 4 fit its 304. */
+export const SIDEBAR_TILE = 32;
+/** A root this short, such as a phone with its keyboard open, keeps its last lines for the selection bar. */
+const SHORT_ROOT = 420;
+const MATCHES_SHOWN = 20;
+// Leave room for the host's 15 s provider refresh, but recover before Paseo's 60 s RPC timeout.
+const OPTIONS_READ_MS = 20_000;
+const OPTIONS_TIMEOUT = "The host did not answer. Refresh to try again.";
+
+export type CreateOptionsState =
+  | { readonly status: "offline" }
+  | { readonly status: "loading" }
+  | { readonly status: "error"; readonly message: string }
+  | { readonly status: "ready"; readonly options: CreateOptions };
+
+const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
+
+// Only the schema's keys travel: a caller may hand its whole draft for convenience.
+const clean = (next?: CreateScope): CreateScope => next ? {
+  ...(next.projectId !== undefined ? { projectId: next.projectId } : {}),
+  ...(next.workspaceId !== undefined ? { workspaceId: next.workspaceId } : {}),
+  ...(next.role !== undefined ? { role: next.role } : {}),
+  ...(next.start !== undefined ? { start: next.start } : {}),
+  ...(next.issueKey !== undefined ? { issueKey: next.issueKey } : {}),
+} : {};
+
+/** The host's create options, read when the sheet opens and again on `refresh`; never while the host is offline. */
+export function useCreateOptions(online: boolean, initial: CreateScope = {}): { state: CreateOptionsState; refresh: (scope?: CreateScope) => void } {
+  const read = useRpc(readCreateOptions);
+  const [state, setState] = useState<CreateOptionsState>({ status: online ? "loading" : "offline" });
+  const [revision, setRevision] = useState(0);
+  const [scope, setScope] = useState<CreateScope>(clean(initial));
+  const target = isFolderProject(initial.projectId) ? initial.projectId : undefined;
+  const [bound, setBound] = useState(target);
+  // A selected folder is an explicit destination, never a hint. Withhold stale choices even on the first paint.
+  if (bound !== target) {
+    setBound(target); setScope(clean(initial)); setRevision(0); setState({ status: online ? "loading" : "offline" });
+  }
+  useEffect(() => {
+    if (!online) { setState({ status: "offline" }); return; }
+    let live = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    setState({ status: "loading" });
+    // Only repeat the unanswered read, with its exact scope. A late answer loses the race
+    // and cannot replace a newer selection or start a session.
+    async function readOptions(input: CreateScope): Promise<CreateOptions> {
+      for (let attempt = 0; ; attempt++) {
+        try {
+          const deadline = new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error(OPTIONS_TIMEOUT)), OPTIONS_READ_MS);
+          });
+          return await Promise.race([read(input), deadline]);
+        } catch (error) {
+          const message = errorText(error);
+          if (!live || (message !== OPTIONS_TIMEOUT && !/no response to plugin\.rpc\.invoke\.request|timed out|timeout/i.test(message))) throw error;
+          if (attempt > 0) throw new Error(OPTIONS_TIMEOUT);
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+    }
+    async function load() {
+      const options = await readOptions(scope);
+      // Only the opening workspace/project is a hint. Explicit desk choices must never fall back.
+      if (live && !target && revision === 0 && (scope.workspaceId || scope.projectId) && options.enabled && !options.pending
+        && options.catalogProjectId === null && options.desks[0]) {
+        return readOptions({ projectId: options.desks[0].projectId });
+      }
+      if (target && options.enabled && !options.pending && (options.desks.length !== 1 ||
+          !options.catalogProjectId?.startsWith(target + ":") || options.desks[0]?.projectId !== options.catalogProjectId))
+        throw new Error("The selected folder did not match the returned workspace. Refresh the project.");
+      return options;
+    }
+    load().then((options) => { if (live) setState({ status: "ready", options }); }, (error: unknown) => { if (live) setState({ status: "error", message: errorText(error) }); });
+    return () => { live = false; clearTimeout(timer); };
+  }, [online, revision, scope, target]);
+  return { state: bound === target ? state : { status: "loading" }, refresh: (next) => {
+    setScope(target ? { ...clean(next), projectId: target } : clean(next ?? initial)); setRevision((value) => value + 1); } };
+}
+
+/** What the sheet says about New lead when it cannot offer it; null when it can. */
+export function createAvailability(state: CreateOptionsState): string | null {
+  if (state.status === "offline") return "New lead: host offline. Nothing can be created until it reconnects.";
+  if (state.status === "loading") return null;
+  if (state.status === "error" && state.message === OPTIONS_TIMEOUT) return OPTIONS_TIMEOUT;
+  if (state.status === "error") return `New lead unavailable: Kontor could not read this host's options (${state.message}).`;
+  return state.options.enabled ? null : state.options.disabledReason;
+}
+
+/** "DESK • ADAM / ADAM", or the working directory when no workspace is named. */
+export function sessionPlace(entry: DirectoryEntry): string {
+  return [entry.projectName, entry.workspaceName].filter(Boolean).join(" / ") || entry.cwd || "No workspace";
+}
+
+export type SwitchRow = { readonly entry: DirectoryEntry; readonly detail: string };
+
+/**
+ * Last visited in its own order: the first 8 without a query, the first 20 of its matches with one, every one with
+ * `all`. A search only narrows it, like every state, so `total` is the count its shortcut shows and the set Kontor's
+ * Sessions opens with.
+ */
+export function switchRows(entries: readonly DirectoryEntry[], query: string, now: number, record: RecentRecord, all = false): { rows: SwitchRow[]; total: number } {
+  const recent = recentRows(entries, record, now).filter((row) => matchesQuery(row.entry, query))
+    .map((row) => ({ entry: row.entry, detail: `${row.reason} ${ageInWords(row.at, now)} · ${sessionPlace(row.entry)}` }));
+  return { rows: all ? recent : recent.slice(0, query.trim() ? MATCHES_SHOWN : RECENT_SHOWN), total: recent.length };
+}
+
+/**
+ * The switcher's list for one state: Last visited keeps its own order and search; every other state narrows the
+ * non-archived sessions in place, Last activity by newest prompt. `total` counts every match, `rows` the shown ones;
+ * the rest are one Show more away, never silently dropped.
+ */
+export function switchList(entries: readonly DirectoryEntry[], status: StatusFilter, query: string, now: number, record: RecentRecord, favorites: readonly string[], all = false): { rows: DirectoryEntry[]; total: number } {
+  if (status === "recent") {
+    const { rows, total } = switchRows(entries, query, now, record, all);
+    return { rows: rows.map((row) => row.entry), total };
+  }
+  const matched = entries.filter((entry) => matchesMembership(entry, "sessions") && matchesStatus(entry, status, favorites) && matchesQuery(entry, query));
+  const ordered = status === "activity" ? byLastActivity(matched) : matched;
+  return { rows: all ? ordered : ordered.slice(0, MATCHES_SHOWN), total: ordered.length };
+}
+
+export function persistenceNote(persistence: RecentState["persistence"]): string | null {
+  if (persistence === "session") return "Remembered until Paseo restarts on this device.";
+  if (persistence === "failed") return "Recent could not be saved on this device; it lasts until Paseo restarts.";
+  if (persistence === "unreadable") return "Recent could not be read on this device. Clear recent replaces it.";
+  return null;
+}
+
+const COVERAGE = "Opened from Kontor or shown in the focused pane while Kontor's sidebar is visible · this host and app profile only. Other devices are not included.";
+const stateHelp = (status: StatusFilter, count: SessionStateCount | undefined) => `${quickFilterLabel(status)} · ${count?.label ?? "count unknown"}. ${QUICK_FILTER_MEANINGS[status]}`;
+
+/** Kontor's state toolbar, with Kontor at the end in place of Filters; Filter opens the list of every state and keeps its normal look; the name over the search says which is chosen. */
+function SwitchStrip({ colors, status, counts, more, onStatus, onMore, onKontor, chosenRef, filterRef, tileSize, remote, otherServer }: {
+  colors: Colors; status: StatusFilter; counts: Readonly<Record<StatusFilter, SessionStateCount>>; more: boolean;
+  onStatus(status: StatusFilter): void; onMore(): void; onKontor(): void; chosenRef: RefObject<View | null>; filterRef: RefObject<View | null>; tileSize?: number; remote: boolean; otherServer: boolean;
+}) {
+  const extra = MORE_STATUS_FILTERS.includes(status) ? status : null;
+  return <StateToolbar testID="kontor-switch-states" stateTestID="kontor-switch-state-" colors={colors} status={status} counts={counts} onStatus={onStatus} chosenRef={chosenRef} tileSize={tileSize} omit={remote ? "favorites" : undefined}
+    more={{ ref: filterRef, testID: "kontor-switch-more", label: extra ? `Filter: ${quickFilterLabel(extra)}` : "Filter", help: extra ? stateHelp(extra, counts[extra]) : "Every state, the other states and archived sessions",
+      icon: "ListFilter", expanded: more, caption: "Filter", onPress: onMore }}
+    trailing={{ testID: "kontor-switch-kontor", ...(otherServer ? { label: "Kontor on the original server", help: "Return to the original server's Kontor." }
+      : remote ? { label: "Open Kontor", help: "Open the full Kontor screen." }
+      : { label: "Open Kontor Overview", help: "Open Overview for all projects on this host." }),
+      icon: "Building2", caption: "Kontor", onPress: onKontor }} />;
+}
+
+/** Filter's popover: every state in the agreed order, so one the toolbar has no room for is a tap away; then the other states and archived membership, which only Kontor lists. */
+function MorePanel({ initialFocus, hostId, online, remote, colors, status, counts, onStatus, onSessions, onArchived }: {
+  /** The chosen state, which takes focus as the popover opens. */
+  initialFocus: RefObject<View | null>; hostId: string; online: boolean;
+  /** Another server: only the states its own sessions tell. Favorites, provider refusals and Kontor's Sessions belong to the original server. */
+  remote: boolean;
+  colors: Colors; status: StatusFilter; counts: Readonly<Record<StatusFilter, SessionStateCount>>; onStatus(status: StatusFilter): void; onSessions(): void; onArchived(): void;
+}) {
+  const [archived, setArchived] = useState("…");
+  useEffect(() => {
+    if (!online || remote) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    // The host reports totals on the first page. Never walk the archive or change the shared subscription.
+    const total = async (includeArchived: boolean) => {
+      const { pageInfo } = await getPaseoClient(hostId).agents.list({ filter: { includeArchived }, page: { limit: 1 }, signal });
+      return "totalCount" in pageInfo && typeof pageInfo.totalCount === "number" ? pageInfo.totalCount : NaN;
+    };
+    setArchived("…");
+    Promise.all([total(true), total(false)]).then(([all, active]) => {
+      if (signal.aborted) return;
+      setArchived(Number.isSafeInteger(all) && Number.isSafeInteger(active) && active >= 0 && all >= active ? String(all - active) : "—");
+    }, () => { if (!signal.aborted) setArchived("—"); });
+    return () => controller.abort();
+  }, [hostId, online, remote]);
+  const item = (key: string, label: string, icon: string, help: string, selected: boolean, onPress: () => void, count?: string, iconColor?: string, iconNode?: ReactNode) => <MoreItem key={key} ref={selected ? initialFocus : undefined} testID={`kontor-switch-more-${key}`}
+    label={label} icon={icon} iconNode={iconNode} iconColor={iconColor} help={help} selected={selected} count={count} colors={colors} onPress={onPress} />;
+  const state = (filter: StatusFilter, iconColor?: string) => item(filter, quickFilterLabel(filter), QUICK_FILTER_ICONS[filter], stateHelp(filter, counts[filter]), status === filter, () => onStatus(filter), counts[filter]?.text, iconColor,
+    filter === "running" ? <ComposerPulse colors={colors} size={16} name="Play" /> : undefined);
+  const group = { flexDirection: "row", flexWrap: "wrap", gap: 4 } as const;
+  return <ScrollView testID="kontor-switch-more-panel" keyboardShouldPersistTaps="handled" style={{ flexShrink: 1 }} contentContainerStyle={{ gap: 8, padding: 3 }}>
+    <View role="group" accessibilityLabel="All states" style={group}>{QUICK_STATUS_FILTERS.filter((filter) => !remote || filter !== "favorites").map((filter) => state(filter, sessionStatusInk(filter, colors)))}</View>
+    <View role="group" accessibilityLabel="More states" style={group}>
+      {MORE_STATUS_FILTERS.filter((filter) => !remote || filter !== "provider_blocked").map((filter) => state(filter))}
+      {remote ? null : item("sessions", "Open in Sessions", "List", "Open this list in Sessions with the current filter and search.", false, onSessions)}
+      {remote ? null : item("archived", "Archived sessions", "Archive", "Total archived on this host before search. Open the list with the current search.", false, onArchived, online ? archived : "—")}
+    </View>
+  </ScrollView>;
+}
+
+function MoreItem({ label, icon, iconNode, iconColor, help, selected, count, colors, onPress, testID, ref }: { label: string; icon: string; iconNode?: ReactNode; iconColor?: string; help: string; selected: boolean; count?: string; colors: Colors; onPress(): void; testID: string; ref?: Ref<View> }) {
+  const hint = useActionHelp(help, ref), ink = selected ? primaryInk(colors) : undefined;
+  return <Pressable {...hint.bindings} testID={testID} accessibilityRole="button" accessibilityLabel={count ? `${label}, ${count}` : label} aria-pressed={selected} accessibilityState={{ selected }}
+    onPress={() => { hint.dismiss(); onPress(); }}
+    style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => ({ flexBasis: "48%", flexGrow: 1, minHeight: CONTROL_HEIGHT, flexDirection: "row", alignItems: "center", gap: 6,
+      borderRadius: 7, ...outlineFrame(colors, selected || nativeFocus(focused), 8), backgroundColor: pressed || selected ? colors.surface2 : colors.surface1 })}>
+    {ink ? <Icon name={icon} size={16} color={ink} /> : iconNode ?? <Icon name={icon} size={16} color={iconColor ?? colors.foreground} />}
+    <Text style={{ flex: 1, color: ink ?? colors.foreground, fontSize: 12, lineHeight: 16 }}>{label}</Text>
+    {count ? <Text style={{ color: ink ?? colors.foregroundMuted, fontSize: 12, lineHeight: 16, fontVariant: ["tabular-nums"] }}>{count}</Text> : null}
+  </Pressable>;
+}
+
+function DeviceNote({ colors, help }: { colors: Colors; help: string }) {
+  const hint = useActionHelp(help);
+  return <Pressable {...hint.bindings} testID="kontor-switch-device" accessibilityRole="text" accessibilityLabel={`This device. ${help}`}
+    style={{ minHeight: 28, flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 10 }}>
+    <Icon name="Clock" size={14} color={colors.foregroundMuted} />
+    <View style={{ flex: 1 }} />
+    <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>This device</Text>
+  </Pressable>;
+}
+
+type StartSwitchProps = {
+  compact: boolean; colors: Colors; hostId: string; hostStatus: PluginHostSummary["status"]; directory: DirectoryState;
+  /** Whether this Paseo app exposes native navigation to plugins. */
+  canOpen: boolean;
+  isListed?: (agentId: string) => boolean;
+  onOpenCreated: (outcome: CreateOutcome) => OpenSessionResult;
+  onOpenTakeover?: (outcome: TakeoverOutcome) => OpenSessionResult;
+  onOpen: (entry: DirectoryEntry) => void;
+  onOverview: () => void;
+  /** Kontor's Sessions with this state, search and membership. */
+  onShowView: (view: SwitchView) => void;
+  onClose: () => void;
+  /** Inside the host's own popover or bottom sheet, which owns dismissal and scrolling; the compact sheet also shows the title. */
+  popover?: boolean;
+  /** Paseo 0.16's sidebar slot: the host owns dismissal, so there is no Close; the list fills the slot and scrolls, and with a mouse the tiles shrink so all six states fit the sidebar's width. */
+  sidebar?: boolean;
+  /** This list is for a server other than the installation's own. The sidebar finds that out itself. */
+  otherServer?: boolean;
+  /** The session this was opened from, marked in the list. */
+  currentId?: string | null;
+  /** The composer workspace, when a native session is open. */
+  currentWorkspaceId?: string;
+  /** The workspace or project the dialog was opened in; its desk becomes the default. */
+  initialScope?: CreateScope;
+  /** Opens New lead at once with this source and its saved revision pinned. */
+  initialSource?: LeadSource | null;
+  /** The view that Filter's popover opens over, and its measured size. */
+  root?: RefObject<View | null>; rootSize?: MenuSize;
+  /** The height the sheet's menu frame is derived from — the MEASURED screen root, which
+    * StartSwitchSheet passes as rootSize.height (R6-F1: the keyboard shrinks this root while
+    * useWindowDimensions stays tall, so the bar's bound must follow it). The composer popover
+    * has no measured root and omits it. */
+  frameHeight?: number;
+};
+
+/**
+ * The height a body may take in the host's composer popover before the host's own scroll moves it, after Paseo's
+ * PluginPopoverSurface: the wide surface is at most 440 and the window less 16; the compact sheet at most 80% of the
+ * window, less its borders, handle and a title row of one `line`, the height one line of the body's own 14-point title
+ * takes as drawn, so it follows the text size wherever that comes from. Both pad the body by 12. The host's safe-area
+ * and keyboard insets are its own; plugins cannot read them.
+ */
+export function popoverBodyHeight(window: number, compact: boolean, line: number): number {
+  return Math.max(0, Math.floor((compact ? window * 0.8 - 46 - line : Math.min(440, window - 16)) - 24));
+}
+
+/**
+ * One body for switching and starting, drawn by the Kontor screen's sheet and by the composer pill's popover: the
+ * state strip, search and layout over this host's sessions, plus New lead as a header action when the host allows it.
+ * Rows open only through `onOpen`, so each surface keeps its own single open path and its refusals.
+ */
+export function useStartSwitch({ compact, colors, hostId, hostStatus, directory, canOpen, isListed, onOpenCreated, onOpenTakeover, onOpen, onOverview, onShowView, onClose, popover = false, sidebar = false, otherServer = false, currentId = null, currentWorkspaceId, initialScope, initialSource = null, frameHeight = 0, root, rootSize }: StartSwitchProps) {
+  const [mode, setMode] = useState<"switch" | "new">(initialSource ? "new" : "switch");
+  const creation = useRef({ hostId, open: !!initialSource });
+  const scope = creation.current;
+  // The source New lead opens with; each start gets a fresh form, so a pinned source never leaks into the next one.
+  const [lead, setLead] = useState({ key: 0, source: initialSource, quick: false,
+    quickTarget: undefined as { projectId: string; workspaceId: string | null } | undefined });
+  const startNew = (source: LeadSource | null = null, quick = false) => {
+    creation.current = { hostId, open: true };
+    // Pin the workspace token the user actually clicked, even across a loading render.
+    const options = quick && create.state.status === "ready" ? create.state.options : undefined;
+    const desk = options?.desks.find(d => isFolderProject(options.catalogProjectId)
+      ? d.projectId === options.catalogProjectId : d.kind === "adam");
+    const quickTarget = quick ? { projectId: desk?.projectId ?? "", workspaceId: desk?.lead.ADHOC ?? null } : undefined;
+    setLead((current) => ({ key: current.key + 1, source, quick, quickTarget }));
+    setMode("new");
+  };
+  const leaveNew = () => { creation.current.open = false; setMode("switch"); };
+  const [query, setQuery] = useState("");
+  // A switcher asks "where was I", so it opens on Recent; the sidebar is a standing navigator and opens on Last activity.
+  const [picked, setStatus] = useState<StatusFilter | null>(null);
+  const [more, setMore] = useState(false);
+  const chosen = useRef<View | null>(null), filter = useRef<View | null>(null), firstFocus = useRef<View | null>(null);
+  const [searching, setSearching] = useState(false);
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  // Show more reveals the list it was pressed for; a change of state or search starts short again.
+  const [revealed, setRevealed] = useState(false);
+  const find = (next: string) => { setQuery(next); setRevealed(false); };
+  const recent = useRecent(hostId);
+  const saved = readSavedEntries(recent.record);
+  const organization = useOrganizationSettings();
+  const settings = organization.state.status === "ready" ? organization.state.values : DEFAULT_ORGANIZATION_SETTINGS;
+  const presentation = organizationPresentation(settings);
+  const toast = useToast();
+  const library = settings.projectLibrary;
+  const hosts = useHosts();
+  const verifyHost = useRpc(readProjectHost);
+  // Once a second server is visible, a disconnect must never turn a foreign sidebar into a local one.
+  const [multiServer, setMultiServer] = useState(sidebar && hosts.length > 1);
+  useEffect(() => { if (sidebar && hosts.length > 1) setMultiServer(true); }, [sidebar, hosts.length]);
+  // The sidebar can remount after the installation disappears, losing its local host history.
+  const pinned = useSessionServer();
+  const verifySidebar = sidebar && !otherServer && (pinned !== undefined || multiServer || hosts.length !== 1 || hosts[0]?.serverId !== hostId);
+  const [installation, setInstallation] = useState<string | null>(null);
+  const [check, setCheck] = useState(0);
+  useEffect(() => {
+    let live = true;
+    if (verifySidebar) setInstallation(null);
+    if (verifySidebar && hostStatus === "online") {
+      void verifyHost({}).then(id => { if (live) setInstallation(id); }, () => { if (live) setInstallation(""); });
+    }
+    return () => { live = false; };
+  }, [hostId, verifyHost, verifySidebar, hostStatus, check]);
+  const hostMismatch = otherServer || (verifySidebar && (hostStatus !== "online" || installation !== hostId));
+  const pendingHost = !otherServer && hostMismatch && installation === null && hostStatus === "online";
+  // Another server gets the same list from its own native sessions. Only opening one crosses servers: this
+  // installation's projects, favorites, labels, usage and commands belong to its own server.
+  const remote = hostMismatch && !pendingHost;
+  const preferences = hostMismatch ? DEFAULT_ORGANIZATION_SETTINGS : settings;
+  // A server that reports no prompt times would open on an empty Last activity, so its list opens on All instead.
+  const promptless = remote && directory.entries.length > 0 && !directory.entries.some((entry) => matchesMembership(entry, "sessions") && matchesStatus(entry, "activity", []));
+  // Once such a list is read it stays on All, so a first prompt never swaps the view being read.
+  const [opensOnAll, setOpensOnAll] = useState<string | null>(null);
+  const promptlessRead = promptless && directory.live;
+  useEffect(() => { if (promptlessRead) setOpensOnAll(hostId); }, [promptlessRead, hostId]);
+  // A state only the original server can tell, chosen before it went away, must not leave this list empty.
+  const chosenState = remote && (picked === "favorites" || picked === "provider_blocked") ? null : picked;
+  const status = chosenState ?? (!sidebar ? "recent" : promptless || (remote && opensOnAll === hostId) ? "all" : "activity");
+  const sameHost = !hostMismatch && (!library || library.hostId === hostId);
+  const folder = useSessionFolder(hostId, sameHost ? library : undefined, hostMismatch ? undefined : library?.selected ?? undefined, directory);
+  const readComplete = directoryReadComplete(directory);
+  const project = folder?.project;
+  const [panel, setPanel] = useState<ProjectMode | null>(null);
+  const [requested, setRequested] = useState<{ id: string; quick: boolean } | null>(null);
+  const connected = hostStatus === "online" && sameHost && (!folder || !!project) && organization.state.status === "ready";
+  const create = useCreateOptions(connected, project ? { projectId: project.id } : initialScope);
+  const newSession = (quick: boolean) => {
+    if (!project && library?.projects.length) { setPanel(quick ? "chat" : "lead"); return; }
+    startNew(null, quick);
+  };
+  useEffect(() => {
+    if (!requested) return;
+    if (!connected || (requested.quick && !canOpen) || requested.id !== project?.id) { setRequested(null); return; }
+    if (create.state.status === "loading") return;
+    setRequested(null);
+    if (create.state.status === "ready" && create.state.options.enabled && create.state.options.catalogProjectId?.startsWith(requested.id + ":"))
+      startNew(null, requested.quick);
+  }, [requested, project?.id, create.state, connected, canOpen]);
+  const archive = useStartSwitchArchive(hostId, directory, hostStatus === "online" && sameHost, folder);
+  const clock = useClock();
+  // Native scroll bodies give running marks no viewport observer, so measured row bounds gate their motion
+  // the same way Sessions' FlatList viewability does; web keeps each mark's own observer. The host-scrolls
+  // the popover/bottom-sheet body itself and gives no scroll signal, so on native those rows are NEVER known
+  // visible: they stay conservatively static (D3 — a mark animates only when live AND known visible).
+  const nativeGated = Platform.OS !== "web";
+  const nativeHostScrolls = popover && nativeGated;
+  const pulseGate = useRowVisibility();
+  const pulseBody = useRef<ScrollView>(null);
+  const pulseEvaluate = useCallback(() => {
+    if (!nativeGated || nativeHostScrolls) return;
+    // react-native's ScrollView type omits measureInWindow, but every mounted instance carries it.
+    pulseGate.measure(pulseBody.current as MeasurableView | null);
+  }, [nativeGated, nativeHostScrolls, pulseGate]);
+  // Filter display only. Archive preflight still needs every child on the host.
+  const directoryEntries = archive.directory.entries;
+  const entries = useMemo(() => folder ? directoryEntries.filter(folder.includes) : directoryEntries, [directoryEntries, folder]);
+  const recentIds = recentRows(entries, recent.record).map((row) => row.entry.id);
+  const opened = new Map(recent.record.visits.map((visit) => [visit.id, visit.at]));
+  const freshness = nativeFreshnessLabel({ hostStatus, status: directory.status, live: directory.live, source: directory.source, inventoryComplete: directory.inventoryComplete });
+  const counts = startSwitchCounts({ ...archive.directory, entries }, freshness, { query, recent: recentIds, favorites: preferences.favorites });
+  const listed = switchList(entries, status, query, clock.now, recent.record, preferences.favorites, revealed), total = listed.total;
+  // Last activity's shown rows hold their places, so a refresh never moves one under the pointer; arrivals and
+  // departures show at once, and a host, project, state, search or Show more change re-sorts at once. Every other state keeps the
+  // live order: Recent must move a session the operator just opened to the top at once. The order is read from the
+  // last committed draw and stored after commit, so a draw React discards leaves no trace.
+  // ponytail: ORDER_HOLD_MS (30 s) is the floor. The hold is judged on the shared clock, which moves once a minute,
+  // so a held move lands 30–90 s after the order was taken; add a hold-expiry timer if that ever reads as slow.
+  const order = useRef<HeldOrder | null>(null);
+  const held = heldOrder(status === "activity" ? order.current : null, listed.rows.map((entry) => entry.id), JSON.stringify([hostId, project?.id, status, query, revealed]), clock.now);
+  useEffect(() => { order.current = held; });
+  const listedById = new Map(listed.rows.map((entry) => [entry.id, entry]));
+  const rows = held.ids.map((id) => listedById.get(id)!);
+  // Selection and the grouped tree cover every known match, shown or not; the flat list still caps its rows.
+  const matchedEntries = useMemo(() => switchList(entries, status, query, clock.now, recent.record, preferences.favorites, true).rows.filter((entry) => entry.archivedAt === null),
+    [entries, status, query, clock.now, recent.record, preferences.favorites]);
+  const matches = matchedEntries.map((entry) => entry.id);
+  const groupedOrder = useRef<HeldOrder | null>(null);
+  const heldGroups = heldOrder(status === "activity" ? groupedOrder.current : null, matches, JSON.stringify([hostId, project?.id, status, query]), clock.now);
+  useEffect(() => { groupedOrder.current = heldGroups; });
+  const heldKey = heldGroups.ids.join("\n");
+  const [detailsId, setDetailsId] = useState<string | null>(null);
+  const selectionScope = JSON.stringify([hostId, project?.id]);
+  const selection = useArchiveSelection(selectionScope, matches, folder ? entries : undefined);
+  const bulkReview = useBulkArchiveReview(selectionScope, selection.selected, archive.lifecycle);
+  const lastProject = useRef(project?.id);
+  useEffect(() => {
+    if (lastProject.current === project?.id) return;
+    lastProject.current = project?.id;
+    setDetailsId(null); setRevealed(false); setQuery("");
+    if (creation.current.open && !initialSource) leaveNew();
+  }, [project?.id]);
+  // Archive children too already confirmed a branch independently of the multi-selection.
+  const [runFamily, setRunFamily] = useState(false);
+  const bulkOpen = bulkReview.open || runFamily;
+  const ops = useSessionOperations({ hostId, online: hostStatus === "online" && sameHost, colors, compact, entries, opened,
+    newLead: (source, revision) => startNew({ entry: source, summary: revision }), onOpenTakeover, onTakeoverStart: () => selection.clear() });
+  const totals = useUsageTotals(ops.totals, hostId, rows,
+    { paused: !sameHost || mode === "new", coalesceMs: 300 });
+  const seats = selection.selected.flatMap((id) => entries.filter((entry) => entry.id === id));
+  const takeover = ops.takeover(seats);
+  const complete = directory.status === "ready" && directory.inventoryComplete === true;
+  const allSelected = matches.length > 0 && matches.every((id) => selection.selected.includes(id));
+  const selectAllUnavailable = !matches.length ? "No session matches." : !complete ? "The session list is not complete yet; select sessions one by one."
+    : new Set([...selection.selected, ...matches]).size > ARCHIVE_BATCH_LIMIT ? `More than ${ARCHIVE_BATCH_LIMIT} sessions: narrow the state or search, or select one by one.` : null;
+  const select = (entry: DirectoryEntry) => { if (entry.archivedAt === null && !bulkOpen) selection.toggle(entry.id); };
+  const archiveSelected = () => {
+    if (!archive.disabled && !runFamily) bulkReview.begin();
+  };
+  // Grouped, these two keep their own order inside each group, held in Last activity like the flat rows.
+  const chronological = status === "recent" || status === "activity";
+  const layout = presentation.layout;
+  const unavailable = remote ? hostStatus === "online" ? "You can open sessions on this server. To start or change them, install or update Kontor there." : "Sessions open again when this server reconnects."
+    : !sameHost ? "These project settings belong to a different host. Reconnect before creating a session."
+    : organization.state.status !== "ready" ? "Waiting for this host’s project settings." : createAvailability(create.state);
+  const tall = compact || COARSE_POINTER;
+  const window = useWindowDimensions();
+  // F-SHEET-SHORT (R6-F1): the bar's bound follows the MEASURED root — the keyboard
+  // (KeyboardAvoidingView, kontor-screen.tsx) shrinks the root while the window height stays, so a
+  // window-derived bound never engages on a real phone. The composer popover has no measured root;
+  // there the window height stands in. frameHeight guards the unmeasured {0,0} root.
+  const boundHeight = frameHeight > 0 ? frameHeight : window.height;
+  // The sheet hears Escape before Filter's popover over it does, so its first Escape closes only that popover.
+  const dismiss = () => {
+    if (more) { setMore(false); setTimeout(() => focusControl(filter.current), 0); return; }
+    creation.current.open = false; onClose();
+  };
+  const showView = (membership: SwitchView["membership"] = "sessions", next: StatusFilter = membership === "archived" ? "all" : status, search = query.trim()) =>
+    onShowView({ status: next, query: search, membership, ...(project ? { folderId: project.id } : {}) });
+  // Provider blocked is answered by exact-ID refusal reads, which only Kontor's Sessions makes.
+  const choose = (next: StatusFilter) => { if (next === "provider_blocked") { showView("sessions", next); return; } setStatus(next); setMore(false); setRevealed(false);
+    // ASMA-8851-D3: closing the popover takes focus to the chosen state's tile, or to Filter for a state without one.
+    if (more) setTimeout(() => focusControl((MORE_STATUS_FILTERS.includes(next) ? filter : chosen).current), 0); };
+  const favorite = async (entry: DirectoryEntry) => {
+    const has = preferences.favorites.includes(entry.id);
+    const ok = await organization.save({ favorites: has ? preferences.favorites.filter((id) => id !== entry.id) : [...preferences.favorites, entry.id] });
+    if (!ok) toast.error(`${has ? "Removing" : "Adding"} the favorite was not saved; this host's settings are not writable right now.`);
+  };
+  const actionsFor = (entry: DirectoryEntry): SessionAction[] => {
+    const starred = preferences.favorites.includes(entry.id);
+    const reads: SessionAction[] = [
+      { key: "copy-id", label: "Copy exact session ID", icon: "Copy", perform: () => copySessionId(entry, toast) },
+      { key: "details", label: "Details", icon: "Info", opens: true, perform: () => setDetailsId(entry.id) },
+    ];
+    if (remote) return reads;
+    return [
+      ...ops.actions(entry),
+      { key: "select", label: "Select sessions", icon: "SquareCheck", unavailable: entry.archivedAt !== null ? "Archived sessions are not selected." : null, perform: () => select(entry) },
+      { key: "favorite", label: starred ? "Remove from favorites" : "Add to favorites", icon: "Star", unavailable: organization.state.status === "ready" ? null : "Favorites are not readable yet.", perform: () => favorite(entry) },
+      ...reads,
+      { key: "archive", label: "Archive", icon: "Archive", unavailable: entry.archivedAt !== null ? "Already archived." : archive.disabled || archive.held(entry) ? "Archive is not available for this session right now." : null,
+        perform: () => archive.onArchive(entry) },
+    ];
+  };
+  const row = (entry: DirectoryEntry, separated: boolean, testID?: string) => {
+    // A selection started before this server's connection dropped waits, so a remote row always opens.
+    const selecting = selection.selecting && !remote;
+    const openable = !remote || (hostStatus === "online" && canOpen && isListed?.(entry.id) === true);
+    const dense = <DenseSessionRow key={entry.id} testID={testID} separated={separated} entry={entry} colors={colors} clock={clock} opened={opened.get(entry.id) ?? null} originTime={status === "activity" ? "asked" : undefined}
+      current={entry.id === currentId} totals={totals.get(entry.id) ?? null} onSelectStart={entry.archivedAt === null && !remote ? () => select(entry) : undefined} note={openable ? null : "Unavailable"}
+      mode={selecting ? { kind: "select", selected: selection.selected.includes(entry.id), unavailable: entry.archivedAt !== null ? "Archived sessions are not selected." : null }
+        : { kind: "open", actions: <SessionActionsMenu entry={entry} colors={colors} actions={actionsFor(entry)} /> }}
+      onPress={() => selecting ? select(entry) : openable ? onOpen(entry) : toast.error("This session cannot be opened until its server is connected and lists it.")} />;
+    // On a phone a deliberate leftward swipe is the row menu's Archive; selection and an unavailable Archive leave the row still.
+    const inner = compact ? <SwipeToArchive key={entry.id} colors={colors} onArchive={() => { void archive.onArchive(entry); }}
+      enabled={!selecting && entry.archivedAt === null && !archive.disabled && !archive.held(entry)}>{dense}</SwipeToArchive> : dense;
+    if (!nativeGated || nativeHostScrolls) return inner;
+    return <View key={entry.id} testID={testID ? `${testID}-gate` : `session-row-gate-${entry.id}`}
+      ref={(node) => { if (node) pulseGate.register(entry.id, node); else pulseGate.forget(entry.id); }}
+      onLayout={pulseEvaluate}>
+      <SessionPulseContext.Provider value={{ live: directory.live, visible: pulseGate.visible.has(entry.id) }}>{inner}</SessionPulseContext.Provider>
+    </View>;
+  };
+  const current = currentId === null ? null : directory.entries.find((entry) => entry.id === currentId && (currentWorkspaceId === undefined || entry.workspaceId === currentWorkspaceId));
+  const sessionTitle = project && !entries.some(entry => entry.id === currentId) ? project.name : currentId === null ? "Start or switch session" : current?.title.trim() || "Untitled session";
+  const headingTitle = mode === "new" ? (lead.quick ? "New chat" : "New lead") : sessionTitle;
+  const heading = <View style={{ flex: 1, minWidth: 0 }}>
+    {/* The compact host sheet already shows this title, so there the body keeps only its scope; the desktop host popover shows none.
+        The sidebar stands beside the open session, so it leaves that name out too. */}
+    {(sidebar || popover && compact) && mode !== "new" ? null : <Text testID="kontor-switch-heading" accessibilityRole="header" accessibilityLabel={headingTitle} numberOfLines={1} ellipsizeMode="tail" style={{ color: colors.foreground, fontSize: 15, fontWeight: "600", flexShrink: 1 }}>{headingTitle}</Text>}
+    {mode === "new" ? null : sidebar || !!library?.projects.length
+      ? <ProjectChip project={project} colors={colors} onPress={() => setPanel("choose")} />
+      : <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>This host</Text>}
+  </View>;
+  const close = popover || sidebar ? null : <Action small label="Close" accessibilityLabel="Close start or switch" colors={colors} onPress={dismiss} />;
+  const pending = connected && create.state.status === "ready" && create.state.options.pending;
+  const loading = pendingHost || create.state.status === "loading" || organization.state.status === "loading";
+  const canPickProject = !project && !!library?.projects.length;
+  const disabled = !connected || create.state.status !== "ready" || (!pending && !create.state.options.enabled && !canPickProject);
+  const controlState = { disabled, busy: loading };
+  const newLead = <View style={{ flexDirection: "row", borderRadius: 7, backgroundColor: colors.accent, opacity: disabled ? 0.65 : 1 }}>
+      <Pressable testID={pending ? "kontor-switch-new-lead" : "kontor-switch-new-chat"} accessibilityRole="button"
+        disabled={disabled} aria-disabled={disabled || undefined} accessibilityState={controlState} accessibilityLabel={pending ? "Check pending session creation" : "New chat"}
+        onPress={disabled ? undefined : () => pending ? startNew() : newSession(true)}
+        style={({ pressed }) => ({ minHeight: CONTROL_HEIGHT, flexDirection: "row", alignItems: "center", gap: 4, paddingHorizontal: 9, opacity: pressed ? 0.75 : 1 })}>
+        <Icon name={pending || loading ? "Loader" : "Plus"} size={16} color={colors.accentForeground} />
+        <Text style={{ color: colors.accentForeground, fontSize: 13, fontWeight: "600" }}>{pending ? "Check creation" : "New chat"}</Text>
+      </Pressable>
+      {pending ? null : <Pressable testID="kontor-switch-new-lead" accessibilityRole="button" accessibilityLabel="New lead"
+        disabled={disabled} aria-disabled={disabled || undefined} accessibilityState={controlState}
+        accessibilityHint="Choose a desk, model, topic or Jira issue" onPress={disabled ? undefined : () => newSession(false)}
+        style={({ pressed }) => ({ width: CONTROL_HEIGHT, minHeight: CONTROL_HEIGHT, alignItems: "center", justifyContent: "center",
+          borderLeftWidth: 1, borderLeftColor: colors.surface0, opacity: pressed ? 0.75 : 1 })}>
+        <Icon name="ChevronDown" size={16} color={colors.accentForeground} />
+      </Pressable>}
+    </View>;
+  // 8px above and below the tiles: the header's own 6px gap and these 2px.
+  const tools = <>
+    <View style={{ paddingVertical: 2 }}><SwitchStrip remote={remote} otherServer={otherServer} colors={colors} status={status} counts={counts} more={more} chosenRef={chosen} filterRef={filter} tileSize={sidebar && !tall ? SIDEBAR_TILE : undefined} onStatus={choose} onMore={() => setMore((value) => !value)} onKontor={onOverview} /></View>
+    {/* Names the chosen state over the search, in the rows' own title style; the tiles show it only as an icon. */}
+    {selection.selecting && boundHeight <= SHORT_ROOT ? null
+      : <Text testID="kontor-switch-view-name" accessibilityRole="header" style={{ ...ROW_TITLE, color: colors.foreground, fontWeight: "400" }}>{quickFilterLabel(status)}</Text>}
+    <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+      <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 6, minHeight: CONTROL_HEIGHT, paddingHorizontal: 9, borderWidth: searching ? 2 : 1, borderColor: searching ? colors.accent : colors.border, borderRadius: 6 }}>
+        <Icon name="Search" size={16} color={colors.foregroundMuted} />
+        <TextInput testID="kontor-switch-search" accessibilityLabel="Find a session" placeholder="Find a session…" autoFocus={!compact && !sidebar} value={query} onChangeText={find}
+          onFocus={() => setSearching(true)} onBlur={() => setSearching(false)} placeholderTextColor={colors.foregroundMuted}
+          // The box shows focus in the accent; the browser's own blue ring would sit inside it.
+          style={{ flex: 1, minWidth: 0, color: colors.foreground, fontSize: 13, minHeight: CONTROL_HEIGHT - 4, ...(Platform.OS === "web" ? { outlineStyle: "solid", outlineWidth: 0 } : {}) }} />
+      </View>
+      {query ? <IconButton label="Clear search" icon="X" colors={colors} onPress={() => find("")} /> : null}
+      <SessionLayoutControl value={layout} colors={colors} onChange={(next) => void organization.save({ layout: next })}
+        disabled={remote ? "Grouped view can only be changed on the original server."
+          : organization.state.status === "ready" ? undefined : "Grouped view is not ready: the saved view is not readable yet."} />
+    </View>
+  </>;
+  // The host's popover shows no more than its own body height, so Filter's list scrolls inside what is left under the tiles.
+  const placement: MenuPlacement = popover ? { align: "stretch", width: 0, margin: 0, maxHeight: Math.max(200, popoverBodyHeight(window.height, compact, 20) - 110) }
+    : compact || sidebar && !otherServer ? { align: "stretch", width: 0, margin: 8 } : { align: "end", width: 360 };
+  const overlay = more && root && rootSize ? <AnchoredMenu dialog testID="kontor-switch-filters" label="All filters" anchor={filter} root={root} rootSize={rootSize} initialFocus={firstFocus}
+    placement={placement} colors={colors} onClose={() => setMore(false)}>
+    <MorePanel key={hostId} initialFocus={firstFocus} hostId={hostId} online={hostStatus === "online"} remote={remote} colors={colors} status={status} counts={counts} onStatus={choose} onSessions={() => showView()} onArchived={() => showView("archived")} />
+  </AnchoredMenu> : null;
+  // New lead's heading goes to the form, which sets its model chip at the right (board B1); Back returns to the list.
+  const header = mode === "new" ? null
+    : <View style={{ gap: 6, paddingBottom: 4 }}>
+      {selection.selecting ? <SelectionHeader count={selection.selected.length} total={matches.length} hidden={selection.hidden} colors={colors} onDone={selection.clear}
+        selectAll={{ checked: allSelected, unavailable: allSelected ? null : selectAllUnavailable, onPress: () => allSelected ? selection.remove(matches) : selection.selectAll(matches) }} />
+        : <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>{heading}{newLead}{close}</View>}
+      {project && unavailable ? <View style={{ gap: 3 }}>
+        <Text testID="kontor-switch-create-status" style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{unavailable}</Text>
+        {connected ? <Action small label="Refresh project" colors={colors} onPress={() => create.refresh()} /> : null}
+      </View> : null}
+      {tools}
+    </View>;
+  const muted = { color: colors.foregroundMuted, fontSize: 12, lineHeight: 16, paddingHorizontal: 10, paddingVertical: 4 } as const;
+  let empty: string | null = null;
+  const backgroundGap = status === "background" ? backgroundUnavailable(archive.directory) : null;
+  // An empty list proves nothing until the host was read: loading, connecting and offline are not "no sessions".
+  const unread = status !== "recent" && !directory.entries.length && directory.lastUpdatedAt === null;
+  if (unread) empty = "No sessions have been read from this host yet.";
+  else if (!rows.length && backgroundGap) empty = `No Background tasks shown: ${backgroundGap}.`;
+  else if (!rows.length && !readComplete && status !== "recent") empty = "No match yet. The session list is not complete.";
+  else if (!rows.length && query.trim()) empty = `No ${status === "recent" ? "" : `${quickFilterLabel(status)} `}session matches “${query.trim()}”.`;
+  else if (!rows.length && project) empty = "No sessions in this view for " + project.name + ".";
+  else if (!rows.length && status !== "recent") empty = `No ${quickFilterLabel(status)} sessions on this host.`;
+  else if (!rows.length && recent.record.clearedAt !== null) empty = `Cleared on this device at ${new Date(recent.record.clearedAt).toLocaleTimeString()}. Sessions you open from Kontor after that appear here.`;
+  else if (!rows.length) empty = "Sessions you open from Kontor appear here, most recent first.";
+  const persistence = persistenceNote(recent.persistence);
+  const closeTopLevel = matchedEntries.length > MATCHES_SHOWN;
+  const tree = useMemo(() => layout === "grouped"
+    ? flattenOrganizationTree(buildOrganizationTree({ entries: matchedEntries, favorites: preferences.favorites, siblingOrder: preferences.siblingOrder, displayMappings: preferences.displayMappings, grouping: presentation.grouping,
+      leafOrder: chronological ? new Map(heldKey.split("\n").map((id, index) => [id, index])) : undefined }),
+      // Long lists start with top-level groups closed so every desk fits; choices made here win.
+      expanded, false, (group) => !(closeTopLevel && group.depth === 0))
+    : null, [layout, matchedEntries, preferences.favorites, preferences.siblingOrder, preferences.displayMappings, presentation.grouping, expanded, closeTopLevel, chronological, heldKey]);
+  // Top-level groups always show with their complete numbers; each open group caps its own descendants until Show more.
+  const grouped = useMemo(() => {
+    if (!tree) return null;
+    const all: Exclude<OrganizationRow, { readonly kind: "empty" }>[] = tree.filter((item): item is Exclude<OrganizationRow, { readonly kind: "empty" }> => item.kind !== "empty");
+    if (revealed) return { rows: all, hidden: 0 };
+    const rows: typeof all = [];
+    const counts = new Map<string, number>();
+    let parent = "";
+    for (const item of all) {
+      if (item.kind === "group" && item.depth === 0) {
+        parent = item.group.key;
+        rows.push(item);
+      } else if ((counts.get(parent) ?? 0) < MATCHES_SHOWN) {
+        rows.push(item);
+        counts.set(parent, (counts.get(parent) ?? 0) + 1);
+      }
+    }
+    return { rows, hidden: all.length - rows.length };
+  }, [tree, revealed]);
+  const shownCount = tree ? matchedEntries.length : rows.length;
+  const hiddenCount = grouped ? grouped.hidden : total - rows.length;
+  const groupedCount = `${matchedEntries.length} ${matchedEntries.length === 1 ? "session" : "sessions"}${readComplete ? "" : " so far"}`;
+  const items = <>
+    {freshness === "Live" ? null : <Text testID="kontor-switch-freshness" style={muted}>Last known · {freshness}</Text>}
+    {canOpen ? null : <Text style={muted}>This Paseo app does not let plugins open sessions; rows are listed only.</Text>}
+    {/* The row keeps its menu while one archive runs, so progress is said here until its result replaces it. */}
+    {archive.pendingId ? <Text testID="kontor-switch-archiving" role="status" aria-busy accessibilityState={{ busy: true }} accessibilityLiveRegion="polite" style={muted}>
+      {`Archiving ${entries.find((entry) => entry.id === archive.pendingId)?.title ?? "the session"}…`}</Text> : null}
+    {archive.notice ? <Text testID="kontor-switch-archive-result" accessibilityRole={archive.notice.error ? "alert" : undefined} role={archive.notice.error ? undefined : "status"} accessibilityLiveRegion="polite" style={{ ...muted, color: archive.notice.error ? colors.statusWarning : colors.foreground }}>{archive.notice.message}</Text> : null}
+    {archive.notice?.review ? <Action small label="Open Sessions to review archive" colors={colors} onPress={() => showView("sessions", "all", "")} /> : null}
+    {status === "recent" ? <DeviceNote colors={colors} help={COVERAGE} /> : null}
+    {grouped ? grouped.rows.map((item, index) => {
+      const key = item.kind === "group" ? item.group.key : `${item.parentKey}:${item.entry.id}`;
+      return <OrganizationRowView key={key} row={item} colors={colors} compact={compact} disabled={false} arranging={false} selected={false} favorite={false}
+        onToggle={() => { if (item.kind === "group") setExpanded((current) => ({ ...current, [item.group.key]: !item.expanded })); }} onMove={() => undefined} onSelect={() => undefined}>
+        {item.kind === "session" ? row(item.entry, sessionSeparated(grouped.rows[index + 1]), `session-row-${item.entry.id}`) : null}
+      </OrganizationRowView>;
+    }) : rows.map((entry, index) => row(entry, index < rows.length - 1))}
+    {empty ? <Text testID="kontor-switch-empty" style={{ ...muted, fontSize: 12, lineHeight: 16, paddingVertical: 10 }}>{empty}</Text> : null}
+    <View style={{ borderTopWidth: 1, borderColor: colors.border, marginTop: 6, paddingTop: 4, gap: 2 }}>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 6, minHeight: 32 }}>
+        <Text testID="kontor-switch-count" style={{ ...muted, flex: 1 }}>{unread ? "Total unavailable" : backgroundGap ? `${shownCount} shown · total unavailable` : tree ? groupedCount : `${shownCount} of ${total}`}</Text>
+        {hiddenCount > 0 ? <Action small label={tree ? "Show more" : `Show ${hiddenCount} more`}
+          accessibilityLabel={tree ? "Show all hidden rows in the open groups" : `Show the other ${hiddenCount} of ${total}`} colors={colors} onPress={() => setRevealed(true)} /> : null}
+        {status === "recent" ? <Action small label="Clear recent" accessibilityLabel="Clear recent on this device" colors={colors} onPress={() => clearRecent(hostId)} /> : null}
+      </View>
+      {saved.ids.length ? <Text style={muted}>{`Saved entries from an earlier version (${saved.ids.length}), visit time and host unknown, are listed under Last visited in Sessions.`}</Text> : null}
+      {saved.unreadable ? <Text style={muted}>Saved entries from an earlier version could not be read and are left untouched.</Text> : null}
+      {persistence ? <Text style={muted}>{persistence}</Text> : null}
+      {unavailable && !project ? <Text testID="kontor-switch-create-status" style={muted}>{unavailable}</Text> : null}
+      {!project && connected && create.state.status === "error" ? <Action small label="Refresh options" colors={colors} onPress={() => create.refresh()} /> : null}
+    </View>
+  </>;
+  const list = { testID: "kontor-switch-list", role: "list", accessibilityLabel: `${quickFilterLabel(status)} sessions${query.trim() ? ` matching ${query.trim()}` : ""}` } as const;
+  const offered = project && create.state.status === "ready" ? create.state.options.desks[0] : null;
+  // The host's popover already scrolls; a second vertical scroller inside it would fight it on touch.
+  const sessions = popover ? <View {...list}>{items}</View>
+    : <ScrollView {...list} ref={pulseBody} keyboardShouldPersistTaps="handled" scrollEventThrottle={120} onScroll={pulseEvaluate} onLayout={pulseEvaluate} style={{ flexGrow: sidebar ? 1 : 0, flexShrink: 1 }}>{items}</ScrollView>;
+  const body = mode === "new"
+    ? <NewLsaForm key={lead.key} quickChat={lead.quick} quickTarget={lead.quickTarget} initialSource={lead.source}
+      hostId={hostId} colors={colors} compact={compact} hostScrolls={popover} options={create.state} onRefresh={create.refresh} canOpen={canOpen}
+      isActive={() => scope === creation.current && scope.open && scope.hostId === hostId}
+      isListed={isListed} onOpenCreated={(outcome) => {
+        if (outcome.routeNotice) toast.show(outcome.routeNotice);
+        const result = onOpenCreated(outcome);
+        if (sidebar && result.ok) leaveNew();
+        return result;
+      }} onCancel={leaveNew} sources={entries.filter(entry => matchesMembership(entry, "sessions") &&
+        (!project || (!!offered && offered.cwd === entry.cwd && offered.lead.ADHOC === entry.workspaceId)))} opened={opened}
+      pickerHeight={popover ? (line) => popoverBodyHeight(window.height, compact, line) : undefined}
+      header={<><IconButton label="Back to sessions" icon="ChevronLeft" colors={colors} onPress={leaveNew} />{heading}</>} />
+    : sessions;
+  // Board D1's sticky bar under the list, and the sheets the row menu and the bar open.
+  // An unfinished takeover stays reachable here even after its results closed and its archived predecessor left the list.
+  const footer = mode === "switch" && selection.selecting ? <SelectionBar count={seats.length} colors={colors} disclosure={takeover.disclosure} hasLimits={takeover.limits} yields={false}
+    // F-SHEET-SHORT: a definite pixel bound computed as max(0, round((boundHeight − 12) × 0.45)),
+    // where boundHeight is the MEASURED root height the cover frame itself derives from
+    // (rootSize.height − 2×margin, anchored-menu.tsx:17; StartSwitchSheet passes it as frameHeight,
+    // the composer popover falls back to window.height). 0.45 of it leaves the sheet's fixed chrome
+    // above the bar (header, states strip, search, selection header — up to ~0.5 of the frame at the
+    // smallest root with doubled text) inside the cover, so the bar's own scroller and the D2-r3
+    // rest pin engage instead of the frame clipping the buttons away; the F-SHEET-SHORT and
+    // keyboard gates verify it.
+    barMaxHeight={Math.max(0, Math.round((boundHeight - 12) * 0.45))}
+    takeover={{ unavailable: takeover.unavailable, onPress: takeover.start }} auto={{ unavailable: takeover.auto, onPress: takeover.choose }}
+    archive={{ unavailable: archive.disabled ? "Archive waits for the host and any running archive." : null, onPress: archiveSelected }} /> : mode === "switch" ? ops.notice : null;
+  const detailsEntry = detailsId === null ? null : entries.find((entry) => entry.id === detailsId) ?? null;
+  const details = detailsEntry ? <SwitchDetails capacity={remote ? null : <Capacity hostId={hostId} online={hostStatus === "online"} colors={colors}
+      session={{ entry: detailsEntry, entries, onOpen: canOpen && directory.live ? entry => { setDetailsId(null); onOpen(entry); } : undefined }} />}
+      entry={detailsEntry} colors={colors} clock={clock} opened={opened.get(detailsEntry.id) ?? null} totals={totals.get(detailsEntry.id) ?? null}
+      stale={freshness !== "Live"} onClose={() => setDetailsId(null)} /> : null;
+  const layers = <>
+    {ops.layer}
+    {details}
+    {archive.family ? <ArchiveChildrenDialog entry={archive.family} lifecycle={archive.lifecycle} colors={colors} online={hostStatus === "online"} onClose={archive.closeFamily}
+      onArchive={(review) => { if (archive.confirmFamily(review)) setRunFamily(true); }} /> : null}
+    {bulkOpen ? <BulkArchiveDialog lifecycle={runFamily ? archive.lifecycle : bulkReview.lifecycle} colors={colors} compact={compact} autoRun={runFamily} onFinished={(summary) => toast.show(summary)} onClose={(archived) => {
+      // Archived sessions leave the selection; a blocked one stays selected for another review.
+      selection.remove(archived); bulkReview.close(); setRunFamily(false);
+    }} /> : null}
+  </>;
+  // The outer provider is the conservative fallback for every descendant the per-row gate does not wrap
+  // (source-picker rows, mode bodies). On the web each mark observes its own viewport; on native an
+  // unmeasured descendant is not known visible, so it stays static.
+  if (remote) {
+    return { label: "Server sessions", footer: null, overlay, dismiss, header: <View style={{ gap: 6, paddingBottom: 4 }}>
+      {installation === "" && hostStatus === "online" ? <Action small colors={colors} label="Retry Kontor connection" onPress={() => setCheck(n => n + 1)} /> : null}
+      {tools}
+    </View>, body: <SessionPulseContext.Provider value={{ live: directory.live, visible: Platform.OS === "web" }}>
+      <View testID="kontor-remote-sessions" style={{ flexGrow: 1, flexShrink: 1, minHeight: 0 }}>{sessions}</View>{details}
+    </SessionPulseContext.Provider> };
+  }
+  if (pendingHost || (folder && !project)) {
+    return { label: "Kontor host", header: <View style={{ alignItems: "flex-end" }}>{newLead}</View>, footer: null, overlay: null, dismiss, body:
+      <View style={{ gap: 8, padding: 10 }}>
+        <Text style={{ color: colors.foregroundMuted }}>{pendingHost ? "Checking the Kontor host…" :
+          sameHost ? "Saved project unavailable on this host." : unavailable}</Text>
+        <Action label="Open Kontor" colors={colors} onPress={onOverview} />
+        {!pendingHost ? <Action label="Retry" colors={colors} onPress={() => setCheck(n => n + 1)} /> : null}
+      </View> };
+  }
+  if (panel) {
+    const content = <ProjectPanel initial={panel} state={organization.state} hostId={hostId} online={hostStatus === "online"} colors={colors}
+      onSelectServer={popover ? undefined : id => { setPanel(null); if (sidebar) selectSessionServer(id); else openSessionServer(id, hostId); }}
+      onDesk={!project ? () => { setPanel(null); startNew(); } : undefined}
+      onClose={id => {
+        setPanel(null);
+        if (id && (panel === "chat" || panel === "lead")) setRequested({ id, quick: panel === "chat" });
+      }} />;
+    return { label: "Projects", header: null, body: popover ? content :
+      <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ padding: 5, paddingBottom: 20 }}>{content}</ScrollView>,
+      footer: null, overlay: null, dismiss: () => setPanel(null) };
+  }
+  return { label: mode === "switch" && selection.selecting ? "Select sessions" : headingTitle, header, body: <SessionPulseContext.Provider value={{ live: directory.live, visible: Platform.OS === "web" }}>{body}{layers}</SessionPulseContext.Provider>, footer, overlay: mode === "switch" ? overlay : null, dismiss };
+}
+
+/** Board C1's Details for a switcher row: its full values, read-only. Kontor's own Details adds placement, plan and retirement. */
+function SwitchDetails({ capacity, entry, colors, clock, opened, totals, stale, onClose }: {
+  capacity: ReactNode; entry: DirectoryEntry; colors: Colors; clock: Clock; opened: number | null; totals: SessionTotals | null; stale: boolean; onClose: () => void;
+}) {
+  return <OperationSheet testID="kontor-switch-details" title="Details" subtitle={entry.title} colors={colors} onClose={onClose}
+    footer={<SheetFooter colors={colors} secondary={{ testID: "kontor-switch-details-close", label: "Close", accessibilityLabel: `Close details: ${entry.title}`, onPress: onClose }} />}>
+    <SessionDetailSection title="Session" colors={colors} values={[{ label: "Title", value: entry.title }, { label: "Session ID", value: entry.id }, ...rowTimeLines(entry, opened, clock)]} />
+    {capacity}
+    <SessionUsageLines entry={entry} colors={colors} stale={stale} />
+    <SessionDetailSection title="Session totals" values={[totalsDetail(totals)]} colors={colors} />
+    <SessionDetailSection title="Native status and availability" values={sessionRowDetails(entry)} colors={colors} />
+    <SessionMetadataGuide entry={entry} colors={colors} />
+  </OperationSheet>;
+}
+
+/** The Kontor screen's sheet around the shared body; closing it returns focus to its trigger. */
+export function StartSwitchSheet({ anchor, root, rootSize, onClose, ...props }: Omit<StartSwitchProps, "popover"> & { anchor: RefObject<View | null>; root: RefObject<View | null>; rootSize: MenuSize }) {
+  const { label, header, body, footer, overlay, dismiss } = useStartSwitch({ ...props, root, rootSize, frameHeight: rootSize.height, onClose: () => { onClose(); setTimeout(() => focusControl(anchor.current), 0); } });
+  return <><AnchoredMenu testID="kontor-switch-sheet" dialog anchor={anchor} root={root} rootSize={rootSize} colors={props.colors} label={label} onClose={dismiss}
+    placement={props.compact ? { align: "stretch", width: 0, cover: true } : { align: "end", width: 420, maxHeight: 640 }} header={header}>
+    {body}
+    {footer}
+  </AnchoredMenu>{overlay}</>;
+}
+
+/**
+ * The composer pill's popover: the same body inside the host's popover or bottom sheet. A plugin popover gets no
+ * session navigation, so each open is handed once to the Kontor screen, which opens it by exact ID (`openHandOff`).
+ * Whether this app lets plugins open sessions is the screen's to say, so rows stay openable here.
+ */
+export type StartSwitchPopoverProps = PluginHostProps & {
+  /** Paseo's composer pill popover passes the agent and workspace without the button's `context` union. */
+  context?: "agent" | "workspace";
+  workspaceId: string;
+  agentId?: string;
+  close(): void;
+  openScreen: (input: PluginOpenScreenInput) => void;
+  screenId: string;
+  summaryAttachmentAvailable?: boolean;
+};
+export function StartSwitchPopover(props: StartSwitchPopoverProps) {
+  const { host, theme, layout, workspaceId, close, openScreen, screenId } = props;
+  const hostStatus = useHosts().find((candidate) => candidate.serverId === host.id)?.status ?? "offline";
+  // Reads the shared directory without setting its Archived choice; the switcher leaves archived sessions out.
+  const directory = useSessionDirectory({ hostId: host.id, hostStatus });
+  const toast = useToast();
+  const viewOpened = useRef(false);
+  // Late native-open acknowledgements belong only to their original mounted host.
+  const openingOwner = useRef({ hostId: host.id, mounted: true });
+  openingOwner.current.hostId = host.id;
+  useEffect(() => { openingOwner.current.mounted = true; return () => { openingOwner.current.mounted = false; }; }, [host.id]);
+  const go = (key: string, closeAfter = true): string | null => {
+    try { openScreen({ screenId, params: { target: key } }); }
+    catch (error) { withdrawHandOff(key); return errorText(error) || "Paseo could not open Kontor."; }
+    if (closeAfter) close();
+    return null;
+  };
+  const handOff = (target: HandOffTarget) => {
+    const opensPage = target.kind === "overview" || target.kind === "view";
+    if (opensPage && viewOpened.current) return null;
+    if (opensPage) viewOpened.current = true;
+    const failure = go(handOffOpen(host.id, target), target.kind !== "takeover");
+    if (failure && opensPage) viewOpened.current = false;
+    return failure;
+  };
+  const report = (failure: string | null) => { if (failure) toast.error(failure); };
+  const root = useRef<View | null>(null), [rootSize, setRootSize] = useState<MenuSize>({ width: 0, height: 0 });
+  const { header, body, footer, overlay } = useStartSwitch({ root, rootSize, compact: layout.compact, colors: theme.colors, hostId: host.id, hostStatus, directory: directory.state, canOpen: true,
+    onOpen: (entry) => report(handOff({ kind: "session", agentId: entry.id })),
+    onOverview: () => report(handOff({ kind: "overview" })),
+    onShowView: (view) => report(handOff({ kind: "view", ...view })),
+    onOpenTakeover: (outcome) => {
+      if (!openingOwner.current.mounted || openingOwner.current.hostId !== host.id) return { ok: false, reason: "navigation", message: "The original host view changed before the replacement could open." };
+      const failure = handOff({ kind: "takeover", outcome, onOpened: (result) => {
+        if (openingOwner.current.mounted && openingOwner.current.hostId === host.id && result.ok) close();
+      } });
+      return failure ? { ok: false, reason: "navigation", message: failure } : { ok: true, handoff: true };
+    },
+    onOpenCreated: (outcome) => {
+      const failure = handOff({ kind: "created", outcome });
+      return failure ? { ok: false, reason: "navigation", message: failure } : { ok: true, handoff: true };
+    },
+    // The composer pill always belongs to one agent; Paseo 0.22 hands its id in the popover props without `context`.
+    onClose: close, initialScope: { workspaceId }, popover: true,
+    currentId: props.context === undefined || props.context === "agent" ? props.agentId ?? null : null, currentWorkspaceId: workspaceId });
+  return <ControlHelpProvider colors={theme.colors}><View ref={root} collapsable={false} testID="kontor-switch-popover" onLayout={({ nativeEvent: { layout: { width, height } } }) => setRootSize({ width, height })}
+    // A short list leaves Filter's popover too little room of its own.
+    style={{ gap: 4, minHeight: overlay ? 400 : undefined }}>{header}{body}{footer}<SummaryAttachmentHelp available={props.summaryAttachmentAvailable ?? false} colors={theme.colors} />{overlay}</View></ControlHelpProvider>;
+}
+
+/** Open and the shared archive X have independent hit areas; the action is never nested in Open. */
+export function SwitchRowItem({ row, colors, tall, onPress, role = "menuitem", action }: { row: SwitchRow; colors: Colors; tall: boolean; onPress: () => void; role?: "menuitem" | "button"; action?: ReactNode }) {
+  return <View style={{ flexDirection: "row", alignItems: "center" }}><Pressable testID={`kontor-switch-row-${row.entry.id}`} role={role} accessibilityLabel={`${row.entry.title}, ${row.detail}`} onPress={onPress}
+    style={({ pressed, hovered, focused }: { pressed: boolean; hovered?: boolean; focused?: boolean }) => ({ minHeight: tall ? 44 : 36, flexDirection: "row", alignItems: "flex-start", gap: 8, paddingHorizontal: 10, paddingVertical: 6, borderRadius: 5,
+      flex: 1, minWidth: 0, backgroundColor: pressed || hovered || focused ? colors.surface2 : undefined })}>
+    <SessionStateMarker state={sessionState(row.entry)} colors={colors} session />
+    <View style={{ flex: 1, minWidth: 0 }}>
+      <Text numberOfLines={2} style={{ color: colors.foreground, fontSize: 13 }}>{row.entry.title}</Text>
+      <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16, marginTop: 2 }}>{row.detail}</Text>
+    </View>
+  </Pressable>{action}</View>;
+}

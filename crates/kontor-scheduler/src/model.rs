@@ -37,7 +37,7 @@ use kontor_core::id::{
     ProjectId, RuntimeKindKey, ScheduleOverrideId, SchemaVersion, SemanticMilestoneKey,
     SpecVersion, StatusConflictId, TaskId, TaskWorkflowId, Timestamp, validate_open_key,
 };
-use kontor_core::spec::IntakeResult;
+use kontor_core::spec::{BudgetBounds, IntakeResult};
 use kontor_core::state::TaskState;
 use kontor_core::{DomainError, DomainResult, closed_enum};
 use kontor_policy::ModuleClaim;
@@ -276,6 +276,54 @@ impl CalendarAdmission {
 // Authorization
 // ---------------------------------------------------------------------------
 
+/// The budget terms proved by the stored authorization and its capability receipt.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", content = "bounds", rename_all = "snake_case")]
+pub enum AuthorizationBudget {
+    /// The stored evidence cannot distinguish omission from an explicit limit.
+    #[default]
+    Unknown,
+    /// The immutable arming receipt proves that its original caller omitted the budget.
+    Omitted,
+    /// The persisted explicit ceilings. Consumed usage and proposed charge are unknown.
+    Bounded(BudgetBounds),
+}
+
+impl AuthorizationBudget {
+    /// Project a persisted budget. The receipt must already be bound to this grant.
+    #[must_use]
+    pub fn from_arming_intent(bounds: BudgetBounds, intent: Option<&serde_json::Value>) -> Self {
+        if !bounds.is_unconstrained() {
+            return Self::Bounded(bounds);
+        }
+        if intent.is_some_and(|value| {
+            value["operation"].as_str() == Some("execution_arm")
+                && value["schema_version"].as_u64() == Some(1)
+                && value["budget_omission_version"].as_u64() == Some(1)
+                && value.get("budget").is_some_and(serde_json::Value::is_null)
+                && [
+                    "max_tokens",
+                    "max_commands",
+                    "max_duration_seconds",
+                    "max_cost_minor_units",
+                    "cost_currency",
+                ]
+                .iter()
+                .all(|field| value.get(*field).is_none())
+        }) {
+            Self::Omitted
+        } else {
+            Self::Unknown
+        }
+    }
+
+    /// Whether these terms allow further effects without budget metering.
+    #[must_use]
+    pub const fn allows_effects(self) -> bool {
+        matches!(self, Self::Omitted)
+    }
+}
+
 /// The bounded authorization that armed a candidate, when a grant is attached.
 ///
 /// Absence is default-allow. An attached grant only *narrows*: the scheduler
@@ -297,6 +345,9 @@ pub struct AuthorizationEvidence {
     pub allowed_end: Timestamp,
     /// The concurrency it authorizes.
     pub max_concurrency: u32,
+    /// Persisted terms and omission provenance. Legacy snapshots default to unknown.
+    #[serde(default)]
+    pub budget: AuthorizationBudget,
 }
 
 impl AuthorizationEvidence {
@@ -1294,6 +1345,8 @@ closed_enum! {
         AuthorizationScopeMismatch => "authorization_scope_mismatch",
         /// Its authorization's window has passed or has not opened.
         AuthorizationExpired => "authorization_expired",
+        /// A budget applies or may apply and complete budget evidence is unavailable.
+        BudgetEvidenceMissing => "budget_evidence_missing",
         /// No pinned Team Definition registers a delivery slot this task's
         /// frozen team template declares.
         ///
@@ -1430,6 +1483,9 @@ impl RejectionCode {
             }
             Self::AuthorizationExpired => {
                 "the grant's window does not cover now; re-arm with kontor_execution_arm omitting allowed_start and allowed_end"
+            }
+            Self::BudgetEvidenceMissing => {
+                "leave work held until budget applicability, consumed usage and proposed charge are established"
             }
             Self::RuntimeCapabilityMissing => {
                 "bind a runtime that declares the missing capability, then re-plan"

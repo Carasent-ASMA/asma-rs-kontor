@@ -1,0 +1,12 @@
+schema_version: 1
+generated:
+  source: "tests/fixtures/config/asma-orchestration.yml"
+  source_revision: "sha256:02f4cc21af314dfed666b808aaee913f18b2bf446c763f025e08f520353b8cb3"
+  source_sha256: "02f4cc21af314dfed666b808aaee913f18b2bf446c763f025e08f520353b8cb3"
+project:
+  key: "ASMA"
+  forge:
+    base_branch: "master"
+  check_runs:
+    - "asma/publication-branch-title"
+    - "asma/publication-identity"

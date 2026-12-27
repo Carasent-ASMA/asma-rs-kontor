@@ -473,7 +473,7 @@ function TopologyPanel({
                 <td>{node.parent_topology_node_id ? <code>{node.parent_topology_node_id}</code> : 'root'}</td>
                 <td>
                   <CodeHelp code={node.placement} entries={help} />
-                  <small className="block">desired: {node.desired_binding.runtime_kind}</small>
+                  <small className="block">desired: {node.desired_binding.runtime_kind ?? 'runtime unconfigured'}</small>
                 </td>
                 <td>{node.observed_binding ? <><code>{node.observed_binding.native_id}</code><small className="block">{node.observed_binding.cwd ?? 'cwd not reported'}</small></> : <StateBadge state="unobserved" label="native placement" />}</td>
                 <td>

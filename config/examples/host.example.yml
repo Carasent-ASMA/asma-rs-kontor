@@ -1,0 +1,100 @@
+# project-init creates an editable host.yml beside this template.
+# Replace the example values in host.yml and keep it out of version control.
+# Preserve an existing host.yml when upgrading.
+#
+# host.yml is a bootstrap input: it is read before the daemon starts, so a
+# change needs a restart for new placements. It holds paths, binaries,
+# endpoints, ports, account slots and credential references. It never holds a
+# credential value, a token or a private key.
+schema_version: 1
+time_zone: Europe/Oslo
+
+paths:
+  state_root: /var/lib/kontor/example/realm
+  data_root: /var/lib/kontor/example/data
+  # Optional: an absolute desk history root. When present it overrides
+  # <data_root>/<project.pr_desk.history_root>; remove it to use that
+  # resolution. The learning log is <pr_desk>/learning.log.
+  pr_desk: /var/lib/kontor/example/desk
+  worktrees_root: /var/lib/kontor/example/worktrees
+  paseo_home: /var/lib/kontor/example/paseo
+  logs: /var/log/kontor/example
+
+binaries:
+  paseo: /usr/local/bin/paseo
+  git: /usr/bin/git
+  gh: /usr/local/bin/gh
+  python: /usr/bin/python3
+  cargo: /usr/local/bin/cargo
+
+# The project's own command, keyed by the value of project.cli.command. A new
+# project supplies its own executable here; no tool name is assumed.
+project_cli:
+  example: /usr/local/bin/example
+
+# Optional Git SOURCE checkouts for managed task creation. Replace paths with
+# canonical existing checkout roots and refs with this project's exact base.
+# Omit this block to disable managed task source selection. These paths are
+# independent of project.worktree_layout (the destination contract).
+checkouts:
+  root:
+    repository: example-org/example-project
+    path: /srv/checkouts/example-project
+    base_ref: refs/heads/main
+  # Exact durable Task.module keys, including every segment. An explicit
+  # module source may name the root repository too, for a new monorepo place.
+  modules: {}
+
+runtime:
+  kontord:
+    endpoint: http://127.0.0.1:7717
+    port: 7717
+  paseo:
+    endpoint: ws://127.0.0.1:6767/ws
+    port: 6767
+
+# A fleet domain's accounts are logical slots, not native logins. The slot name
+# is the join key: it appears in fleet.yml `domains.<domain>.accounts`, in
+# `routes` below, and as a key here. `native_alias` is this host's own runtime
+# account id; the shared fleet policy never names it. `serves` maps a
+# canonical fleet model to the model id this route actually launches.
+# Replace the example aliases with verified local names. Use the ordinary
+# opencode alias only after confirming both vendor sign-ins and model access.
+# A credential is a reference. Never enter the value in this file.
+provider_accounts:
+  opencode-deepseek:
+    provider: opencode
+    native_alias: opencode-example
+    harness: opencode
+    credential: keychain:kontor-example/deepseek
+    serves: {deepseek-flash: deepseek/deepseek-flash}
+    efforts: [max]  # Optional restriction to verified runtime efforts.
+  opencode-meta:
+    provider: opencode
+    native_alias: opencode-example
+    harness: opencode
+    credential: keychain:kontor-example/meta
+    serves: {muse-ember: meta/muse-ember-1.1}
+    efforts: [max]
+  # Optional slot. Also enable its domain, model and chain in fleet.yml.
+  # claude-example:
+  #   provider: claude
+  #   native_alias: claude-example
+  #   harness: paseo
+  #   credential: keychain:kontor-example/claude
+  #   serves: {claude-example: claude-example}
+  #   efforts: [xhigh]
+
+# Only enable slots available on this machine. Order them within each domain.
+routes:
+  deepseek: [opencode-deepseek]
+  meta: [opencode-meta]
+  # claude: [claude-example]
+
+keychain:
+  service_prefix: kontor-example
+
+launchd:
+  labels:
+    daemon: com.example.kontor.daemon
+    desk: com.example.kontor.desk

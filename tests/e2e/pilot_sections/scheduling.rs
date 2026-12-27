@@ -650,6 +650,7 @@ fn candidate(
             allowed_start: at("2026-08-12T00:00:00Z"),
             allowed_end: at("2026-08-20T00:00:00Z"),
             max_concurrency: 8,
+            budget: kontor_scheduler::model::AuthorizationBudget::Omitted,
         }),
         calendar: CalendarAdmission::unrestricted(),
         runtime: RuntimeAdmissionEvidence {

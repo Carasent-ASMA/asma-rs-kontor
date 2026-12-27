@@ -16,7 +16,7 @@
 //! # Startup order, and why it is this order
 //!
 //! ```text
-//! validate config (loopback only)
+//! validate address and every selected bootstrap document
 //!   → claim the state root (exclusive, no waiting)
 //!     → open + migrate the database  → the Realm's identity
 //!       → select and validate stored capacity, or the seed when absent
@@ -43,6 +43,9 @@
 //! until that inventory has been taken.
 
 pub mod applications;
+pub mod attention;
+pub mod composition_snapshot;
+pub mod config_folder;
 pub mod credentials;
 pub mod endpoint;
 pub mod fleet;
@@ -51,13 +54,21 @@ pub mod jira_sync;
 pub mod lock;
 pub mod logging;
 pub mod orchestration;
+mod project_branch;
+mod project_paths;
+mod project_policy;
 pub mod provider_config;
+pub mod provider_marker;
 pub mod quota_observation;
+pub mod realm_packs;
+mod realm_specs;
 pub mod recovery;
 pub mod runtimes;
 pub mod succession;
+pub mod succession_summarizer;
 pub mod succession_supervision;
 pub mod supervision;
+mod task_checkouts;
 pub mod usage;
 
 use std::collections::BTreeMap;
@@ -79,6 +90,7 @@ use tracing::{info, warn};
 use crate::credentials::CredentialError;
 use crate::lock::{LockError, StateRootLock};
 use crate::runtimes::FleetError;
+use crate::succession::{SuccessionSummarizerTransport, UnavailableSuccessionSummarizer};
 use crate::supervision::{SupervisionError, SupervisionPolicy};
 
 /// The database file's name inside a state root.
@@ -145,6 +157,9 @@ pub const DEFAULT_CAPACITY: CapacityConfig = CapacityConfig {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum StartupError {
+    /// The explicitly selected YAML authoring folder is absent or invalid.
+    #[error(transparent)]
+    Config(#[from] config_folder::ConfigError),
     /// The configured bind address is not loopback.
     ///
     /// There is deliberately no flag that widens this. A Kontor Realm holds the
@@ -251,6 +266,9 @@ pub enum StartupError {
     /// The configured seat-supervision policy could not be loaded.
     #[error(transparent)]
     Supervision(#[from] SupervisionError),
+    /// The optional attention policy could not be loaded.
+    #[error(transparent)]
+    Attention(#[from] attention::config::AttentionConfigError),
     /// The optional memory transport configuration was invalid or needs the
     /// later authorized credential/activation composition.
     #[error("the memory transport could not be composed: {source}")]
@@ -259,6 +277,13 @@ pub enum StartupError {
         #[source]
         source: kontor_memory_cognee::Error,
     },
+    /// The configured governed succession summarizer could not be composed.
+    #[error("the configured succession summarizer could not be composed: {source}")]
+    SuccessionSummarizer {
+        /// The settings document's own refusal.
+        #[source]
+        source: succession_summarizer::ConfigError,
+    },
 }
 
 /// Everything a daemon is configured with.
@@ -266,6 +291,9 @@ pub enum StartupError {
 pub struct DaemonConfig {
     /// The directory that holds this Realm's database, lock and credentials.
     pub state_root: PathBuf,
+    /// Explicit authoring-folder selection; never inferred from a state root.
+    pub config_dir: Option<PathBuf>,
+    selected_config: Option<config_folder::ConfigFolder>,
     /// The loopback address to bind. Validated before anything is opened.
     pub bind: SocketAddr,
     /// Which browser origins to answer, beyond the loopback host rule.
@@ -303,6 +331,7 @@ pub struct DaemonConfig {
     /// An explicitly composed connector set for embeddings and tests. Ordinary
     /// daemon startup reads strict `jira.json` from the state root instead.
     jira_connectors: Option<kontor_jira::JiraConnectors>,
+    connector_specs: Option<kontor_jira::jira::SpecCatalog>,
     /// Explicitly composed synthetic/embedding transport. No secret resolver is
     /// installed by ordinary startup in this source-only qualification phase.
     memory_cognee: Option<kontor_memory_cognee::Client>,
@@ -314,14 +343,31 @@ impl DaemonConfig {
     pub fn at(state_root: impl Into<PathBuf>) -> Self {
         Self {
             state_root: state_root.into(),
+            config_dir: None,
+            selected_config: None,
             bind: SocketAddr::from(([127, 0, 0, 1], DEFAULT_PORT)),
             allowed_origins: kontor_api::auth::IngressPolicy::default().allowed_origins,
             evidence_window_seconds: DEFAULT_EVIDENCE_WINDOW_SECONDS,
             derived_read_deadline_seconds: DEFAULT_DERIVED_READ_DEADLINE_SECONDS,
             capacity: DEFAULT_CAPACITY,
             jira_connectors: None,
+            connector_specs: None,
             memory_cognee: None,
         }
+    }
+
+    /// Select project authoring sources explicitly. The path is resolved at startup.
+    #[must_use]
+    pub fn with_config_dir(mut self, directory: impl Into<PathBuf>) -> Self {
+        self.config_dir = Some(directory.into());
+        self.selected_config = None;
+        self
+    }
+
+    /// The absolute selection and bootstrap project identity used by this process.
+    #[must_use]
+    pub fn config_folder(&self) -> Option<&config_folder::ConfigFolder> {
+        self.selected_config.as_ref()
     }
 
     /// Admit work under different ceilings than [`DEFAULT_CAPACITY`].
@@ -339,6 +385,14 @@ impl DaemonConfig {
     #[must_use]
     pub fn with_jira_connectors(mut self, connectors: kontor_jira::JiraConnectors) -> Self {
         self.jira_connectors = Some(connectors);
+        self
+    }
+
+    /// Supply a validated catalog for an embedding without a selected folder.
+    /// Ordinary startup takes specs only from `project.tracker.spec`.
+    #[must_use]
+    pub fn with_connector_specs(mut self, specs: kontor_jira::jira::SpecCatalog) -> Self {
+        self.connector_specs = Some(specs);
         self
     }
 
@@ -438,6 +492,94 @@ fn capacity_in_force(
         .map_err(|source| StartupError::StoredCapacity { source })
 }
 
+/// Selected-folder inputs validated and retained before any state-root effect.
+struct ValidatedBootstrap {
+    jira_config: Option<kontor_jira::JiraConfig>,
+    runtime_settings: runtimes::RuntimeSettings,
+    quota_signals: Vec<kontor_accounts::QuotaSignal>,
+    github_publication: Option<Arc<github_publication::GithubPublicationGateway>>,
+    succession_summarizer: Option<Arc<dyn SuccessionSummarizerTransport>>,
+    attention: Option<attention::config::AttentionPolicy>,
+}
+
+impl ValidatedBootstrap {
+    fn read(
+        folder: &config_folder::ConfigFolder,
+        state_root: &Path,
+        runtimes: &RuntimeRegistry,
+        succession_summarizer: Option<Arc<dyn SuccessionSummarizerTransport>>,
+        memory_client_available: bool,
+    ) -> Result<Self, StartupError> {
+        let jira_config = folder.optional::<kontor_jira::JiraConfig>("tracker/connectors.yml")?;
+        if let Some(config) = &jira_config {
+            config
+                .validate()
+                .map_err(|source| StartupError::Connector { source })?;
+        }
+        let runtime_settings = folder.runtimes()?;
+        let quota_signals = folder
+            .parse_optional("quota-signals.yml", kontor_accounts::parse_quota_signals)?
+            .map(|document| document.signals)
+            .unwrap_or_default();
+        let github_publication = folder
+            .parse_optional("forge/github-app.yml", |text| {
+                github_publication::GithubPublicationConfig::from_selected_yaml(
+                    text,
+                    &folder.project.check_runs,
+                )
+            })?
+            .map(github_publication::GithubPublicationGateway::from_config)
+            .transpose()
+            .map_err(|source| StartupError::GithubApp { source })?
+            .map(Arc::new);
+        let succession_summarizer = match succession_summarizer {
+            Some(transport) => Some(transport),
+            None => folder
+                .parse_optional("orchestration/succession.yml", |text| {
+                    succession_summarizer::read_yaml(text, runtimes)
+                })?
+                .flatten(),
+        };
+        let memory_config = folder.parse_optional("orchestration/memory.yml", |text| {
+            if text.len() > kontor_memory_cognee::MAX_CONFIG_BYTES {
+                return Err(());
+            }
+            let document: kontor_memory_cognee::Config =
+                serde_yaml_ng::from_str(text).map_err(|_| ())?;
+            document.validate().map_err(|_| ())?;
+            Ok::<_, ()>(document)
+        })?;
+        if memory_config
+            .as_ref()
+            .is_some_and(|document| document.enabled)
+            && !memory_client_available
+        {
+            return Err(StartupError::MemoryCognee {
+                source: kontor_memory_cognee::Error(
+                    kontor_core::memory::DegradedReason::Unavailable,
+                ),
+            });
+        }
+        let attention = match folder.optional::<serde_yaml_ng::Value>("attention.yml")? {
+            Some(_) => {
+                let overrides = attention::config::read_env(state_root)?;
+                folder.parse_optional("attention.yml", |document| {
+                    attention::config::parse_with(document, &overrides)
+                })?
+            }
+            None => None,
+        };
+        Ok(Self {
+            jira_config,
+            runtime_settings,
+            quota_signals,
+            github_publication,
+            succession_summarizer,
+            attention,
+        })
+    }
+}
+
 /// A started, locked, reconciled daemon.
 ///
 /// Holding one means this process owns its state root: the lock lives here, so
@@ -447,8 +589,20 @@ pub struct Daemon {
     applications: Arc<applications::Services>,
     config: DaemonConfig,
     supervision: Option<SupervisionPolicy>,
+    /// The one configured attention channel. Absence emits nothing.
+    attention: Option<Arc<attention::AttentionChannel>>,
     usage_poller: usage::UsagePoller,
     github_publication: Option<Arc<github_publication::GithubPublicationGateway>>,
+    /// The host-local work catalog, when its separate database opened.
+    ///
+    /// A failure here degrades catalog coverage only: the daemon still serves,
+    /// schedules and reconciles exactly as before.
+    catalog: Option<Arc<kontor_catalog::Catalog>>,
+    /// The read-only native census sources this Realm configures.
+    ///
+    /// Empty means no native runtime was configured. A source never gates
+    /// governed startup or scheduling.
+    native_census: Vec<Arc<dyn kontor_catalog::native::NativeCensusSource>>,
     /// Held for its `Drop`. The claim on the state root lasts exactly as long as
     /// this value does.
     lock: StateRootLock,
@@ -476,11 +630,12 @@ impl Daemon {
     /// Returns [`StartupError`] when the address is not loopback, the selected
     /// capacity is not a set the domain accepts, the state root cannot
     /// be prepared or claimed, the database cannot be opened, or credentials
-    /// cannot be established. The loopback check precedes filesystem changes;
-    /// selecting capacity requires opening the store but precedes credentials
-    /// and service composition. A failed start releases its state-root lock.
+    /// cannot be established. Address and selected bootstrap validation precede
+    /// filesystem changes; selecting capacity requires opening the store but
+    /// precedes credentials and service composition. A failed start releases
+    /// its state-root lock.
     pub fn start(config: DaemonConfig, runtimes: RuntimeRegistry) -> Result<Self, StartupError> {
-        Self::start_with_supervision(config, runtimes, None, None)
+        Self::start_with_supervision(config, runtimes, None, None, None, Vec::new())
     }
 
     /// Start with a scripted exact-provider reporter for black-box contracts.
@@ -494,7 +649,30 @@ impl Daemon {
         runtimes: RuntimeRegistry,
         usage_poller: usage::UsagePoller,
     ) -> Result<Self, StartupError> {
-        Self::start_with_supervision(config, runtimes, None, Some(usage_poller))
+        Self::start_with_supervision(config, runtimes, None, Some(usage_poller), None, Vec::new())
+    }
+
+    /// Start with an explicitly composed governed summarizer transport.
+    ///
+    /// The declared-chain headroom walk still decides *whether* one summary is
+    /// admitted; the transport only executes an admitted route, so this is the
+    /// embedding and black-box contract seam and never a way around admission.
+    /// Ordinary startup reads the Realm's `succession-summarizer.json` and
+    /// composes its configured runtime instead.
+    #[doc(hidden)]
+    pub fn start_with_succession_summarizer(
+        config: DaemonConfig,
+        runtimes: RuntimeRegistry,
+        succession_summarizer: Arc<dyn SuccessionSummarizerTransport>,
+    ) -> Result<Self, StartupError> {
+        Self::start_with_supervision(
+            config,
+            runtimes,
+            None,
+            None,
+            Some(succession_summarizer),
+            Vec::new(),
+        )
     }
 
     fn start_with_supervision(
@@ -502,10 +680,40 @@ impl Daemon {
         runtimes: RuntimeRegistry,
         supervision: Option<SupervisionPolicy>,
         usage_poller: Option<usage::UsagePoller>,
+        succession_summarizer: Option<Arc<dyn SuccessionSummarizerTransport>>,
+        native_census: Vec<Arc<dyn kontor_catalog::native::NativeCensusSource>>,
     ) -> Result<Self, StartupError> {
         // The address can be judged before touching the state root. Capacity
         // selection must wait for the store: a durable policy supersedes the seed.
         config.ensure_loopback()?;
+        if config.selected_config.is_none() && config.config_dir.is_some() {
+            let folder = config_folder::ConfigFolder::select(config.config_dir.as_deref(), None)?;
+            folder.refuse_legacy(&config.state_root)?;
+            config.config_dir = Some(folder.root().to_path_buf());
+            config.selected_config = Some(folder);
+        }
+        let selected = config.selected_config.as_ref();
+        let connector_specs =
+            match (selected, config.connector_specs.as_ref()) {
+                (Some(folder), None) => folder.tracker_specs.clone(),
+                (None, specs) => specs.cloned().unwrap_or_default(),
+                (Some(folder), Some(_)) => return Err(config_folder::ConfigError {
+                    path: folder.root().join(config_folder::ENTRY),
+                    problem: "composed connector specs conflict with selected project.tracker.spec",
+                }
+                .into()),
+            };
+        let mut succession_summarizer = succession_summarizer;
+        let validated_bootstrap = match selected {
+            Some(folder) => Some(ValidatedBootstrap::read(
+                folder,
+                &config.state_root,
+                &runtimes,
+                succession_summarizer.take(),
+                config.memory_cognee.is_some(),
+            )?),
+            None => None,
+        };
         std::fs::create_dir_all(&config.state_root)
             .map_err(|source| StartupError::StateRoot { source })?;
         let lock = StateRootLock::acquire(&config.state_root)?;
@@ -523,6 +731,16 @@ impl Daemon {
         // splitting one process between two of them. A present configuration
         // overrides the seed from here on, including in `config` itself.
         config.capacity = capacity_in_force(&store, config.capacity)?;
+        let catalog = match kontor_catalog::Catalog::open(&config.state_root) {
+            Ok(catalog) => Some(Arc::new(catalog)),
+            Err(error) => {
+                warn!(
+                    detail = %error,
+                    "the work catalog could not be opened; discovery is unavailable in this process"
+                );
+                None
+            }
+        };
         let credentials = credentials::open_or_create(&config.state_root)?;
         let realm_id = store.realm_id();
         // The services and the state are mutually dependent — the state serves
@@ -530,59 +748,130 @@ impl Daemon {
         // holds — so the services are built first, handed in, and given the state
         // immediately afterwards. Nothing can serve a request in between: the
         // router does not exist yet.
-        let jira = config
-            .jira_connectors
-            .clone()
-            .map_or_else(
-                || kontor_jira::JiraConnectors::read(&config.state_root, realm_id),
-                Ok,
-            )
-            .map_err(|source| StartupError::Connector { source })?;
-        let usage_poller =
-            usage_poller.unwrap_or_else(|| usage::UsagePoller::discover(&config.state_root));
+        let jira = config.jira_connectors.clone().map_or_else(
+            || match &validated_bootstrap {
+                Some(bootstrap) => match bootstrap.jira_config.clone() {
+                    Some(document) => kontor_jira::JiraConnectors::from_config(
+                        &config.state_root,
+                        realm_id,
+                        document,
+                    )
+                    .map_err(|source| StartupError::Connector { source }),
+                    None => Ok(kontor_jira::JiraConnectors::default()),
+                },
+                None => kontor_jira::JiraConnectors::read(&config.state_root, realm_id)
+                    .map_err(|source| StartupError::Connector { source }),
+            },
+            Ok,
+        )?;
+        let usage_poller = match usage_poller {
+            Some(poller) => poller,
+            None => match &validated_bootstrap {
+                Some(bootstrap) => usage::UsagePoller::discover_with_runtimes(
+                    &config.state_root,
+                    &bootstrap.runtime_settings,
+                ),
+                None => usage::UsagePoller::discover(&config.state_root),
+            },
+        };
         // Absent is valid and leaves reactive classification inert. A *present*
         // document that will not parse refuses the start, because serving a
         // Realm whose operator believes classification is armed is worse than
         // not starting.
-        let quota_signals = kontor_accounts::read_quota_signals(&config.state_root)
-            .map_err(|source| StartupError::QuotaSignals { source })?
-            .map(|document| document.signals)
-            .unwrap_or_default();
+        let quota_signals = match &validated_bootstrap {
+            Some(bootstrap) => bootstrap.quota_signals.clone(),
+            None => kontor_accounts::read_quota_signals(&config.state_root)
+                .map_err(|source| StartupError::QuotaSignals { source })?
+                .map(|document| document.signals)
+                .unwrap_or_default(),
+        };
         // The GitHub App is optional configuration; a present document that
         // cannot be honoured refuses the start for the same reason a broken
         // quota-signal document does.
-        let github_publication =
-            github_publication::GithubPublicationConfig::read(&config.state_root)
+        let github_publication = match &validated_bootstrap {
+            Some(bootstrap) => bootstrap.github_publication.clone(),
+            None => github_publication::GithubPublicationConfig::read(&config.state_root)
                 .map_err(|source| StartupError::GithubApp { source })?
                 .map(github_publication::GithubPublicationGateway::from_config)
                 .transpose()
                 .map_err(|source| StartupError::GithubApp { source })?
-                .map(Arc::new);
+                .map(Arc::new),
+        };
+        // An explicitly composed transport is the embedding and black-box seam
+        // and always wins. Ordinary startup reads the Realm's own selection and
+        // composes the named runtime; an absent document keeps the honest
+        // unavailable fallback, so an unconfigured Realm launches nothing.
+        let succession_summarizer = match &validated_bootstrap {
+            Some(bootstrap) => bootstrap.succession_summarizer.clone(),
+            None => match succession_summarizer {
+                Some(transport) => Some(transport),
+                None => succession_summarizer::read(&config.state_root, &runtimes)
+                    .map_err(|source| StartupError::SuccessionSummarizer { source })?,
+            },
+        };
+        let succession_summarizer =
+            succession_summarizer.unwrap_or_else(|| Arc::new(UnavailableSuccessionSummarizer));
         let applications = applications::Services::new(
             realm_id,
             config.capacity,
             jira,
+            config.state_root.clone(),
             config.state_root.join("runtime-roots"),
             usage_poller.clone(),
             quota_signals,
             github_publication.clone(),
-            Arc::new(crate::fleet::FleetSource::at(&config.state_root)),
+            Arc::new(match selected {
+                Some(folder) => {
+                    crate::fleet::FleetSource::from_config_folder(&config.state_root, &folder.fleet)
+                }
+                None => crate::fleet::FleetSource::at(&config.state_root),
+            }),
+            succession_summarizer,
+            selected
+                .map(|folder| folder.publication_consumers.clone())
+                .unwrap_or_default(),
+            selected.cloned(),
+            connector_specs,
         )
         .map_err(|source| StartupError::Applications { source })?;
 
-        let memory_config =
-            kontor_memory_cognee::Config::read(&config.state_root.join("memory-cognee.json"))
-                .map_err(|source| StartupError::MemoryCognee { source })?;
-        if memory_config.is_some_and(|document| document.enabled) && config.memory_cognee.is_none()
-        {
-            return Err(StartupError::MemoryCognee {
-                source: kontor_memory_cognee::Error(
-                    kontor_core::memory::DegradedReason::Unavailable,
-                ),
-            });
+        if validated_bootstrap.is_none() {
+            let memory_config =
+                kontor_memory_cognee::Config::read(&config.state_root.join("memory-cognee.json"))
+                    .map_err(|source| StartupError::MemoryCognee { source })?;
+            if memory_config.is_some_and(|document| document.enabled)
+                && config.memory_cognee.is_none()
+            {
+                return Err(StartupError::MemoryCognee {
+                    source: kontor_memory_cognee::Error(
+                        kontor_core::memory::DegradedReason::Unavailable,
+                    ),
+                });
+            }
         }
         if let Some(client) = config.memory_cognee.clone() {
             applications.attach_memory_cognee(client);
+        }
+
+        // Absence is valid and emits nothing. A *present* document that will not
+        // parse refuses the start: serving a Realm whose operator believes
+        // attention is armed is worse than not starting. The store receives the
+        // observer only after this composition, and the observer itself performs
+        // no egress — it formats a payload and spawns a detached one-shot.
+        let attention = match &validated_bootstrap {
+            Some(bootstrap) => bootstrap.attention.clone(),
+            None => attention::config::read(&config.state_root)?,
+        }
+        .map(|policy| {
+            attention::AttentionChannel::from_policy(policy, config.bind, realm_id).map(Arc::new)
+        })
+        .transpose()?;
+        if let Some(channel) = &attention {
+            applications.attach_attention(Arc::clone(channel));
+            let channel = Arc::clone(channel);
+            store.set_attention_observer(Some(Arc::new(move |signal| {
+                channel.notify_signal(signal);
+            })));
         }
 
         let state = ApiState::new(ApiParts {
@@ -600,6 +889,7 @@ impl Daemon {
                 config.derived_read_deadline_seconds.max(1),
             ),
             applications: applications.clone(),
+            catalog: catalog.clone(),
         });
         applications.attach(state.clone());
         info!(
@@ -616,8 +906,11 @@ impl Daemon {
             applications,
             config,
             supervision,
+            attention,
             usage_poller,
             github_publication,
+            catalog,
+            native_census,
             lock,
         })
     }
@@ -638,17 +931,23 @@ impl Daemon {
     /// cannot be read or a configured runtime cannot be composed. A misconfigured
     /// fleet refuses the start rather than silently serving a Realm whose session
     /// routes go nowhere.
-    pub fn start_configured(config: DaemonConfig) -> Result<Self, StartupError> {
+    pub fn start_configured(mut config: DaemonConfig) -> Result<Self, StartupError> {
         // The address is judged before the filesystem is touched, exactly as in
         // `start`, so a misconfigured bind does not read a fleet it will not use.
         config.ensure_loopback()?;
-        let supervision = supervision::read(&config.state_root)?;
-        let settings = runtimes::read(&config.state_root)?;
+        let folder = config_folder::ConfigFolder::select(config.config_dir.as_deref(), None)?;
+        folder.refuse_legacy(&config.state_root)?;
+        let supervision = folder.parse_optional("paseo-supervision.yml", supervision::parse)?;
+        let settings = folder.runtimes()?;
+        let fleet = folder.fleet_snapshot()?;
+        config.config_dir = Some(folder.root().to_path_buf());
+        config.selected_config = Some(folder);
         // Seat MCP composition is resolved here — once, at daemon level — so the
         // `KONTOR_SEAT_MCP=off` kill switch governs every plane at once.
         let seat_mcp = runtimes::seat_mcp(&config.state_root);
-        let registry = runtimes::build_registry(&settings, seat_mcp.as_ref())?;
-        Self::start_with_supervision(config, registry, supervision, None)
+        let registry = runtimes::build_registry(&settings, seat_mcp.as_ref(), Some(&fleet))?;
+        let native_census = runtimes::native_census_sources(&settings);
+        Self::start_with_supervision(config, registry, supervision, None, None, native_census)
     }
 
     /// This Realm's identity.
@@ -661,6 +960,26 @@ impl Daemon {
     #[must_use]
     pub fn state(&self) -> ApiState {
         self.state.clone()
+    }
+
+    /// Observe every open seat once and emit each new waiting-seat fact.
+    ///
+    /// The resident supervisor calls this on its configured cadence; tests and
+    /// an operator recovery can call the same seam without waiting for a tick.
+    ///
+    /// # Errors
+    /// A store refusal while reading the durable seat inventory.
+    pub async fn observe_waiting_seats_once(
+        &self,
+    ) -> Result<u32, kontor_core::repository::RepositoryError> {
+        let Some(channel) = &self.attention else {
+            return Ok(0);
+        };
+        let stale_after_seconds = self
+            .supervision
+            .as_ref()
+            .map_or(1200, |policy| policy.watchdog.stale_after_seconds);
+        attention::observe_waiting_seats(&self.state, stale_after_seconds, channel).await
     }
 
     /// Run one bounded automatic Jira convergence pass.
@@ -689,6 +1008,15 @@ impl Daemon {
         self.applications.hold_planning_pair_recovery_writes()
     }
 
+    /// Hold every provider-marker apply between its replay pre-check and its
+    /// durable claim, for a black-box test that lets another operation bind the
+    /// same key in that window. No composed daemon installs one.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn hold_provider_marker_bind(&self) -> applications::PlanningPairReceiptHold {
+        self.applications.hold_provider_marker_bind()
+    }
+
     /// The concrete Jira reconciliation services owned by this daemon.
     #[must_use]
     pub fn jira_reconciler(&self) -> Arc<applications::Services> {
@@ -699,6 +1027,24 @@ impl Daemon {
     #[must_use]
     pub fn github_publication(&self) -> Option<Arc<github_publication::GithubPublicationGateway>> {
         self.github_publication.clone()
+    }
+
+    /// The host-local work catalog, when its separate database opened.
+    ///
+    /// Absence means discovery is unavailable in this process; it never means
+    /// governed scheduling is unavailable.
+    #[must_use]
+    pub fn catalog(&self) -> Option<Arc<kontor_catalog::Catalog>> {
+        self.catalog.clone()
+    }
+
+    /// The read-only native census sources this daemon configured.
+    ///
+    /// The caller spawns the poller; the daemon owns no native loop itself, for
+    /// the same reason plan discovery is a sibling and not a startup step.
+    #[must_use]
+    pub fn native_census(&self) -> Vec<Arc<dyn kontor_catalog::native::NativeCensusSource>> {
+        self.native_census.clone()
     }
 
     /// The configuration this daemon started with.
@@ -859,6 +1205,51 @@ impl Daemon {
         })
     }
 
+    /// Evaluate every recorded hold once: lift what its terms satisfy, then
+    /// raise one typed attention for each hold past its review date.
+    ///
+    /// Exposed as a method so a test or an operator recovery can run the exact
+    /// sweep the resident scanner runs, without waiting for its cadence.
+    ///
+    /// # Errors
+    /// A store failure or a refusal carrying the typed API code that caused it.
+    pub async fn sweep_holds(&self) -> Result<u32, kontor_api::error::ApiError> {
+        self.applications.sweep_holds().await
+    }
+
+    /// Run the bounded hold sweep until this Realm stops.
+    ///
+    /// The cadence matches the other supervisory scans. A hold that passes its
+    /// review date is therefore noticed within one interval even when no other
+    /// command touches its epic.
+    #[must_use]
+    pub fn spawn_hold_review_scanner(&self, period: Duration) -> tokio::task::JoinHandle<()> {
+        let state = self.state.clone();
+        let applications = Arc::clone(&self.applications);
+        tokio::spawn(async move {
+            let mut stopping = state.signals().stops();
+            if *stopping.borrow_and_update() {
+                return;
+            }
+            let mut ticker = tokio::time::interval(period);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = stopping.changed() => return,
+                    _ = ticker.tick() => {}
+                }
+                match applications.sweep_holds().await {
+                    Ok(raised) if raised > 0 => info!(raised, "hold review attention raised"),
+                    Ok(_) => {}
+                    Err(error) => warn!(
+                        detail = %error.code.as_str(),
+                        "a hold review sweep could not complete"
+                    ),
+                }
+            }
+        })
+    }
+
     /// Start automatic quota-blocked seat succession when schema v2 enables it.
     ///
     /// Absence and legacy schema v1 both return `None`: upgrading the daemon
@@ -875,6 +1266,7 @@ impl Daemon {
             coordinator,
             state,
             policy,
+            self.attention.clone(),
         )))
     }
 
@@ -1319,6 +1711,47 @@ impl Daemon {
                     continue;
                 }
             };
+            // Frozen native selectors are re-attested before any restored claim
+            // enters the daemon registry. Activation and host files are irrelevant.
+            let mut routes_attested = true;
+            for snapshot in &held {
+                let Some(owner) = family_bindings
+                    .iter()
+                    .find(|owner| owner.binding.id == snapshot.binding_id())
+                else {
+                    routes_attested = false;
+                    break;
+                };
+                let route = match self
+                    .applications
+                    .delivery_private_route(owner.project_id, owner.agent_run_id)
+                {
+                    Ok(route) => route,
+                    Err(_) => {
+                        routes_attested = false;
+                        break;
+                    }
+                };
+                if let Some(route) = route
+                    && adapter
+                        .inspect(&kontor_runtime::request::InspectRequest {
+                            binding: snapshot.clone(),
+                            requested_at: kontor_api::now(),
+                            resolved_route: Some(route),
+                        })
+                        .await
+                        .is_err()
+                {
+                    routes_attested = false;
+                    break;
+                }
+            }
+            if !routes_attested {
+                warn!(realm_id = %self.realm_id(), runtime = %family,
+                    "frozen route readback failed; scheduling stays shut");
+                settled = BarrierState::Failed;
+                continue;
+            }
             // Only what the runtime vouched for enters this process's registry.
             // A claim it did not restore is a binding nothing may operate, which
             // is the honest answer for a session that did not survive.
@@ -1442,6 +1875,16 @@ impl Daemon {
         let realm_id = self.realm_id();
         self.state.barrier().settle(BarrierState::Pending);
         self.state.signals().stop();
+        if let Some(catalog) = &self.catalog
+            && let Err(error) = catalog.release_owner()
+        {
+            warn!(detail = %error, "the catalog lease could not be released on shutdown");
+        }
+        // Break the services ↔ state cycle before either half can be dropped.
+        // The state holds the services and the services hold the state, so
+        // without this the SQLite connection survives the daemon and a cleanly
+        // stopped Realm is left with committed WAL frames restore refuses.
+        self.applications.detach();
         info!(realm_id = %realm_id, "realm released");
         // `self` is consumed, so the lock is dropped here and the state root is
         // free for the next daemon.
@@ -1493,6 +1936,159 @@ mod tests {
     use async_trait::async_trait;
 
     use super::*;
+
+    mod support {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/support/config.rs"
+        ));
+    }
+
+    const ATTENTION_POLICY: &str = "schema_version: 1\nsinks:\n  - channel: teams_workflow\n    url: https://yaml.example/workflow\n    timeout_seconds: 1\n    max_attempts: 1\nmention:\n  target: yaml@example.com\nemit:\n  kinds: []\n";
+
+    #[tokio::test]
+    async fn configured_attention_applies_state_root_overrides_before_validation() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let folder = support::write_config_folder(directory.path());
+        // Neither a sibling nor a selected-folder .env is a secret input.
+        for path in [directory.path().join(".env"), folder.join(".env")] {
+            std::fs::write(path, "must never be parsed\n").unwrap();
+        }
+        let both = "KONTOR_ATTENTION_TEAMS_URL=https://env.example/workflow\nKONTOR_ATTENTION_MENTIONS=env@example.com, second@example.com, ENV@example.com, ,\n";
+        let cases = [
+            (
+                None,
+                "https://yaml.example/workflow",
+                vec!["yaml@example.com"],
+                false,
+            ),
+            (
+                Some("KONTOR_ATTENTION_TEAMS_URL=https://env.example/workflow\n"),
+                "https://env.example/workflow",
+                vec!["yaml@example.com"],
+                false,
+            ),
+            (
+                Some("KONTOR_ATTENTION_MENTIONS=env@example.com,second@example.com\n"),
+                "https://yaml.example/workflow",
+                vec!["env@example.com", "second@example.com"],
+                false,
+            ),
+            (
+                Some(both),
+                "https://env.example/workflow",
+                vec!["env@example.com", "second@example.com"],
+                false,
+            ),
+            (
+                Some(both),
+                "https://env.example/workflow",
+                vec!["env@example.com", "second@example.com"],
+                true,
+            ),
+        ];
+        for (index, (secret_input, url, mentions, omit_fields)) in cases.into_iter().enumerate() {
+            let document = if omit_fields {
+                ATTENTION_POLICY
+                    .replace("    url: https://yaml.example/workflow\n", "")
+                    .replace("mention:\n  target: yaml@example.com\n", "")
+            } else {
+                ATTENTION_POLICY.to_owned()
+            };
+            std::fs::write(folder.join("attention.yml"), document).unwrap();
+            let state = directory.path().join(format!("realm {index}"));
+            std::fs::create_dir(&state).unwrap();
+            if let Some(secret_input) = secret_input {
+                let path = state.join(".env");
+                std::fs::write(&path, secret_input).unwrap();
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            let daemon = Daemon::start_configured(
+                DaemonConfig::at(&state)
+                    .with_config_dir(&folder)
+                    .with_port(0),
+            )
+            .unwrap();
+            let policy = daemon.attention.as_ref().unwrap().policy();
+            assert_eq!(policy.destinations[0].url, url);
+            assert_eq!(policy.mention.targets, mentions);
+            daemon.shutdown();
+        }
+    }
+
+    #[tokio::test]
+    async fn configured_attention_refuses_unsafe_or_invalid_secret_overrides() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let folder = support::write_config_folder(directory.path());
+        std::fs::write(folder.join("attention.yml"), ATTENTION_POLICY).unwrap();
+        for (index, (mode, document, rule)) in [
+            (
+                0o644,
+                "KONTOR_ATTENTION_MENTIONS=synthetic-secret-marker\n",
+                ".env must be readable only by its owner",
+            ),
+            (
+                0o600,
+                "KONTOR_ATTENTION_MENTION=synthetic-secret-marker\n",
+                ".env names an unknown or misspelled",
+            ),
+            (
+                0o600,
+                "KONTOR_ATTENTION_TEAMS_URL=synthetic-secret-marker\n",
+                "attention.yml",
+            ),
+            (
+                0o600,
+                "KONTOR_ATTENTION_MENTIONS=<synthetic-secret-marker>\n",
+                "attention.yml",
+            ),
+            (0o600, "KONTOR_ATTENTION_TEAMS_URL=\n", "attention.yml"),
+            (0o600, "KONTOR_ATTENTION_MENTIONS=\n", "attention.yml"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let state = directory.path().join(format!("realm {index}"));
+            std::fs::create_dir(&state).unwrap();
+            let path = state.join(".env");
+            std::fs::write(&path, document).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+            let error = Daemon::start_configured(
+                DaemonConfig::at(&state)
+                    .with_config_dir(&folder)
+                    .with_port(0),
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains(rule), "{error}");
+            assert!(!format!("{error:?}").contains("synthetic-secret-marker"));
+        }
+    }
+
+    #[tokio::test]
+    async fn configured_attention_without_a_policy_neither_reads_env_nor_arms_a_channel() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let folder = support::write_config_folder(directory.path());
+        std::fs::remove_file(folder.join("attention.yml")).unwrap();
+        let state = directory.path().join("realm");
+        std::fs::create_dir(&state).unwrap();
+        let path = state.join(".env");
+        std::fs::write(&path, "must never be parsed\n").unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let daemon = Daemon::start_configured(
+            DaemonConfig::at(&state)
+                .with_config_dir(&folder)
+                .with_port(0),
+        )
+        .unwrap();
+        assert!(daemon.attention.is_none());
+        daemon.shutdown();
+    }
 
     #[derive(Debug)]
     struct NoopSuccessionCoordinator;
@@ -1563,6 +2159,31 @@ mod tests {
             DEFAULT_CAPACITY,
             "a daemon configured the ordinary way admits what it always admitted"
         );
+    }
+
+    /// The executable's start reads the summarizer selection from the state
+    /// root, so a document that names a runtime the fleet does not compose
+    /// refuses the start instead of silently degrading every handoff.
+    #[test]
+    fn configured_startup_reads_the_summarizer_selection_from_the_selected_folder() {
+        let directory = tempfile::TempDir::new().expect("a temporary directory");
+        let folder = support::write_config_folder(directory.path());
+        support::write_runtime_planes(
+            &folder,
+            &serde_json::json!({"schema_version":5,"runtimes":[]}),
+        );
+        std::fs::write(
+            folder.join("orchestration/succession.yml"),
+            "schema_version: 1\nruntime_family: paseo.agent\n",
+        )
+        .unwrap();
+        let error = Daemon::start_configured(
+            DaemonConfig::at(directory.path())
+                .with_config_dir(&folder)
+                .with_port(0),
+        )
+        .expect_err("unknown runtime refuses startup");
+        assert!(error.to_string().contains("orchestration/succession.yml"));
     }
 
     /// Without a stored policy the seed must be valid. Opening the store is
@@ -1777,6 +2398,8 @@ mod tests {
             RuntimeRegistry::new(),
             Some(v1_policy),
             None,
+            None,
+            Vec::new(),
         )
         .expect("v1 daemon");
         assert!(
@@ -1793,6 +2416,8 @@ mod tests {
             RuntimeRegistry::new(),
             Some(v2_policy),
             None,
+            None,
+            Vec::new(),
         )
         .expect("v2 daemon");
         v2.state().barrier().settle(BarrierState::Open);
