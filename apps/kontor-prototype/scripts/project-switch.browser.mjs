@@ -15,6 +15,16 @@ const url = "http://127.0.0.1:" + server.httpServer.address().port;
 const browser = await chromium.launch({ executablePath: process.env.CHROMIUM }).catch(e => { server.httpServer.close(); throw e; });
 const errors = [];
 const click = (root, name) => root.getByRole("button", { name, exact: true }).click();
+// Another server's sessions come in the same list as this one's: states, search, state marks, model and row menu.
+async function usualList(root, list) {
+  await expect(root.getByTestId("kontor-switch-states")).toBeVisible();
+  await expect(root.getByTestId("kontor-switch-search")).toBeVisible();
+  await expect(list).toContainText("Remote report");
+  await expect(list.getByTestId("session-row-model").first()).toBeVisible();
+  await expect(list.getByTestId("session-row-state").first()).toBeVisible();
+  await expect(list).toContainText("install or update Kontor there");
+  assert(await list.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+}
 async function scenario(width, theme, flags) {
   const page = await browser.newPage({ viewport: { width, height: 850 }, hasTouch: width < 500, serviceWorkers: "block" });
   await page.route("**/*", route => new URL(route.request().url()).origin === url ? route.continue() : route.abort());
@@ -37,7 +47,7 @@ try {
     await page.screenshot({ path: join(output, width + "-main-picker.png") });
     await panel.getByText("Personal host", { exact: true }).click();
     await expect(context).toContainText("Personal host");
-    await expect(page.getByTestId("kontor-remote-sessions")).toContainText("Remote report");
+    await usualList(page, page.getByTestId("kontor-remote-sessions"));
     await expect(page.getByRole("button", { name: "Start or switch session" })).toHaveCount(0);
     await page.screenshot({ path: join(output, width + "-main-remote.png") });
     await context.click();
@@ -81,7 +91,7 @@ try {
       await expect(picker).toContainText(name);
     };
     await select("Personal host");
-    await expect(sidebar.getByText("Remote report", { exact: true })).toBeVisible();
+    await usualList(sidebar, sidebar.getByTestId("kontor-remote-sessions"));
     await expect(chip).toHaveCount(0);
     await expect(sidebar.getByTestId("kontor-switch-new-chat")).toHaveCount(0);
     await sidebar.getByLabel("Find a session").fill("report");
@@ -107,6 +117,66 @@ try {
     await expect(page.getByTestId("remote-session-title")).toHaveText("Remote report");
     await page.context().close();
     console.log("PASS separate server menu and host-qualified navigation", width);
+  }
+  // With its own Kontor in the app, the chosen server's installation draws the sidebar and its page.
+  for (const [width, theme] of [[390, "light"], [1440, "dark"]]) {
+    const page = await scenario(width, theme, "&sidebar=kontor&hosts=2&kontor=2");
+    const sidebar = page.getByTestId("kontor-sidebar-view");
+    const open = async () => { if (width < 500 && !await sidebar.isVisible()) await page.getByTestId("host-menu").click(); };
+    await open();
+    const picker = sidebar.getByTestId("kontor-server-switch"), chip = sidebar.getByTestId("kontor-project-switch"), panel = sidebar.getByTestId("kontor-project-panel");
+    const select = async name => {
+      await picker.click();
+      await sidebar.getByTestId("kontor-server-menu").getByText(name, { exact: true }).click();
+      await expect(picker).toContainText(name);
+    };
+    await chip.click();
+    await click(panel, "Add project");
+    await click(panel, "Browse");
+    await click(panel, "prj_proof_adam");
+    await click(panel, "Use this folder");
+    await panel.getByLabel("Project name").fill("Work");
+    await click(panel, "Add and switch");
+    await expect(chip).toContainText("Work");
+    await select("Personal host");
+    await expect(sidebar.getByText("Remote report", { exact: true })).toBeVisible();
+    await expect(sidebar.getByTestId("kontor-switch-new-chat")).toBeEnabled();
+    await expect(sidebar.getByTestId("kontor-switch-new-lead")).toBeEnabled();
+    // The other server's projects are its own, never this one's.
+    await expect(chip).toContainText("All projects");
+    await expect(sidebar.getByTestId("kontor-remote-sessions")).toHaveCount(0);
+    await expect(sidebar).not.toContainText("install or update Kontor there");
+    await sidebar.screenshot({ path: join(output, width + "-own-kontor.png") });
+    await sidebar.getByTestId("kontor-switch-new-chat").click();
+    await expect(page.getByTestId("remote-session-title")).toContainText("NEW CONVERSATION");
+    await open();
+    await expect(picker).toContainText("Personal host");
+    await expect(sidebar).toContainText("NEW CONVERSATION");
+    await page.screenshot({ path: join(output, width + "-own-kontor-created.png") });
+    await click(page, "Kontor");
+    await expect(page.getByTestId("kontor-context-picker")).toContainText("Personal host");
+    await expect(page.getByTestId("kontor-remote-sessions")).toHaveCount(0);
+    await page.screenshot({ path: join(output, width + "-own-kontor-page.png") });
+    // Kontor's own picker opens the other server's page, not a list of its sessions on this one.
+    await page.getByTestId("kontor-context-picker").click();
+    await page.getByTestId("kontor-context-menu").getByText("Prototype host", { exact: true }).click();
+    await expect(page.getByTestId("kontor-context-picker")).toContainText("Prototype host");
+    await expect(page.getByTestId("kontor-remote-sessions")).toHaveCount(0);
+    await open();
+    await expect(picker).toContainText("Prototype host");
+    await expect(chip).toContainText("Work");
+    await expect(sidebar).not.toContainText("NEW CONVERSATION");
+    // Choosing in the sidebar while that page is open: it stops offering its own server's controls and leads there.
+    await select("Personal host");
+    if (width < 500) await page.getByTestId("host-drawer-scrim").click();
+    const chosen = page.getByTestId("kontor-chosen-server");
+    await expect(chosen).toContainText("You chose Personal host");
+    await expect(page.getByTestId("kontor-context-picker")).toHaveCount(0);
+    await page.screenshot({ path: join(output, width + "-own-kontor-chosen.png") });
+    await click(chosen, "Open Personal host");
+    await expect(page.getByTestId("kontor-context-picker")).toContainText("Personal host");
+    await page.context().close();
+    console.log("PASS New chat and pages of another server with its own Kontor", width);
   }
   for (const [width, theme] of [[1440, "dark"], [390, "light"], [320, "dark"]]) {
     const page = await scenario(width, theme, "&sidebar=kontor");
@@ -185,7 +255,7 @@ try {
     console.log("PASS host contribution count", hosts);
   }
   const mismatch = await scenario(1200, "light", "&sidebar=kontor&hosts=2&mismatch=1");
-  await expect(mismatch.getByTestId("kontor-sidebar-view")).toContainText("Open existing sessions only");
+  await expect(mismatch.getByTestId("kontor-sidebar-view")).toContainText("install or update Kontor there");
   await expect(mismatch.getByTestId("kontor-switch-new-chat")).toHaveCount(0);
   await mismatch.context().close();
   console.log("PASS installation mismatch");

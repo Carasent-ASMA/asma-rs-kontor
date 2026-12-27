@@ -433,3 +433,57 @@ async fn a_missing_credential_never_reaches_the_network() {
     let rendered = format!("{error} {error:?}");
     assert!(!rendered.contains("synthetic-canary"));
 }
+
+#[tokio::test]
+async fn direct_credentials_compose_without_a_keychain_and_are_validated() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/rest/api/3/myself"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"accountId": "synthetic"})))
+        .mount(&server)
+        .await;
+    let (limits, retry) = fast();
+    let reader = JiraReadOnly::with_credentials(
+        server.uri(),
+        "ASMA",
+        "project = ASMA",
+        "operator@example.test",
+        "synthetic-canary",
+        limits,
+        retry,
+    )
+    .expect("direct credentials compose without a realm or keychain");
+    assert_eq!(reader.credential_reference(), "");
+    let rendered = format!("{reader:?}");
+    assert!(!rendered.contains("synthetic-canary"));
+    let preflight = reader
+        .preflight()
+        .await
+        .expect("the direct credential works");
+    assert_eq!(preflight.stats.requests, 1);
+
+    let rejected = JiraReadOnly::with_credentials(
+        "https://example.atlassian.invalid",
+        "ASMA",
+        "project = ASMA",
+        "operator@example.test",
+        "line\nbreak",
+        limits,
+        retry,
+    )
+    .expect_err("a control character is refused");
+    assert_eq!(rejected.failure, JiraReadFailure::Credential);
+    assert!(!format!("{rejected} {rejected:?}").contains("line"));
+
+    let insecure = JiraReadOnly::with_credentials(
+        "http://example.invalid",
+        "ASMA",
+        "project = ASMA",
+        "operator@example.test",
+        "synthetic-canary",
+        limits,
+        retry,
+    )
+    .expect_err("non-loopback HTTP is refused");
+    assert_eq!(insecure.failure, JiraReadFailure::Configuration);
+}

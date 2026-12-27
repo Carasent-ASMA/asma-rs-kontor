@@ -2,24 +2,20 @@ import { useSyncExternalStore } from "react";
 import { Text, View } from "react-native";
 import type { PluginHostSummary } from "@getpaseo/plugin/client";
 import { MenuItem } from "./anchored-menu";
+import { installationOf, sharedStore } from "./installations";
 import type { Colors } from "./page-controls";
 
-// One browsing choice for this plugin instance. Never persist it in the customer's settings
-// or change the Paseo installation that supplies the plugin's commands.
-let selection: string | undefined;
-const listeners = new Set<() => void>();
-function subscribe(listener: () => void) {
-  listeners.add(listener);
-  return () => { listeners.delete(listener); };
-}
-const snapshot = () => selection;
-export function useSessionServer() {
-  return useSyncExternalStore(subscribe, snapshot);
-}
-export function selectSessionServer(serverId: string | undefined) {
-  if (selection === serverId) return;
-  selection = serverId;
-  listeners.forEach(listener => listener());
+// One browsing choice for this Paseo app, shared by every Kontor installation in it (the sidebar, the screen and
+// the composer popover can come from different hosts' installations). Never persist it in the customer's settings.
+const selection = sharedStore<string | undefined>("kontor.session-server.selection@1", undefined);
+export const sessionServer = selection.get;
+export const subscribeSessionServer = selection.subscribe;
+export const useSessionServer = () => useSyncExternalStore(selection.subscribe, selection.get);
+export const selectSessionServer = selection.set;
+/** Chooses a server from `hostId`'s full Kontor page: another server's own Kontor opens when it has one in this app. */
+export function openSessionServer(serverId: string, hostId: string) {
+  selectSessionServer(serverId);
+  if (serverId !== hostId) installationOf(serverId)?.open();
 }
 
 export function serverName(hosts: readonly PluginHostSummary[], id: string, label: string) {
@@ -32,7 +28,7 @@ export function ServerChoices({ hosts, selected, colors, query = "", onSelect }:
   const entries = hosts.filter(host => serverName(hosts, host.serverId, host.label).toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()));
   if (!entries.length) return null;
   return <View testID="kontor-server-choices">
-    <Text accessibilityRole="header" style={{ color: colors.foregroundMuted, fontSize: 12, fontWeight: "600", paddingHorizontal: 10, paddingVertical: 5 }}>Servers</Text>
+    <Text accessibilityRole="header" style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16, fontWeight: "600", paddingHorizontal: 10, paddingVertical: 5 }}>Servers</Text>
     {entries.map(host => <MenuItem key={host.serverId} tall colors={colors}
       label={serverName(hosts, host.serverId, host.label)} detail={host.serverId === selected ? "✓ " + host.status : host.status}
       accessibilityLabel={`${serverName(hosts, host.serverId, host.label)}, ${host.status}`}

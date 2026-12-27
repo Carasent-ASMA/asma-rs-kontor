@@ -12,7 +12,7 @@ import type { NavigatorCapability, SummaryRevision } from "../shared/session-nav
 import { ModelPicker, type PickedModel } from "./model-picker";
 import { modelAlias } from "./session-usage";
 import { codexDefault } from "./new-lead-defaults";
-import type { Colors } from "./page-controls";
+import { CONTROL_HEIGHT, type Colors } from "./page-controls";
 import type { SessionAction } from "./session-actions-menu";
 import { hasRunningBackgroundWork, type DirectoryEntry } from "./session-directory";
 import { AttachSheet, SummarySheet } from "./session-summary";
@@ -72,7 +72,7 @@ function SwitchSheet({ source, colors, compact, onDone, onSwitched }: { source: 
   };
   const button = (testID: string, label: string, spoken: string, onPress: () => void, disabled = false) => <Pressable key={testID} testID={testID}
     accessibilityRole="button" accessibilityLabel={spoken} disabled={disabled} aria-disabled={disabled || undefined} accessibilityState={{ disabled }} onPress={onPress}
-    style={({ pressed }: { pressed: boolean }) => ({ minHeight: 44, paddingHorizontal: 14, borderRadius: 8, borderWidth: 1, borderColor: colors.border,
+    style={({ pressed }: { pressed: boolean }) => ({ minHeight: CONTROL_HEIGHT, paddingHorizontal: 14, borderRadius: 8, borderWidth: 1, borderColor: colors.border,
       alignItems: "center", justifyContent: "center", opacity: disabled ? 0.5 : 1, backgroundColor: pressed ? colors.surface2 : colors.surface1 })}>
     <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>{label}</Text>
   </Pressable>;
@@ -91,14 +91,14 @@ function SwitchSheet({ source, colors, compact, onDone, onSwitched }: { source: 
         subtitle={`In ${source.title}`} permissions={{ inherited: source.mode ?? null, provider: source.provider }} modeChoice={{ source: source.provider, mode: source.mode ?? null }}
         note="Keeps this session, title and history · Defaults stay unchanged."
         action={(alias) => `Continue${alias ? ` with ${alias}` : ""}`} onUse={setChoice} onCancel={dismiss} />
-        : <Text role="status" style={{ color: options ? colors.statusWarning : colors.foregroundMuted, fontSize: 12, padding: 8 }}>{options ?? "Reading this host's models…"}</Text>)
+        : <Text role="status" style={{ color: options ? colors.statusWarning : colors.foregroundMuted, fontSize: 12, lineHeight: 16, padding: 8 }}>{options ?? "Reading this host's models…"}</Text>)
         : <>
-          <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>To {modelAlias(choice.model)} in {source.title}</Text>
+          <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>To {modelAlias(choice.model)} in {source.title}</Text>
           <TextInput ref={textRef} testID="session-switch-text" accessibilityLabel={`Message to send after switching ${source.title} to ${modelAlias(choice.model)}`} value={text} autoFocus multiline
             placeholder="Message to send on the new model" placeholderTextColor={colors.foregroundMuted}
             onChangeText={(value: string) => { setText(value); setStatus(null); }}
             style={{ color: colors.foreground, fontSize: 14, minHeight: 72, padding: 10, borderRadius: 6, borderWidth: 1, borderColor: colors.border, textAlignVertical: "top" }} />
-          {status ? <Text role="status" testID="session-switch-status" style={{ color: colors.statusDanger, fontSize: 12 }}>{status}</Text> : null}
+          {status ? <Text role="status" testID="session-switch-status" style={{ color: colors.statusDanger, fontSize: 12, lineHeight: 16 }}>{status}</Text> : null}
           <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8 }}>
             {button("session-switch-back", "Back", "Choose a different model", () => setChoice(null))}
             {button("session-switch-cancel", "Cancel", `Cancel switching ${source.title}`, dismiss)}
@@ -143,7 +143,7 @@ function TitleEditor({ source, colors, onDone, onSaved }: { source: DirectoryEnt
   };
   const button = (testID: string, label: string, spoken: string, onPress: () => void, disabled = false) => <Pressable key={testID} testID={testID}
     accessibilityRole="button" accessibilityLabel={spoken} disabled={disabled} aria-disabled={disabled || undefined} accessibilityState={{ disabled }} onPress={onPress}
-    style={({ pressed }: { pressed: boolean }) => ({ minHeight: 44, paddingHorizontal: 14, borderRadius: 8, borderWidth: 1, borderColor: colors.border,
+    style={({ pressed }: { pressed: boolean }) => ({ minHeight: CONTROL_HEIGHT, paddingHorizontal: 14, borderRadius: 8, borderWidth: 1, borderColor: colors.border,
       alignItems: "center", justifyContent: "center", opacity: disabled ? 0.5 : 1, backgroundColor: pressed ? colors.surface2 : colors.surface1 })}>
     <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>{label}</Text>
   </Pressable>;
@@ -155,8 +155,8 @@ function TitleEditor({ source, colors, onDone, onSaved }: { source: DirectoryEnt
         placeholder={source.title ? undefined : "Name this session"} placeholderTextColor={colors.foregroundMuted}
         onChangeText={(value: string) => { setDraft(value); setError(null); }}
         onSubmitEditing={problem || saving ? undefined : save} returnKeyType="done"
-        style={{ color: colors.foreground, fontSize: 14, minHeight: 44, paddingHorizontal: 10, borderRadius: 6, borderWidth: 1, borderColor: colors.border }} />
-      {error ? <Text role="status" testID="session-title-error" style={{ color: colors.statusDanger, fontSize: 12 }}>{error}</Text> : null}
+        style={{ color: colors.foreground, fontSize: 14, minHeight: CONTROL_HEIGHT, paddingHorizontal: 10, borderRadius: 6, borderWidth: 1, borderColor: colors.border }} />
+      {error ? <Text role="status" testID="session-title-error" style={{ color: colors.statusDanger, fontSize: 12, lineHeight: 16 }}>{error}</Text> : null}
       <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8 }}>
         {button("session-title-cancel", "Cancel", `Cancel changing the title of ${source.title}`, dismiss)}
         {button("session-title-save", "Save", `Save the title of ${source.title}`, save, !!problem || saving)}
@@ -188,7 +188,7 @@ function TakeoverPicker({ seats, disclosures, colors, compact, onUse, onCancel }
         note={seat ? "Archives this session and starts a new one." : "Only this takeover · Defaults stay unchanged."} noteDetails={disclosures}
         action={(alias) => `${seat ? "Replace session" : `Take over ${count}`}${alias ? ` with ${alias}` : ""}`} onAuto={() => onUse(null)}
         onUse={(choice) => onUse({ provider: choice.provider, model: choice.model, effort: choice.effort, modeId: choice.modeId, featureValues: choice.featureValues })} onCancel={onCancel} />
-        : <Text role="status" style={{ color: options ? colors.statusWarning : colors.foregroundMuted, fontSize: 12, padding: 8 }}>{options ?? "Reading this host's models…"}</Text>}
+        : <Text role="status" style={{ color: options ? colors.statusWarning : colors.foregroundMuted, fontSize: 12, lineHeight: 16, padding: 8 }}>{options ?? "Reading this host's models…"}</Text>}
     </Modal.Content>
   </Modal>;
 }
@@ -281,8 +281,8 @@ export function useSessionOperations({ hostId, online, colors, compact, entries,
     : null;
   // Unresolved seats outlive their sheet; this reopens them from any surface of the host, including archived predecessors.
   const notice = pending.length && sheet === null ? <Pressable testID="takeover-unfinished" accessibilityRole="button" accessibilityLabel={`${takeoverSummary(pending)}. Open takeover results`}
-    onPress={() => setSheet({ kind: "results" })} style={{ minHeight: 44, justifyContent: "center", paddingHorizontal: 8 }}>
-    <Text style={{ color: readableInk(colors.accent, colors, 4.5), fontSize: 12, fontWeight: "600" }}>{`Takeover unfinished: ${takeoverSummary(pending)} · Open results`}</Text>
+    onPress={() => setSheet({ kind: "results" })} style={{ minHeight: CONTROL_HEIGHT, justifyContent: "center", paddingHorizontal: 8 }}>
+    <Text style={{ color: readableInk(colors.accent, colors, 4.5), fontSize: 12, lineHeight: 16, fontWeight: "600" }}>{`Takeover unfinished: ${takeoverSummary(pending)} · Open results`}</Text>
   </Pressable> : null;
   return {
     actions, layer, notice,

@@ -18,8 +18,11 @@ import { contributeSessionQuestions } from "./server/session-questions";
 import { contributePinnedPermissionDisposition } from "./server/pinned-permission-disposition";
 import { resolvePaseoHomeAuthority } from "./server/scoped-permission-goals";
 import { contributeSessionCreate } from "./server/session-create";
+import { contributeSessionPage } from "./server/session-page";
 import { contributeSessionRename } from "./server/session-rename";
 import { contributeSessionSwitch } from "./server/session-switch";
+import { contributeLimitSwitch } from "./server/limit-switch";
+import { contributeFleet } from "./server/fleet";
 import { readConfig } from "./server/config";
 import { contributeSessionPromotion } from "./server/session-promotion";
 import { contributeResponsibility } from "./server/responsibility";
@@ -55,6 +58,7 @@ function composePlugin(server: PluginServerContext, trusted: TrustedCapabilities
   // Registered whatever the floor; each request reads create.json: absent defaults on, explicit off or invalid/unreadable paths fail closed.
   const settings = server.registerSettings(organizationSettings);
   server.handle(readProjectHost, async (_, { paseo }) => (await paseo.hosts.list()).self.serverId);
+  contributeSessionPage(server);
   server.handle(readProjectFolder, async (input, { paseo }) => {
     if (input.hostId !== (await paseo.hosts.list()).self.serverId) throw new Error("Choose a folder on the current Paseo host.");
     if (input.action !== "verify") return inspectFolder(input.hostId, input.path, input.action);
@@ -73,9 +77,11 @@ function composePlugin(server: PluginServerContext, trusted: TrustedCapabilities
   contributeSessionPromotion(server);
   const sessionConfig = readConfig();
   contributeSessionRename(server, sessionConfig);
-  const stopSwitch = contributeSessionSwitch(server, sessionConfig);
+  const sessionSwitch = contributeSessionSwitch(server, sessionConfig);
+  const stopLimitSwitch = contributeLimitSwitch(server, sessionSwitch.switchSession);
   contributeVendorUsage(server);
   const stopCapacity = contributeCapacity(server);
+  const stopFleet = contributeFleet(server);
   contributeSessionSummaries(server, { capabilities: (paseo) => readInstalledNavigatorCapabilities(paseo, sessionConfig.paseoHost) });
   server.registerSettings(keyboardSettings);
   const stopHostMonitor = contributeHostMonitor(server);
@@ -97,5 +103,5 @@ function composePlugin(server: PluginServerContext, trusted: TrustedCapabilities
   const stopPlacement = contributePlacement(server, floor.enabled);
   // Inert unless trusted composition supplied the protected authority.
   const stopGoalOperations = contributeGoalOperations(server, trusted.goalOperations);
-  return () => { stopChatTitles(); stopSwitch(); stopSources(); stopStatus(); stopCatalog(); stopHooks(); stopPlacement(); stopPinnedPermissions(); stopCapacity(); stopHostMonitor(); stopGoalOperations(); };
+  return () => { stopChatTitles(); stopLimitSwitch(); sessionSwitch.stop(); stopSources(); stopStatus(); stopCatalog(); stopHooks(); stopPlacement(); stopPinnedPermissions(); stopCapacity(); stopFleet(); stopHostMonitor(); stopGoalOperations(); };
 }

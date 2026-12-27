@@ -78,6 +78,82 @@ The finish line is:
 The proof for this runbook is recorded in its pull request, not in this
 document. A project repeats the same commands in its own checkout.
 
+### Windows hosts
+
+`kontord`, the `kontor` CLI and Python `scripts/pack.py` are supported on
+Windows only through WSL2; there is no native Windows build or release binary.
+`scripts/pack.py` is not qualified natively on Windows by the
+[Windows support decision](decisions/2026-12-22-17-08-decision-windows-support.md#DEC-01)
+and should run in WSL2 (it is not claimed to be Unix-only). Install WSL2 with a
+Linux distribution, install the pinned Rust toolchain and Node/pnpm inside it,
+and run the CLI, daemon and pack commands from the WSL2 shell:
+
+```sh
+wsl --install -d Ubuntu
+# In the WSL2 shell, from the pinned Kontor checkout:
+rustup show active-toolchain
+python3 -B scripts/pack.py --config-dir "$CONFIG" check "$PROJECT"
+kontor git-policy --config-dir "$CONFIG"
+```
+
+Keep the WSL2 config folder on the Linux filesystem under the WSL2 home (for
+example `$HOME/<config-folder>`). **`/mnt/<drive>` is unqualified**: DrvFs mode
+emulation conflicts with the owner-only checks. Select the folder with an
+absolute WSL2 path through `--config-dir` or `KONTOR_CONFIG_DIR`; the flag wins
+when both are set.
+
+The plugin installer (`install.mjs`), `session-prompts.mjs` and selected
+config-folder/session-prompt loading are supported natively on Windows with
+Node, without WSL2 or `kontord`. Run the installer and prompt commands with
+Node 24 or newer on Windows, using an absolute Windows path for the selected
+config folder:
+
+```powershell
+node "<checkout>\apps\paseo-plugin\scripts\install.mjs" --config-dir "<absolute config folder>" --paseo-project <paseo project id>
+node "<checkout>\apps\paseo-plugin\scripts\session-prompts.mjs" preview --config-dir "<absolute config folder>"
+```
+
+For the plugin's own project identity, set `KONTOR_CONFIG_DIR` to the same
+absolute Windows path as a **user environment variable**, then restart Paseo so
+the plugin process inherits it; `--config-dir` remains the explicit flag for
+the installer and prompt commands:
+
+```powershell
+[Environment]::SetEnvironmentVariable('KONTOR_CONFIG_DIR', '<absolute config folder>', 'User')
+# Restart Paseo so the plugin project identity sees the selected folder.
+```
+
+Other plugin paths are outside this fix and need follow-up before claiming
+full plugin qualification: `server/codex-usage.ts` and
+`server/claude-usage.ts` compare path `lstat` dev/ino with opened handle
+`fstat`, and `server/project-identity.ts` loses `O_NOFOLLOW` where the flag is
+undefined.
+
+The installer uses the desktop app at
+`%LOCALAPPDATA%\Programs\Paseo\Paseo.exe` by default. When Paseo is installed
+elsewhere, pass `--paseo-command <absolute path to Paseo.exe>`; a `.cmd`/`.ps1`
+shim cannot be started. Never use `shell: true`.
+
+Tracked YAML must keep LF line endings. The repository `.gitattributes`
+enforces `text eol=lf` for `*.yml` and `*.yaml` so Git for Windows does not
+check out CRLF that the prompt resolver refuses; consuming projects must
+enforce the same for their config YAML. Native Windows plugin limits are
+fail-closed: scoped-permission goals and pinned dispositions require POSIX uid
+and file modes and report `invalid`/`registered: false`; owner-only file modes
+do nothing on Windows, where privacy comes from the profile ACL; and a
+transient `EPERM`/`EBUSY` rename failure from antivirus or an indexer can refuse
+a write without corruption, so rerun the operation.
+
+Each side, WSL2 and native Windows, selects its own absolute config folder and
+keeps its own Paseo home; sharing one config folder or Paseo state across that
+boundary is not qualified. A private, git-ignored folder (for example a
+repository-ignored `configs/` directory copied from the latest shared `config/`
+plus machine-local files such as `host.yml`) is a valid explicit selection.
+Tracked `config/` remains the shared project policy; a private selection is a
+local machine choice and does not replace it. See the
+[plugin README](../apps/paseo-plugin/README.md#windows-hosts) for the plugin
+boundary and limits.
+
 ### 0.1 Executable order
 
 The sections below are the reference. Execute them in this order:
@@ -408,10 +484,14 @@ line.
 | `SWE` — delivery seat | One scoped task in its own checkout and the task evidence |
 | `QA` — Quality Assurance Engineer | Independent task-level verification; a rejection returns rework to the fix owner |
 | `AUD` — Auditor | Independent audit beyond ordinary tests |
-| `REV A`, `REV B`, `JUDGE` | Read-only reviewers and the fresh finding checker |
+| `REV A` | Independent read-only PR checker at every tier |
 | `REV SEC`, `REV DB` | Specialist security and database reviewers |
 
-The independence rules are not optional:
+For PR acceptance, the checker and risk advisors must be independent of
+the writers. Follow the [PR-review profile](../workflow/skills/pr-review/SKILL.md)
+for advisor eligibility and evidence.
+
+Formal committees retain their independence rules.
 
 - the two reviewers run on contrasting providers;
 - each seat's model comes from its fleet slot binding, and the report records
@@ -450,7 +530,8 @@ code-discovery skills beside them. The catalog is
 | Coordinator (Adam / TPM) | `epic-orchestration`, `mini-project-kickoff`, `agent-dispatch`, `seat-handoff`, `seat-takeover`, `ticket-triage-tiers`, `long-task-commit-checkpoints`, `tracker-linked-creation`, `kontor-communication` |
 | Advisor (LSA) | `decision-records`, `create-implementation-plan`, `document-organization` |
 | Delivery (SWE) | `long-task-commit-checkpoints`, the project's code-discovery and module skills |
-| Reviewers and judge | `pr-review`, `seat-cards`, `committee-protocol` |
+| PR checker and advisors | `pr-review`, `seat-cards` |
+| Formal committee reviewers and judge | `seat-cards`, `committee-protocol` |
 | Contributors changing Kontor product UI only | `kontor-product-ux` |
 | Everyone | `docs-navigation`, `experience-memory`, `ubiquitous-language`; `mutation-testing` when the plan requires it |
 
@@ -557,19 +638,29 @@ python3 -B "$PACK/scripts/pack.py" --config-dir "$CONFIG" render "$PROJECT"
 KONTOR_CONFIG_DIR="$CONFIG" python3 -B "$PACK/scripts/pack.py" check "$PROJECT"
 ```
 
+Local `kontor` commands also accept the private folder registered on this
+computer with `kontor fleet bind --config-dir "$CONFIG"` when neither the flag
+nor the variable names one. One registered folder is taken; with several, the
+command takes the one whose workspace contains the current folder. With none it
+names `kontor fleet bind`. `kontord`, the pack tool and the plugin keep their
+explicit selection rules.
+
 The rules are:
 
-- `--config-dir` wins over `KONTOR_CONFIG_DIR`.
+- `--config-dir` wins over `KONTOR_CONFIG_DIR`, and for local `kontor` commands
+  both win over the registered private folder.
 - Resolve a relative input once against the setup invocation's working
   directory. Record the absolute selection (§7.2) and pass it to later
   commands and services.
-- There is no fallback to the current directory, a state root, an ASMA path or
-  an old file. A missing selection, missing folder, missing referenced file or
-  invalid YAML is refused by name.
+- There is no fallback to the current directory, an unregistered repository, a
+  realm, an ASMA path or an old file. A missing selection, missing folder,
+  missing referenced file or invalid YAML is refused by name.
 - The same selected YAML source serves Paseo-direct and Kontor-governed work.
   Setting up the direct option does not require `kontord`.
 - The Kontor Paseo plugin reads its session prompts from the same folder, in
   `packs/session-prompts.yml`. §9.1 installs the plugin and activates them.
+  On Windows, follow [Windows hosts](#windows-hosts) for selection and
+  execution boundaries.
 - Relative config references (`fleet`, `core_team`, `project.team_pack`,
   `project.fleet`, `project.supervision`, `project.tracker.spec`,
   `project.pr_desk.settings`) resolve from the selected folder root.
@@ -639,6 +730,65 @@ workflow: kontor
 > **Summary:** The pack revision, the portable selection and the location of
 > the local absolute-path record.
 
+### Shell completion and alias
+
+`kontor shell-init` prints dynamic completion for zsh or fish. The shell asks
+the installed binary for candidates each time, so commands and options follow
+the binary without a second list. Add one line to the shell startup file:
+
+- zsh (`~/.zshrc`; put the line at the end of the shell file, after any
+  `compinit`, because a later `compinit` removes the completion without a
+  message; the line starts completion itself when `compdef` is missing):
+
+  ```sh
+  source <(kontor shell-init --shell zsh)
+  ```
+
+- fish (`~/.config/fish/config.fish`):
+
+  ```fish
+  status is-interactive; and kontor shell-init --shell fish | source
+  ```
+
+The selected configuration comes from `--config-dir`, or `KONTOR_CONFIG_DIR`,
+or the registered private folder (the flag wins when both are set). Without a
+selected folder, or when its drive is missing, or when `project.cli.alias` is
+unset, the command still prints completion, exits 0 and silently emits no
+alias; a wrong `--config-dir` remains an error, and other `project.cli` keys
+are ignored.
+`project.cli.alias`
+accepts only `^[a-z][a-z0-9-]{0,31}$` and refuses `kontor`; a refused value
+prints no shell code and exits nonzero. The zsh output runs `autoload -Uz
+compinit && compinit -i` only when `compdef` is missing and does not
+reinitialize an existing completion setup. Loading the output again refreshes
+the generated alias silently. A name already used by the user or the shell — a
+function, alias, builtin or reserved word — is left unchanged with a warning on
+standard error. The alias function and its warning exist only in interactive
+shells: scripts and other non-interactive shells keep running any program with
+that name. The alias runs `kontor` from `PATH`. Completion of `kontor` itself
+remains registered in every shell. In fish, remove any older completion file
+for a program with the alias's name (for example
+`~/.config/fish/completions/<alias>.fish`); otherwise it keeps adding its own
+suggestions. An older daemon ignores the setting, and an older `kontor` has no
+`shell-init`.
+
+Local commands, local operations and `kontor-NAME` helpers also load an
+optional project login environment file when the selected project sets
+`project.cli.env_file`, for example `project.cli.env_file: tools/cli/.env`.
+The relative path resolves against the project root found by walking up from
+the selected config folder to the folder holding `project.repository_catalog`;
+variables already exported in the process environment always win, and the file
+is skipped by `help`, completion, `shell-init` and `project-init`. A missing or
+invalid configured file stops the command with one value-free line and exit 2;
+see [Configuration](CONFIGURATION.md#the-selected-config-folder-yaml-only) for
+the path and file rules.
+
+`kontor --help` lists only the commands people type; `kontor help` prints the
+same list, `kontor help <command>` prints that command's help (including hidden
+commands), and `kontor help --all` lists every command. A hidden command still
+runs and accepts `--help`, and Tab completion offers hidden commands when the
+typed letters match nothing visible.
+
 ## Pack source
 
 | Fact | Value |
@@ -651,7 +801,7 @@ workflow: kontor
 
 | Fact | Value |
 | --- | --- |
-| Selection | `--config-dir config` on setup; `KONTOR_CONFIG_DIR` for later commands |
+| Selection | `--config-dir config` on setup; `KONTOR_CONFIG_DIR` or a registered folder for later `kontor` commands |
 | Input | `config` (relative to the project checkout) |
 | Exact path location | Local, untracked: `.local/setup/config-folder` (outside the documentation roots) |
 | Entry file | `orchestration/orchestration.yml` |
@@ -1065,7 +1215,8 @@ node "$PACK/apps/paseo-plugin/scripts/install.mjs" --config-dir "$CONFIG" --pase
 
 It plans first and refuses before any effect. It then installs the plugin
 through `paseo plugin install`, and finally seeds, validates, activates and
-binds the project's prompts.
+binds the project's prompts. On Windows, follow the native plugin steps and
+limits in [Windows hosts](#windows-hosts).
 
 - **Folders with shipped content.** A folder copied in §7.1 holds the shipped
   default, and it activates without review. So does a folder that has no

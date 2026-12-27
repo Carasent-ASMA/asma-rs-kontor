@@ -1,16 +1,20 @@
 """New placement, interrupted acknowledgement and duplicate delivery coverage."""
 
 import hashlib
+import io
 import json
 import os
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
-from contextlib import closing
+from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout
+from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(
@@ -75,14 +79,19 @@ class Dispatch(unittest.TestCase):
         self.place.write_text(json.dumps(self.placement))
         self.agents = []
         self.sends = []
+        self.session_keys = []
         self.reject = True
         self.lose = None
+        self.hide_reads = 0
+        self.pending_sent = None
+        self.running_after_send = False
         self.wrong = False
         self.refusal = "[System Error] Insufficient Balance (request_id: r1)"
         for obj, key, call in [
             (d.direct, "resolve_direct", self.resolve),
             (d.guidance, "prepare", self.guide),
             (d, "_paseo", self.paseo),
+            (d, "_session_key", self.session_keys.append),
             (
                 subprocess,
                 "check_output",
@@ -103,7 +112,7 @@ class Dispatch(unittest.TestCase):
             effort="high",
             policy_hash=DIGEST,
             host_hash=d._sha("host"),
-            receipt={"body": {"selected_validity": {"valid_until": self.placement["expires_at"]}}},
+            receipt={"body": {"selected": {"vendor": "allowed"}, "selected_validity": {"valid_until": self.placement["expires_at"]}}},
         )
 
     def guide(self, path, route, assignment):
@@ -121,7 +130,7 @@ class Dispatch(unittest.TestCase):
         if args[:2] == ("workspace", "ls"):
             return [
                 dict(
-                    name="TSW • TEST-1",
+                    name=getattr(self, "space_name", "TSW • TEST-1"),
                     project=getattr(self, "project_name", "ESW • TEST-2"),
                     workspaceId="w",
                     isolation="worktree",
@@ -163,12 +172,24 @@ class Dispatch(unittest.TestCase):
         if args[0] == "inspect":
             return a["info"]
         if args[0] == "logs":
+            if self.pending_sent is not None:
+                if self.hide_reads > 0:
+                    self.hide_reads -= 1
+                else:
+                    a["rows"].append(self.pending_sent)
+                    self.pending_sent = None
             return dict(agentId="wrong" if self.wrong else args[1], items=a["rows"])
         self.assertEqual(args[:5], ("send", args[1], "--behavior", "queue", "--no-wait"))
         text = Path(args[-1]).read_text()
         self.sends.append(text)
         if self.lose != "before":
-            a["rows"].append(dict(type="user_message", text=text, messageId="task"))
+            sent = dict(type="user_message", text=text, messageId="task")
+            if self.hide_reads:
+                self.pending_sent = sent
+            else:
+                a["rows"].append(sent)
+        if self.running_after_send:
+            a["info"]["Status"] = a["seat"]["status"] = "running"
         if self.lose:
             raise d.direct.DirectRouteError("timeout")
         return {"agentId": args[1]}
@@ -185,6 +206,24 @@ class Dispatch(unittest.TestCase):
             lambda *_: None,
             **kw,
         )
+
+    @contextmanager
+    def from_parent(self):
+        tooling = self.root / "orchestration/tooling.yml"
+        base = tooling.read_text()
+        tooling.write_text(base + "  watch_bindings: [team/example/make]\n")
+        self.reject = False
+        try:
+            with (
+                patch.dict(os.environ, PASEO_AGENT_ID="parent"),
+                patch.object(d.supervision, "parent_identity", return_value=DIGEST),
+                patch.object(d.continuation, "snapshot", return_value=("anchor", d._sha(""))),
+                patch.object(d.continuation, "session", return_value=(DIGEST, 2)),
+                patch.object(d.follow, "subscribe", return_value=True),
+            ):
+                yield
+        finally:
+            tooling.write_text(base)
 
     def test_unwatched_placement_respects_existing_owner_in_both_modes(self):
         project = d.guidance._config(self.root)[0]
@@ -281,6 +320,30 @@ class Dispatch(unittest.TestCase):
         self.assertNotIn("recovery", receipt)
         self.assertEqual(self.sends, [PROMPT])
 
+    def test_new_assignment_acceptance_sets_the_caller_chat_key_once(self):
+        self.reject = False
+        self.assertEqual(self.deliver()["status"], "accepted")
+        self.assertEqual(self.session_keys, ["TEST-2"])
+        self.assertEqual(self.deliver()["phase"], "accepted")
+        self.assertEqual(self.session_keys, ["TEST-2"])
+
+    def test_side_work_acceptance_does_not_set_the_chat_key(self):
+        self.reject = False
+        self.assertEqual(self.deliver(side_work=True)["status"], "accepted")
+        self.assertEqual(self.session_keys, [])
+        self.assertEqual(self.sends, [PROMPT])
+
+    def test_observe_acceptance_does_not_set_the_chat_key(self):
+        self.reject = False
+        self.lose = "before"
+        self.assertEqual(self.deliver()["status"], "uncertain")
+        self.agents[0]["rows"].append(dict(type="user_message", text=PROMPT, messageId="task"))
+        project = d.guidance._config(self.root)[0]
+        with d.supervision.owner(project, GOAL) as locked:
+            self.assertTrue(locked)
+            self.assertEqual(self.deliver(observe=True)["status"], "accepted")
+        self.assertEqual(self.session_keys, [])
+
     def test_passive_initial_acceptance_leaves_reservation_for_owner(self):
         self.reject = False
         self.lose = "before"
@@ -298,6 +361,105 @@ class Dispatch(unittest.TestCase):
         self.assertEqual(self.deliver()["phase"], "accepted")
         self.assertEqual(self.sends, [PROMPT])
 
+    def test_standalone_ticket_matches_only_its_named_desk_workspace(self):
+        self.reject = False
+        del self.placement["epic"]
+        self.placement["ticket_topic"] = "Write checks"
+        self.place.write_text(json.dumps(self.placement))
+        expected = "TSW • TEST-1 • Write checks"
+        for self.project_name, self.space_name in (
+            ("ESW • TEST-2", expected), ("DESK • TICKETS", "TSW • TEST-1"),
+            ("DESK • TICKETS", expected + " again"), ("DESK • ADAM", expected),
+        ):
+            with self.assertRaises(ValueError):
+                self.deliver()
+            self.assertFalse(self.agents)
+        self.project_name, self.space_name = "DESK • TICKETS", expected
+        self.assertEqual(self.deliver()["status"], "accepted")
+        labels = self.agents[0]["seat"]["labels"]
+        self.assertEqual(labels["task"], "TEST-1")
+        self.assertNotIn("epic", labels)
+        self.assertEqual(self.deliver()["phase"], "accepted")
+        self.assertEqual(self.sends, [PROMPT])
+        self.assertEqual(self.session_keys, ["TEST-1"])
+
+    def test_standalone_ticket_requires_a_nonempty_topic(self):
+        del self.placement["epic"]
+        self.placement["ticket_topic"] = ""
+        self.place.write_text(json.dumps(self.placement))
+        with self.assertRaisesRegex(d.guidance.GuidanceError, "Expected a nonempty text field"):
+            self.deliver()
+        self.assertFalse(self.agents)
+
+    def test_standalone_ticket_keeps_instruction_pin_through_watcher_reentry(self):
+        from kontor_fleet import watcher
+
+        self.reject = False
+        self.project_name = "DESK • TICKETS"
+        self.space_name = "TSW • TEST-1 • Write checks"
+        del self.placement["epic"]
+        self.placement.update(ticket_topic="Write checks", instruction_digest=DIGEST)
+        self.place.write_text(json.dumps(self.placement))
+        project = d.guidance._config(self.root)[0]
+        tooling = self.root / "orchestration/tooling.yml"
+        tooling.write_text(tooling.read_text() + "  watch_bindings: [team/example/make]\n")
+
+        def transport(*args):
+            if args[0] == "send":
+                self.assertTrue(watcher.pending(project))
+                self.assertFalse(self.sends)
+            return self.paseo(*args)
+
+        with (
+            patch.object(d, "_paseo", transport),
+            patch.object(d.continuation, "instruction_inventory", return_value=(DIGEST, frozenset())),
+            patch.object(d.continuation, "session", return_value=(DIGEST, 2)),
+            patch.object(d.continuation, "snapshot", return_value=("checkout", d._sha(""))),
+            patch.object(d, "_supervise", wraps=d._supervise) as supervise,
+        ):
+            receipt = self.deliver(supervise=True, watch_grant=lambda *_: DIGEST)
+            self.assertEqual(receipt["status"], "accepted")
+            supervise.reset_mock()
+            result = d.supervision.sweep(
+                self.root, lambda *_: None, lambda: DIGEST, watch_grant=lambda *_: DIGEST,
+            )
+            self.assertEqual(result, [{"goal_id": GOAL, "status": "accepted"}])
+            supervise.assert_called_once()
+            self.assertEqual(supervise.call_args.args[2], self.placement)
+        self.assertEqual((len(self.agents), self.sends), (1, [PROMPT]))
+
+    def test_standalone_ticket_rejects_duplicate_and_unwatched_instructions(self):
+        self.project_name = "DESK • TICKETS"
+        self.space_name = "TSW • TEST-1 • Write checks"
+        del self.placement["epic"]
+        self.placement["ticket_topic"] = "Write checks"
+        self.place.write_text(json.dumps(self.placement))
+        rows = self.paseo("workspace", "ls")
+        rows.append(dict(rows[0], name="TSW • TEST-1 • Other", workspaceId="second"))
+        with patch.object(d, "_rows", side_effect=[self.paseo("project", "ls"), rows]):
+            with self.assertRaisesRegex(ValueError, "Workspace identity"):
+                d._workspace(self.placement)
+        self.placement["instruction_digest"] = DIGEST
+        self.place.write_text(json.dumps(self.placement))
+        with self.assertRaisesRegex(ValueError, "watched ordinary"):
+            self.deliver(supervise=True)
+        self.assertFalse(self.agents)
+
+    def test_standalone_ticket_cannot_move_from_a_pinned_project(self):
+        self.project_name = "DESK • TICKETS"
+        self.space_name = "TSW • TEST-1 • Write checks"
+        self.placement["ticket_topic"] = "Write checks"
+        self.place.write_text(json.dumps(self.placement))
+        with self.assertRaises(ValueError):
+            self.deliver()  # Both an epic and a desk topic.
+        del self.placement["epic"]
+        self.place.write_text(json.dumps(self.placement))
+        file = self.root / "orchestration/tooling.yml"
+        file.write_text(file.read_text() + "  paseo_project: {id: p, name: Local engineering}\n")
+        with self.assertRaises(ValueError):
+            self.deliver()
+        self.assertFalse(self.agents)
+
     def test_configured_native_project_keeps_workspace_and_task_fences(self):
         self.project_name = "Local engineering"
         file = self.root / "orchestration/tooling.yml"
@@ -305,6 +467,7 @@ class Dispatch(unittest.TestCase):
         file.write_text(original + "  paseo_project: {id: p, name: Local engineering}\n")
         self.assertEqual(self.deliver()["status"], "accepted")
         self.assertEqual(self.sends, [PROMPT])
+        self.assertEqual(self.session_keys, ["TEST-2"])
         file.write_text(original + "  paseo_project: {id: p, name: Moved}\n")
         with self.assertRaises(ValueError):
             self.deliver()
@@ -355,6 +518,241 @@ class Dispatch(unittest.TestCase):
         self.assertEqual(self.deliver()["status"], "uncertain")
         self.assertEqual(self.deliver()["status"], "uncertain")
         self.assertEqual(self.sends, [PROMPT])
+
+    def test_lead_dispatch_receipt_hints_how_to_send_a_correction(self):
+        self.reject = False
+        with self.from_parent():
+            receipt = self.deliver(supervise=True, watch_grant=lambda *_: DIGEST)
+            repeated = self.deliver(supervise=True, watch_grant=lambda *_: DIGEST)
+            observed = self.deliver(observe=True)
+        self.assertEqual(receipt["status"], "accepted")
+        self.assertEqual(receipt["note"], d._LEAD_RESTART_NOTE)
+        for name, result in (("repeat", repeated), ("observe", observed)):
+            with self.subTest(case=name):
+                self.assertEqual(result["status"], "accepted")
+                self.assertEqual(result["note"], d._LEAD_CORRECTION_NOTE)
+                self.assertNotIn("Kontor restarts", result["note"])
+
+    def test_finished_lead_job_receipt_has_only_the_correction_note(self):
+        self.reject = False
+        with self.from_parent():
+            self.assertEqual(
+                self.deliver(supervise=True, watch_grant=lambda *_: DIGEST)["status"],
+                "accepted",
+            )
+            self.agents[-1]["rows"].append(
+                dict(type="assistant_message", text="Done.", messageId="reply")
+            )
+            self.agents[-1]["info"]["Status"] = self.agents[-1]["seat"]["status"] = "idle"
+            with patch.object(
+                d.reply,
+                "proof",
+                lambda *args, **kwargs: dict(
+                    result_sha256=d._sha(args[-1][-1]["text"])
+                ),
+            ):
+                receipt = self.deliver(supervise=True, watch_grant=lambda *_: DIGEST)
+        self.assertEqual(receipt["status"], "reply_observed")
+        self.assertEqual(receipt["note"], d._LEAD_CORRECTION_NOTE)
+        self.assertNotIn("Kontor restarts", receipt["note"])
+
+    def test_capacity_refusal_of_lead_job_has_no_restart_promise(self):
+        with self.from_parent():
+            self.reject = True
+
+            def check(*args):
+                if self.agents:
+                    raise d.DispatchError("authority changed")
+
+            with self.assertRaisesRegex(d.DispatchError, "authority changed"):
+                d.dispatch(
+                    self.root,
+                    self.host,
+                    BINDING,
+                    self.assignment,
+                    self.place,
+                    (),
+                    ("excluded",),
+                    check,
+                    supervise=True,
+                    watch_grant=lambda *_: DIGEST,
+                )
+            receipt = self.deliver(observe=True)
+        self.assertEqual(receipt["status"], "capacity")
+        self.assertEqual(receipt["note"], d._LEAD_CORRECTION_NOTE)
+        self.assertNotIn("Kontor restarts", receipt["note"])
+
+    def test_job_without_a_lead_has_no_note_when_agent_id_is_set(self):
+        self.reject = False
+        with self.from_parent():
+            self.assertEqual(
+                self.deliver(supervise=True, watch_grant=lambda *_: DIGEST)["status"],
+                "accepted",
+            )
+            with patch.object(d, "_supervise", return_value={"status": "accepted"}):
+                receipt = self.deliver(supervise=True, watch_grant=lambda *_: DIGEST)
+        self.assertEqual(receipt, {"status": "accepted"})
+        self.assertNotIn("note", receipt)
+
+    def test_parent_uncertain_after_send_reads_until_accepted_once(self):
+        self.reject = False
+        self.hide_reads = 1
+        clock = SimpleNamespace(value=1000.0)
+        waits = []
+
+        def sleep(seconds):
+            waits.append(seconds)
+            clock.value += seconds
+
+        with self.from_parent():
+            with patch.object(
+                d, "time", SimpleNamespace(monotonic=lambda: clock.value, sleep=sleep)
+            ):
+                receipt = self.deliver(supervise=True, watch_grant=lambda *_: DIGEST)
+        self.assertEqual(receipt["status"], "accepted")
+        self.assertEqual(receipt["phase"], "accepted")
+        self.assertEqual(receipt["note"], d._LEAD_RESTART_NOTE)
+        self.assertEqual(self.sends, [PROMPT])
+        self.assertEqual(waits, [1.0])
+        project = d.guidance._config(self.root)[0]
+        state = d._read_state(project, GOAL)
+        self.assertEqual(state["phase"], "accepted")
+        self.assertEqual(state["attempts"][-1]["accepted_id"], "task")
+
+    def test_parent_uncertain_after_send_adds_note_after_bounded_readback(self):
+        self.reject = False
+        self.hide_reads = 100
+        clock = SimpleNamespace(value=1000.0)
+        waits = []
+
+        def sleep(seconds):
+            waits.append(seconds)
+            clock.value += seconds
+
+        project = d.guidance._config(self.root)[0]
+        with self.from_parent():
+            with patch.object(
+                d, "time", SimpleNamespace(monotonic=lambda: clock.value, sleep=sleep)
+            ):
+                receipt = self.deliver(supervise=True, watch_grant=lambda *_: DIGEST)
+        self.assertEqual(receipt["status"], "uncertain")
+        self.assertEqual(receipt["phase"], "sending")
+        self.assertEqual(receipt["note"], d._SEND_READBACK_NOTE)
+        self.assertIn("handed to Paseo", receipt["note"])
+        self.assertIn("not confirmed yet", receipt["note"])
+        self.assertIn("Kontor keeps checking", receipt["note"])
+        self.assertIn("do not send it again", receipt["note"])
+        self.assertEqual(self.sends, [PROMPT])
+        self.assertEqual(waits, [1.0] * 20)
+        self.assertEqual(clock.value, 1020.0)
+        state = d._read_state(project, GOAL)
+        self.assertEqual(state["phase"], "sending")
+        self.assertNotIn("note", state)
+        self.assertNotIn("reply_proof", state)
+
+    def test_parent_send_without_return_does_not_read_again(self):
+        self.lose = "before"
+        with self.from_parent():
+            with (
+                patch.object(d.time, "sleep", side_effect=AssertionError("slept")) as sleep,
+                patch.object(d.reply, "wait", side_effect=AssertionError("waited")),
+                patch.object(d, "_wait_turn", side_effect=AssertionError("waited")),
+            ):
+                receipt = self.deliver(supervise=True, watch_grant=lambda *_: DIGEST)
+        self.assertEqual(receipt["status"], "uncertain")
+        self.assertEqual(receipt["phase"], "sending")
+        self.assertEqual(receipt["note"], d._LEAD_RESTART_NOTE)
+        self.assertEqual(self.sends, [PROMPT])
+        sleep.assert_not_called()
+
+    def test_caller_without_parent_first_uncertain_returns_without_readback(self):
+        self.reject = False
+        self.hide_reads = 1
+        with (
+            patch.object(d.time, "sleep", side_effect=AssertionError("slept")) as sleep,
+            patch.object(d.reply, "wait", side_effect=AssertionError("waited")),
+            patch.object(d, "_wait_turn", side_effect=AssertionError("waited")),
+        ):
+            receipt = self.deliver()
+        self.assertEqual(receipt["status"], "uncertain")
+        self.assertEqual(receipt["phase"], "sending")
+        self.assertNotIn("note", receipt)
+        self.assertEqual(self.sends, [PROMPT])
+        self.assertEqual(len(self.agents), 1)
+        sleep.assert_not_called()
+
+    def test_formal_review_first_uncertain_returns_without_readback(self):
+        self.reject = False
+        project = d.guidance._config(self.root)[0]
+        request = dict(
+            goal_id=GOAL,
+            config=str(self.root),
+            host=str(self.host.absolute()),
+            assignment=str(self.assignment.absolute()),
+            placement=str(self.place.absolute()),
+            binding=BINDING,
+            unavailable=[],
+            excluded=["excluded"],
+            grant=DIGEST,
+            parent="parent",
+            parent_proof=DIGEST,
+        )
+        sends = []
+
+        def bind(req):
+            return dict(
+                operation="qa-01",
+                generation=1,
+                request_key="rev",
+                owner=dict(native_id="parent", session_id="s0"),
+                reviewer=dict(
+                    native_id=req["native_id"],
+                    placement_id="seat",
+                    session_id="review-session",
+                ),
+                epic=req["epic"],
+                task=req["task"],
+                input_sha256=req["input_sha256"],
+            )
+
+        def send(state, attempt, place, title, ready, prompt, release):
+            release()
+            sends.append(prompt)
+            return {}
+
+        with self.from_parent():
+            with (
+                patch.object(d.reply, "send", side_effect=send),
+                patch.object(d.time, "sleep", side_effect=AssertionError("slept")) as sleep,
+                patch.object(d.reply, "wait", side_effect=AssertionError("waited")),
+                patch.object(d, "_wait_turn", side_effect=AssertionError("waited")),
+                d.supervision.owner(project, GOAL) as acquired,
+            ):
+                self.assertTrue(acquired)
+                receipt = d._dispatch(
+                    self.root,
+                    self.host,
+                    BINDING,
+                    self.assignment,
+                    self.place,
+                    (),
+                    ("excluded",),
+                    lambda *_: None,
+                    lease=(project, GOAL),
+                    supervise=True,
+                    watch=request,
+                    authorize=lambda: None,
+                    eligible=lambda: True,
+                    require_watch=True,
+                    bind_review=bind,
+                )
+        self.assertEqual(receipt["status"], "uncertain")
+        self.assertEqual(receipt["phase"], "sending")
+        self.assertEqual(receipt["note"], d._LEAD_RESTART_NOTE)
+        self.assertEqual(sends, [PROMPT])
+        self.assertEqual(self.sends, [])
+        self.assertEqual(len(self.agents), 1)
+        sleep.assert_not_called()
 
     def test_unknown_refusal_is_not_a_fallback_trigger(self):
         self.refusal = "Please retry: Insufficient Balance"
@@ -683,6 +1081,495 @@ class Dispatch(unittest.TestCase):
         self.assertEqual(len(self.agents), 1)
         self.assertFalse(self.sends)
 
+    def test_granted_supervision_holds_ready_seat_until_native_enrollment(self):
+        from kontor_fleet import watcher
+
+        self.reject = False
+        project = d.guidance._config(self.root)[0]
+        tooling = self.root / "orchestration/tooling.yml"
+        tooling.write_text(tooling.read_text() + "  watch_bindings: [team/example/make]\n")
+
+        def work(grant=DIGEST):
+            return self.deliver(supervise=True, watch_grant=lambda *_: grant)
+
+        with patch.object(d.continuation, "session", side_effect=ValueError("SDK unavailable")):
+            with self.assertRaisesRegex(ValueError, "Cannot enroll"):
+                work()
+        held = d._read_state(project, GOAL)
+        self.assertEqual(held["phase"], "placing")
+        self.assertEqual(held["attempts"][0]["unissued"]["ready_id"], "probe")
+        self.assertNotIn("recovery", held)
+        self.assertEqual(self.deliver(observe=True)["status"], "ready")
+        self.assertFalse(self.sends)
+        self.assertFalse(watcher.pending(project))
+        with (
+            patch.object(d.continuation, "session", return_value=(DIGEST, 2)),
+            patch.object(d.continuation, "snapshot", return_value=("checkout", d._sha(""))),
+        ):
+            for retry in (self.deliver, lambda: work(None), lambda: work(d._sha("replacement"))):
+                with self.assertRaisesRegex(ValueError, "Cannot enroll"):
+                    retry()
+            self.assertFalse(self.sends)
+            self.assertEqual(work()["status"], "accepted")
+            self.assertEqual(work()["status"], "accepted")
+        sent = d._read_state(project, GOAL)
+        self.assertEqual(sent["recovery"]["watch"], held["watch_intent"])
+        self.assertTrue(watcher.pending(project))
+        self.assertEqual((len(self.agents), self.sends), (1, [PROMPT]))
+
+    def test_unsupervised_handoff_never_acquires_an_available_watch(self):
+        self.reject = False
+        tooling = self.root / "orchestration/tooling.yml"
+        tooling.write_text(tooling.read_text() + "  watch_bindings: [team/example/make]\n")
+        with patch.object(d.continuation, "enroll", side_effect=AssertionError):
+            receipt = self.deliver(supervise=False, watch_grant=lambda *_: DIGEST)
+        self.assertEqual(receipt["status"], "accepted")
+        self.assertNotIn("watch_intent", receipt)
+        self.assertEqual((len(self.agents), self.sends), (1, [PROMPT]))
+
+    def test_paseo_agent_new_work_requires_supervised_verified_parent(self):
+        project = d.guidance._config(self.root)[0]
+        tooling = self.root / "orchestration/tooling.yml"
+        base = tooling.read_text()
+        watched = base + "  watch_bindings: [team/example/make]\n"
+        self.addCleanup(tooling.write_text, base)
+        cases = [
+            (
+                "no-supervise",
+                watched,
+                dict(supervise=False, watch_grant=lambda *_: DIGEST),
+                None,
+                "--no-supervise",
+            ),
+            (
+                "binding",
+                base,
+                dict(supervise=True, watch_grant=lambda *_: DIGEST),
+                None,
+                "not enabled for watcher enrollment",
+            ),
+            (
+                "grant",
+                watched,
+                dict(supervise=True, watch_grant=lambda *_: None),
+                None,
+                "Missing watcher grant",
+            ),
+            (
+                "parent",
+                watched,
+                dict(supervise=True, watch_grant=lambda *_: DIGEST),
+                ValueError("parent session not ready"),
+                "parent Paseo agent",
+            ),
+        ]
+        for name, config, kwargs, failure, pattern in cases:
+            with self.subTest(reason=name):
+                tooling.write_text(config)
+                self.agents.clear()
+                self.sends.clear()
+                self.reject = False
+                state_root = self.root / ("refusal-" + name)
+                if failure is None:
+                    parent = patch.object(
+                        d.supervision,
+                        "parent_identity",
+                        side_effect=AssertionError("parent must not be checked"),
+                    )
+                else:
+                    parent = patch.object(
+                        d.supervision, "parent_identity", side_effect=failure
+                    )
+                now = [1000.0]
+                with (
+                    patch.dict(
+                        os.environ,
+                        {
+                            "PASEO_AGENT_ID": "parent",
+                            "XDG_STATE_HOME": str(state_root),
+                        },
+                    ),
+                    parent,
+                ):
+                    if name == "parent":
+                        with (
+                            patch.object(d.time, "monotonic", lambda: now[0]),
+                            patch.object(
+                                d.time,
+                                "sleep",
+                                lambda seconds: now.__setitem__(0, now[0] + seconds),
+                            ),
+                            self.assertRaises(d.DispatchError) as caught,
+                        ):
+                            self.deliver(**kwargs)
+                        self.assertEqual(now[0], 1010.0)
+                    else:
+                        with self.assertRaises(d.DispatchError) as caught:
+                            self.deliver(**kwargs)
+                    self.assertIn(pattern, str(caught.exception))
+                    self.assertIn("nothing was started", str(caught.exception))
+                    self.assertEqual(self.agents, [])
+                    self.assertEqual(self.sends, [])
+                    self.assertFalse(d._has_reservation(project, GOAL))
+
+    def test_paseo_agent_new_work_refuses_unusable_checkout(self):
+        project = d.guidance._config(self.root)[0]
+        tooling = self.root / "orchestration/tooling.yml"
+        base = tooling.read_text()
+        watched = base + "  watch_bindings: [team/example/make]\n"
+        self.addCleanup(tooling.write_text, base)
+        tooling.write_text(watched)
+
+        def git(repo, *args):
+            return subprocess.run(
+                ["git", "-C", str(repo), *args],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+
+        def real_check_output(command, **kwargs):
+            return subprocess.run(
+                command,
+                check=kwargs.get("check", False),
+                capture_output=True,
+                timeout=kwargs.get("timeout"),
+            ).stdout
+
+        cases = (
+            ("detached", "no branch", "detach", None),
+            ("wrong-commit", "wrong commit", "branch", "wrong"),
+            ("descendant-commit", "wrong commit", "branch", "descendant"),
+            ("untracked", "not clean", "branch", "untracked"),
+            ("active", "active Git operation", "branch", "active"),
+        )
+        for name, pattern, branch_mode, change in cases:
+            with self.subTest(case=name):
+                repo = self.root / ("repo-" + name)
+                repo.mkdir()
+                git(repo, "init", "-q")
+                git(repo, "config", "user.email", "test@example.invalid")
+                git(repo, "config", "user.name", "Test")
+                (repo / "file.txt").write_text("base\n")
+                git(repo, "add", "file.txt")
+                git(repo, "commit", "-qm", "base")
+                head = git(repo, "rev-parse", "HEAD")
+                commit = "0" * 40 if change == "wrong" else head
+                if branch_mode == "detach":
+                    git(repo, "checkout", "--detach", "-q")
+                elif change == "descendant":
+                    git(repo, "commit", "--allow-empty", "-qm", "later")
+                elif change == "untracked":
+                    (repo / "untracked.txt").write_text("local\n")
+                elif change == "active":
+                    (repo / ".git/MERGE_HEAD").write_text(head + "\n")
+                self.placement["cwd"] = str(repo)
+                self.placement["commit"] = commit
+                self.place.write_text(json.dumps(self.placement))
+                self.agents.clear()
+                self.sends.clear()
+                self.reject = False
+                with (
+                    patch.dict(
+                        os.environ,
+                        {
+                            "PASEO_AGENT_ID": "parent",
+                            "XDG_STATE_HOME": str(self.root / ("checkout-state-" + name)),
+                        },
+                    ),
+                    patch.object(d.supervision, "parent_identity", return_value=DIGEST),
+                    patch.object(subprocess, "check_output", real_check_output),
+                ):
+                    with self.assertRaises(d.DispatchError) as caught:
+                        self.deliver(supervise=True, watch_grant=lambda *_: DIGEST)
+                    message = str(caught.exception)
+                    self.assertIn(pattern, message)
+                    self.assertIn("nothing was started", message)
+                    self.assertEqual(self.agents, [])
+                    self.assertEqual(self.sends, [])
+                    self.assertFalse(d._has_reservation(project, GOAL))
+
+    def test_checkout_timeout_reports_unjudged_git_check_without_reservation(self):
+        self.reject = False
+        timeouts = []
+
+        def timeout(command, **kwargs):
+            timeouts.append(kwargs["timeout"])
+            if len(timeouts) == 1:
+                return b"a" * 40
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+        with patch.object(subprocess, "check_output", side_effect=timeout):
+            with self.assertRaises(d.DispatchError) as caught:
+                self.deliver()
+        self.assertEqual(
+            str(caught.exception),
+            "The Git check took too long; the checkout was not judged; "
+            "running the same command again is safe.",
+        )
+        self.assertEqual(timeouts, [60, 60])
+        self.assertEqual(self.agents, [])
+        self.assertEqual(self.sends, [])
+        self.assertFalse(
+            d._has_reservation(d.guidance._config(self.root)[0], GOAL)
+        )
+
+    def test_checkout_other_git_failure_keeps_existing_message(self):
+        def failed(command, **kwargs):
+            raise subprocess.CalledProcessError(128, command)
+
+        with patch.object(subprocess, "check_output", side_effect=failed):
+            with self.assertRaises(d.DispatchError) as caught:
+                self.deliver()
+        self.assertEqual(str(caught.exception), "Cannot verify the assigned checkout.")
+        self.assertEqual(self.agents, [])
+        self.assertEqual(self.sends, [])
+        self.assertFalse(
+            d._has_reservation(d.guidance._config(self.root)[0], GOAL)
+        )
+
+    def test_paseo_agent_new_work_timeout_reports_unjudged_check(self):
+        self.reject = False
+        tooling = self.root / "orchestration/tooling.yml"
+        base = tooling.read_text()
+        self.addCleanup(tooling.write_text, base)
+        tooling.write_text(base + "  watch_bindings: [team/example/make]\n")
+        timeouts = []
+
+        def timeout(command, **kwargs):
+            timeouts.append(kwargs["timeout"])
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+        with (
+            patch.dict(os.environ, PASEO_AGENT_ID="parent"),
+            patch.object(d.supervision, "parent_identity", return_value=DIGEST),
+            patch.object(subprocess, "check_output", side_effect=timeout),
+            self.assertRaises(d.DispatchError) as caught,
+        ):
+            self.deliver(supervise=True, watch_grant=lambda *_: DIGEST)
+        self.assertEqual(
+            str(caught.exception),
+            "The Git check took too long; the checkout was not judged; "
+            "running the same command again is safe; nothing was started.",
+        )
+        self.assertEqual(timeouts, [60])
+        self.assertEqual(self.agents, [])
+        self.assertEqual(self.sends, [])
+        self.assertFalse(
+            d._has_reservation(d.guidance._config(self.root)[0], GOAL)
+        )
+
+    def test_paseo_agent_new_work_other_git_failure_keeps_existing_message(self):
+        self.reject = False
+        tooling = self.root / "orchestration/tooling.yml"
+        base = tooling.read_text()
+        self.addCleanup(tooling.write_text, base)
+        tooling.write_text(base + "  watch_bindings: [team/example/make]\n")
+
+        def failed(command, **kwargs):
+            raise OSError("git unavailable")
+
+        with (
+            patch.dict(os.environ, PASEO_AGENT_ID="parent"),
+            patch.object(d.supervision, "parent_identity", return_value=DIGEST),
+            patch.object(subprocess, "check_output", side_effect=failed),
+            self.assertRaises(d.DispatchError) as caught,
+        ):
+            self.deliver(supervise=True, watch_grant=lambda *_: DIGEST)
+        self.assertEqual(
+            str(caught.exception),
+            "The checkout could not be verified; nothing was started.",
+        )
+        self.assertEqual(self.agents, [])
+        self.assertEqual(self.sends, [])
+        self.assertFalse(
+            d._has_reservation(d.guidance._config(self.root)[0], GOAL)
+        )
+
+    def test_paseo_agent_enrollment_failure_message_keeps_same_seat(self):
+        tooling = self.root / "orchestration/tooling.yml"
+        base = tooling.read_text()
+        self.addCleanup(tooling.write_text, base)
+        tooling.write_text(base + "  watch_bindings: [team/example/make]\n")
+        self.reject = False
+        with (
+            patch.dict(os.environ, PASEO_AGENT_ID="parent"),
+            patch.object(d.supervision, "parent_identity", return_value=DIGEST),
+            patch.object(d.continuation, "snapshot", return_value=("anchor", d._sha(""))),
+            patch.object(d.continuation, "enroll", return_value=None),
+            patch.object(d.reply, "wait", lambda *args, **kwargs: None),
+            self.assertRaises(d.DispatchError) as caught,
+        ):
+            self.deliver(supervise=True, watch_grant=lambda *_: DIGEST)
+        message = str(caught.exception)
+        self.assertIn("Cannot enroll", message)
+        self.assertIn("supervision could not be set up for this seat", message)
+        self.assertIn("no work was sent", message)
+        self.assertIn(
+            "running the same command again continues with the same seat", message
+        )
+        self.assertEqual(self.sends, [])
+        self.assertEqual(len(self.agents), 1)
+        state = d._read_state(d.guidance._config(self.root)[0], GOAL)
+        self.assertEqual(state["phase"], "placing")
+        self.assertIn("unissued", state["attempts"][-1])
+
+    def test_paseo_agent_parent_input_enrollment_failure_uses_clear_message(self):
+        case = Dispatch()
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        tooling = case.root / "orchestration/tooling.yml"
+        base = tooling.read_text()
+        tooling.write_text(base + "  watch_bindings: [team/example/make]\n")
+        case.reject = False
+        inspect = d._inspect
+
+        def inspect_parent(place, attempt, labels, title, owner):
+            info, rows = inspect(place, attempt, labels, title, owner)
+            if owner is not None:
+                attempt.setdefault(
+                    "parent_input",
+                    {"owner": owner, "id": "00000000-0000-4000-8000-000000000043"},
+                )
+            return info, rows
+
+        with (
+            patch.dict(os.environ, PASEO_AGENT_ID="parent"),
+            patch.object(d.supervision, "parent_identity", return_value=DIGEST),
+            patch.object(d.continuation, "snapshot", return_value=("anchor", d._sha(""))),
+            patch.object(d.continuation, "enroll", return_value=None),
+            patch.object(d.reply, "wait", lambda *args, **kwargs: None),
+            patch.object(d, "_inspect", side_effect=inspect_parent),
+            self.assertRaises(d.DispatchError) as caught,
+        ):
+            case.deliver(supervise=True, watch_grant=lambda *_: DIGEST)
+        message = str(caught.exception)
+        self.assertIn("supervision could not be set up for this seat", message)
+        self.assertIn("no work was sent", message)
+        self.assertIn(
+            "running the same command again continues with the same seat", message
+        )
+        self.assertNotIn("Parent work requires", message)
+        self.assertEqual(case.sends, [])
+        self.assertEqual(len(case.agents), 1)
+
+    def test_parent_accepted_running_returns_without_waiting(self):
+        self.running_after_send = True
+        with self.from_parent():
+            with (
+                patch.object(d.reply, "wait", side_effect=AssertionError("waited")),
+                patch.object(d, "_wait_turn", side_effect=AssertionError("waited")),
+            ):
+                receipt = self.deliver(supervise=True, watch_grant=lambda *_: DIGEST)
+        self.assertEqual(receipt["status"], "accepted")
+        self.assertEqual(receipt["phase"], "accepted")
+        self.assertIs(receipt["lead_subscribed"], True)
+        self.assertEqual((len(self.agents), self.sends), (1, [PROMPT]))
+
+    def test_parent_accepted_after_readback_returns_without_waiting(self):
+        self.running_after_send = True
+        self.hide_reads = 1
+        clock = SimpleNamespace(value=1000.0)
+        waits = []
+
+        def sleep(seconds):
+            waits.append(seconds)
+            clock.value += seconds
+
+        with self.from_parent():
+            with (
+                patch.object(d.reply, "wait", side_effect=AssertionError("waited")),
+                patch.object(d, "_wait_turn", side_effect=AssertionError("waited")),
+                patch.object(
+                    d, "time", SimpleNamespace(monotonic=lambda: clock.value, sleep=sleep)
+                ),
+            ):
+                receipt = self.deliver(supervise=True, watch_grant=lambda *_: DIGEST)
+        self.assertEqual(receipt["status"], "accepted")
+        self.assertEqual(receipt["phase"], "accepted")
+        self.assertIs(receipt["lead_subscribed"], True)
+        self.assertEqual(waits, [1.0])
+        self.assertEqual((len(self.agents), self.sends), (1, [PROMPT]))
+
+    def test_parent_repeat_command_while_running_does_not_wait_or_resend(self):
+        with self.from_parent():
+            first = self.deliver(supervise=True, watch_grant=lambda *_: DIGEST)
+            self.assertEqual(first["status"], "accepted")
+            self.agents[-1]["info"]["Status"] = "running"
+            self.agents[-1]["seat"]["status"] = "running"
+            with (
+                patch.object(d.reply, "wait", side_effect=AssertionError("waited")),
+                patch.object(d, "_wait_turn", side_effect=AssertionError("waited")),
+            ):
+                receipt = self.deliver(supervise=True, watch_grant=lambda *_: DIGEST)
+        self.assertEqual(receipt["status"], "accepted")
+        self.assertEqual(receipt["phase"], "accepted")
+        self.assertEqual((len(self.agents), self.sends), (1, [PROMPT]))
+
+    def test_parent_formal_review_still_waits(self):
+        with self.from_parent():
+            self.assertEqual(
+                self.deliver(supervise=True, watch_grant=lambda *_: DIGEST)["status"],
+                "accepted",
+            )
+            project = d.guidance._config(self.root)[0]
+            state = d._read_state(project, GOAL)
+            state["review_binding"] = {"test": "formal review"}
+            state["revision"] += 1
+            with d.guidance._history(project) as db:
+                db.execute(
+                    "UPDATE dispatch SET revision=?, body=? WHERE goal=?",
+                    (state["revision"], json.dumps(state, sort_keys=True), GOAL),
+                )
+            self.agents[-1]["info"]["Status"] = "running"
+            self.agents[-1]["seat"]["status"] = "running"
+            with patch.object(d.reply, "wait", return_value=None) as wait:
+                result = self.deliver(supervise=True, watch_grant=lambda *_: DIGEST)
+        self.assertEqual(wait.call_count, 1)
+        self.assertEqual(result["status"], "history_unconfirmed")
+        self.assertEqual(self.sends, [PROMPT])
+
+    def test_caller_without_parent_still_waits_when_running(self):
+        self.reject = False
+        self.running_after_send = True
+        with (
+            patch.object(d.continuation, "snapshot", return_value=("anchor", d._sha(""))),
+            patch.object(d.continuation, "session", return_value=(DIGEST, 2)),
+            patch.object(d.reply, "wait", return_value=None) as reply_wait,
+            patch.object(d, "_wait_turn", return_value=False) as wait,
+        ):
+            receipt = self.deliver(supervise=True)
+        self.assertEqual(receipt["status"], "accepted")
+        self.assertEqual(reply_wait.call_count, 1)
+        self.assertEqual(wait.call_count, 1)
+        self.assertEqual((len(self.agents), self.sends), (1, [PROMPT]))
+
+    def test_watched_caller_without_parent_still_waits_when_running(self):
+        self.reject = False
+        self.running_after_send = True
+        tooling = self.root / "orchestration/tooling.yml"
+        tooling.write_text(tooling.read_text() + "  watch_bindings: [team/example/make]\n")
+        with (
+            patch.object(d.continuation, "snapshot", return_value=("anchor", d._sha(""))),
+            patch.object(d.continuation, "session", return_value=(DIGEST, 2)),
+            patch.object(d.reply, "wait", return_value=None) as reply_wait,
+        ):
+            receipt = self.deliver(supervise=True, watch_grant=lambda *_: DIGEST)
+        self.assertEqual(reply_wait.call_count, 1)
+        self.assertIn("recheck", reply_wait.call_args.kwargs)
+        self.assertEqual(receipt["status"], "history_unconfirmed")
+        self.assertEqual((len(self.agents), self.sends), (1, [PROMPT]))
+
+    def test_supervision_without_a_grant_keeps_foreground_delivery(self):
+        self.reject = False
+        tooling = self.root / "orchestration/tooling.yml"
+        tooling.write_text(tooling.read_text() + "  watch_bindings: [team/example/make]\n")
+        with patch.object(d.continuation, "session", side_effect=ValueError("SDK unavailable")):
+            receipt = self.deliver(supervise=True, watch_grant=lambda *_: None)
+        self.assertEqual(receipt["status"], "accepted")
+        self.assertNotIn("watch_intent", receipt)
+        self.assertEqual((len(self.agents), self.sends), (1, [PROMPT]))
+
     def test_pre_call_stop_withdraws_only_the_unissued_watch(self):
         self.reject = False
         project = d.guidance._config(self.root)[0]
@@ -777,7 +1664,7 @@ class Supervised(unittest.TestCase):
         wait.start()
         self.addCleanup(wait.stop)
         for key, fn in (
-            ("snapshot", lambda *args: ("checkout", self.work)),
+            ("snapshot", lambda *args, **kwargs: ("checkout", self.work)),
             (
                 "session",
                 lambda *args: (
@@ -869,6 +1756,15 @@ class Supervised(unittest.TestCase):
         self.assertNotIn(PROMPT, self.sent[0])
         self.assertEqual(self.sends, [PROMPT])
         self.assertEqual(len(self.agents), 1)
+
+    def test_recovery_acceptance_does_not_set_the_chat_key_again(self):
+        self.start()
+        self.assertEqual(self.session_keys, ["TEST-2"])
+        self.assertEqual(self.deliver(observe=True)["status"], "interrupted")
+        self.drop = "after"
+        result = self.deliver(supervise=True)
+        self.assertEqual(result["status"], "reply_observed")
+        self.assertEqual(self.session_keys, ["TEST-2"])
 
     def test_new_evidence_after_reservation_holds_before_same_session_send(self):
         self.start()
@@ -973,7 +1869,7 @@ class Supervised(unittest.TestCase):
             (-1, "text", "[System Error] Canceled"),
             (-1, "text", "incomplete"),
             (-2, "status", "running"),
-            (-2, "status", "failed"),
+            (-2, "status", "canceled"),
         ]:
             with patch.dict(self.a["rows"][row], {key: value}):
                 self.deliver(supervise=True)
@@ -1174,11 +2070,157 @@ class ContinuationEvidence(unittest.TestCase):
             with self.assertRaises(ValueError):
                 d.continuation.snapshot(dict(place, commit="a" * 40))
 
+    def test_snapshot_accepts_descendant_commit_and_refuses_rewritten_or_other_branch(self):
+        with tempfile.TemporaryDirectory() as folder:
+            repo = Path(folder).resolve()
+
+            def git(*args):
+                return subprocess.check_output(["git", "-C", repo, *args]).decode().strip()
+
+            def commit(message, *extra):
+                return subprocess.check_output(
+                    [
+                        "git", "-C", repo,
+                        "-c", "user.name=Test",
+                        "-c", "user.email=test@example.org",
+                        "commit", "--no-gpg-sign", "-qm", message,
+                        *extra,
+                    ]
+                ).decode().strip()
+
+            git("init", "-q", "-b", "test")
+            (repo / "base.txt").write_text("base\n")
+            git("add", "--", "base.txt")
+            commit("Base")
+            place = dict(cwd=str(repo), commit=git("rev-parse", "HEAD"))
+            anchor, initial = d.continuation.snapshot(place)
+            self.assertEqual(initial, d._sha(""))
+            (repo / "work.py").write_text("one\n")
+            git("add", "--", "work.py")
+            commit("Worker change")
+            worker_head = git("rev-parse", "HEAD")
+            self.assertNotEqual(worker_head, place["commit"])
+            with self.assertRaisesRegex(ValueError, "Checkout or branch changed"):
+                d.continuation.snapshot(place)
+            accepted_anchor, accepted_work = d.continuation.snapshot(
+                place, allow_descendant=True
+            )
+            self.assertEqual(accepted_anchor, anchor)
+            self.assertNotEqual(accepted_work, initial)
+            git("checkout", "-q", "-b", "other")
+            with self.assertRaisesRegex(ValueError, "Checkout identity changed"):
+                d._guard_work(
+                    place,
+                    dict(accepted_id="input"),
+                    {"placement_unchanged": True},
+                    [],
+                    {"checkout": anchor, "attempts": []},
+                    allow_descendant=True,
+                )
+            git("checkout", "-q", "test")
+            tree = git("rev-parse", "HEAD^{tree}")
+            rewritten = subprocess.check_output(
+                [
+                    "git", "-C", repo,
+                    "-c", "user.name=Test",
+                    "-c", "user.email=test@example.org",
+                    "commit-tree", tree, "-m", "Rewritten root",
+                ]
+            ).decode().strip()
+            git("update-ref", "refs/heads/test", rewritten)
+            with self.assertRaisesRegex(ValueError, "Checkout or branch changed"):
+                d.continuation.snapshot(place)
+            with self.assertRaisesRegex(ValueError, "Checkout or branch changed"):
+                d.continuation.snapshot(place, allow_descendant=True)
+
+    def test_enrollment_requires_exact_assigned_commit(self):
+        with tempfile.TemporaryDirectory() as folder:
+            repo = Path(folder).resolve()
+
+            def git(*args):
+                return subprocess.check_output(
+                    [
+                        "git", "-C", str(repo),
+                        "-c", "user.name=Test", "-c", "user.email=test@example.org",
+                        "-c", "commit.gpgsign=false", *args,
+                    ]
+                ).decode().strip()
+
+            git("init", "-q", "-b", "test")
+            (repo / "base.txt").write_text("base\n")
+            git("add", "--", "base.txt")
+            git("commit", "-qm", "Base")
+            place = dict(cwd=str(repo), commit=git("rev-parse", "HEAD"))
+            attempt = dict(
+                agent_id="agent",
+                provider="codex",
+                model="model",
+                mode="auto",
+                effort="high",
+                ready_id="ready",
+                accepted_id="work",
+            )
+            last = dict(type="assistant_message", text="READY")
+            with patch.object(d.continuation, "session", return_value=("session", 2)):
+                self.assertIsNotNone(d.continuation.enroll(place, attempt, last))
+                (repo / "work.py").write_text("work\n")
+                git("add", "--", "work.py")
+                git("commit", "-qm", "Worker change")
+                self.assertIsNone(d.continuation.enroll(place, attempt, last))
+                seen = []
+
+                def snapshot(target, *args, **kwargs):
+                    seen.append(kwargs)
+                    if kwargs.get("allow_descendant"):
+                        return "checkout", hashlib.sha256(b"").hexdigest()
+                    raise ValueError("Checkout or branch changed.")
+
+                with patch.object(d.continuation, "snapshot", snapshot):
+                    self.assertIsNone(d.continuation.enroll(place, attempt, last))
+                self.assertEqual(seen, [{}])
+
+    def test_snapshot_uses_short_default_and_explicit_timeout(self):
+        with tempfile.TemporaryDirectory() as folder:
+            repo = Path(folder).resolve()
+            commit = "a" * 40
+            calls = []
+
+            def check(command, **kwargs):
+                calls.append(kwargs["timeout"])
+                if "--show-toplevel" in command:
+                    return f"{repo}\n{repo / '.git'}\nmain\n".encode()
+                if "HEAD" in command:
+                    return (commit + "\n").encode()
+                if "status" in command:
+                    return b""
+                raise AssertionError(command)
+
+            place = dict(cwd=str(repo), commit=commit)
+            with patch.object(d.continuation.subprocess, "check_output", side_effect=check):
+                _, status = d.continuation.snapshot(place)
+                self.assertEqual(status, d._sha(""))
+                self.assertEqual(calls, [15, 15, 15])
+                calls.clear()
+                d.continuation.snapshot(place, timeout=60)
+                self.assertEqual(calls, [60, 60, 60])
+            with patch.object(
+                d.continuation.subprocess,
+                "check_output",
+                side_effect=subprocess.TimeoutExpired("git", 60),
+            ):
+                with self.assertRaisesRegex(ValueError, "Checkout read timed out"):
+                    d.continuation.snapshot(place, timeout=60)
+
     def test_crash_requires_started_input_and_corroborated_session(self):
         place = dict(workspace_id="w", cwd="/tmp/repo")
         attempt = dict(provider="codex", model="m", mode="auto", effort="xhigh")
         crash = "Codex app-server exited with code 17 and signal null\nprovider crashed"
-        row = dict(type="assistant_message", text="[System Error] " + crash)
+        crashed_at = datetime.now(timezone.utc)
+        row = dict(
+            type="assistant_message",
+            text="[System Error] " + crash,
+            timestamp=crashed_at.isoformat().replace("+00:00", "Z"),
+        )
         self.assertEqual(d.continuation.trigger({}, "error", [row]), "provider_exit")
         evidence = dict(
             **place,
@@ -1190,6 +2232,9 @@ class ContinuationEvidence(unittest.TestCase):
             seq=12,
             error=d._sha(crash),
             last=d._sha(row["text"]),
+            quiet=int(
+                (datetime.now(timezone.utc) - crashed_at).total_seconds() * 1000
+            ),
         )
         with patch.dict(os.environ, PASEO_HOST=""), patch.object(subprocess, "run") as run:
 
@@ -1209,6 +2254,916 @@ class ContinuationEvidence(unittest.TestCase):
             ):
                 with self.assertRaises(ValueError):
                     session(**change)
+
+
+class LimitFollowUps(unittest.TestCase):
+    LIMIT = (
+        "You've hit your org's monthly spend limit · run /usage-credits to raise it, or visit "
+        "https://claude.ai/admin-settings/usage · your 5-hour limit resets 6:30am (Europe/Oslo)"
+    )
+    CONTINUE = (
+        "You were interrupted by a usage limit; that has been sorted out. "
+        "Continue exactly where you left off."
+    )
+
+    def rows(self, *extra):
+        return [
+            dict(type="parent_input", messageId="probe", text="probe"),
+            dict(type="assistant_message", text="READY"),
+            dict(type="parent_input", messageId="work", text="work"),
+            *extra,
+            dict(
+                type="assistant_message",
+                text="[System Error] " + self.LIMIT + "\n\ncode: rate_limit",
+            ),
+            dict(
+                type="plugin",
+                pluginId="zerosub",
+                kind="zerosub-switch",
+                version=1,
+                id="switch-1",
+                data=dict(family="claude"),
+            ),
+        ]
+
+    def state(self):
+        return dict(
+            attempts=[
+                dict(
+                    provider="claude",
+                    accepted_id="work",
+                    ready_id="probe",
+                    parent_input=dict(owner="lead-id", id="work"),
+                )
+            ],
+            recovery=dict(attempts=[], zerosub=True),
+        )
+
+    def test_limit_accepts_lead_and_zero_sub_messages_without_proving_a_result(self):
+        state = self.state()
+        before = json.loads(json.dumps(state))
+        leads = [
+            dict(type="parent_input", messageId=f"lead-{n}", text=f"Lead note {n}")
+            for n in range(4)
+        ]
+        zero = dict(type="user_message", messageId="zerosub", text=self.CONTINUE)
+        rows = self.rows(*leads, zero)
+        info = dict(Status="error")
+        self.assertTrue(d._usage_limit(state, info, rows))
+        self.assertFalse(
+            d._usage_limit(
+                state,
+                dict(Status="error"),
+                [*rows[:-2], dict(type="assistant_message", text="[System Error] Provider unavailable")],
+            )
+        )
+        receipt = dict(status="accepted")
+        accepted = []
+        result = d._correlate(
+            state,
+            rows,
+            receipt,
+            dict(cwd="/work"),
+            "Task",
+            lambda: accepted.append(True),
+            running=False,
+            limit=d._usage_limit(state, info, rows),
+        )
+        self.assertIsNotNone(result)
+        self.assertEqual(receipt["status"], "accepted")
+        self.assertEqual(accepted, [])
+        self.assertEqual(state, before)
+        receipt = dict(status="accepted")
+        self.assertIsNone(
+            d._correlate(
+                state,
+                rows,
+                receipt,
+                dict(cwd="/work"),
+                "Task",
+                lambda: None,
+                running=False,
+                limit=False,
+            )
+        )
+        self.assertEqual(receipt["status"], "later_input")
+
+    def test_limit_refuses_other_senders_and_near_matches(self):
+        info = dict(Status="error")
+        for extra in (
+            [dict(type="user_message", messageId="human", text="Please stop")],
+            [dict(type="user_message", messageId="zerosub", text="You were interrupted by a usage limit.")],
+            [dict(type="user_message", messageId="zerosub", text=self.CONTINUE + " Extra")],
+            [dict(type="parent_input", messageId="lead-1", text="Lead note")],
+            [
+                dict(
+                    type="tool_call",
+                    name="agent_message",
+                    callId="paseo-agent-message:11111111-1111-4111-8111-111111111111",
+                    agentMessage=dict(
+                        event="message",
+                        sender=dict(id="lead-id"),
+                        text="Peer note",
+                    ),
+                )
+            ],
+        ):
+            with self.subTest(extra=extra):
+                state = self.state()
+                if extra[0].get("type") == "parent_input":
+                    state["attempts"][-1].pop("parent_input")
+                rows = self.rows(*extra)
+                receipt = dict(status="accepted")
+                self.assertIsNone(
+                    d._correlate(
+                        state,
+                        rows,
+                        receipt,
+                        dict(cwd="/work"),
+                        "Task",
+                        lambda: None,
+                        running=False,
+                        limit=d._usage_limit(state, info, rows),
+                    )
+                )
+                self.assertEqual(receipt["status"], "later_input")
+
+    def test_parent_delivery_requires_the_registered_owner(self):
+        message_id = "11111111-1111-4111-8111-111111111111"
+        row = dict(
+            type="tool_call",
+            callId="paseo-agent-message:" + message_id,
+            name="agent_message",
+            status="completed",
+            error=None,
+            agentMessage=dict(
+                event="message",
+                sender=dict(id="lead-id"),
+                text="Lead note",
+            ),
+        )
+        self.assertEqual(
+            d._parent_input(row, "lead-id"),
+            dict(type="parent_input", messageId=message_id, text="Lead note"),
+        )
+        for change in (
+            dict(sender=dict(id="other-id")),
+            dict(sender=dict(id="lead-id", serverId="host")),
+            dict(event="delivered"),
+        ):
+            with self.subTest(change=change):
+                other = dict(
+                    row,
+                    agentMessage=dict(row["agentMessage"], **change),
+                )
+                with self.assertRaisesRegex(d.DispatchError, "Unconfirmed parent delivery"):
+                    d._parent_input(other, "lead-id")
+
+    def test_lead_messages_are_repeated_and_reconstructed_in_the_switch(self):
+        state = self.state()
+        state["recovery"]["attempts"] = [
+            dict(
+                accepted_id="resume-input",
+                switch=dict(id="switch-id"),
+            )
+        ]
+        leads = [f"Lead note {n}" for n in range(4)]
+        rows = [
+            dict(type="parent_input", messageId="probe", text="probe"),
+            dict(type="assistant_message", text="READY"),
+            dict(type="parent_input", messageId="work", text="work"),
+            *[
+                dict(type="parent_input", messageId=f"lead-{n}", text=text)
+                for n, text in enumerate(leads)
+            ],
+            dict(type="parent_input", messageId="resume-input", text="Resume prompt"),
+            dict(type="parent_input", messageId="switch-id", text="Switch prompt"),
+        ]
+        attempt = state["attempts"][-1]
+        self.assertEqual(d._lead_messages(rows, state, attempt), leads)
+        message = d.continuation.instruction(
+            {"message_id": "work"}, "nonce", brief="Full brief", leads=leads
+        )
+        for text in ("Full brief", *leads):
+            self.assertIn(text, message)
+        switch = dict(
+            id="next-switch",
+            source=dict(
+                provider="claude",
+                model="source",
+                mode="auto",
+                effort="xhigh",
+                account="one",
+            ),
+            target=dict(
+                provider="codex",
+                model="destination",
+                mode="auto",
+                effort="xhigh",
+                account="two",
+            ),
+            session=d._sha("session"),
+            last=d._sha("last"),
+            error=d._sha("error"),
+            prior_input="work",
+            expiry=4102444800000,
+        )
+        record = dict(
+            switch=switch,
+            nonce="nonce",
+            seq=1,
+            prompt_hash=d._sha(message),
+            brief="Full brief",
+            leads=leads,
+            reason="capacity",
+        )
+        operation = d.continuation.switch_request(
+            attempt, dict(cwd="/work", workspace_id="workspace"), "Task", record, "plan"
+        )
+        self.assertEqual(operation["text"], message)
+        with self.assertRaisesRegex(ValueError, "Changed continuation"):
+            d.continuation.switch_request(
+                attempt,
+                dict(cwd="/work", workspace_id="workspace"),
+                "Task",
+                dict(record, leads=leads[:-1]),
+                "plan",
+            )
+        with self.assertRaisesRegex(ValueError, "Changed continuation"):
+            d.continuation.switch_request(
+                attempt,
+                dict(cwd="/work", workspace_id="workspace"),
+                "Task",
+                dict(record, leads="not a list"),
+                "plan",
+            )
+
+    def test_stopped_local_opencode_server_is_a_transport_interruption(self):
+        fields = dict(goal_id="goal", brief="Task")
+        text = (
+            "[System Error] OpenCode server at http://127.0.0.1:45678 stopped accepting connections\n"
+            "caused by: fetch failed\ncaused by: connect ECONNREFUSED 127.0.0.1:45678\n"
+            "exit code: ECONNREFUSED"
+        )
+
+        def reason(message, provider="opencode", status="error"):
+            row = dict(type="assistant_message", text=message)
+            return d.continuation.trigger(fields, status, [row], provider=provider)
+
+        self.assertEqual(reason(text), "transport")
+        self.assertIsNone(reason(text, provider="codex"))
+        self.assertIsNone(reason(text, status="idle"))
+        for changed in (
+            text.replace("45678", "45679", 1), text.replace("45678", "99999"),
+            text.replace("127.0.0.1", "example.org"), text + " retry",
+            text.removeprefix("[System Error] "), "[System Error] ECONNREFUSED",
+        ):
+            with self.subTest(message=changed):
+                self.assertIsNone(reason(changed))
+
+    def test_opencode_timeout_is_transport_only_for_the_exact_message(self):
+        fields = dict(goal_id="goal", brief="Task")
+        for suffix in ("", "\n\ncode: unknown", "\n\ncode: rate_limit"):
+            row = dict(
+                type="assistant_message",
+                text="[System Error] The operation timed out." + suffix,
+            )
+            with self.subTest(suffix=suffix):
+                self.assertEqual(
+                    d.continuation.trigger(fields, "error", [row], provider="opencode"),
+                    "transport",
+                )
+        row = dict(type="assistant_message", text="[System Error] The operation timed out.")
+        self.assertIsNone(d.continuation.trigger(fields, "error", [row]))
+        self.assertIsNone(d.continuation.trigger(fields, "error", [row], provider="codex"))
+        self.assertIsNone(d.continuation.trigger(fields, "error", [row], provider="claude"))
+        for text in (
+            "[System Error] The operation timed out. Please retry.",
+            "[System Error] operation timed out.",
+            "[System Error] Another unknown failure.",
+        ):
+            with self.subTest(text=text):
+                self.assertIsNone(
+                    d.continuation.trigger(
+                        fields,
+                        "error",
+                        [dict(type="assistant_message", text=text)],
+                        provider="opencode",
+                    )
+                )
+
+    PROBE = "00000000-0000-4000-8000-000000000142"
+    WORK = "00000000-0000-4000-8000-000000000143"
+    LEAD = "00000000-0000-4000-8000-000000000141"
+    CORRECTION = "00000000-0000-4000-8000-000000000144"
+    CORRECTION2 = "00000000-0000-4000-8000-000000000145"
+    LATER = "00000000-0000-4000-8000-000000000146"
+    RESUME_ID = "62b5b1e1-ad2a-4479-98c8-999cb2eef45a"
+    WORK_TEXT = "Finish the task"
+    TIMEOUT_ROW = "[System Error] The operation timed out.\n\ncode: unknown"
+
+    def transport_state(self, *, parent=True):
+        attempt = dict(
+            agent_id="agent",
+            provider="opencode",
+            model="source",
+            mode="build",
+            effort="max",
+            account="one",
+            accepted_id=self.WORK,
+            ready_id=self.PROBE,
+            prompt_hash=d._sha(self.WORK_TEXT),
+        )
+        if parent:
+            attempt["parent_input"] = dict(owner=self.LEAD, id=self.WORK)
+        return dict(attempts=[attempt], recovery=dict(attempts=[]), phase="accepted")
+
+    def transport_rows(self, *extra, failed=False):
+        rows = [
+            dict(type="parent_input", messageId=self.PROBE, text="probe"),
+            dict(type="assistant_message", text="READY"),
+            dict(type="parent_input", messageId=self.WORK, text=self.WORK_TEXT),
+            *extra,
+        ]
+        if failed:
+            rows.append(
+                dict(
+                    type="tool_call",
+                    name="Edit",
+                    callId="edit",
+                    status="failed",
+                    error={"message": "String not found"},
+                )
+            )
+        rows.append(dict(type="assistant_message", text=self.TIMEOUT_ROW))
+        return rows
+
+    def observe_transport(self, state, rows, status="error"):
+        return d._observe(
+            state,
+            dict(Status=status, placement_unchanged=True),
+            rows,
+            "probe",
+            dict(cwd="/work", workspace_id="workspace"),
+            "Task",
+            lambda: None,
+        )
+
+    def peer_row(self, sender, text, identity):
+        return dict(
+            type="tool_call",
+            name="agent_message",
+            callId="paseo-agent-message:" + identity,
+            status="completed",
+            error=None,
+            agentMessage=dict(event="message", sender=dict(id=sender), text=text),
+        )
+
+    def write_bridge(self, entries_spec, *, status, last_error=None):
+        entries = [
+            dict(
+                seqStart=n,
+                seqEnd=n,
+                provider="opencode",
+                timestamp=f"2024-12-24T05:00:{n:02d}.000Z",
+                turnId=turn,
+                item=item,
+            )
+            for n, (turn, item) in enumerate(entries_spec, 1)
+        ]
+        agent = dict(
+            id="agent",
+            title="Task",
+            provider="opencode",
+            model="source",
+            currentModeId="build",
+            effectiveThinkingOptionId="max",
+            status=status,
+            lastError=last_error,
+            workspaceId="workspace",
+            cwd="/work",
+            pendingPermissions=[],
+            waitingOn=0,
+            runtimeInfo=dict(sessionId="session", provider="opencode", model="source"),
+            persistence=dict(sessionId="session", provider="opencode"),
+            labels={"paseo.parent-agent-id": self.LEAD},
+            parentAgentId=self.LEAD,
+        )
+        page = dict(
+            agentId="agent",
+            epoch="generation",
+            activeSegmentStartSeq=0,
+            entries=entries,
+            agent=agent,
+            error=None,
+            reset=False,
+            staleCursor=False,
+            gap=False,
+            hasOlder=False,
+            hasNewer=False,
+            window=dict(minSeq=1, maxSeq=len(entries), nextSeq=len(entries) + 1),
+        )
+        (self.cli / "page.json").write_text(
+            json.dumps(dict(agent=agent, agents={"agent": agent}, page=page, queue=[]))
+        )
+
+    def bridge_prefix(self):
+        return [
+            ("probe-turn", self.peer_row(self.LEAD, "probe", self.PROBE)),
+            ("probe-turn", dict(type="assistant_message", text="READY")),
+            ("work-turn", self.peer_row(self.LEAD, self.WORK_TEXT, self.WORK)),
+            (
+                "correction-turn",
+                self.peer_row(self.LEAD, "Please correct the work", self.CORRECTION),
+            ),
+            (
+                "correction-turn",
+                dict(
+                    type="tool_call",
+                    name="Edit",
+                    callId="edit",
+                    status="failed",
+                    error={"message": "String not found"},
+                ),
+            ),
+            (None, dict(type="assistant_message", text=self.TIMEOUT_ROW)),
+        ]
+
+    def bridge_cli_rows(self, entries_spec):
+        rows = []
+        for _, item in entries_spec:
+            if item.get("type") == "tool_call" and d.reply.peer(item):
+                rows.append(
+                    dict(
+                        type="parent_input",
+                        messageId=item["callId"].split(":", 1)[1],
+                        text=item["agentMessage"]["text"],
+                    )
+                )
+            else:
+                rows.append(dict(item))
+        return rows
+
+    def resume_record(self, prefix, text):
+        session = d.guidance._hash(["host", "agent", "session", "generation", 0])
+        record = dict(
+            nonce="resume-" + "a" * 32,
+            reason="transport",
+            prompt_hash=d._sha(text),
+            seq=6,
+            offset=len(prefix),
+            before=d.guidance._hash(prefix),
+            lead_follow=True,
+            resume=dict(
+                id=self.RESUME_ID,
+                prior_input=self.CORRECTION,
+                last=d._sha(self.TIMEOUT_ROW),
+                error=d._sha("The operation timed out."),
+                session=session,
+                expiry=4102444800000,
+            ),
+        )
+        state = self.transport_state()
+        state["phase"] = "resuming"
+        state["recovery"] = dict(session=session, attempts=[record])
+        return state, record
+
+    def resume_text(self):
+        return d.continuation.instruction(
+            {"message_id": self.WORK}, "resume-" + "a" * 32, lead_follow=True
+        )
+
+    def test_transport_follows_registered_lead_messages_before_resume(self):
+        state = self.transport_state()
+        rows = self.transport_rows(
+            dict(type="parent_input", messageId=self.CORRECTION, text="Please correct the work"),
+            failed=True,
+        )
+        receipt = self.observe_transport(state, rows)
+        self.assertEqual(receipt["status"], "interrupted")
+        self.assertEqual(state["attempts"][-1]["accepted_id"], self.WORK)
+
+    def test_transport_resume_accepts_later_lead_message_and_error(self):
+        from test_fleet_native_handoff import fake_cli
+
+        self.cli = fake_cli(self)
+        raw = self.bridge_prefix()
+        text = self.resume_text()
+        prefix = self.bridge_cli_rows(raw)
+        state, _ = self.resume_record(prefix, text)
+        resume_item = dict(type="user_message", messageId=self.RESUME_ID, text=text)
+        second = self.peer_row(self.LEAD, "One more change", self.CORRECTION2)
+        error2 = dict(type="assistant_message", text=self.TIMEOUT_ROW)
+        rows = [
+            *prefix,
+            resume_item,
+            dict(type="parent_input", messageId=self.CORRECTION2, text="One more change"),
+            error2,
+        ]
+        self.write_bridge(
+            [
+                *raw,
+                ("resumed-turn", resume_item),
+                ("second-turn", second),
+                (None, error2),
+            ],
+            status="error",
+            last_error="The operation timed out.",
+        )
+        accepted = []
+        receipt = d._observe(
+            state,
+            dict(Status="error", placement_unchanged=True),
+            rows,
+            "probe",
+            dict(cwd="/work", workspace_id="workspace"),
+            "Task",
+            lambda: accepted.append(True),
+        )
+        self.assertEqual(receipt["status"], "interrupted")
+        self.assertEqual(receipt["recovery"]["attempts"][-1]["accepted_id"], self.RESUME_ID)
+        self.assertEqual(accepted, [True])
+
+    def test_lead_message_right_after_resume_reconciles_the_reservation(self):
+        from test_fleet_native_handoff import fake_cli
+
+        self.cli = fake_cli(self)
+        raw = self.bridge_prefix()
+        text = self.resume_text()
+        prefix = self.bridge_cli_rows(raw)
+        state, _ = self.resume_record(prefix, text)
+        resume_item = dict(type="user_message", messageId=self.RESUME_ID, text=text)
+        later = self.peer_row(self.LEAD, "Also update the docs", self.LATER)
+        answer = dict(type="assistant_message", text="Done.")
+        rows = [
+            *prefix,
+            resume_item,
+            dict(type="parent_input", messageId=self.LATER, text="Also update the docs"),
+            answer,
+        ]
+        self.write_bridge(
+            [
+                *raw,
+                ("resumed-turn", resume_item),
+                ("later-turn", later),
+                ("later-turn", answer),
+            ],
+            status="idle",
+        )
+        accepted = []
+        receipt = d._observe(
+            state,
+            dict(Status="idle", placement_unchanged=True),
+            rows,
+            "probe",
+            dict(cwd="/work", workspace_id="workspace"),
+            "Task",
+            lambda: accepted.append(True),
+        )
+        self.assertEqual(receipt["status"], "reply_candidate")
+        self.assertEqual(receipt["recovery"]["attempts"][-1]["accepted_id"], self.RESUME_ID)
+        self.assertEqual(accepted, [True])
+
+    def test_transport_refuses_other_senders_without_registered_lead(self):
+        for name in ("person", "other agent", "no registered lead"):
+            state = self.transport_state(parent=name != "no registered lead")
+            if name == "person":
+                rows = self.transport_rows(
+                    dict(type="user_message", messageId="human", text="Please stop")
+                )
+            elif name == "other agent":
+                rows = self.transport_rows(
+                    self.peer_row(
+                        "00000000-0000-4000-8000-000000000199",
+                        "Peer note",
+                        self.CORRECTION,
+                    )
+                )
+            else:
+                rows = self.transport_rows(
+                    dict(type="parent_input", messageId=self.CORRECTION, text="Lead note")
+                )
+            with self.subTest(name=name):
+                receipt = self.observe_transport(state, rows)
+                self.assertEqual(receipt["status"], "later_input")
+                self.assertEqual(state["attempts"][-1]["accepted_id"], self.WORK)
+
+    def test_transport_failed_tool_and_refusals(self):
+        fields = dict(goal_id="goal", brief="Task")
+        error = dict(type="assistant_message", text=self.TIMEOUT_ROW)
+        failed = dict(
+            type="tool_call",
+            name="Edit",
+            callId="edit",
+            status="failed",
+            error={"message": "String not found"},
+        )
+        self.assertEqual(
+            d.continuation.trigger(fields, "error", [failed, error], provider="opencode"),
+            "transport",
+        )
+        for blocked in (
+            dict(failed, error={"message": "Permission denied"}),
+            dict(
+                failed,
+                error={"type": "tool_result", "content": "The user rejected permission"},
+            ),
+            dict(failed, error={"message": "The operation was cancelled"}),
+            dict(failed, status="running"),
+            dict(failed, status="canceled"),
+            dict(failed, status="pending"),
+        ):
+            with self.subTest(blocked=blocked):
+                self.assertIsNone(
+                    d.continuation.trigger(
+                        fields, "error", [blocked, error], provider="opencode"
+                    )
+                )
+        for text in (
+            "[System Error] Insufficient Balance",
+            "[System Error] Provider unavailable",
+            "[System Error] Model retired",
+        ):
+            with self.subTest(text=text):
+                self.assertIsNone(
+                    d.continuation.trigger(
+                        fields,
+                        "error",
+                        [failed, dict(error, text=text)],
+                        provider="opencode",
+                    )
+                )
+        self.assertIsNone(
+            d.continuation.trigger(
+                fields,
+                "error",
+                [
+                    failed,
+                    dict(
+                        error,
+                        text="[System Error] Codex app-server exited with code 1 and signal null",
+                    ),
+                ],
+                provider="codex",
+            )
+        )
+        checkpoint = "KONTOR_CHECKPOINT goal"
+        self.assertIsNone(
+            d.continuation.trigger(
+                dict(goal_id="goal", brief=checkpoint),
+                "idle",
+                [failed, dict(type="assistant_message", text=checkpoint)],
+            )
+        )
+        handoff = "KONTOR_HANDOFF goal"
+        self.assertIsNone(
+            d.continuation.trigger(
+                dict(goal_id="goal", brief=handoff),
+                "idle",
+                [failed, dict(type="assistant_message", text=handoff)],
+            )
+        )
+
+    def test_transport_failed_tool_ignores_input_command_path_and_diffs(self):
+        fields = dict(goal_id="goal", brief="Task")
+        error = dict(type="assistant_message", text=self.TIMEOUT_ROW)
+        for failed in (
+            dict(
+                type="tool_call",
+                name="Edit",
+                callId="edit",
+                status="failed",
+                error={"message": "String not found"},
+                detail={
+                    "type": "edit",
+                    "path": "src/cancel-permission.ts",
+                    "oldString": "token.cancel(); // abort on timeout and interrupt",
+                    "newString": "if (!permission.denied) refused.request()",
+                },
+            ),
+            dict(
+                type="tool_call",
+                name="shell",
+                callId="shell",
+                status="failed",
+                error={"message": "Command exited with code 1"},
+                detail={
+                    "type": "shell",
+                    "command": "grep -rn cancel src/ --exclude=permission.ts",
+                    "cwd": "/work",
+                    "exitCode": 1,
+                    "output": "grep: refused: No such file or directory",
+                },
+            ),
+        ):
+            with self.subTest(failed=failed):
+                self.assertEqual(
+                    d.continuation.trigger(fields, "error", [failed, error], provider="opencode"),
+                    "transport",
+                )
+
+    def test_transport_refusal_texts_and_unreadable_errors_stop_resume(self):
+        fields = dict(goal_id="goal", brief="Task")
+        error = dict(type="assistant_message", text=self.TIMEOUT_ROW)
+        failed = dict(
+            type="tool_call",
+            name="Edit",
+            callId="edit",
+            status="failed",
+            error={"message": "String not found"},
+        )
+        for blocked in (
+            dict(
+                failed,
+                error={
+                    "type": "tool_result",
+                    "tool_use_id": "edit",
+                    "is_error": True,
+                    "content": "The user doesn't want to proceed with this tool use.",
+                },
+            ),
+            dict(
+                failed,
+                error={
+                    "message": "The user answered with a message instead of approving. "
+                    "Their message follows."
+                },
+            ),
+            dict(failed, error={"message": "Tool call failed"}),
+            dict(failed, error={"message": "Removed by rewind"}),
+            dict(failed, error={"message": "Blocked by policy: the user dismissed the approval request"}),
+            dict(failed, error={"message": "Tool use was not allowed by the user"}),
+            dict(failed, error={"message": "Invocation denied", "code": "DENIED"}),
+            dict(
+                failed,
+                error="The user rejected permission to use this specific tool call.",
+            ),
+            dict(failed, error="Tool execution aborted"),
+            dict(failed, error="Permission denied"),
+            dict(failed, error={"message": "This request was refused automatically: no person is available to approve tools or answer questions."}),
+            dict(failed, error=None),
+            dict(failed, error={}),
+            dict(failed, error={"message": 5}),
+            dict(
+                failed,
+                error={"message": "Custom refusal"},
+                metadata={"denied": True},
+            ),
+        ):
+            with self.subTest(blocked=blocked):
+                self.assertIsNone(
+                    d.continuation.trigger(
+                        fields, "error", [blocked, error], provider="opencode"
+                    )
+                )
+        claude_error = dict(type="assistant_message", text="[System Error] Connection reset by peer")
+        for blocked in (
+            dict(failed, error={"message": "Custom policy denial"}),
+            dict(failed, error={"message": "Denied by user"}),
+            dict(
+                failed,
+                error={
+                    "type": "tool_result",
+                    "tool_use_id": "edit",
+                    "is_error": True,
+                    "content": "The user doesn't want to proceed with this tool use.",
+                },
+            ),
+        ):
+            with self.subTest(claude=blocked):
+                self.assertIsNone(
+                    d.continuation.trigger(
+                        fields, "error", [blocked, claude_error], provider="claude"
+                    )
+                )
+        normal_claude = dict(
+            failed,
+            error={
+                "type": "tool_result",
+                "tool_use_id": "edit",
+                "is_error": True,
+                "content": "String not found",
+            },
+        )
+        self.assertEqual(
+            d.continuation.trigger(
+                fields, "error", [normal_claude, claude_error], provider="claude"
+            ),
+            "transport",
+        )
+
+    def test_transport_refuses_zerosub_continue_without_usage_limit(self):
+        for parent in (True, False):
+            state = self.transport_state(parent=parent)
+            rows = self.transport_rows(
+                dict(type="user_message", messageId="zerosub", text=self.CONTINUE)
+            )
+            with self.subTest(parent=parent):
+                receipt = self.observe_transport(state, rows)
+                self.assertEqual(receipt["status"], "later_input")
+                self.assertEqual(state["attempts"][-1]["accepted_id"], self.WORK)
+
+    def test_resume_refuses_later_parent_input_without_registered_lead(self):
+        from test_fleet_native_handoff import fake_cli
+
+        self.cli = fake_cli(self)
+        text = self.resume_text()
+        prefix = [
+            dict(type="parent_input", messageId=self.PROBE, text="probe"),
+            dict(type="assistant_message", text="READY"),
+            dict(type="parent_input", messageId=self.WORK, text=self.WORK_TEXT),
+        ]
+        error_text = "[System Error] The operation timed out."
+        session = d.guidance._hash(["host", "agent", "session", "generation", 0])
+        record = dict(
+            nonce="resume-" + "a" * 32,
+            reason="transport",
+            prompt_hash=d._sha(text),
+            seq=2,
+            offset=len(prefix),
+            before=d.guidance._hash(prefix),
+            lead_follow=True,
+            resume=dict(
+                id=self.RESUME_ID,
+                prior_input=self.WORK,
+                last=d._sha(error_text),
+                error=d._sha("The operation timed out."),
+                session=session,
+                expiry=4102444800000,
+            ),
+        )
+        state = self.transport_state(parent=False)
+        state["phase"] = "resuming"
+        state["recovery"] = dict(session=session, attempts=[record])
+        self.write_bridge(
+            [
+                (
+                    "work-turn",
+                    dict(type="user_message", messageId=self.WORK, text=self.WORK_TEXT),
+                ),
+                (None, dict(type="assistant_message", text=error_text)),
+                (
+                    "resumed-turn",
+                    dict(type="user_message", messageId=self.RESUME_ID, text=text),
+                ),
+                ("resumed-turn", dict(type="assistant_message", text="Done.")),
+            ],
+            status="idle",
+        )
+        rows = [
+            *prefix,
+            dict(type="user_message", messageId=self.RESUME_ID, text=text),
+            dict(type="parent_input", messageId=self.LATER, text="Unregistered lead note"),
+        ]
+        accepted = []
+        receipt = d._observe(
+            state,
+            dict(Status="idle", placement_unchanged=True),
+            rows,
+            "probe",
+            dict(cwd="/work", workspace_id="workspace"),
+            "Task",
+            lambda: accepted.append(True),
+        )
+        self.assertEqual(receipt["status"], "later_input")
+        self.assertEqual(accepted, [])
+        self.assertNotIn("accepted_id", record)
+
+    def test_transport_error_classifies_only_known_connection_failures(self):
+        for error in (
+            "Connection reset by peer",
+            "ECONNRESET",
+            "ETIMEDOUT",
+            "Request timed out",
+            "Service unavailable",
+            "Bad Gateway",
+            "Gateway Timeout",
+            "stream disconnected before completion: connection reset by peer",
+            "Connection reset by peer (request_id: abc)",
+        ):
+            with self.subTest(error=error):
+                self.assertTrue(d.continuation.transport_error(error))
+        self.assertTrue(d.continuation.transport_error("The operation timed out.", "opencode"))
+        self.assertFalse(d.continuation.transport_error("The operation timed out.", "codex"))
+        for error in (
+            "Insufficient Balance",
+            "Provider unavailable",
+            "Model retired",
+            "Codex app-server exited with code 1 and signal null",
+            "Unknown backend failure.",
+        ):
+            with self.subTest(error=error):
+                self.assertFalse(d.continuation.transport_error(error, "opencode"))
+
+    def test_resume_instruction_flags_the_lead_follow_sentence(self):
+        plain = d.continuation.instruction({"message_id": self.WORK}, "nonce")
+        flagged = d.continuation.instruction(
+            {"message_id": self.WORK}, "nonce", lead_follow=True
+        )
+        self.assertEqual(len(flagged.splitlines()), len(plain.splitlines()) + 1)
+        self.assertNotIn("lead's latest message", plain)
+        self.assertIn("lead's latest message counts", flagged)
+        self.assertIn("nothing is done twice", flagged)
 
 
 class NativeRecovery(unittest.TestCase):
@@ -1234,8 +3189,8 @@ class NativeRecovery(unittest.TestCase):
         route = Dispatch.resolve(self, *args, **kwargs)
         route.update(
             policy_hash=d._sha((self.root / "orchestration/fleet.yml").read_text()),
-            host_hash=d._sha(self.host.read_text()),
-            receipt={"body": {"selected_validity": {"valid_until": self.placement["expires_at"]}}},
+            host_hash=d._sha(args[1].read_text()),
+            receipt={"body": {"selected": {"vendor": "allowed"}, "selected_validity": {"valid_until": self.placement["expires_at"]}}},
         )
         if kwargs["unavailable_accounts"]:
             self.assertIn("one", kwargs["unavailable_accounts"])
@@ -1347,6 +3302,52 @@ class NativeRecovery(unittest.TestCase):
 
     def scan(self, authority=lambda: None):
         return d.supervision.sweep(self.root, lambda *_: None, authority)
+
+    def test_exclusion_changed_on_last_lookup_blocks_the_switch(self):
+        self.start()
+        lookups = []
+        def select(*args, **kwargs):
+            route = self.resolve(*args, **kwargs)
+            lookups.append(kwargs["excluded_vendors"])
+            if len(lookups) > 1:
+                route["receipt"]["body"]["selected"]["vendor"] = "excluded"
+            return route
+        with patch.object(d.direct, "resolve_direct", side_effect=select):
+            with self.assertRaises(ValueError):
+                self.deliver(supervise=True)
+        self.assertNotIn("switch", self.calls)
+        self.assertEqual(self.sends, [PROMPT])
+        self.assertGreaterEqual(len(lookups), 2)
+
+    def test_unusable_same_provider_does_not_hide_the_next_eligible_provider(self):
+        self.start()
+        self.a["rows"][-1]["text"] = "[System Error] Model retired"
+        def select(*args, **kwargs):
+            route = self.resolve(*args, **kwargs)
+            if "same-provider" not in kwargs["unavailable_accounts"]:
+                route.update(provider=self.source, account="same-provider")
+            return route
+        with patch.object(d.direct, "resolve_direct", side_effect=select):
+            self.assertEqual(self.scan()[0]["status"], "reply_observed")
+        self.assertEqual(self.calls, ["plan", "switch", "proof"])
+        self.assertEqual(self.sends, [PROMPT])
+
+    def test_watcher_scan_keeps_short_checkout_read_limit(self):
+        self.start()
+        limits = []
+
+        def snapshot(place, *args, **kwargs):
+            limits.append(kwargs.get("timeout", 15))
+            return ("checkout", self.work)
+
+        with (
+            patch.object(d, "_checkout", side_effect=AssertionError("sweep reached checkout")),
+            patch.object(d.continuation, "snapshot", side_effect=snapshot),
+        ):
+            result = self.scan()
+        self.assertEqual(result[0]["status"], "reply_observed")
+        self.assertTrue(limits)
+        self.assertEqual(set(limits), {15})
 
     def test_fleet_recovery_reaches_opencode_once_after_provider_outage(self):
         self.destination = "opencode"
@@ -1519,6 +3520,76 @@ class NativeRecovery(unittest.TestCase):
         self.assertEqual(self.scan()[0]["status"], "reply_observed")
         self.assertEqual(self.calls.count("switch"), 1)
         self.assertEqual(self.sends, [PROMPT])
+
+    def test_foreground_rechecks_an_optional_watch_before_switch(self):
+        self.start()
+        native = d.continuation.native_switch
+
+        def revoke(*args, reserve=None):
+            if reserve is None:
+                return native(*args)
+            confirm = reserve()
+            self.grant = None
+            with self.assertRaisesRegex(ValueError, "Watch authorization changed"):
+                confirm()
+            return {"withheld": True}
+
+        with patch.object(d.continuation, "native_switch", revoke):
+            self.assertEqual(self.deliver(supervise=True)["status"], "held")
+        self.assertNotIn("switch", self.calls)
+        self.assertEqual(d._read_state(self.project, GOAL)["recovery"]["attempts"], [])
+        self.grant = DIGEST
+        self.assertEqual(self.deliver(supervise=True)["status"], "reply_observed")
+        self.assertEqual(self.calls.count("switch"), 1)
+        self.assertEqual(self.sends, [PROMPT])
+
+    def test_foreground_resume_refuses_a_retired_optional_watch(self):
+        self.start()
+        self.a["rows"][-1]["text"] = "[System Error] Codex app-server exited with code 1 and signal null"
+        save = d._save
+
+        def retire(*args, **kwargs):
+            save(*args, **kwargs)
+            if args[3] == "resuming":
+                d.supervision.retire(self.project, GOAL)
+
+        with patch.object(d, "_save", retire), self.assertRaisesRegex(ValueError, "Watch registration changed"):
+            self.deliver(supervise=True)
+        self.assertEqual(self.sent, [])
+        self.assertEqual(self.sends, [PROMPT])
+        self.assertEqual(d._read_state(self.project, GOAL)["recovery"]["attempts"], [])
+
+    def test_last_checkout_read_cannot_overrun_switch_budget(self):
+        self.start()
+        snapshot = d.continuation.snapshot
+        clock = d.time.monotonic
+        reads = 0
+
+        def delayed(*args, **kwargs):
+            nonlocal reads
+            value = snapshot(*args, **kwargs)
+            if d._read_state(self.project, GOAL)["phase"] == "resuming":
+                reads += 1
+            return value
+
+        def now():
+            return clock() + (d._SLOW_READS_LIMIT + 1 if reads >= 2 else 0)
+
+        with patch.object(d.continuation, "snapshot", delayed), patch.object(d.time, "monotonic", now):
+            self.assertEqual(self.scan()[0]["status"], "held")
+        self.assertEqual(reads, 2)
+        self.assertNotIn("switch", self.calls)
+        self.assertEqual(d._read_state(self.project, GOAL)["recovery"]["attempts"], [])
+        self.assertEqual(self.scan()[0]["status"], "reply_observed")
+        self.assertEqual(self.calls.count("switch"), 1)
+
+    def test_foreground_without_a_watch_still_recovers_once(self):
+        self.grant = None
+        self.start()
+        self.assertNotIn("watch_intent", d._read_state(self.project, GOAL))
+        self.assertEqual(self.deliver(supervise=True)["status"], "reply_observed")
+        self.assertEqual(self.deliver(supervise=True)["status"], "reply_observed")
+        self.assertEqual(self.calls.count("switch"), 1)
 
     def test_proven_unsent_continuation_waits_to_withdraw_after_busy_confirmation(self):
         self.start()
@@ -1809,14 +3880,23 @@ with supervision.owner(sys.argv[2],sys.argv[3]) as held:
         self.assertNotIn("PASEO_AGENT_ID", os.environ)
         self.assertEqual(self.calls.count("switch"), 1)
 
-    def test_unproven_parent_keeps_foreground_but_no_delegation(self):
+    def test_unproven_parent_refuses_new_agent_dispatch(self):
+        now = [1000.0]
         with (
             patch.dict(os.environ, PASEO_AGENT_ID="parent"),
             patch.object(d.supervision, "parent_identity", side_effect=ValueError("unavailable")),
+            patch.object(d.time, "monotonic", lambda: now[0]),
+            patch.object(
+                d.time,
+                "sleep",
+                lambda seconds: now.__setitem__(0, now[0] + seconds),
+            ),
+            self.assertRaisesRegex(d.DispatchError, "nothing was started"),
         ):
             self.start()
-        self.assertEqual(self.scan(), [])
-        self.assertNotIn("watch", d._read_state(self.project, GOAL)["recovery"])
+        self.assertEqual(now[0], 1010.0)
+        self.assertEqual(self.agents, [])
+        self.assertEqual(self.sends, [])
 
     def test_delayed_destination_proof_is_observed_by_live_owner(self):
         self.start()
@@ -2243,3 +4323,221 @@ with supervision.owner(sys.argv[2],sys.argv[3]) as held:
             (step,) = result["recovery"]["attempts"]
             self.assertEqual(step["reason"], "handoff")
             self.assertIsNone(step["switch"]["error"])
+
+
+class InstructionCheckoutTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.base = Path(self.temp.name).resolve()
+        self.root = self.base / "checkout"
+        self.root.mkdir()
+        self.canonical = self.base / "canonical"
+        self.canonical.mkdir()
+        (self.canonical / "AGENTS.md").write_text("Canonical instructions.\n")
+        (self.canonical / "skill").mkdir()
+        (self.canonical / "skill" / "SKILL.md").write_text("Skill.\n")
+        self.git("init", "-q", "--template=")
+        (self.root / "tracked.txt").write_text("original\n")
+        (self.root / ".gitignore").write_text("AGENTS.local.md\n.cursor/rules/ignored*\n")
+        self.git("add", "tracked.txt", ".gitignore")
+        self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                 "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
+        self.link("AGENTS.md", self.canonical / "AGENTS.md")
+        self.link("AGENTS.local.md", self.canonical / "AGENTS.md")
+        self.link(".agents/skills/example", self.canonical / "skill")
+        (self.root / ".cursor/rules").mkdir(parents=True)
+        (self.root / ".cursor/rules/example.mdc").write_text("Rule.\n")
+        (self.root / ".bridge/workspace").mkdir(parents=True)
+        (self.root / ".bridge/workspace/adapter-manifest.json").write_text("{}\n")
+        digest, self.paths = d.continuation.instruction_inventory(self.root)
+        self.place = {"cwd": str(self.root), "commit": self.git("rev-parse", "HEAD").decode().strip(),
+                      "instruction_digest": digest}
+
+    def git(self, *args):
+        return subprocess.check_output(
+            ["git", "--no-optional-locks", "-C", str(self.root), *args],
+            stderr=subprocess.DEVNULL,
+        )
+
+    def link(self, relative, destination):
+        path = self.root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.symlink_to(os.path.relpath(destination, path.parent))
+
+    def checkout(self, place=None):
+        with patch.object(d, "_workspace"):
+            d._checkout(place or self.place)
+
+    def test_instruction_link_destinations_match_the_adapter_layout(self):
+        (self.root / "AGENTS.md").unlink()
+        for relative, expected, other in (
+            ("AGENTS.md", "AGENTS.md", "skill"),
+            (".bridge/workspace/.github", "skill", "AGENTS.md"),
+            (".bridge/workspace/_docs", "skill", "AGENTS.md"),
+            ("CLAUDE.md", "AGENTS.md", "skill"),
+            (".claude/skills/help", "skill", "AGENTS.md"),
+            (".bridge/workspace/instructions", "skill", "AGENTS.md"),
+            (".bridge/workspace/README.md", "AGENTS.md", "skill"),
+            (".bridge/workspace/rules/local.mdc", "AGENTS.md", "skill"),
+        ):
+            with self.subTest(relative=relative):
+                path = self.root / relative
+                self.link(relative, self.canonical / other)
+                try:
+                    with self.assertRaisesRegex(ValueError, "Invalid instruction destination"):
+                        d.continuation.instruction_inventory(self.root)
+                    with self.assertRaisesRegex(d.DispatchError, "Cannot verify the assigned checkout"):
+                        self.checkout()
+                finally:
+                    path.unlink()
+                self.link(relative, self.canonical / expected)
+                _, paths = d.continuation.instruction_inventory(self.root)
+                self.assertIn(os.fsencode(relative), paths)
+
+    def test_pinned_projection_and_ignored_link(self):
+        self.assertIn(b"AGENTS.local.md", self.paths)
+        self.assertEqual(d.continuation.instruction_paths(self.place), self.paths)
+        self.checkout()
+        anchor, clean = d.continuation.snapshot(self.place)
+        self.assertEqual(clean, hashlib.sha256(b"").hexdigest())
+        (self.root / "task.py").write_text("work")
+        after, changed = d.continuation.snapshot(self.place)
+        self.assertEqual(anchor, after)
+        self.assertNotEqual(clean, changed)
+        (self.root / "task.py").unlink()
+        self.assertEqual((anchor, clean), d.continuation.snapshot(self.place))
+        legacy = dict(self.place)
+        del legacy["instruction_digest"]
+        with self.assertRaises(d.DispatchError):
+            self.checkout(legacy)
+
+    def test_changed_instruction_bytes_or_target(self):
+        (self.root / ".cursor/rules/example.mdc").write_text("Changed.\n")
+        with self.assertRaises(ValueError):
+            d.continuation.snapshot(self.place)
+        with self.assertRaises(d.DispatchError):
+            self.checkout()
+
+    def test_changed_external_identity(self):
+        (self.canonical / "AGENTS.md").write_text("Changed.\n")
+        with self.assertRaises(d.DispatchError):
+            self.checkout()
+
+    def test_replaced_link(self):
+        (self.root / "AGENTS.md").unlink()
+        self.link("AGENTS.md", self.canonical / "skill")
+        with self.assertRaises(d.DispatchError):
+            self.checkout()
+
+    def test_nested_symlink_and_extra_source(self):
+        path = self.root / ".agents/skills/example"
+        path.unlink()
+        path.mkdir()
+        (path / "nested").symlink_to(self.canonical)
+        with self.assertRaises(d.DispatchError):
+            self.checkout()
+        path.joinpath("nested").unlink()
+        path.rmdir()
+        self.link(".agents/skills/example", self.canonical / "skill")
+        (self.root / ".agents/skills/extra.py").write_text("untrusted\n")
+        with self.assertRaises(d.DispatchError):
+            self.checkout()
+
+    def test_ignored_extra_is_rejected(self):
+        (self.root / ".cursor/rules/ignored.py").write_text("untrusted\n")
+        with self.assertRaises(d.DispatchError):
+            self.checkout()
+
+    def test_tracked_and_unrelated_untracked_changes(self):
+        (self.root / "tracked.txt").write_text("changed\n")
+        with self.assertRaises(d.DispatchError):
+            self.checkout()
+        (self.root / "tracked.txt").write_text("original\n")
+        (self.root / "extra.py").write_text("untrusted\n")
+        with self.assertRaises(d.DispatchError):
+            self.checkout()
+
+    def test_hidden_index_and_tracked_projection(self):
+        self.git("update-index", "--assume-unchanged", "tracked.txt")
+        with self.assertRaises(d.DispatchError):
+            self.checkout()
+        self.git("update-index", "--no-assume-unchanged", "tracked.txt")
+        self.git("add", "-f", ".cursor/rules/example.mdc")
+        with self.assertRaises(d.DispatchError):
+            self.checkout()
+
+    def test_hardlink_and_invalid_digest(self):
+        path = self.root / ".cursor/rules/example.mdc"
+        os.link(path, self.base / "shared")
+        with self.assertRaises(d.DispatchError):
+            self.checkout()
+        with self.assertRaises(ValueError):
+            d.continuation.instruction_paths(dict(self.place, instruction_digest="bad"))
+
+
+class SessionKeyTransport(unittest.TestCase):
+    def script(self, body: str) -> Path:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        directory = Path(temp.name)
+        path = directory / "kontor"
+        path.write_text("#!/bin/sh\n" + body)
+        os.chmod(path, 0o755)
+        return directory
+
+    def run_with_path(self, path: Path, agent_id: str = "caller-chat") -> None:
+        with patch.dict(os.environ, PATH=str(path), PASEO_AGENT_ID=agent_id):
+            d._session_key("TEST-1")
+
+    def test_runs_kontor_session_key_with_the_callers_own_chat_environment(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        directory = Path(temp.name)
+        calls = directory / "calls"
+        bin_dir = self.script(
+            'printf "%s\\n" "$PASEO_AGENT_ID" >> "' + str(calls) + '"\n'
+            'printf "%s\\n" "$@" >> "' + str(calls) + '"\n'
+        )
+        self.run_with_path(bin_dir)
+        self.assertEqual(calls.read_text().splitlines(), ["caller-chat", "session", "key", "TEST-1", "--as-given"])
+
+    def test_timeout_is_one_hundred_eighty_seconds(self):
+        self.assertEqual(d._SESSION_KEY_TIMEOUT, 180)
+
+    def test_prints_the_command_line_to_stderr_only(self):
+        success = self.script('printf "Chat key set to TEST-1.\\n"\n')
+        out, err = io.StringIO(), io.StringIO()
+        with patch.dict(os.environ, PATH=str(success), PASEO_AGENT_ID="caller-chat"), redirect_stdout(out), redirect_stderr(err):
+            d._session_key("TEST-1")
+        self.assertEqual(out.getvalue(), "")
+        self.assertEqual(err.getvalue(), "Chat key set to TEST-1.\n")
+        refused = self.script('printf "kontor: Jira issue TEST-1 is closed.\\n" >&2\nexit 1\n')
+        out, err = io.StringIO(), io.StringIO()
+        with patch.dict(os.environ, PATH=str(refused), PASEO_AGENT_ID="caller-chat"), redirect_stdout(out), redirect_stderr(err):
+            d._session_key("TEST-1")
+        self.assertEqual(out.getvalue(), "")
+        self.assertEqual(err.getvalue(), "kontor: Jira issue TEST-1 is closed.\n")
+
+    def test_missing_old_failing_and_timed_out_kontor_never_raise(self):
+        empty = tempfile.TemporaryDirectory()
+        self.addCleanup(empty.cleanup)
+        self.run_with_path(Path(empty.name))
+        old = self.script("exit 2\n")
+        self.run_with_path(old)
+        failing = self.script("exit 1\n")
+        self.run_with_path(failing)
+        hanging = self.script("exec sleep 5\n")
+        with patch.object(d, "_SESSION_KEY_TIMEOUT", 0.05):
+            self.run_with_path(hanging)
+
+    def test_a_hanging_kontor_is_stopped_by_the_timeout(self):
+        hanging = self.script("exec sleep 8\n")
+        out, err = io.StringIO(), io.StringIO()
+        started = time.monotonic()
+        with patch.object(d, "_SESSION_KEY_TIMEOUT", 0.05), redirect_stdout(out), redirect_stderr(err):
+            self.run_with_path(hanging)
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 3, "the child time limit was not applied")
+        self.assertEqual(out.getvalue(), "")
+        self.assertEqual(err.getvalue(), "")

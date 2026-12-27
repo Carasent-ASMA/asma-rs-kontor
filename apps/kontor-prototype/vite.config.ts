@@ -42,10 +42,13 @@ export default defineConfig({
       { find: /^@getpaseo\/plugin$/, replacement: fromPlugin.resolve("@getpaseo/plugin") },
       // The production task team reader, or simulated declarations in scenarios that ask for them.
       { find: /^\.\/task-team-source$/, replacement: host("task-team-source.ts") },
+      // The server's project selection reads files; the review-desk fixtures only need its default.
+      { find: /^\.\/project-identity$/, replacement: host("project-identity.ts") },
       // React Native renders through react-native-web; the shim only reroutes Linking.
       { find: /^react-native$/, replacement: host("react-native.ts") },
       { find: /^captured:sessions$/, replacement: capturedFile("captured-session-data.json") },
       { find: /^captured:catalog$/, replacement: capturedFile("captured-model-catalog.json") },
+      { find: /^captured:fleet$/, replacement: process.env.KONTOR_PROTOTYPE_FLEET ? path.resolve(process.env.KONTOR_PROTOTYPE_FLEET) : path.join(here, "src/fixtures/captured-empty.json") },
       { find: /^captured:features$/, replacement: capturedFile("captured-codex-features.json") },
     ],
     dedupe: ["react", "react-dom", "react-native-web", "@tanstack/react-query", "zod"],

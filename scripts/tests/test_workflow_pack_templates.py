@@ -269,11 +269,21 @@ class ContentContractTests(unittest.TestCase):
         validator = canonical_plan_graph()
         if validator is None:
             self.skipTest("set ASMA_PLAN_GRAPH_VALIDATOR to run canonical validation")
+        text = filled_plan_template()
+        key = re.search(r'"jira": "([A-Z][A-Z0-9]*)-', text).group(1)
         with tempfile.TemporaryDirectory() as directory:
             plan = Path(directory) / "plan.md"
-            plan.write_text(filled_plan_template(), encoding="utf-8")
+            plan.write_text(text, encoding="utf-8")
             sync = subprocess.run(
-                [sys.executable, str(validator), "sync", str(plan)],
+                [
+                    sys.executable,
+                    "-B",
+                    str(validator),
+                    "--project-key",
+                    key,
+                    "sync",
+                    str(plan),
+                ],
                 cwd=REPO_ROOT,
                 capture_output=True,
                 text=True,
@@ -281,7 +291,15 @@ class ContentContractTests(unittest.TestCase):
             )
             self.assertEqual(sync.returncode, 0, sync.stderr)
             validated = subprocess.run(
-                [sys.executable, str(validator), "validate", str(plan)],
+                [
+                    sys.executable,
+                    "-B",
+                    str(validator),
+                    "--project-key",
+                    key,
+                    "validate",
+                    str(plan),
+                ],
                 cwd=REPO_ROOT,
                 capture_output=True,
                 text=True,
@@ -299,6 +317,21 @@ class ContentContractTests(unittest.TestCase):
             text.index("<!-- template-part: workflow -->"),
             text.index("<!-- template-part: project -->"),
         )
+
+    def test_the_agents_template_pins_the_team_default_and_lsa_only_exception(self) -> None:
+        text = re.sub(r"\s+", " ", read(TEMPLATES / "AGENTS.md"))
+        for phrase in (
+            "Agreed work goes to a Kontor team by default",
+            "the lead architect (LSA) does it personally only when the owner "
+            "asks in the same session",
+            "for merging, release or installation that the owner has approved",
+            "This gives no other role any authority.",
+            "On Paseo-direct work, send a correction to the same worker with "
+            "`{{ project.cli.command }} fleet dispatch` and a new goal ID",
+            "On a Kontor-governed epic, a correction goes through the TPM and "
+            "the gates.",
+        ):
+            self.assertIn(phrase, text)
 
     def test_the_index_router_has_one_row_per_routed_document(self) -> None:
         text = read(TEMPLATES / "index-router.md")

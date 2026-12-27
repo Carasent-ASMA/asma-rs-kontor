@@ -137,6 +137,23 @@ reconciliation. Never create a replacement to evade that check. Existing
 assignments without a recorded seat scope and separately bound formal
 reviews retain their original procedures.
 
+Send a correction with `fleet dispatch` to the same worker: new goal ID,
+current commit, the findings in the brief. First record the result of the
+job that holds the workspace. Use a chat message only for a hint while the
+job is open. A new goal does not reset a rejection counter. A closed worker
+that cannot take the correction (another lead, another route or no usable
+job record) does not block a new goal: a fresh worker starts.
+
+After a stop before the order is sent, run the same command again. The
+correction starts over with a new readiness message, so the worker may
+answer READY twice. A worker that is still working or has background work
+is never archived: wait until it finishes and run the command again. When
+a message says to archive this worker, archive it and run the same command
+again to start a fresh worker. If the worker was deleted, record the job as
+failed and dispatch a new goal instead. If the worker's newest job was never
+sent, run that job's command again or record it as failed; that recorded
+failure does not block a later correction.
+
 ```sh
 {{ project.cli.command }} fleet dispatch --binding-key KEY --host-file HOST \
   --assignment assignment.json --placement placement.json
@@ -148,6 +165,73 @@ Use the same brief and unique goal ID as above. The placement file contains
 in YYYY-MM-DDTHH:MM:SSZ format. Pass `--excluded-vendor` and
 `--unavailable-account` once per exclusion. Save the selected config
 directory with the work order. Never put secrets in the request.
+
+For a standalone ticket confirmed by the placement owner, supply
+`ticket_topic` in place of `epic`. Match the exact `DESK • TICKETS`
+project and its only `TSW • <task> • <ticket_topic>` for that ticket.
+Keep the task label and omit the epic label. A configured project pin
+still applies. This placement cannot authorize an epic review.
+
+For an ordinary watched task that needs untracked instruction adapters,
+first verify the installed project checker, all generated entries and their
+destinations against the trusted workspace. The placement owner may then
+pin the digest from `continuation.instruction_inventory(root)` as
+`instruction_digest`. This binds instruction files and relative links,
+including destination identity. File links must point to regular files.
+Skill links and workspace links to `.github`, `_docs` and `instructions`
+must point to directories. The pin covers the identity of each linked
+directory. The project governs its contents, which are outside the pin.
+A changed pin, projection or tracked path blocks launch.
+Only the exact untracked instruction entries are excluded from progress.
+Keep the pin through recovery. Omit it for a clean checkout.
+
+For an ordinary watched QA placement that reviews an externally generated
+instruction bundle, first have the project checker select the eligible sources
+and create the trusted pin. The placement adds exactly the two flat strings
+`qa_bundle` (the absolute canonical external directory) and `qa_digest` (its
+lowercase SHA-256). Both are mutually exclusive with `instruction_digest`
+and a formal review. This option is only for role `QA` and operation
+`independent-verification`.
+
+The bundle is a separate owned real directory outside the checkout containing
+only a regular UTF-8 `QA.md` and a real directory `links`. `QA.md` starts with
+the exact lines `Verified QA v1`, `Checkout: <canonical cwd>` and
+`Commit: <commit>`, followed by nonempty generated instruction text that
+references every link as `links/NNNN`. `links` holds 1 through 4096 flat
+relative symlinks named `0001`, `0002` and so on in contiguous order. Each
+link points directly to a canonical regular file outside the bundle, never a
+chain, using deterministic relative path text. The bundle supplies no
+executables or commands.
+
+Expose `verified_qa.pin(bundle: Path, cwd: Path, commit: str) -> str` for the
+owner to pin and `verified_qa.directive(bundle: Path, digest: str)` for the
+exact final brief line. The original brief must end with that line, which
+instructs reading the absolute `QA.md` and its linked instructions before
+reviewing, read-only, and includes the digest. The dispatcher does not rewrite
+the prompt. Before any effect and throughout interrupted recovery, the fleet
+rechecks the owner pin and requires a genuine linked checkout clean at the
+exact original commit, with no hidden index flags, ignored native instruction
+entries, staged, unstaged or untracked changes. The verified QA option allows
+no descendant commit; ordinary writer progress keeps its existing rules.
+
+For an ordinary supervised read-only audit, use a separate verified bundle.
+The `AUD` role uses `evidence-audit` on the selected team's `audit` or
+`inspector` slot. Supply contributor exclusions and preserve the approved
+reviewer separation. Check the watch grant, account, effective model, effort,
+permissions and access to frozen inputs before releasing work. The directive
+instructs the auditor to work read-only. It grants no permissions and cannot
+establish runtime containment.
+
+The project checker creates `AUD.md` beginning with `Verified AUD v1`,
+the same two checkout and commit lines, and a separate `links` directory.
+Call `verified_qa.pin(bundle, cwd, commit, role="AUD")` and
+`verified_qa.directive(bundle, digest, role="AUD")`. Pass only `aud_bundle`
+and `aud_digest` as additional placement fields and end the original brief
+with that exact directive. The normal watch, eligibility, freshness and
+recovery checks apply. Keep the same original instruction files, links,
+checkout and digest through recovery. Reconcile uncertain sends before any
+retry. Never substitute the QA fields, mix instruction pins or use this
+route for writers, advisory assignments, committees or formal review.
 
 The command checks the binding, records intent, asks for readiness and
 verifies the native session before sending the original guided task.
@@ -220,6 +304,40 @@ authorized owner may renew the placement deadline. `interrupted`, `uncertain` an
 `capacity` retain the obligation. A previously reserved checkout remains
 occupied until its outcome is recorded. Use the normal seat lifecycle for
 an existing occupant. No message or process status proves completion.
+
+When a lead dispatches a worker, the receipt reports `lead_subscribed`. If it is
+false, the lead calls Paseo's `subscribe_agent` for the worker itself, then
+checks the worker once. Kontor restarts this worker in the same chat after a
+short connection error, normally within 2 minutes; wait that long.
+
+A notice that a worker hit a usage limit usually means ZeroSub moved it. Look
+for the agent labelled `zerosub.continued-from=<worker id>`, subscribe to it and
+check it once. Never start a replacement while it is working.
+
+A worker can wait on a question. The lead answers through Paseo's
+`respond_to_permission` with `updatedInput.answers`: key the question's
+`header` for an OpenCode worker, or its full question text for a Claude
+worker. A wrong key is accepted by Paseo but leaves the worker showing
+"Unanswered"; then send the answer as an ordinary message.
+
+For ordinary building work the lead decides on facts: pull request open at the
+expected commit, tests green, independent QA accepted. `history_unconfirmed` or
+`expired` is not a reason to reject finished work or to repeat it. Formal
+reviews keep the strict reply proof.
+
+A worker whose turn ended with a background command still running is not
+reported by Paseo as finished. If it stays idle with background work for 15
+minutes, Kontor sends the lead one notice starting "Automatic Kontor notice,
+not from a person." The lead checks once whether the work is done and whether
+the command is stuck. The notice does not claim the work is complete. Kontor
+stops following an ordinary job 10 minutes after its worker stopped (or 24
+hours after the deadline), keeping the slot and recording no result.
+
+Kontor also sends one notice when the confirmed current worker is closed with
+no pending permission or background work and its last activity is at least 5
+minutes old. The notice does not claim the worker died or the work is
+unfinished; the lead checks once what was delivered, then records the result
+or messages the same worker to continue (a replacement only if that fails).
 
 A foreground wait on a running, reserved input can observe its native
 `turn_completed` event. It must match the active agent, provider, session
@@ -400,12 +518,17 @@ permissions before any replacement. Keep compatible checkpoint and workflow
 readers until the outstanding generation has been reconciled.
 
 Supervised dispatch (the project default) waits on the native turn until
-the original deadline. After a caller restart, repeat the command with
-the original inputs. It checks the existing reservation and timeline
-before considering a continuation. Use `--no-supervise` for an
-asynchronous handoff and `--observe` for readback alone. Older or
+the original deadline. A lead inside Paseo gets the receipt back as soon
+as the work is accepted and is woken later. After a caller restart,
+repeat the command with the original inputs. It checks the existing
+reservation and timeline
+before considering a continuation. Callers outside a Paseo agent may
+use `--no-supervise` for an asynchronous handoff; use `--observe` for
+readback alone. Older or
 unsupervised placements lack the initial session and checkout evidence
-and cannot acquire it retroactively.
+and cannot acquire it retroactively. A lead inside Paseo always
+dispatches supervised; without a verified parent and watcher enrollment
+it refuses before launching or reserving anything, so nothing is started.
 
 A confirmed transient disconnect or provider process exit can continue
 on the original seat. For a deliberate two-stage task, include the
@@ -452,7 +575,7 @@ assignment. Keep required independent review and lifecycle holds.
   eligible model, effort and mode. Never create a successor to resolve an
   ambiguous switch.
 - `zerosub_exhaustion_bindings` is a subset of `native_switch_bindings`.
-  It permits checking a terminal ZeroSub 1.35.0 exhaustion event against
+  It permits checking a terminal exhaustion event of ZeroSub 1.46.0 or a later 1.x against
   fresh pool state. Require the same assignment, routed account, future
   resets for every member and an eligible destination subscription. A
   single limit message, a ready member, a pending move or uncertain
@@ -529,12 +652,40 @@ The coordinator checks actual executor and verifier identities and
 verifies the work independently before recording a result. Use the config
 directory from the original proposal. Supply a JSON file with
 `assignment_id`, `outcome`, `executor`, `verifier` and `evidence_path`.
-The last field names an absolute path to the verifier's JSON receipt.
-That receipt repeats the first four fields and includes a nonempty
-`evidence` object containing the independent checks and artifact references.
+`assignment_id` comes from the dispatch receipt. Every field is nonempty
+text except `evidence`, a nonempty object in the verifier's receipt.
+`evidence_path` is the receipt's absolute path; the receipt repeats the
+first four fields and adds `evidence` with the independent checks and
+artifact references. The result file and the receipt belong outside the
+repository, next to the assignment file, when the lead may not write to
+the repository.
 
 ```sh
 {{ project.cli.command }} --config-dir "$PIN" fleet guidance-result --result result.json
+```
+
+Example `result.json`:
+
+```json
+{
+  "assignment_id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "outcome": "verified",
+  "executor": "worker-a",
+  "verifier": "reviewer-b",
+  "evidence_path": "/tmp/verify-receipt.json"
+}
+```
+
+Example `/tmp/verify-receipt.json`:
+
+```json
+{
+  "assignment_id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "outcome": "verified",
+  "executor": "worker-a",
+  "verifier": "reviewer-b",
+  "evidence": {"checks": ["tests pass"], "artifacts": ["test-output.txt"]}
+}
 ```
 
 Use `verified`, `failed`, `intervention` or `inconclusive` for the original
@@ -589,6 +740,23 @@ templates, heartbeat prompts, recovery mandates and handoffs point to its
 location and revision; they do not hardcode model choices or incident-specific
 blacklists. Record resolved model values as observed evidence, not copied
 policy. A model change requires the owning fleet selection procedure.
+
+For a private local fleet, edit the selected config folder and run
+`{{ project.cli.command }} fleet apply`. It checks the edit, shows the roles
+that change and each changed project setting in `orchestration/orchestration.yml`
+by key with its old and new value, asks the operator, activates the bundle and
+restores the previous one on failure. A comment or layout only edit is shown as
+such and still applied. It also shows changes in `orchestration/review-desk.yml`
+and each changed key in `packs/advisors.yml` without its role text, copies both
+files to the service folder, and refuses to remove either file from that folder;
+switch the desk off with `live` or the `STOP` file. The desk reads both files
+within a minute, starts no review when it cannot use them, and writes the
+reason to the daemon log. The service restarts only when a changed project
+setting is not read only by command-line programs, or when accounts changed. The
+operator's yes covers only the shown files; a change to the roster, team pack,
+operational domain or realm policy is refused with the file named. An
+activation keeps the watch permission of roles whose approved scope did not
+grow.
 
 The evidence is the fleet location/hash and selection reference, role binding,
 considered routes and rejection reasons, resolved route and actual runtime

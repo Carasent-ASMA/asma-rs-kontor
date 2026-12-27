@@ -48,6 +48,18 @@ describe("capacity history chart", () => {
     expect(nearestHistoryPoint(scene, 0, 0, 2)).toBeNull();
   });
 
+  it.each([[1, 280, 2], [1, 390, 2], [2, 280, 2], [2, 390, 3], [2, 460, 4], [2, 700, 4], [2, 760, 6], [7, 280, 3], [7, 390, 4], [7, 700, 6]])("keeps the time labels of %s days at %s wide apart: %s labels", (days, width, labels) => {
+    const start = Date.parse(from);
+    const scene = historyChartScene({ series: [series()], coverage: [], from, to: new Date(start + days * 86400000).toISOString(), sampleIntervalMs: 600000, width, colors });
+    const spans = scene.parts.filter((part) => part.startsWith("<text") && part.includes(`y="${scene.height - 8}"`)).map((part) => {
+      const at = Number(/ x="([\d.]+)"/.exec(part)![1]), anchor = /text-anchor="(\w+)"/.exec(part)?.[1] ?? "start", wide = days <= 2 ? 90 : 42;
+      const left = anchor === "middle" ? at - wide / 2 : anchor === "end" ? at - wide : at;
+      return [left, left + wide] as const;
+    });
+    expect(spans).toHaveLength(labels);
+    spans.slice(1).forEach(([left], index) => expect(left).toBeGreaterThan(spans[index]![1]));
+  });
+
   it("reads finite native tap coordinates with a web offset fallback", () => {
     expect(pointerPoint({ locationX: 35, locationY: 176 })).toEqual({ x: 35, y: 176 });
     expect(pointerPoint({ locationX: undefined, locationY: undefined, offsetX: 35, offsetY: 176 })).toEqual({ x: 35, y: 176 });

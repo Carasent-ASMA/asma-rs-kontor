@@ -7,6 +7,7 @@ const AGENT = "538b2b51-e681-4f12-a1ae-1ed3644518ca";
 const TITLE = "LSA • ADHOC • Route review";
 
 type Agent = {
+  labels?: Record<string, string>;
   id: string; title: string; provider: string; model: string | null; workspaceId: string; status: string;
   archivedAt: string | null; activeTurn: { turnId: string } | null; pendingPermissions: unknown[];
   lastError: unknown; currentModeId: string | null; effectiveThinkingOptionId: string | null;
@@ -36,7 +37,7 @@ function fixture({ provider = "codex", model = "gpt-old" as string | null, host 
   }));
   const handle = vi.fn();
   const load = loader ?? (async () => ({ createHostClient }));
-  const stop = contributeSessionSwitch({ handle } as unknown as PluginServerContext, { paseoHost: host }, load);
+  const { stop } = contributeSessionSwitch({ handle } as unknown as PluginServerContext, { paseoHost: host }, load);
   type Handler = (input: unknown, ctx: { paseo: unknown }) => Promise<{ state: string; message: string; provider: string | null; model: string | null }>;
   const handler = handle.mock.calls.find(([rpc]) => (rpc as { name: string }).name === switchProvider.name)![1] as Handler;
   let releaseRefresh: () => void = () => {};
@@ -56,6 +57,22 @@ function fixture({ provider = "codex", model = "gpt-old" as string | null, host 
 }
 
 describe("contributeSessionSwitch", () => {
+  it.each<Record<string, string>>([{ fleet: "pinned" }, { orchestration: "paseo-direct" }, { pr: "example", head: "abc" }, { "review-desk": "probe" }])(
+    "leaves the route to the assignment owner %j", async (labels) => {
+      const f = fixture();
+      f.agent.labels = labels;
+      await expect(f.call()).resolves.toMatchObject({ state: "refused" });
+      expect(f.switchTo).not.toHaveBeenCalled();
+    });
+  it("rechecks ownership on the final refresh", async () => {
+    const f = fixture();
+    f.createHostClient.mockImplementationOnce(() => {
+      f.agent.labels = { fleet: "bound" };
+      return f.createHostClient();
+    });
+    await expect(f.call()).resolves.toMatchObject({ state: "refused" });
+    expect(f.switchTo).not.toHaveBeenCalled();
+  });
   it("switches in place through the public connector and verifies the exact target by readback", async () => {
     const f = fixture();
     await expect(f.call({ text: "  Continue with the new route  " })).resolves.toMatchObject({ state: "switched", provider: "claude", model: "opus-new" });

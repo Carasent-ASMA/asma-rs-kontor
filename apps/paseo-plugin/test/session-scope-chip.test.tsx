@@ -16,7 +16,7 @@ import { groupStateHelp, groupStateSummary, OrganizationRowView, StateBadge, WOR
 
 type Element = ReactElement<Record<string, any>>;
 const walk = (node: unknown): Element[] => !node || typeof node !== "object" ? [] : Array.isArray(node) ? node.flatMap(walk) : [node as Element, ...walk((node as Element).props.children)];
-const colors = { foreground: "#111", accent: "#075", border: "#ccc", surface1: "#fff", surface2: "#eee" } as Parameters<typeof SessionScopeChip>[0]["colors"];
+const colors = { foreground: "#111", accent: "#075", border: "#ccc", surface0: "#fff", surface1: "#fff", surface2: "#eee" } as Parameters<typeof SessionScopeChip>[0]["colors"];
 beforeEach(() => vi.clearAllMocks());
 
 describe("scope icon controls", () => {
@@ -45,14 +45,14 @@ describe("scope icon controls", () => {
     expect(help.text).toContain("desk count is unavailable");
   });
 
-  it("keeps 44pt targets, zero/large counts, pressed feedback, focus and disabled states", () => {
+  it("keeps the 40pt control height, zero/large counts, pressed feedback, focus and disabled states", () => {
     for (const count of [0, 1, 10000]) {
       const tree = SessionScopeChip({ choice: SESSION_SHORTCUTS[0], count, active: false, disabled: true, colors, onPress() {} });
       const style = tree.props.style as (state: Record<string, boolean>) => Record<string, any>;
       expect(tree.props.disabled).toBe(true); expect(tree.props["aria-pressed"]).toBe(false);
       expect(tree.props.accessibilityLabel).toContain(String(count));
       if (count === 1) expect(tree.props.accessibilityLabel).toBe("All sessions, 1 session");
-      expect(style({}).minHeight).toBeGreaterThanOrEqual(44); expect(style({}).minWidth).toBeGreaterThanOrEqual(44);
+      expect(style({}).minHeight).toBe(40); expect(style({}).minWidth).toBeGreaterThanOrEqual(40);
       expect(style({ focused: true }).borderColor).toBe(colors.foreground);
       expect(style({ pressed: true }).backgroundColor).toBe(colors.surface2);
       expect(style({}).opacity).toBe(0.5);

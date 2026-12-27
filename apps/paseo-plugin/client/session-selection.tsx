@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ComponentRef, type Ref } from "react";
 import { Platform, Pressable, ScrollView, Text, View, useWindowDimensions } from "react-native";
 import { Icon } from "@getpaseo/plugin/client/react-native";
-import { spaceActivates, type Colors } from "./page-controls";
+import { CONTROL_HEIGHT, spaceActivates, type Colors } from "./page-controls";
 import { useControlHelp } from "./control-help";
 import { TAKEOVER_EFFECTS } from "./session-takeover";
 
@@ -36,18 +36,18 @@ export function SelectionHeader({ count, total, hidden, selectAll, colors, onDon
         accessibilityState={{ checked: selectAll.checked, disabled: blocked }} aria-checked={selectAll.checked} aria-disabled={blocked || undefined} disabled={blocked} {...(Platform.OS === "web" ? { tabIndex: 0, ...spaceActivates(selectAll.onPress, blocked) } : {})}
         onPress={() => { if (!blocked) selectAll.onPress(); }}
         // Checked inverts to the foreground, as the earlier checkbox did: the accent stays under 3:1 on the dark sheet surfaces.
-        style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => ({ width: 44, height: 44, alignItems: "center", justifyContent: "center", borderRadius: 8, borderWidth: 2,
+        style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => ({ width: CONTROL_HEIGHT, height: CONTROL_HEIGHT, alignItems: "center", justifyContent: "center", borderRadius: 8, borderWidth: 2,
           borderColor: focused ? colors.foreground : "transparent", backgroundColor: selectAll.checked ? colors.foreground : pressed ? colors.surface2 : undefined, opacity: blocked ? 0.4 : 1, ...focusRing(colors, focused) })}>
         <Icon name="ListChecks" size={20} color={selectAll.checked ? colors.surface0 : colors.foreground} />
       </Pressable>
       <Pressable testID="selection-done" accessibilityRole="button" accessibilityLabel="Done selecting" onPress={onDone}
-        style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => ({ minHeight: 44, minWidth: 64, paddingHorizontal: 14, borderRadius: 8, alignItems: "center", justifyContent: "center",
+        style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => ({ minHeight: CONTROL_HEIGHT, minWidth: 64, paddingHorizontal: 14, borderRadius: 8, alignItems: "center", justifyContent: "center",
           borderWidth: 2, borderColor: focused ? colors.foreground : colors.accent, backgroundColor: colors.accent, opacity: pressed ? 0.85 : 1, ...focusRing(colors, focused) })}>
         <Text style={{ color: colors.accentForeground, fontSize: 13, fontWeight: "600" }}>Done</Text>
       </Pressable>
     </View>
-    {hidden ? <Text testID="selection-hidden" style={{ color: colors.foregroundMuted, fontSize: 11 }}>{`${plural(hidden, "selected session")} not shown by the current filters; ${hidden === 1 ? "it stays" : "they stay"} selected.`}</Text> : null}
-    {blocked && !selectAll.checked ? <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>{selectAll.unavailable}</Text> : null}
+    {hidden ? <Text testID="selection-hidden" style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{`${plural(hidden, "selected session")} not shown by the current filters; ${hidden === 1 ? "it stays" : "they stay"} selected.`}</Text> : null}
+    {blocked && !selectAll.checked ? <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{selectAll.unavailable}</Text> : null}
   </View>;
 }
 
@@ -62,7 +62,7 @@ function BarButton({ testID, label, accessibilityLabel, icon, trailing, unavaila
 }) {
   const blocked = !!unavailable, ink = filled && !blocked ? colors.accentForeground : blocked ? colors.foregroundMuted : colors.foreground;
   return <Pressable ref={ref} testID={testID} accessibilityRole="button" accessibilityLabel={accessibilityLabel} accessibilityHint={unavailable ?? undefined} accessibilityState={{ disabled: blocked }} aria-disabled={blocked || undefined} disabled={blocked} {...(Platform.OS === "web" ? { tabIndex: 0 } : {})}
-    onPress={() => { if (!blocked) onPress(); }} style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => ({ flexGrow: grow, flexBasis: "auto", minHeight: 44, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: narrow ? 4 : 6,
+    onPress={() => { if (!blocked) onPress(); }} style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => ({ flexGrow: grow, flexBasis: "auto", minHeight: CONTROL_HEIGHT, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: narrow ? 4 : 6,
       paddingHorizontal: narrow ? 8 : 10, borderRadius: 8, borderWidth: filled ? 0 : 1, borderColor: focused ? colors.foreground : colors.border,
       backgroundColor: filled ? blocked ? colors.surface2 : colors.accent : colors.surface0, opacity: pressed ? 0.85 : 1, ...focusRing(colors, focused) })}>
     {icon && !narrow ? <Icon name={icon} size={16} color={ink} /> : null}
@@ -183,23 +183,23 @@ export function SelectionBar({ count, takeover, auto, archive, colors, archiveRe
         lastScrollHeights.current = { content: d.contentSize.height, clip: d.layoutMeasurement.height };
       }}>
       {/* Today's distinct reason set, in today's order: the takeover group, then Archive. Each clamps to one line; the full reason stays on its control's accessibilityHint. */}
-      {reasons.map((reason) => <Text key={reason} numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 11 }}>{reason}</Text>)}
-      {effects ? <View testID="selection-takeover-effects" style={{ flexDirection: "row", alignItems: "flex-start", gap: 6 }}>
+      {reasons.map((reason) => <Text key={reason} numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{reason}</Text>)}
+      {effects ? <View testID="selection-takeover-effects" style={{ flexDirection: "row", alignItems: hasLimits ? "center" : "flex-start", gap: 6 }}>
         {/* D1 (R38-ORDER-r1): a refused action's reason is written in the bar, directly above its
           buttons. The host limits leave the inline text — the line is the fixed effects sentence only,
           clamped to two lines WHEN the host states limits (the full effects-plus-limits disclosure
           stays behind the Limits popover, R38 V2). Where the host states NO limits there is no Limits
           control, so the sentence shows in full and scrolls in the bar like the other text. R38 F2:
-          lineHeight 22 keeps the two-line row at the 44 pt the Limits target occupies, so the row
-          carries no empty band under the last text line (the ≤ 8 pt breath holds). */}
-        <Text testID="selection-takeover-disclosure" numberOfLines={hasLimits ? 2 : undefined} style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 22, flex: 1 }}>{`Take over: ${TAKEOVER_EFFECTS}`}</Text>
+          the two 16 pt lines centre on the 40 pt the Limits button occupies, so the row
+          carries at most 4 pt above and below them (the ≤ 8 pt breath holds). */}
+        <Text testID="selection-takeover-disclosure" numberOfLines={hasLimits ? 2 : undefined} style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16, flex: 1 }}>{`Take over: ${TAKEOVER_EFFECTS}`}</Text>
         {hasLimits ? <Pressable testID="selection-limits" {...limits.bindings} accessibilityRole="button" accessibilityLabel="Take over limits"
           accessibilityState={{ expanded: limits.open }} aria-expanded={limits.open} accessibilityHint="Opens the full take over effects and this host's stated limits."
           hitSlop={6}
           onTouchStart={(e) => { if (limits.heldOpen) e.stopPropagation(); }}
           onPress={() => { limits.open ? limits.dismiss() : limits.hold(); }}
-          style={({ focused }: { pressed: boolean; focused?: boolean }) => ({ minHeight: 44, minWidth: 44, alignItems: "center", justifyContent: "center", borderRadius: 6, ...focusRing(colors, focused) })}>
-          <Text numberOfLines={1} style={{ color: colors.accent, fontSize: 11, fontWeight: "600" }}>Limits</Text>
+          style={({ focused }: { pressed: boolean; focused?: boolean }) => ({ minHeight: CONTROL_HEIGHT, minWidth: CONTROL_HEIGHT, alignItems: "center", justifyContent: "center", borderRadius: 6, ...focusRing(colors, focused) })}>
+          <Text numberOfLines={1} style={{ color: colors.accent, fontSize: 12, lineHeight: 16, fontWeight: "600" }}>Limits</Text>
         </Pressable> : null}
       </View> : null}
       {/* The buttons row is LAST in the scroll (R38-D2-r2): on a short root the bar takes what is left,

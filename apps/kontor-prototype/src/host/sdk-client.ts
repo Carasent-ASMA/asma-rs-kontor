@@ -5,9 +5,10 @@
  * useWorkspace, useRpc) are reused unchanged and only the host-owned
  * functions are replaced by the fixture runtime.
  */
-import { useCallback, useSyncExternalStore } from "react";
+import { createContext, useCallback, useContext, useSyncExternalStore } from "react";
 import type { ZodType } from "zod";
-import { currentHostStatus, fakePaseo, fixtureSessions, otherServer, remotePaseo, remoteSessions, HOST_ID, HOST_LABEL, hostMonitorSnapshot, keyboardSnapshot, saveHostMonitor, saveKeyboard, saveSettings, settingsSnapshot, subscribeHost, subscribeHostMonitor, subscribeKeyboard, subscribeSettings } from "./runtime";
+import { currentHostStatus, fakePaseo, fixtureSessions, otherServer, remotePaseo, remoteSessions, HOST_ID, HOST_LABEL, hostMonitorSnapshot, keyboardSnapshot, limitSwitchSnapshot, saveHostMonitor, saveKeyboard, saveLimitSwitch, saveSettings, settingsSnapshot, subscribeHost, subscribeHostMonitor, subscribeKeyboard, subscribeLimitSwitch, subscribeSettings, topicOfferSnapshot, subscribeTopicOffer, saveTopicOffer } from "./runtime";
+import { DEFAULT_ORGANIZATION_SETTINGS } from "../../../paseo-plugin/shared/organization";
 import { logHostEvent } from "./event-log";
 
 export { usePaseo, useAgent, useWorkspace, useRpc } from "paseo-sdk/client";
@@ -70,11 +71,30 @@ const DOCUMENTS: Record<string, SettingsDocument> = {
   organization: { snapshot: cachedSnapshot(settingsSnapshot), subscribe: subscribeSettings, save: saveSettings },
   keyboard: { snapshot: cachedSnapshot(keyboardSnapshot), subscribe: subscribeKeyboard, save: saveKeyboard },
   "host-monitor": { snapshot: cachedSnapshot(hostMonitorSnapshot), subscribe: subscribeHostMonitor, save: saveHostMonitor },
+  "topic-offer": { snapshot: cachedSnapshot(topicOfferSnapshot), subscribe: subscribeTopicOffer, save: saveTopicOffer },
+  "limit-switch": { snapshot: cachedSnapshot(limitSwitchSnapshot), subscribe: subscribeLimitSwitch, save: saveLimitSwitch },
 };
 
-/** The plugin's three settings documents — organization, keyboard and host-monitor — exist in the fixture host. */
+/** The server whose Kontor draws a surface; Paseo gives each installation its own settings. */
+export const InstallationServer = createContext(HOST_ID);
+let otherOrganization: SettingsSnapshot = { values: DEFAULT_ORGANIZATION_SETTINGS, revision: "other-1", saving: false };
+const otherListeners = new Set<() => void>();
+const OTHER_ORGANIZATION: SettingsDocument = {
+  snapshot: () => otherOrganization,
+  subscribe(listener) { otherListeners.add(listener); return () => { otherListeners.delete(listener); }; },
+  async save(values, revision) {
+    if (revision !== otherOrganization.revision) return false;
+    otherOrganization = { values, revision: `other-${Number(revision.slice(6)) + 1}`, saving: false };
+    logHostEvent("other.settings.save", otherOrganization.revision);
+    for (const listener of otherListeners) listener();
+    return true;
+  },
+};
+
+/** The plugin's settings documents — organization, keyboard, host-monitor, topic-offer and limit-switch — exist in the fixture host. */
 export function useSettings(definition: SettingsDefinition) {
-  const document = DOCUMENTS[definition.id];
+  const other = useContext(InstallationServer) === otherServer;
+  const document = other && definition.id === "organization" ? OTHER_ORGANIZATION : DOCUMENTS[definition.id];
   if (!document) throw new Error(`Unknown settings ${definition.id}`);
   const snapshot = useSyncExternalStore(document.subscribe, document.snapshot);
   const save = useCallback((values: unknown, revision: string) => document.save(values, revision), [document]);
