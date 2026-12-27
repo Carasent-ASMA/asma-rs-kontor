@@ -379,8 +379,8 @@ apply. The old **More → Settings → When a vendor runs out** card is gone.
   A version 1 list is read once: an empty list becomes **Ask me**; a filled list
   becomes **Wait 30 min, then move** and carries its modes over, one per
   provider. A provider without a saved mode is skipped. The card shows one
-  wrapping line of small chips after **Moves to** for the vendors in the LSA
-  and TPM chains, without free and unavailable models: **ChatGPT ·
+  wrapping line of small chips after **Moves to** for the vendors in the active
+  fleet's LSA and TPM chains, without free and unavailable models: **ChatGPT ·
   auto-review**, **Claude · auto**, **OpenCode · choose mode**. A chip without a
   saved mode is the one that stands out. A tap opens that vendor's picker below
   the line, also to change a saved mode, offering only modes Paseo ranks; an
@@ -415,9 +415,11 @@ apply. The old **More → Settings → When a vendor runs out** card is gone.
   Otherwise it moves with every check above. If ZeroSub or a person acted
   meanwhile, it does nothing. The wait survives a plugin reload: at start
   Kontor looks once at recently stopped chats (under 45 minutes old, a small
-  page rather than every chat) with Paseo's public client and continues a
-  still-valid wait; a recovered chat that fails gets the same note as any
-  other.
+  page rather than every chat) with Paseo's public client, continues a
+  still-valid wait, and runs its recovery timeline appends, resume message and
+  metadata write on Kontor's own plugin session; a recovered chat that fails
+  gets the same note as any other. The wait's own row has no age cap, so a host
+  sleep past 45 minutes does not stop its wait.
 - **Ask.** One message in the chat says what is used up and offers **Continue
   on &lt;model&gt;** and **Stay**; Continue uses the selected primary-button
   style and Stay a normal outlined button, readable in both themes. Continue
