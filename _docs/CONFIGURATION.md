@@ -1334,11 +1334,13 @@ Without it, or with a `STOP` file in its `folder`, the keeper does nothing.
 | `start` | Optional `project`, `cwd`, `provider`, `model` and `effort` for a new lead chat when no lead is found. Without it the owner is asked instead. |
 | `desk` | Optional name of a separate desk account; today the desk shares the logged-in account. |
 
-Create a private `folder` before enabling the keeper. Leave `send: false` on
-the stock Paseo transport. It cannot reject an archived destination at the
-instant it accepts a message. With `send: true` the keeper refuses the round
-before changing delivery state or starting a chat unless the transport
-guarantees that check. A trial can still show who would receive a message.
+Create a private `folder` before enabling the keeper. `send: true` works with
+the ordinary stock Paseo transport: the keeper sends with
+`activeTurnBehavior: queue`. A verified matching lead that has been archived
+can be selected and reopened by the stock queue when the message is dispatched.
+An accepted or queued answer proves admission only, not that the chat has acted
+on the message or answered on GitHub. A trial shows who would receive a message
+without sending it.
 
 One keeper works in a `folder` at a time. Each round takes an exclusive lock on
 `keeper.lock` (and refuses an overlapping keeper in the same process); a second
@@ -1483,11 +1485,14 @@ replacement's current work or its follow-up. Each question ends on its own
 evidence (complete list, successful lookup, settled message, arriving answers,
 a person's comment, or a desk pass) without clearing uncovered obligations.
 
-When a pending message's chat is gone, the keeper reconciles that message on the
-timeline before transferring its work and never sends to the gone chat. An
-incomplete or ambiguous read keeps pending and chat intact, and the same
-ten-minute uncertainty wait asks the owner and frees the slot only when no
-uncovered claim remains while leaving both saved. A positive same-id timeline
+When a pending message's chat is gone or retired, or its saved archived lead
+yields to a current active lead of the same proven role, the keeper reconciles
+that message on the timeline before transferring its work and never sends to
+the gone chat. A matching archived lead that no current active lead of its role
+supersedes is not gone: it stays the selected recipient and the stock queue may
+reopen it. An incomplete or ambiguous read keeps pending and chat intact, and
+the same ten-minute uncertainty wait asks the owner and frees the slot only
+when no uncovered claim remains while leaving both saved. A positive same-id timeline
 entry becomes active with the time of its send attempt, not the later time a
 timeline read discovered it, so an answer written between delivery and
 confirmation still counts. When the timeline does not show the message, the
@@ -1538,31 +1543,55 @@ an older question about obsolete work is open. A person's newer comment or the
 accepted condition resumes an owner-paused pull request only when a slot is
 free, and its waiting work remains saved until then.
 
-Lead lookup requires the exact requested chat id in the fetched answer.
-An active lead must have role `LSA` or `TPM`, the ticket as `task` (or
-`epic` when there is no task), and `pr` equal to `owner/name#number`.
-Repository matching ignores case. New leads get the same labels. The keeper
-checks the previous handover first. Builders labeled for this PR take
-precedence over more recent builders with only the ticket. If the labeled
-builders name different parents the keeper asks the owner. Otherwise it
-checks their parent, or the latest ticket-only builder's parent when no
-PR-specific parent is known. A parent must itself match the PR and ticket.
-These paths can identify a lead that is itself a child. The fallback
-requires a single matching top-level chat. Multiple matches, missing PR
-labels and an active chat that no longer owns the PR leave ownership
-unconfirmed. The same checks apply to retries, reminders and owner notices.
-While the lead is uncertain, the keeper
-keeps the comments pending, releases the slot and checks again. After ten
-minutes it asks the owner once. It starts no replacement while the lead
-is uncertain. A confirmed lead resumes the handover.
+Lead lookup requires the exact requested chat id in the fetched answer. A
+verified lead has role `LSA` or `TPM`, the ticket as `task` (or `epic` when
+there is no task), and `pr` equal to the exact full `owner/name#number`.
+Repository matching ignores case. Role is part of identity: a chat of another
+role, a consultation/child, a chat without the exact PR label and a chat for
+another ticket or repository are not eligible leads. New leads get the same
+labels. Archived matching chats are eligible because the stock queue can
+reopen them; their archived state does not relax the role, ticket or PR proof.
+
+The keeper picks exactly one eligible lead of the matching role. It checks the
+previous saved lead first: a current active saved lead that still owns the PR
+is reused on followups, retries and reminders. An archived saved lead keeps its
+role and stays sticky unless a current active lead of that same proven role
+takes over; simply being archived never switches the saved role, and another
+role never replaces it. An archived lead that yields to a current active lead
+of its role is retired and never revived. Builders labeled for this exact PR
+take precedence over more recent builders with only the ticket. Eligible exact
+builder parents are resolved by the same ranking. Conflicting roles among them,
+or conflicting ownership across multiple exact parent links (for example a
+missing parent or one that cannot prove ownership), hold for the owner; a
+confirmed non-lead parent is skipped, and a single missing or non-lead exact
+parent falls through to other verified candidates. Otherwise the keeper checks
+the latest ticket-only builder's parent when no PR-specific parent is known;
+that parent must itself match the ticket and PR, and a single active
+role-bearing parent that does not own them leaves ownership unconfirmed when no
+verified lead resolves it. These exact builder or previous paths can identify a lead that
+is itself a child. The fallback ranks matching top-level chats: first an active
+lead already working on this PR (running or initializing), then the most
+recent active exact lead, then the most recent archived exact lead, with a
+stable descending ID tie-break. Archived unrelated chats do not block a
+verified candidate. Missing PR labels, conflicting roles and an active chat
+that no longer owns the PR leave ownership unconfirmed. The same fresh lookup
+applies before every send, including retries, reminders and owner notices; a
+stale saved archived recipient that now yields is not sent to. While the lead
+is uncertain, the keeper keeps the comments pending, releases the slot and
+checks again. After ten minutes it asks the owner once. It starts no
+replacement while the lead is uncertain. A confirmed lead resumes the
+handover.
 
 An unknown exact id is established as absent only through a complete
 archived-inclusive directory
 read: the documented `agent: null` reply with an error, followed by a directory
 read that follows every continuation cursor, within a bounded budget of 500
-pages of 100 chats each, and omits the id or finds it archived; that confirms
-the chat is unavailable. The same paging applies to parent and lead searches, so
-a missing parent of the newest SWE falls through to labelled leads. Starting a
+pages of 100 chats each, and omits the id; that confirms the chat is gone. An
+archived entry is not absence: when its role and exact ticket/PR labels match,
+it is a verified archived lead candidate that the stock queue may reopen; an
+archived chat of another role or without that ownership is not selected. The
+same paging applies to parent and lead searches, so a missing parent of the
+newest SWE falls through to labelled leads. Starting a
 lead reads the project's workspace list the same way: it follows continuation
 cursors through every page up to 500 pages of 100, accepts a matching
 unarchived workspace on any page, and only needs the rest of the list when no
@@ -1573,11 +1602,13 @@ ending that question when a complete list read answers. An active entry, a
 foreign id, an inconsistent reply carrying both an agent and an error, a
 missing or repeated cursor, a refused or over-budget directory read, or any
 transport or payload failure is trouble and leaves any pending message and chat
-alone; only confirmed disappearance or archival allows replacement. When the
-directory still cannot prove absence after ten minutes, the keeper asks the
-owner once (`lookup_unknown`) and frees the slot while pending, chat and active
-work stay saved; the next complete read ends that question and resumes the
-replacement lookup. A pull request gets at most one new lead chat ever. Before
+alone; only confirmed disappearance, a retired/superseded saved lead, or an
+archived lead yielding to a current active lead of the same role allows
+replacement. When the directory still cannot prove absence after ten minutes,
+the keeper asks the owner once (`lookup_unknown`) and frees the slot while
+pending, chat and active work stay saved; the next complete read ends that
+question and resumes the replacement lookup. A pull request gets at most one
+new lead chat ever. Before
 dispatch, the keeper persists a correlated creation intent with a stable
 `keeper-start` label for that pull request and the time its uncertainty began; a
 new chat is recovered by that label including an archived chat before the next
@@ -1646,9 +1677,12 @@ hold ordinary comment text (after login scrubbing and link-only treatment of
 sensitive bodies), so the keeper folder must have private permissions. Raw
 GitHub stderr and Paseo timeline error text are never stored: trouble, JSONL and
 warnings use bounded safe codes only. Every question to the owner is written to
-the state, the log and the server warning; a fixed message is sent only to a
-known, unarchived chat with no message already waiting. The keeper writes no
-code, approves nothing and merges nothing.
+the state, the log and the server warning; a fixed message is freshly looked up
+and sent only to a verified lead of the matching role and exact ticket/PR (an
+active lead, or a matching archived lead that no same-role active lead
+supersedes), never to a retired or unverified chat and only with no message
+already waiting. The keeper writes no code, approves nothing and merges
+nothing.
 
 ### The PR desk contract
 
