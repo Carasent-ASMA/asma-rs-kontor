@@ -5,14 +5,21 @@ import { outlineFrame, primaryInk } from "./session-status-ink";
 import { CONTROL_HEIGHT, type Colors } from "./page-controls";
 import { TokenomicsChoice } from "./tokenomics-choice";
 import { chartColors } from "./tokenomics-charts";
-import { reportHours, reportMoney, reportNumber } from "./tokenomics-format";
+import { reportMoney, reportNumber } from "./tokenomics-format";
 import { LiveTicketTimelineDisclosure, RoleTimeLine, RoleTimeScope, TicketTimelineDisclosure, roleTimeDuration } from "./tokenomics-stages";
 import type { TokenomicsQuery } from "../shared/tokenomics";
 import { deriveRoleTiming, deriveStageTiming, formatRoleSeconds, formatRoleShare, liveRoleSummary, roleSecondsOf, roleTimeLabel, roleTimeOrder, type RoleTimeBreakdown } from "../shared/tokenomics-stages";
 import { nextGroup, splitName, SPLIT_ORDER, USAGE_GROUPS, USAGE_MEASURES, USAGE_SPLITS, type UsageGroup, type UsageTotals, type UsageView } from "../shared/usage-ledger";
 
 type Usage = TokenomicsQuery["usage"];
-const MEASURES = [{ id: "tok", label: "Tokens", show: reportNumber }, { id: "cost", label: "Cost", show: reportMoney }, { id: "act", label: "Hours", show: reportHours }] as const;
+const formatHours = (hours: number): string => formatRoleSeconds(hours * 3600);
+/** Compact axis duration; positive sub-minute values keep their precision instead of rounding to zero hours. */
+const formatHoursTick = (hours: number): string => {
+  const seconds = hours * 3600, compact = (value: number, unit: string) => `${+value.toPrecision(3)} ${unit}`;
+  if (!Number.isFinite(seconds) || seconds <= 0) return "0 h";
+  return seconds < 60 ? compact(seconds, "s") : compact(hours, "h");
+};
+const MEASURES = [{ id: "tok", label: "Tokens", show: reportNumber }, { id: "cost", label: "Cost", show: reportMoney }, { id: "act", label: "Hours", show: formatHours }] as const;
 /** Requests without any measured time are unknown, not zero hours. */
 const amount = (m: (typeof MEASURES)[number], t: Pick<UsageTotals, "tokens" | "cost" | "hours" | "requests">) => m.id === "act" && t.requests && !t.hours ? "—" : m.show(t[USAGE_MEASURES[m.id]]);
 const percent = (part: number, whole: number) => !whole ? "0%" : part / whole > 0 && part / whole < 0.01 ? "<1%" : `${Math.round((100 * part) / whole)}%`;
@@ -92,12 +99,12 @@ export function UsageOverview({ view, usage, colors, compact, busy, onUsage }: {
 
   // Trend: one stacked column per hour, day or week. A tap names the column; the steppers reach every column with a thumb.
   const peak = Math.max(...view.series.map(size), 0), power = 10 ** Math.floor(Math.log10(peak || 1)), axis = ([1, 1.5, 2, 3, 4, 6, 8, 10].find((m) => m * power >= peak) ?? 10) * power;
-  const at = view.series.findIndex((s) => s.at === picked), column = view.series[at], plot = compact ? 96 : 180, axisWidth = (measure.id === "tok" ? 34 : 42) * Math.max(1, fontScale), tick = (n: number) => measure.id === "cost" ? `$${n >= 1000 ? `${+(n / 1000).toFixed(1)}K` : +n.toFixed(2)}` : measure.id === "act" ? `${+n.toFixed(2)} h` : reportNumber(n).replace(/\.0+(?=\D|$)/, "").replace(/(\.\d*?)0+(?=\D|$)/, "$1");
+  const at = view.series.findIndex((s) => s.at === picked), column = view.series[at], plot = compact ? 96 : 180, axisWidth = (measure.id === "tok" ? 34 : 42) * Math.max(1, fontScale), tick = (n: number) => measure.id === "cost" ? `$${n >= 1000 ? `${+(n / 1000).toFixed(1)}K` : +n.toFixed(2)}` : measure.id === "act" ? formatHoursTick(n) : reportNumber(n).replace(/\.0+(?=\D|$)/, "").replace(/(\.\d*?)0+(?=\D|$)/, "$1");
   const step = (delta: number, icon: string, label: string) => <Pressable accessibilityRole="button" accessibilityLabel={label} disabled={!view.series[at + delta]} onPress={() => setPicked(view.series[at + delta]!.at)} style={{ minWidth: CONTROL_HEIGHT, minHeight: CONTROL_HEIGHT, alignItems: "center", justifyContent: "center", opacity: view.series[at + delta] ? 1 : 0.35 }}><Icon name={icon} size={18} color={colors.foreground} /></Pressable>;
   const shownParts = (SPLIT_ORDER[split] as readonly string[]).concat("Other").flatMap((key) => { const sum = (column ? [column] : view.series).reduce((a, s) => a + (s.parts.find((p) => p[0] === key)?.[1] ?? 0), 0); return view.series.some((s) => s.parts.some((p) => p[0] === key)) ? [{ key, sum }] : []; });
   const incomplete = view.series.some((s) => s.incomplete);
   const roleLegend = roleActive && measure.id === "act" && split === "role";
-  const legendItems = shownParts.map(({ key, sum }) => ({ key, value: roleLegend ? formatRoleSeconds(sum * 3600) : show(sum) }));
+  const legendItems = shownParts.map(({ key, sum }) => ({ key, value: show(sum) }));
   const trend = <View testID="usage-trend" style={{ gap: 8 }}>
     <View style={{ minHeight: CONTROL_HEIGHT, flexDirection: "row", alignItems: "center" }}>
       {column ? <>{step(-1, "ChevronLeft", "Previous column")}<Pressable accessibilityRole="button" accessibilityLabel="Show the whole period" onPress={() => setPicked(null)} style={{ flex: 1, minHeight: CONTROL_HEIGHT, justifyContent: "center", alignItems: "center" }}>{txt(<><Text style={{ fontWeight: "600" }}>{column.label}</Text>{` · ${measures.map((m) => amount(m, column).replace(" ", "\u00a0")).join(" · ")}`}</>, { lines: 2, center: true })}</Pressable>{step(1, "ChevronRight", "Next column")}</>

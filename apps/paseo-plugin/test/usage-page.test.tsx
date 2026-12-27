@@ -83,7 +83,7 @@ describe("Tokenomics Overview page", () => {
     expect(text()).toContain("Agent hours3 h 40 m"); expect(text()).toContain("Role time"); expect(text()).toContain("Implementation2 hQA1 hPR review30 mDirect chat10 m");
     expect(panelText("role-row-build")).toContain("1.5K · $10.00 · 82% of time"); expect(panelText("role-row-review")).toContain("250 · $0.00+ · 14% of time");
     await until(() => text().includes("Agent hours per day")); expect(text()).toContain("SWE2 h");
-    expect(button("20 Nov: ")!.getAttribute("aria-label")).toBe("20 Nov: 750 tokens, $6.00, 1.5 h of agent work"); tap("20 Nov: "); await until(() => text().includes("20 Nov · 750 · $6.00 · 1.5\u00a0h"));
+    expect(button("20 Nov: ")!.getAttribute("aria-label")).toBe("20 Nov: 750 tokens, $6.00, 1 h 30 m of agent work"); tap("20 Nov: "); await until(() => text().includes("20 Nov · 750 · $6.00 · 1\u00a0h 30 m"));
     tap("Show the whole period"); await until(() => !button("Show the whole period"));
     tap("Tokens"); await until(() => text().includes("Tokens per day") && panelText("usage-legend").includes("SWE1.0K"));
     expect(panelText("role-row-build")).toContain("1.5K · $10.00 · 82% of time");
@@ -604,6 +604,82 @@ describe("Tokenomics Overview page", () => {
     tap("Cost"); await until(() => latest.usage.measure === "cost" && text().includes("Cost per day"));
     expect(panelText("role-row-DEMO-2")).toContain("1.0K · $4.00 · 100% of time");
     expect(panelText("usage-legend")).toContain("SWE$4.00");
+  });
+
+  it("formats every Hours chart value and axis tick consistently without rounding positive subsecond work to zero", async () => {
+    const data = usageLedgerFixture(); data.facts = [data.facts[1]!]; data.active = [0.4];
+    open({ answer: (query) => usageView(data, query, "fixture", undefined, now), initial: { usage: { measure: "act", split: "role", by: "ws" } } });
+    await until(() => text().includes("Agent hours per day"));
+    expect(panelText("usage-total-Agent hours")).toBe("Agent hours<1 s");
+    expect(panelText("role-time-scope-duration")).toBe("<1 s");
+    expect(panelText("role-row-build")).toContain("<1 s");
+    expect(panelText("role-row-duration-build")).toBe("<1 s");
+    expect(panelText("usage-legend")).toBe("SWE<1 sCheck missed");
+    expect(panelText("usage-trend")).toContain("0.54 s");
+    expect(panelText("usage-trend")).toContain("0.27 s");
+    const bar = button("11 Nov: ")!, label = bar.getAttribute("aria-label")!;
+    expect(label).toContain("11 Nov: 1.0K tokens, $4.00, <1 s of agent work");
+    expect(label).not.toContain("1 min");
+    expect(text()).not.toContain("1 min");
+    expect(text()).not.toContain("0 h");
+    bar.dispatchEvent(new runtime.dom.window.MouseEvent("click", { bubbles: true }));
+    await until(() => Boolean(button("Show the whole period")));
+    expect(text()).toContain("11 Nov · 1.0K · $4.00 · <1\u00a0s");
+    expect(panelText("usage-legend")).toBe("SWE<1 sCheck missed");
+    tap("Show the whole period"); await until(() => !button("Show the whole period"));
+    tap("Choose Colour by Tool"); await until(() => latest.usage.split === "tool" && panelText("usage-legend") === "Codex<1 sCheck missed");
+    expect(panelText("usage-legend")).toBe("Codex<1 sCheck missed");
+    tap("Tokens"); await until(() => latest.usage.measure === "tok" && text().includes("Tokens per day"));
+    expect(panelText("usage-legend")).toBe("Codex1.0KCheck missed");
+    expect(panelText("role-row-build")).toContain("1.0K · $4.00 · 100% of time");
+    expect(panelText("role-row-build")).not.toContain("1 min");
+    tap("Cost"); await until(() => latest.usage.measure === "cost" && text().includes("Cost per day"));
+    expect(panelText("usage-legend")).toBe("Codex$4.00Check missed");
+    expect(panelText("role-row-build")).toContain("1.0K · $4.00 · 100% of time");
+    expect(text()).not.toContain("1 min");
+  });
+
+  it("formats Hours chart values consistently for hour, day and week buckets", async () => {
+    const data = usageLedgerFixture();
+    data.facts = [[Math.floor(Date.parse("2026-11-30T12:00:00Z") / 3600000), 0, 0, 200, 700, 0, 100, 5, 4, 0]];
+    data.active = [0.4];
+    for (const [period, heading] of [["1", "Agent hours per hour"], ["30", "Agent hours per day"], ["90", "Agent hours per week"]] as const) {
+      document.body.replaceChildren(); runtime.settled.clear();
+      open({ answer: (query) => usageView(data, query, "fixture", undefined, now), initial: { usage: { measure: "act", split: "role", by: "ws", period } } });
+      await until(() => text().includes(heading));
+      expect(panelText("usage-total-Agent hours")).toContain("Agent hours");
+      expect(panelText("usage-total-Agent hours")).toContain("<1 s");
+      expect(panelText("usage-total-Agent hours")).not.toContain("1 min");
+      const labels = [...document.querySelectorAll("button")].map((node) => node.getAttribute("aria-label") ?? "").filter((value) => value.includes("of agent work"));
+      expect(labels.some((value) => value.includes("1.0K tokens, $4.00, <1 s of agent work"))).toBe(true);
+      expect(labels.every((value) => !value.includes("1 min") && !value.includes("0 h"))).toBe(true);
+      expect(panelText("usage-legend")).toContain("SWE<1 s");
+      expect(panelText("usage-legend")).not.toContain("1 min");
+      const selected = [...document.querySelectorAll("button")].find((node) => (node.getAttribute("aria-label") ?? "").includes("1.0K tokens, $4.00, <1 s of agent work"))!;
+      selected.dispatchEvent(new runtime.dom.window.MouseEvent("click", { bubbles: true }));
+      await until(() => Boolean(button("Show the whole period")));
+      expect(text()).toContain("1.0K · $4.00 · <1\u00a0s");
+      expect(panelText("usage-legend")).toContain("SWE<1 s");
+      expect(text()).not.toContain("1 min");
+    }
+  });
+
+  it("formats Hours breakdown values and secondary totals outside role-time scope", async () => {
+    const data = usageLedgerFixture(); data.facts = [data.facts[1]!]; data.active = [0.4];
+    open({ answer: (query) => usageView(data, query, "fixture", undefined, now), initial: { usage: { measure: "act", split: "tool", by: "ws", path: [{ by: "role", value: "SWE" }] } } });
+    await until(() => text().includes("Agent hours per day"));
+    expect(panelText("usage-total-Agent hours")).toBe("Agent hours<1 s");
+    expect(panelText("role-time-scope")).toBe("");
+    expect(panelText("usage-legend")).toBe("Codex<1 sCheck missed");
+    expect(document.querySelector('[data-testid="usage-row"]')!.getAttribute("aria-label")).toBe("Build: <1 s, 100%. Codex <1 s");
+    expect(panelText("usage-row")).toContain("<1 s");
+    expect(button("11 Nov: ")!.getAttribute("aria-label")).toContain("11 Nov: 1.0K tokens, $4.00, <1 s of agent work");
+    tap("Tokens"); await until(() => latest.usage.measure === "tok" && text().includes("Tokens per day"));
+    expect(panelText("usage-legend")).toBe("Codex1.0KCheck missed");
+    expect(panelText("usage-row")).toContain("1.0K");
+    expect(panelText("usage-row")).toContain("<1 s");
+    expect(text()).not.toContain("1 min");
+    expect(text()).not.toContain("0 h");
   });
 
   it("shows only the matched role label for synthetic detail when 512 roles are outside the period", async () => {
