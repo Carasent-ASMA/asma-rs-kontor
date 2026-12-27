@@ -3962,6 +3962,14 @@ the original installation to reconcile pending work. A fresh amendment
 only covers future assignments. Previous amendments and project-specific
 adapters keep their own contracts. Never convert an existing grant.
 
+Upgrading the installed workflow pack changes the package-wide worker job
+digest because every `kontor_fleet` module participates, including modules
+added after the grant was issued. Existing grants fail with `Project worker
+changed.` until `authorize-recovery` is re-run for each enrolled project
+using the stopped and drained procedure above. Pending assignments stay held
+while re-authorization is pending; do not create a second watcher or delete
+the existing grant.
+
 ### Supervising a local project
 
 Use the project's own configuration directory, private state root and

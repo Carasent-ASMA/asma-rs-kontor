@@ -635,7 +635,11 @@ assignment. Keep required independent review and lifecycle holds.
   an existing project adapter under its own standing authorization.
   Bind new standalone work to the approved job, project configuration
   directory and installed runtime. Keep the original grant for earlier
-  assignments. Invoke the sweep only on authorized ticks. The
+  assignments. After upgrading the installed standalone worker package,
+  existing grants fail with `Project worker changed.` until
+  `authorize-recovery` is re-run for each enrolled project; keep pending
+  work held and do not create a second watcher. Invoke the sweep only on
+  authorized ticks. The
   registration hook must return only a non-secret digest or reference.
   Its value is stored in the private ledger. Never supply a credential.
   With no hook the foreground caller retains supervision.

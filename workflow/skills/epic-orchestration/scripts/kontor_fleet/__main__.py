@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib
 import importlib.util
 import json
 import os
@@ -309,6 +310,20 @@ def _check_handoff(project: Project | None, own: bool, pin: Path, host: Path, ro
         ) from exc
 
 
+def _fleet_observers() -> tuple[object | None, object | None]:
+    """Resolve optional trusted fleet observers from the installed adapter."""
+    try:
+        module = importlib.import_module("asma_cli.fleet_reserves")
+        route_held = getattr(module, "route_held", None)
+        latest_capacity = getattr(module, "latest_capacity", None)
+    except Exception:
+        return None, None
+    return (
+        route_held if callable(route_held) else None,
+        latest_capacity if callable(latest_capacity) else None,
+    )
+
+
 def _watch_owner(machine: Project, label: str, schema: str | None):
     source = machine if machine._profile()["source"] == "local" else machine.tracker()
     return watcher.Watcher(
@@ -429,10 +444,14 @@ def run(args: argparse.Namespace):
             raise ValueError("The project settings name no watcher label.")
         owner = _watch_owner(machine, label, schema)
         if args.action == "tick":
-            return owner.tick()
+            route_held, latest_capacity = _fleet_observers()
+            return owner.tick(route_held=route_held, latest_capacity=latest_capacity)
         pin = folder if snapshot else target.selected()
         if args.action == "recover":
-            return owner.recover(pin, args.digest)
+            route_held, latest_capacity = _fleet_observers()
+            return owner.recover(
+                pin, args.digest, route_held=route_held, latest_capacity=latest_capacity
+            )
         return owner.authorize(pin, args.standing_sha256, tuple(args.binding_key))
     if args.action == "result":
         if target is None:
@@ -455,12 +474,14 @@ def run(args: argparse.Namespace):
                 policy_hash=hashlib.sha256(_regular(_fleet(folder))).hexdigest(),
                 source="override",
             )
+        route_held, _ = _fleet_observers()
         route = direct.resolve_direct(
             pin,
             host,
             args.binding_key,
             unavailable_accounts=unavailable,
             excluded_vendors=excluded,
+            route_held=route_held,
         )
         # Resolution may wait for an eligible account. Verify the original
         # source without advancing the selector or admitting a different pin.
@@ -586,6 +607,7 @@ def run(args: argparse.Namespace):
             return confirm
 
         require_watch = explicit_label and supervise and not args.observe
+        route_held, latest_capacity = _fleet_observers()
         try:
             receipt = dispatch.dispatch(
                 pin,
@@ -601,6 +623,8 @@ def run(args: argparse.Namespace):
                 watch_grant=registration,
                 require_watch=require_watch,
                 side_work=args.side_work,
+                route_held=route_held,
+                latest_capacity=latest_capacity,
             )
         except ValueError as error:
             if (

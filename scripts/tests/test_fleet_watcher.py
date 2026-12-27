@@ -140,6 +140,30 @@ def authorize(installed):
     return result["digest"]
 
 
+def running_worker_environment(monkeypatch):
+    path = Path.home() / "Library/LaunchAgents" / (LABEL + ".plist")
+    service = plistlib.loads(path.read_bytes())
+    command = service["ProgramArguments"]
+    monkeypatch.setattr(sys, "orig_argv", command)
+    for key, value in service["EnvironmentVariables"].items():
+        monkeypatch.setenv(key, value)
+    return command
+
+
+def install_observers(monkeypatch, route_held, latest_capacity):
+    import types
+
+    package = types.ModuleType("asma_cli")
+    package.__path__ = []
+    reserves = types.ModuleType("asma_cli.fleet_reserves")
+    reserves.route_held = route_held
+    reserves.latest_capacity = latest_capacity
+    package.fleet_reserves = reserves
+    monkeypatch.setitem(sys.modules, "asma_cli", package)
+    monkeypatch.setitem(sys.modules, "asma_cli.fleet_reserves", reserves)
+    return reserves
+
+
 def test_grant_is_prospective_private_and_bound_to_job(installed, monkeypatch):
     job, pin = installed
     proof = job.standing()
@@ -818,6 +842,136 @@ def test_watcher_rechecks_consumer_veto_before_switch(installed, interrupted):
         dict(goal_id=delivery.GOAL, status="reply_observed")
     ]
     assert interrupted.calls == ["plan", "switch", "proof"]
+
+
+@pytest.mark.parametrize("installed", ["worker"], indirect=True)
+def test_cli_dispatch_and_tick_use_installed_fleet_observers(
+    installed, enrolled, monkeypatch
+):
+    from kontor_fleet import __main__ as cli, dispatch
+
+    job, _ = installed
+    client = enrolled
+    holds = []
+    observed = []
+    hold = False
+    dispatch_call = dispatch._dispatch
+
+    def capture_dispatch(*args, **kwargs):
+        observed.append((kwargs.get("route_held"), kwargs.get("latest_capacity")))
+        return dispatch_call(*args, **kwargs)
+
+    monkeypatch.setattr(dispatch, "_dispatch", capture_dispatch)
+
+    def route_held(**fields):
+        holds.append(fields)
+        return hold
+
+    def latest_capacity(**_):
+        return None
+
+    install_observers(monkeypatch, route_held, latest_capacity)
+    running_worker_environment(monkeypatch)
+    root = job.tracker.config
+    command = [
+        "--config-dir", str(root), "dispatch",
+        "--binding-key", BINDING,
+        "--host-file", str(client.host),
+        "--assignment", str(client.assignment),
+        "--placement", str(client.place),
+        "--excluded-vendor", "excluded",
+        "--label", LABEL,
+    ]
+
+    def use_cli(**_):
+        return cli.run(cli._commands().parse_args(command))
+
+    client.deliver = use_cli
+    client.start()
+    state = delivery.d._read_state(client.project, delivery.GOAL, observe=True)
+    assert state["route_hold_required"] is True
+    assert holds and watcher.pending(client.project)
+    assert observed and all(
+        held is route_held and capacity is latest_capacity
+        for held, capacity in observed
+    )
+    observed.clear()
+
+    tick = ["--config-dir", str(root), "tick", "--label", LABEL]
+    hold = True
+    assert cli.run(cli._commands().parse_args(tick)) == [
+        dict(goal_id=delivery.GOAL, status="held")
+    ]
+    assert client.calls == [] and not client.sent
+    hold = False
+    assert cli.run(cli._commands().parse_args(tick)) == [
+        dict(goal_id=delivery.GOAL, status="reply_observed")
+    ]
+    assert len(client.sent) + client.calls.count("switch") == 1
+    assert observed and all(
+        held is route_held and capacity is latest_capacity
+        for held, capacity in observed
+    )
+
+
+@pytest.mark.parametrize("installed", ["worker"], indirect=True)
+def test_cli_tick_without_observer_keeps_required_route_reservation_held(
+    installed, enrolled, monkeypatch
+):
+    from kontor_fleet import __main__ as cli
+
+    job, _ = installed
+    client = enrolled
+    watched = client.deliver
+
+    def deliver(**kwargs):
+        kwargs.setdefault("route_held", lambda **_: False)
+        return watched(**kwargs)
+
+    client.deliver = deliver
+    client.start()
+    running_worker_environment(monkeypatch)
+    state = delivery.d._read_state(client.project, delivery.GOAL, observe=True)
+    assert state["route_hold_required"] is True
+    assert watcher.pending(client.project)
+
+    def unavailable(name):
+        raise ModuleNotFoundError(name)
+
+    monkeypatch.setattr(cli.importlib, "import_module", unavailable)
+    tick = ["--config-dir", str(job.tracker.config), "tick", "--label", LABEL]
+    assert cli.run(cli._commands().parse_args(tick)) == [
+        dict(goal_id=delivery.GOAL, status="held")
+    ]
+    assert client.calls == [] and not client.sent
+    assert watcher.pending(client.project)
+
+
+@pytest.mark.parametrize("installed", ["worker"], indirect=True)
+def test_watcher_recover_and_tick_forward_latest_capacity(installed, interrupted, monkeypatch):
+    job, pin = installed
+    seen = []
+
+    def sweep(path, check_handoff, check_authority, **kwargs):
+        seen.append(kwargs)
+        return []
+
+    monkeypatch.setattr(supervision, "sweep", sweep)
+    digest = job.read_grant()[1]
+    running_worker_environment(monkeypatch)
+
+    def capacity(**_):
+        return None
+
+    def hold(**_):
+        return False
+
+    assert job.tick(route_held=hold, latest_capacity=capacity) == []
+    assert job.recover(pin, digest, route_held=hold, latest_capacity=capacity) == []
+    assert [(row["route_held"], row["latest_capacity"]) for row in seen] == [
+        (hold, capacity),
+        (hold, capacity),
+    ]
 
 
 @pytest.mark.parametrize("installed", ["local"], indirect=True)
