@@ -38,6 +38,7 @@ import { TokenomicsPage } from "../client/tokenomics-page";
 import { roleTimeColor } from "../client/tokenomics-stages";
 import { emptyUsage, usageView } from "../shared/usage-ledger";
 import { tokenomicsQuerySchema } from "../shared/tokenomics";
+import { roleIdentityLabel } from "../shared/tokenomics-stages";
 import { usageLedgerFixture } from "./fixtures/usage-ledger";
 import { tokenomicsLiveFixture } from "./fixtures/tokenomics";
 import { usageStagesFixture, usageStagesLedgerFixture } from "./fixtures/usage-stages";
@@ -591,6 +592,44 @@ describe("Tokenomics Overview page", () => {
     expect(roleTimeColor(colors, "SA")).toBe(roleTimeColor(colors, "custom"));
     expect(roleTimeColor(colors, "SA")).toBe(roleTimeColor(colors, "OTHER"));
     expect(roleTimeColor(colors, "SA")).not.toBe(roleTimeColor(colors, "SWE"));
+    for (const special of ["__proto__", "constructor", "toString"]) expect(roleTimeColor(colors, special)).toBe(roleTimeColor(colors, "OTHER"));
+  });
+
+  it("renders distinct custom, special and long role labels and exact details", async () => {
+    const prefix = "L".repeat(120), longA = `${prefix}-alpha`, longB = `${prefix}-beta`;
+    const data = usageLedgerFixture();
+    data.sessions[0]![8] = "__proto__"; data.sessions[1]![8] = longA; data.sessions[2]![8] = longB; data.sessions[3]![8] = "custom";
+    open({ answer: (query) => usageView(data, query, "fixture", undefined, now), initial: stagedInitial({ by: "ws" }) });
+    await until(() => text().includes("Role time"));
+    const labelA = roleIdentityLabel(longA), labelB = roleIdentityLabel(longB);
+    expect(labelA).not.toBe(labelB);
+    const legend = panelText("role-time-legend");
+    for (const expected of ["__proto__2 h", `${labelA}1 h`, `${labelB}30 m`, "custom10 m"]) expect(legend).toContain(expected);
+    expect(legend.split(labelA).length - 1).toBe(1);
+    expect(legend.split(labelB).length - 1).toBe(1);
+    tapId("role-time-scope-line"); await until(() => document.querySelector('[data-testid="role-time-scope-line-detail"]'));
+    const detail = panelText("role-time-scope-line-detail");
+    for (const expected of ["__proto__", labelA, labelB, "custom", "2 h", "1 h", "30 m", "10 m"]) expect(detail).toContain(expected);
+    expect(detail).not.toContain("[object Object]");
+    expect(text()).not.toContain("[object Object]");
+  });
+
+  it("explains bounded role detail and labels the exact overflow bucket", async () => {
+    const many = usageLedgerFixture(), hour = Math.floor(Date.parse("2026-11-20T10:00:00Z") / 3600000);
+    many.sessions = []; many.facts = []; many.active = []; many.issues = {};
+    for (let i = 0; i < 513; i += 1) {
+      many.sessions.push([`overflow-${i}`, `Overflow ${i}`, "Workspace", "Codex", "work", "build", "DEMO-1", "DEMO-2", `role-${String(i).padStart(3, "0")}`]);
+      many.facts.push([hour, i, 0, 100, 0, 0, 0, 1, 1, 0]);
+      many.active.push(60 + (i % 3));
+    }
+    many.issues["DEMO-2"] = ["Task", "In Progress"];
+    open({ answer: (query) => usageView(many, query, "fixture", undefined, now), initial: stagedInitial({ by: "ticket" }) });
+    await until(() => panelText("role-time-overflow") !== "");
+    expect(panelText("role-time-overflow")).toBe('Per-role detail is unavailable for 2 more roles beyond the 511 shown; they are grouped under "Other roles (2)" with exact totals.');
+    expect(panelText("role-time-legend")).toContain("Other roles (2)2 m");
+    expect(panelText("role-time-scope-duration")).toBe("8 h 42 m");
+    tapId("role-time-scope-line"); await until(() => document.querySelector('[data-testid="role-time-scope-line-detail"]'));
+    expect(panelText("role-time-scope-line-detail")).toContain("Other roles (2)");
   });
 
 });

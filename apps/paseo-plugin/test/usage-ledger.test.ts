@@ -10,8 +10,8 @@ import { usageChange, usageWarning } from "../client/usage-overview";
 import { REPORT_MAX_BYTES, usageCsvExport } from "../server/tokenomics";
 import { readUsageView } from "../server/usage-ledger";
 import { tokenomicsLiveSchema, tokenomicsQuerySchema, type TokenomicsQuery } from "../shared/tokenomics";
-import { nextGroup, usageCsv, usageLedgerSchema, usageView, usageViewSchema, type UsageLedger } from "../shared/usage-ledger";
-import { formatElapsedSeconds, livePrOpenToMergeSeconds } from "../shared/tokenomics-stages";
+import { nextGroup, splitName, usageCsv, usageLedgerSchema, usageView, usageViewSchema, type UsageLedger } from "../shared/usage-ledger";
+import { formatElapsedSeconds, livePrOpenToMergeSeconds, ROLE_TIME_OVERFLOW_KEY, roleIdentityLabel, roleTimeLabel } from "../shared/tokenomics-stages";
 import { usageLedgerFixture } from "./fixtures/usage-ledger";
 import { tokenomicsLiveFixture } from "./fixtures/tokenomics";
 
@@ -143,6 +143,19 @@ function largeUsageLedger(tickets = 120, factsPerTicket = 84): UsageLedger {
     }
   }
   return { ...base, workstreams, issues, sessions, facts, active };
+}
+
+function roleLedger(entries: { role: string; at?: string; active: number; ws?: string | null; ticket?: string | null; tokens?: number; cost?: number }[]): UsageLedger {
+  const base = usageLedgerFixture(), issues: UsageLedger["issues"] = {};
+  const sessions: UsageLedger["sessions"] = entries.map((entry, index) => {
+    const ticket = entry.ticket ?? null, ws = entry.ws === undefined ? "build" : entry.ws;
+    if (ticket && !issues[ticket]) issues[ticket] = [`Ticket ${ticket}`, "In Progress"];
+    return [`role-s-${index}`, `Session ${index}`, "Workspace", "Codex", "work", ws, ticket ? "DEMO-1" : null, ticket, entry.role];
+  });
+  const ordered = entries.map((entry, index) => ({ hour: Math.floor(Date.parse(entry.at ?? "2026-11-20T10:00:00Z") / 3600000), index, entry })).sort((a, b) => a.hour - b.hour || a.index - b.index);
+  const facts: UsageLedger["facts"] = ordered.map(({ hour, index, entry }) => [hour, index, 0, entry.tokens ?? 100, 0, 0, 0, 1, entry.cost ?? 1, 0]);
+  const active = ordered.map(({ entry }) => entry.active);
+  return { ...base, workstreams: [["build", "Build", "epics"], ["review", "Review desk", "desk"]], issues, sessions, facts, active };
 }
 
 function liveDeliveryFixture() {
@@ -302,6 +315,160 @@ describe("live Tokenomics role timing and task timeline", () => {
       expect(empty.roleTime).toMatchObject({ hasRoleTime: true, scaleMaxSeconds: 0, scope: { totalSeconds: 0, roleSeconds: {}, epicOnlySeconds: 0, unattributedSeconds: 0 }, rows: [] });
       expect(empty).not.toHaveProperty("timelines");
     } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
+  it("keeps selected-period role detail bounded with 513 roles globally across measures, calendar filters and the real reader", async () => {
+    const ledger = roleLedger(Array.from({ length: 513 }, (_, i) => ({
+      role: `role-${String(i).padStart(3, "0")}`,
+      at: i === 0 ? "2026-11-29T10:00:00Z" : "2026-10-15T10:00:00Z",
+      active: i === 0 ? 1800 : 60,
+      ticket: "DEMO-2",
+    })));
+    const parsed = usageLedgerSchema.parse(ledger);
+    const query = (usage: Partial<TokenomicsQuery["usage"]>) => tokenomicsQuerySchema.parse({ page: "ledger", usage });
+    const november = usageViewSchema.parse(usageView(parsed, query({ period: "m:2026-11", measure: "act", split: "role", by: "ws" }), "rev", undefined, NOW));
+    expect(november.roleTime!.roleOrder).toEqual(["role-000"]);
+    expect(november.roleTime!.roleOverflow).toBe(0);
+    expect(november.roleTime!.scope).toMatchObject({ totalSeconds: 1800, roleSeconds: { "role-000": 1800 } });
+    for (const measure of ["tok", "cost", "act"] as const) {
+      const view = usageViewSchema.parse(usageView(parsed, query({ period: "m:2026-11", measure, split: "role", by: "ws" }), "rev", undefined, NOW));
+      expect(view.totals).toMatchObject({ tokens: 100, cost: 1 });
+      expect(view.totals.hours).toBeCloseTo(0.5);
+      expect(view.roleTime!.scope).toEqual(november.roleTime!.scope);
+      expect(view.roleTime!.roleOrder).toEqual(november.roleTime!.roleOrder);
+    }
+    const october = usageViewSchema.parse(usageView(parsed, query({ period: "m:2026-10", measure: "act", split: "role", by: "ws" }), "rev", undefined, NOW));
+    expect(october.roleTime!.roleOrder).toHaveLength(512);
+    expect(october.roleTime!.roleOverflow).toBe(0);
+    expect(Object.keys(october.roleTime!.scope.roleSeconds)).toHaveLength(512);
+    expect(october.roleTime!.scope.totalSeconds).toBe(512 * 60);
+    const all = usageViewSchema.parse(usageView(parsed, query({ period: "all", measure: "act", split: "role", by: "ws" }), "rev", undefined, NOW));
+    expect(all.roleTime!.roleOrder).toHaveLength(512);
+    expect(all.roleTime!.roleOverflow).toBe(2);
+    const overflowKey = all.roleTime!.roleOrder.find((role) => roleTimeLabel(role, all.roleTime!.roleLabels) === "Other roles (2)");
+    expect(overflowKey).toBeDefined();
+    expect(all.roleTime!.scope.roleSeconds[overflowKey!]).toBe(120);
+    expect(Object.values(all.roleTime!.scope.roleSeconds).reduce((sum, seconds) => sum + seconds, 0)).toBe(1800 + 512 * 60);
+    expect(all.roleTime!.scope.totalSeconds).toBe(1800 + 512 * 60);
+    const today = usageViewSchema.parse(usageView(parsed, query({ period: "1", measure: "act", split: "role", by: "ws" }), "rev", undefined, NOW));
+    expect(today.roleTime!.roleOrder).toEqual([]);
+    expect(today.roleTime!.scope.totalSeconds).toBe(0);
+    const root = await mkdtemp(join(tmpdir(), "usage-role-513-"));
+    try {
+      await mkdir(join(root, "_stats"));
+      await writeFile(join(root, "_stats/usage.json"), JSON.stringify(ledger));
+      const read = usageViewSchema.parse(await readUsageView(root, query({ period: "m:2026-11", measure: "act", split: "role", by: "ws" })));
+      expect(read.roleTime!.roleOrder).toEqual(["role-000"]);
+      expect(read.roleTime!.scope).toMatchObject({ totalSeconds: 1800, roleSeconds: { "role-000": 1800 } });
+      const allRead = usageViewSchema.parse(await readUsageView(root, query({ period: "all", measure: "act", split: "role", by: "ws" })));
+      expect(allRead.roleTime!.roleOverflow).toBe(2);
+      expect(allRead.roleTime!.roleOrder).toHaveLength(512);
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
+  it("preserves __proto__ and prototype-named roles through schema, JSON round trips and safe label reads", () => {
+    const ledger = roleLedger([
+      { role: "__proto__", at: "2026-11-20T10:00:00Z", active: 1800, ticket: "DEMO-2" },
+      { role: "constructor", at: "2026-11-20T11:00:00Z", active: 600, ticket: "DEMO-2" },
+      { role: "toString", at: "2026-11-20T12:00:00Z", active: 300, ticket: "DEMO-2" },
+      { role: "", at: "2026-11-20T13:00:00Z", active: 120, ticket: "DEMO-2" },
+    ]);
+    const query = tokenomicsQuerySchema.parse({ page: "ledger", usage: { period: "30", measure: "act", split: "role", by: "ticket" } });
+    const view = usageViewSchema.parse(usageView(usageLedgerSchema.parse(ledger), query, "rev", undefined, NOW));
+    const scope = view.roleTime!.scope, labels = view.roleTime!.roleLabels!;
+    expect(scope.totalSeconds).toBe(2820);
+    expect(Object.values(scope.roleSeconds).reduce((sum, seconds) => sum + seconds, 0)).toBe(2820);
+    const byLabel = new Map(Object.entries(scope.roleSeconds).map(([role, seconds]) => [roleTimeLabel(role, labels), seconds] as const));
+    expect(byLabel.get("__proto__")).toBe(1800);
+    expect(byLabel.get("constructor")).toBe(600);
+    expect(byLabel.get("toString")).toBe(300);
+    expect(byLabel.get("No role")).toBe(120);
+    expect([...byLabel.keys()].every((label) => typeof label === "string")).toBe(true);
+    expect(roleTimeLabel("__proto__")).toBe("__proto__");
+    expect(roleTimeLabel("constructor")).toBe("constructor");
+    expect(roleTimeLabel("OTHER")).toBe("No role");
+    for (const key of ["__proto__", "constructor", "toString", "hasOwnProperty"]) expect(splitName("role", key)).toBe(key);
+    const round = usageViewSchema.parse(JSON.parse(JSON.stringify(view)));
+    expect(round.roleTime!.roleOrder).toEqual(view.roleTime!.roleOrder);
+    expect(round.roleTime!.roleLabels).toEqual(view.roleTime!.roleLabels);
+    expect(round.roleTime!.scope).toEqual(view.roleTime!.scope);
+    expect(Object.values(round.roleTime!.scope.roleSeconds).reduce((sum, seconds) => sum + seconds, 0)).toBe(2820);
+    expect(view.timelines!.rows).toHaveLength(1);
+    const timeline = view.timelines!.rows[0]!;
+    expect(timeline.totalSeconds).toBe(2820);
+    expect(Object.values(timeline.roleSeconds).reduce((sum, seconds) => sum + seconds, 0)).toBe(2820);
+    for (const day of timeline.days) expect(Object.values(day.roleSeconds).reduce((sum, seconds) => sum + seconds, 0)).toBe(day.totalSeconds);
+  });
+
+  it("keeps long role names sharing a 120-character prefix distinct with bounded distinct display labels", () => {
+    const prefix = "L".repeat(120), first = `${prefix}-alpha`, second = `${prefix}-beta`;
+    const ledger = roleLedger([
+      { role: first, at: "2026-11-20T10:00:00Z", active: 1800 },
+      { role: second, at: "2026-11-20T11:00:00Z", active: 3600 },
+    ]);
+    const parsed = usageLedgerSchema.parse(ledger), query = tokenomicsQuerySchema.parse({ page: "ledger", usage: { period: "30", measure: "act", split: "role", by: "ws" } });
+    const view = usageViewSchema.parse(usageView(parsed, query, "rev", undefined, NOW));
+    const roleOrder = view.roleTime!.roleOrder, labels = view.roleTime!.roleLabels!;
+    expect(roleOrder).toHaveLength(2);
+    expect(new Set(roleOrder).size).toBe(2);
+    expect(roleOrder.every((role) => role.length <= 120)).toBe(true);
+    expect(roleOrder).not.toContain(first.slice(0, 120));
+    const labelSet = new Set(roleOrder.map((role) => roleTimeLabel(role, labels)));
+    expect(labelSet).toEqual(new Set([roleIdentityLabel(first), roleIdentityLabel(second)]));
+    expect(labelSet.size).toBe(2);
+    for (const label of labelSet) {
+      expect(label.length).toBeLessThanOrEqual(120);
+      expect(label).not.toBe(first.slice(0, 120));
+      expect(label).toContain(first.slice(0, 20));
+    }
+    expect(Object.values(view.roleTime!.scope.roleSeconds).sort((a, b) => a - b)).toEqual([1800, 3600]);
+    const again = usageViewSchema.parse(usageView(parsed, query, "rev", undefined, NOW));
+    expect(again.roleTime!.roleOrder).toEqual(roleOrder);
+    expect(again.roleTime!.roleLabels).toEqual(view.roleTime!.roleLabels);
+    const round = usageViewSchema.parse(JSON.parse(JSON.stringify(view)));
+    expect(round.roleTime!.roleOrder).toEqual(roleOrder);
+    expect(round.roleTime!.roleLabels).toEqual(view.roleTime!.roleLabels);
+    expect(round.roleTime!.scope).toEqual(view.roleTime!.scope);
+  });
+
+  it("groups selected-scope roles beyond the detail cap into an exact labelled overflow bucket across rows and timelines", () => {
+    const entries = Array.from({ length: 513 }, (_, i) => ({ role: `bulk-${String(i).padStart(3, "0")}`, at: "2026-11-20T10:00:00Z", active: 60 + (i % 3), ws: "build", ticket: "DEMO-2" }));
+    const total = entries.reduce((sum, entry) => sum + entry.active, 0), ledger = roleLedger(entries);
+    const query = tokenomicsQuerySchema.parse({ page: "ledger", usage: { period: "30", measure: "act", split: "role", by: "ticket" } });
+    const view = usageViewSchema.parse(usageView(usageLedgerSchema.parse(ledger), query, "rev", undefined, NOW));
+    const roleTime = view.roleTime!;
+    expect(roleTime.roleOrder).toHaveLength(512);
+    expect(roleTime.roleOverflow).toBe(2);
+    expect(roleTime.roleOrder.at(-1)).toBe(ROLE_TIME_OVERFLOW_KEY);
+    expect(roleTimeLabel(ROLE_TIME_OVERFLOW_KEY, roleTime.roleLabels)).toBe("Other roles (2)");
+    expect(roleTime.scope.totalSeconds).toBe(total);
+    expect(Object.values(roleTime.scope.roleSeconds).reduce((sum, seconds) => sum + seconds, 0)).toBe(total);
+    expect(roleTime.scope.roleSeconds[ROLE_TIME_OVERFLOW_KEY]).toBeGreaterThan(0);
+    const row = roleTime.rows.find((entry) => entry.key === "DEMO-2")!;
+    expect(row.totalSeconds).toBe(total);
+    expect(Object.values(row.roleSeconds).reduce((sum, seconds) => sum + seconds, 0)).toBe(total);
+    expect(row.roleSeconds[ROLE_TIME_OVERFLOW_KEY]).toBe(roleTime.scope.roleSeconds[ROLE_TIME_OVERFLOW_KEY]);
+    expect(view.timelines!.rows).toHaveLength(1);
+    const timeline = view.timelines!.rows[0]!;
+    expect(timeline.totalSeconds).toBe(total);
+    expect(Object.values(timeline.roleSeconds).reduce((sum, seconds) => sum + seconds, 0)).toBe(total);
+    expect(timeline.roleSeconds[ROLE_TIME_OVERFLOW_KEY]).toBeGreaterThan(0);
+    for (const day of timeline.days) expect(Object.values(day.roleSeconds).reduce((sum, seconds) => sum + seconds, 0)).toBe(day.totalSeconds);
+    expect(usageViewSchema.safeParse(JSON.parse(JSON.stringify(view))).success).toBe(true);
+  });
+
+  it("keeps one visible row's role detailed even when many unrelated roles exist elsewhere", () => {
+    const ledger = roleLedger([
+      { role: "SWE", at: "2026-11-20T10:00:00Z", active: 3600, ws: "build", ticket: "DEMO-2" },
+      ...Array.from({ length: 513 }, (_, i) => ({ role: `other-${i}`, at: "2026-11-20T11:00:00Z", active: 60, ws: "review", ticket: `OTHER-${i}` })),
+    ]);
+    const query = tokenomicsQuerySchema.parse({ page: "ledger", usage: { period: "30", measure: "act", split: "role", by: "ticket", path: [{ by: "ticket", value: "DEMO-2" }] } });
+    const view = usageViewSchema.parse(usageView(usageLedgerSchema.parse(ledger), query, "rev", undefined, NOW));
+    expect(view.roleTime!.roleOrder).toEqual(["SWE"]);
+    expect(view.roleTime!.roleOverflow).toBe(0);
+    expect(view.roleTime!.scope).toMatchObject({ totalSeconds: 3600, roleSeconds: { SWE: 3600 } });
+    expect(view.timelines!.rows.map((row) => row.key)).toEqual(["DEMO-2"]);
+    expect(view.timelines!.rows[0]!.roleSeconds).toEqual({ SWE: 3600 });
   });
 
   it("bounds PR evidence and active-day lists while keeping exact verified timestamps", () => {

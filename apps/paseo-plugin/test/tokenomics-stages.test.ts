@@ -332,7 +332,9 @@ describe("Live role timing aggregates", () => {
       expect(live.unsupportedBy).toBe(reference.unsupportedBy);
       expect(live.rowsSupported).toBe(reference.rowsSupported);
       expect(live.hasRoleTime).toBe(reference.hasRoleTime);
-      expect(live.roleOrder).toEqual(reference.roleOrder);
+      const present = new Set<string>();
+      for (const breakdown of [reference.scope, ...Object.values(reference.rows)]) for (const roles of [breakdown.roleSeconds, breakdown.epicOnlyRoles, breakdown.unattributedRoles]) for (const role of Object.keys(roles)) present.add(role);
+      expect(live.roleOrder).toEqual(roleTimeOrder(present));
       expect(live.scaleMaxSeconds).toBe(reference.scaleMaxSeconds);
       expect(live.scope).toEqual(reference.scope);
       const rows = Object.fromEntries(live.rows.map(({ key, ...breakdown }) => [key, breakdown]));

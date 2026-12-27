@@ -97,16 +97,116 @@ export const ROLE_TIME_LABELS: Record<string, string> = {
   DIRECT: "Direct chat",
   OTHER: "No role",
 };
-export const roleTimeLabel = (role: string): string => ROLE_TIME_LABELS[role] ?? role;
+export const ROLE_TIME_DETAIL_LIMIT = 512;
+const ROLE_ID_PREFIX = "~r:";
+export const ROLE_TIME_OVERFLOW_KEY = `${ROLE_ID_PREFIX}overflow`;
+const ROLE_LABEL_LIMIT = 120;
+const ROLE_UNSAFE_KEYS = new Set(Object.getOwnPropertyNames(Object.prototype));
+const roleOwn = (record: Readonly<Record<string, unknown>> | null | undefined, key: string): unknown =>
+  record && Object.hasOwn(record, key) ? record[key] : undefined;
+export const ownRecordValue = <T>(record: Readonly<Record<string, T>> | null | undefined, key: string): T | undefined =>
+  record && Object.hasOwn(record, key) ? record[key] : undefined;
+export const roleSecondsOf = (roles: Readonly<Record<string, number>> | null | undefined, role: string): number | undefined =>
+  ownRecordValue(roles, role);
+/** Bounded, deterministic hash for internal role identities; the full role value lives in the role label map. */
+function roleHash(value: string): string {
+  let h1 = 1779033703, h2 = 3144134277, h3 = 1013904242, h4 = 2773480762;
+  for (let index = 0; index < value.length; index++) {
+    const code = value.charCodeAt(index);
+    h1 = h2 ^ Math.imul(h1 ^ code, 597399067);
+    h2 = h3 ^ Math.imul(h2 ^ code, 2869860233);
+    h3 = h4 ^ Math.imul(h3 ^ code, 951274213);
+    h4 = h1 ^ Math.imul(h4 ^ code, 2716044179);
+  }
+  h1 = Math.imul(h3 ^ (h1 >>> 18), 597399067);
+  h2 = Math.imul(h4 ^ (h2 >>> 22), 2869860233);
+  h3 = Math.imul(h1 ^ (h3 >>> 17), 951274213);
+  h4 = Math.imul(h2 ^ (h4 >>> 19), 2716044179);
+  h1 ^= h2 ^ h3 ^ h4; h2 ^= h1; h3 ^= h1; h4 ^= h1;
+  return [h1, h2, h3, h4].map((word) => (word >>> 0).toString(16).padStart(8, "0")).join("");
+}
+/** Safe, bounded identities keep known and ordinary short roles unchanged; arbitrary values are hashed without truncation. */
+export function roleIdentityOf(raw: string | null | undefined): string {
+  const value = raw || "OTHER";
+  if (value.length <= 120 && !value.startsWith(ROLE_ID_PREFIX) && !ROLE_UNSAFE_KEYS.has(value)) return value;
+  return `${ROLE_ID_PREFIX}${roleHash(value)}`;
+}
+/** Human-readable role label; only the display label is shortened, with a stable suffix that keeps long names distinct. */
+export function roleIdentityLabel(raw: string | null | undefined, identity = roleIdentityOf(raw)): string {
+  const value = raw || "OTHER";
+  const known = ownRecordValue(ROLE_TIME_LABELS, identity);
+  if (known) return known;
+  if (value.length <= ROLE_LABEL_LIMIT) return value;
+  const digest = identity.startsWith(ROLE_ID_PREFIX) ? identity.slice(ROLE_ID_PREFIX.length) : roleHash(value);
+  const suffix = `… ${digest.slice(0, 16)}`;
+  return `${value.slice(0, ROLE_LABEL_LIMIT - suffix.length)}${suffix}`;
+}
+export function roleOfRaw(raw: string | null | undefined): { key: string; label: string } {
+  const key = roleIdentityOf(raw);
+  return { key, label: roleIdentityLabel(raw, key) };
+}
+export const roleTimeLabel = (role: string, labels?: unknown): string => {
+  if (typeof labels === "object" && labels !== null) {
+    const label = roleOwn(labels as Readonly<Record<string, unknown>>, role);
+    if (typeof label === "string" && label) return label;
+  }
+  const known = ownRecordValue(ROLE_TIME_LABELS, role);
+  return known ?? role;
+};
 export function roleTimeOrder(roles: Iterable<string>): string[] {
   const present = new Set(roles);
   const known = ROLE_TIME_KEYS.filter((role) => present.has(role));
   const extra = [...present].filter((role) => !(ROLE_TIME_KEYS as readonly string[]).includes(role)).sort();
+  const overflow = extra.indexOf(ROLE_TIME_OVERFLOW_KEY);
+  if (overflow >= 0 && overflow !== extra.length - 1) {
+    extra.splice(overflow, 1);
+    extra.push(ROLE_TIME_OVERFLOW_KEY);
+  }
   return [...known, ...extra];
+}
+export type RoleDetailPlan = {
+  roleOrder: string[];
+  detailedOrder: string[];
+  detailed: ReadonlySet<string>;
+  overflowKey: string | null;
+  overflowCount: number;
+  roleLabels: Record<string, string>;
+};
+/** Keeps detail bounded by the existing roleOrder cap and folds only explicitly labelled overflow roles into one exact bucket. */
+export function planRoleDetails(entries: Iterable<readonly [string, string]>, limit = ROLE_TIME_DETAIL_LIMIT): RoleDetailPlan {
+  const labels = new Map<string, string>();
+  for (const [key, label] of entries) if (key !== ROLE_TIME_OVERFLOW_KEY && !labels.has(key)) labels.set(key, label);
+  const order = roleTimeOrder(labels.keys());
+  const overflow = order.length > limit;
+  const detailCount = overflow ? Math.max(0, limit - 1) : order.length;
+  const detailedOrder = order.slice(0, detailCount);
+  const overflowCount = overflow ? order.length - detailCount : 0;
+  const overflowKey = overflow ? ROLE_TIME_OVERFLOW_KEY : null;
+  const roleOrder = overflowKey ? [...detailedOrder, overflowKey] : [...detailedOrder];
+  const roleLabels: Record<string, string> = {};
+  for (const key of detailedOrder) Object.defineProperty(roleLabels, key, { value: labels.get(key) ?? roleTimeLabel(key), enumerable: true, writable: true, configurable: true });
+  if (overflowKey) Object.defineProperty(roleLabels, overflowKey, { value: `Other roles (${overflowCount})`, enumerable: true, writable: true, configurable: true });
+  return { roleOrder, detailedOrder, detailed: new Set(detailedOrder), overflowKey, overflowCount, roleLabels };
+}
+export function roleSecondsRecord(map: ReadonlyMap<string, number>, plan: RoleDetailPlan): Record<string, number> {
+  const entries: [string, number][] = [];
+  let overflow = 0;
+  for (const role of plan.detailedOrder) {
+    const seconds = map.get(role);
+    if (seconds !== undefined) entries.push([role, seconds]);
+  }
+  for (const [role, seconds] of map) {
+    if (plan.detailed.has(role)) continue;
+    if (plan.overflowKey) overflow += seconds;
+    else entries.push([role, seconds]);
+  }
+  if (plan.overflowKey && overflow > 0) entries.push([plan.overflowKey, overflow]);
+  return Object.fromEntries(entries);
 }
 
 const count = z.number().finite().nonnegative();
 const roleName = z.string().min(1).max(120);
+const roleLabel = z.string().min(1).max(ROLE_LABEL_LIMIT);
 const positiveSeconds = z.number().finite().positive();
 const roleSecondsMap = z.record(roleName, positiveSeconds);
 const roleCountsShape = {
@@ -134,7 +234,9 @@ export const liveRoleTimingSchema = z.object({
   unsupportedBy: z.string().min(1).max(32).nullable(),
   rowsSupported: z.boolean(),
   hasRoleTime: z.boolean(),
-  roleOrder: z.array(roleName).max(512),
+  roleOrder: z.array(roleName).max(ROLE_TIME_DETAIL_LIMIT),
+  roleLabels: z.record(roleName, roleLabel).optional(),
+  roleOverflow: count.optional(),
   scaleMaxSeconds: count,
   scope: roleTimeBreakdownSchema,
   rows: z.array(z.object({ key: z.string().max(8192), ...roleCountsShape }).superRefine(validateRoleBreakdown)).max(100_000),
@@ -144,6 +246,7 @@ export const liveRoleTimingSchema = z.object({
     if (order.has(role)) context.addIssue({ code: "custom", message: `Duplicate role-time role ${role}` });
     order.add(role);
   }
+  for (const role of Object.keys(value.roleLabels ?? {})) if (!order.has(role)) context.addIssue({ code: "custom", message: `Role label ${role} is missing from the role order` });
   const rolesOf = (breakdown: RoleTimeBreakdown) => [...Object.keys(breakdown.roleSeconds), ...Object.keys(breakdown.epicOnlyRoles), ...Object.keys(breakdown.unattributedRoles)];
   for (const role of [...rolesOf(value.scope), ...value.rows.flatMap(rolesOf)]) if (!order.has(role)) context.addIssue({ code: "custom", message: `Role ${role} is missing from the role order` });
   const tolerance = (seconds: number) => Math.max(1e-6, Math.abs(seconds) * 1e-9);
@@ -239,6 +342,8 @@ export type RoleTimeSummary = {
   rowsSupported: boolean;
   period: { from: string; to: string };
   roleOrder: string[];
+  roleLabels?: Record<string, string>;
+  roleOverflow?: number;
   hasRoleTime: boolean;
   scaleMaxSeconds: number;
   scope: RoleTimeBreakdown;
@@ -258,6 +363,8 @@ export function liveRoleSummary(roleTime: LiveRoleTiming, period: RoleTimeSummar
     rowsSupported: roleTime.rowsSupported,
     period,
     roleOrder: roleTime.roleOrder,
+    roleLabels: roleTime.roleLabels ?? {},
+    roleOverflow: roleTime.roleOverflow ?? 0,
     hasRoleTime: roleTime.hasRoleTime,
     scaleMaxSeconds: roleTime.scaleMaxSeconds,
     scope: roleTime.scope,
@@ -266,28 +373,38 @@ export function liveRoleSummary(roleTime: LiveRoleTiming, period: RoleTimeSummar
 }
 
 const emptyRoleTime = (): RoleTimeBreakdown => ({ totalSeconds: 0, roleSeconds: {}, epicOnlySeconds: 0, epicOnlyRoles: {}, unattributedSeconds: 0, unattributedRoles: {} });
-function addRoleTime(target: RoleTimeBreakdown, record: StageRoleTimeData): void {
+type RoleTimeAccumulator = { totalSeconds: number; roleSeconds: Map<string, number>; epicOnlySeconds: number; epicOnlyRoles: Map<string, number>; unattributedSeconds: number; unattributedRoles: Map<string, number> };
+const emptyRoleTimeAccumulator = (): RoleTimeAccumulator => ({ totalSeconds: 0, roleSeconds: new Map(), epicOnlySeconds: 0, epicOnlyRoles: new Map(), unattributedSeconds: 0, unattributedRoles: new Map() });
+const addRoleSeconds = (map: Map<string, number>, role: string, seconds: number): void => { map.set(role, (map.get(role) ?? 0) + seconds); };
+function addRoleTime(target: RoleTimeAccumulator, role: string, record: StageRoleTimeData): void {
   target.totalSeconds += record.seconds;
-  target.roleSeconds[record.role] = (target.roleSeconds[record.role] ?? 0) + record.seconds;
+  addRoleSeconds(target.roleSeconds, role, record.seconds);
   if ((record.ticket ?? "") === "" && (record.epic ?? "") !== "") {
     target.epicOnlySeconds += record.seconds;
-    target.epicOnlyRoles[record.role] = (target.epicOnlyRoles[record.role] ?? 0) + record.seconds;
+    addRoleSeconds(target.epicOnlyRoles, role, record.seconds);
   }
   if ((record.ws ?? "") === "") {
     target.unattributedSeconds += record.seconds;
-    target.unattributedRoles[record.role] = (target.unattributedRoles[record.role] ?? 0) + record.seconds;
+    addRoleSeconds(target.unattributedRoles, role, record.seconds);
   }
 }
+const breakdownOfAccumulator = (acc: RoleTimeAccumulator, plan: RoleDetailPlan): RoleTimeBreakdown => ({
+  totalSeconds: acc.totalSeconds,
+  roleSeconds: roleSecondsRecord(acc.roleSeconds, plan),
+  epicOnlySeconds: acc.epicOnlySeconds,
+  epicOnlyRoles: roleSecondsRecord(acc.epicOnlyRoles, plan),
+  unattributedSeconds: acc.unattributedSeconds,
+  unattributedRoles: roleSecondsRecord(acc.unattributedRoles, plan),
+});
 export const ROLE_TIME_SCOPES = ["ws", "epic", "ticket"] as const;
 const ROLE_SCOPES = new Set<string>(ROLE_TIME_SCOPES);
 /** Role time follows Workstream, Epic and Ticket scope. A selected ticket keeps its scope above sessions. */
 export function deriveRoleTiming(data: StageTiming, scope: StageRoleScope): RoleTimeSummary {
   const period = { from: scope.period.from, to: scope.period.to };
-  const roleOrder = roleTimeOrder(data.roleTime.map((record) => record.role));
-  const base = { period, roleOrder, hasRoleTime: data.roleTime.length > 0 };
+  const hasRoleTime = data.roleTime.length > 0;
   const unsupported = scope.path.find((step) => !ROLE_SCOPES.has(step.by));
   if (unsupported) {
-    return { ...base, supported: false, unsupportedBy: unsupported.by, rowsSupported: false, scaleMaxSeconds: 0, scope: emptyRoleTime(), rows: {} };
+    return { period, roleOrder: [], roleLabels: {}, roleOverflow: 0, hasRoleTime, supported: false, unsupportedBy: unsupported.by, rowsSupported: false, scaleMaxSeconds: 0, scope: emptyRoleTime(), rows: {} };
   }
   const startMs = Number.isFinite(osloMidnight(period.from)) ? osloMidnight(period.from) : -Infinity;
   const endMs = Number.isFinite(osloMidnight(period.to)) ? osloMidnight(addDays(period.to, 1)) : Infinity;
@@ -301,18 +418,30 @@ export function deriveRoleTiming(data: StageTiming, scope: StageRoleScope): Role
     return (record.ticket ?? "") === step.value;
   });
   const matched = data.roleTime.filter((record) => inPeriod(record) && matchesPath(record));
+  const roleCache = new Map<string, { key: string; label: string }>();
+  const roleFor = (raw: string) => {
+    let role = roleCache.get(raw);
+    if (!role) { role = roleOfRaw(raw); roleCache.set(raw, role); }
+    return role;
+  };
+  const labelEntries = new Map<string, string>();
+  for (const record of data.roleTime) { const role = roleFor(record.role); if (!labelEntries.has(role.key)) labelEntries.set(role.key, role.label); }
+  const plan = planRoleDetails(labelEntries);
+  const resolved = matched.map((record) => ({ record, key: roleFor(record.role).key }));
   const rowsSupported = ROLE_SCOPES.has(scope.group);
-  const summary: RoleTimeBreakdown = emptyRoleTime();
-  const rows: Record<string, RoleTimeBreakdown> = {};
-  for (const record of matched) {
-    addRoleTime(summary, record);
+  const summary = emptyRoleTimeAccumulator(), rows = new Map<string, RoleTimeAccumulator>();
+  for (const { record, key: role } of resolved) {
+    addRoleTime(summary, role, record);
     if (!rowsSupported) continue;
     const key = scope.group === "ws" ? record.ws ?? "" : scope.group === "epic" ? record.epic ?? "" : record.ticket ?? "";
-    const row = rows[key] ?? (rows[key] = emptyRoleTime());
-    addRoleTime(row, record);
+    let row = rows.get(key);
+    if (!row) rows.set(key, row = emptyRoleTimeAccumulator());
+    addRoleTime(row, role, record);
   }
-  const scaleMaxSeconds = Math.max(summary.totalSeconds, ...Object.values(rows).map((row) => row.totalSeconds), 0);
-  return { ...base, supported: true, unsupportedBy: null, rowsSupported, scaleMaxSeconds, scope: summary, rows };
+  const scopeSeconds = breakdownOfAccumulator(summary, plan);
+  const rowBreakdowns = Object.fromEntries([...rows].map(([key, row]) => [key, breakdownOfAccumulator(row, plan)]));
+  const scaleMaxSeconds = Math.max(scopeSeconds.totalSeconds, ...Object.values(rowBreakdowns).map((row) => row.totalSeconds), 0);
+  return { period, roleOrder: plan.roleOrder, roleLabels: plan.roleLabels, roleOverflow: plan.overflowCount, hasRoleTime, supported: true, unsupportedBy: null, rowsSupported, scaleMaxSeconds, scope: scopeSeconds, rows: rowBreakdowns };
 }
 
 /** Exact role duration in hours, minutes or seconds; missing stays a dash, never zero. */

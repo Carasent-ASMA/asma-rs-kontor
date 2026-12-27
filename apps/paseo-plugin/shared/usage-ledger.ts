@@ -10,12 +10,15 @@ import {
   liveRoleTimingSchema,
   liveTimelinesSchema,
   parseTimestamp,
-  roleTimeOrder,
+  planRoleDetails,
+  roleOfRaw,
+  roleSecondsRecord,
   stageTimingSchema,
   type LiveRoleTiming,
   type LiveTicketTimeline,
   type LiveTimelines,
   type LiveTimelinePr,
+  type RoleDetailPlan,
   type RoleTimeBreakdown,
 } from "./tokenomics-stages";
 
@@ -48,7 +51,9 @@ export const SPLIT_ORDER = {
   vendor: ["OpenAI", "Anthropic", "DeepSeek", "Z.ai", "OpenRouter"], tool: ["Codex", "Claude Code", "OpenCode", "Copilot CLI"],
 } as const satisfies Record<keyof typeof USAGE_SPLITS, readonly string[]>;
 const ROLE_NAMES: Record<string, string> = { SWE: "Builder (SWE)", ADAM: "Adam (lead chats)", QA: "QA", REV: "PR reviewer", LSA: "Architect lead (LSA)", TPM: "Program manager (TPM)", AUD: "Auditor", SA: "Architect (SA)", ECW: "Watchdog", COMMITTEE: "Committee", ADVISOR: "Advisor", DIRECT: "Direct chat, no seat", OTHER: "Chat without a role" };
-export const splitName = (split: keyof typeof USAGE_SPLITS, key: string) => split === "role" ? ({ LSA: "LSA", TPM: "TPM", SWE: "SWE", ADAM: "Adam", AUD: "Auditor", SA: "Architect", ECW: "Watchdog", DIRECT: "Direct chat", REV: "PR review", OTHER: "No role" }[key] ?? ROLE_NAMES[key] ?? key) : key;
+const ROLE_SPLIT_NAMES: Record<string, string> = { LSA: "LSA", TPM: "TPM", SWE: "SWE", ADAM: "Adam", AUD: "Auditor", SA: "Architect", ECW: "Watchdog", DIRECT: "Direct chat", REV: "PR review", OTHER: "No role" };
+const ownName = (names: Readonly<Record<string, string>>, key: string): string | undefined => Object.hasOwn(names, key) ? names[key] : undefined;
+export const splitName = (split: keyof typeof USAGE_SPLITS, key: string) => split === "role" ? (ownName(ROLE_SPLIT_NAMES, key) ?? ownName(ROLE_NAMES, key) ?? key) : key;
 const NONE: Partial<Record<UsageGroup, string>> = { ws: "No workstream", epic: "No epic", ticket: "No ticket" };
 /** The next question when a row is opened: which epics, which tickets, which sessions. */
 export function nextGroup(by: UsageGroup, value: string, path: readonly { by: UsageGroup }[]): UsageGroup {
@@ -99,7 +104,6 @@ type RoleAccumulator = { totalSeconds: number; roleSeconds: Map<string, number>;
 const emptyRoleAccumulator = (): RoleAccumulator => ({ totalSeconds: 0, roleSeconds: new Map(), epicOnlySeconds: 0, epicOnlyRoles: new Map(), unattributedSeconds: 0, unattributedRoles: new Map() });
 const emptyRoleBreakdown = (): RoleTimeBreakdown => ({ totalSeconds: 0, roleSeconds: {}, epicOnlySeconds: 0, epicOnlyRoles: {}, unattributedSeconds: 0, unattributedRoles: {} });
 const addSeconds = (map: Map<string, number>, key: string, seconds: number): void => { map.set(key, (map.get(key) ?? 0) + seconds); };
-const roleKeyOf = (s: Session): string => (s[8] || "OTHER").slice(0, 120);
 function addRoleFact(target: RoleAccumulator, role: string, seconds: number, s: Session): void {
   if (!(seconds > 0)) return;
   target.totalSeconds += seconds;
@@ -108,20 +112,14 @@ function addRoleFact(target: RoleAccumulator, role: string, seconds: number, s: 
   if (!ticket && epic) { target.epicOnlySeconds += seconds; addSeconds(target.epicOnlyRoles, role, seconds); }
   if (!(s[5] ?? "")) { target.unattributedSeconds += seconds; addSeconds(target.unattributedRoles, role, seconds); }
 }
-function orderedRoleSeconds(map: Map<string, number>, order: readonly string[]): Record<string, number> {
-  const out: Record<string, number> = {}, seen = new Set(order);
-  for (const role of order) { const seconds = map.get(role); if (seconds !== undefined) out[role] = seconds; }
-  for (const [role, seconds] of map) if (!seen.has(role)) out[role] = seconds;
-  return out;
-}
-function breakdownOf(acc: RoleAccumulator, order: readonly string[]): RoleTimeBreakdown {
+function breakdownOf(acc: RoleAccumulator, plan: RoleDetailPlan): RoleTimeBreakdown {
   return {
     totalSeconds: acc.totalSeconds,
-    roleSeconds: orderedRoleSeconds(acc.roleSeconds, order),
+    roleSeconds: roleSecondsRecord(acc.roleSeconds, plan),
     epicOnlySeconds: acc.epicOnlySeconds,
-    epicOnlyRoles: orderedRoleSeconds(acc.epicOnlyRoles, order),
+    epicOnlyRoles: roleSecondsRecord(acc.epicOnlyRoles, plan),
     unattributedSeconds: acc.unattributedSeconds,
-    unattributedRoles: orderedRoleSeconds(acc.unattributedRoles, order),
+    unattributedRoles: roleSecondsRecord(acc.unattributedRoles, plan),
   };
 }
 const validTimestamp = (value: string | null | undefined): string | null => typeof value === "string" && parseTimestamp(value) !== null ? value : null;
@@ -149,7 +147,7 @@ export function usageView(d: UsageLedger, q: TokenomicsQuery, revision: string, 
     value === "" ? { label: NONE[group] ?? "Unknown", title: "" }
       : group === "ws" ? { label: workstreams.get(value) ?? value, title: "" }
         : group === "epic" || group === "ticket" ? { label: value, title: d.issues[value]?.[0] ?? "" }
-          : group === "role" ? { label: ROLE_NAMES[value] ?? value, title: "" }
+          : group === "role" ? { label: ownName(ROLE_NAMES, value) ?? value, title: "" }
             : group === "session" ? { label: s?.[1] || value, title: s && s[2] !== s[1] ? s[2] : "" } : { label: value.split("/").at(-1)!, title: value.includes("/") ? value : "" };
 
   const step = length <= 1 ? "hour" : length <= 45 ? "day" : "week";
@@ -166,18 +164,24 @@ export function usageView(d: UsageLedger, q: TokenomicsQuery, revision: string, 
   const tools = new Map<string, { tokens: number; last: number }>(), unpriced = new Map<string, number>();
   const roleSupportedByPath = !path.some((step) => !ROLE_SCOPE_SET.has(step.by)), unsupportedRoleStep = path.find((step) => !ROLE_SCOPE_SET.has(step.by));
   const roleRowsSupported = roleSupportedByPath && ROLE_SCOPE_SET.has(by);
-  const roleScope = emptyRoleAccumulator(), ledgerRoles = new Set<string>();
+  const roleScope = emptyRoleAccumulator(), roleCache = new Map<string, { key: string; label: string }>(), roleLabelsByIdentity = new Map<string, string>();
   let hasActiveTime = false, epic = 0, workstream = 0;
   for (const [i, f] of d.facts.entries()) {
-    const s = d.sessions[f[1]]!, activeSeconds = d.active?.[i] ?? 0, hours = activeSeconds / 3600, role = roleKeyOf(s);
-    if (activeSeconds > 0) { hasActiveTime = true; ledgerRoles.add(role); }
+    const s = d.sessions[f[1]]!, activeSeconds = d.active?.[i] ?? 0, hours = activeSeconds / 3600;
+    if (activeSeconds > 0) hasActiveTime = true;
     if (f[0] >= hi || f[0] < (priorLo ?? lo) || (f[0] < lo && f[0] >= lo - ahead) || !inPath(s, f)) continue;
     const key = valueOf(by, s, f);
     let r = rows.get(key); if (!r) rows.set(key, r = { sum: blank(), prior: 0, parts: new Map(), session: s, last: 0, ...(roleRowsSupported ? { role: emptyRoleAccumulator() } : {}) });
     if (f[0] < lo) { add(prior, f, hours); r.prior += size(f, hours); continue; }
     const part = partOf(s, f), value = size(f, hours), tokens = tokensOf(f);
     add(total, f, hours); add(r.sum, f, hours); r.last = Math.max(r.last, f[0]); r.parts.set(part, (r.parts.get(part) ?? 0) + value);
-    if (roleSupportedByPath) { addRoleFact(roleScope, role, activeSeconds, s); if (r.role) addRoleFact(r.role, role, activeSeconds, s); }
+    if (roleSupportedByPath && activeSeconds > 0) {
+      const rawRole = s[8] || "OTHER";
+      let role = roleCache.get(rawRole);
+      if (!role) { role = roleOfRaw(rawRole); roleCache.set(rawRole, role); }
+      if (!roleLabelsByIdentity.has(role.key)) roleLabelsByIdentity.set(role.key, role.label);
+      addRoleFact(roleScope, role.key, activeSeconds, s); if (r.role) addRoleFact(r.role, role.key, activeSeconds, s);
+    }
     const b = series[bucketOf(f[0])]!;
     b.tokens += tokens; b.cost += f[8]; b.hours += hours; b.requests += f[7]; b.parts.set(part, (b.parts.get(part) ?? 0) + value);
     if (s[6]) epic += tokens; if (s[5]) workstream += tokens;
@@ -189,14 +193,16 @@ export function usageView(d: UsageLedger, q: TokenomicsQuery, revision: string, 
   const noteOf = (key: string, r: (typeof ranked)[number][1]) => by === "session" ? [splitName("role", r.session[8]), r.session[3], `last ${day(dayOf(r.last * 3600000))}`].join(" · ")
     : [key && (by === "epic" || by === "ticket") ? d.issues[key]?.[1] ?? "" : "", `${r.sum.ids.size.toLocaleString("en-US")} ${r.sum.ids.size === 1 ? "session" : "sessions"}`].filter(Boolean).join(" · ");
   const months: string[] = []; for (let m = today.slice(0, 7); m >= first.slice(0, 7); m = addDays(`${m}-01`, -1).slice(0, 7)) months.push(m);
-  const roleOrder = roleTimeOrder(ledgerRoles), visibleRows = ranked.slice(0, limit);
+  const visibleRows = ranked.slice(0, limit);
+  const rolePlan = planRoleDetails(roleLabelsByIdentity);
   let roleTime: LiveRoleTiming | undefined;
   if (d.active !== undefined) {
-    const roleRows = roleRowsSupported ? visibleRows.map(([key, r]) => ({ key, ...breakdownOf(r.role ?? emptyRoleAccumulator(), roleOrder) })) : [];
-    const scope = roleSupportedByPath ? breakdownOf(roleScope, roleOrder) : emptyRoleBreakdown();
+    const roleRows = roleRowsSupported ? visibleRows.map(([key, r]) => ({ key, ...breakdownOf(r.role ?? emptyRoleAccumulator(), rolePlan) })) : [];
+    const scope = roleSupportedByPath ? breakdownOf(roleScope, rolePlan) : emptyRoleBreakdown();
     roleTime = {
       supported: roleSupportedByPath, unsupportedBy: unsupportedRoleStep?.by ?? null, rowsSupported: roleRowsSupported,
-      hasRoleTime: hasActiveTime, roleOrder, scaleMaxSeconds: roleRows.reduce((max, row) => Math.max(max, row.totalSeconds), scope.totalSeconds),
+      hasRoleTime: hasActiveTime, roleOrder: rolePlan.roleOrder, roleLabels: rolePlan.roleLabels, roleOverflow: rolePlan.overflowCount,
+      scaleMaxSeconds: roleRows.reduce((max, row) => Math.max(max, row.totalSeconds), scope.totalSeconds),
       scope, rows: roleRows,
     };
   }
@@ -242,9 +248,12 @@ export function usageView(d: UsageLedger, q: TokenomicsQuery, revision: string, 
         if (!meta.has(ticketKey)) meta.set(ticketKey, { ws: s[5] ?? "", epic: s[6] ?? null });
         const activeSeconds = d.active?.[i] ?? 0; if (!(activeSeconds > 0)) continue;
         const day = dayOf(f[0] * 3600000);
+        const rawRole = s[8] || "OTHER";
+        let role = roleCache.get(rawRole);
+        if (!role) { role = roleOfRaw(rawRole); roleCache.set(rawRole, role); }
         let byDay = dayMaps.get(ticketKey); if (!byDay) dayMaps.set(ticketKey, byDay = new Map());
         let acc = byDay.get(day); if (!acc) byDay.set(day, acc = { totalSeconds: 0, roleSeconds: new Map() });
-        acc.totalSeconds += activeSeconds; addSeconds(acc.roleSeconds, roleKeyOf(s), activeSeconds);
+        acc.totalSeconds += activeSeconds; addSeconds(acc.roleSeconds, role.key, activeSeconds);
       }
       if ([...includedSet].some((key) => !meta.has(key))) {
         for (const s of d.sessions) {
@@ -265,7 +274,7 @@ export function usageView(d: UsageLedger, q: TokenomicsQuery, revision: string, 
           key, summary: (d.issues[key]?.[0] ?? deliverySource?.issues[key]?.sum ?? "").slice(0, 240),
           ws: ws.slice(0, 64), wsLabel: (workstreams.get(ws) ?? ws).slice(0, 120), epic: epic ? epic.slice(0, 64) : null,
           totalSeconds: breakdown.totalSeconds, roleSeconds: { ...breakdown.roleSeconds },
-          days: keptDays.map(([day, acc]) => ({ day, totalSeconds: acc.totalSeconds, roleSeconds: orderedRoleSeconds(acc.roleSeconds, roleOrder) })),
+          days: keptDays.map(([day, acc]) => ({ day, totalSeconds: acc.totalSeconds, roleSeconds: roleSecondsRecord(acc.roleSeconds, rolePlan) })),
           daysTruncated: allDays.length > LIVE_TIMELINE_DAYS,
           delivery: {
             status: available ? "available" : "unavailable", asOf: deliveryAsOf, incomplete: deliveryIncomplete,

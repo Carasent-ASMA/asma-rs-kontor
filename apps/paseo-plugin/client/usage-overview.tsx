@@ -8,7 +8,7 @@ import { chartColors } from "./tokenomics-charts";
 import { reportHours, reportMoney, reportNumber } from "./tokenomics-format";
 import { LiveTicketTimelineDisclosure, RoleTimeLine, RoleTimeScope, TicketTimelineDisclosure, roleTimeDuration } from "./tokenomics-stages";
 import type { TokenomicsQuery } from "../shared/tokenomics";
-import { deriveRoleTiming, deriveStageTiming, formatRoleSeconds, formatRoleShare, liveRoleSummary, roleTimeLabel, roleTimeOrder, type RoleTimeBreakdown } from "../shared/tokenomics-stages";
+import { deriveRoleTiming, deriveStageTiming, formatRoleSeconds, formatRoleShare, liveRoleSummary, roleSecondsOf, roleTimeLabel, roleTimeOrder, type RoleTimeBreakdown } from "../shared/tokenomics-stages";
 import { nextGroup, splitName, SPLIT_ORDER, USAGE_GROUPS, USAGE_MEASURES, USAGE_SPLITS, type UsageGroup, type UsageTotals, type UsageView } from "../shared/usage-ledger";
 
 type Usage = TokenomicsQuery["usage"];
@@ -137,7 +137,7 @@ export function UsageOverview({ view, usage, colors, compact, busy, onUsage }: {
         const duration = roleTimeDuration(breakdown.totalSeconds);
         const roleShare = breakdown.totalSeconds > 0 ? formatRoleShare(breakdown.totalSeconds, roleSummary.scope.totalSeconds) : "—";
         const roleShareText = `${roleShare} of time`;
-        const roleLineText = roleTimeOrder([...roleSummary.roleOrder, ...Object.keys(breakdown.roleSeconds)]).filter((role) => (breakdown.roleSeconds[role] ?? 0) > 0).map((role) => `${roleTimeLabel(role)} ${formatRoleSeconds(breakdown.roleSeconds[role])}`).join(", ");
+        const roleLineText = roleTimeOrder([...roleSummary.roleOrder, ...Object.keys(breakdown.roleSeconds)]).filter((role) => (roleSecondsOf(breakdown.roleSeconds, role) ?? 0) > 0).map((role) => `${roleTimeLabel(role, roleSummary.roleLabels)} ${formatRoleSeconds(roleSecondsOf(breakdown.roleSeconds, role))}`).join(", ");
         const rowName = `${r.label}${r.title ? ` ${r.title}` : ""}`;
         const metaLeft = [r.note, breakdown.epicOnlySeconds > 0 ? `Epic-only ${formatRoleSeconds(breakdown.epicOnlySeconds)}` : "", breakdown.unattributedSeconds > 0 ? `Unattributed ${formatRoleSeconds(breakdown.unattributedSeconds)}` : ""].filter(Boolean).join(" · ");
         const metaChange = change ? (measure.id === "act" ? change : `${measure.label} ${change}`) : "";
@@ -153,13 +153,13 @@ export function UsageOverview({ view, usage, colors, compact, busy, onUsage }: {
             </Pressable>
             <Text selectable testID={`role-row-duration-${r.key || "none"}`} style={{ color: breakdown.totalSeconds > 0 ? colors.foreground : colors.foregroundMuted, fontSize: 14, lineHeight: 20, fontWeight: "600", textAlign: "right", minWidth: 70, fontVariant: ["tabular-nums"] }}>{duration}</Text>
           </View>
-          <RoleTimeLine testID={`role-line-${r.key || "none"}`} label={rowName} breakdown={breakdown} roleOrder={roleSummary.roleOrder} scaleMaxSeconds={roleSummary.scaleMaxSeconds} colors={colors} compact={compact} />
+          <RoleTimeLine testID={`role-line-${r.key || "none"}`} label={rowName} breakdown={breakdown} roleOrder={roleSummary.roleOrder} roleLabels={roleSummary.roleLabels} scaleMaxSeconds={roleSummary.scaleMaxSeconds} colors={colors} compact={compact} />
           <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "space-between", columnGap: 8 }}>
             {txt(metaLeft, { muted: true, size: 12, lines: 2 })}
             {txt(metaRight, { muted: true, size: 12, right: true })}
           </View>
           {ticket && stageSummary ? <TicketTimelineDisclosure ticket={ticket} colors={colors} compact={compact} asOfMs={stageSummary.asOfMs} testID={`ticket-timeline-toggle-${ticket.key}`} /> : null}
-          {liveTimeline ? <LiveTicketTimelineDisclosure timeline={liveTimeline} colors={colors} compact={compact} testID={`ticket-timeline-toggle-${liveTimeline.key}`} /> : null}
+          {liveTimeline ? <LiveTicketTimelineDisclosure timeline={liveTimeline} colors={colors} compact={compact} testID={`ticket-timeline-toggle-${liveTimeline.key}`} roleLabels={roleSummary.roleLabels} /> : null}
           {by === "ticket" && r.key && !view.stages && !liveTimeline && view.timelines && view.timelines.omitted > 0 ? <Text testID={`ticket-timeline-omitted-${r.key}`} style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>{`Ticket timeline is not included for ${r.key}; narrow the list to inspect it.`}</Text> : null}
         </View>;
       }
