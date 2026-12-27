@@ -190,8 +190,9 @@ async fn main() -> Result<(), String> {
             let folder = folder(&target.config_dir)?;
             let config = &folder.config;
             let mut models = folder.plan.models.clone();
-            models.reviewer =
-                plan::paired_reviewers(&config.settings, &models.reviewer, &models.advisors);
+            let (reviewers, _) =
+                plan::select_reviewers(&config.settings, &models.reviewer, &models.advisors);
+            models.reviewer = reviewers;
             println!("models: {}", planned(&models));
             let pr = pull_request(&target)?;
             let (room_folder, files) = room::open(&target.work, &pr, None)?;
