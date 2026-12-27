@@ -254,7 +254,7 @@ async fn attempt(
         companies,
     )
     .await?;
-    let labels = BTreeMap::new();
+    let labels = BTreeMap::from([("review-desk".to_owned(), "probe".to_owned())]);
     let asked = desk.ask(model, "REV A", &labels, &prompt, read).await;
     if area.join("written.txt").exists() || room.join("code/written.txt").exists() {
         return Err("a session wrote a file".to_owned());

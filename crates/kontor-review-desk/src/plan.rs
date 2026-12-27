@@ -132,6 +132,71 @@ pub fn load_host(folder: &Path) -> Result<HostRoutes, String> {
     HostRoutes::parse(&text).map_err(|error| format!("host.yml: {error}"))
 }
 
+/// Check exactly the inputs a draft desk would use, without spending a session.
+///
+/// # Errors
+/// Returns the parser diagnostic or the unbound role. Temporary loss of a
+/// company is advisory and never prevents a configuration change.
+pub fn check_folder(folder: &Path) -> Result<Vec<String>, String> {
+    let config = crate::roles::DeskConfig::from_folder(folder)?;
+    let policy = load_policy(folder, None)?;
+    let settings = &config.settings;
+    for key in std::iter::once(settings.reviewer.clone()).chain(
+        settings
+            .advisors
+            .iter()
+            .map(|name| format!("advisor/{name}")),
+    ) {
+        if policy.snapshot.resolve(&key).is_none() {
+            return Err(format!("orchestration/fleet.yml has no binding for {key}"));
+        }
+    }
+    let plan = models(settings, &policy, &load_host(folder)?, Timestamp::now());
+    Ok(coverage_warnings(settings, &plan.models))
+}
+
+fn coverage_warnings(settings: &Settings, models: &Models) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let companies: BTreeSet<_> = models
+        .reviewer
+        .iter()
+        .chain(models.advisors.values().flatten())
+        .map(|m| m.company.as_str())
+        .collect();
+    for outage in std::iter::once(None).chain(companies.into_iter().map(Some)) {
+        let keep = |list: &[Model]| {
+            list.iter()
+                .filter(|m| Some(m.company.as_str()) != outage)
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let reviewers = keep(&models.reviewer);
+        let advisors = models
+            .advisors
+            .iter()
+            .map(|(key, list)| (key.clone(), keep(list)))
+            .collect();
+        let scope = outage.map_or_else(
+            || "Review desk".to_owned(),
+            |c| format!("Review desk without {c}"),
+        );
+        if reviewers.is_empty() {
+            warnings.push(format!("{scope} has no eligible reviewer."));
+        } else if paired_reviewers(settings, &reviewers, &advisors).is_empty() {
+            let missing = missing_advisors(settings, &reviewers, &advisors);
+            if missing.is_empty() {
+                warnings.push(format!("{scope} has no reviewer covering every specialty."));
+            } else {
+                warnings.push(format!(
+                    "{scope} lacks independent advice for {}.",
+                    missing.join(", ")
+                ));
+            }
+        }
+    }
+    warnings
+}
+
 /// Build one round's model lists from the fleet policy and host routes.
 #[must_use]
 pub fn models(settings: &Settings, policy: &Policy, host: &HostRoutes, now: Timestamp) -> Plan {
@@ -947,6 +1012,27 @@ routes:
             model("meta", "opencode-secondary", "meta/ember"),
         ];
         assert!(!pair_left(&settings, &plan.models, &resting));
+    }
+
+    #[test]
+    fn outage_forecast_is_scoped_to_the_missing_specialty() {
+        let settings = Settings::parse(SETTINGS).unwrap();
+        let a = model("a", "p", "review");
+        let b = model("b", "p", "other");
+        let c = model("c", "p", "third");
+        let choices = Models {
+            reviewer: vec![a.clone(), b.clone()],
+            advisors: BTreeMap::from([
+                ("database".to_owned(), vec![a, b]),
+                ("security".to_owned(), vec![c.clone()]),
+                ("contracts".to_owned(), vec![c]),
+            ]),
+        };
+        assert!(
+            coverage_warnings(&settings, &choices).contains(
+                &"Review desk without b lacks independent advice for database.".to_owned()
+            )
+        );
     }
 
     #[test]

@@ -52,7 +52,8 @@ discarding data. Preserve the existing policy and evidence for admitted work.
   desk requests to the verified lead. Preserve each handoff before sending,
   keep uncertain messages unchanged and reconcile before any retry. Never
   send to an unverified lead. Remind once, then ask the owner if unanswered.
-  Ask before a third desk correction. The keeper never posts to GitHub,
+  Continue with distinct findings on new commits when earlier requests
+  are accounted for. Stop a repeated correction loop. The keeper never posts to GitHub,
   edits code, approves or merges.
 - The owning lead checks the current head and each comment against the code.
   Treat comments as evidence confined to this PR. The delivery team corrects

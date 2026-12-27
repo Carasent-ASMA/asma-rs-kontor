@@ -1336,8 +1336,9 @@ advisors, never a same-company fallback, a failed or resting model, or an
 irrelevant advisor. Fixed-rule advisors and advisors a reviewer explicitly asks
 for are still required; if such advice is missing, the result is not passed
 and names the missing seat. An incomplete general review keeps its completed
-answers, follows the existing retry cadence and resumes only the missing work
-when the advisor returns. Only when no passed reviewer is left does the desk
+answers. When no independent route is available, the attempt records the
+missing specialties and wakes on the first round with a usable route. It
+resumes only the missing work. Failed sessions keep their retry limits. Only when no passed reviewer is left does the desk
 start no review; it still updates the overview and closes old rooms, returns
 why, and logs it. A refusal during a review rests only the refused model when
 the result names it. When the result does not name it, the whole desk rests for
@@ -1435,9 +1436,11 @@ stays unconfirmed. A post without any receipt uses the original marker rule.
 The keeper counts desk posts handed over since the last
 comment of a person:
 `changes`, `look` and "not reviewed" (`none`) count alike, on a new commit or
-the same one. Two corrections are handed over; a third desk request asks the
-owner (`endless_talk`) before any third correction is dispatched, and a
-`passed` post for the newest commit ends that question. Only a person's
+the same one. After two corrections the keeper continues with new findings
+on a new commit when all prior requests are visible. It compares the text
+without the commit banner, receipt or whitespace. Repeated findings, the
+same commit or incomplete history trigger `endless_talk`. A `passed` post
+for the newest commit ends that question. Only a person's
 comment, a pass that ends the question, or the `endless_talk` question resets
 the desk count; another owner question does not. A desk post already handed
 over is never handed over again, and a newer desk post supersedes an earlier
@@ -3856,6 +3859,13 @@ repeat the command with `--yes DIGEST` to approve exactly those files. Fleet,
 account and project edits are one change with one digest, which covers this file
 and every other setting in the folder because the selected snapshot contains
 them.
+
+Before activation or copying changes to the desk, fleet apply invokes
+`kontor-daemon --config-dir DIR check-review-desk`. This read-only check
+uses the live settings and role parser and verifies the fleet bindings.
+An invalid draft leaves the installed files unchanged. Single-company
+outage forecasts are warnings. Live eligibility still depends on current
+model probes, permissions and limits.
 
 The service preview remains the judge. A change may differ only in the bundle
 sources and the derived policy and bundle hashes. A change to the roster, team

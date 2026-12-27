@@ -99,6 +99,14 @@ class Kontor:
         return f"{target} = {{\n\targuments = {{\n{lines}\t}}\n{pid}}}\n"
 
     def run(self, args, **options):
+        if args[-1] == "check-review-desk":
+            assert Path(args[0]) == self.program
+            assert Path(args[2]) == self.config
+            if self.fault == "desk":
+                return subprocess.CompletedProcess(
+                    args, 1, b'{"error":"unknown field ccompanies"}\nERROR kontor_daemon the command did not run\n', b""
+                )
+            return subprocess.CompletedProcess(args, 0, b'{"warnings":[]}', b"")
         if args[0] == "/bin/launchctl":
             self.events.append(args[1])
             if args[1] == "kill":
@@ -1391,6 +1399,19 @@ def add_desk(kontor, settings=DESK_SETTINGS, roles=DESK_ROLES):
         (root / "orchestration/review-desk.yml").write_text(settings)
         (root / "packs/advisors.yml").write_text(roles)
     kontor.project.current(force=True)
+
+
+def test_parser_refusal_keeps_the_active_desk_and_fleet(kontor):
+    add_desk(kontor)
+    before = kontor.project.selected()
+    kontor.fault = "desk"
+    (kontor.config / "orchestration/review-desk.yml").write_text(
+        DESK_SETTINGS.replace("companies:", "ccompanies:"))
+    with pytest.raises(apply.ApplyError, match="unknown field ccompanies"):
+        change(kontor)
+    assert (kontor.folder / "orchestration/review-desk.yml").read_text() == DESK_SETTINGS
+    assert not kontor.events
+    assert kontor.project.selected() == before
 
 
 def test_desk_settings_and_roles_are_shown_and_copied_without_restart(kontor):

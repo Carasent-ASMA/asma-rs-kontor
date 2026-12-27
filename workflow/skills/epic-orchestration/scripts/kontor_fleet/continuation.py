@@ -1978,6 +1978,17 @@ def transport_error(error: str, provider: str | None = None) -> bool:
     """Known connection failures only. Never capacity, provider exit or handoff."""
     if provider == "opencode" and re.fullmatch(r"The operation timed out\.", error):
         return True
+    if provider == "opencode":
+        # Match the local bridge's terminal failure, never a command's
+        # arbitrary connection error or a refusal from an external endpoint.
+        stopped = re.fullmatch(
+            r"OpenCode server at http://127\.0\.0\.1:([1-9][0-9]{0,4}) stopped accepting connections\n"
+            r"caused by: fetch failed\ncaused by: connect ECONNREFUSED 127\.0\.0\.1:\1\n"
+            r"exit code: ECONNREFUSED",
+            error,
+        )
+        if stopped and int(stopped[1]) <= 65535:
+            return True
     return bool(
         re.fullmatch(
             r"(?:Connection reset by peer|ECONNRESET|ETIMEDOUT|Request timed out|"
