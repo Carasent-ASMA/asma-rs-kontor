@@ -28,7 +28,7 @@ export function sessionRowDetails(entry: DirectoryEntry, labelsComplete = false,
     ...(direct && entry.pendingPermissionCount > 0 ? [{ label: "Wait reason", value: `Permission requested (${entry.pendingPermissionCount} pending)` }] : []),
     ...(refusal ? [{ label: "Provider signal", value: signals[refusal] + " · session snapshot" }] : []),
     // An idle seat can be reused with its original labels. They cannot identify the current goal or a recovery.
-    ...(labelsComplete && entry.catalogCopyAt === undefined && entry.labels.orchestration === "paseo-direct"
+    ...(direct && labelsComplete && entry.labels.orchestration === "paseo-direct"
       ? [{ label: "Fleet wait and recovery", value: fleet ?? "Unavailable in this session snapshot." }] : []),
     { label: "Background work", value: backgroundWorkDetail(entry) },
     { label: "Archive membership", value: entry.archivedAt === null ? "Not archived" : `Archived · ${entry.archivedAt}` },

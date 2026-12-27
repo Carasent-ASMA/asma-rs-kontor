@@ -21,8 +21,10 @@ describe("compact session row content", () => {
       workspaceId: null, status: "error", providerSignal: "unavailable" });
     const values = (e: DirectoryEntry, labels: boolean) => Object.fromEntries(sessionRowDetails(e, labels).map(v => [v.label, v.value]));
     expect(values(source, false)).not.toHaveProperty("Fleet wait and recovery");
-    expect(values(source, true)).toMatchObject({ "Native project ID": "Unavailable", "Native workspace ID": "Unavailable" });
+    expect(values(source, true)).toMatchObject({ "Native project ID": "Unavailable", "Native workspace ID": "Unavailable",
+      "Fleet wait and recovery": "Unavailable in this session snapshot." });
     expect(values({ ...source, archivedAt: source.updatedAt }, true)).not.toHaveProperty("Provider signal");
+    expect(values({ ...source, archivedAt: source.updatedAt }, true)).not.toHaveProperty("Fleet wait and recovery");
     const copy = values({ ...source, catalogCopyAt: null }, true);
     expect(copy).not.toHaveProperty("Fleet wait and recovery");
     expect(copy).not.toHaveProperty("Provider signal");
