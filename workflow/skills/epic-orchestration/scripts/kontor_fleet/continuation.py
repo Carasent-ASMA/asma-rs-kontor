@@ -2469,10 +2469,6 @@ def _codex_creation(state, fields, request, calls, cwd):
         raise ValueError("Unbound Codex lookup.")
 
     # This provider reports shell completions in detail, without OpenCode metadata.
-    # Require the exact ordered commands from the original brief, including the
-    # expected failing lookup. A substitute for a requested successful probe is not evidence.
-    brief = "\n" + fields["brief"] + "\n"
-    cursor = 0
     for i, row in enumerate(calls):
         detail = row["detail"]
         command = detail["command"]
@@ -2483,17 +2479,16 @@ def _codex_creation(state, fields, request, calls, cwd):
                            or type(detail["exitCode"]) is not int or detail["exitCode"] != 0))
                 or not isinstance(command, str) or len(command) > 16384):
             raise ValueError("Unexpected Codex shell evidence.")
-        token = "\n" + command + "\n"
-        at = brief.find(token)
-        if at < cursor or brief.find(token, at + 1) >= 0:
-            raise ValueError("Expected one ordered command in the assignment.")
-        cursor = at + len(token) - 1
 
     read, write, check = (row["detail"] for row in calls)
     match = re.fullmatch(r"ls -ld ([A-Za-z_]\w*\.py)", read["command"], re.ASCII)
     if not match:
         raise ValueError("Expected a single module lookup.")
     path = Path(cwd) / match[1]
+    if not re.search(
+        r"(?<![\w./-])" + re.escape(path.name) + r"(?![\w/-]|\.\w)", fields["brief"]
+    ):
+        raise ValueError("The brief must name the created module.")
     # Reconstruct the complete exclusive write from one bounded bytes literal.
     # The caller separately proves the only changed file has exactly those bytes.
     prefix = f"""python3 -I -B - <<'PY'

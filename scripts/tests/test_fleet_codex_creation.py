@@ -43,8 +43,7 @@ PY"""
         item("create", create, f"CREATED {digest}\n"),
         item("check", check, "OK\n"),
     ]
-    brief = "\n".join([creation.FIELDS["brief"], missing, create, check])
-    return dict(creation.FIELDS, brief=brief), calls
+    return dict(creation.FIELDS), calls
 
 
 def test_codex_rejects_self_reported_success(checkout):
@@ -85,7 +84,7 @@ def test_exact_codex_creation(checkout):
         (attempt, dict(provider="opencode")), (attempt, dict(accepted_id="other")),
         (attempt, dict(prompt_hash=d._sha("other"))), (attempt, dict(reuse={})),
         (state, dict(watch_rechecks=False)), (recovery, dict(attempts=[{}])),
-        (recovery, dict(checkout="other")), (fields, dict(brief=creation.FIELDS["brief"])),
+        (recovery, dict(checkout="other")),
         (read["detail"], dict(cwd="/other")), (read["detail"], dict(exitCode=True)),
         (read["detail"], dict(output="ls: another.py: No such file or directory\n")),
         (read, dict(error={"message": "Permission denied"})), (write, dict(callId="read")),
@@ -98,32 +97,30 @@ def test_exact_codex_creation(checkout):
         with patch.dict(obj, change), pytest.raises(ValueError):
             verify()
     for sequence in ([read, read, write, check], [write, read, check]):
-        brief = "\n".join([creation.FIELDS["brief"], *(row["detail"]["command"] for row in sequence)])
-        with patch.dict(fields, brief=brief), patch.dict(rows[2], text=brief), \
-                patch.dict(attempt, prompt_hash=d._sha(brief)), pytest.raises(ValueError):
-            verify()
+        changed = rows[:3] + sequence + rows[-1:]
+        with pytest.raises(ValueError):
+            d.continuation.created_checkpoint(state, fields, checkout, changed)
     # Even a requested shell must prove the right effect independently.
     for tool, old, new in (
         (read, "sample.py", "other.py"), (write, "sample.py", "other.py"),
         (write, "'xb'", "'wb'"), (write, "os.fsync(f.fileno())", "pass"),
-        (write, "data=b", "data="), (check, "-B -E", "-B"),
+        (write, "data=b", "data="), (check, "-B -E -S", "-B -E"),
         (check, "sample.run()", "other.run()"), (check, "assert sample.run() == 1", "pass"),
     ):
         original = tool["detail"]["command"]
         command = original.replace(old, new)
-        brief = fields["brief"].replace(original, command)
-        assert brief != fields["brief"]
-        with patch.dict(tool["detail"], command=command), patch.dict(fields, brief=brief), \
-                patch.dict(rows[2], text=brief), patch.dict(attempt, prompt_hash=d._sha(brief)), \
-                pytest.raises(ValueError):
+        assert command != original
+        with patch.dict(tool["detail"], command=command), pytest.raises(ValueError):
             verify()
     original = check["detail"]["command"]
     command = original.replace("print('OK')\n", "")
-    brief = fields["brief"].replace(original, command)
-    assert brief != fields["brief"]
-    with patch.dict(check["detail"], command=command, output=""), patch.dict(fields, brief=brief), \
-            patch.dict(rows[2], text=brief), patch.dict(attempt, prompt_hash=d._sha(brief)), \
-            pytest.raises(ValueError):
+    assert command != original
+    with patch.dict(check["detail"], command=command, output=""), pytest.raises(ValueError):
+        verify()
+    bad = "Create the module.\n" + MARKER
+    with patch.dict(fields, brief=bad), patch.dict(rows[2], text=bad), \
+            patch.dict(attempt, prompt_hash=d._sha(bad)), \
+            pytest.raises(ValueError, match="name the created module"):
         verify()
     module.write_text("different")
     with pytest.raises(ValueError):

@@ -537,10 +537,11 @@ the brief and request that exact reply after saving partial work. A
 `checkpoint` is unfinished. One such continuation requires changed
 files. Repeated worktree evidence stops recovery with `no_progress`.
 
-For a watched first checkpoint, a missing-file read can be reconciled
-when the same turn creates the named Python module at the clean checkout
-root and a Python check imports it, asserts against it and exits zero.
-End the check with a literal nonempty success message such as
+For a watched first checkpoint, a missing-file read or lookup can be
+reconciled when the same turn creates the named Python module at the
+clean checkout root and a Python check imports it, asserts against it
+and exits zero. The brief must name the module. End the check with a
+literal nonempty success message such as
 `print("OK")`. For an expected partial failure, print the message in
 the `NotImplementedError` handler. The complete output must match that
 message and its newline. A module can also print that line and exit
