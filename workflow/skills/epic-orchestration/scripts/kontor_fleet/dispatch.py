@@ -8,6 +8,7 @@ is reconciled by identity and cannot cause a second attempt.
 from __future__ import annotations
 
 import hashlib
+import importlib
 import json
 import os
 import re
@@ -2584,6 +2585,20 @@ def _policy(path: Path, binding: str, role: str, *, live: bool = True) -> dict:
         raise DispatchError("Invalid direct delivery settings.") from None
 
 
+def _fleet_observers() -> tuple[object | None, object | None]:
+    """Resolve optional trusted fleet observers from the installed adapter."""
+    try:
+        module = importlib.import_module("asma_cli.fleet_reserves")
+    except ImportError:
+        return None, None
+    route_held = getattr(module, "route_held", None)
+    latest_capacity = getattr(module, "latest_capacity", None)
+    return (
+        route_held if callable(route_held) else None,
+        latest_capacity if callable(latest_capacity) else None,
+    )
+
+
 def dispatch(
     path,
     host,
@@ -3403,7 +3418,8 @@ def _dispatch(
         _save(project, goal, state, "capacity")
 
     def pin_legacy(prior, ready=None, reused=None):
-        if legacy_refusals and any("refusal_hash" not in old for old in prior):
+        refusals = [old for old in prior if old.get("refusal_id")]
+        if legacy_refusals and any("refusal_hash" not in old for old in refusals):
             reconcile(
                 prior, ready, reused, upgrade=True,
                 retained=bool(attempts and "correction" in attempts[-1]),
@@ -3428,6 +3444,10 @@ def _dispatch(
             "Existing operation needs reconciliation.",
         )
         for old in prior:
+            if not old.get("refusal_id"):
+                # A stopped start has its own settled-seat evidence and never
+                # carries a capacity refusal to reconcile here.
+                continue
             tags = dict(labels, attempt=old["nonce"], guidance=old["level"])
             seat, events = _inspect(place, old, tags, title, owner)
             require(

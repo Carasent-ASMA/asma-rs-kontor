@@ -101,6 +101,7 @@ def _deliver(fd, project, arguments, lease, inputs, key, *, parent=None, observe
         return check_owner
 
     authorize()
+    route_held, latest_capacity = dispatch._fleet_observers()
     return dispatch._dispatch(
         *arguments,
         watcher.check_handoff,
@@ -111,6 +112,8 @@ def _deliver(fd, project, arguments, lease, inputs, key, *, parent=None, observe
         reconcile_only=parent is None,
         witnessed=observed,
         side_work=side_work,
+        route_held=route_held,
+        latest_capacity=latest_capacity,
     )
 
 

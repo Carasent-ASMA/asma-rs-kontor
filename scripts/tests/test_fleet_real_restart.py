@@ -739,11 +739,15 @@ class FailedStartTests(unittest.TestCase):
         self.fixture = fixture
 
         class Case(fixture.Dispatch):
-            def resolve(case, path, host, binding, *, unavailable_accounts, excluded_vendors):
+            def resolve(
+                case, path, host, binding, *, unavailable_accounts, excluded_vendors,
+                route_held=None,
+            ):
                 route = fixture.Dispatch.resolve(
                     case, path, host, binding,
                     unavailable_accounts=unavailable_accounts,
                     excluded_vendors=excluded_vendors,
+                    route_held=route_held,
                 )
                 route["provider"] = "opencode"
                 return route

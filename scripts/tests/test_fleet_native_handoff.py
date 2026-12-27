@@ -1162,7 +1162,7 @@ else:
         )
         self.seq = 2
 
-        def resolve(path, host, binding, *, unavailable_accounts, excluded_vendors):
+        def resolve(path, host, binding, *, unavailable_accounts, excluded_vendors, route_held=None):
             for provider, account in chain:
                 if account in unavailable_accounts:
                     continue
@@ -1743,7 +1743,7 @@ class ChainedProviderSwitch(unittest.TestCase):
         )
         calls = []
 
-        def resolve(path, host, binding, *, unavailable_accounts, excluded_vendors):
+        def resolve(path, host, binding, *, unavailable_accounts, excluded_vendors, route_held=None):
             calls.append(
                 dict(
                     unavailable=tuple(unavailable_accounts),

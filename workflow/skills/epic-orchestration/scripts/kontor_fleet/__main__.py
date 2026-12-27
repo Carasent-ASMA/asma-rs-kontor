@@ -312,16 +312,7 @@ def _check_handoff(project: Project | None, own: bool, pin: Path, host: Path, ro
 
 def _fleet_observers() -> tuple[object | None, object | None]:
     """Resolve optional trusted fleet observers from the installed adapter."""
-    try:
-        module = importlib.import_module("asma_cli.fleet_reserves")
-        route_held = getattr(module, "route_held", None)
-        latest_capacity = getattr(module, "latest_capacity", None)
-    except Exception:
-        return None, None
-    return (
-        route_held if callable(route_held) else None,
-        latest_capacity if callable(latest_capacity) else None,
-    )
+    return dispatch._fleet_observers()
 
 
 def _watch_owner(machine: Project, label: str, schema: str | None):
