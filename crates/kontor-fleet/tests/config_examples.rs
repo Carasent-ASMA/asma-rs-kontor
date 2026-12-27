@@ -1012,6 +1012,7 @@ fn every_folder_reference_resolves_inside_the_example() {
         "orchestration/pr-desk.yml",
         "orchestration/pr-desk-fleet.yml",
         "orchestration/review-desk.yml",
+        "orchestration/pr-keeper.yml",
         "orchestration/fix-consent.yml",
         "orchestration/merge-permissions.yml",
         "orchestration/tooling.yml",
