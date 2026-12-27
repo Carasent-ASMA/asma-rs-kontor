@@ -134,7 +134,7 @@ export function UsageOverview({ view, usage, colors, compact, busy, onUsage }: {
   const chips = groups.map((g) => chip(USAGE_GROUPS[g], g === by, () => onUsage({ by: g, rows: 10 })));
   const emptyBreakdown: RoleTimeBreakdown = { totalSeconds: 0, roleSeconds: {}, epicOnlySeconds: 0, epicOnlyRoles: {}, unattributedSeconds: 0, unattributedRoles: {} };
   const roleNotice = roleSummary && !roleSummary.supported && (view.stages || roleSummary.hasRoleTime)
-    ? <Text testID="role-time-unsupported" style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>{`Role time follows Workstream, Epic and Task scope; not available in the ${unsupportedName} drilldown.`}</Text>
+    ? <Text testID="role-time-unsupported" style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{`Role time follows Workstream, Epic and Task scope; not available in the ${unsupportedName} drilldown.`}</Text>
     : null;
   const roleScope = roleActive && roleSummary ? <RoleTimeScope summary={roleSummary} stageSummary={stageSummary} liveTimeline={selectedLiveTimeline} scopeName={scopeName} ticketKey={selectedTicketKey} colors={colors} compact={compact} /> : null;
   const rows = <>{roleNotice}{roleScope}{compact ? <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 6 }} testID="usage-groups">{chips}</ScrollView> : <View testID="usage-groups" style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>{chips}</View>}
@@ -167,7 +167,7 @@ export function UsageOverview({ view, usage, colors, compact, busy, onUsage }: {
           </View>
           {ticket && stageSummary ? <TicketTimelineDisclosure ticket={ticket} colors={colors} compact={compact} asOfMs={stageSummary.asOfMs} testID={`ticket-timeline-toggle-${ticket.key}`} /> : null}
           {liveTimeline ? <LiveTicketTimelineDisclosure timeline={liveTimeline} colors={colors} compact={compact} testID={`ticket-timeline-toggle-${liveTimeline.key}`} roleLabels={roleSummary.roleLabels} /> : null}
-          {by === "ticket" && r.key && !view.stages && !liveTimeline && view.timelines && view.timelines.omitted > 0 ? <Text testID={`ticket-timeline-omitted-${r.key}`} style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>{`Ticket timeline is not included for ${r.key}; narrow the list to inspect it.`}</Text> : null}
+          {by === "ticket" && r.key && !view.stages && !liveTimeline && view.timelines && view.timelines.omitted > 0 ? <Text testID={`ticket-timeline-omitted-${r.key}`} style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{`Ticket timeline is not included for ${r.key}; narrow the list to inspect it.`}</Text> : null}
         </View>;
       }
       return <Pressable key={r.key || "none"} testID="usage-row" accessibilityRole="button" disabled={end} accessibilityLabel={`${r.label}${r.title ? ` ${r.title}` : ""}: ${value}, ${percent(size(r.totals), whole)}. ${r.parts.map(([k, v]) => `${splitName(split, k)} ${show(v)}`).join(", ")}`} accessibilityHint={end ? undefined : `Shows its ${USAGE_GROUPS[nextGroup(by, r.key, path)].toLowerCase()}`} onPress={() => open(r)}

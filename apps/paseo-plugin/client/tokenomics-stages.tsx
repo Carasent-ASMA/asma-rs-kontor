@@ -208,21 +208,21 @@ function TimelineChart({ ticket, colors, asOfMs }: { ticket: StageTicketView; co
     {lanes.map((lane) => <View key={lane.key} style={{ flexDirection: "row", alignItems: "center", gap: 8, minHeight: 18 }}>
       <View style={{ width: 108, flexShrink: 0, flexDirection: "row", alignItems: "center", gap: 4 }}>
         <View style={{ width: 8, height: 8, borderRadius: 2, backgroundColor: lane.color, flexShrink: 0 }} />
-        <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15, flexShrink: 1 }}>{lane.label}</Text>
+        <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16, flexShrink: 1 }}>{lane.label}</Text>
       </View>
       <View style={{ flex: 1, minWidth: 0, height: 18, borderRadius: 4, backgroundColor: colors.surface2, overflow: "hidden", justifyContent: "center" }}>
-        {lane.text ? <Text numberOfLines={2} style={{ color: lane.textColor ?? colors.foregroundMuted, fontSize: 11, lineHeight: 14, paddingHorizontal: 6 }}>{lane.text}</Text>
+        {lane.text ? <Text numberOfLines={2} style={{ color: lane.textColor ?? colors.foregroundMuted, fontSize: 12, lineHeight: 16, paddingHorizontal: 6 }}>{lane.text}</Text>
           : lane.segments.length ? lane.segments.map((segment, index) => {
             const left = percent(segment.startMs), width = Math.max(0.8, percent(segment.endMs) - left);
             return <View key={index} style={{ position: "absolute", left: `${left}%`, width: `${Math.min(width, 100 - left)}%`, top: 3, bottom: 3, borderRadius: 3, backgroundColor: segment.dashed ? "transparent" : segment.color, borderWidth: segment.dashed ? 1 : 0, borderStyle: segment.dashed ? "dashed" : undefined, borderColor: segment.color }} />;
-          }) : <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 14, paddingHorizontal: 6 }}>{lane.emptyText ?? "None recorded"}</Text>}
+          }) : <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16, paddingHorizontal: 6 }}>{lane.emptyText ?? "None recorded"}</Text>}
       </View>
     </View>)}
     <View style={{ flexDirection: "row", gap: 8, marginTop: 1 }}>
       <View style={{ width: 108, flexShrink: 0 }} />
       <View style={{ flex: 1, minWidth: 0, flexDirection: "row", justifyContent: "space-between", gap: 8 }}>
-        <Text style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15, fontVariant: ["tabular-nums"] }}>{formatStageShortTime(minMs)}</Text>
-        <Text style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15, fontVariant: ["tabular-nums"] }}>{formatStageShortTime(maxMs)}</Text>
+        <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16, fontVariant: ["tabular-nums"] }}>{formatStageShortTime(minMs)}</Text>
+        <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16, fontVariant: ["tabular-nums"] }}>{formatStageShortTime(maxMs)}</Text>
       </View>
     </View>
   </View>;
@@ -265,8 +265,8 @@ function TicketTimeline({ ticket, colors, compact, asOfMs, onClose }: { ticket: 
     <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
       <View style={{ flex: 1, minWidth: 140, gap: 1 }}>
         <Text accessibilityRole="header" style={{ color: colors.foreground, fontSize: 13, lineHeight: 18, fontWeight: "700" }}>{`${ticket.key} · ${ticket.summary}`}</Text>
-        <Text style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15 }}>{`${ticket.wsLabel}${ticket.epic ? ` · ${ticket.epic}` : " · No epic"} · UTC`}</Text>
-        {ticket.chips.length ? <Text style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15 }}>{ticket.chips.join(" · ")}</Text> : null}
+        <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{`${ticket.wsLabel}${ticket.epic ? ` · ${ticket.epic}` : " · No epic"} · UTC`}</Text>
+        {ticket.chips.length ? <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{ticket.chips.join(" · ")}</Text> : null}
       </View>
       <Pressable testID={`timeline-close-${ticket.key}`} accessibilityRole="button" accessibilityLabel={`Close timeline for ${ticket.key}`} onPress={onClose} style={({ pressed }: { pressed: boolean }) => ({ minHeight: CONTROL_HEIGHT, minWidth: CONTROL_HEIGHT, paddingHorizontal: 10, justifyContent: "center", borderRadius: 6, borderWidth: 1, borderColor: colors.border, backgroundColor: pressed ? colors.surface2 : colors.surface1 })}><Text style={{ color: colors.foreground, fontSize: 12, lineHeight: 16 }}>Close</Text></Pressable>
     </View>
@@ -277,22 +277,22 @@ function TicketTimeline({ ticket, colors, compact, asOfMs, onClose }: { ticket: 
       {signals.map((signal) => <View key={signal.key} style={{ flexDirection: "row", gap: 6 }}>
         <View style={{ width: 3, borderRadius: 2, backgroundColor: signal.color, marginTop: 2 }} />
         <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
-          <Text selectable style={{ color: colors.foreground, fontSize: 12, lineHeight: 17, fontWeight: "600" }}>{signal.title}</Text>
-          <Text selectable style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17, fontVariant: ["tabular-nums"] }}>{signal.detail}</Text>
+          <Text selectable style={{ color: colors.foreground, fontSize: 12, lineHeight: 16, fontWeight: "600" }}>{signal.title}</Text>
+          <Text selectable style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16, fontVariant: ["tabular-nums"] }}>{signal.detail}</Text>
         </View>
       </View>)}
     </View> : null}
 
     <View testID="stage-event-list" style={{ gap: 0 }}>
       <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "baseline", gap: 8, marginBottom: 2 }}>
-        <Text accessibilityRole="header" style={{ color: colors.foreground, fontSize: 12, lineHeight: 17, fontWeight: "700" }}>Timeline</Text>
-        <Text style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15 }}>UTC</Text>
+        <Text accessibilityRole="header" style={{ color: colors.foreground, fontSize: 12, lineHeight: 16, fontWeight: "700" }}>Timeline</Text>
+        <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>UTC</Text>
       </View>
       {events.map((event) => <View key={event.key} style={{ flexDirection: "row", gap: 8, paddingVertical: 5, borderTopWidth: 1, borderColor: colors.border }}>
         <View style={{ width: 3, borderRadius: 2, backgroundColor: event.color, marginTop: 2 }} />
         <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
-          <Text selectable style={{ color: colors.foreground, fontSize: 12, lineHeight: 17, fontWeight: "600" }}>{event.title}</Text>
-          <Text selectable style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17, fontVariant: ["tabular-nums"] }}>{event.detail ? `${event.time} · ${event.detail}` : event.time}</Text>
+          <Text selectable style={{ color: colors.foreground, fontSize: 12, lineHeight: 16, fontWeight: "600" }}>{event.title}</Text>
+          <Text selectable style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16, fontVariant: ["tabular-nums"] }}>{event.detail ? `${event.time} · ${event.detail}` : event.time}</Text>
         </View>
       </View>)}
     </View>
@@ -375,8 +375,8 @@ export function RoleTimeLine({ testID, label, breakdown, roleOrder, roleLabels, 
             </View>;
           })}
         </View>
-        {missingInRow ? <Text style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15 }}>— means no recorded role time in this period.</Text> : null}
-      </> : <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>No recorded role time in this period.</Text>}
+        {missingInRow ? <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>— means no recorded role time in this period.</Text> : null}
+      </> : <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>No recorded role time in this period.</Text>}
       {breakdown.epicOnlySeconds > 0 ? <Text selectable style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{`Epic-only ${Object.keys(breakdown.epicOnlyRoles).length ? Object.entries(breakdown.epicOnlyRoles).map(([role, seconds]) => `${roleTimeLabel(role, labels)} ${formatRoleSeconds(seconds)}`).join(" · ") : formatRoleSeconds(breakdown.epicOnlySeconds)} stays at epic level.`}</Text> : null}
       {breakdown.unattributedSeconds > 0 ? <Text selectable style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{`Unattributed: ${Object.entries(breakdown.unattributedRoles).map(([role, seconds]) => `${roleTimeLabel(role, labels)} ${formatRoleSeconds(seconds)}`).join(" · ")}.`}</Text> : null}
     </View> : null}
@@ -418,29 +418,29 @@ export function LiveTicketTimeline({ timeline, colors, compact, onClose, roleLab
     <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
       <View style={{ flex: 1, minWidth: 140, gap: 1 }}>
         <Text accessibilityRole="header" style={{ color: colors.foreground, fontSize: 13, lineHeight: 18, fontWeight: "700" }}>{`${timeline.key}${timeline.summary ? ` · ${timeline.summary}` : ""}`}</Text>
-        <Text style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15 }}>{`${timeline.wsLabel || "No workstream"}${timeline.epic ? ` · ${timeline.epic}` : " · No epic"} · Oslo days · UTC PR times`}</Text>
+        <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{`${timeline.wsLabel || "No workstream"}${timeline.epic ? ` · ${timeline.epic}` : " · No epic"} · Oslo days · UTC PR times`}</Text>
       </View>
       <Pressable testID={`live-timeline-close-${timeline.key}`} accessibilityRole="button" accessibilityLabel={`Close timeline for ${timeline.key}`} onPress={onClose} style={({ pressed }: { pressed: boolean }) => ({ minHeight: CONTROL_HEIGHT, minWidth: CONTROL_HEIGHT, paddingHorizontal: 10, justifyContent: "center", borderRadius: 6, borderWidth: 1, borderColor: colors.border, backgroundColor: pressed ? colors.surface2 : colors.surface1 })}><Text style={{ color: colors.foreground, fontSize: 12, lineHeight: 16 }}>Close</Text></Pressable>
     </View>
     <View testID={`live-timeline-roles-${timeline.key}`} style={{ gap: 2 }}>
-      <Text accessibilityRole="header" style={{ color: colors.foreground, fontSize: 12, lineHeight: 17, fontWeight: "700" }}>Recorded role time</Text>
-      <Text selectable testID={`live-timeline-total-${timeline.key}`} style={{ color: timeline.totalSeconds > 0 ? colors.foreground : colors.foregroundMuted, fontSize: 12, lineHeight: 17, fontVariant: ["tabular-nums"] }}>{roles || "No recorded role time in this period."}</Text>
+      <Text accessibilityRole="header" style={{ color: colors.foreground, fontSize: 12, lineHeight: 16, fontWeight: "700" }}>Recorded role time</Text>
+      <Text selectable testID={`live-timeline-total-${timeline.key}`} style={{ color: timeline.totalSeconds > 0 ? colors.foreground : colors.foregroundMuted, fontSize: 12, lineHeight: 16, fontVariant: ["tabular-nums"] }}>{roles || "No recorded role time in this period."}</Text>
     </View>
     <View testID={`live-timeline-days-${timeline.key}`} style={{ gap: 2 }}>
-      <Text accessibilityRole="header" style={{ color: colors.foreground, fontSize: 12, lineHeight: 17, fontWeight: "700" }}>Recorded activity by day</Text>
+      <Text accessibilityRole="header" style={{ color: colors.foreground, fontSize: 12, lineHeight: 16, fontWeight: "700" }}>Recorded activity by day</Text>
       {timeline.days.length ? timeline.days.map((day) => <View key={day.day} testID={`live-timeline-day-${day.day}`} style={{ paddingVertical: 4, borderTopWidth: 1, borderColor: colors.border, gap: 1 }}>
         <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "baseline", gap: 8 }}>
-          <Text style={{ color: colors.foreground, fontSize: 12, lineHeight: 17, fontWeight: "600" }}>{liveDayLabel(day.day)}</Text>
-          <Text selectable style={{ color: colors.foreground, fontSize: 12, lineHeight: 17, fontWeight: "600", fontVariant: ["tabular-nums"] }}>{roleTimeDuration(day.totalSeconds)}</Text>
+          <Text style={{ color: colors.foreground, fontSize: 12, lineHeight: 16, fontWeight: "600" }}>{liveDayLabel(day.day)}</Text>
+          <Text selectable style={{ color: colors.foreground, fontSize: 12, lineHeight: 16, fontWeight: "600", fontVariant: ["tabular-nums"] }}>{roleTimeDuration(day.totalSeconds)}</Text>
         </View>
-        <Text selectable style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17, fontVariant: ["tabular-nums"] }}>{liveRoleText(day.roleSeconds, roleLabels) || "No recorded role time in this period."}</Text>
-      </View>) : <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>No recorded daily activity in this period.</Text>}
-      {timeline.daysTruncated ? <Text selectable style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15 }}>{`Showing the latest ${LIVE_TIMELINE_DAYS} active days; earlier days are omitted.`}</Text> : null}
+        <Text selectable style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16, fontVariant: ["tabular-nums"] }}>{liveRoleText(day.roleSeconds, roleLabels) || "No recorded role time in this period."}</Text>
+      </View>) : <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>No recorded daily activity in this period.</Text>}
+      {timeline.daysTruncated ? <Text selectable style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{`Showing the latest ${LIVE_TIMELINE_DAYS} active days; earlier days are omitted.`}</Text> : null}
     </View>
     <View testID={`live-timeline-prs-${timeline.key}`} style={{ gap: 2 }}>
-      <Text accessibilityRole="header" style={{ color: colors.foreground, fontSize: 12, lineHeight: 17, fontWeight: "700" }}>Pull requests</Text>
-      {timeline.delivery.status === "available" && timeline.delivery.prs.length ? <Text style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15 }}>Opened to merge is elapsed clock time between verified PR timestamps, not recorded active role time.</Text> : null}
-      {timeline.delivery.status === "available" && timeline.delivery.asOf ? <Text style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15 }}>{`Delivery snapshot as of ${formatStageTime(Date.parse(timeline.delivery.asOf))}.`}</Text> : null}
+      <Text accessibilityRole="header" style={{ color: colors.foreground, fontSize: 12, lineHeight: 16, fontWeight: "700" }}>Pull requests</Text>
+      {timeline.delivery.status === "available" && timeline.delivery.prs.length ? <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>Opened to merge is elapsed clock time between verified PR timestamps, not recorded active role time.</Text> : null}
+      {timeline.delivery.status === "available" && timeline.delivery.asOf ? <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{`Delivery snapshot as of ${formatStageTime(Date.parse(timeline.delivery.asOf))}.`}</Text> : null}
       {timeline.delivery.prs.map((pr) => {
         const opened = pr.openedAt ? formatStageTime(Date.parse(pr.openedAt)) : "time missing (not verified)";
         const merge = pr.state === "merged"
@@ -449,16 +449,16 @@ export function LiveTicketTimeline({ timeline, colors, compact, onClose, roleLab
         const durationSeconds = livePrOpenToMergeSeconds(pr);
         const duration = durationSeconds === null ? "" : ` · Opened to merge · ${formatElapsedSeconds(durationSeconds)}`;
         return <View key={pr.ref} testID={`live-timeline-pr-${pr.ref}`} style={{ paddingVertical: 4, borderTopWidth: 1, borderColor: colors.border, gap: 1 }}>
-          <Text selectable style={{ color: colors.foreground, fontSize: 12, lineHeight: 17, fontWeight: "600" }}>{`PR ${pr.ref}${pr.title ? ` · ${pr.title}` : ""}`}</Text>
-          <Text selectable style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17, fontVariant: ["tabular-nums"] }}>{`Opened ${opened} · ${merge}${duration}`}</Text>
+          <Text selectable style={{ color: colors.foreground, fontSize: 12, lineHeight: 16, fontWeight: "600" }}>{`PR ${pr.ref}${pr.title ? ` · ${pr.title}` : ""}`}</Text>
+          <Text selectable style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16, fontVariant: ["tabular-nums"] }}>{`Opened ${opened} · ${merge}${duration}`}</Text>
         </View>;
       })}
-      {timeline.delivery.status === "available" && !timeline.delivery.prs.length ? <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>{`No PR evidence for ${timeline.key} in the delivery snapshot.`}</Text> : null}
-      {timeline.delivery.status === "unavailable" ? <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>Delivery metadata unavailable; PR timestamps are missing.</Text> : null}
+      {timeline.delivery.status === "available" && !timeline.delivery.prs.length ? <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{`No PR evidence for ${timeline.key} in the delivery snapshot.`}</Text> : null}
+      {timeline.delivery.status === "unavailable" ? <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>Delivery metadata unavailable; PR timestamps are missing.</Text> : null}
     </View>
     <View testID={`live-timeline-missing-${timeline.key}`} style={{ gap: 2 }}>
-      <Text accessibilityRole="header" style={{ color: colors.foreground, fontSize: 12, lineHeight: 17, fontWeight: "700" }}>Missing evidence</Text>
-      {missing.map((text) => <Text key={text} selectable style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>{`• ${text}`}</Text>)}
+      <Text accessibilityRole="header" style={{ color: colors.foreground, fontSize: 12, lineHeight: 16, fontWeight: "700" }}>Missing evidence</Text>
+      {missing.map((text) => <Text key={text} selectable style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{`• ${text}`}</Text>)}
     </View>
   </View>;
 }
@@ -509,32 +509,32 @@ export function RoleTimeScope({ summary, stageSummary, liveTimeline, scopeName, 
   return <View testID="role-time-scope" style={{ gap: 4, paddingBottom: 10, borderBottomWidth: 1, borderColor: colors.border }}>
     <View style={{ flexDirection: "row", alignItems: "baseline", justifyContent: "space-between", gap: 8 }}>
       <View style={{ flex: 1, minWidth: 0 }}>
-        <Text style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15, fontWeight: "600", letterSpacing: 0.3, textTransform: "uppercase" }}>Role time</Text>
+        <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16, fontWeight: "600", letterSpacing: 0.3, textTransform: "uppercase" }}>Role time</Text>
         <Text accessibilityRole="header" style={{ color: colors.foreground, fontSize: 14, lineHeight: 20, fontWeight: "600" }}>{scopeName}</Text>
       </View>
       <Text selectable testID="role-time-scope-duration" style={{ color: summary.scope.totalSeconds > 0 ? colors.foreground : colors.foregroundMuted, fontSize: 16, lineHeight: 22, fontWeight: "600", textAlign: "right", fontVariant: ["tabular-nums"] }}>{roleTimeDuration(summary.scope.totalSeconds)}</Text>
     </View>
     <RoleTimeLine testID="role-time-scope-line" label={scopeName} breakdown={summary.scope} roleOrder={summary.roleOrder} roleLabels={summary.roleLabels} scaleMaxSeconds={summary.scaleMaxSeconds} colors={colors} compact={compact} />
     <RoleTimeLegend breakdown={summary.scope} roleOrder={summary.roleOrder} roleLabels={summary.roleLabels} colors={colors} />
-    {(summary.roleOverflow ?? 0) > 0 ? <Text testID="role-time-overflow" style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>{`Per-role detail is unavailable for ${summary.roleOverflow} more ${summary.roleOverflow === 1 ? "role" : "roles"} beyond the ${ROLE_TIME_DETAIL_LIMIT - 1} shown; ${summary.roleOverflow === 1 ? "it is" : "they are"} grouped under "Other roles (${summary.roleOverflow})" with exact totals.`}</Text> : null}
+    {(summary.roleOverflow ?? 0) > 0 ? <Text testID="role-time-overflow" style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{`Per-role detail is unavailable for ${summary.roleOverflow} more ${summary.roleOverflow === 1 ? "role" : "roles"} beyond the ${ROLE_TIME_DETAIL_LIMIT - 1} shown; ${summary.roleOverflow === 1 ? "it is" : "they are"} grouped under "Other roles (${summary.roleOverflow})" with exact totals.`}</Text> : null}
     <View style={{ flexDirection: "row", flexWrap: "wrap", columnGap: 10, rowGap: 0, alignItems: "center" }}>
       <QuietButton testID="stage-coverage-toggle" label="Coverage & method" openLabel="Hide coverage & method" open={coverageOpen} onPress={() => setCoverageOpen(!coverageOpen)} accessibilityLabel="Coverage, method and missing records" colors={colors} compact={compact} />
       {selectedKey ? <QuietButton buttonRef={selectedTimelineToggle} testID={`ticket-scope-timeline-toggle-${selectedKey}`} label="Ticket timeline" openLabel="Hide ticket timeline" open={ticketOpen} onPress={() => setOpenTicketKey((current) => current === selectedKey ? null : selectedKey)} accessibilityLabel={stageSummary ? `${ticketOpen ? "Hide" : "Show"} ticket timeline for ${selectedKey}: QA, PRs, release and missing records` : `${ticketOpen ? "Hide" : "Show"} ticket timeline for ${selectedKey}: recorded daily activity, PR timestamps and missing evidence`} colors={colors} compact={compact} /> : null}
     </View>
-    {!stageSummary && ticketKey && !liveSelected ? <Text testID={`ticket-timeline-missing-${ticketKey}`} style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>{`Ticket timeline evidence is unavailable for ${ticketKey}; role time above remains the recorded ledger total.`}</Text> : null}
-    {liveSelected && liveSelected.delivery.status === "unavailable" ? <Text testID={`ticket-timeline-missing-evidence-${liveSelected.key}`} style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>Delivery metadata is unavailable; PR timestamps and release evidence are missing.</Text> : null}
-    {liveSelected && liveSelected.delivery.status === "available" && liveSelected.delivery.incomplete ? <Text testID={`ticket-timeline-partial-evidence-${liveSelected.key}`} style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>Delivery collection is incomplete or its observation time is unknown; PR evidence may be missing.</Text> : null}
+    {!stageSummary && ticketKey && !liveSelected ? <Text testID={`ticket-timeline-missing-${ticketKey}`} style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{`Ticket timeline evidence is unavailable for ${ticketKey}; role time above remains the recorded ledger total.`}</Text> : null}
+    {liveSelected && liveSelected.delivery.status === "unavailable" ? <Text testID={`ticket-timeline-missing-evidence-${liveSelected.key}`} style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>Delivery metadata is unavailable; PR timestamps and release evidence are missing.</Text> : null}
+    {liveSelected && liveSelected.delivery.status === "available" && liveSelected.delivery.incomplete ? <Text testID={`ticket-timeline-partial-evidence-${liveSelected.key}`} style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>Delivery collection is incomplete or its observation time is unknown; PR evidence may be missing.</Text> : null}
     {coverageOpen ? <View testID="stage-coverage-panel" style={{ padding: 10, borderRadius: 8, backgroundColor: colors.surface2, gap: 4 }}>
       {stageSummary && coverage ? <>
-        <Text selectable style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>{`Role time uses the recorded active seconds of each role, the same seconds as Agent hours. Bars share one scale: 0–${formatRoleSeconds(summary.scaleMaxSeconds)}. PR review is recorded review effort, separate from PR opened → merge and merge → release elapsed time; no release labour is invented.`}</Text>
-        <Text selectable style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>Epic-only LSA stays at epic level and is never added to ticket rows. Time with no workstream or ticket stays in its own row. — marks a role with no recorded time in this period.</Text>
-        {coverage.tickets ? <Text selectable style={{ color: colors.foreground, fontSize: 12, lineHeight: 17 }}>{`Coverage · ${coverage.tickets} ${coverage.tickets === 1 ? "ticket" : "tickets"} (${ticketCounts}) · ${coverage.prs} ${coverage.prs === 1 ? "PR" : "PRs"} (${prCounts}).`}</Text> : null}
-        {missingRecords.length ? <Text selectable style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>{`Missing records: ${missingRecords.join(" · ")}.`}</Text> : null}
-        {stageSummary.epicOnlyLsa.length ? <Text selectable style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>{`Epic-only LSA stays separate and never enters ticket stages: ${stageSummary.epicOnlyLsa.map((row) => `${row.epic} ${formatStageMinutes(row.minutes)}`).join(", ")}.`}</Text> : null}
+        <Text selectable style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{`Role time uses the recorded active seconds of each role, the same seconds as Agent hours. Bars share one scale: 0–${formatRoleSeconds(summary.scaleMaxSeconds)}. PR review is recorded review effort, separate from PR opened → merge and merge → release elapsed time; no release labour is invented.`}</Text>
+        <Text selectable style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>Epic-only LSA stays at epic level and is never added to ticket rows. Time with no workstream or ticket stays in its own row. — marks a role with no recorded time in this period.</Text>
+        {coverage.tickets ? <Text selectable style={{ color: colors.foreground, fontSize: 12, lineHeight: 16 }}>{`Coverage · ${coverage.tickets} ${coverage.tickets === 1 ? "ticket" : "tickets"} (${ticketCounts}) · ${coverage.prs} ${coverage.prs === 1 ? "PR" : "PRs"} (${prCounts}).`}</Text> : null}
+        {missingRecords.length ? <Text selectable style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{`Missing records: ${missingRecords.join(" · ")}.`}</Text> : null}
+        {stageSummary.epicOnlyLsa.length ? <Text selectable style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{`Epic-only LSA stays separate and never enters ticket stages: ${stageSummary.epicOnlyLsa.map((row) => `${row.epic} ${formatStageMinutes(row.minutes)}`).join(", ")}.`}</Text> : null}
       </> : <>
-        <Text selectable style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>{`Role time uses recorded active seconds from the usage ledger, the same seconds as Agent hours. Bars share one scale: 0–${formatRoleSeconds(summary.scaleMaxSeconds)}. The ledger stores request times by the hour; daily activity totals are shown without inferring exact work spans, QA waits or release timestamps.`}</Text>
-        <Text selectable style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>Epic-only LSA stays at epic level and is never added to ticket rows. Time with no workstream or ticket stays in its own row. — marks a role with no recorded time in this period.</Text>
-        <Text selectable style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>No verified release timestamp is collected for live timelines; release time is not inferred.</Text>
+        <Text selectable style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{`Role time uses recorded active seconds from the usage ledger, the same seconds as Agent hours. Bars share one scale: 0–${formatRoleSeconds(summary.scaleMaxSeconds)}. The ledger stores request times by the hour; daily activity totals are shown without inferring exact work spans, QA waits or release timestamps.`}</Text>
+        <Text selectable style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>Epic-only LSA stays at epic level and is never added to ticket rows. Time with no workstream or ticket stays in its own row. — marks a role with no recorded time in this period.</Text>
+        <Text selectable style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>No verified release timestamp is collected for live timelines; release time is not inferred.</Text>
       </>}
     </View> : null}
     {selectedTicket && ticketOpen && stageSummary ? <TicketTimeline ticket={selectedTicket} colors={colors} compact={compact} asOfMs={stageSummary.asOfMs} onClose={closeSelectedTimeline} /> : null}
