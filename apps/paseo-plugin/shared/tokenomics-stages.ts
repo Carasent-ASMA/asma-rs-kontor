@@ -424,9 +424,15 @@ export function deriveRoleTiming(data: StageTiming, scope: StageRoleScope): Role
     if (!role) { role = roleOfRaw(raw); roleCache.set(raw, role); }
     return role;
   };
-  const labelEntries = new Map<string, string>();
-  for (const record of data.roleTime) { const role = roleFor(record.role); if (!labelEntries.has(role.key)) labelEntries.set(role.key, role.label); }
-  const plan = planRoleDetails(labelEntries);
+  const entriesFor = (records: readonly StageRoleTimeData[]) => {
+    const entries = new Map<string, string>();
+    for (const record of records) { const role = roleFor(record.role); if (!entries.has(role.key)) entries.set(role.key, role.label); }
+    return entries;
+  };
+  const matchedEntries = entriesFor(matched);
+  const allEntries = entriesFor(data.roleTime);
+  // Regular scenarios keep missing roles within the cap; an oversized ledger plans only matched period/path roles.
+  const plan = planRoleDetails(allEntries.size <= ROLE_TIME_DETAIL_LIMIT ? allEntries : matchedEntries);
   const resolved = matched.map((record) => ({ record, key: roleFor(record.role).key }));
   const rowsSupported = ROLE_SCOPES.has(scope.group);
   const summary = emptyRoleTimeAccumulator(), rows = new Map<string, RoleTimeAccumulator>();
@@ -444,11 +450,15 @@ export function deriveRoleTiming(data: StageTiming, scope: StageRoleScope): Role
   return { period, roleOrder: plan.roleOrder, roleLabels: plan.roleLabels, roleOverflow: plan.overflowCount, hasRoleTime, supported: true, unsupportedBy: null, rowsSupported, scaleMaxSeconds, scope: scopeSeconds, rows: rowBreakdowns };
 }
 
-/** Exact role duration in hours, minutes or seconds; missing stays a dash, never zero. */
+/** Exact role duration in hours, minutes or seconds; missing stays a dash, positive sub-seconds never become zero. */
 export function formatRoleSeconds(seconds: number | null | undefined): string {
   if (seconds === null || seconds === undefined || !Number.isFinite(seconds)) return "—";
   if (seconds <= 0) return "0 m";
-  if (seconds < 60) return `${Math.round(seconds)} s`;
+  if (seconds < 1) return "<1 s";
+  if (seconds < 60) {
+    const rounded = Math.round(seconds);
+    return rounded >= 60 ? formatStageMinutes(rounded / 60) : `${rounded} s`;
+  }
   return formatStageMinutes(seconds / 60);
 }
 

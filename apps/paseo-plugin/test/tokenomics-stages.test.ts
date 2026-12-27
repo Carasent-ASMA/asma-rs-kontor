@@ -17,6 +17,7 @@ import {
   liveTimelinesSchema,
   medianMinutes,
   parseTimestamp,
+  ROLE_TIME_OVERFLOW_KEY,
   roleTimeLabel,
   roleTimeOrder,
   STAGE_KEYS,
@@ -236,6 +237,7 @@ describe("Role time by delivery row", () => {
 
   it("follows the selected period and keeps a selected ticket scope above sessions", () => {
     const week = roleScope([], { from: "2026-11-24", to: "2026-11-30" });
+    expect(week.roleOrder).toEqual(["LSA", "SWE", "QA", "REV", "TPM", "DIRECT"]);
     expect(week.scope.totalSeconds).toBe(25800);
     expect(week.scope.roleSeconds).toEqual({ LSA: 10800, SWE: 14400, DIRECT: 600 });
     expect(week.rows.build).toBeUndefined();
@@ -282,12 +284,83 @@ describe("Role time by delivery row", () => {
     expect(["LSA", "SWE", "QA", "REV", "TPM", "AUD", "ADAM", "DIRECT"].map(roleTimeLabel)).toEqual(["LSA", "Implementation", "QA", "PR review", "TPM", "Audit", "Adam", "Direct chat"]);
     expect(roleTimeOrder(["REV", "custom", "SWE", "LSA", "QA"])).toEqual(["LSA", "SWE", "QA", "REV", "custom"]);
     expect([0, 45, 60, 5400, 14400, 142200, null, undefined].map(formatRoleSeconds)).toEqual(["0 m", "45 s", "1 m", "1 h 30 m", "4 h", "39 h 30 m", "—", "—"]);
+    expect([0.4, 0.9999999999999999, 1, 1.4, 59.4, 59.6, 59.99999999999999, 60, 60.00000000000001, 3599.9999999999995, 3600, Number.NaN, Number.POSITIVE_INFINITY].map(formatRoleSeconds))
+      .toEqual(["<1 s", "<1 s", "1 s", "1 s", "59 s", "1 m", "1 m", "1 m", "1 m", "1 h", "1 h", "—", "—"]);
     expect(formatRoleShare(4500, 30900)).toBe("15%");
     expect(formatRoleShare(900, 91200)).toBe("<1%");
     expect(formatRoleShare(10, 10)).toBe("100%");
     expect(formatRoleShare(undefined, 100)).toBe("—");
     expect(formatRoleShare(0, 0)).toBe("—");
     expect(roleScope([{ by: "role", value: "SWE" }], period, "role")).toMatchObject({ supported: false, unsupportedBy: "role", rowsSupported: false, scope: { totalSeconds: 0 }, rows: {} });
+  });
+
+  it("scopes synthetic role detail and labels to the matched period and path when the ledger exceeds the detail cap", () => {
+    const build = (roleTime: StageTiming["roleTime"]) => stageTimingSchema.parse({ ...usageStagesFixture(), roleTime });
+    const outside = Array.from({ length: 512 }, (_, index) => ({
+      at: "2026-10-15T10:00:00Z", ws: "build", epic: "DEMO-1", ticket: "DEMO-2", role: `outside-${String(index).padStart(3, "0")}`, seconds: 60,
+    }));
+    const matching = { at: "2026-11-10T10:00:00Z", ws: "build", epic: "DEMO-1", ticket: "DEMO-2", role: "zzz-matching", seconds: 73 };
+    const summary = deriveRoleTiming(build([...outside, matching]), { path: [], period, group: "ws" });
+    expect(summary.scope.totalSeconds).toBe(73);
+    expect(summary.scope.roleSeconds).toEqual({ "zzz-matching": 73 });
+    expect(summary.rows.build).toMatchObject({ totalSeconds: 73, roleSeconds: { "zzz-matching": 73 } });
+    expect(summary.roleOverflow).toBe(0);
+    expect(summary.roleOrder).toEqual(["zzz-matching"]);
+    expect(summary.roleLabels).toEqual({ "zzz-matching": "zzz-matching" });
+    expect(JSON.stringify(summary)).not.toContain("Other roles");
+    const otherTicket = { at: "2026-11-10T11:00:00Z", ws: "build", epic: "DEMO-1", ticket: "DEMO-3", role: "aaa-other", seconds: 11 };
+    const selectedTicket = deriveRoleTiming(build([...outside, matching, otherTicket]), { path: [{ by: "ticket", value: "DEMO-2" }], period, group: "session" });
+    expect(selectedTicket.scope.totalSeconds).toBe(73);
+    expect(selectedTicket.scope.roleSeconds).toEqual({ "zzz-matching": 73 });
+    expect(selectedTicket.roleOrder).toEqual(["zzz-matching"]);
+    expect(selectedTicket.roleLabels).toEqual({ "zzz-matching": "zzz-matching" });
+    expect(selectedTicket.roleOverflow).toBe(0);
+  });
+
+  it("compares synthetic detail thresholds and preserves missing roles and empty periods within the cap", () => {
+    const build = (roleTime: StageTiming["roleTime"]) => stageTimingSchema.parse({ ...usageStagesFixture(), roleTime });
+    const inside = (count: number) => Array.from({ length: count }, (_, index) => ({
+      at: "2026-11-10T10:00:00Z", ws: "build", epic: "DEMO-1", ticket: "DEMO-2", role: `in-${String(index).padStart(3, "0")}`, seconds: 1,
+    }));
+    const atCap = deriveRoleTiming(build(inside(512)), { path: [], period, group: "ws" });
+    expect(atCap.roleOrder).toHaveLength(512);
+    expect(atCap.roleOverflow).toBe(0);
+    expect(atCap.roleOrder.at(-1)).not.toBe(ROLE_TIME_OVERFLOW_KEY);
+    expect(Object.keys(atCap.roleLabels ?? {})).toHaveLength(512);
+    expect(Object.values(atCap.scope.roleSeconds).reduce((total, seconds) => total + seconds, 0)).toBe(512);
+    const overCap = deriveRoleTiming(build(inside(513)), { path: [], period, group: "ws" });
+    expect(overCap.roleOrder).toHaveLength(512);
+    expect(overCap.roleOverflow).toBe(2);
+    expect(overCap.roleOrder.at(-1)).toBe(ROLE_TIME_OVERFLOW_KEY);
+    expect(overCap.scope.roleSeconds[ROLE_TIME_OVERFLOW_KEY]).toBe(2);
+    expect(roleTimeLabel(ROLE_TIME_OVERFLOW_KEY, overCap.roleLabels)).toBe("Other roles (2)");
+    expect(Object.values(overCap.scope.roleSeconds).reduce((total, seconds) => total + seconds, 0)).toBe(513);
+    const outside = (count: number) => Array.from({ length: count }, (_, index) => ({
+      at: "2026-10-15T10:00:00Z", ws: "build", epic: "DEMO-1", ticket: "DEMO-2", role: `outside-${String(index).padStart(3, "0")}`, seconds: 60,
+    }));
+    const matching = { at: "2026-11-10T10:00:00Z", ws: "build", epic: "DEMO-1", ticket: "DEMO-2", role: "zzz-matching", seconds: 73 };
+    const within = deriveRoleTiming(build([...outside(511), matching]), { path: [], period, group: "ws" });
+    expect(within.roleOverflow).toBe(0);
+    expect(within.roleOrder).toHaveLength(512);
+    expect(within.roleOrder).toContain("zzz-matching");
+    expect(within.roleLabels?.["zzz-matching"]).toBe("zzz-matching");
+    expect(within.scope.roleSeconds).toEqual({ "zzz-matching": 73 });
+    const beyond = deriveRoleTiming(build([...outside(512), matching]), { path: [], period, group: "ws" });
+    expect(beyond.roleOverflow).toBe(0);
+    expect(beyond.roleOrder).toEqual(["zzz-matching"]);
+    expect(beyond.roleLabels).toEqual({ "zzz-matching": "zzz-matching" });
+    expect(beyond.scope.roleSeconds).toEqual({ "zzz-matching": 73 });
+    const regularEmpty = deriveRoleTiming(usageStagesFixture(), { path: [], period: { from: "2026-11-22", to: "2026-11-22" }, group: "ws" });
+    expect(regularEmpty.hasRoleTime).toBe(true);
+    expect(regularEmpty.scope.totalSeconds).toBe(0);
+    expect(regularEmpty.roleOrder).toEqual(["LSA", "SWE", "QA", "REV", "TPM", "DIRECT"]);
+    expect(regularEmpty.roleOverflow).toBe(0);
+    const oversizedEmpty = deriveRoleTiming(build([...outside(512), matching]), { path: [], period: { from: "2026-10-01", to: "2026-10-01" }, group: "ws" });
+    expect(oversizedEmpty.hasRoleTime).toBe(true);
+    expect(oversizedEmpty.scope.totalSeconds).toBe(0);
+    expect(oversizedEmpty.roleOverflow).toBe(0);
+    expect(oversizedEmpty.roleOrder).toEqual([]);
+    expect(oversizedEmpty.roleLabels).toEqual({});
   });
 
   it("rejects seeded role-time defects in the schema and ignores out-of-period records", () => {

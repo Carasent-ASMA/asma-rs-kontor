@@ -579,6 +579,51 @@ describe("Tokenomics Overview page", () => {
     expect(text()).not.toContain("0 m");
   });
 
+  it("formats positive fractional active seconds without rounding them to zero across role-time call sites", async () => {
+    const data = usageLedgerFixture(); data.facts = [data.facts[1]!]; data.active = [0.4];
+    open({ answer: (query) => usageView(data, query, "fixture", undefined, now), initial: { usage: { measure: "act", split: "role", by: "ticket" } } });
+    await until(() => panelText("role-time-scope-duration") === "<1 s");
+    expect(text()).toContain("Agent hours<1 s");
+    expect(panelText("role-time-scope-duration")).toBe("<1 s");
+    expect(panelText("role-time-legend")).toBe("Implementation<1 s");
+    expect(panelText("role-row-duration-DEMO-2")).toBe("<1 s");
+    expect(panelText("usage-legend")).toBe("SWE<1 sCheck missed");
+    expect(labelOf("role-time-scope-line")).toBe("All work role time <1 s. Implementation <1 s. Show role detail");
+    expect(document.querySelector('[data-testid="role-row-DEMO-2"] [data-testid="usage-row"]')!.getAttribute("aria-label")).toContain("Implementation <1 s");
+    tapId("role-line-DEMO-2"); await until(() => document.querySelector('[data-testid="role-line-DEMO-2-detail"]'));
+    expect(panelText("role-line-DEMO-2-detail-SWE")).toBe("Implementation<1 s100%");
+    tapId("role-line-DEMO-2"); await until(() => !document.querySelector('[data-testid="role-line-DEMO-2-detail"]'));
+    tapId("ticket-timeline-toggle-DEMO-2"); await until(() => document.querySelector('[data-testid="live-ticket-timeline-DEMO-2"]'));
+    expect(panelText("live-timeline-roles-DEMO-2")).toContain("Implementation <1 s");
+    expect(panelText("live-timeline-total-DEMO-2")).toBe("Implementation <1 s");
+    expect(panelText("live-timeline-day-2026-11-11")).toContain("<1 s");
+    expect(panelText("live-timeline-day-2026-11-11")).toContain("Implementation <1 s");
+    tap("Tokens"); await until(() => latest.usage.measure === "tok" && text().includes("Tokens per day"));
+    expect(panelText("role-row-DEMO-2")).toContain("1.0K · $4.00 · 100% of time");
+    expect(panelText("usage-legend")).toContain("SWE1.0K");
+    tap("Cost"); await until(() => latest.usage.measure === "cost" && text().includes("Cost per day"));
+    expect(panelText("role-row-DEMO-2")).toContain("1.0K · $4.00 · 100% of time");
+    expect(panelText("usage-legend")).toContain("SWE$4.00");
+  });
+
+  it("shows only the matched role label for synthetic detail when 512 roles are outside the period", async () => {
+    const data = usageLedgerFixture(); data.sessions[0]![8] = "zzz-matching"; data.facts = [data.facts[1]!]; data.active = [73];
+    const outside = Array.from({ length: 512 }, (_, index) => ({ at: "2026-10-15T10:00:00Z", ws: "build", epic: "DEMO-1", ticket: "DEMO-2", role: `outside-${String(index).padStart(3, "0")}`, seconds: 60 }));
+    const stages = { ...usageStagesFixture(), roleTime: [...outside, { at: "2026-11-10T10:00:00Z", ws: "build", epic: "DEMO-1", ticket: "DEMO-2", role: "zzz-matching", seconds: 73 }] };
+    open({ answer: (query) => ({ ...usageView(data, query, "fixture", undefined, now), stages }), initial: stagedInitial({ by: "ws" }) });
+    await until(() => panelText("role-time-scope-duration") === "1 m");
+    expect(panelText("role-time-legend")).toBe("zzz-matching1 m");
+    expect(panelText("role-time-overflow")).toBe("");
+    expect(text()).not.toContain("Other roles");
+    expect(text()).not.toContain("outside-");
+    tapId("role-time-scope-line"); await until(() => document.querySelector('[data-testid="role-time-scope-line-detail"]'));
+    const detail = panelText("role-time-scope-line-detail");
+    expect(detail).toContain("zzz-matching");
+    expect(detail).not.toContain("Other roles");
+    expect(detail).not.toContain("outside-");
+    expect(document.querySelector('[data-testid="role-time-scope-line-detail-outside-000"]')).toBeNull();
+  });
+
   it("shows same-colour Other roles separately while the Hours legend totals Other", async () => {
     const data = usageLedgerFixture(); data.sessions[0]![8] = "SA"; data.sessions[1]![8] = "ECW"; data.sessions[2]![8] = "custom"; data.sessions[3]![8] = "";
     open({ answer: (query) => usageView(data, query, "fixture", undefined, now) });

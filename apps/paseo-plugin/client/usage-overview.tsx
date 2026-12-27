@@ -97,7 +97,7 @@ export function UsageOverview({ view, usage, colors, compact, busy, onUsage }: {
   const shownParts = (SPLIT_ORDER[split] as readonly string[]).concat("Other").flatMap((key) => { const sum = (column ? [column] : view.series).reduce((a, s) => a + (s.parts.find((p) => p[0] === key)?.[1] ?? 0), 0); return view.series.some((s) => s.parts.some((p) => p[0] === key)) ? [{ key, sum }] : []; });
   const incomplete = view.series.some((s) => s.incomplete);
   const roleLegend = roleActive && measure.id === "act" && split === "role";
-  const legendItems = shownParts.map(({ key, sum }) => ({ key, value: roleLegend ? formatRoleSeconds(Math.round(sum * 3600)) : show(sum) }));
+  const legendItems = shownParts.map(({ key, sum }) => ({ key, value: roleLegend ? formatRoleSeconds(sum * 3600) : show(sum) }));
   const trend = <View testID="usage-trend" style={{ gap: 8 }}>
     <View style={{ minHeight: CONTROL_HEIGHT, flexDirection: "row", alignItems: "center" }}>
       {column ? <>{step(-1, "ChevronLeft", "Previous column")}<Pressable accessibilityRole="button" accessibilityLabel="Show the whole period" onPress={() => setPicked(null)} style={{ flex: 1, minHeight: CONTROL_HEIGHT, justifyContent: "center", alignItems: "center" }}>{txt(<><Text style={{ fontWeight: "600" }}>{column.label}</Text>{` · ${measures.map((m) => amount(m, column).replace(" ", "\u00a0")).join(" · ")}`}</>, { lines: 2, center: true })}</Pressable>{step(1, "ChevronRight", "Next column")}</>
