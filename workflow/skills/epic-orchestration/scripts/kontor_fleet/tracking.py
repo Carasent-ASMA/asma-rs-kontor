@@ -88,7 +88,7 @@ def _declared_fleet(files: dict[Path, bytes]) -> Path:
 
     try:
         source = files[Path("orchestration/orchestration.yml")]
-        entry = direct._mapping(direct.yaml.load(source, Loader=direct._UniqueKeyLoader))
+        entry = direct._mapping(direct.load_settings(source))
         project = direct._mapping(entry.get("project"))
         name = entry.get("fleet")
         if entry.get("schema_version") != 1 or project.get("fleet", name) != name:
@@ -104,10 +104,12 @@ def _declared_fleet(files: dict[Path, bytes]) -> Path:
 def _priorities(files: dict[Path, bytes], personal: bytes, fleet: Path = _FLEET) -> str:
     """Allow reordering approved steps. Never change bindings or eligibility."""
     import yaml
-    from .direct import _UniqueKeyLoader
+    from . import direct
 
     def parse(data):
-        doc = yaml.load(data, Loader=_UniqueKeyLoader)
+        doc = direct.load_settings(
+            data if isinstance(data, bytes) else data.encode("utf-8")
+        )
         if not isinstance(doc, dict) or doc.get("schema_version") != 2:
             raise SelectionError("Expected a version 2 fleet.")
         chains = doc.get("chains")
@@ -124,8 +126,9 @@ def _priorities(files: dict[Path, bytes], personal: bytes, fleet: Path = _FLEET)
         return doc, json.dumps(constraints, sort_keys=True, allow_nan=False)
 
     try:
-        source = files[fleet].decode("utf-8")
-        approved, fixed = parse(source)
+        source_bytes = files[fleet]
+        source = source_bytes.decode("utf-8")
+        approved, fixed = parse(source_bytes)
         requested, proposed = parse(personal)
         if fixed != proposed:
             raise SelectionError("Shared priorities cannot change published fleet constraints.")
@@ -137,17 +140,21 @@ def _priorities(files: dict[Path, bytes], personal: bytes, fleet: Path = _FLEET)
                 key: [steps[steps.index(step)] for step in requested["chains"][key]]
                 for key, steps in approved["chains"].items()
             }
-            root = yaml.compose(source, Loader=_UniqueKeyLoader)
+            root = yaml.compose(source, Loader=yaml.SafeLoader)
             node, = (v for k, v in root.value if k.value == "chains")
             text = json.dumps(chains, ensure_ascii=False, separators=(",", ":"))
             if not node.flow_style:
                 text += "\n"
             rendered = (source[:node.start_mark.index] + text + source[node.end_mark.index:]).encode()
             check, actual = parse(rendered)
+            new_bytes = rendered
             if actual != fixed or check["chains"] != chains:
                 raise SelectionError("Cannot preserve published controls.")
-            files[fleet] = rendered
-    except (KeyError, TypeError, yaml.YAMLError, RecursionError) as exc:
+            files[fleet] = new_bytes
+    except (
+        KeyError, TypeError, UnicodeDecodeError, yaml.YAMLError, RecursionError,
+        direct.DirectRouteError,
+    ) as exc:
         raise SelectionError("Invalid fleet input.") from exc
     return hashlib.sha256(files[fleet]).hexdigest()
 

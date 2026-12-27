@@ -32,12 +32,18 @@ def status(*scope):
 def test_current_observation_never_contacts_runtime_or_writes(installed, interrupted):
     scope = args(installed, interrupted)
     file = guidance._state_file(interrupted.project, create=False)
-    before = {p: p.read_bytes() for p in file.parent.iterdir()}
+    def observed():
+        return {
+            p.relative_to(file.parent): (p.read_bytes() if p.is_file() else None)
+            for p in file.parent.rglob("*")
+        }
+
+    before = observed()
     receipt = status(*scope)
     assert set(receipt) == {"schema", "scope", "revision", "phase", "reason", "recovery", "observedAt"}
     assert receipt["phase"] == "accepted" and receipt["reason"] is None and receipt["recovery"] == "none"
     assert receipt["scope"] == guidance._hash(list(scope[2:]))
-    assert before == {p: p.read_bytes() for p in file.parent.iterdir()}
+    assert before == observed()
     assert not interrupted.calls
     assert str(interrupted.cwd) not in json.dumps(receipt)
     for index in range(2, 6):

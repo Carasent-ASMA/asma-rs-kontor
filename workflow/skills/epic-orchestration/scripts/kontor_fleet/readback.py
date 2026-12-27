@@ -87,7 +87,23 @@ def _history(state, goal):
         _check(transport["prior_input"] == previous and type(step["seq"]) is int and step["seq"] >= 0)
         source = guidance._sha(transport["session"])
         _check(last_session is None or last_session == source)
-        message = continuation.instruction({"message_id": original}, step["nonce"])
+        if switching:
+            brief = step.get("brief")
+            leads = step.get("leads")
+            _check(brief is None or isinstance(brief, str))
+            _check(
+                leads is None
+                or (isinstance(leads, list) and all(isinstance(item, str) for item in leads))
+            )
+            message = continuation.instruction(
+                {"message_id": original}, step["nonce"], brief=brief, leads=leads
+            )
+        else:
+            lead_follow = step.get("lead_follow", False)
+            _check(type(lead_follow) is bool)
+            message = continuation.instruction(
+                {"message_id": original}, step["nonce"], lead_follow=lead_follow
+            )
         _check(dispatch._sha(message) == step["prompt_hash"])
         if switching:
             _check(transport["source"] == {k: route[k] for k in ("provider", "model", "mode", "effort", "account")})
