@@ -62,7 +62,7 @@ type FixtureOptions = {
   labels?: Record<string, string>; title?: string; options?: Record<string, unknown> | null; model?: string | null;
   fleet?: ActiveFleetPolicy; readFleet?: () => Promise<ActiveFleetPolicy>; agentId?: string;
   metadataHost?: boolean; metadata?: Record<string, unknown>; onReady?: () => void;
-  openRecovery?: () => Promise<{ paseo: unknown; close: () => void } | null>;
+  openRecovery?: () => Promise<{ paseo: unknown; invoke: (method: string, input: unknown) => Promise<unknown>; close: () => void } | null>;
 };
 function fixture({ atLimit = "move", modes = MODES, ready = new Set(["codex", "claude"]) as ReadonlySet<string> | null,
   provider: from = "claude", mode = "auto", labels = {} as Record<string, string>, title = "A chat with no role",
@@ -556,7 +556,7 @@ describe("limit switch wait", () => {
     await first.end();
     expect(first.switchSession).toHaveBeenCalledOnce();
     // A new plugin start sees the same recently updated chat, now already switched; its first vendor is no longer ready.
-    const connection = { close: vi.fn(), paseo: first.paseo };
+    const connection = { close: vi.fn(), paseo: first.paseo, invoke: async () => ({ ok: true }) };
     const second = fixture({ atLimit: "wait", ready: new Set(["claude"]), openRecovery: async () => connection });
     await second.settle();
     expect(second.switchSession).not.toHaveBeenCalled();
@@ -599,10 +599,11 @@ describe("limit switch wait", () => {
       },
     };
     let clock = AT;
+    const handlers = new Map<string, (input: unknown, context: unknown) => Promise<unknown>>();
     const server = {
       registerSettings: () => ({ read: async () => ({ status: "ready" as const, revision: "r1", values: { atLimit: "wait" as const, modes: { ...MODES } } }) }),
       addHook: () => () => {},
-      handle: () => {},
+      handle: (contract: { name: string }, handler: (input: unknown, context: unknown) => Promise<unknown>) => { handlers.set(contract.name, handler); },
     };
     const switchSession = vi.fn(async (input: SwitchInput, _paseo: unknown, options?: SwitchOptions) => {
       const refusal = await options?.recheck?.();
@@ -618,7 +619,11 @@ describe("limit switch wait", () => {
       readyVendors: async () => new Set(["codex"]), now: () => clock,
       wait: async (ms) => { waits.push(ms); clock += ms; await new Promise((done) => setImmediate(done)); },
       readFleet: async () => cloneFleet(),
-      openRecovery: async () => ({ paseo: recoveryPaseo as never, close: vi.fn() }),
+      openRecovery: async () => ({
+        paseo: recoveryPaseo as never,
+        invoke: (method, input) => handlers.get(method)!(input, { paseo: recoveryPaseo }),
+        close: vi.fn(),
+      }),
     });
     stops.push(stop);
     for (let i = 0; i < 400; i += 1) await new Promise((done) => setImmediate(done));
@@ -905,43 +910,119 @@ describe("limit switch back", () => {
 });
 
 describe("limit switch recovery", () => {
-  it("seeded defect: a recovered chat that fails gets the same note as any other", async () => {
-    const targetEntries: Entry[] = [says("user_message", "Fix"), says("assistant_message", "You've hit your limit"), zerosubRow({}, AT - 20 * 60_000)];
-    const recent = { id: AGENT, provider: "claude", model: "opus", title: "LSA • A", currentModeId: "auto", options: {}, labels: {}, updatedAt: iso(AT) };
-    const appended: Appended[] = [];
-    const recoveryPaseo = {
-      hosts: { list: async () => ({ self: { serverId: "host" } }) },
-      providers: {
-        snapshot: async () => { throw new Error("providers unreadable"); },
-        waitForReady: async () => { throw new Error("providers unreadable"); },
-      },
+  type RecoveryAgent = { id: string; provider: string; model: string; title: string; currentModeId: string; options: Record<string, unknown>; labels: Record<string, string>; updatedAt: string };
+  /** The local loopback client can read and refuses every write; the plugin session accepts the writes. */
+  function recoveryPair(agent: RecoveryAgent, entries: Entry[], options: {
+    appended: Appended[]; localWrites: string[]; sent?: string[]; metadata?: Record<string, unknown>[];
+    failProviders?: boolean; now: () => number;
+  }) {
+    const { appended, localWrites, sent = [], metadata = [], failProviders = false, now } = options;
+    const providers = failProviders
+      ? { snapshot: async () => { throw new Error("providers unreadable"); }, waitForReady: async () => { throw new Error("providers unreadable"); } }
+      : { snapshot: async () => ({ entries: ENTRIES }), waitForReady: async () => ({ entries: ENTRIES }) };
+    const hosts = { list: async () => ({ self: { serverId: "host" } }) };
+    const list = async () => ({ entries: [{ agent, project: null }], pageInfo: { hasMore: false } });
+    const reads = () => ({
+      refresh: async () => ({ agent: { ...agent } }),
+      timeline: { refetch: async () => ({ entries: [...entries] }) },
+    });
+    const local = {
+      hosts, providers,
       agents: {
-        list: async () => ({ entries: [{ agent: recent, project: null }], pageInfo: { hasMore: false } }),
+        list,
         ref: () => ({
-          refresh: async () => ({ agent: { ...recent } }),
+          ...reads(),
           timeline: {
-            refetch: async () => ({ entries: [...targetEntries] }),
-            append: async (item: Entry["item"]) => { appended.push(item); targetEntries.push({ item: { ...item, pluginId: "kontor" }, timestamp: iso(AT + 10 * 60_000) }); },
+            ...reads().timeline,
+            append: async () => { localWrites.push("append"); throw new Error("Only plugin sessions can append plugin timeline items"); },
           },
+          send: async () => { localWrites.push("send"); throw new Error("Only plugin sessions can send messages"); },
+          setMetadata: async () => { localWrites.push("metadata"); throw new Error("Only plugin sessions can write metadata"); },
         }),
       },
     };
-    let clock = AT;
-    const server = {
-      registerSettings: () => ({ read: async () => ({ status: "ready" as const, revision: "r1", values: { atLimit: "wait" as const, modes: { ...MODES } } }) }),
-      addHook: () => () => {},
-      handle: () => {},
+    const plugin = {
+      hosts, providers,
+      agents: {
+        list,
+        ref: () => ({
+          ...reads(),
+          timeline: {
+            ...reads().timeline,
+            append: async (item: Entry["item"]) => {
+              appended.push(item);
+              entries.push({ item: { ...item, pluginId: "kontor" }, timestamp: new Date(now()).toISOString() });
+            },
+          },
+          send: async (text: string) => {
+            sent.push(text);
+            entries.push({ item: { type: "user_message", text }, timestamp: new Date(now()).toISOString() });
+          },
+          setMetadata: async (patch: Record<string, unknown>) => { metadata.push(patch); },
+        }),
+      },
     };
+    return { local, plugin };
+  }
+  function recoveryServer(values: LimitSwitchSettings) {
+    const handlers = new Map<string, (input: unknown, context: unknown) => Promise<unknown>>();
+    const server = {
+      registerSettings: () => ({ read: async () => ({ status: "ready" as const, revision: "r1", values: structuredClone(values) }) }),
+      addHook: () => () => {},
+      handle: (contract: { name: string }, handler: (input: unknown, context: unknown) => Promise<unknown>) => { handlers.set(contract.name, handler); },
+    };
+    return { server, handlers };
+  }
+  const recentAgent = { id: AGENT, provider: "claude", model: "opus", title: "LSA • A", currentModeId: "auto", options: {}, labels: {}, updatedAt: iso(AT) };
+
+  it("seeded defect: a recovered chat that fails gets the same note as any other", async () => {
+    const targetEntries: Entry[] = [says("user_message", "Fix"), says("assistant_message", "You've hit your limit"), zerosubRow({}, AT - 20 * 60_000)];
+    const appended: Appended[] = [], localWrites: string[] = [];
+    let clock = AT;
+    const { local, plugin } = recoveryPair(recentAgent, targetEntries, { appended, localWrites, failProviders: true, now: () => clock });
+    const { server, handlers } = recoveryServer({ atLimit: "wait", modes: { ...MODES } });
     const stop = contributeLimitSwitch(server as unknown as PluginServerContext, vi.fn() as unknown as SwitchSession, {
       readyVendors: async () => new Set(["codex"]), now: () => clock,
       wait: async (ms) => { clock += ms; await new Promise((done) => setImmediate(done)); },
       readFleet: async () => cloneFleet(),
-      openRecovery: async () => ({ paseo: recoveryPaseo as never, close: vi.fn() }),
+      openRecovery: async () => ({
+        paseo: local as never,
+        invoke: (method, input) => handlers.get(method)!(input, { paseo: plugin }),
+        close: vi.fn(),
+      }),
     });
     stops.push(stop);
     for (let i = 0; i < 400; i += 1) await new Promise((done) => setImmediate(done));
+    expect(localWrites).toEqual([]);
     expect(appended.filter((item) => item.kind === limitNoteKind)).toMatchObject([
       { data: { message: "Kontor could not finish this chat's move. Check its model before you continue." } },
     ]);
+  });
+
+  it("writes a missing wait note and resumes on the plugin session, never the local client", async () => {
+    const targetEntries: Entry[] = [says("user_message", "Fix"), says("assistant_message", "You've hit your limit"), zerosubRow({}, AT - 20 * 60_000)];
+    const appended: Appended[] = [], localWrites: string[] = [], sent: string[] = [];
+    let clock = AT;
+    const { local, plugin } = recoveryPair(recentAgent, targetEntries, { appended, localWrites, sent, now: () => clock });
+    const { server, handlers } = recoveryServer({ atLimit: "wait", modes: { ...MODES } });
+    const waits: number[] = [];
+    const stop = contributeLimitSwitch(server as unknown as PluginServerContext, vi.fn() as unknown as SwitchSession, {
+      readyVendors: async () => new Set(["claude"]), now: () => clock,
+      wait: async (ms) => { waits.push(ms); clock += ms; await new Promise((done) => setImmediate(done)); },
+      readFleet: async () => cloneFleet(),
+      openRecovery: async () => ({
+        paseo: local as never,
+        invoke: (method, input) => handlers.get(method)!(input, { paseo: plugin }),
+        close: vi.fn(),
+      }),
+    });
+    stops.push(stop);
+    for (let i = 0; i < 400; i += 1) await new Promise((done) => setImmediate(done));
+    expect(localWrites).toEqual([]);
+    expect(appended.filter((item) => item.kind === limitWaitKind)).toMatchObject([
+      { data: { message: expect.stringContaining("this chat goes on with Claude if it has room again") } },
+    ]);
+    expect(waits).toEqual([10 * 60_000]);
+    expect(sent).toEqual(["Claude has room again. Pick up exactly where the work stopped, unless the latest instruction says to stop, pause or wait. Do not redo finished work."]);
   });
 });

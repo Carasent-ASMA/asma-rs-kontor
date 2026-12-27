@@ -5,8 +5,9 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import {
   limitAnswerKind, limitAsk, limitAskChoice, limitAskKind, limitBack, limitBackChoice, limitBackKind, limitNoteKind,
-  limitRecoverMaxAgeMs, limitSwitchSettings, limitSwitchSettingsSchema, limitWaitKind, limitWaitMs,
-  permissionLevel, providerLabel, VENDORS, type LimitAskData, type LimitBackData, type LimitChoiceResult, type LimitSwitchSettings,
+  limitRecoverMaxAgeMs, limitRecoveryWrite, limitSwitchSettings, limitSwitchSettingsSchema, limitWaitKind, limitWaitMs,
+  permissionLevel, providerLabel, VENDORS, type LimitAskData, type LimitBackData, type LimitChoiceResult,
+  type LimitRecoveryWriteInput, type LimitSwitchSettings,
 } from "../shared/limit-switch";
 import { parseStep } from "../shared/fleet";
 import { createChoiceProblem, createProviders, type CreateProvider } from "../shared/session-create";
@@ -19,6 +20,7 @@ import { zerosubAccountReady, zerosubState } from "./zerosub";
 const LIMIT_WORDS = /(?:hit|reached) your|usage[ _]limit|out of (?:[\w-]+ )?(?:usage|credits)|(?:usage|extra) (?:credits|usage|allocation)|spend(?:ing)? (?:limit|cap)|include usage/i;
 const LIMIT_TEXT_MAX = 1_000, POLL_MS = 5_000, POLL_FOR_MS = 5 * 60_000, VENDORS_FOR_MS = 45_000;
 const ROW_MAX_AGE_MS = 10 * 60_000, RETURN_AFTER_MS = 30 * 60_000, RECOVERY_CHATS = 20, LIMIT_MOVE_KEY = "kontor.limit-move";
+const KONTOR_PLUGIN_ID = "kontor";
 const UNATTENDED: Readonly<Record<string, readonly string[]>> = { claude: ["auto", "bypassPermissions"], codex: ["auto-review", "full-access"] };
 const restricts = ([key, value]: [string, unknown]) => key !== "fast_mode" && key !== "service_tier" && !(key === "plan_mode" && value === false);
 const RESUME = " Pick up exactly where the work stopped, unless the latest instruction says to stop, pause or wait."
@@ -49,7 +51,7 @@ const stayedRow = z.object({
 
 type Entry = { item: { type: string; [key: string]: unknown }; turnId?: string; timestamp: string };
 type Agent = PaseoAgent; type MoveKey = { from: string; to: string };
-type RecoveryConnection = { paseo: PaseoApi; close: () => void };
+type RecoveryConnection = { paseo: PaseoApi; invoke: (method: string, input: unknown) => Promise<unknown>; close: () => void };
 type Deps = {
   readyVendors?: (hostId: string) => Promise<ReadonlySet<string> | null>; wait?: (ms: number, signal: AbortSignal) => Promise<void>;
   now?: () => number; readFleet?: () => Promise<ActiveFleetPolicy>; openRecovery?: () => Promise<RecoveryConnection | null>;
@@ -203,8 +205,44 @@ export async function openLocalRecovery(): Promise<RecoveryConnection | null> {
     const close = async () => { await paseo.dispose().catch(() => {}); await client.close().catch(() => {}); };
     try { await bounded(10_000, () => client.connect()); } catch { await close(); return null; }
     if (!client.getLastServerInfoMessage()?.serverId?.trim()) { await close(); return null; }
-    let closed = false; return { paseo, close: () => { if (!closed) { closed = true; void close(); } } };
+    let closed = false, invoke = (method: string, input: unknown) => client.invokePluginRpc(KONTOR_PLUGIN_ID, method, input);
+    return { paseo, invoke, close: () => { if (!closed) { closed = true; void close(); } } };
   } catch { return null; }
+}
+
+/**
+ * Recovery reads stay on the loopback client, but timeline appends, messages and metadata run on the plugin's own
+ * session through limitRecoveryWrite: the daemon rejects plugin timeline appends from a plain local client.
+ */
+function recoveryPaseo(connection: RecoveryConnection): PaseoApi {
+  const local = connection.paseo;
+  const write = (input: LimitRecoveryWriteInput) => connection.invoke(limitRecoveryWrite.name, input);
+  return {
+    ...local,
+    agents: {
+      ...local.agents,
+      ref: (agentId: string) => {
+        const handle = local.agents.ref(agentId);
+        return {
+          ...handle,
+          timeline: {
+            ...handle.timeline,
+            append: async (item) => {
+              const op = item.kind === limitWaitKind ? "wait" : item.kind === limitNoteKind ? "note" : item.kind === limitAskKind ? "ask" : null;
+              if (!op) throw new Error("Kontor recovery only writes limit-switch timeline items.");
+              await write({ op, agentId, itemId: item.id, data: item.data } as LimitRecoveryWriteInput);
+              return { seq: 0, epoch: "" };
+            },
+          },
+          send: async (text) => { await write({ op: "send", agentId, text }); },
+          setMetadata: async (patch) => {
+            if (Object.keys(patch).some((key) => key !== LIMIT_MOVE_KEY)) throw new Error("Kontor recovery only writes the limit move key.");
+            await write({ op: "move", agentId, key: (patch[LIMIT_MOVE_KEY] ?? null) as MoveKey | null });
+          },
+        };
+      },
+    },
+  } as PaseoApi;
 }
 
 export function contributeLimitSwitch(server: PluginServerContext, switchSession: SwitchSession, deps: Deps = {}): () => void {
@@ -221,7 +259,7 @@ export function contributeLimitSwitch(server: PluginServerContext, switchSession
     const state = await settings.read(), parsed = state.status === "ready" && limitSwitchSettingsSchema.safeParse(state.values);
     return parsed && parsed.success ? parsed.data : null;
   }
-  const append = (paseo: PaseoApi, agentId: string, kind: string, data: JsonValue, id = randomUUID()) =>
+  const append = (paseo: PaseoApi, agentId: string, kind: string, data: JsonValue, id: string = randomUUID()) =>
     paseo.agents.ref(agentId).timeline.append({ type: "plugin", id, kind, version: 1, data });
   function beginWait(agentId: string) {
     const wake = new AbortController(), onStop = () => wake.abort();
@@ -401,6 +439,14 @@ export function contributeLimitSwitch(server: PluginServerContext, switchSession
       return await actOffer(paseo, agentId, offer, entries);
     } finally { if (move) acting.delete(agentId); }
   };
+  server.handle(limitRecoveryWrite, async (input, { paseo }) => {
+    if (input.op === "wait") await append(paseo, input.agentId, limitWaitKind, input.data, input.itemId);
+    else if (input.op === "note") await append(paseo, input.agentId, limitNoteKind, input.data, input.itemId);
+    else if (input.op === "ask") await append(paseo, input.agentId, limitAskKind, input.data, input.itemId);
+    else if (input.op === "send") await paseo.agents.ref(input.agentId).send(input.text);
+    else await setMoveKey(paseo, input.agentId, input.key);
+    return { ok: true as const };
+  });
   server.handle(limitAskChoice, ({ agentId, id, action }, { paseo }) => handleOffer("ask", agentId, id, action, paseo));
   server.handle(limitBackChoice, ({ agentId, id, action }, { paseo }) => handleOffer("back", agentId, id, action, paseo));
 
@@ -415,15 +461,15 @@ export function contributeLimitSwitch(server: PluginServerContext, switchSession
     if (stopping.signal.aborted || (await readSettings())?.atLimit !== "wait") return;
     const connection = await openRecovery().catch(() => null); if (!connection) return;
     if (stopping.signal.aborted) return connection.close(); recovery = connection;
-    const paseo = connection.paseo, jobs: Promise<void>[] = [];
+    const reader = connection.paseo, paseo = recoveryPaseo(connection), jobs: Promise<void>[] = [];
     try {
-      const page = await paseo.agents.list({ filter: { statuses: ["idle", "error"], includeArchived: false },
+      const page = await reader.agents.list({ filter: { statuses: ["idle", "error"], includeArchived: false },
         sort: [{ key: "updated_at", direction: "desc" }], page: { limit: RECOVERY_CHATS } });
       if (stopping.signal.aborted) return; for (const entry of page.entries.slice(0, RECOVERY_CHATS)) {
         const agent = (entry as { agent?: Agent }).agent;
         if (!alive(agent, agent?.id ?? "") || agent.activeTurn || !(agent.provider in VENDORS)) continue;
         if (!agent.updatedAt || now() - Date.parse(agent.updatedAt) > limitRecoverMaxAgeMs) continue;
-        const entries = await tail(paseo, agent.id).catch(() => null);
+        const entries = await tail(reader, agent.id).catch(() => null);
         const row = entries && openRow(entries, agent.provider, now(), limitRecoverMaxAgeMs);
         if (!entries || !row || typeof row !== "object" || stopping.signal.aborted) continue;
         jobs.push(new Promise((done) => start(agent.id, () => runNoted(paseo, agent.id, async () => {

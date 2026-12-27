@@ -110,3 +110,16 @@ export const limitBackChoice = defineRpc({
   input: z.object({ agentId: id, id, action: z.enum(["read", "back", "stay"]) }).strict(),
   output: limitChoiceResult,
 });
+/** Recovery reads with the loopback client; its writes run here on the plugin session so timeline appends are accepted. */
+export const limitRecoveryWrite = defineRpc({
+  name: "limit-switch.recovery-write",
+  input: z.discriminatedUnion("op", [
+    z.object({ op: z.literal("wait"), agentId: id, itemId: id, data: limitWait }).strict(),
+    z.object({ op: z.literal("note"), agentId: id, itemId: id, data: limitNote }).strict(),
+    z.object({ op: z.literal("ask"), agentId: id, itemId: id, data: limitAsk }).strict(),
+    z.object({ op: z.literal("send"), agentId: id, text: z.string().min(1).max(1000) }).strict(),
+    z.object({ op: z.literal("move"), agentId: id, key: z.object({ from: id, to: id }).strict().nullable() }).strict(),
+  ]),
+  output: z.object({ ok: z.literal(true) }).strict(),
+});
+export type LimitRecoveryWriteInput = z.infer<typeof limitRecoveryWrite.input>;

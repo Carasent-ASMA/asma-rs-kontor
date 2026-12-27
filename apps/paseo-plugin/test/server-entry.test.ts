@@ -133,7 +133,7 @@ describe("server entry floor mode", () => {
 
   it("registers the limit switch choice RPCs once alongside the provider switch", () => {
     const started = start();
-    for (const name of ["limit-switch.ask", "limit-switch.back"]) expect(started.handlers.filter((item) => item === name)).toHaveLength(1);
+    for (const name of ["limit-switch.ask", "limit-switch.back", "limit-switch.recovery-write"]) expect(started.handlers.filter((item) => item === name)).toHaveLength(1);
     started.cleanup();
   });
 
