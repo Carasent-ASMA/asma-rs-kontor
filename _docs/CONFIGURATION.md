@@ -1426,18 +1426,19 @@ narrow a pending or undelivered batch. A reminder names whole links of
 unanswered comments and states how many were omitted with the pull-request
 link.
 
-Delivery and answers are kept apart: `active` holds comments a chat has
-acknowledged or received, while `undelivered` holds handovers with no message
-that can still own them (a refused handover, work recovered from a gone chat,
-a renderer omission). A saved pending message is frozen: its id, chat and text
+The keeper tracks delivery separately from answers. In live mode, `active`
+holds delivered comments awaiting answers. The `undelivered` list holds work
+that can safely move to another chat. A saved pending message is frozen: its id, chat and text
 never change across comment edits, thread metadata updates, settings spelling
 reloads, case rekeys or restarts, and the keeper never rewrites it into a
 `message_changed` message. Thread ids stored with the state are bookkeeping and
 follow GitHub's current thread. A pending message saved before its first send
-attempt may be sent once after a restart with the same id and text. An explicit
-correlated `accepted: true` settles the request that received it; an already
-saved uncertain message is confirmed only by positive evidence in the exact
-chat: a timeline entry of type `user_message` with its client message id. The
+attempt may be sent once after a restart with the same id and text. Both
+a saved handover and a saved reminder need a free work slot at dispatch,
+including after a STOP or a return from draft. A correlated `accepted: true`
+means the queue accepted the request. The keeper keeps the handover or
+reminder pending until the exact chat timeline contains a `user_message`
+entry with the matching client message id or the request is closed. The
 keeper checks for that id before structural coverage, even on a page with
 left-out rows, overlapping tool calls, a gap or a cursor that does not cover
 the entry, and still follows older pages through valid start cursors up to 64
@@ -1495,13 +1496,12 @@ the same ten-minute uncertainty wait asks the owner and frees the slot only
 when no uncovered claim remains while leaving both saved. A positive same-id timeline
 entry becomes active with the time of its send attempt, not the later time a
 timeline read discovered it, so an answer written between delivery and
-confirmation still counts. When the timeline does not show the message, the
-handover's comments move to `active` at the attempt time and the old pending
-message, chat and matching `send_unknown` question are settled together before
-any replacement lookup, start or owner question. The existing rules then pass
-still-wanted work to a replacement and ask `missing_answers` about delivered
-work that remains an answer obligation, rather than silently ending follow-up
-or requesting an obsolete correction. When there is only such delivered
+confirmation still counts. An empty timeline cannot rule out a delayed delivery. The original
+message stays frozen even when the old lead archives or another lead takes
+over. Only work that was never attempted or explicitly refused before
+admission can transfer without proof of delivery. Once delivery is confirmed,
+a replacement may take still-relevant work. The keeper asks `missing_answers`
+about obsolete work that still needs an answer. When there is only such delivered
 unanswered work and no handover, the lost chat still asks the owner once and
 keeps the question and active obligation across later rounds. When a
 replacement receives current work while obsolete delivered work still needs an
@@ -1552,27 +1552,23 @@ another ticket or repository are not eligible leads. New leads get the same
 labels. Archived matching chats are eligible because the stock queue can
 reopen them; their archived state does not relax the role, ticket or PR proof.
 
-The keeper picks exactly one eligible lead of the matching role. It checks the
-previous saved lead first: a current active saved lead that still owns the PR
-is reused on followups, retries and reminders. An archived saved lead keeps its
-role and stays sticky unless a current active lead of that same proven role
-takes over; simply being archived never switches the saved role, and another
-role never replaces it. An archived lead that yields to a current active lead
-of its role is retired and never revived. Builders labeled for this exact PR
-take precedence over more recent builders with only the ticket. Eligible exact
-builder parents are resolved by the same ranking. Conflicting roles among them,
+The keeper remembers the chosen chat and role across restarts. It reuses an
+active saved lead while that lead owns the PR. A matching active lead of the
+same role takes precedence over reopening an archived lead. The keeper saves
+the successor and role through reconciliation and waits for capacity. It
+excludes retired chats from future selection.
+
+A builder labeled for this PR takes precedence over a newer ticket-only
+builder. A builder parent must itself match the ticket and PR. Among eligible
+leads of the same role, a working chat (running or initializing) takes
+precedence over an idle builder parent. Among idle leads, explicit builder
+evidence takes precedence. Conflicting roles among them,
 or conflicting ownership across multiple exact parent links (for example a
 missing parent or one that cannot prove ownership), hold for the owner; a
 confirmed non-lead parent is skipped, and a single missing or non-lead exact
-parent falls through to other verified candidates. Otherwise the keeper checks
-the latest ticket-only builder's parent when no PR-specific parent is known;
-that parent must itself match the ticket and PR, and a single active
-role-bearing parent that does not own them leaves ownership unconfirmed when no
-verified lead resolves it. These exact builder or previous paths can identify a lead that
-is itself a child. The fallback ranks matching top-level chats: first an active
-lead already working on this PR (running or initializing), then the most
-recent active exact lead, then the most recent archived exact lead, with a
-stable descending ID tie-break. Archived unrelated chats do not block a
+parent falls through to other verified candidates. Only a previous handover or a qualifying
+builder link can identify a child lead. The keeper uses recent activity
+and then descending chat id to break ties. Archived unrelated chats do not block a
 verified candidate. Missing PR labels, conflicting roles and an active chat
 that no longer owns the PR leave ownership unconfirmed. The same fresh lookup
 applies before every send, including retries, reminders and owner notices; a
