@@ -2498,6 +2498,29 @@ class LimitFollowUps(unittest.TestCase):
                 "plan",
             )
 
+    def test_stopped_local_opencode_server_is_a_transport_interruption(self):
+        fields = dict(goal_id="goal", brief="Task")
+        text = (
+            "[System Error] OpenCode server at http://127.0.0.1:45678 stopped accepting connections\n"
+            "caused by: fetch failed\ncaused by: connect ECONNREFUSED 127.0.0.1:45678\n"
+            "exit code: ECONNREFUSED"
+        )
+
+        def reason(message, provider="opencode", status="error"):
+            row = dict(type="assistant_message", text=message)
+            return d.continuation.trigger(fields, status, [row], provider=provider)
+
+        self.assertEqual(reason(text), "transport")
+        self.assertIsNone(reason(text, provider="codex"))
+        self.assertIsNone(reason(text, status="idle"))
+        for changed in (
+            text.replace("45678", "45679", 1), text.replace("45678", "99999"),
+            text.replace("127.0.0.1", "example.org"), text + " retry",
+            text.removeprefix("[System Error] "), "[System Error] ECONNREFUSED",
+        ):
+            with self.subTest(message=changed):
+                self.assertIsNone(reason(changed))
+
     def test_opencode_timeout_is_transport_only_for_the_exact_message(self):
         fields = dict(goal_id="goal", brief="Task")
         for suffix in ("", "\n\ncode: unknown", "\n\ncode: rate_limit"):
