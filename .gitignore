@@ -23,4 +23,4 @@ __pycache__/
 
 # KON-MVP-18 pilot runs write their receipts into the checkout; receipts stay
 # out of the public tree (scripts/public_tree.py)
-/docs/evidence/KON-MVP-18/run-*/
+/_docs/evidence/KON-MVP-18/run-*/

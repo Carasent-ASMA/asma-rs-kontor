@@ -1,3 +1,4 @@
+import { selectedIssue } from "./project-identity";
 import type {
   PluginBeforeRequests,
   PluginHookContext,
@@ -181,7 +182,9 @@ async function readCaller(paseo: HookPaseo, agentId: string, options: LabelReadO
 
 /** Whether the caller's own native project is a workflow project: a desk or an epic project. */
 function workflowProject(caller: CallerPlacement): boolean {
-  return deskName(caller.projectName) !== null || epicProjectKey(caller.projectName) !== null;
+  if (deskName(caller.projectName) !== null) return true;
+  const epic = epicProjectKey(caller.projectName);
+  return epic !== null && selectedIssue(epic);
 }
 
 /**

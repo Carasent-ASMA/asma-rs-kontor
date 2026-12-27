@@ -54,7 +54,7 @@ project:
   merge_authority:
     role: platform owner
     policy: independent-review-then-owner
-  documentation_roots: [modules/_docs, kontor/docs]
+  documentation_roots: [modules/_docs, kontor/_docs]
   gap_ledger: modules/_docs/ai-orchestration/index.md
   attention_channel: 'desk:adam'
   glossary: modules/UBIQUITOUS_LANGUAGE.md

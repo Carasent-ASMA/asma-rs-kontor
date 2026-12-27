@@ -30,6 +30,7 @@ fs.writeFileSync(path.join(fixture, 'sdk-client.ts'), `import {createContext,use
 export const Host=createContext('fixture-a');
 export const useRpc=contract=>{const host=useContext(Host);return input=>window.fixture.rpc(contract.name,input,host);};
 export const getPaseoClient=host=>window.fixture.client(host);
+export const useWorkspaces = () => [];
 export const useHosts=()=>[{serverId:'fixture-a',status:'online'}];
 // No saved new-lead default is read here, so a lead names its model explicitly.
 export const useSettings=()=>({status:'loading'});

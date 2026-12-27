@@ -11,7 +11,7 @@
 > measurements remain evidence for that snapshot; current `origin/master` has
 > 146 registry tools and an 18-tool worker profile. The context-tax plan this
 > audit once linked was never committed. Current surface guidance lives in
-> [`docs/CONFIGURATION.md`](../../docs/CONFIGURATION.md) and
+> [`docs/CONFIGURATION.md`](../../_docs/CONFIGURATION.md) and
 > [`ARCHITECTURE.md`](../../ARCHITECTURE.md).
 
 ---
@@ -342,7 +342,7 @@ The worker serve profile now exposes exactly 16 tools, and both listing and call
 At audit time, an MCP context-tax reduction plan was discussed but never
 committed. Its proposed command consolidation is therefore not an authoritative
 follow-on. The shipped control is registry-owned serve profiles, documented in
-[`docs/CONFIGURATION.md`](../../docs/CONFIGURATION.md); any future consolidation
+[`docs/CONFIGURATION.md`](../../_docs/CONFIGURATION.md); any future consolidation
 needs its own accepted plan and current registry evidence.
 
 **Verdict:** The current semantic count is defensible, the worker context surface is well controlled, and immediate arbitrary deletion is not warranted. Continue with role-specific profiles and the planned consolidation. Require each new tool to name its consumer, tier/profile, API parity evidence, and why an existing command cannot carry the operation.

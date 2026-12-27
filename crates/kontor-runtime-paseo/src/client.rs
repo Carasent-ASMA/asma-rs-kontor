@@ -52,6 +52,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
+use std::path::Path;
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -257,6 +258,95 @@ pub(crate) use kontor_fleet::provider_family as built_in_provider;
 // ---------------------------------------------------------------------------
 // CLI commands
 // ---------------------------------------------------------------------------
+
+/// Everything one read-only review session is created from.
+#[derive(Debug)]
+pub struct ReviewCreate<'a> {
+    /// The correlation id of this request.
+    pub request_id: String,
+    /// The workspace that shows the session.
+    pub workspace_id: &'a str,
+    /// The folder the session starts in and may read.
+    pub room: &'a str,
+    /// The Paseo provider id.
+    pub provider: &'a str,
+    /// The model id inside that provider.
+    pub model: &'a str,
+    /// The reasoning effort, when the model takes one.
+    pub effort: Option<&'a str>,
+    /// The visible title.
+    pub title: &'a str,
+    /// Plain labels. A review session carries no credential and no Kontor scope.
+    pub labels: &'a BTreeMap<String, String>,
+    /// The whole assignment.
+    pub prompt: &'a str,
+}
+
+/// Whether review sessions on this provider can be limited to reading files.
+///
+/// This asks [`review_containment`], so there is only one list of providers.
+#[must_use]
+pub fn review_containment_supported(provider: &str) -> bool {
+    review_containment(provider).is_ok()
+}
+
+/// The mode and provider options that leave a review session nothing but
+/// reading files in its own folder.
+///
+/// The session gets no command line, no writing tool, no network tool and no
+/// MCP server, so there is no login it could use. What the harness would ask a
+/// person about, such as a file outside the folder, is refused by the
+/// `toolPolicy` the caller sends with these options. A provider that is not
+/// listed has not been proved and is refused: Codex, for one, keeps a shell
+/// that can read the whole disk.
+fn review_containment(provider: &str) -> RuntimeResult<(&'static str, serde_json::Value)> {
+    match built_in_provider(provider) {
+        "claude" => Ok((
+            "default",
+            serde_json::json!({
+                "extraArgs": {
+                    "tools": "Read,Glob,Grep",
+                    // No personal instructions, plugins or helpers of the user.
+                    "safe-mode": null,
+                    "strict-mcp-config": null,
+                    // Personal hooks and a silent change of model stay out.
+                    "settings": "{\"disableAllHooks\":true,\"switchModelsOnFlag\":false}",
+                },
+                "disallowedTools": [
+                    "Bash", "Write", "Edit", "NotebookEdit", "WebFetch", "WebSearch",
+                    "Agent", "Task", "Skill", "AskUserQuestion", "mcp__paseo"
+                ],
+            }),
+        )),
+        // The last matching rule wins and keys are written in alphabetical
+        // order, so `*` is read first. Every other tool is named too, because
+        // the user's own settings may allow it by name. `edit` covers every
+        // tool that writes a file.
+        "opencode" => Ok((
+            "build",
+            serde_json::json!({ "permission": {
+                "*": "deny",
+                "bash": "deny",
+                "edit": "deny",
+                "external_directory": "deny",
+                "glob": "allow",
+                "grep": "allow",
+                "list": "allow",
+                "lsp": "deny",
+                "question": "deny",
+                "read": "allow",
+                "skill": "deny",
+                "task": "deny",
+                "todowrite": "deny",
+                "webfetch": "deny",
+                "websearch": "deny",
+            }}),
+        )),
+        _ => Err(RuntimeError::PermissionModeUnsupported {
+            provider: provider.to_owned(),
+        }),
+    }
+}
 
 /// Everything one delivery `create_agent_request` is built from.
 ///
@@ -1216,6 +1306,59 @@ impl PaseoRpc {
         })
     }
 
+    /// `workspace.create.request` for the room of one review.
+    ///
+    /// Paseo starts every session in its workspace's folder and ignores another
+    /// folder in the create request, so a room needs a workspace of its own.
+    #[must_use]
+    pub fn review_room_create(
+        request_id: String,
+        project_id: &str,
+        folder: &str,
+        title: &str,
+    ) -> Self {
+        Self::mutate(
+            "workspace.create.request",
+            "workspace.create.response",
+            request_id,
+            serde_json::json!({
+                "title": title,
+                "source": { "kind": "directory", "path": folder, "projectId": project_id },
+            }),
+        )
+    }
+
+    /// `create_agent_request` for one read-only review session.
+    ///
+    /// # Errors
+    /// Refuses a provider whose containment has not been proved.
+    pub fn review_agent_create(parts: ReviewCreate<'_>) -> RuntimeResult<Self> {
+        let (mode, options) = review_containment(parts.provider)?;
+        let mut config = serde_json::json!({
+            "provider": parts.provider,
+            "cwd": parts.room,
+            "model": parts.model,
+            "title": parts.title,
+            "modeId": mode,
+            "providerOptions": options,
+            "toolPolicy": { "preapproved": [], "unmatched": "deny" },
+        });
+        if let Some(effort) = parts.effort {
+            config["thinkingOptionId"] = serde_json::json!(effort);
+        }
+        Ok(Self::mutate(
+            "create_agent_request",
+            "status",
+            parts.request_id,
+            serde_json::json!({
+                "config": config,
+                "workspaceId": parts.workspace_id,
+                "initialPrompt": parts.prompt,
+                "labels": parts.labels,
+            }),
+        ))
+    }
+
     /// `creation.subscribe.request` — the durable snapshot for one launch key.
     ///
     /// Available only on a daemon that advertises the creation lifecycle. The
@@ -1852,6 +1995,28 @@ pub trait PaseoTransport: Send + Sync + fmt::Debug {
     /// As [`PaseoTransport::run`].
     async fn request(&self, request: &PaseoRpc) -> RuntimeResult<PaseoFrame>;
 
+    /// True only if message admission itself rejects an archived destination.
+    /// A lookup before sending cannot provide this guarantee. The stock
+    /// protocol has no such condition and must not be opted in by version.
+    fn rejects_archived_messages(&self) -> bool {
+        false
+    }
+
+    /// Check the local stop file at dispatch, after any reconnect or wait.
+    /// Only a definite stop before transmission returns `Ok(None)`.
+    ///
+    /// # Errors
+    /// Indeterminate delivery stays a transport error, never a safe retry.
+    async fn request_unless_stopped(
+        &self,
+        _request: &PaseoRpc,
+        _stop: &Path,
+    ) -> RuntimeResult<Option<PaseoFrame>> {
+        Err(RuntimeError::Transport {
+            rule: "transport has no dispatch guard",
+        })
+    }
+
     /// Drain the frames the daemon pushed for `agent_id` since the subscription
     /// was activated.
     ///
@@ -2269,6 +2434,77 @@ fn decode_session_frame(message: &Message) -> Option<serde_json::Value> {
     }
 }
 
+impl PaseoLiveTransport {
+    async fn request_checked(
+        &self,
+        request: &PaseoRpc,
+        stop: Option<&Path>,
+    ) -> RuntimeResult<Option<PaseoFrame>> {
+        let stopped = || stop.is_some_and(|file| file.try_exists().unwrap_or(true));
+        if stopped() {
+            return Ok(None);
+        }
+        // The gate first, always. `gated` establishes the connection if there
+        // is none and re-establishes it if the reader died, so no frame is ever
+        // written before a pushed identity has been read on *this* socket.
+        self.gated().await?;
+        let (answered, waiting) = oneshot::channel();
+        let deadline = Duration::from_secs(self.timeout_seconds);
+        {
+            let mut held = self.connection.lock().await;
+            let connection = held.as_mut().ok_or(RuntimeError::Transport {
+                rule: "the daemon protocol socket is not connected",
+            })?;
+            let message = Message::Text(request.envelope().to_string().into());
+            // The handshake and the writer lock may both have waited.
+            // Refuse before registering a waiter or queuing a frame.
+            if stopped() {
+                return Ok(None);
+            }
+            connection
+                .multiplex
+                .pending
+                .lock()
+                .expect("the transport lock is intact")
+                .insert(request.request_id.clone(), answered);
+            let sent = connection.writer.send(message).await;
+            if sent.is_err() {
+                connection
+                    .multiplex
+                    .pending
+                    .lock()
+                    .expect("the transport lock is intact")
+                    .remove(&request.request_id);
+                return Err(RuntimeError::Transport {
+                    rule: "channel failed before the runtime answered",
+                });
+            }
+        }
+        match tokio::time::timeout(deadline, waiting).await {
+            Ok(Ok(frame)) => frame.map(Some),
+            // The sender was dropped, which means the reader task ended: the
+            // socket died with this request in flight.
+            Ok(Err(_)) => Err(RuntimeError::Transport {
+                rule: "channel failed before the runtime answered",
+            }),
+            Err(_) => {
+                let held = self.connection.lock().await;
+                if let Some(connection) = held.as_ref() {
+                    connection
+                        .multiplex
+                        .pending
+                        .lock()
+                        .expect("the transport lock is intact")
+                        .remove(&request.request_id);
+                }
+                Err(RuntimeError::Transport {
+                    rule: "runtime did not answer within the request deadline",
+                })
+            }
+        }
+    }
+}
+
 #[async_trait]
 impl PaseoTransport for PaseoLiveTransport {
     async fn server_identity(&self) -> RuntimeResult<PaseoServerInfo> {
@@ -2332,61 +2568,19 @@ impl PaseoTransport for PaseoLiveTransport {
     }
 
     async fn request(&self, request: &PaseoRpc) -> RuntimeResult<PaseoFrame> {
-        // The gate first, always. `gated` establishes the connection if there
-        // is none and re-establishes it if the reader died, so no frame is ever
-        // written before a pushed identity has been read on *this* socket.
-        self.gated().await?;
-        let (answered, waiting) = oneshot::channel();
-        let deadline = Duration::from_secs(self.timeout_seconds);
-        {
-            let mut held = self.connection.lock().await;
-            let connection = held.as_mut().ok_or(RuntimeError::Transport {
-                rule: "the daemon protocol socket is not connected",
-            })?;
-            connection
-                .multiplex
-                .pending
-                .lock()
-                .expect("the transport lock is intact")
-                .insert(request.request_id.clone(), answered);
-            let sent = connection
-                .writer
-                .send(Message::Text(request.envelope().to_string().into()))
-                .await;
-            if sent.is_err() {
-                connection
-                    .multiplex
-                    .pending
-                    .lock()
-                    .expect("the transport lock is intact")
-                    .remove(&request.request_id);
-                return Err(RuntimeError::Transport {
-                    rule: "channel failed before the runtime answered",
-                });
-            }
-        }
-        match tokio::time::timeout(deadline, waiting).await {
-            Ok(Ok(frame)) => frame,
-            // The sender was dropped, which means the reader task ended: the
-            // socket died with this request in flight.
-            Ok(Err(_)) => Err(RuntimeError::Transport {
-                rule: "channel failed before the runtime answered",
-            }),
-            Err(_) => {
-                let held = self.connection.lock().await;
-                if let Some(connection) = held.as_ref() {
-                    connection
-                        .multiplex
-                        .pending
-                        .lock()
-                        .expect("the transport lock is intact")
-                        .remove(&request.request_id);
-                }
-                Err(RuntimeError::Transport {
-                    rule: "runtime did not answer within the request deadline",
-                })
-            }
-        }
+        self.request_checked(request, None)
+            .await?
+            .ok_or(RuntimeError::Transport {
+                rule: "request stopped before dispatch",
+            })
+    }
+
+    async fn request_unless_stopped(
+        &self,
+        request: &PaseoRpc,
+        stop: &Path,
+    ) -> RuntimeResult<Option<PaseoFrame>> {
+        self.request_checked(request, Some(stop)).await
     }
 
     async fn drain_stream(&self, agent_id: &str) -> RuntimeResult<Vec<serde_json::Value>> {
@@ -2440,6 +2634,58 @@ mod tests {
             provider: ProviderRef(provider.to_owned()),
             model: ModelRef(model.to_owned()),
             effort,
+        }
+    }
+
+    #[test]
+    fn a_review_session_can_only_read_and_an_unproved_provider_gets_none() {
+        let labels = BTreeMap::new();
+        let create = |provider: &'static str| {
+            PaseoRpc::review_agent_create(ReviewCreate {
+                request_id: "request-1".to_owned(),
+                workspace_id: "wks_1",
+                room: "/room",
+                provider,
+                model: "model",
+                effort: Some("max"),
+                title: "REV A",
+                labels: &labels,
+                prompt: "Review.",
+            })
+        };
+        for provider in ["claude", "opencode"] {
+            let frame = create(provider).unwrap();
+            let config = &frame.message["config"];
+            assert_eq!(config["cwd"], "/room");
+            assert_eq!(
+                config["toolPolicy"],
+                serde_json::json!({ "preapproved": [], "unmatched": "deny" })
+            );
+        }
+        let claude = create("claude").unwrap().message["config"]["providerOptions"].clone();
+        assert_eq!(claude["extraArgs"]["tools"], "Read,Glob,Grep");
+        for switch in ["strict-mcp-config", "safe-mode"] {
+            assert!(claude["extraArgs"].get(switch).is_some(), "{switch}");
+        }
+        assert_eq!(
+            claude["extraArgs"]["settings"],
+            r#"{"disableAllHooks":true,"switchModelsOnFlag":false}"#
+        );
+        let open =
+            create("opencode").unwrap().message["config"]["providerOptions"]["permission"].clone();
+        let allowed: Vec<_> = open
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(_, rule)| *rule == "allow")
+            .map(|(tool, _)| tool.as_str())
+            .collect();
+        assert_eq!(allowed, ["glob", "grep", "list", "read"]);
+        for tool in ["*", "bash", "edit", "task", "webfetch"] {
+            assert_eq!(open[tool], "deny", "{tool}");
+        }
+        for provider in ["codex", "cursor", "pi"] {
+            assert!(create(provider).is_err(), "{provider}");
         }
     }
 
@@ -3763,6 +4009,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn proof_stop_while_connecting_prevents_the_request_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let stop = dir.path().join("STOP");
+        let marker = stop.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+            ws.next().await.unwrap().unwrap();
+            std::fs::write(marker, b"").unwrap();
+            let info: serde_json::Value = serde_json::from_str(include_str!(
+                "../tests/fixtures/paseo-0.8.0/protocol/server-info.json"
+            ))
+            .unwrap();
+            ws.send(Message::Text(
+                serde_json::json!({"type":"session","message":{"type":"status","payload":info}})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            matches!(ws.next().await, Some(Ok(Message::Text(_))))
+        });
+        let transport = PaseoLiveTransport::new(
+            "paseo",
+            SecretString::from(address.to_string()),
+            &format!("ws://{address}/ws"),
+            "stop-on-connect",
+            3,
+        )
+        .unwrap();
+        let req = PaseoRpc::send_message("id".into(), "chat", "message", "test");
+        assert!(!stop.exists());
+        let outcome = transport.request_unless_stopped(&req, &stop).await;
+        assert!(stop.exists());
+        drop(transport);
+        assert!(
+            !tokio::time::timeout(Duration::from_secs(4), server)
+                .await
+                .unwrap()
+                .unwrap()
+        );
+        assert!(outcome.unwrap().is_none());
+    }
+
+    #[tokio::test]
     async fn opening_a_live_connection_bumps_the_epoch() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -4173,5 +4466,12 @@ mod tests {
                 .parse::<crate::wire::PaseoCliAgentStarted>("x")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn review_containment_supported_answers_claude_opencode_and_codex() {
+        assert!(review_containment_supported("claude"));
+        assert!(review_containment_supported("opencode"));
+        assert!(!review_containment_supported("codex"));
     }
 }

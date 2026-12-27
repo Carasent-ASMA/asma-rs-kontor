@@ -193,6 +193,8 @@ pub(crate) struct Placement {
     pub(crate) roster: Option<Arc<CanonicalDocument>>,
     /// The bundle a schema_version 2 activation names, for the evidence.
     pub(crate) source_bundle_hash: Option<ContentHash>,
+    /// The formal definition proved by this same activation read.
+    pub(crate) formal_review: Option<kontor_fleet_activation::FormalReview>,
 }
 
 /// The Realm's fleet selection as the read operation reports it.
@@ -605,6 +607,7 @@ impl FleetSource {
                 policy,
                 roster: None,
                 source_bundle_hash: None,
+                formal_review: None,
             }));
         }
         // The one verified reader, shared with the CLI's local resolution:
@@ -631,10 +634,12 @@ impl FleetSource {
             cache.activation = Some(outcome);
         }
         verified.map(|activated| {
+            let formal_review = activated.formal_review().cloned();
             Some(Placement {
                 policy: Arc::new(activated.policy),
                 roster: activated.bundle.map(|bundle| Arc::new(bundle.roster)),
                 source_bundle_hash: activated.record.source_bundle_hash,
+                formal_review,
             })
         })
     }
@@ -739,7 +744,38 @@ impl FleetSource {
         &self,
         bundle: &crate::orchestration::ResolvedBundle,
     ) -> Result<PublishedBundle, FleetError> {
+        self.publish_bundle_with_formal_review(bundle, None)
+    }
+
+    /// Publish a bundle with the supplemental canonical definition committed
+    /// during preview. Publication never changes the standing activation.
+    pub fn publish_bundle_with_formal_review(
+        &self,
+        bundle: &crate::orchestration::ResolvedBundle,
+        formal_review: Option<&CanonicalDocument>,
+    ) -> Result<PublishedBundle, FleetError> {
         let manifest = bundle.manifest.canonicalize()?;
+        match (
+            bundle
+                .manifest
+                .sources
+                .get(kontor_fleet_activation::FORMAL_REVIEW_SOURCE),
+            formal_review,
+        ) {
+            (Some(hash), Some(document)) if hash == document.hash() => {
+                kontor_fleet_activation::verify_formal_review_source(
+                    &bundle.manifest,
+                    &bundle.policy,
+                    document.json(),
+                )?;
+            }
+            (None, None) => {}
+            _ => {
+                return Err(FleetError::Invalid {
+                    rule: "formal_review_source_unproven",
+                });
+            }
+        }
         let project_hash = bundle
             .manifest
             .sources
@@ -852,6 +888,7 @@ impl FleetSource {
         for text in [
             bundle.orchestration_source.as_deref(),
             bundle.qualification_source.as_deref(),
+            formal_review.map(|document| document.json()),
         ]
         .into_iter()
         .flatten()

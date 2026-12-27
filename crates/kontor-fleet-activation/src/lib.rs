@@ -24,6 +24,7 @@ use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
+use kontor_core::consultation::{CommitteeRole, CommitteeTemplateSpec, DiversityRule};
 use kontor_core::id::{CanonicalDocument, ContentHash, RoleCatalogId, RoleSlotId, SpecVersion};
 use kontor_core::planning_pair::{
     ConsultationProtocol, PlanningPairMember, PlanningPairMembers, PlanningPairSlot,
@@ -33,6 +34,7 @@ use kontor_fleet::{
     Eligibility, FleetError, FleetResolution, FleetSelection, FleetSnapshot, LeadershipKey,
     MAX_FILE_BYTES, PolicyExclusion, SlotAllocation,
 };
+use kontor_profiles::pack::ConsultationPresetPack;
 use serde::{Deserialize, Serialize};
 
 pub mod domain;
@@ -370,6 +372,438 @@ impl BundleManifest {
     }
 }
 
+/// Reserved manifest entry for the exact activated Independent Review definition.
+pub const FORMAL_REVIEW_SOURCE: &str = "@kontor/formal-review/v1";
+
+const FORMAL_REVIEW_INVALID: &str = "formal_review_source_unproven";
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FormalReviewSource {
+    schema_version: u32,
+    pack_sources: BTreeMap<String, ContentHash>,
+    template: CommitteeTemplateSpec,
+    definition_hash: ContentHash,
+    policy_hash: ContentHash,
+    policy_schema_version: u32,
+    roster_hash: ContentHash,
+    chains: Vec<Option<String>>,
+}
+
+fn formal_review_template(template: &CommitteeTemplateSpec) -> bool {
+    template.template_id.to_string() == kontor_fleet::INDEPENDENT_REVIEW_TEMPLATE_ID
+        && template.diversity == DiversityRule::DistinctProviderPerSlot
+        && template.slots.len() == 3
+        && template.reviewer_slots().len() == 2
+        && template.judge_slot().is_some()
+}
+
+fn formal_review_bindings(
+    template: &CommitteeTemplateSpec,
+    policy: &FleetSnapshot,
+) -> Vec<Option<FleetResolution>> {
+    template
+        .slots
+        .iter()
+        .map(|slot| {
+            policy.resolve(&kontor_fleet::committee_key(
+                kontor_fleet::INDEPENDENT_REVIEW_TEMPLATE_ID,
+                slot.id.as_str(),
+            ))
+        })
+        .collect()
+}
+
+fn chain_names(bindings: &[Option<FleetResolution>]) -> Vec<Option<String>> {
+    bindings
+        .iter()
+        .map(|binding| binding.as_ref().map(|value| value.provenance.chain.clone()))
+        .collect()
+}
+
+#[derive(Deserialize)]
+struct DeclaredPolicy {
+    chains: BTreeMap<String, Vec<Vec<String>>>,
+    models: BTreeMap<String, DeclaredModel>,
+    domains: BTreeMap<String, DeclaredDomain>,
+}
+
+#[derive(Deserialize)]
+struct DeclaredModel {
+    domain: String,
+    id: String,
+    vendor: String,
+}
+
+#[derive(Deserialize)]
+struct DeclaredDomain {
+    accounts: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct DeclaredOccurrence {
+    step: u16,
+    sub_step: u16,
+    account: String,
+    model: String,
+    effort: Option<String>,
+    vendor: String,
+}
+
+#[derive(Debug, Clone)]
+struct DeclaredChain {
+    occurrences: Vec<DeclaredOccurrence>,
+    free_tail: Option<u16>,
+}
+
+impl DeclaredPolicy {
+    fn chain(&self, name: &str) -> Option<DeclaredChain> {
+        use kontor_fleet::{AllocationConstraints, AllocationExclusion};
+
+        let steps = self.chains.get(name)?;
+        let mut occurrences = Vec::new();
+        for (index, models) in steps.iter().enumerate() {
+            let step = u16::try_from(index + 1).ok()?;
+            let mut sub_step = 0u16;
+            for entry in models {
+                let (key, effort) = entry
+                    .split_once('@')
+                    .map_or((entry.as_str(), None), |(key, effort)| (key, Some(effort)));
+                let model = self.models.get(key)?;
+                for account in &self.domains.get(&model.domain)?.accounts {
+                    sub_step = sub_step.checked_add(1)?;
+                    occurrences.push(DeclaredOccurrence {
+                        step,
+                        sub_step,
+                        account: account.clone(),
+                        model: model.id.clone(),
+                        effort: effort.map(str::to_owned),
+                        vendor: model.vendor.clone(),
+                    });
+                }
+            }
+        }
+        let final_step = u16::try_from(steps.len()).ok()?;
+        let free_tail = (final_step > 1
+            && occurrences.iter().any(|route| route.step == final_step)
+            && occurrences.iter().all(|route| {
+                let restricted = AllocationConstraints::formal_model_exclusion(&route.model);
+                if route.step == final_step {
+                    restricted == Some(AllocationExclusion::ExhaustionUnproven)
+                } else {
+                    restricted.is_none()
+                }
+            }))
+        .then_some(final_step);
+        Some(DeclaredChain {
+            occurrences,
+            free_tail,
+        })
+    }
+}
+
+impl DeclaredChain {
+    fn occurrence(&self, route: &kontor_fleet::FleetRoute) -> Option<(usize, &DeclaredOccurrence)> {
+        let mut matches = self
+            .occurrences
+            .iter()
+            .enumerate()
+            .filter(|(_, occurrence)| {
+                occurrence.step == route.step
+                    && occurrence.account == route.rung.provider.0
+                    && occurrence.model == route.rung.model.0
+                    && occurrence.effort.as_deref()
+                        == route.rung.effort.map(|effort| effort.as_str())
+                    && occurrence.vendor == route.vendor
+            });
+        let (index, occurrence) = matches.next()?;
+        matches.next().is_none().then_some((index + 1, occurrence))
+    }
+}
+
+/// Commit the unique formal revision from the selected validated preset pack.
+/// The returned bytes must be published with this manifest.
+pub fn commit_formal_review(
+    manifest: &mut BundleManifest,
+    policy: &FleetSnapshot,
+    presets: &ConsultationPresetPack,
+    pack_sources: &BTreeMap<String, ContentHash>,
+) -> Result<Option<CanonicalDocument>, FleetError> {
+    if manifest.sources.contains_key(FORMAL_REVIEW_SOURCE)
+        || pack_sources.contains_key(FORMAL_REVIEW_SOURCE)
+        || pack_sources.is_empty()
+        || pack_sources
+            .iter()
+            .any(|(name, hash)| manifest.sources.get(name) != Some(hash))
+        || &manifest.policy_hash != policy.hash()
+        || manifest.policy_schema_version != policy.schema_version()
+    {
+        return Err(invalid(FORMAL_REVIEW_INVALID));
+    }
+    presets
+        .validate()
+        .map_err(|_| invalid(FORMAL_REVIEW_INVALID))?;
+    let mut revisions = presets.committee_templates.iter().filter(|template| {
+        template.template_id.to_string() == kontor_fleet::INDEPENDENT_REVIEW_TEMPLATE_ID
+    });
+    let Some(template) = revisions.next() else {
+        return Ok(None);
+    };
+    if revisions.next().is_some() || !formal_review_template(template) {
+        return Ok(None);
+    }
+    let bindings = formal_review_bindings(template, policy);
+    if bindings.iter().all(Option::is_none) {
+        return Ok(None);
+    }
+    let definition = template
+        .canonicalize()
+        .map_err(|_| invalid(FORMAL_REVIEW_INVALID))?;
+    let document = CanonicalDocument::from_serializable(&FormalReviewSource {
+        schema_version: 1,
+        pack_sources: pack_sources.clone(),
+        template: template.clone(),
+        definition_hash: definition.hash().clone(),
+        policy_hash: policy.hash().clone(),
+        policy_schema_version: policy.schema_version(),
+        roster_hash: manifest.core_team_revision_hash.clone(),
+        chains: chain_names(&bindings),
+    })
+    .map_err(|_| invalid(FORMAL_REVIEW_INVALID))?;
+    manifest
+        .sources
+        .insert(FORMAL_REVIEW_SOURCE.to_owned(), document.hash().clone());
+    Ok(Some(document))
+}
+
+/// A checked formal definition and its ordered bindings from one bundle.
+#[derive(Debug, Clone)]
+pub struct FormalReview {
+    issuer: ContentHash,
+    definition_hash: ContentHash,
+    template: CommitteeTemplateSpec,
+    bindings: Vec<Option<FleetResolution>>,
+    declared: Vec<Option<DeclaredChain>>,
+}
+
+/// One occurrence in the resolved chain of an exact activated formal slot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FormalReviewPosition {
+    /// The manifest which committed the exact definition and policy.
+    pub issuer: ContentHash,
+    /// The canonical formal template definition.
+    pub definition_hash: ContentHash,
+    /// The exact policy bytes.
+    pub policy_hash: ContentHash,
+    /// The stable slot of that definition.
+    pub slot_id: String,
+    /// The Committee function of that slot.
+    pub role: AllocationRole,
+    /// The exact binding key resolved for the slot.
+    pub binding_key: String,
+    /// The chain resolved by that key.
+    pub chain: String,
+    /// One-based rank after policy exclusions, before host filtering.
+    pub rank: usize,
+    /// One-based occurrence in the complete declared order.
+    pub occurrence: usize,
+    /// Model-major account position inside the step before policy exclusions.
+    pub declared_sub_step: u16,
+    /// Whether the restricted group occupies exactly the entire last step.
+    pub free_tail: bool,
+    /// The exact resolved occurrence, including its step and filtered sub-step.
+    pub candidate: AllocationCandidate,
+}
+
+fn allocation_role(role: CommitteeRole) -> AllocationRole {
+    match role {
+        CommitteeRole::Reviewer => AllocationRole::Reviewer,
+        CommitteeRole::Judge => AllocationRole::Judge,
+    }
+}
+
+fn allocation_candidate(route: &kontor_fleet::FleetRoute) -> AllocationCandidate {
+    AllocationCandidate {
+        rung: route.rung.clone(),
+        step: route.step,
+        sub_step: route.sub_step,
+        vendor: Some(route.vendor.clone()),
+        independence: (route.vendor != "unknown").then(|| route.vendor.clone()),
+    }
+}
+
+impl FormalReviewPosition {
+    /// This release holds the free step and refuses paid OpenRouter.
+    pub fn eligibility(&self) -> Result<(), kontor_fleet::AllocationExclusion> {
+        use kontor_fleet::{AllocationConstraints, AllocationExclusion};
+
+        match AllocationConstraints::formal_model_exclusion(&self.candidate.rung.model.0) {
+            Some(AllocationExclusion::ExhaustionUnproven) if !self.free_tail => {
+                Err(AllocationExclusion::RestrictedStepOrder)
+            }
+            Some(reason) => Err(reason),
+            None => Ok(()),
+        }
+    }
+}
+
+impl FormalReview {
+    /// Check the exact definition a governed run pinned.
+    #[must_use]
+    pub fn matches(&self, template: &CommitteeTemplateSpec, definition_hash: &ContentHash) -> bool {
+        self.definition_hash == *definition_hash && self.template == *template
+    }
+
+    /// The ordered binding of this exact slot and role.
+    #[must_use]
+    pub fn binding(&self, slot: &str, role: AllocationRole) -> Option<&FleetResolution> {
+        self.bindings[self.slot_index(slot, role)?].as_ref()
+    }
+
+    fn slot_index(&self, slot: &str, role: AllocationRole) -> Option<usize> {
+        self.template
+            .slots
+            .iter()
+            .position(|item| item.id.as_str() == slot && allocation_role(item.role) == role)
+    }
+
+    /// Prove one occurrence by its policy rank and exact slot.
+    #[must_use]
+    pub fn position(
+        &self,
+        slot: &str,
+        role: AllocationRole,
+        rank: usize,
+    ) -> Option<FormalReviewPosition> {
+        let index = self.slot_index(slot, role)?;
+        let binding = self.bindings[index].as_ref()?;
+        let route = binding.routes.get(rank.checked_sub(1)?)?;
+        let declared = self.declared[index].as_ref()?;
+        let (occurrence, original) = declared.occurrence(route)?;
+        if route.step == 0 || route.sub_step == 0 || route.vendor == "unknown" {
+            return None;
+        }
+        Some(FormalReviewPosition {
+            issuer: self.issuer.clone(),
+            definition_hash: self.definition_hash.clone(),
+            policy_hash: binding.provenance.policy_hash.clone(),
+            slot_id: slot.to_owned(),
+            role,
+            binding_key: binding.provenance.binding_key.clone(),
+            chain: binding.provenance.chain.clone(),
+            rank,
+            occurrence,
+            declared_sub_step: original.sub_step,
+            free_tail: declared.free_tail == Some(route.step),
+            candidate: allocation_candidate(route),
+        })
+    }
+
+    /// Prove a replacement only when its full rung identifies one occurrence.
+    #[must_use]
+    pub fn unique_position(
+        &self,
+        slot: &str,
+        role: AllocationRole,
+        rung: &kontor_core::spec::ModelRung,
+    ) -> Option<FormalReviewPosition> {
+        let slot_index = self.slot_index(slot, role)?;
+        let declared = self.declared[slot_index].as_ref()?;
+        let occurrences = declared.occurrences.iter().filter(|route| {
+            route.account == rung.provider.0
+                && route.model == rung.model.0
+                && route.effort.as_deref() == rung.effort.map(|effort| effort.as_str())
+        });
+        if occurrences.count() != 1 {
+            return None;
+        }
+        let index = self.bindings[slot_index]
+            .as_ref()?
+            .routes
+            .iter()
+            .position(|route| route.rung == *rung)?;
+        self.position(slot, role, index + 1)
+    }
+}
+
+/// Verify the committed body's canonical definition, source commitments and bindings.
+pub fn verify_formal_review_source(
+    manifest: &BundleManifest,
+    policy: &FleetSnapshot,
+    text: &str,
+) -> Result<FormalReview, FleetError> {
+    let hash = manifest
+        .sources
+        .get(FORMAL_REVIEW_SOURCE)
+        .ok_or_else(|| invalid(FORMAL_REVIEW_INVALID))?;
+    let document =
+        CanonicalDocument::from_stored(text, hash).map_err(|_| invalid(FORMAL_REVIEW_INVALID))?;
+    let source: FormalReviewSource = document
+        .deserialize()
+        .map_err(|_| invalid(FORMAL_REVIEW_INVALID))?;
+    let definition = source
+        .template
+        .canonicalize()
+        .map_err(|_| invalid(FORMAL_REVIEW_INVALID))?;
+    let bindings = formal_review_bindings(&source.template, policy);
+    if source.schema_version != 1
+        || !formal_review_template(&source.template)
+        || definition.hash() != &source.definition_hash
+        || source.policy_hash != manifest.policy_hash
+        || &source.policy_hash != policy.hash()
+        || source.policy_schema_version != manifest.policy_schema_version
+        || source.policy_schema_version != policy.schema_version()
+        || source.roster_hash != manifest.core_team_revision_hash
+        || source.pack_sources.is_empty()
+        || source.pack_sources.contains_key(FORMAL_REVIEW_SOURCE)
+        || source
+            .pack_sources
+            .iter()
+            .any(|(name, hash)| manifest.sources.get(name) != Some(hash))
+        || source.chains != chain_names(&bindings)
+        || bindings.iter().all(Option::is_none)
+    {
+        return Err(invalid(FORMAL_REVIEW_INVALID));
+    }
+    let order: DeclaredPolicy =
+        serde_yaml_ng::from_str(policy.raw()).map_err(|_| invalid(FORMAL_REVIEW_INVALID))?;
+    let declared = bindings
+        .iter()
+        .map(|binding| {
+            binding
+                .as_ref()
+                .map(|binding| {
+                    order
+                        .chain(&binding.provenance.chain)
+                        .ok_or_else(|| invalid(FORMAL_REVIEW_INVALID))
+                })
+                .transpose()
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(FormalReview {
+        issuer: manifest.canonicalize()?.hash().clone(),
+        definition_hash: source.definition_hash,
+        template: source.template,
+        bindings,
+        declared,
+    })
+}
+
+fn read_formal_review(
+    root: &Path,
+    manifest: &BundleManifest,
+    policy: &FleetSnapshot,
+) -> Result<Option<FormalReview>, FleetError> {
+    manifest
+        .sources
+        .get(FORMAL_REVIEW_SOURCE)
+        .map(|hash| {
+            let text = routes::read_source(root, hash)?;
+            verify_formal_review_source(manifest, policy, &text)
+        })
+        .transpose()
+}
 /// The path of the published policy `hash`.
 #[must_use]
 pub fn policy_path(state_root: &Path, hash: &ContentHash) -> PathBuf {
@@ -507,6 +941,7 @@ pub struct ActivatedBundle {
     pub manifest: BundleManifest,
     /// The exact canonical Core Team revision the manifest and record name.
     pub roster: CanonicalDocument,
+    formal_review: Option<FormalReview>,
 }
 
 /// One published bundle with every artifact its manifest names verified.
@@ -519,6 +954,8 @@ pub struct VerifiedBundle {
     pub policy: FleetSnapshot,
     /// The exact canonical Core Team revision it names.
     pub roster: CanonicalDocument,
+    /// The formal review definition and bindings committed by this bundle.
+    pub formal_review: Option<FormalReview>,
 }
 
 /// Verify one published bundle in full: manifest, then policy, then roster,
@@ -530,11 +967,12 @@ pub struct VerifiedBundle {
 /// The first check that fails.
 pub fn verify_bundle(state_root: &Path, hash: &ContentHash) -> Result<VerifiedBundle, FleetError> {
     let manifest = verify_manifest(state_root, hash)?;
-    let (policy, roster) = verify_contents(state_root, &manifest)?;
+    let (policy, roster, formal_review) = verify_contents(state_root, &manifest)?;
     Ok(VerifiedBundle {
         manifest,
         policy,
         roster,
+        formal_review,
     })
 }
 
@@ -565,11 +1003,15 @@ pub fn load(state_root: &Path) -> Result<Activated, FleetError> {
     if !agrees {
         return Err(invalid(A11));
     }
-    let (policy, roster) = verify_contents(state_root, &manifest)?;
+    let (policy, roster, formal_review) = verify_contents(state_root, &manifest)?;
     Ok(Activated {
         record,
         policy,
-        bundle: Some(ActivatedBundle { manifest, roster }),
+        bundle: Some(ActivatedBundle {
+            manifest,
+            roster,
+            formal_review,
+        }),
     })
 }
 
@@ -577,7 +1019,7 @@ pub fn load(state_root: &Path) -> Result<Activated, FleetError> {
 fn verify_contents(
     state_root: &Path,
     manifest: &BundleManifest,
-) -> Result<(FleetSnapshot, CanonicalDocument), FleetError> {
+) -> Result<(FleetSnapshot, CanonicalDocument, Option<FormalReview>), FleetError> {
     let policy = FleetSnapshot::activated(
         &manifest.policy_hash,
         manifest.policy_schema_version,
@@ -607,7 +1049,8 @@ fn verify_contents(
     if manifest.sources.contains_key(routes::PROJECT_SOURCE) {
         routes::read_matrix(state_root, manifest)?;
     }
-    Ok((policy, roster))
+    let formal_review = read_formal_review(state_root, manifest, &policy)?;
+    Ok((policy, roster, formal_review))
 }
 
 /// The catalog facts of a canonical Core Team revision, and nothing else.
@@ -751,6 +1194,9 @@ pub struct JointSlotSelection {
     /// The allocator's verdict: eligibility, considered candidates, selection.
     #[serde(flatten)]
     pub allocation: SlotAllocation,
+    /// The activated occurrence selected by this structural proposal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub formal_review_position: Option<FormalReviewPosition>,
 }
 
 /// A whole Committee's direct-mode allocation from one activated snapshot.
@@ -776,6 +1222,14 @@ impl JointSelection {
 }
 
 impl Activated {
+    /// The formal review authority of this verified activation, when committed.
+    #[must_use]
+    pub fn formal_review(&self) -> Option<&FormalReview> {
+        let review = self.bundle.as_ref()?.formal_review.as_ref()?;
+        (self.record.schema_version == ACTIVATION_V2
+            && self.record.source_bundle_hash.as_ref() == Some(&review.issuer))
+        .then_some(review)
+    }
     /// The activation every resolution against this snapshot names.
     #[must_use]
     pub fn provenance(&self) -> ActivationProvenance {
@@ -819,6 +1273,25 @@ impl Activated {
             .iter()
             .map(|slot| self.resolve(&slot.binding_key))
             .collect::<Result<Vec<_>, _>>()?;
+        let review = self
+            .formal_review()
+            .filter(|_| request.diversity == AllocationDiversity::DistinctVendorPerReviewer);
+        let positions: Vec<_> = request
+            .slots
+            .iter()
+            .zip(&resolutions)
+            .enumerate()
+            .map(|(index, (slot, resolution))| {
+                review
+                    .filter(|review| {
+                        review.template.slots.get(index).is_some_and(|item| {
+                            item.id.as_str() == slot.slot_id
+                                && allocation_role(item.role) == slot.role
+                        })
+                    })
+                    .filter(|review| review.binding(&slot.slot_id, slot.role) == Some(resolution))
+            })
+            .collect();
         let slots: Vec<AllocationSlot> = request
             .slots
             .iter()
@@ -827,17 +1300,7 @@ impl Activated {
                 slot_id: slot.slot_id.clone(),
                 role: slot.role,
                 eligibility: slot.eligibility(),
-                candidates: resolution
-                    .routes
-                    .iter()
-                    .map(|route| AllocationCandidate {
-                        rung: route.rung.clone(),
-                        step: route.step,
-                        sub_step: route.sub_step,
-                        vendor: Some(route.vendor.clone()),
-                        independence: (route.vendor != "unknown").then(|| route.vendor.clone()),
-                    })
-                    .collect(),
+                candidates: resolution.routes.iter().map(allocation_candidate).collect(),
             })
             .collect();
         // The formal Independent Review's constraints follow from the slots'
@@ -856,7 +1319,12 @@ impl Activated {
             .find(|constraints| !constraints.is_empty())
             .unwrap_or_default();
         let allocation =
-            kontor_fleet::allocate_constrained(request.diversity, &slots, &constraints);
+            constraints.allocate_with_positions(request.diversity, &slots, |slot, rank| {
+                let item = &request.slots[slot];
+                positions[slot]?
+                    .position(&item.slot_id, item.role, rank + 1)
+                    .map(|position| position.eligibility())
+            });
         Ok(JointSelection {
             provenance: self.provenance(),
             diversity: allocation.diversity,
@@ -865,11 +1333,19 @@ impl Activated {
                 .slots
                 .into_iter()
                 .zip(resolutions)
-                .map(|(allocation, resolution)| JointSlotSelection {
-                    binding_key: resolution.provenance.binding_key,
-                    chain: resolution.provenance.chain,
-                    excluded_by_policy: resolution.excluded,
-                    allocation,
+                .enumerate()
+                .map(|(index, (allocation, resolution))| {
+                    let item = &request.slots[index];
+                    let formal_review_position = positions[index].and_then(|review| {
+                        review.position(&item.slot_id, item.role, allocation.selected_index? + 1)
+                    });
+                    JointSlotSelection {
+                        binding_key: resolution.provenance.binding_key,
+                        chain: resolution.provenance.chain,
+                        excluded_by_policy: resolution.excluded,
+                        allocation,
+                        formal_review_position,
+                    }
                 })
                 .collect(),
         })

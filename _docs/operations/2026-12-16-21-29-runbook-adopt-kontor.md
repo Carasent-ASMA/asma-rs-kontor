@@ -27,7 +27,7 @@ These conversations are fictional. Pick the question closest to yours, or ask [w
 | Someone to keep watch after release | [L4 · Continuous ownership](#l4-continuous-ownership) |
 | A way to prevent the same mistake across products | [L5 · Self-improving organization](#l5-self-improving-organization) |
 
-L0–L2 are practical starting points. Treat L3 as a target to qualify for your work. L4 and L5 illustrate longer-term goals. The [levels](../../docs/GLOSSARY.md#delegation-levels) describe responsibility. They never switch modes or grant access.
+L0–L2 are practical starting points. Treat L3 as a target to qualify for your work. L4 and L5 illustrate longer-term goals. The [levels](../../_docs/GLOSSARY.md#delegation-levels) describe responsibility. They never switch modes or grant access.
 
 ## L0. Manual assistance
 
@@ -91,7 +91,7 @@ The lead checks for an existing issue and confirms who owns it. In this story th
 | Planned checks | Same location, different location, expired data and a failed refresh that leaves the original time intact. |
 | Evidence to return | The tested revision, failing example, corrected result, independent verdict and any unverified cases. |
 
-If an active epic already owns the change, its lead coordinates the ticket against the current plan. The [same delivery checks](../../docs/WORKFLOW.md#from-conversation-to-ticket) apply. You can keep discussing the outcome without managing each assignment.
+If an active epic already owns the change, its lead coordinates the ticket against the current plan. The [same delivery checks](../../_docs/WORKFLOW.md#from-conversation-to-ticket) apply. You can keep discussing the outcome without managing each assignment.
 
 ### Can one ticket move faster?
 
@@ -113,7 +113,7 @@ This is a small [ticket team](../../workflow/skills/epic-orchestration/reference
 >
 > **Kontor AI team** — “First we’ll agree on the expiry rule and publish compatible API fixtures. The web and phone changes can then proceed in parallel. We’ll test both client generations against the proposed API revision before requesting release.”
 
-Here Adam, the epic coordinator, manages the handoffs and brings architecture questions to the LSA. Now the [epic plan](../../docs/WORKFLOW.md#32-plan-and-graph) connects the API, web and phone tickets. It names dependencies, owners, the integration check and the release decision. You can inspect one plan to see why a ticket is waiting and which other work can proceed.
+Here Adam, the epic coordinator, manages the handoffs and brings architecture questions to the LSA. Now the [epic plan](../../_docs/WORKFLOW.md#32-plan-and-graph) connects the API, web and phone tickets. It names dependencies, owners, the integration check and the release decision. You can inspect one plan to see why a ticket is waiting and which other work can proceed.
 
 ## L3. Autonomous delivery
 
@@ -199,4 +199,4 @@ A useful answer names **what can proceed, what was checked, what is missing, who
 
 The provider interruption in L3 can happen on either path. **On Paseo-direct**, the coordinator checks capacity, applies fleet rules and records your decision. **On a governed epic**, `kontord` can enforce configured route exclusions, persist evidence and reconcile an interrupted action. Both paths leave extra spending with you in this example.
 
-Start with the smallest useful request. Add [machine enforcement](../../ARCHITECTURE.md#delegation-and-enforcement) when a repeated decision needs a reliable check across sessions. [Qualify the governed path](../../docs/SETUP-A-PROJECT.md#12-qualify-governed-orchestration) before relying on it. A delegation level alone never switches governance.
+Start with the smallest useful request. Add [machine enforcement](../../ARCHITECTURE.md#delegation-and-enforcement) when a repeated decision needs a reliable check across sessions. [Qualify the governed path](../../_docs/SETUP-A-PROJECT.md#12-qualify-governed-orchestration) before relying on it. A delegation level alone never switches governance.

@@ -7,7 +7,8 @@ const path = z.string().min(1).max(4096).regex(/^[^\p{Cc}]+$/u);
 const identifier = z.string().regex(/^folder:[a-f0-9]{64}$/);
 const host = z.string().min(1).max(256);
 const folder = z.object({
-  id: identifier, path, name: z.string().trim().min(1).max(64).regex(/^[^\p{Cc}]+$/u),
+  // The root may be a direct path while an existing Paseo workspace retains a verified alias.
+  id: identifier, path, workspacePath: path.optional(), name: z.string().trim().min(1).max(64).regex(/^[^\p{Cc}]+$/u),
   icon: z.enum(PROJECT_ICONS), color: z.enum(PROJECT_COLORS),
 }).strict();
 
@@ -16,7 +17,11 @@ export const projectLibrarySchema = z.object({
   roots: z.array(path).max(10), ignored: z.array(path).max(500),
 }).strict().refine(({ selected, projects, roots }) =>
   (!selected || projects.some(p => p.id === selected)) && new Set(projects.map(p => p.id)).size === projects.length &&
-  new Set(projects.map(p => p.path)).size === projects.length && new Set(roots).size === roots.length);
+  uniquePaths(projects) && new Set(roots).size === roots.length);
+function uniquePaths(projects: z.infer<typeof folder>[]) {
+  const paths = projects.flatMap(p => p.workspacePath ? [p.path, p.workspacePath] : [p.path]);
+  return new Set(paths).size === paths.length;
+}
 export type ProjectLibrary = z.infer<typeof projectLibrarySchema>;
 export type FolderProject = z.infer<typeof folder>;
 export const emptyProjects = (hostId: string): ProjectLibrary => ({ hostId, selected: null, projects: [], roots: [], ignored: [] });
@@ -26,8 +31,14 @@ export const isFolderProject = (id?: string | null) => id?.startsWith("folder:")
 /** The most specific saved folder owns a session. Never match a sibling with the same prefix. */
 export function projectForPath(projects: readonly FolderProject[], cwd: string) {
   let found: FolderProject | undefined;
+  let longest = 0;
   for (const project of projects) {
-    if ((!found || found.path.length < project.path.length) && (cwd === project.path || cwd.startsWith(project.path + "/"))) found = project;
+    for (const root of [project.path, project.workspacePath]) {
+      if (root && root.length > longest && (cwd === root || cwd.startsWith(root + "/"))) {
+        longest = root.length;
+        found = project;
+      }
+    }
   }
   return found;
 }

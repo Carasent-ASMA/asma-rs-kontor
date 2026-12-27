@@ -103,10 +103,21 @@ to every handoff, takeover brief or prompt. For the naming source:
 ### Provisional seat naming
 
 While an epic runs outside `kontord`, a seat's session title is
-`<role code or slot label> • <tracker key> • <short description>`, with the same
-separator.
+`<role code or slot label> • <key> • <topic>`, with the same separator
+(amendment 2026-12-25, decided by the platform owner).
 
-- TSW delivery seat: the confirmed task key and a short task summary.
+- One chat has one key: the epic's key, or the ticket's key when the ticket
+  has no epic.
+- A lead chat is named `LSA • ADHOC • <topic>` until real work starts. Kontor
+  then sets the key in the visible name and in the label `jira.issue`.
+  `title.auto` keeps the `ADHOC` title.
+- For a lead chat, `<topic>` is its goal: set as soon as it is clear and
+  changed only when the operator changes the goal. The goal comes from the
+  ticket or epic the lead works on; a ticket without an epic has its own goal
+  and its own key. Current activity and blockers do not belong in a title.
+- Several lead chats may show the same key with different topics. The `epic`
+  label says who leads, not the name.
+- Workers keep the task key and a short task summary.
 - ECP leadership seat: the confirmed epic key and a short epic description.
 - Advisor seat: the ASW's own scope key and topic.
 - The label always comes first. Never use a draft or inferred key, and never
@@ -180,10 +191,13 @@ key/value metadata and not the seat's display name:
 
 - An `idle` seat, including `attentionReason: finished`, is reusable and not
   terminal. Send the next role task to that same seat; do not archive it or
-  create a successor.
+  create a successor. See [dispatch a correction](fleet-selection.md#dispatch-a-new-routine-assignment)
+  for sending a correction to the same worker with `fleet dispatch`.
 - At team-run start, reconcile the snapshotted template and create every
   declared role slot exactly once in the ticket TSW. Leave roles idle until
-  eligible; never invent undeclared seats.
+  eligible; never invent undeclared seats. For small side work, use
+  `--side-work` on `fleet dispatch` or branch creation so the start does not
+  set the calling chat's Jira key.
 - Put every team role session in its ticket's TSW, with exactly one persistent
   seat per `(team_run_id, role_slot_id)`.
 - After each role turn, persist its handoff, verdict and evidence, and leave
@@ -205,18 +219,21 @@ key/value metadata and not the seat's display name:
 - Keep the same placement owner and native ancestry; a heartbeat is not a new seat.
 - During an approved root-led execution exception, root holds integration and
   admission authority; frozen supervisors do not resume delivery on their own.
-- Read the Paseo watchdog/recovery policy at `<state-root>/supervision.yml`
-  (the sample is [`config/examples/paseo-supervision.yml`](../../../../config/examples/paseo-supervision.yml))
-  before dispatch. `{{ project.supervision }}` is the TPM cadence profile, not
-  this file.
+- Use the project's TPM cadence profile `{{ project.supervision }}`.
+  Direct dispatch works without a daemon or its optional watchdog policy
+  at `<config-dir>/paseo-supervision.yml`.
 - Rely on seat finished (Paseo's background notification), then end the
   placement owner's turn and leave its session idle. Never keep it alive with
   `sleep` or status polling.
 - The stalled-turn watchdog is only for a turn that never completes. It needs
   every configured stale-evidence predicate, reconciles the same seat first, and
   never creates a duplicate.
-- A runtime that cannot report seat finished may use the configured
-  bounded-polling fallback.
+- If a notification is missing, use the configured bounded fallback.
+  For a dispatched assignment, use `fleet dispatch --observe` with the
+  original arguments and pinned config. Match the native work message
+  before crediting a reply. Never resend on silence. When an authorized
+  deterministic observer is available, filter unchanged scans before
+  invoking a model.
 
 <a id="capacity"></a>
 ## Capacity
@@ -274,9 +291,12 @@ and its desk layout amendment.
   gets one `TSW • <ticket key> • <topic>` workspace in that desk. Routing, the
   tracker duty, the wall protocol and team staffing are in the
   [tickets-desk procedure](tickets-desk.md).
-- The PR review desk is its own durable desk project. Each pull request gets
+- For legacy room-based review only, the PR review desk is its own durable
+  desk project. Each pull request gets
   one PR Adam tab in that project's `TPM` workspace and one RSW review room with
   its declared review seats. `DESK • PR REVIEW` offers ad hoc creation only.
+  Direct review and the advisory desk require no PR Adam. The keeper routes
+  comments to the verified delivery lead under the [PR workflow](../../pr-review/SKILL.md#review-admission).
 
 ## Consultation callers and routing
 

@@ -480,7 +480,7 @@ function scrollEvent(
   } as NativeSyntheticEvent<NativeScrollEvent>;
 }
 
-function renderScreen(organization?: Parameters<typeof SessionsScreen>[0]["organization"], compact = false, platform: "ios" | "web" = compact ? "ios" : "web", native?: Pick<Parameters<typeof SessionsScreen>[0], "projects" | "workspaces" | "projectId" | "epicKey">) {
+function renderScreen(organization?: Parameters<typeof SessionsScreen>[0]["organization"], compact = false, platform: "ios" | "web" = compact ? "ios" : "web", native?: Pick<Parameters<typeof SessionsScreen>[0], "projects" | "workspaces" | "projectId" | "folder" | "epicKey">) {
   const navigation = {
     openAgent: () => undefined,
     openBrowser: () => undefined,
@@ -686,7 +686,10 @@ describe("SessionsScreen toolbar events", () => {
         const chip = FilterChip({ status, label: status, count: 3, colors, compact, active, onPress, onFocus, onBlur });
         const marker = walk(chip).find(element => element.type === SessionStatusIcon)!;
         const drawn = walk(SessionStatusIcon(marker.props as Parameters<typeof SessionStatusIcon>[0]));
-        if (status === "running") {
+        if (active) {
+          // Selected, the chip's icon takes the primary color, Running's rainbow included; its shape still names the state.
+          expect(drawn.find(element => element.type === "Icon")!.props).toMatchObject({ name: QUICK_FILTER_ICONS[status], color: colors.accent });
+        } else if (status === "running") {
           // D6: the running chip animates on the shared carrier instead of a static rainbow.
           expect(drawn.find(element => element.type === ComposerPulse)!.props).toMatchObject({ colors, size: 16, name: "Play" });
         } else {
@@ -694,7 +697,8 @@ describe("SessionsScreen toolbar events", () => {
         }
         expect(chip.props.accessibilityLabel).toBe(`${status}, 3`);
         expect(chip.props.accessibilityState).toEqual({ selected: active, disabled: false });
-        expect(chip.props.style).toMatchObject({ borderColor: active ? colors.accent : colors.border, backgroundColor: active ? colors.surface2 : colors.surface1 });
+        // A light theme: the selected border is 2px.
+        expect(chip.props.style).toMatchObject({ borderWidth: active ? 2 : 1, borderColor: active ? colors.accent : colors.border, backgroundColor: active ? colors.surface2 : colors.surface1 });
         chip.props.onFocus?.(); chip.props.onBlur?.(); chip.props.onPress();
       }
       expect(onPress).toHaveBeenCalledTimes(2);
@@ -722,8 +726,8 @@ describe("SessionsScreen toolbar events", () => {
       harness.flush();
       const row = renderSessionLeaf();
       expect(walk(row).filter(element => element.type === SessionStateMarker).map(element => element.props.state)).toEqual([state]);
-      // Every state keeps the same controls: the state icon, the row body and one actions menu.
-      expect(walk(row).filter(element => element.type === "Pressable").map(element => element.props.testID)).toEqual(["session-row-state", "session-row-body"]);
+      // Every state keeps the same controls: the row body and one actions menu.
+      expect(walk(row).filter(element => element.type === "Pressable").map(element => element.props.testID)).toEqual(["session-row-body"]);
       expect(walk(row).filter(element => element.type === SessionActionsMenu)).toHaveLength(1);
       const body = findByTestID(row, "session-row-body");
       expect(String(body.props.accessibilityLabel).startsWith("Session live. ")).toBe(true);
@@ -775,7 +779,7 @@ describe("SessionsScreen toolbar events", () => {
   });
 
   it("shows No sessions without a 0 beside it, and keeps non-zero group counts", () => {
-    patchSessionView("host-a", { query: "" });
+    patchSessionView("host-a", { query: "", layout: "grouped" });
     harness.render(() => SessionsScreen({
       host: { id: "host-a", label: "srv_host-a" }, layout: { compact: true, platform: "ios" },
       navigation: { openAgent: () => undefined, openBrowser: () => undefined, openWorkspace: () => undefined },
@@ -1000,6 +1004,22 @@ describe("SessionsScreen toolbar events", () => {
     });
   });
 
+  it("shows only linked empty workspaces and native project choices in a saved folder", () => {
+    patchSessionView("host-a", { query: "", layout: "grouped", work: "all", status: "all", advancedOpen: true, shortcut: null, toolbarOpen: true });
+    const project = { id: "folder:" + "a".repeat(64), name: "Garden", path: "/garden", icon: "House", color: "#75bb8b" } as const;
+    const folder = { project, workspaces: new Set(["linked"]), includes: () => false };
+    const projects = [{ id: "garden", name: "DESK • GARDEN" }, { id: "other", name: "DESK • OTHER" }];
+    const workspaces = [
+      { id: "linked", name: "CSW • garden", projectKey: "garden", projectName: "DESK • GARDEN" },
+      { id: "other", name: "CSW • other", projectKey: "other", projectName: "DESK • OTHER" },
+    ];
+    renderScreen(undefined, false, "web", { projects, workspaces, folder });
+    const scope = walk(harness.current()).find(node => node.type === SessionScopeSelector && node.props.id === "scope")!.props as Parameters<typeof SessionScopeSelector>[0];
+    expect(scope.options.filter(choice => choice.detail).map(choice => choice.detail)).toEqual(["garden"]);
+    expect(groupRows().filter(row => row.group.kind === "workspace").map(row => row.group.label)).toEqual(["CSW • garden"]);
+    expect(sessionRowIds()).toEqual([]);
+  });
+
   it("selects an empty native desk by ID, distinguishes duplicate names and retains selection across rename", () => {
     patchSessionView("host-a", { query: "", layout: "grouped", advancedOpen: true, shortcut: null, toolbarOpen: true });
     const native: Pick<Parameters<typeof SessionsScreen>[0], "projects" | "workspaces"> = { projects: [{ id: "prj_one", name: "DESK • RESEARCH" }, { id: "prj_two", name: "DESK • RESEARCH" }], workspaces: [] };
@@ -1171,7 +1191,7 @@ describe("SessionsScreen toolbar events", () => {
     ["saving", { status: "ready", values: DEFAULT_ORGANIZATION_SETTINGS, revision: "revision-a", saving: true, saveError: null }],
   ])("opens and closes branches locally while organization settings are %s", (_, state) => {
     const save = vi.fn(async () => true);
-    patchSessionView("host-a", { query: "" });
+    patchSessionView("host-a", { query: "", layout: "grouped" });
     renderScreen({ state: { ...state, save, reload: async () => {}, reset: async () => true }, save } as unknown as NonNullable<Parameters<typeof SessionsScreen>[0]["organization"]>);
     expect(groupRows().map((row) => `${row.group.kind}:${row.expanded}`)).toEqual(["workstream:true", "epic:false"]);
     toggle("epic");
@@ -1183,11 +1203,20 @@ describe("SessionsScreen toolbar events", () => {
 
   it("saves a branch toggle through organization settings when they are writable", () => {
     const save = vi.fn(async () => true);
-    patchSessionView("host-a", { query: "" });
+    patchSessionView("host-a", { query: "", layout: "grouped" });
     renderScreen({ state: { status: "ready", values: DEFAULT_ORGANIZATION_SETTINGS, revision: "revision-a", saving: false, saveError: null, save, reload: async () => {}, reset: async () => true }, save } as unknown as NonNullable<Parameters<typeof SessionsScreen>[0]["organization"]>);
     const epic = groupRows().find((row) => row.group.kind === "epic")!;
     toggle("epic");
     expect(save).toHaveBeenLastCalledWith({ expandedGroups: { [epic.group.key]: true } });
+  });
+
+  it("lists sessions plainly until Grouped view is turned on, and again once it is off", () => {
+    patchSessionView("host-a", { query: "" });
+    renderScreen();
+    const kinds = () => [...new Set(listRows().map((row) => row.kind))];
+    expect(kinds()).toEqual(["result"]);
+    chooseLayout("grouped"); expect(kinds()).toContain("group");
+    chooseLayout("flat"); expect(kinds()).toEqual(["result"]);
   });
 
   it("filters Grouped without saving the temporary matching branches", () => {
@@ -1195,7 +1224,7 @@ describe("SessionsScreen toolbar events", () => {
       sessionEntry("busy", { status: "running", labels: { epic: "ASMA-1" } }),
       sessionEntry("quiet", { status: "idle", labels: { epic: "ASMA-1" } }),
     ] };
-    patchSessionView("host-a", { query: "" });
+    patchSessionView("host-a", { query: "", layout: "grouped" });
     renderScreen();
     expect(sessionRowIds()).toEqual([]);
     expect(findByTestID(harness.current(), "sessions-collapse-all").props.disabled).toBe(false);
@@ -1828,8 +1857,8 @@ describe("SessionsScreen toolbar events", () => {
     const row = screen.result("found");
     expect(findByTestID(row, "sessions-result-found").props.testID).toBe("sessions-result-found");
     // The origin ends with the Updated age, the same at every width; the role leaves the title for the origin.
-    expect(textOf(findByTestID(row, "session-row-origin"))).toBe("SWE · Workspace · upd 3h");
-    expect(textOf(findByTestID(screen.result("found-too"), "session-row-origin"))).toBe("QA · Workspace · upd now");
+    expect(originParts(row)).toEqual({ lead: "SWE · Workspace", age: "upd 3h" });
+    expect(originParts(screen.result("found-too"))).toEqual({ lead: "QA · Workspace", age: "upd now" });
     // Title, origin, then the model with the session totals, unknown here; one state marker leads.
     expect(textOf(walk(findByTestID(row, "session-row-body")).find((element) => element.type === "Text"))).toBe("found");
     expect(textOf(findByTestID(row, "session-row-tokens"))).toBe("↓ —   ↑ —");
@@ -1865,7 +1894,7 @@ describe("SessionsScreen toolbar events", () => {
       // The topic is the title; the shared role and task move to the origin.
       const shown = walk(body).find((element) => element.type === "Text")!;
       expect([textOf(shown), shown.props.numberOfLines]).toEqual([title.split(" • ")[2], 1]);
-      expect(textOf(findByTestID(row, "session-row-origin")).startsWith("SWE · ASMA-1 · ")).toBe(true);
+      expect(originParts(row).lead.startsWith("SWE · ASMA-1 · ")).toBe(true);
       // The row and its actions keep the full title in their names.
       expect(String(body.props.accessibilityLabel).startsWith(`${title}. `)).toBe(true);
       expect(actionsButton(row).props.accessibilityLabel).toBe(`Actions for ${title}`);
@@ -2057,7 +2086,7 @@ describe("SessionsScreen toolbar events", () => {
     const titleLine = walk(body).find((element) => [element.props.children].flat().includes(title))!;
     const beside = [titleLine.props.children].flat().filter((child) => child && child !== title) as ElementLike[];
     expect(beside.every((child) => child.props.testID === "session-row-opened")).toBe(true);
-    expect(textOf(findByTestID(row, "session-row-origin"))).toBe("AUD · Workspace · upd 3h");
+    expect(originParts(row)).toEqual({ lead: "AUD · Workspace", age: "upd 3h" });
     expect(textOf(findByTestID(row, "session-row-note"))).toBe("title says QA");
     expect(String(body.props.accessibilityLabel)).toContain("Role AUD from the kontor.role label. title says QA. Workstream Kontor, epic ASMA-1, workspace Workspace");
   });
@@ -2078,7 +2107,7 @@ describe("SessionsScreen toolbar events", () => {
       const body = findByTestID(row, "session-row-body");
       // The subject is the title; the shared role and task move to the origin.
       expect(walk(body).find((element) => element.type === "Text")!.props).toMatchObject({ children: subjects[n], numberOfLines: 1 });
-      expect(textOf(findByTestID(row, "session-row-origin")).startsWith("SWE · ASMA-1234 · ")).toBe(true);
+      expect(originParts(row).lead.startsWith("SWE · ASMA-1234 · ")).toBe(true);
       expect(denseOf(row).props.testID).toBe(`sessions-row-${entry.id}`);
       expect(String(body.props.accessibilityLabel).startsWith(`${entry.title}. `)).toBe(true);
       expect(body.props.accessibilityLabel).toContain(`Native ID ${entry.id}`);
@@ -2119,7 +2148,7 @@ describe("SessionsScreen toolbar events", () => {
 
   it("returns to the remembered tree position when layout returns to Grouped", () => {
     directory.state = { ...(directory.state as object), entries: [sessionEntry("busy", { status: "running" }), sessionEntry("quiet")] };
-    patchSessionView("host-a", { query: "" });
+    patchSessionView("host-a", { query: "", layout: "grouped" });
     const { scrollToOffset } = renderScreen(undefined, false);
     scroll(480);
     const search = (query: string) => { (sessionSearch().props.onChangeText as (query: string) => void)(query); harness.flush(); };
@@ -2143,7 +2172,7 @@ describe("SessionsScreen toolbar events", () => {
       sessionEntry("ticket", { labels: { "kontor.ticket": "T-7" } }),
       sessionEntry("titled", { title: "SWE • ASMA-7" }),
     ] };
-    patchSessionView("host-a", { query: "", task: { jira: "ASMA-7", kontorId: "T-7", label: "ASMA-7" } });
+    patchSessionView("host-a", { query: "", layout: "grouped", task: { jira: "ASMA-7", kontorId: "T-7", label: "ASMA-7" } });
     renderScreen(undefined, false);
     expect(sessionRowIds()).toEqual(["linked", "ticket"]);
     const chip = findByTestID(harness.current(), "sessions-task-filter");
@@ -2194,7 +2223,7 @@ describe("SessionsScreen toolbar events", () => {
     const render = (planSources?: Record<string, readonly string[]>) => {
       harness.reset();
       directory.state = { ...(directory.state as object), entries: [sessionEntry("a", { labels: { epic: "asma-7" } }), sessionEntry("b", { labels: { epic: "ASMA-8" } })] };
-      patchSessionView("host-a", { query: "" });
+      patchSessionView("host-a", { query: "", layout: "grouped" });
       harness.render(() => SessionsScreen({ host: { id: "host-a", label: "Host" }, layout: { compact: false, platform: "web" },
         theme: { colors } as PluginTheme, params: {}, planSources, onEpicTab } as Parameters<typeof SessionsScreen>[0]));
       const list = findByTestID(harness.current(), "sessions-list");
@@ -2249,6 +2278,14 @@ function textOf(node: unknown): string {
   const element = node as ElementLike;
   if (element.type === DenseSessionRow) return textOf(drawDense(element));
   return textOf(element.props.children);
+}
+
+/** The origin line's two parts: the place it names, and the age the row keeps in its own right-aligned column. */
+function originParts(row: unknown): { lead: string; age: string } {
+  const origin = findByTestID(row, "session-row-origin");
+  const parts = [origin.props.children].flat(Infinity) as (ElementLike | null | undefined)[];
+  const age = parts.find((part) => part?.props.testID === "session-row-origin-age");
+  return { lead: parts.filter((part) => part !== age).map(textOf).join(""), age: age ? textOf(age) : "" };
 }
 
 /** Shallow rendering stops at components; expand the slim-line ones to reach their controls. */
@@ -2339,7 +2376,7 @@ describe("SessionsScreen mobile filter page", () => {
     expect(host(findByTestID(tree, "sessions-advanced-archived"))["aria-checked"]).toBe(false);
     expect(host(walk(tree).find((element) => (element as { type?: unknown }).type === FiltersButton)!)["aria-expanded"]).toBe(true);
 
-    patchSessionView("host-a", { status: "all", streams: null });
+    patchSessionView("host-a", { status: "all", streams: null, layout: "grouped" });
     harness.reset(); renderScreen(organization);
     const renderItem = findByTestID(harness.current(), "sessions-list").props.renderItem as (info: { item: unknown }) => ElementLike;
     const drawn = (row: unknown) => { const view = unwrapPulseProvider(renderItem({ item: row })) as ElementLike & { type: (props: Record<string, unknown>) => ElementLike }; return view.type(view.props); };
@@ -2378,7 +2415,7 @@ describe("SessionsScreen mobile filter page", () => {
     // The whole title on one line, the place and Updated age on the origin line, the model, and archive state in the note.
     const title = walk(body).find((element) => element.type === "Text")!;
     expect([textOf(title), title.props.numberOfLines]).toEqual(["A deliberately long session title that would otherwise wrap onto a second line on a phone", 1]);
-    expect(textOf(findByTestID(leaf, "session-row-origin"))).toBe("RSW • review · upd 3h");
+    expect(originParts(leaf)).toEqual({ lead: "RSW • review", age: "upd 3h" });
     expect(body.props.accessibilityLabel).toContain("Workstream Other work, epic No epic linked, workspace RSW • review");
     expect(textOf(findByTestID(leaf, "session-row-model")).startsWith("S6.1")).toBe(true);
     expect(body.props.accessibilityLabel).toContain("gpt-6.1-sol");
@@ -2515,13 +2552,13 @@ describe("SessionsScreen mobile filter page", () => {
     layout(findByTestID(harness.current(), "sessions-options"), { y: 156 });
     expect(frame().maxHeight).toBe(138);
     layout(harness.current() as ElementLike, { height: 300 });
-    expect(frame().maxHeight).toBe(132);
+    expect(frame().maxHeight).toBe(120);
     expect(walk(findByTestID(harness.current(), "sessions-options")).some((element) => element.type === SessionsLegend)).toBe(true);
   });
   it("keeps searchable scope independent from conditional Group by and Layout on compact", () => {
     const save = vi.fn(async () => true);
     const organization = { state: { status: "ready", values: DEFAULT_ORGANIZATION_SETTINGS, revision: "revision-a", saving: false, saveError: null, save, reload: async () => {}, reset: async () => true }, save } as unknown as NonNullable<Parameters<typeof SessionsScreen>[0]["organization"]>;
-    patchSessionView("host-a", { ...toolbarOpenPatch(true), advancedOpen: true, status: "all" });
+    patchSessionView("host-a", { ...toolbarOpenPatch(true), advancedOpen: true, status: "all", layout: "grouped" });
     renderScreen(organization, true); openMobileFilters();
     const selector = () => walk(harness.current()).find((node) => node.type === SessionScopeSelector && node.props.id === "scope")!.props as Parameters<typeof SessionScopeSelector>[0];
     expect(selector().options.map((choice) => choice.label)).toEqual(["Durable desks", "PR Review desk", "Adam desk", "Tickets desk", "Outside desks"]);
@@ -2570,7 +2607,7 @@ describe("SessionsScreen mobile filter page", () => {
     expect(triggers[0]!.props.status).toBe("idle"); expect(triggers[0]!.props).not.toHaveProperty("summary");
   });
 
-  it("shows compact applied-filter values, leaves the count accessible and keeps Clear filters at 44pt", () => {
+  it("shows compact applied-filter values, leaves the count accessible and keeps Clear filters at 40pt", () => {
     patchSessionView("host-a", { status: "idle", query: "session", layout: "grouped", grouping: "role" });
     renderCompact({ scopeLabel: "ASMA-1" });
     openMobileFilters();
@@ -2585,7 +2622,7 @@ describe("SessionsScreen mobile filter page", () => {
     expect(findByTestID(bar, "sessions-applied-filters").props.numberOfLines).toBeUndefined();
     expect(walk(bar).some((node) => node.type === SessionLayoutControl)).toBe(true);
     const clear = () => findByTestID(findByTestID(findByTestID(harness.current(), "sessions-list").props.ListHeaderComponent, "sessions-work"), "sessions-mobile-clear-filters");
-    expect(clear().props).toMatchObject({ disabled: false, style: expect.objectContaining({ minHeight: 44 }) });
+    expect(clear().props).toMatchObject({ disabled: false, style: expect.objectContaining({ minHeight: 40 }) });
     (clear().props.onPress as () => void)(); harness.flush();
     expect(readSessionView("host-a")).toMatchObject({ status: "all", query: "", layout: "grouped", grouping: "role" });
     expect(clear().props.disabled).toBe(true);
@@ -3256,6 +3293,7 @@ describe("My work, explicit order and Reset view on the Sessions screen", () => 
   });
 
   it("prunes groups with nothing in a person scope", () => {
+    patchSessionView("host-a", { layout: "grouped" });
     render(ready());
     press("sessions-work-show-all");
     const all = groupRows().map((row) => row.group.label);
@@ -3374,7 +3412,7 @@ describe("independent Layout, Group by and exact scope", () => {
     if (compact) {
       openMobileFilters();
       expect(controls()).toHaveLength(0);
-      expect(testIDs(harness.current())).not.toContain("sessions-layout-flat");
+      expect(testIDs(harness.current())).not.toContain("sessions-tree-view");
       expect(testIDs(harness.current())).not.toContain("sessions-grouping");
       closeMobileFilters();
     }

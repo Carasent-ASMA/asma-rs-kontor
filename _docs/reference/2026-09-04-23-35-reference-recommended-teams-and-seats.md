@@ -48,7 +48,7 @@ evaluation pipeline that turns any new model into a placement decision.
 
 The shapes below are **configuration recommendations**. In Kontor, teams, role
 catalogs, chains, committees, advisors and completion profiles are versioned
-data published through `/v1` (see [CONFIGURATION.md](../../docs/CONFIGURATION.md)); the historical AgentsRoom manifests are import/design references, not live
+data published through `/v1` (see [CONFIGURATION.md](../../_docs/CONFIGURATION.md)); the historical AgentsRoom manifests are import/design references, not live
 Kontor authority. The current supported model catalog and its validator remain
 code-reviewed and tested; publishing a new selection does not rewrite existing pins. ASMA policy and historical instantiation references live in the deployment
 repo's architecture record and `[deployment-manifests]`; they are expected to
@@ -282,7 +282,7 @@ A **chain** is the ordered fallback list for one seat; one entry is a
 **rung** (rung 1 … rung 4). The chain is a proposed policy representation. Kontor routes the stored
 provider/account/model candidates deterministically; the full four-budget,
 three-platform grammar below is a recommendation, not a shipped universal validator.
-A live fleet chain (see [CONFIGURATION.md](../../docs/CONFIGURATION.md)) is checked
+A live fleet chain (see [CONFIGURATION.md](../../_docs/CONFIGURATION.md)) is checked
 structurally only: 1 to 16 steps, one failure domain per step, no domain in two
 steps, no repeated model and at most 64 flattened routes.
 
@@ -382,9 +382,9 @@ its regression tests demonstrate that check.
 
 ## 7. Related documents
 
-- [CONFIGURATION.md](../../docs/CONFIGURATION.md) — where each specification lives and
+- [CONFIGURATION.md](../../_docs/CONFIGURATION.md) — where each specification lives and
   the invariants-versus-data split.
-- [QUOTA-FALLBACK-PLAN.md](../../docs/QUOTA-FALLBACK-PLAN.md) — the durable quota state
+- [QUOTA-FALLBACK-PLAN.md](../../_docs/QUOTA-FALLBACK-PLAN.md) — the durable quota state
   behind the rung walk (account-before-rung, blocked-until, headroom).
 - Deployment-side policy and historical instantiation references: the deployment's
   architecture record and `[deployment-manifests]`.

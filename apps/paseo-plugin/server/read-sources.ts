@@ -1,3 +1,4 @@
+import { projectIdentity, selectedIssue } from "./project-identity";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { constants, closeSync, fstatSync, openSync, readSync } from "node:fs";
@@ -11,14 +12,14 @@ import { canonicalGraphSchema, EPIC_IDENTITY_SCHEMA, epicIdentitySchema, jiraHis
   sourceSummarySchema, workstreamRegistrySchema, type ReadSourceSummary, type SourceRead, type SourceSummaryRead, type WorkstreamRegistry } from "../shared/read-sources";
 import { GRAPH_FENCE, planMetadata } from "./plan-metadata";
 import type { organizationSettingsSchema } from "../shared/organization";
-import { resolveAsmaCommand } from "./asma-cli";
+import { asmaEnvironment, resolveAsmaCommand } from "./asma-cli";
 import { readConfig } from "./config";
 
 const MAX_BYTES = 2 * 1024 * 1024;
 const execute = promisify(execFile);
 const entrySchema = sourceSummarySchema.extend({
   id: z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/), title: z.string().min(1),
-  workstream: z.string().nullable().default(null), epic: z.string().regex(/^ASMA-\d+$/).nullable().default(null),
+  workstream: z.string().nullable().default(null), epic: z.string().nullable().default(null),
   projectId: z.string().nullable().default(null), revisionKind: z.enum(["saved draft", "working copy", "approved revision"]).default("working copy"),
   path: z.string().refine(isAbsolute, "Source path must be absolute"),
 }).strict().refine((entry) => entry.revisionKind !== "approved revision" || entry.expectedSha256 != null, "An approved revision requires an expected SHA-256");
@@ -37,6 +38,11 @@ export function hostFailure(error: unknown): string {
 function parseSourceCatalog(raw: string, origin: string): SourceCatalog {
   try {
     const sources = z.array(entrySchema).max(512).parse(JSON.parse(raw));
+    if (sources.some(source => source.epic !== null)) {
+      const project = projectIdentity();
+      if (sources.some(source => source.epic !== null && !selectedIssue(source.epic, project)))
+        throw new Error("Epic outside the selected project");
+    }
     if (new Set(sources.map((source) => source.id)).size !== sources.length) throw new Error("Duplicate source IDs");
     return { sources, diagnostics: [] };
   } catch (error) {
@@ -115,10 +121,11 @@ export async function readWorkstreamRegistry(workspace = process.env.KONTOR_PLUG
 const exportPlan: ExportPlan = async (path) => {
   const workspace = process.env.KONTOR_PLUGIN_ASMA_WORKSPACE?.trim();
   if (workspace && !isAbsolute(workspace)) throw new Error("KONTOR_PLUGIN_ASMA_WORKSPACE must be an absolute host-side path");
-  const result = await execute(await resolveAsmaCommand(), ["plan", "export", path], {
+  const file = await resolveAsmaCommand();
+  const result = await execute(file, ["plan", "export", path], {
     // A documentation checkout need not contain the installed plan validator.
     // Use the host's configured ASMA workspace, never a client-selected cwd.
-    cwd: workspace || undefined, timeout: 15_000, maxBuffer: MAX_BYTES, encoding: "utf8",
+    cwd: workspace || undefined, timeout: 15_000, maxBuffer: MAX_BYTES, encoding: "utf8", env: asmaEnvironment(file),
   });
   return result.stdout;
 };
@@ -191,6 +198,7 @@ export async function readConfiguredSource(source: ReadSourceSummary, exporter: 
     if (graph.source_sha256 !== revision || sha256(await boundedRead(path)) !== revision || await realpath(source.path) !== path) {
       throw new Error("Source changed during canonical export; retry this exact source");
     }
+    if (graph.epic.jira !== null && !selectedIssue(graph.epic.jira)) throw new Error("Canonical epic is outside the selected project");
     if (source.epic !== null && graph.epic.jira !== source.epic) throw new Error("Configured epic differs from the canonical source epic");
     if (result.planMetadata.epic !== null && result.planMetadata.epic !== graph.epic.jira) throw new Error("Frontmatter epic differs from the canonical source epic");
     result.graph = graph;

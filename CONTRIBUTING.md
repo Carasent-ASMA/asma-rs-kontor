@@ -19,10 +19,10 @@ policy, commands, runtime adapters, session content, accounts, integrations or
 security. The invariants in that document are acceptance criteria, not style
 preferences.
 
-The delivery method is [Workflow](docs/WORKFLOW.md), the vocabulary is
-[Glossary](docs/GLOSSARY.md), and the governing principles are
-[Principles](docs/PRINCIPLES.md). Kontor decisions are recorded in
-[`docs/decisions/`](docs/decisions/README.md).
+The delivery method is [Workflow](_docs/WORKFLOW.md), the vocabulary is
+[Glossary](_docs/GLOSSARY.md), and the governing principles are
+[Principles](_docs/PRINCIPLES.md). Kontor decisions are recorded in
+[`_docs/decisions/`](_docs/decisions/README.md).
 
 ### Product availability
 
@@ -59,7 +59,7 @@ inspection. The setting exists because parallel worktrees each keep a
   (`feat`, `fix`, `docs`, `chore`, `refactor`, `test`, `perf`, `build`, `ci`,
   `releases`); the only keyless form is a hotpatch line
   `releases/v<major>.<minor>.<patch>`.
-  [Native naming](docs/NATIVE_NAMING.md) describes the same grammar Kontor
+  [Native naming](_docs/NATIVE_NAMING.md) describes the same grammar Kontor
   derives for task worktrees (ASMA-8101). Enable the local preflight once per
   clone with `git config core.hooksPath .githooks`; `.githooks/pre-push`
   refuses an agent push of a non-canonical branch or of the configured base
@@ -125,6 +125,15 @@ python3 scripts/verify-tree.py --mode archive --impact /tmp/impact.json --receip
 last two modes are development evidence only. All modes check the public-tree
 boundary, then only the commands selected in the plan. There is no implicit
 Cargo workspace test, recursive pnpm test, whole-plugin suite or lock refresh.
+
+Verification commands inherit pnpm's `verifyDepsBeforeRun=error` setting
+so a check cannot trigger the default implicit install. Keep this setting
+in the command. If a build needs dependencies, put a reviewed, authorized
+`dependencies` step for the frozen install before the build in the same
+plan. After a failure, keep the receipt and rerun the updated plan on a
+fresh export of the same tree. Disconnected setup needs local package
+files and matching pnpm supply-chain checks. Keep the lockfile and policy
+intact.
 
 The JSON plan uses this shape (replace identities and selection with the actual
 reviewed diff; these commands illustrate a Python-tooling-only change):
@@ -287,7 +296,7 @@ opened by `dependabot[bot]` is accepted as `bot_branch_exempt`, and the base and
 head-sha checks still run. It proves shape and key equality only, not the Jira
 binding. Agent and ASMA CLI publications are also attested against
 Kontor's confirmed Jira binding; see
-[Native naming](docs/NATIVE_NAMING.md#publication-attestation).
+[Native naming](_docs/NATIVE_NAMING.md#publication-attestation).
 
 A pull request should include:
 

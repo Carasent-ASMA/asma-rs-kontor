@@ -11,9 +11,9 @@ preserving evidence. Distinguishes **handoff** (job done for this phase),
 completion rejection with bounded repair). Peer messages and chat delivery alone
 do not advance gates.
 
-Vocabulary: [Kontor glossary](../../../docs/GLOSSARY.md#roles-seats-and-personas).
-Gate fence: [the workflow guide](../../../docs/WORKFLOW.md#35-review-and-gates).
-Contract: [the workflow guide](../../../docs/WORKFLOW.md#3-kickoff-to-closeout).
+Vocabulary: [Kontor glossary](../../../_docs/GLOSSARY.md#roles-seats-and-personas).
+Gate fence: [the workflow guide](../../../_docs/WORKFLOW.md#35-review-and-gates).
+Contract: [the workflow guide](../../../_docs/WORKFLOW.md#3-kickoff-to-closeout).
 
 ## When to use
 
@@ -66,6 +66,12 @@ same provenance and checkout readback: the
 record before advancing. **Observed** — what a supported runtime/API actually
 persisted or read back; absence of observed proof blocks claims of durable
 transition even when the procedure was followed in chat.
+
+For a Paseo-direct assignment with a pinned guidance ID, the coordinator
+[records one independent observation](../epic-orchestration/references/fleet-selection.md#return-an-independent-observation)
+once the original outcome is known. Keep rework under the original goal.
+A verified handoff alone cannot establish delivery. Missing evidence stays
+visible and cannot earn credit or change a gate.
 
 ## Admission gate-evidence dry-run
 
@@ -140,7 +146,7 @@ a universal number in this skill.
 ### Parked gate and bounded disposition
 
 When a gate rejection parks the work under the selected workflow's parking
-rule, apply [review and gates](../../../docs/WORKFLOW.md#35-review-and-gates).
+rule, apply [review and gates](../../../_docs/WORKFLOW.md#35-review-and-gates).
 Do not hard-code a universal rejection threshold in this skill. Keep the parked
 gate, the same independent gate, retained provenance, history, all failed
 findings, and all rejection and retry counters across sessions, takeovers, and
@@ -199,12 +205,12 @@ Promotion into an epic is not a brain change by default.
 
 ## Brain-change handoff (new work)
 
-Healing reuses the existing lifecycle skills: recovery uses
-[seat-takeover](../seat-takeover/SKILL.md), [seat-handoff](SKILL.md) and the
-configured Paseo watchdog/recovery policy (`<state-root>/supervision.yml`,
-sampled by [`config/examples/paseo-supervision.yml`](../../../config/examples/paseo-supervision.yml)).
-`{{ project.supervision }}` is the TPM cadence profile, not this file. No
-special recovery rules are added.
+Start recovery with [seat takeover](../seat-takeover/SKILL.md) and the
+current occupant's native timeline. Reconcile existing work before sending
+anything. A missing callback alone never justifies a second delivery.
+The TPM cadence profile is `{{ project.supervision }}`. Governed recovery
+also respects the daemon's optional `<config-dir>/paseo-supervision.yml`.
+Its absence grants no automatic succession.
 
 A planned brain change follows this rule:
 

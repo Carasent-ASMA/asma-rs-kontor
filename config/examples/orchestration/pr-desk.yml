@@ -14,6 +14,8 @@ revise_round_limit: 1
 # config contract without activating a desk or naming a real installation.
 runtime:
   time_zone: UTC
+  # Choose evidence for new PRs only on a capable desk with an approved policy.
+  review_admission: legacy
   limits:
     max_starts: 1
     start_retries: 1

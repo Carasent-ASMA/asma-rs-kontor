@@ -1169,6 +1169,113 @@ class ExplicitTargetTest(WorldTest):
         self.assertEqual(host.wait, 60)
 
 
+class GuardedReleaseTest(WorldTest):
+    def setUp(self):
+        super().setUp()
+        world = self.world
+        self.path = world.plist(PRODUCTION_LABEL)
+        doc = plistlib.loads(self.path.read_bytes())
+        self.python = world.bin / "python3"
+        self.guard = world.home / "require.py"
+        self.python.write_bytes(b"python")
+        self.guard.write_bytes(b"guard")
+        self.daemon = world.bin / "kontor-daemon"
+        config = {"job": PRODUCTION_LABEL, "uuid": "fixture", "mount": "/Volumes/example",
+                  "folders": ["project"], "cwd": str(world.home)}
+        self.args = [str(self.python), "-IBS", str(self.guard), "start", json.dumps(config),
+                     *doc["ProgramArguments"], "--config-dir", str(world.home / "config")]
+        doc.update(ProgramArguments=self.args, KeepAlive={"SuccessfulExit": False})
+        self.path.write_bytes(plistlib.dumps(doc))
+        self.pins = tuple(map(deploy.digest, (self.path, self.python, self.guard, self.daemon)))
+        deploy._record_production_target(world.home, self.daemon, world.state, 47717)
+        self.loaded = list(self.args)
+        self.running = True
+        self.bad_read = False
+        self.no_volume = False
+        self.recorder = Recorder(self.answer)
+        self.host = world.host(self.recorder, REAL_UID, wait=0.5)
+
+    def answer(self, argv):
+        if argv[:2] == ["launchctl", "print"]:
+            state = "running" if self.running else "not running"
+            return done(0, f"state = {state}\nprogram = {self.python}\narguments = {{\n"
+                        + "\n".join(self.loaded) + "\n}\n")
+        if argv[0] == str(self.python):
+            self.assertEqual(argv, [*self.args[:3], "check", *self.args[4:]])
+            return done(1) if self.no_volume else done(0, f"PASS {PRODUCTION_LABEL} fixture")
+        if argv[0] == "launchctl":
+            self.assertIn(argv[1], ("kill", "kickstart"))
+            self.running = argv[1] == "kickstart"
+            return done()
+        return ReplaceTest.answer(self, readback_status=500 if self.bad_read else 200)(argv)
+
+    def job(self):
+        return deploy.resolve_job(PRODUCTION_LABEL, REAL_GUI_DOMAIN, self.path, "ASMA-9598",
+                                  self.host, "replace", self.pins)
+
+    def release(self, job):
+        deploy.replace(job, self.host, self.world.candidates, self.world.backup, REALM_ID,
+                       "ASMA-9598", {n: deploy.digest(self.world.candidates / n) for n in deploy.BINARIES})
+
+    def test_guarded_replace_preserves_registration(self):
+        job = self.job()
+        self.assertEqual((job.daemon, job.state_root, job.port), (self.daemon, self.world.state, 47717))
+        self.release(job)
+        self.assertEqual(self.recorder.launchctl(), [
+            ["launchctl", "kill", "SIGINT", job.service], ["launchctl", "kickstart", job.service]])
+        self.assertEqual(self.daemon.read_bytes(), b"new kontor-daemon\n")
+
+    def test_guarded_readback_failure_restores_originals(self):
+        self.bad_read = True
+        before = self.world.installed()
+        with self.assertRaises(deploy.Failed):
+            self.release(self.job())
+        after = self.world.installed()
+        # MCP generations are retained for recovery. Its link and all previous
+        # paths must still name the original bytes.
+        self.assertEqual(before, {path: after[path] for path in before})
+        self.assertEqual(set(after) - set(before), {
+            "kontor-mcp." + deploy.digest(self.world.candidates / "kontor-mcp")[:12]
+        })
+        self.assertTrue(self.running)
+
+    def test_modified_inputs_and_missing_drive_refuse_before_effect(self):
+        for path in [self.path, self.python, self.guard, self.daemon]:
+            old = path.read_bytes()
+            with self.subTest(path=path), self.assertRaises(deploy.Refused):
+                path.write_bytes(old + b"x")
+                self.job()
+            path.write_bytes(old)
+        self.no_volume = True
+        with self.assertRaises(deploy.Refused):
+            self.job()
+        self.assertFalse(self.recorder.launchctl())
+
+    def test_ambiguous_or_unsupported_command_refused(self):
+        for args in [self.args + ["--port=47717"], self.args + ["--state-root", "/other"],
+                     [*self.args[:1], "-S", *self.args[2:]], self.args[:-1],
+                     [*self.args[:3], "probe", *self.args[4:]]]:
+            with self.assertRaises(deploy.Refused):
+                deploy._guarded_command(args)
+
+    def test_stale_record_and_loaded_conflict_refused(self):
+        self.loaded[9] = "1234"
+        with self.assertRaises(deploy.Refused):
+            self.job()
+        self.loaded = self.args
+        deploy._record_production_target(self.world.home, self.daemon, self.world.state, 1234)
+        with self.assertRaises(deploy.Refused):
+            self.job()
+        self.assertFalse(self.recorder.launchctl())
+
+    def test_change_between_preparation_and_stop_refused(self):
+        job = self.job()
+        self.loaded[7] = "/different"
+        with self.assertRaises(deploy.Refused):
+            self.release(job)
+        self.assertFalse(self.recorder.launchctl())
+
+
 class ReplaceTest(WorldTest):
     def answer(self, readback_status: int = 200, readback_realm: str = REALM_ID):
         self.snapshot_daemon: bytes | None = None

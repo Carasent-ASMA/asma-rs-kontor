@@ -7,7 +7,7 @@
 > that the runtime has proved missing. Desks themselves are described in
 > [Durable desks in kontord](2026-10-10-23-55-reference-kontord-durable-desks.md).
 > Seat titles are described in
-> [`docs/NATIVE_NAMING.md`](../../docs/NATIVE_NAMING.md#durable-desk-seats-asma-8451).
+> [`docs/NATIVE_NAMING.md`](../../_docs/NATIVE_NAMING.md#durable-desk-seats-asma-8451).
 
 ## What a durable seat is
 

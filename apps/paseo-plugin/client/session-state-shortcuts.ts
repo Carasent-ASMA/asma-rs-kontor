@@ -4,8 +4,8 @@ import { sessionStateCounts } from "./session-state-counts";
 import { matchesMembership, matchesQuery, type SessionMembership, type StatusFilter } from "./session-view";
 import { clearSessionFilterPatch, type SessionViewState } from "./session-view-store";
 
-/** What the switcher shows, handed whole to Kontor's Sessions: this host, every project, one state, its search and membership. */
-export type SwitchView = { readonly status: StatusFilter; readonly query: string; readonly membership: SessionMembership };
+/** What the switcher shows, handed whole to Kontor's Sessions: host-local saved folder, state, search and membership. */
+export type SwitchView = { readonly folderId?: string; readonly status: StatusFilter; readonly query: string; readonly membership: SessionMembership };
 const NO_REFUSAL_READS: ProviderRefusalReads = new Map();
 
 /**

@@ -37,7 +37,7 @@ export function ArchiveRecoverySheet({ recovery, root, rootSize, colors, compact
 }) {
   const closeButton = useRef<View | null>(null);
   useEffect(() => { const timer = setTimeout(() => (closeButton.current as View & { focus?: () => void } | null)?.focus?.(), 0); return () => clearTimeout(timer); }, []);
-  const now = Date.now(), muted = { color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }, count = recovery.items.length;
+  const now = Date.now(), muted = { color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }, count = recovery.items.length;
   const listed = recovery.items.map((item) => recoveryKey(item.ref));
   const cleared = Object.entries(recovery.notes).filter(([key, note]) => note.outcome === "confirmed" && !listed.includes(key)).map(([key, note]) => [key, noteLine(note, now)] as const);
   const title = !count ? "No archives need attention" : count === 1 ? "Archive needs attention" : `${count} archives need attention`;
@@ -94,7 +94,7 @@ export function ArchiveRecoverySheet({ recovery, root, rootSize, colors, compact
       {cleared.map(([key, line]) => <Text key={key} role="status" accessibilityLiveRegion="polite" style={{ color: colors.foreground, fontSize: 13, lineHeight: 19 }}>{line}</Text>)}
       {count ? <View role="list" style={{ borderWidth: 1, borderColor: colors.border, borderRadius: 8, overflow: "hidden" }}>{recovery.items.map(item)}</View> : null}
       {recovery.error ? <>
-        <Text accessibilityRole="alert" style={{ color: colors.statusWarning, fontSize: 12 }}>Couldn’t read archive checks. Try again when the host is available.</Text>
+        <Text accessibilityRole="alert" style={{ color: colors.statusWarning, fontSize: 12, lineHeight: 16 }}>Couldn’t read archive checks. Try again when the host is available.</Text>
         <Disclosure small colors={colors} label="Technical details"><Text selectable style={muted}>{recovery.error}</Text></Disclosure>
       </> : null}
     </ScrollView>

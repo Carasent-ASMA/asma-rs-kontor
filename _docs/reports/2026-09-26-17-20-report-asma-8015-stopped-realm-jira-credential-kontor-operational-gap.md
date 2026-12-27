@@ -8,7 +8,7 @@ orchestration: paseo-direct-recovery
 
 # ASMA-8015 stopped-realm Jira credential delivery
 
-> **Public tree, 2026-10-17 (ASMA-8511):** the run receipts and deployment records this document linked were removed from the public tree. Their links are now plain text. Each removed file is listed with its SHA-256 in the [removed-evidence manifest](../../docs/evidence/removed-run-evidence-2026-10-17.tsv), and stays in git history at `0971674d`.
+> **Public tree, 2026-10-17 (ASMA-8511):** the run receipts and deployment records this document linked were removed from the public tree. Their links are now plain text. Each removed file is listed with its SHA-256 in the [removed-evidence manifest](../../_docs/evidence/removed-run-evidence-2026-10-17.tsv), and stays in git history at `0971674d`.
 
 At the start of this work, the installed e29 native Jira connector read `kontor-jira` credentials through the OS Keychain, but has no supported installation command. The historical `daf5149e3e1a0467a05f37105faa3b6a4057e3b9` installer is not in e29 and used a different macOS Keychain implementation. This candidate ports the operation to the current reader rather than crediting that historical patch as delivered.
 

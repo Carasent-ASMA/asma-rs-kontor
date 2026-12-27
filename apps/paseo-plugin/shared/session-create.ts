@@ -1,4 +1,5 @@
-import { defineRpc } from "@getpaseo/plugin";
+import { ISSUE_KEY } from "./tracker-key";
+import { defineRpc, defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
 import { summaryPinSchema } from "./session-navigator";
 
@@ -18,11 +19,13 @@ export const TOPIC_MAX = 48;
 export const CREATE_REQUEST_LABEL = "create.request";
 /** The title the session or Kontor last wrote; a native rename that differs stops automation. */
 export const TITLE_AUTO_LABEL = "title.auto";
+/** The exact session-prompts revision a lead was issued from: its persona text and its bootstrap messages. */
+export const PROMPTS_REVISION_LABEL = "persona.revision";
 /** Distinct while two fresh chats are still waiting for their first topic. */
 export const openingTopic = (requestId: string) => `NEW CONVERSATION ${requestId.slice(0, 8).toUpperCase()}`;
 /** Providers whose `systemPrompt` mapping was confirmed on the host; any other gets a bootstrap prompt. */
 export const PERSONA_PROVIDERS: readonly string[] = ["claude", "codex"];
-export const JIRA_KEY_PATTERN = /^ASMA-[1-9]\d*$/;
+export const JIRA_KEY_PATTERN = ISSUE_KEY;
 /** The classes `asma jira search` can filter before its 50-slot cap. */
 export const JIRA_ISSUE_CLASSES = ["epic", "non-epic", "eligible"] as const;
 export type JiraIssueClass = (typeof JIRA_ISSUE_CLASSES)[number];
@@ -49,6 +52,19 @@ export function issueTopic(summary: string): string {
 
 export function leadTitle(role: CreateRole, key: string | null, topic: string): string {
   return [role, key ?? CREATE_SCOPE, topic].join(TITLE_SEPARATOR);
+}
+
+/** The Jira key a visible `LSA • KEY • topic` lead title carries; null for every other title. */
+export function leadKeyFromTitle(visible: string | null | undefined): string | null {
+  if (typeof visible !== "string") return null;
+  const prefix = `LSA${TITLE_SEPARATOR}`;
+  if (!visible.startsWith(prefix)) return null;
+  const rest = visible.slice(prefix.length);
+  const split = rest.indexOf(TITLE_SEPARATOR);
+  if (split <= 0) return null;
+  const key = rest.slice(0, split);
+  const topic = rest.slice(split + TITLE_SEPARATOR.length);
+  return topic.length > 0 && ISSUE_KEY.test(key) ? key : null;
 }
 
 /** Which lead workspace a role and start belong in. */
@@ -104,6 +120,8 @@ export const createProviderSchema = z.object({
   id, label: z.string(), available: z.boolean(), note: z.string().nullable(), persona: z.enum(["supported", "unverified"]),
   status: z.enum(["ready", "loading", "error", "unavailable", "disabled", "unknown"]),
   models: z.array(z.object({ id, label: z.string(), efforts: z.array(z.object({ id, label: z.string() })), defaultEffort: z.string().nullable() })),
+  /** The host's user-picked models for this route, in display order; absent when the operator picked none. */
+  shownModels: z.array(id).optional(),
   defaultModel: z.string().nullable(),
   modes: z.array(z.object({ id, label: z.string(), dangerous: z.boolean(), description: z.string().nullable().optional(), icon: z.string().nullable().optional(), colorTier: z.string().nullable().optional() })),
   defaultMode: z.string().nullable(),
@@ -113,6 +131,8 @@ export type CreateProvider = z.infer<typeof createProviderSchema>;
 /** One provider as the host's snapshot lists it: only the fields New lead reads. */
 export type ProviderSnapshotEntry = {
   provider: string; label?: string | null; enabled?: boolean | null; status?: string | null; error?: string | null; defaultModeId?: string | null;
+  /** The host's user-picked models for this route, in display order; absent when the operator picked none. */
+  shownModels?: readonly string[] | null;
   models?: readonly { id: string; label: string; isDefault?: boolean | null; isSelectable?: boolean | null; defaultThinkingOptionId?: string | null;
     thinkingOptions?: readonly { id: string; label: string; isDefault?: boolean | null }[] | null }[] | null;
   modes?: readonly { id: string; label: string; description?: string | null; icon?: string | null; colorTier?: string | null }[] | null;
@@ -124,6 +144,8 @@ export function createProviders(snapshot: { entries: readonly ProviderSnapshotEn
     const selectable = (entry.models ?? []).filter((model) => model.isSelectable !== false);
     const models = selectable.map((model) => ({ id: model.id, label: model.label, efforts: (model.thinkingOptions ?? []).map((option) => ({ id: option.id, label: option.label })),
       defaultEffort: model.defaultThinkingOptionId ?? model.thinkingOptions?.find((option) => option.isDefault)?.id ?? null }));
+    // Paseo publishes the operator's shown models ahead of all models; only ids this route still offers carry over.
+    const shownModels = [...new Set(entry.shownModels ?? [])].filter((shownId) => models.some((model) => model.id === shownId));
     const status: CreateProvider["status"] = entry.enabled === false ? "disabled" : entry.enabled !== true ? "unknown"
       : ["ready", "loading", "error", "unavailable"].includes(entry.status ?? "") ? entry.status as CreateProvider["status"] : "unknown";
     let note: string | null = null;
@@ -133,6 +155,7 @@ export function createProviders(snapshot: { entries: readonly ProviderSnapshotEn
     else if (!models.length) note = "No selectable model on this host.";
     return { id: entry.provider, label: entry.label ?? entry.provider, available: note === null, status, note,
       persona: PERSONA_PROVIDERS.includes(entry.provider) ? "supported" as const : "unverified" as const, models,
+      ...(shownModels.length ? { shownModels } : {}),
       defaultModel: selectable.find((model) => model.isDefault)?.id ?? null,
       modes: (entry.modes ?? []).map((mode) => ({ id: mode.id, label: mode.label, dangerous: mode.colorTier === "dangerous", description: mode.description, icon: mode.icon, colorTier: mode.colorTier })),
       defaultMode: entry.defaultModeId ?? null };
@@ -151,7 +174,7 @@ export function createChoiceProblem(providers: readonly CreateProvider[], reques
   return null;
 }
 
-/** One ASMA issue as `asma jira search` returns it; the parent is present only for a child issue. */
+/** One project issue as `asma jira search` returns it; the parent is present only for a child issue. */
 export const jiraIssueSchema = z.object({
   id: z.string(), key: z.string(), summary: z.string(), created: z.string(), type: z.string(), epic: z.boolean(),
   status: z.string(), statusCategory: z.string(), open: z.boolean(),
@@ -222,6 +245,8 @@ export const createOptionsSchema = z.object({
   pending: createOutcomeSchema.nullable(),
   /** Read problems that do not stop the form, such as an unreadable profile list. */
   notes: z.array(z.string()),
+  /** The project's configured lead default when the operator saved none; absent or null keeps the Codex default. */
+  leadDefault: z.object({ provider: z.string(), model: z.string().nullable() }).nullable().optional(),
 }).strict();
 export type CreateOptions = z.infer<typeof createOptionsSchema>;
 
@@ -231,7 +256,7 @@ export const createScopeSchema = z.object({
   workspaceId: id.optional(),
   role: z.enum(CREATE_ROLES).optional(),
   start: z.enum(CREATE_STARTS).optional(),
-  /** The From Jira search: an ASMA key or words; empty lists the newest open issues. */
+  /** The From Jira search: a project key or words; empty lists the newest open issues. */
   issueKey: z.string().max(200).optional(),
   /** The picker's selected Jira class, filtered before the 50-slot cap. */
   issueClass: z.enum(JIRA_ISSUE_CLASSES).optional(),
@@ -375,14 +400,35 @@ export const readCreateFeatures = defineRpc({ name: "sessions.create-features", 
 export const checkCreate = defineRpc({ name: "sessions.create-check", input: z.object({ requestId: z.string().uuid() }).strict(), output: createOutcomeSchema });
 
 export const topicOffer = z.object({
-  id: z.string().uuid(), topic: z.string().min(3).max(96), handoff: z.string().trim().min(5).max(1200),
+  id: z.string().uuid(), topic: z.string().min(3).max(96), handoff: z.string().trim().min(5).max(6000),
+  /** The confirmed Jira key the new lead gets after it is created. */
+  key: z.string().regex(JIRA_KEY_PATTERN).optional(),
+  /** When a timer opens the lead by itself; null when only a click opens it. */
+  dueAt: z.iso.datetime().nullable().optional(),
 }).strict();
+export const topicOfferSettingsSchema = z.object({
+  /** Minutes before a separate-work card opens a new lead by itself; 0 means only by click. */
+  waitMinutes: z.number().int().min(0).max(24 * 60).default(10),
+}).strict();
+export type TopicOfferSettings = z.infer<typeof topicOfferSettingsSchema>;
+export const topicOfferSettings = defineSettings({ id: "topic-offer", scope: "host", version: 1, schema: topicOfferSettingsSchema });
 export const topicKind = "kontor-new-topic";
 export const topicChoice = defineRpc({
   name: "sessions.topic-choice",
   input: z.object({
-    agentId: id, offer: topicOffer, action: z.enum(["read", "stay", "start", "check"]),
-    selection: createRequestSchema.pick({ projectId: true, provider: true, model: true, effort: true, modeId: true, featureValues: true }).optional(),
+    agentId: id, offer: topicOffer, action: z.enum(["read", "stay", "start", "check", "bringback"]),
   }).strict(),
-  output: z.object({ state: z.enum(["offered", "stayed", "started"]), outcome: createOutcomeSchema.optional() }),
+  output: z.object({
+    state: z.enum(["offered", "stayed", "started", "sent", "ambiguous", "refused"]),
+    trigger: z.enum(["click", "auto"]).optional(),
+    outcome: createOutcomeSchema.optional(),
+    message: z.string().optional(),
+    dueAt: z.iso.datetime().nullable().optional(),
+    title: z.string().optional(),
+    keyFailed: z.boolean().optional(),
+    keyMessage: z.string().optional(),
+    broughtBack: z.boolean().optional(),
+    names: z.array(z.string()).optional(),
+    retryAt: z.iso.datetime().optional(),
+  }),
 });

@@ -1,12 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import { useRpc } from "@getpaseo/plugin/client";
+import { ServerChoices } from "./session-server";
+import { useHosts, useRpc } from "@getpaseo/plugin/client";
 import { Icon, TextInput } from "@getpaseo/plugin/client/react-native";
 import {
   emptyProjects, PROJECT_COLORS, PROJECT_ICONS, readProjectFolder,
   type FolderListing, type FolderProject, type ProjectLibrary,
 } from "../shared/project-folders";
-import { Action, Card, Copy, IconButton, type Colors } from "./page-controls";
+import { Action, Card, CONTROL_HEIGHT, Copy, IconButton, type Colors } from "./page-controls";
 import { saveOrganizationPatch, type OrganizationSettingsState } from "./use-organization-settings";
 
 type Props = { colors: Colors; state: OrganizationSettingsState; hostId: string; online: boolean };
@@ -20,14 +21,18 @@ const row = { flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wra
 const leaf = (path: string) => path.slice(path.lastIndexOf("/") + 1);
 const displayName = (path: string) => leaf(path).replace(/[-_]+/g, " ").replace(/^./, c => c.toUpperCase()).slice(0, 64);
 const message = (error: unknown) => error instanceof Error ? error.message : "Could not read this host. Try again.";
+/** The checked folder is the saved project: same alias ID or matchingIds names the saved ID; canonical alone is never an alias. */
+const savedFolder = (checked: FolderListing, original?: FolderProject) =>
+  !!original && (checked.aliasId === original.id ||
+    (original.id !== checked.id && !!checked.matchingIds?.includes(original.id)));
 
 export function ProjectChip({ project, colors, onPress }: { project?: FolderProject; colors: Colors; onPress(): void }) {
   return <Pressable testID="kontor-project-switch" accessibilityRole="button" accessibilityLabel={"Switch project, " + (project?.name ?? "All projects")}
-    onPress={onPress} hitSlop={{ bottom: 6 }} style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", alignSelf: "flex-start", gap: 5,
-      minHeight: 26, maxWidth: "100%", paddingHorizontal: 7, marginTop: 2, borderRadius: 6, borderWidth: 1,
-      borderColor: colors.accent, backgroundColor: pressed ? colors.surface2 : colors.surface1 })}>
+    onPress={onPress} style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", alignSelf: "flex-start", gap: 5,
+      minHeight: CONTROL_HEIGHT, maxWidth: "100%", paddingHorizontal: 9, marginTop: 2, borderRadius: 6, borderWidth: 1,
+      borderColor: colors.border, backgroundColor: pressed ? colors.surface2 : colors.surface1 })}>
     <Icon name={project?.icon ?? "Layers"} size={14} color={project?.color ?? colors.foregroundMuted} />
-    <Text numberOfLines={1} style={{ flexShrink: 1, fontSize: 12, color: colors.foreground, fontWeight: "600" }}>{project?.name ?? "All projects"}</Text>
+    <Text numberOfLines={1} style={{ flexShrink: 1, fontSize: 12, lineHeight: 16, color: colors.foreground, fontWeight: "600" }}>{project?.name ?? "All projects"}</Text>
     <Icon name="ChevronDown" size={14} color={colors.foregroundMuted} />
   </Pressable>;
 }
@@ -36,14 +41,15 @@ export function ProjectSettings({ hostLabel, ...props }: Props & { hostLabel: st
   const { colors } = props;
   return <Card title="Organization and projects" colors={colors}>
     <Copy colors={colors}>{hostLabel} · {props.online ? "Online" : "Offline"}</Copy>
-    <Copy colors={colors} muted small>Projects and defaults live on this Paseo host. Switch organizations in Paseo’s host picker when multiple hosts offer Kontor.</Copy>
+    <Copy colors={colors} muted small>Projects and defaults live on this Paseo host. The server picker opens sessions without changing these settings.</Copy>
     <ProjectPanel key={props.hostId} {...props} initial="choose" />
   </Card>;
 }
 
-export function ProjectPanel({ state, hostId, online, colors, initial, onClose, onDesk }: Props & {
-  initial: ProjectMode; onClose?(selected?: string): void; onDesk?: () => void;
+export function ProjectPanel({ state, hostId, online, colors, initial, onClose, onDesk, onSelectServer }: Props & {
+  initial: ProjectMode; onClose?(selected?: string): void; onDesk?: () => void; onSelectServer?(id: string): void;
 }) {
+  const hosts = useHosts();
   const read = useRpc(readProjectFolder);
   const [mode, setMode] = useState(initial);
   const [path, setPath] = useState("~");
@@ -51,6 +57,7 @@ export function ProjectPanel({ state, hostId, online, colors, initial, onClose, 
   const [root, setRoot] = useState<string>();
   const [edit, setEdit] = useState<FolderProject>();
   const [original, setOriginal] = useState<FolderProject>();
+  const [link, setLink] = useState<FolderListing>();
   const [replacement, setReplacement] = useState<FolderListing>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -61,7 +68,7 @@ export function ProjectPanel({ state, hostId, online, colors, initial, onClose, 
   const disabled = !available || busy || state.saving;
   const navigate = (next: ProjectMode) => {
     generation.current++;
-    setReplacement(undefined);
+    setLink(undefined); setReplacement(undefined);
     setBusy(false); setError(""); setMode(next); setListing(undefined); setPath("~");
   };
   const save = async (next: Partial<ProjectLibrary>, done: () => void) => {
@@ -83,24 +90,48 @@ export function ProjectPanel({ state, hostId, online, colors, initial, onClose, 
     navigate("edit");
   };
   const current = !original || projects.some(p => p.id === original.id && p.path === original.path &&
-    p.name === original.name && p.icon === original.icon && p.color === original.color);
-  const saveProject = async () => {
+    p.workspacePath === original.workspacePath && p.name === original.name && p.icon === original.icon && p.color === original.color);
+  const saveProject = async (choice?: "keep" | "root") => {
     if (disabled || !current || !edit?.name.trim() || !edit.path.trim()) return;
     const id = ++generation.current;
     setError(""); setBusy(true);
     try {
       // Verify even an unchanged path. A move can leave an old shortcut at the same address.
       const requested = edit.path;
-      const checked = await read({ hostId, path: requested, action: "verify" });
+      const root = await read({ hostId, path: requested, action: "verify" });
       if (generation.current !== id) return;
-      const value = { ...edit, name: edit.name.trim(), id: checked.aliasId ?? checked.id,
-        path: checked.aliasId ? requested : checked.path };
+      const { workspacePath, ...details } = edit;
+      // Only offer the operator's own previously pinned alias. Never discover or adopt an unrelated workspace.
+      if (!choice && original && !workspacePath && !root.aliasId && original.path !== root.path &&
+          root.matchingIds?.includes(original.id) && root.id !== original.id) {
+        setLink(root);
+        return;
+      }
+      if (link && (root.id !== link.id || root.path !== link.path || root.aliasId)) {
+        setLink(undefined);
+        return setError("The root folder changed. Check the path and save again.");
+      }
+      const native = choice === "root" ? undefined : choice === "keep" ? original?.path : workspacePath;
+      let checked = root;
+      if (native) {
+        checked = await read({ hostId, path: native, action: "verify" });
+        if (generation.current !== id) return;
+        if (root.aliasId || !checked.aliasId || root.id !== checked.id || root.path !== checked.path ||
+            (choice === "keep" && !savedFolder(checked, original)))
+          return setError("The root and Paseo workspace must point to the same folder.");
+      }
+      const value = { ...details, name: edit.name.trim(), id: checked.aliasId ?? checked.id,
+        path: root.aliasId ? requested : root.path, ...(native ? { workspacePath: native } : {}) };
       const duplicate = projects.find(p => p.id !== original?.id && (checked.matchingIds?.includes(p.id) || p.id === value.id || p.id === checked.id ||
-        p.path === value.path || p.path === checked.path));
+        [value.path, checked.path, native].some(path => path && (p.path === path || p.workspacePath === path))));
       if (duplicate) return setError("This folder is already saved as " + duplicate.name + ".");
+      const migrated = !!original && savedFolder(checked, original) &&
+        original.workspacePath === value.workspacePath;
       // A name or colour change must not silently approve a replaced folder.
-      if (original && original.path === requested && original.id !== value.id &&
+      // An old-form ID for the same folder and binding is reported in matchingIds and saves as the new form.
+      if (original && original.path === requested && original.id !== value.id && !migrated &&
           (replacement?.id !== checked.id || replacement.aliasId !== checked.aliasId || replacement.path !== checked.path)) {
+        if (choice === "root") setEdit(details);
         setReplacement(checked);
         return;
       }
@@ -136,7 +167,7 @@ export function ProjectPanel({ state, hostId, online, colors, initial, onClose, 
   };
   useEffect(() => {
     setBusy(false);
-    setReplacement(undefined);
+    setLink(undefined); setReplacement(undefined);
     return () => { generation.current++; };
   }, [hostId, available]);
   const scan = roots.find(r => r === root) ?? roots[0];
@@ -155,14 +186,14 @@ export function ProjectPanel({ state, hostId, online, colors, initial, onClose, 
     void save({ selected: id }, () => finish(id ?? undefined));
   };
   const field = { backgroundColor: colors.surface1, borderColor: colors.border, borderWidth: 1, borderRadius: 7,
-    paddingHorizontal: 10, color: colors.foreground, fontSize: 14, minHeight: 44 } as const;
+    paddingHorizontal: 10, color: colors.foreground, fontSize: 14, minHeight: CONTROL_HEIGHT } as const;
   const entry = (name: string, detail: string, icon: string, onPress: () => void, color = colors.foregroundMuted, active = false) =>
     <Pressable accessibilityRole="button" accessibilityLabel={name} disabled={disabled} accessibilityState={{ selected: active, disabled }} onPress={onPress}
       style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", minHeight: 50, gap: 10, padding: 9, borderRadius: 7,
         backgroundColor: pressed || active ? colors.surface2 : colors.surface1 })}>
       <Icon name={icon} color={color} size={18} />
       <View style={{ flex: 1, gap: 2 }}><Text style={{ color: colors.foreground, fontWeight: "600" }}>{name}</Text>
-        {detail ? <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>{detail}</Text> : null}</View>
+        {detail ? <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{detail}</Text> : null}</View>
       {active ? <Icon name="Check" size={17} color={colors.statusSuccess} /> : null}
     </Pressable>;
   return <View testID="kontor-project-panel" style={{ gap: 8 }}>
@@ -171,6 +202,10 @@ export function ProjectPanel({ state, hostId, online, colors, initial, onClose, 
         onPress={() => mode === initial ? finish() : navigate(mode === "root" ? "discover" : mode === "remove" ? "edit" : initial)} />
       <Text accessibilityRole="header" style={{ flex: 1, fontSize: 16, fontWeight: "600", color: colors.foreground }}>{titles[mode]}</Text>
     </View> : null}
+    {mode === "choose" && onSelectServer && hosts.length > 1 ? <>
+      <ServerChoices hosts={hosts} selected={hostId} colors={colors} onSelect={onSelectServer} />
+      <Text accessibilityRole="header" style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16, fontWeight: "600", paddingHorizontal: 10 }}>Projects</Text>
+    </> : null}
     {!available ? <Copy colors={colors}>Connect to this Paseo host and load its project settings first.</Copy> : null}
     {error ? <Text accessibilityRole="alert" style={{ color: colors.foreground }}>{error}</Text> : null}
     {busy ? <Copy colors={colors} muted>Working…</Copy> : null}
@@ -222,19 +257,25 @@ export function ProjectPanel({ state, hostId, online, colors, initial, onClose, 
       <TextInput accessibilityLabel="Project name" style={field} editable={!disabled} value={edit.name} maxLength={64} onChangeText={name => setEdit({ ...edit, name })} />
       <Copy colors={colors} small>Root folder</Copy>
       <TextInput accessibilityLabel="Project root folder" style={field} editable={!disabled} value={edit.path}
-        autoCapitalize="none" autoCorrect={false} onChangeText={path => { setReplacement(undefined); setEdit({ ...edit, path }); }} />
-      <Copy colors={colors} muted small>This changes the shortcut on this host. Your files stay where they are.</Copy>
+        autoCapitalize="none" autoCorrect={false} onChangeText={path => { setLink(undefined); setReplacement(undefined); setEdit({ ...edit, path }); }} />
+      {link && original ? <Copy colors={colors}>Keep the existing Paseo workspace at {original.path} for this folder?</Copy>
+        : edit.workspacePath ? <Copy colors={colors} muted small>Paseo workspace · {edit.workspacePath}</Copy>
+        : <Copy colors={colors} muted small>This changes the shortcut on this host. Your files stay where they are.</Copy>}
       <View style={row}>{PROJECT_ICONS.map(icon => <Action key={icon} iconOnly icon={icon} label={icon} small colors={colors}
         disabled={disabled} selected={edit.icon === icon} onPress={() => setEdit({ ...edit, icon })} />)}</View>
       <View style={row}>{PROJECT_COLORS.map(color => <Pressable key={color} accessibilityRole="button" accessibilityLabel={"Color " + color}
-        disabled={disabled} accessibilityState={{ selected: color === edit.color }} onPress={() => setEdit({ ...edit, color })} style={{ padding: 8 }}>
+        disabled={disabled} accessibilityState={{ selected: color === edit.color }} onPress={() => setEdit({ ...edit, color })} style={{ width: CONTROL_HEIGHT, height: CONTROL_HEIGHT, alignItems: "center", justifyContent: "center" }}>
         <View style={{ width: 26, height: 26, borderRadius: 13, backgroundColor: color, justifyContent: "center", alignItems: "center" }}>
           {edit.color === color ? <Icon name="Check" color="#162025" size={17} /> : null}
         </View>
       </Pressable>)}</View>
       {replacement ? <Copy colors={colors}>The folder at this path has changed. Use {replacement.path} as the new root?</Copy> : null}
-      <Action colors={colors} label={replacement ? "Use new root and save" : original ? "Save project" : "Add and switch"}
-        disabled={disabled || !current || !edit.name.trim() || !edit.path.trim()} onPress={saveProject} />
+      <View style={row}>
+        <Action colors={colors} label={link ? "Keep workspace" : replacement ? "Use new root and save" : original ? "Save project" : "Add and switch"}
+          disabled={disabled || !current || !edit.name.trim() || !edit.path.trim()} onPress={() => saveProject(link ? "keep" : undefined)} />
+        {(link || edit.workspacePath) && !replacement ? <Action colors={colors} label="Use root only"
+          disabled={disabled || !current || !edit.name.trim() || !edit.path.trim()} onPress={() => saveProject("root")} /> : null}
+      </View>
       {original ? <Action label="Remove shortcut…" colors={colors} disabled={disabled} onPress={() => navigate("remove")} /> : null}
     </> : null}
     {available && mode === "remove" && original ? <>

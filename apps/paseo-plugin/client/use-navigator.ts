@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useRpc } from "@getpaseo/plugin/client";
 import { readNavigatorCapabilities, readUsageTotals, UNSUPPORTED, type NavigatorCapabilities } from "../shared/session-navigator";
 import type { DirectoryEntry } from "./session-directory";
@@ -28,33 +28,139 @@ export function useNavigatorCapabilities(hostId: string): NavigatorCapabilities 
   return state?.hostId === hostId ? state.value : null;
 }
 
-/** Refresh on usage/turn/provider identity changes, rather than every streaming metadata update. */
-export function usageTotalsRevision(hostId: string, entries: readonly DirectoryEntry[]): string {
-  return JSON.stringify([hostId, entries.map((entry) => [entry.id, entry.provider, entry.model, entry.status, entry.activeTurn,
-    entry.telemetry?.runtimeInfo?.sessionId, entry.telemetry?.lastUsage?.inputTokens, entry.telemetry?.lastUsage?.outputTokens, entry.telemetry?.lastUsage?.cachedInputTokens])]);
+/** Turn changes trigger a fresh read. Only changes to the source invalidate a row during that read. */
+export function usageTotalsRequest(hostId: string, entries: readonly DirectoryEntry[]) {
+  const rows = new Map(entries.map(entry => [entry.id, entry]));
+  const sources = new Map<string, string>();
+  const revision = [...rows.keys()].sort().map(id => {
+    const row = rows.get(id)!;
+    const runtime = row.telemetry?.runtimeInfo, usage = row.telemetry?.lastUsage;
+    const source = JSON.stringify([hostId, row.workspaceId, row.createdAt, row.provider, row.model, runtime?.provider, runtime?.sessionId]);
+    sources.set(id, source);
+    return [id, source, row.status, row.activeTurn, usage?.inputTokens, usage?.outputTokens, usage?.cachedInputTokens];
+  });
+  return { key: JSON.stringify(revision), sources };
+}
+
+export type UsageTotalsOptions = {
+  /** New lead hides row totals reads until creation settles. */
+  readonly paused?: boolean;
+  /** Merges overlapping revision changes into one read. */
+  readonly coalesceMs?: number;
+};
+
+type TotalsRunway = {
+  inFlight: boolean;
+  /** Newest effect generation; only its `begin` closure may run when the active read releases the slot. */
+  queued: (() => void) | null;
+  ticket: number;
+  debounce: ReturnType<typeof setTimeout> | undefined;
+  continue: ReturnType<typeof setTimeout> | undefined;
+};
+
+type TotalsSnapshot = {
+  sources: ReadonlyMap<string, string>;
+  totals: ReadonlyMap<string, SessionTotals>;
+};
+
+function matchingTotals(state: TotalsSnapshot | null, sources: ReadonlyMap<string, string>) {
+  if (!state) return NONE;
+  let filtered: Map<string, SessionTotals> | undefined;
+  for (const id of state.totals.keys()) {
+    if (sources.get(id) !== state.sources.get(id)) {
+      filtered ??= new Map(state.totals);
+      filtered.delete(id);
+    }
+  }
+  return filtered ?? state.totals;
 }
 
 /**
- * Qualified totals/cumulative reports for `ids` where the host reports them. A session without a report, a host without the
+ * Qualified totals/cumulative reports for visible sessions. A session without a report, a host without the
  * capability and a failed read all leave the row's totals unknown; a latest-usage report never stands in.
  */
-export function useUsageTotals(supported: boolean, ids: readonly string[], revision = ""): ReadonlyMap<string, SessionTotals> {
+export function useUsageTotals(supported: boolean, hostId: string, entries: readonly DirectoryEntry[], options?: UsageTotalsOptions): ReadonlyMap<string, SessionTotals> {
   const read = useRpc(readUsageTotals);
-  const key = supported ? JSON.stringify([[...new Set(ids)].sort(), revision]) : "";
-  const [state, setState] = useState<{ key: string; totals: ReadonlyMap<string, SessionTotals> } | null>(null);
+  const paused = options?.paused === true;
+  const coalesceMs = options?.coalesceMs ?? 0;
+  const request = supported && !paused && entries.length ? usageTotalsRequest(hostId, entries) : null;
+  const [state, setState] = useState<TotalsSnapshot | null>(null);
+  const visible = request ? matchingTotals(state, request.sources) : NONE;
+  const runway = useRef<TotalsRunway>({ inFlight: false, queued: null, ticket: 0, debounce: undefined, continue: undefined });
+
   useEffect(() => {
-    if (!key) return;
-    let live = true;
-    const all = (JSON.parse(key) as [string[], string])[0], batches = Array.from({ length: Math.ceil(all.length / TOTALS_BATCH) }, (_, index) => all.slice(index * TOTALS_BATCH, (index + 1) * TOTALS_BATCH));
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const load = () => Promise.all(batches.map((agentIds) => read({ agentIds }))).then((answers) => {
-      if (live) {
-        setState({ key, totals: new Map(answers.flatMap((answer) => Object.entries(answer).flatMap(([id, value]) => value ? [[id, value] as const] : []))) });
-        if (answers.some((answer) => Object.values(answer).some((value) => value?.source?.includes("incomplete bounded source read")))) timer = setTimeout(load, 1000);
+    const r = runway.current;
+    const clearTimers = () => {
+      clearTimeout(r.debounce);
+      clearTimeout(r.continue);
+      r.debounce = r.continue = undefined;
+    };
+    const invalidate = () => { r.ticket++; };
+    const release = () => {
+      r.inFlight = false;
+      const next = r.queued;
+      r.queued = null;
+      next?.();
+    };
+
+    if (!request) {
+      setState(null);
+      return;
+    }
+    const { sources } = request;
+    // Drop departed rows even if we switch back before this request finishes.
+    if (state && visible !== state.totals) setState({ sources, totals: visible });
+    const all = [...sources.keys()];
+    const batches = Array.from({ length: Math.ceil(all.length / TOTALS_BATCH) }, (_, index) => all.slice(index * TOTALS_BATCH, (index + 1) * TOTALS_BATCH));
+    const begin = () => {
+      if (r.inFlight) {
+        r.queued = begin;
+        return;
       }
-    }, () => { if (live) setState({ key, totals: NONE }); });
-    void load();
-    return () => { live = false; clearTimeout(timer); };
-  }, [key]);
-  return state?.key === key ? state.totals : NONE;
+      r.inFlight = true;
+      const ticket = ++r.ticket;
+      void Promise.allSettled(batches.map((agentIds) => read({ agentIds }))).then((answers) => {
+        if (ticket !== r.ticket) return;
+        const reports = new Map<string, SessionTotals>();
+        const scanning: string[] = [];
+        answers.forEach((answer, index) => {
+          if (answer.status === "rejected") return;
+          for (const id of batches[index]!) {
+            if (!Object.prototype.hasOwnProperty.call(answer.value, id)) continue;
+            const report = answer.value[id];
+            if (!report) continue;
+            reports.set(id, report);
+            if (report.source?.includes("incomplete bounded source read")) scanning.push(id);
+          }
+        });
+        setState(previous => {
+          const totals = new Map(reports);
+          for (const id of scanning) {
+            const last = previous?.totals.get(id);
+            if (last && previous?.sources.get(id) === sources.get(id) &&
+                (last.input !== null || last.output !== null || last.recordedChildUsage)) totals.set(id, last);
+          }
+          return { sources, totals };
+        });
+        if (scanning.length) {
+          clearTimeout(r.continue);
+          r.continue = setTimeout(() => { if (ticket === r.ticket) begin(); }, 1000);
+        }
+      }).finally(release);
+    };
+
+    if (r.inFlight) {
+      invalidate();
+      r.queued = begin;
+    } else if (coalesceMs > 0) r.debounce = setTimeout(begin, coalesceMs);
+    else begin();
+
+    return () => {
+      invalidate();
+      clearTimers();
+      r.queued = null;
+    };
+  }, [request?.key, coalesceMs, read]);
+
+  return visible;
 }

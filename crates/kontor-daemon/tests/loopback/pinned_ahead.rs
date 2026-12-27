@@ -1,7 +1,7 @@
 //! The pinned-ahead epic: an authorized per-epic upgrade refuses placement
 //! until the project selection is moved through its own preview/apply pair.
 //!
-//! `docs/evidence/KON-OP-08/REVIEW-NOTES.md` F1 recorded the shape: an
+//! `_docs/evidence/KON-OP-08/REVIEW-NOTES.md` F1 recorded the shape: an
 //! authorized zero-effect topology upgrade repins only the epic, and both
 //! `pin_epic_topology` and `ensure_task_node` refuse when that pin differs from
 //! the project's selected default. The Jira gap is not the refusal — that is

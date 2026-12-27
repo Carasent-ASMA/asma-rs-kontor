@@ -1,22 +1,40 @@
 # Kontor repository instructions
 
-Kontor is the workflow for durable, policy-governed work across AI-agent
-runtimes. `kontord` is its optional local-first control plane: daemon, store,
-API, MCP server, CLI and console. This repository is also the source of the
-Kontor workflow pack: the method, vocabulary and checks a project can adopt.
+Kontor is an organizational framework for trusted autonomous delivery.
+Its workflow spans AI-agent runtimes. The optional local-first control
+plane, `kontord`, includes the daemon, store, API, MCP server, CLI and
+console. This repository publishes the method, vocabulary and checks
+that projects can adopt through the Kontor workflow pack.
 
-## Read first
+## Find the relevant guidance
 
+Use the [documentation index](_docs/index.md) to select the relevant
+section and check its status. Open historical records only for the
+specific event under investigation. Keep authored guides, decisions,
+plans and evidence under `_docs/`. The pack renders its own subset.
+
+## Entry points by task
+
+- When designing, implementing or reviewing Kontor UI, read the
+  [Kontor product UX skill](workflow/skills/kontor-product-ux/SKILL.md).
+  It covers the console, desktop app, prototypes and native Paseo pages.
+  Usually show visible plugin changes in `apps/kontor-prototype` before production.
+  Skip it for backend work, agent messages and general documentation.
+- For changes to a reusable workflow, use the
+  [skill index](workflow/skills/README.md) to find the owning source.
+  Keep project-specific instructions in the consuming project.
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — setup, branch and pull-request rules,
   and the local gates.
 - [`ARCHITECTURE.md`](ARCHITECTURE.md) — authority boundaries, consistency
   model, completion machinery and extension rules.
-- [`docs/WORKFLOW.md`](docs/WORKFLOW.md) — the delivery method on both
+- [`_docs/WORKFLOW.md`](_docs/WORKFLOW.md) — the delivery method on both
   orchestration surfaces, from kickoff to closeout.
-- [`docs/GLOSSARY.md`](docs/GLOSSARY.md) — the one dictionary for codes, roles,
+- [`_docs/GLOSSARY.md`](_docs/GLOSSARY.md) — the one dictionary for codes, roles,
   records, evidence and status.
-- [`docs/PRINCIPLES.md`](docs/PRINCIPLES.md) — the governing principles P1–P14.
-- [`docs/decisions/README.md`](docs/decisions/README.md) — where Kontor
+- [`_docs/PRINCIPLES.md`](_docs/PRINCIPLES.md) — the constitution and current
+  commitments P1–P14. Use [the rule layers](_docs/PRINCIPLES.md#where-a-rule-belongs)
+  to decide where a change belongs.
+- [`_docs/decisions/README.md`](_docs/decisions/README.md) — where Kontor
   decisions are recorded.
 - [`_docs/index.md`](_docs/index.md) — repository-local plans, references,
   reports and runbooks.
@@ -30,7 +48,7 @@ they already own. The kernel executes versioned workflow data; it does not
 branch on a project, role, topology or work type.
 
 The product principles are in [`ARCHITECTURE.md`](ARCHITECTURE.md) and
-[`docs/PRINCIPLES.md`](docs/PRINCIPLES.md). The public repository is readable
+[`_docs/PRINCIPLES.md`](_docs/PRINCIPLES.md). The public repository is readable
 without a private parent checkout.
 
 ## Non-negotiable boundaries
@@ -57,16 +75,17 @@ without a private parent checkout.
 
 ## The workflow in brief
 
-Kontor is one workflow with two orchestration surfaces:
+Kontor uses one workflow with two orchestration surfaces:
 
 - **Paseo-direct** is the default: agents coordinate through the plan, the
-  tracker, the project CLI and the runtime, without a daemon.
+  tracker, project commands and the runtime. Optional daemon services keep
+  their own authority checks and do not take ownership of the plan.
 - **Kontor-governed** runs the same workflow through `kontord`, which owns the
   task graph, admission, evidence and tracker projection deterministically.
 
 Both surfaces use the same roles, phases, gates, holds, evidence ladder and
 closeout rules. The full procedure, including the four hold fields and the gap
-ledger, is in [`docs/WORKFLOW.md`](docs/WORKFLOW.md).
+ledger, is in [`_docs/WORKFLOW.md`](_docs/WORKFLOW.md).
 
 A task is not done because a seat says so, a pull request is merged, or a graph
 is green. State the evidence rung you are claiming: implemented, merged,
@@ -115,7 +134,7 @@ Every fact has one home:
 - a **live fact** is read live, or written "as of" a time and a command;
 - **history** is a dated report.
 
-Kontor decisions go to [`docs/decisions/`](docs/decisions/README.md).
+Kontor decisions go to [`_docs/decisions/`](_docs/decisions/README.md).
 Repository-local design decisions remain in [`_docs/architecture/`](_docs/architecture/).
 A consuming project's product decisions stay in that project's own decision
 records; do not copy them here. Only public decisions belong in this repository.

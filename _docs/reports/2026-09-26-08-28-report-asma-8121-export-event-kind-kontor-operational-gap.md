@@ -7,7 +7,7 @@
 > **Scope:** ASMA-8049 / ASMA-8121 snapshot, export and identity continuity
 > **Summary:** The initial installed export incorrectly applied the observation vocabulary to command intents. The corrected exporter proves immutable receipt authority, preserves observation redaction, and now exports the unchanged snapshot successfully. All 23,711 source hashes survive isolated foreign import without executable destination authority.
 
-> **Public tree, 2026-10-17 (ASMA-8511):** the run receipts and deployment records this document linked were removed from the public tree. Their links are now plain text. Each removed file is listed with its SHA-256 in the [removed-evidence manifest](../../docs/evidence/removed-run-evidence-2026-10-17.tsv), and stays in git history at `0971674d`.
+> **Public tree, 2026-10-17 (ASMA-8511):** the run receipts and deployment records this document linked were removed from the public tree. Their links are now plain text. Each removed file is listed with its SHA-256 in the [removed-evidence manifest](../../_docs/evidence/removed-run-evidence-2026-10-17.tsv), and stays in git history at `0971674d`.
 
 ## When to Load
 

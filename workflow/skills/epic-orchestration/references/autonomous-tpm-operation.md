@@ -10,11 +10,9 @@ identity, permission, model eligibility or deployment authority.
 Every epic plan has an **Autonomous TPM operation** section. Bind the absolute
 receiving-checkout path to the selected TPM cadence profile
 (`{{ project.supervision }}` in the selected config folder) and its content
-hash; record approved overrides instead of copying policy into prompts. That key
-names only the autonomous-TPM profile. The Paseo watchdog/recovery policy is the
-separate `<state-root>/supervision.yml`, sampled by
-`config/examples/paseo-supervision.yml`; do not use one key for both files. Keep
-this workflow profile separate from the activated fleet bundle. It neither
+hash. Record approved overrides in the plan. The daemon's optional
+`<config-dir>/paseo-supervision.yml` controls the governed watchdog.
+Direct supervision uses the TPM profile independently. It neither
 changes selected models nor modifies existing pins.
 
 The section records:
@@ -33,6 +31,41 @@ The section records:
 Kickoff binds the contract. The delivery owner installs supported supervision
 before ending its first delivery turn. An absent installation is an unmet setup
 item, not permission to claim autonomous operation or to create another TPM.
+
+## Direct checkpoint commands
+
+Use the portable Kontor workflow from the trusted pack. Select an enrolled
+project by its own configuration folder. Supply the confirmed tracker epic,
+the approved Direct plan and the current owner identity. For example,
+
+```sh
+python3 -m kontor_fleet --config-dir "$CONFIG" checkpoint --epic "$EPIC" init \
+  --plan "$PLAN" --owner "$OWNER" --session "$SESSION" --authority "$REFERENCE"
+python3 -m kontor_fleet --config-dir "$CONFIG" checkpoint --epic "$EPIC" inspect \
+  --owner "$OWNER" --session "$SESSION"
+```
+
+Use `settle` with the expected revision, a stable event ID and the absolute
+data file path to record progress. The checkpoint belongs to the enrolled
+project and epic. The command locates its private directory and resolves
+`project.supervision` from a verified snapshot. A new epic follows the
+approved source. Existing work retains its plan and profile until the
+current owner explicitly uses `rebind` with authority, the expected
+revision, a new event ID and the plan. Keep prior snapshots available.
+The command publishes a new project selection only after the checkpoint
+accepts the request. A rejected update leaves the previous selection in
+place. If publication stops after writing the checkpoint, inspect the
+original journal before retrying. Its recorded profile remains authoritative.
+An I/O failure while publishing the selection after a successful checkpoint
+returns the saved receipt with `project_selection=unconfirmed` and
+`delivery_effects_allowed=false`. Do not repeat the committed change.
+The next new assignment refreshes the project selection from its source.
+
+This operation grants no runtime authority. It does not start a watcher,
+send a message or register a job. Only an independently authorized host
+may verify worker evidence and reconcile the journal with a live delivery.
+Older procedural journals remain with their original reader and owner.
+Never initialize a second checkpoint to take over an active epic.
 
 ## One coordination turn
 

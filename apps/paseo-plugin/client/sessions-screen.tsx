@@ -110,15 +110,15 @@ import { useSessionDirectory } from "./use-session-directory";
 import { DEFAULT_ORGANIZATION_SETTINGS, type OrganizationSettings } from "../shared/organization";
 import type { useOrganizationSettings } from "./use-organization-settings";
 import { allGroupKeys, buildOrganizationTree, declaredScope, defaultGroupExpanded, deriveDeskScopes, epicDetail, filterOrganizationTree, flattenOrganizationTree, inEpicScope, matchesScope, nativeDesk, NO_ROLE_KEY, organizationScope, organizationGroupRank, organizationWorkspaceCount, OTHER_WORKSTREAM, ROLE_ROOT_KEY, scopeKeepsGroup, sessionEpic, sessionRole, sessionState, STATE_LABELS, titleRoleCode, UNASSIGNED_EPIC, visibleSessions, workstreamRank, type OrganizationGroup, type OrganizationRow, type OrganizationWorkspace, type OrganizationProject, type RoleSource } from "./session-organization";
-import { rowKey, siblingKeys, reorderSavedSiblingOrder } from "./organization-order";
+import { rowKey, sessionSeparated, siblingKeys, reorderSavedSiblingOrder } from "./organization-order";
 import { OrganizationRowView, stateColor as sessionStateColor } from "./organization-row";
 import { SessionPulseContext, SessionStatusIcon } from "./session-state-marker";
 import { CompactRetirementNotice, compactRetirementNotice, sessionRowDetails } from "./session-compact-content";
-import { cancelDelayedOpen, DenseSessionRow, type DenseRowMode } from "./dense-session-row";
+import { DenseSessionRow, rowSeparator, type DenseRowMode } from "./dense-session-row";
 import { sessionWork, totalsDetail } from "./session-row-format";
 import { copySessionId, SessionActionsMenu, type SessionAction } from "./session-actions-menu";
 import { AnchoredMenu, MenuItem } from "./anchored-menu";
-import { Action, COARSE_POINTER, Disclosure, DisclosureChevron } from "./page-controls";
+import { Action, COARSE_POINTER, CONTROL_HEIGHT, Disclosure, DisclosureChevron } from "./page-controls";
 import { SessionsLegend } from "./sessions-legend";
 import { nativeFreshnessLabel } from "./native-freshness";
 import { readTime } from "./page-data";
@@ -135,17 +135,17 @@ import { RecentFooter, recentEmptyMessage } from "./recent-visits";
 import { MobileQuickChooser } from "./mobile-quick-chooser";
 import { useSessionLifecycle, type SessionRetirementRead } from "./use-session-lifecycle";
 import { SessionRetirementConflict, SessionRetirementDetails, retirementDispositionLabel } from "./session-lifecycle-view";
-import { ArchiveRowFeedback, archiveFeedbackShown, BulkArchiveDialog, BulkArchiveToolbar, useArchiveSelection } from "./bulk-archive";
+import { ArchiveRowFeedback, archiveFeedbackShown, BulkArchiveDialog, BulkArchiveToolbar, useArchiveSelection, useBulkArchiveReview } from "./bulk-archive";
 import type { LeadSource } from "./new-lead-source";
 import { useSessionOperations } from "./session-operations";
 import { SelectionBar, SelectionHeader } from "./session-selection";
-import { useUsageTotals, usageTotalsRevision } from "./use-navigator";
+import { useUsageTotals } from "./use-navigator";
 import { ARCHIVE_BATCH_LIMIT, freshAvailability, unresolvedArchive } from "../shared/session-lifecycle";
 import { archiveAckKey, archiveNoticeKey, configureArchiveNoticeStorage, notifyArchive, recoveryLine as archiveSummary, useArchiveRecovery, type RecoveryItem } from "./archive-feedback";
 import { ArchiveRecoverySheet } from "./archive-recovery";
 import { hideNotices, NoticeAction, NoticesButton, noticesHidden, NoticeTray, presentHidden, showNotices, type Notice } from "./notice-tray";
 import { useSessionAvailability } from "./use-session-availability";
-import { readableInk } from "./session-status-ink";
+import { outlineFrame, primaryInk, readableInk } from "./session-status-ink";
 import { PendingQuestionsButton, SessionQuestionsSheet, pendingPermissionTotal, useSessionQuestions } from "./session-questions";
 
 type ThemeColors = PluginTheme["colors"];
@@ -160,9 +160,9 @@ const ESTIMATED_ROW_HEIGHT = 96;
 /** While selecting on a compact screen the list keeps the larger of this share of the screen root and 3 full rows (R38 D2). */
 const SELECTING_LIST_MIN_SHARE = 0.4;
 const SELECTING_LIST_MIN_ROWS = 3;
-/** The room the selecting bar needs for its buttons row alone — single-line or stacked (96 pt) plus the
+/** The room the selecting bar needs for its buttons row alone — single-line or stacked (88 pt) plus the
  * bar's own chrome (R38 F3). The bar's text may scroll away on a short root; the buttons may not. */
-const SELECTING_BAR_BUTTONS_RESERVE = 112;
+const SELECTING_BAR_BUTTONS_RESERVE = 2 * CONTROL_HEIGHT + 24;
 const selectingListFloor = (rootHeight: number, listTop: number) => {
   const floor = Math.max(rootHeight * SELECTING_LIST_MIN_SHARE, SELECTING_LIST_MIN_ROWS * ESTIMATED_ROW_HEIGHT);
   // A short root cannot afford both the floor and the bar's buttons: the floor yields first (R38 F3) —
@@ -471,7 +471,6 @@ function workstreamKey(label: string): string {
 
 export const FILTERS_TOGGLE_TEST_ID = "sessions-advanced-toggle";
 export const CLEAR_FILTERS_TEST_ID = "sessions-clear-filters";
-export const FILTERS_TOUCH_TARGET = 44;
 
 export function filtersAccessibilityLabel(activeCount: number): string {
   return activeCount > 0 ? `Filters and view, ${activeCount} active` : "Filters and view";
@@ -486,10 +485,10 @@ export const COMPACT_COLLAPSE_DISTANCE = 24;
 export const COMPACT_SCROLL_SLACK = 2 * COMPACT_COLLAPSE_DISTANCE;
 /**
  * Filters & view scrolls inside its own frame: the toolbar ends at this share of the space it shares
- * with the list, so the rest still shows sessions, and the frame shows at least three 44pt controls.
+ * with the list, so the rest still shows sessions, and the frame shows at least three controls.
  */
 export const OPTIONS_SPACE_SHARE = 0.7;
-export const OPTIONS_MIN_HEIGHT = 3 * FILTERS_TOUCH_TARGET;
+export const OPTIONS_MIN_HEIGHT = 3 * CONTROL_HEIGHT;
 /** Wide screen padding above the toolbar and below the list. */
 const WIDE_SCREEN_PADDING = 16;
 /** What the toolbar's actions entry acts on: the sessions shown, never one row. */
@@ -801,11 +800,10 @@ export function SessionDetailsButton({ title, expanded, compact, colors, onPress
   readonly title: string; readonly expanded: boolean; readonly compact: boolean; readonly colors: ThemeColors; readonly onPress: () => void; readonly ref?: Ref<View>;
 }) {
   const help = useControlHelp("Show model, reported usage, timing and placement.", ref);
-  const size = compact || COARSE_POINTER ? 44 : 30;
   return (
     <Pressable {...help.bindings} testID="sessions-row-details" accessibilityRole="button" accessibilityLabel={`Details: ${title}`} accessibilityHint="Shows session facts and optional explanations"
       accessibilityState={{ expanded }} aria-expanded={expanded} onPress={() => { help.dismiss(); onPress(); }}
-      style={({ pressed, hovered, focused }: { pressed: boolean; hovered?: boolean; focused?: boolean }) => ({ width: size, height: size, borderRadius: 6, alignItems: "center", justifyContent: "center", backgroundColor: pressed || hovered || focused ? colors.surface2 : undefined })}>
+      style={({ pressed, hovered, focused }: { pressed: boolean; hovered?: boolean; focused?: boolean }) => ({ width: CONTROL_HEIGHT, height: CONTROL_HEIGHT, borderRadius: 6, alignItems: "center", justifyContent: "center", backgroundColor: pressed || hovered || focused ? colors.surface2 : undefined })}>
       <Icon name="Info" size={compact ? 16 : 14} color={colors.foregroundMuted} />
     </Pressable>
   );
@@ -818,9 +816,9 @@ export function SessionTimeLines({ entry, freshness, colors }: { readonly entry:
     <View testID="sessions-details-times">
       {sessionTimeLines(entry, clock, freshness).map(({ label, value }) => (
         <View key={label} style={{ paddingHorizontal: 6, paddingVertical: 4 }}>
-          <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>{label}</Text>
+          <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{label}</Text>
           <Text selectable style={{ color: colors.foreground, fontSize: 13, lineHeight: 18 }}>{value.split("\n")[0]}</Text>
-          {value.includes("\n") ? <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17, marginTop: 3 }}>{value.slice(value.indexOf("\n") + 1)}</Text> : null}
+          {value.includes("\n") ? <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16, marginTop: 3 }}>{value.slice(value.indexOf("\n") + 1)}</Text> : null}
         </View>
       ))}
     </View>
@@ -863,16 +861,13 @@ export function FiltersButton({
       onFocus={onFocus}
       onPress={onPress}
       style={{
-        minHeight: compact || COARSE_POINTER ? FILTERS_TOUCH_TARGET : 36,
-        minWidth: FILTERS_TOUCH_TARGET,
+        minHeight: CONTROL_HEIGHT,
+        minWidth: CONTROL_HEIGHT,
         flexDirection: "row",
         alignItems: "center",
         gap: 6,
-        paddingHorizontal: 10,
-        paddingVertical: 6,
+        ...outlineFrame(colors, false, 10, 6),
         borderRadius: 7,
-        borderWidth: 1,
-        borderColor: activeCount > 0 ? colors.accent : colors.border,
         backgroundColor: colors.surface1,
       }}
     >
@@ -880,7 +875,7 @@ export function FiltersButton({
         numberOfLines={1}
         style={{
           color: colors.foreground,
-          fontSize: compact ? 13 : 12,
+          fontSize: compact ? 13 : 12, lineHeight: compact ? undefined : 16,
           fontWeight: "600",
         }}
       >
@@ -903,7 +898,7 @@ export function FiltersButton({
           <Text
             style={{
               color: colors.accentForeground,
-              fontSize: 11,
+              fontSize: 12, lineHeight: 16,
               fontWeight: "700",
             }}
           >
@@ -944,8 +939,8 @@ export function ClearFiltersButton({
       onFocus={onFocus}
       onPress={onPress}
       style={{
-        minHeight: compact || COARSE_POINTER ? FILTERS_TOUCH_TARGET : 32,
-        minWidth: FILTERS_TOUCH_TARGET,
+        minHeight: CONTROL_HEIGHT,
+        minWidth: CONTROL_HEIGHT,
         paddingHorizontal: 10,
         paddingVertical: 6,
         borderRadius: 7,
@@ -956,7 +951,7 @@ export function ClearFiltersButton({
       <Text
         style={{
           color: readableInk(colors.accent, colors, 4.5),
-          fontSize: compact ? 13 : 12,
+          fontSize: compact ? 13 : 12, lineHeight: compact ? undefined : 16,
           fontWeight: "600",
         }}
       >
@@ -1000,17 +995,14 @@ export function SlimActionButton({
       hitSlop={4}
       onPress={onPress}
       style={{
-        minHeight: FILTERS_TOUCH_TARGET,
-        minWidth: FILTERS_TOUCH_TARGET,
+        minHeight: CONTROL_HEIGHT,
+        minWidth: CONTROL_HEIGHT,
         flexDirection: "row",
         alignItems: "center",
         justifyContent: "center",
         gap: 5,
-        paddingHorizontal: 10,
-        paddingVertical: 8,
+        ...outlineFrame(colors, false, 10, 8),
         borderRadius: 8,
-        borderWidth: 1,
-        borderColor: colors.border,
         backgroundColor: colors.surface1,
       }}
     >
@@ -1034,7 +1026,7 @@ export function SlimActionButton({
             backgroundColor: colors.accent,
           }}
         >
-          <Text style={{ color: colors.accentForeground, fontSize: 10, fontWeight: "700" }}>
+          <Text style={{ color: colors.accentForeground, fontSize: 12, lineHeight: 16, fontWeight: "700" }}>
             {count}
           </Text>
         </View>
@@ -1080,7 +1072,7 @@ export function SlimToolbar({
     <View
       testID="sessions-slim-toolbar"
       style={{
-        minHeight: FILTERS_TOUCH_TARGET,
+        minHeight: CONTROL_HEIGHT,
         flexDirection: "row",
         alignItems: "center",
         gap: 8,
@@ -1175,17 +1167,17 @@ export function ActiveFilterSummary({
         backgroundColor: colors.surface2,
       }}
     >
-      <Text numberOfLines={1} style={{ flexShrink: 1, color: colors.foreground, fontSize: 12, fontWeight: "600" }}>
+      <Text numberOfLines={1} style={{ flexShrink: 1, color: colors.foreground, fontSize: 12, lineHeight: 16, fontWeight: "600" }}>
         {label}
       </Text>
       {clearable ? (
-        <Text accessibilityElementsHidden importantForAccessibility="no" style={{ color: colors.foregroundMuted, fontSize: 12 }}>
+        <Text accessibilityElementsHidden importantForAccessibility="no" style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>
           ✕
         </Text>
       ) : null}
     </View>
   );
-  const pressableStyle = { flexShrink: 1, minWidth: 0, minHeight: FILTERS_TOUCH_TARGET, justifyContent: "center" } as const;
+  const pressableStyle = { flexShrink: 1, minWidth: 0, minHeight: CONTROL_HEIGHT, justifyContent: "center" } as const;
   return (
     <View
       testID="sessions-filter-summary-row"
@@ -1255,6 +1247,7 @@ export function FilterChip({
   onPress: () => void;
   testID?: string;
 }) {
+  const ink = active ? primaryInk(colors) : undefined;
   return (
     <Pressable
       testID={testID}
@@ -1267,26 +1260,23 @@ export function FilterChip({
       onFocus={onFocus}
       onPress={onPress}
       style={{
-        minHeight: COARSE_POINTER ? FILTERS_TOUCH_TARGET : compact ? 36 : 30,
+        minHeight: CONTROL_HEIGHT,
         maxWidth: checkbox ? "100%" : undefined,
-        paddingVertical: checkbox ? 4 : undefined,
+        ...outlineFrame(colors, active, 8, checkbox ? 4 : 0),
         flexDirection: "row",
         alignItems: "center",
         gap: 6,
-        paddingHorizontal: 8,
         borderRadius: 6,
-        borderWidth: 1,
-        borderColor: active ? colors.accent : colors.border,
         backgroundColor: active ? colors.surface2 : colors.surface1,
         opacity: disabled ? 0.5 : 1,
       }}
     >
-      {status ? <SessionStatusIcon status={status} colors={colors} /> : null}
-      <Text style={{ flexShrink: checkbox ? 1 : undefined, color: colors.foreground, fontSize: compact ? 12 : 11, fontWeight: active ? "600" : "400" }}>
+      {status ? <SessionStatusIcon status={status} colors={colors} ink={ink} /> : null}
+      <Text style={{ flexShrink: checkbox ? 1 : undefined, color: ink ?? colors.foreground, fontSize: 12, lineHeight: 16, fontWeight: active ? "600" : "400" }}>
         {label}
       </Text>
-      {count === undefined ? null : typeof count !== "number" && count.denominator !== undefined ? <StateRatio count={count} colors={colors} /> : (
-        <Text style={{ color: colors.foregroundMuted, fontSize: compact ? 12 : 11, fontVariant: ["tabular-nums"] }}>
+      {count === undefined ? null : typeof count !== "number" && count.denominator !== undefined ? <StateRatio count={count} colors={colors} ink={ink} /> : (
+        <Text style={{ color: ink ?? colors.foregroundMuted, fontSize: 12, lineHeight: 16, fontVariant: ["tabular-nums"] }}>
           {typeof count === "number" ? count : count.text}
         </Text>
       )}
@@ -1298,7 +1288,7 @@ export function FilterChip({
 function OptionLine({ label, colors, children }: { label: string; colors: ThemeColors; children: ReactNode }) {
   return (
     <View style={{ gap: 5 }}>
-      <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>{label}</Text>
+      <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{label}</Text>
       <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4, alignItems: "center" }}>{children}</View>
     </View>
   );
@@ -1332,7 +1322,7 @@ export function OptionSelect({
 }) {
   return (
     <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-      <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>{label}</Text>
+      <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{label}</Text>
       <Pressable
         ref={anchor}
         testID={testID}
@@ -1346,23 +1336,21 @@ export function OptionSelect({
         onFocus={onFocus}
         onPress={onPress}
         style={{
-          minHeight: COARSE_POINTER ? FILTERS_TOUCH_TARGET : compact ? 36 : 30,
+          minHeight: CONTROL_HEIGHT,
           flexShrink: 1,
           minWidth: 0,
           flexDirection: "row",
           alignItems: "center",
           gap: 6,
-          paddingHorizontal: 8,
+          ...outlineFrame(colors, false, 8),
           borderRadius: 6,
-          borderWidth: 1,
-          borderColor: colors.border,
           backgroundColor: colors.surface1,
         }}
       >
-        <Text numberOfLines={1} style={{ flexShrink: 1, color: colors.foreground, fontSize: compact ? 12 : 11, fontWeight: "600" }}>
+        <Text numberOfLines={1} style={{ flexShrink: 1, color: colors.foreground, fontSize: 12, lineHeight: 16, fontWeight: "600" }}>
           {value}
         </Text>
-        <Text accessibilityElementsHidden importantForAccessibility="no" style={{ color: colors.foregroundMuted, fontSize: 12 }}>
+        <Text accessibilityElementsHidden importantForAccessibility="no" style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>
           ▾
         </Text>
       </Pressable>
@@ -1430,7 +1418,7 @@ function ToggleRow({
       </View>
       <View style={{ flex: 1 }}>
         <Text style={{ color: colors.foreground, fontSize: 13 }}>{label}</Text>
-        <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>{description}</Text>
+        <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{description}</Text>
       </View>
     </Pressable>
   );
@@ -1441,8 +1429,8 @@ function TextAction({ testID, label, accessibilityLabel, colors, compact, onPres
   testID: string; label: string; accessibilityLabel?: string; colors: ThemeColors; compact: boolean; onPress: () => void;
 }) {
   return <Pressable testID={testID} accessibilityRole="button" accessibilityLabel={accessibilityLabel ?? label} onPress={onPress}
-    style={{ minHeight: compact || COARSE_POINTER ? FILTERS_TOUCH_TARGET : 28, minWidth: FILTERS_TOUCH_TARGET, maxWidth: "100%", flexShrink: 1, justifyContent: "center", paddingHorizontal: 6 }}>
-    <Text style={{ color: readableInk(colors.accent, colors, 4.5), fontSize: compact ? 13 : 12, fontWeight: "600" }}>{label}</Text>
+    style={{ minHeight: CONTROL_HEIGHT, minWidth: CONTROL_HEIGHT, maxWidth: "100%", flexShrink: 1, justifyContent: "center", paddingHorizontal: 6 }}>
+    <Text style={{ color: readableInk(colors.accent, colors, 4.5), fontSize: compact ? 13 : 12, lineHeight: compact ? undefined : 16, fontWeight: "600" }}>{label}</Text>
   </Pressable>;
 }
 
@@ -1480,7 +1468,7 @@ function Banner({
         marginBottom: 10,
       }}
     >
-      <Text style={{ color: colors.foreground, fontSize: 12 }}>{message}</Text>
+      <Text style={{ color: colors.foreground, fontSize: 12, lineHeight: 16 }}>{message}</Text>
       {actionLabel && onAction ? (
         <Pressable
           accessibilityRole="button"
@@ -1489,9 +1477,9 @@ function Banner({
           onBlur={onBlur}
           onFocus={onFocus}
           onPress={onAction}
-          style={{ alignSelf: "flex-start", paddingVertical: 4 }}
+          style={{ alignSelf: "flex-start", minHeight: CONTROL_HEIGHT, justifyContent: "center" }}
         >
-          <Text style={{ color: readableInk(colors.accent, colors, 4.5), fontSize: 12, fontWeight: "600" }}>
+          <Text style={{ color: readableInk(colors.accent, colors, 4.5), fontSize: 12, lineHeight: 16, fontWeight: "600" }}>
             {actionLabel}
           </Text>
         </Pressable>
@@ -1501,6 +1489,7 @@ function Banner({
 }
 
 type SessionsScreenProps = PluginScreenProps & {
+  folder?: import("./use-session-folder").SessionFolder;
   directory?: ReturnType<typeof useSessionDirectory>;
   /** Opens New lead with a source and its saved revision pinned; absent where this screen has no New lead. */
   onNewLead?: (source: LeadSource) => void;
@@ -1524,7 +1513,7 @@ type SessionsScreenProps = PluginScreenProps & {
   planSources?: Readonly<Record<string, readonly string[]>>;
   onEpicTab?: (tab: "Plan" | "Board" | "Graph", epicKey: string, sourceId: string | null) => void;
 };
-export function SessionsScreen({ host, layout, navigation, theme, directory, organization, projectId = null, onIncludeArchived, workspaces, projects, workspaceNote, epicKey = null, viewScope = host.id, scopeLabel = null, onClearScope, planSources, onEpicTab, responsibility = null, retirement, onNewLead }: SessionsScreenProps) {
+export function SessionsScreen({ host, layout, navigation, theme, directory, organization, folder, projectId = null, onIncludeArchived, workspaces, projects, workspaceNote, epicKey = null, viewScope = host.id, scopeLabel = null, onClearScope, planSources, onEpicTab, responsibility = null, retirement, onNewLead }: SessionsScreenProps) {
   const colors = theme.colors;
   const compact = layout.compact;
   const [mobileFilterScope, setMobileFilterScope] = useState<string | null>(null);
@@ -1561,7 +1550,9 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
   const liveDirectory = useRef(false);
   liveDirectory.current = rawState.status === "ready" && rawState.live && rawState.inventoryComplete === true;
   const availability = useSessionAvailability(host.id, rawState.entries, hostOnline && rawState.status === "ready" && view.status === "attention");
-  const state = useMemo(() => ({ ...rawState, entries: availability.entries.filter((entry) => matchesMembership(entry, view.membership)) }), [rawState, availability.entries, view.membership]);
+  // Keep the complete host inventory for lifecycle, child and archive preflight.
+  const inFolder = useMemo(() => folder ? availability.entries.filter(folder.includes) : availability.entries, [folder, availability.entries]);
+  const state = useMemo(() => ({ ...rawState, entries: inFolder.filter((entry) => matchesMembership(entry, view.membership)) }), [rawState, inFolder, view.membership]);
   const lifecycleChanged = (rows: Parameters<Parameters<typeof useSessionLifecycle>[1]>[0]) => {
     // The settled rows' own dispositions hide or update them at once; only a directory without a complete live
     // stream needs the full walk, which would otherwise rebuild every row for one session's change.
@@ -1574,12 +1565,12 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
     () => pendingPermissionTotal(rawState.entries),
     [rawState.entries],
   );
-  const pendingQuestionsButton = <PendingQuestionsButton count={pendingQuestionCount} colors={colors} compact={compact}
+  const hasScope = !!folder || projectId !== null || epicKey !== null;
+  const pendingQuestionsButton = <PendingQuestionsButton scoped={hasScope} count={pendingQuestionCount} colors={colors} compact={compact}
     disabled={!hostOnline} onPress={() => { void questions.begin(); }} />;
   // Archives whose fence is still held stay checkable after their rows leave, a later review and a reload.
   const recovery = useArchiveRecovery(host.id, lifecycle, lifecycleChanged);
   const [archivingId, setArchivingId] = useState<string | null>(null);
-  const [bulkOpen, setBulkOpen] = useState(false);
   const [recoveryOpen, setRecoveryOpen] = useState(false);
   // The notice's Review archive in whichever tray shows it; closing the sheet returns focus there.
   const reviewArchiveRef = useRef<View | null>(null);
@@ -1590,7 +1581,7 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
   const noticesButton = useRef<View | null>(null);
   const noticesHide = useRef<View | null>(null);
   const slimNoticesHide = useRef<View | null>(null);
-  useEffect(() => { setBulkOpen(false); setRecoveryOpen(false); }, [host.id]);
+  useEffect(() => { setRecoveryOpen(false); }, [host.id]);
   const preferences = organization?.state.status === "ready" ? organization.state.values : DEFAULT_ORGANIZATION_SETTINGS;
   const shortcut = view.shortcut ?? null;
   const { layout: sessionLayout, grouping } = sessionPresentation(view, preferences);
@@ -1642,7 +1633,7 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
   }
   const toolbarOpacity = toolbarOpacityRef.current;
   const expandedToolbarHeightRef = useRef(0);
-  const slimHeightRef = useRef(FILTERS_TOUCH_TARGET);
+  const slimHeightRef = useRef(CONTROL_HEIGHT);
   const scrollOffsetRef = useRef(readSessionView(viewScope).scrollOffset);
   const lastScrollOffsetRef = useRef(scrollOffsetRef.current);
   const maxScrollOffsetRef = useRef(0);
@@ -1891,10 +1882,8 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
     return () => animation.stop();
   }, [toolbarCollapsed, toolbarOpacity]);
 
-  // Every filter, search, sort and layout intent passes here first, so a row's waiting state-icon open is dropped before
-  // the list changes under it, whether or not that row stays listed.
+  // Every filter, search, sort and layout intent passes here first.
   const pinFilterInteraction = useCallback(() => {
-    cancelDelayedOpen();
     filterPinnedUntilRef.current = Date.now() + 1_500;
   }, []);
 
@@ -2180,10 +2169,12 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
     () => projectedEntries.filter((entry) => (projectId === null || entry.projectKey === projectId) && (epicKey === null || inEpicScope(entry, mappings, epicKey))),
     [projectedEntries, projectId, epicKey, mappings],
   );
-  const scopedWorkspaces = useMemo(() => workspaces?.filter((workspace) => (projectId === null || workspace.projectKey === projectId)
-    && (epicKey === null || mappings[`workspace:${workspace.id}`]?.epic?.trim().toLocaleLowerCase() === epicKey.trim().toLocaleLowerCase())), [workspaces, projectId, epicKey, mappings]);
-  const scopedProjects = useMemo(() => projects?.filter((project) => (projectId === null || project.id === projectId)
-    && (epicKey === null || scoped.some((entry) => entry.projectKey === project.id))), [projects, projectId, epicKey, scoped]);
+  const scopedWorkspaces = useMemo(() => workspaces?.filter((workspace) => (!folder || folder.workspaces.has(workspace.id))
+    && (projectId === null || workspace.projectKey === projectId)
+    && (epicKey === null || mappings[`workspace:${workspace.id}`]?.epic?.trim().toLocaleLowerCase() === epicKey.trim().toLocaleLowerCase())), [workspaces, folder, projectId, epicKey, mappings]);
+  const scopedProjects = useMemo(() => projects?.filter((project) => (!folder || scopedWorkspaces?.some(w => w.projectKey === project.id) || scoped.some(e => e.projectKey === project.id))
+    && (projectId === null || project.id === projectId)
+    && (epicKey === null || scoped.some((entry) => entry.projectKey === project.id))), [projects, folder, scopedWorkspaces, projectId, epicKey, scoped]);
   const deskScopes = useMemo(() => deriveDeskScopes(scoped, scopedWorkspaces, scopedProjects), [scoped, scopedWorkspaces, scopedProjects]);
   const labelsUnavailable = state.labelsComplete !== true;
   // The shared association chooser offers only what this context's sessions and workspaces carry, in My work and All work alike.
@@ -2197,7 +2188,9 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
   const sort: SessionSort = view.sort ?? "current";
   const sortDirection: SortDirection = view.sortDirection ?? defaultSortDirection(sort);
   // An explicit sort orders sessions within each group and the flat results; it never moves a group.
-  const leafOrder = useMemo(() => explicitLeafOrder(scoped, sort, sortDirection), [scoped, sort, sortDirection]);
+  // Without one, Recent keeps its own order inside each group: most recently opened first.
+  const leafOrder = useMemo(() => explicitLeafOrder(scoped, sort, sortDirection)
+    ?? (view.status === "recent" ? new Map(recentIds.map((id, index) => [id, index])) : undefined), [scoped, sort, sortDirection, view.status, recentIds]);
   const tree = useMemo(() => relateSplitProjects(buildOrganizationTree({ entries: scoped, ...preferences, displayMappings: mappings, grouping, workspaces: scopedWorkspaces, projects: scopedProjects, leafOrder, byWorkstream: streams !== null, labelsComplete: state.labelsComplete === true }), projectRoots), [scoped, preferences, mappings, grouping, scopedWorkspaces, scopedProjects, projectRoots, leafOrder, streams, state.labelsComplete]);
   const flatTree = useMemo(() => buildOrganizationTree({ entries: scoped, ...preferences, displayMappings: mappings, grouping: "flat" }), [scoped, preferences, mappings]);
   const tokens = useMemo(() => view.query.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean), [view.query]);
@@ -2239,8 +2232,9 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
     (group) => streams === null && work === "all" && assignment === "any" && scopeKeepsGroup(group, shortcut, mappings), treeEligible), [tree, treeEligible, shortcut, streams, work, assignment, mappings]);
   const linked = useMemo(() => task ? new Set(taskSessions(scoped, task).map(({ entry }) => entry.id)) : null, [scoped, task]);
   // Matches before the state filter, so each state chip counts what choosing it would show.
-  const candidates = useMemo(() => scoped.filter((entry) => eligible(entry) && (linked === null || linked.has(entry.id)) && matchesResultSearch(entry, tokens, mappings)),
-    [scoped, eligible, linked, tokens, mappings]);
+  const candidates = useMemo(() => scoped.filter((entry) => eligible(entry) && (linked === null || linked.has(entry.id))
+    && (folder ? matchesQuery(entry, view.query) : matchesResultSearch(entry, tokens, mappings))),
+    [scoped, eligible, linked, folder, view.query, tokens, mappings]);
   const countFreshness = nativeFreshnessLabel({ hostStatus: hostSummary?.status ?? "offline", status: state.status, live: state.live, source: state.source, inventoryComplete: state.inventoryComplete });
   const assignmentBlocked = assignment !== "any" && assignmentState !== "ready";
   const blockedView = useMemo(() => providerBlockedView({ candidates, reads: NO_REFUSAL_READS, state, includeArchived, freshness: countFreshness,
@@ -2407,13 +2401,16 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
   useLayoutEffect(() => { renderedRef.current = { entries: state.entries, view }; });
   const shown = useMemo(() => resultMode ? results : visibleSessions(filtered), [resultMode, results, filtered]);
   const bulkScopeIds = useMemo(() => shown.filter((entry) => entry.archivedAt === null).map((entry) => entry.id), [shown]);
-  const bulkSelection = useArchiveSelection(host.id, bulkScopeIds);
+  const selectionScope = JSON.stringify([host.id, viewScope, folder?.project?.id, projectId, epicKey]);
+  const bulkSelection = useArchiveSelection(selectionScope, bulkScopeIds, hasScope ? scoped : undefined);
+  const bulkReview = useBulkArchiveReview(selectionScope, bulkSelection.selected, lifecycle);
+  const bulkOpen = bulkReview.open;
   const ops = useSessionOperations({ hostId: host.id, online: hostOnline, colors, compact, entries: availability.entries, opened,
     newLead: onNewLead ? (source, revision) => onNewLead({ entry: source, summary: revision }) : "New lead is not offered on this screen; start it from the session switcher.",
     onOpenTakeover: (outcome) => { const result = openTakeoverSuccessor({ outcome, serverId: host.id, navigation }); if (!result.ok) toast.error(result.message); return result; },
     onTakeoverStart: () => bulkSelection.clear() });
-  const rowTotals = useUsageTotals(ops.totals, shown.map((entry) => entry.id), usageTotalsRevision(host.id, shown));
-  const selectedSeats = bulkSelection.selected.flatMap((id) => availability.entries.filter((entry) => entry.id === id));
+  const rowTotals = useUsageTotals(ops.totals, host.id, shown, { coalesceMs: 300 });
+  const selectedSeats = bulkSelection.selected.flatMap((id) => inFolder.filter((entry) => entry.id === id));
   const allSelected = bulkScopeIds.length > 0 && bulkScopeIds.every((id) => bulkSelection.selected.includes(id));
   const workspaceCount = resultMode ? new Set(shown.map((entry) => entry.workspaceId ?? entry.workspaceName ?? entry.cwd)).size : organizationWorkspaceCount(filtered);
   const resultWorkspaces = new Set(shown.filter(inWorkspace).map((entry) => entry.workspaceId ?? entry.workspaceName)).size;
@@ -2511,7 +2508,6 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
   // Under Recent an explicit sort says it replaces the order sessions were opened.
   const sortPart = sort === "current" ? null : `${sortLabel(sort)}, ${sortDirectionLabel(sort, sortDirection).toLocaleLowerCase()}${view.status === "recent" ? ", not open order" : ""}`;
   const optionParts = [
-    sessionLayout === "flat" ? "Flat" : null,
     sessionLayout === "grouped" && grouping !== "hierarchy" ? GROUPINGS.find((choice) => choice.id === grouping)?.label : null,
     sortPart,
     streams !== null ? `${streams.length} workstream${streams.length === 1 ? "" : "s"}` : null,
@@ -2702,7 +2698,7 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
   // it, so no width gives the action a row of its own. Review archive opens every unresolved item; Retry only re-reads a failed list.
   const reviewName = reviewCount === 1 ? "Review archive" : `Review ${reviewCount} archives`;
   const recoveryLine = recovery.line ? <View key="archive" testID="sessions-archive-recovery" style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-    <Text role="status" accessibilityLiveRegion="polite" style={{ flexShrink: 1, minWidth: 0, color: colors.statusWarning, fontSize: 12 }}>{recovery.line}</Text>
+    <Text role="status" accessibilityLiveRegion="polite" style={{ flexShrink: 1, minWidth: 0, color: colors.statusWarning, fontSize: 12, lineHeight: 16 }}>{recovery.line}</Text>
     {reviewCount ? <NoticeAction ref={reviewArchiveRef} icon="ClipboardList" colors={colors} accessibilityLabel={reviewName} expanded={recoveryOpen}
       help={`${reviewName}. Shows its state, Refresh status and details; nothing is archived again.`} onPress={() => setRecoveryOpen(true)} />
       : <NoticeAction icon="RefreshCw" colors={colors} accessibilityLabel="Retry archive checks" help="Retry archive checks. Reads the archive list again; nothing is archived."
@@ -2759,9 +2755,9 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
         />
       ) } : null,
     organization && settingsUnavailable ? { keys: [`settings:${organization.state.status}`], summary: `Organization settings ${organization.state.status}`, tone: "warning",
-      node: <Text key="settings" style={{ color: colors.statusWarning, fontSize: 12 }}>Organization settings {organization.state.status}; saved preferences are unavailable. Native sessions remain visible and branches still open and close here.</Text> } : null,
+      node: <Text key="settings" style={{ color: colors.statusWarning, fontSize: 12, lineHeight: 16 }}>Organization settings {organization.state.status}; saved preferences are unavailable. Native sessions remain visible and branches still open and close here.</Text> } : null,
     settingsAlert ? { keys: [`save:${settingsAlert}`], summary: "Organization not saved", tone: "warning",
-      node: <Text key="save" accessibilityRole="alert" style={{ color: colors.statusWarning, fontSize: 12 }}>{settingsAlert}</Text> } : null,
+      node: <Text key="save" accessibilityRole="alert" style={{ color: colors.statusWarning, fontSize: 12, lineHeight: 16 }}>{settingsAlert}</Text> } : null,
   ] satisfies (Notice | null)[]).filter((notice) => notice !== null);
   // One key per exact review, session and state, so a confirmed one leaves the tray hidden and a new or changed one opens it; a read error is a new notice too.
   const archiveNotice: Notice | null = recoveryLine ? { summary: archiveSummary(recovery.attention, null) ?? "Archive checks could not be read", tone: "warning", node: recoveryLine,
@@ -2833,7 +2829,7 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
       <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
         {!toolbar.showSlimRow ? noticesTrigger(fullNotices, noticesHide) : null}
         {view.status === "attention" ? <>
-          <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>{availability.checking ? "Checking exact session IDs…" : "Attention includes unread results. Native record checks do not verify provider history."}</Text>
+          <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{availability.checking ? "Checking exact session IDs…" : "Attention includes unread results. Native record checks do not verify provider history."}</Text>
           <Action small={!compact} colors={colors} label="Check availability" onPress={() => { availability.refresh(); refresh(); }} />
         </> : null}
       </View>
@@ -2869,7 +2865,7 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
           style={{
             flex: 1,
             minWidth: 0,
-            minHeight: compact || COARSE_POINTER ? 44 : 36,
+            minHeight: CONTROL_HEIGHT,
             borderRadius: 7,
             borderWidth: 1,
             borderColor: colors.border,
@@ -2886,9 +2882,9 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
             accessibilityLabel="Clear search"
             disabled={!compact && toolbarCollapsed}
             onPress={() => updateFilter({ query: "" })}
-            style={{ minHeight: compact || COARSE_POINTER ? 44 : 32, justifyContent: "center", paddingHorizontal: 6 }}
+            style={{ minHeight: CONTROL_HEIGHT, justifyContent: "center", paddingHorizontal: 6 }}
           >
-            <Text style={{ color: readableInk(colors.accent, colors, 4.5), fontSize: 12, fontWeight: "600" }}>
+            <Text style={{ color: readableInk(colors.accent, colors, 4.5), fontSize: 12, lineHeight: 16, fontWeight: "600" }}>
               Clear
             </Text>
           </Pressable>
@@ -2912,10 +2908,10 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
           accessibilityLabel={`Task ${task.label}: sessions with a label ${taskKeys}. Remove task filter`}
           {...focusProps}
           onPress={() => { pinFilterInteraction(); updateView({ task: null, scrollOffset: 0 }); }}
-          style={{ alignSelf: "flex-start", maxWidth: "100%", minHeight: compact || COARSE_POINTER ? FILTERS_TOUCH_TARGET : 30, flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 10, borderRadius: 15, borderWidth: 1, borderColor: colors.accent, backgroundColor: colors.surface2 }}
+          style={{ alignSelf: "flex-start", maxWidth: "100%", minHeight: CONTROL_HEIGHT, flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 10, borderRadius: 15, borderWidth: 1, borderColor: colors.accent, backgroundColor: colors.surface2 }}
         >
-          <Text numberOfLines={1} style={{ flexShrink: 1, color: colors.foreground, fontSize: 12, fontWeight: "600" }}>Task {task.label}</Text>
-          <Text accessibilityElementsHidden importantForAccessibility="no" style={{ color: colors.foregroundMuted, fontSize: 12 }}>✕</Text>
+          <Text numberOfLines={1} style={{ flexShrink: 1, color: colors.foreground, fontSize: 12, lineHeight: 16, fontWeight: "600" }}>Task {task.label}</Text>
+          <Text accessibilityElementsHidden importantForAccessibility="no" style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>✕</Text>
         </Pressable>
       ) : null}
 
@@ -2942,7 +2938,7 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
             onPress={handleClearFilters}
           />
       </View>
-      {optionParts.length > 0 && !view.advancedOpen ? <Text testID="sessions-options-summary" numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 11 }}>{optionParts.join(" · ")}</Text> : null}
+      {optionParts.length > 0 && !view.advancedOpen ? <Text testID="sessions-options-summary" numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{optionParts.join(" · ")}</Text> : null}
 
       {compact || view.advancedOpen ? (
         <OptionsContainer
@@ -2974,14 +2970,14 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
             <OptionSelect testID="sessions-person" label="Assigned to" value={assignment.startsWith("person:") ? subjectLabel ?? "Person not in this projection" : "Choose a person…"} expanded={optionMenu === "person"} anchor={personRef} compact={compact} colors={colors} {...focusProps} disabled={focusProps.disabled || roster.length === 0} onPress={() => setOptionMenu(optionMenu === "person" ? null : "person")} />
             {/* While the projection loads or is unavailable the remembered choice is not known to be unset, so it never reads "Not set". */}
             <OptionSelect testID="sessions-working-as" label="Working as" value={realm === null ? (responsibility === null ? "Loading…" : "Unavailable") : workingAsLabel ?? (workingAs ? "Not in this projection" : "Not set")} expanded={optionMenu === "workingAs"} anchor={workingAsRef} compact={compact} colors={colors} {...focusProps} disabled={focusProps.disabled || roster.length === 0} onPress={() => setOptionMenu(optionMenu === "workingAs" ? null : "workingAs")} />
-            <Text testID="sessions-responsibility-source" style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 16 }}>{responsibilitySource}</Text>
+            <Text testID="sessions-responsibility-source" style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{responsibilitySource}</Text>
           </View>
           {sessionLayout === "grouped" ? <OptionSelect testID="sessions-grouping" label="Group by" value={GROUPINGS.find(({ id }) => id === grouping)?.label ?? grouping} expanded={optionMenu === "grouping"} anchor={groupingRef} compact={compact} colors={colors} {...focusProps} onPress={() => setOptionMenu(optionMenu === "grouping" ? null : "grouping")} /> : null}
           <OptionSelect testID="sessions-sort" label="Sort by" value={sortLabel(sort)} expanded={optionMenu === "sort"} anchor={sortRef} compact={compact} colors={colors} {...focusProps} onPress={() => setOptionMenu(optionMenu === "sort" ? null : "sort")} />
           {sort !== "current" ? <OptionLine label="Direction" colors={colors}>
             {(sort === "title" ? ["asc", "desc"] as const : ["desc", "asc"] as const).map((direction) => <FilterChip key={direction} testID={`sessions-sort-${direction}`} label={sortDirectionLabel(sort, direction)} compact={compact} active={sortDirection === direction} colors={colors} {...focusProps} onPress={() => { pinFilterInteraction(); updateView({ sortDirection: direction, scrollOffset: 0 }); }} />)}
           </OptionLine> : null}
-          <Text testID="sessions-sort-help" style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 16 }}>{sort === "current" ? "Current order keeps state order, your saved arrangement and Role order." : "Sorted within each group and in results; groups keep their order. Missing times sort last. Choose Current order to arrange."}</Text>
+          <Text testID="sessions-sort-help" style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{sort === "current" ? "Current order keeps state order, your saved arrangement and Role order." : "Sorted within each group and in results; groups keep their order. Missing times sort last. Choose Current order to arrange."}</Text>
           <WorkstreamSelector options={workstreamOptions} selected={streams} open={view.associationsOpen ?? false} about={aboutCounts}
             scopeCounts={assignmentCounts ?? undefined} scopeLabel={assignment === "me" ? "assigned to me" : assignment === "unknown" ? "unknown assignment" : `assigned to ${subjectLabel ?? "this person"}`}
             colors={colors} compact={compact} disabled={focusProps.disabled} onOpen={(associationsOpen) => updateView({ associationsOpen, scopeOpen: null })} onChange={chooseStreams} />
@@ -2995,7 +2991,7 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
             colors={colors} compact={compact} disabled={focusProps.disabled} onOpen={(open) => updateView({ scopeOpen: open ? "epic" : null, associationsOpen: false })}
             onChange={(key) => { pinFilterInteraction(); updateView({ epic: epicScopeChoice(key), scrollOffset: 0 }); }} />
           <OptionLine label="Epic lifecycle" colors={colors}>
-            <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>Not captured in session data; no lifecycle is inferred from idle or closed sessions.</Text>
+            <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>Not captured in session data; no lifecycle is inferred from idle or closed sessions.</Text>
           </OptionLine>
           <OptionLine label="More states" colors={colors}>
             {MORE_STATUS_FILTERS.map((status) => <FilterChip key={status} testID={`sessions-filter-${status}`} label={statusFilterLabel(status)} count={statusCounts[status]} status={status} compact={compact} active={view.status === status} colors={colors} {...focusProps} onPress={() => updateFilter({ status })} />)}
@@ -3017,11 +3013,11 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
             <FilterChip testID="sessions-collapse-all" label="Collapse all" compact={compact} active={false} colors={colors} {...focusProps} disabled={(!compact && toolbarCollapsed) || resultMode} onPress={() => setAllGroups(false)} />
           </View>
           {arranging ? <View testID="sessions-arrange-help" style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
-            <Text style={{ flexBasis: "100%", color: colors.foregroundMuted, fontSize: 11 }}>{narrowed ? "Clear search and filters to arrange." : sort !== "current" ? "Choose Current order to arrange." : editsDisabled ? "Saved order is unavailable while organization settings are unavailable or saving." : "Select a handle, then Move up or Move down, or drag it among its siblings. Desks stay above epic work."}</Text>
+            <Text style={{ flexBasis: "100%", color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{narrowed ? "Clear search and filters to arrange." : sort !== "current" ? "Choose Current order to arrange." : editsDisabled ? "Saved order is unavailable while organization settings are unavailable or saving." : "Select a handle, then Move up or Move down, or drag it among its siblings. Desks stay above epic work."}</Text>
             <Action small={!compact} colors={colors} label="↑ Move up" accessibilityLabel="Move selected row up" disabled={!arrangeEnabled || orderSelection === null} onPress={() => moveSelection(-1)} />
             <Action small={!compact} colors={colors} label="↓ Move down" accessibilityLabel="Move selected row down" disabled={!arrangeEnabled || orderSelection === null} onPress={() => moveSelection(1)} />
           </View> : null}
-          <Text testID="sessions-options-count" style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 18 }}>{countSummary}{workspaceNote ? ` ${workspaceNote}.` : ""}</Text>
+          <Text testID="sessions-options-count" style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{countSummary}{workspaceNote ? ` ${workspaceNote}.` : ""}</Text>
           <SessionsLegend colors={colors} compact={compact} contextual={peek !== null} open={view.legendOpen ?? false} onToggle={(legendOpen) => updateView({ legendOpen })} />
         </OptionsContainer>
       ) : null}
@@ -3062,7 +3058,7 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
   // One archive from the row menu: no sheet and no focus move; the toast and the row's own line report it, and Review
   // archive on the recovery line opens what stays unresolved.
   const archiveOne = (entry: DirectoryEntry) => {
-    if (!canStart) return;
+    if (!canStart || (folder && !folder.includes(entry))) return;
     lifecycle.clear();
     setArchivingId(entry.id);
     void lifecycle.prepare("archive", "filtered", [entry.id]).then((result) => {
@@ -3074,7 +3070,7 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
   };
   // Flat results and tree sessions share the dense row. Its menu holds favorites, the exact ID, Details, Show in tree
   // (results only), Select sessions and Archive; while selecting, the row is its own checkbox.
-  const sessionListRow = (entry: DirectoryEntry, result: boolean) => {
+  const sessionListRow = (entry: DirectoryEntry, result: boolean, separated: boolean) => {
     const id = entry.id, active = entry.archivedAt === null, selected = bulkSelection.selected.includes(id), starred = favorites.includes(id);
     const role = !result && grouping === "role" && !labelsUnavailable ? roleRowContext(entry, mappings) : null;
     const projection = retirement?.projections.get(id) ?? null;
@@ -3102,9 +3098,8 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
       : { kind: "open", actions: <SessionActionsMenu ref={(node) => { detailsButtonRef(id, node); treeButtonRef(id, node); }} entry={entry} colors={colors} actions={actions} /> };
     const feedback = outcome ?? recovery.items.find((item) => item.ref.agentId === id)?.row ?? undefined;
     const refreshable = !!outcome && (unresolvedArchive(outcome) || !!outcome.reconcileReviewId);
-    // The 2 points between sessions sit above each row, and the lines under it render only when they say something:
-    // an empty strip under a row would hold that session as the first in view while the reader sees the next one.
-    return <View testID={result ? `sessions-result-${id}` : undefined} style={{ paddingTop: 2, gap: 2 }}>
+    // The separator closes the whole item, after the lines under the row, which render only when they say something.
+    return <View testID={result ? `sessions-result-${id}` : undefined} style={{ gap: 2, ...(separated ? rowSeparator(colors) : {}) }}>
       <DenseSessionRow testID={`sessions-row-${id}`} entry={entry} colors={colors} clock={rowClock} opened={opened.get(id) ?? null} highlighted={highlighted} totals={rowTotals.get(id) ?? null}
         note={note} spokenDetail={[extras.spoken, retirementLabel, highlighted ? "Shown from search results" : null].filter(Boolean).join(". ")}
         mode={mode} onPress={() => openOrSelect(entry)} onSelectStart={active ? () => selectForArchive(entry) : undefined} />
@@ -3118,7 +3113,7 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
       </View> : null}
     </View>;
   };
-  const detailsEntry = detailsId === null || detailsWhereRef.current !== detailsWhere ? null : availability.entries.find((entry) => entry.id === detailsId) ?? null;
+  const detailsEntry = detailsId === null || detailsWhereRef.current !== detailsWhere ? null : inFolder.find((entry) => entry.id === detailsId) ?? null;
   const detailsWork = detailsEntry ? sessionWork(detailsEntry) : { task: null, pr: null };
   const detailsLabelsComplete = state.labelsComplete === true;
   const closeDetails = () => {
@@ -3183,7 +3178,7 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
     status={view.status} counts={statusCounts} activeCount={slimActiveCount}
     filtersTriggerRef={filtersTriggerRef} chooserRef={quickChooserRef} chooserOpen={quickChooserScope === viewScope} helpDismissRef={quickHelpDismissRef}
     onStatus={(status) => updateFilter({ status })} onFilters={handleRevealFilters}
-    onChooser={() => { cancelDelayedOpen(); searchInputRef.current?.blur(); setQuickChooserScope(viewScope); }} />
+    onChooser={() => { searchInputRef.current?.blur(); setQuickChooserScope(viewScope); }} />
     </View>
     {pendingQuestionsButton}
     {view.status === "attention" ? <View style={{ width: 80, alignItems: "flex-end" }}>
@@ -3303,7 +3298,7 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
         {compactNotices}
         {filtersNoticesTrigger ? <View style={{ alignItems: "flex-start" }}>{filtersNoticesTrigger}</View> : null}
         {activeScopeSummary}
-        <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>Changes apply immediately. Back keeps your choices.</Text>
+        <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>Changes apply immediately. Back keeps your choices.</Text>
         {fullToolbar}
         <Action colors={colors} label="Show results" accessibilityLabel="Show sessions with the current filters" onPress={closeMobileFilters} />
       </MobileFiltersPage>
@@ -3379,7 +3374,7 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
     <View testID="sessions-peek" style={{ flexDirection: "row", flexWrap: compact ? "nowrap" : "wrap", alignItems: "center", gap: 8, paddingHorizontal: 4 }}>
       {/* Compact keeps the bar to one row beside Back; the highlighted row already names the session. */}
       <Text accessibilityLiveRegion="polite" numberOfLines={shortPeek ? 1 : compact ? 2 : undefined} accessibilityLabel={peekDescription}
-        style={{ flex: 1, minWidth: compact ? 0 : 180, color: colors.foregroundMuted, fontSize: compact ? 11 : 12, lineHeight: compact ? 15 : 17 }}>
+        style={{ flex: 1, minWidth: compact ? 0 : 180, color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>
         {peekText}
       </Text>
       <Action ref={peekBackRef} small={!compact} colors={colors} label={`Back to ${results.length} result${results.length === 1 ? "" : "s"}`} onPress={handleBackToResults} />
@@ -3389,7 +3384,9 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
   const plural = (count: number) => `${count} session${count === 1 ? "" : "s"}`;
   const reasonText = workTally ? [...workTally.reasons].map(([reason, count]) => `${count} ${MATCH_REASONS[reason].toLocaleLowerCase()}`).join(", ") : "";
   // Always reachable outside Filters: the scope, any assignment filter and why it shows what it shows, and the ways back.
-  const scopeMessage = work === "mine" ? "My work: every session on this host" : "All work: every session on this host, with empty workspaces and plan-only choices";
+  const scopeMessage = folder
+    ? work === "mine" ? "My work: sessions in this saved project" : "All work: sessions and linked workspaces in this saved project"
+    : work === "mine" ? "My work: every session on this host" : "All work: every session on this host, with empty workspaces and plan-only choices";
   const assignmentMessage = assignmentState === "any" ? null
     : assignmentState === "unavailable" ? `${assignmentPart} cannot be evaluated on this host: ${responsibility === null ? "the responsibility projection is not read yet." : responsibility.diagnostics.join(" ") || "the responsibility projection is unavailable."}`
     : assignmentState === "expired" ? `${assignmentPart} is not evaluated: the responsibility projection expired ${readTime(projection!.expiresAt, clock.now)}.`
@@ -3409,7 +3406,7 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
       {compact ? <Pressable testID="sessions-mobile-clear-filters" accessibilityRole="button" accessibilityLabel="Clear filters"
         accessibilityState={{ disabled: activeCount === 0 }} aria-disabled={activeCount === 0} disabled={activeCount === 0}
         accessibilityHint="Clears all search and filter choices; keeps this context and view preferences" onPress={handleClearFilters}
-        style={{ minHeight: FILTERS_TOUCH_TARGET, paddingHorizontal: 6, justifyContent: "center", opacity: activeCount === 0 ? 0.45 : 1 }}>
+        style={{ minHeight: CONTROL_HEIGHT, paddingHorizontal: 6, justifyContent: "center", opacity: activeCount === 0 ? 0.45 : 1 }}>
         <Text style={{ color: readableInk(colors.accent, colors, 4.5), fontSize: 13, fontWeight: "600" }}>Clear filters</Text>
       </Pressable> : null}
     </View>
@@ -3426,7 +3423,7 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
   ].filter((part): part is string => !!part))];
   const appliedSummary = appliedParts.length ? <Text testID="sessions-applied-filters" accessibilityLiveRegion="polite"
     accessibilityLabel={`${appliedParts.join(". ")}. ${filterCount.label}`}
-    style={{ color: assignmentBlocked ? colors.statusWarning : colors.foregroundMuted, fontSize: 12, lineHeight: 17, paddingHorizontal: 4 }}>{appliedParts.join(" • ")}</Text> : null;
+    style={{ color: assignmentBlocked ? colors.statusWarning : colors.foregroundMuted, fontSize: 12, lineHeight: 16, paddingHorizontal: 4 }}>{appliedParts.join(" • ")}</Text> : null;
   const layoutBar = <View testID="sessions-layout-bar" style={{ flexDirection: compact ? "column" : "row", flexWrap: "wrap", alignItems: compact ? "stretch" : "center", gap: 4 }}>
     {appliedSummary ? <View style={{ flexGrow: compact ? 0 : 1 }}>{appliedSummary}</View> : null}
     <View testID="sessions-view-controls" style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", columnGap: 10, rowGap: 4 }}>
@@ -3435,8 +3432,7 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
       {(!includeArchived || lifecycle.batch) && !bulkSelection.selecting ? <SessionActionsMenu ref={bulkToggleRef} entry={TOOLBAR_SUBJECT} colors={colors} actions={[{ key: "select", label: "Select sessions", icon: "SquareCheck",
         unavailable: !canStart ? "Selection waits for the host and any running archive." : bulkOpen ? "The archive review is open." : includeArchived ? "Archived sessions are not selected for archive." : null,
         perform: bulkSelection.start }]} /> : null}
-      <SessionLayoutControl value={sessionLayout} colors={colors} onChange={chooseLayout}
-        disabled={view.status === "recent" ? "Recent lists sessions in the order you opened them, in one list. Layout applies to the other filters and stays saved." : undefined} />
+      <SessionLayoutControl value={sessionLayout} colors={colors} onChange={chooseLayout} />
       {compact ? noticesTrigger(allNotices, noticesHide) : null}
     </View>
   </View>;
@@ -3450,11 +3446,11 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
   });
   const retirementConflictIndex = retirementConflicts.length === 0 ? null : (
     <View testID="sessions-retirement-conflicts" style={{ gap: 4, paddingHorizontal: 4, paddingVertical: 2 }}>
-      <Text accessibilityRole="header" style={{ color: colors.statusWarning, fontSize: 12, fontWeight: "600" }}>Archived conflicts</Text>
+      <Text accessibilityRole="header" style={{ color: colors.statusWarning, fontSize: 12, lineHeight: 16, fontWeight: "600" }}>Archived conflicts</Text>
       {retirementConflicts.map((projection) => (
         <View key={projection.sessionId} testID={`sessions-retirement-conflict-${projection.sessionId}`} style={{ gap: 2 }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-            <Text selectable style={{ flex: 1, minWidth: 0, color: colors.foreground, fontSize: 12 }}>{`${projection.sessionId} · native ${projection.native.status}`}</Text>
+            <Text selectable style={{ flex: 1, minWidth: 0, color: colors.foreground, fontSize: 12, lineHeight: 16 }}>{`${projection.sessionId} · native ${projection.native.status}`}</Text>
             <SessionDetailsButton title={projection.sessionId} expanded={detailsId === projection.sessionId} compact={compact} colors={colors}
               ref={(node) => detailsButtonRef(projection.sessionId, node)} onPress={() => openDetails(projection.sessionId)} />
           </View>
@@ -3465,20 +3461,20 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
   );
   // Unchecked error sessions are counted, not listed as blocked; Error is the one way to see them.
   const providerNotice = view.status === "provider_blocked" && blockedView.notice ? <View testID="sessions-provider-notice" style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6, paddingHorizontal: 4 }}>
-    <Text style={{ flexShrink: 1, color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>{blockedView.notice}</Text>
+    <Text style={{ flexShrink: 1, color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{blockedView.notice}</Text>
     <TextAction testID="sessions-provider-show-error" label="Show Error" accessibilityLabel="Show all error sessions" colors={colors} compact={compact} onPress={() => updateFilter({ status: "error" })} />
   </View> : null;
-  const recentFooter = view.status === "recent" && !peek ? <RecentFooter recent={recent} known={availability.entries} candidates={candidates} shown={results.length}
+  const recentFooter = view.status === "recent" && !peek ? <RecentFooter recent={recent} known={inFolder} candidates={candidates} shown={results.length}
     colors={colors} tall={compact || COARSE_POINTER} onOpen={handleOpen} live={state.live} /> : null;
   // Only a workspace list failure stays below the list; the routine read note is in Filters.
   const workspaceFooter = state.entries.length === 0 || !workspaceNote?.startsWith(WORKSPACE_LIST_ERROR) ? null
-    : <Text testID="sessions-footer" style={{ color: colors.foregroundMuted, fontSize: 11, paddingVertical: 12, paddingHorizontal: 4 }}>{workspaceNote}.</Text>;
+    : <Text testID="sessions-footer" style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16, paddingVertical: 12, paddingHorizontal: 4 }}>{workspaceNote}.</Text>;
   const promotionCoverageNotice = retirement?.promotionRead.state === "unknown" ? (
     <View testID="sessions-promotion-coverage" style={{ paddingHorizontal: 4, paddingVertical: 2 }}>
-      <Text style={{ color: colors.statusWarning, fontSize: 12 }}>{`Promotion evidence unavailable: ${retirement.promotionRead.error ?? "the host did not report a readable promotion list"}.`}</Text>
+      <Text style={{ color: colors.statusWarning, fontSize: 12, lineHeight: 16 }}>{`Promotion evidence unavailable: ${retirement.promotionRead.error ?? "the host did not report a readable promotion list"}.`}</Text>
     </View>
   ) : null;
-  const attributionNotice = labelTreeFallback ? <Text testID="sessions-attribution-unavailable" style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 17, paddingHorizontal: 4 }}>Workstream, epic and role attribution unavailable: shared catalog rows carry no labels, so the tree uses only native project and workspace facts.</Text> : null;
+  const attributionNotice = labelTreeFallback ? <Text testID="sessions-attribution-unavailable" style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16, paddingHorizontal: 4 }}>Workstream, epic and role attribution unavailable: shared catalog rows carry no labels, so the tree uses only native project and workspace facts.</Text> : null;
   const listHeader = peek && !shortScreen ? null : <>{peek ? null : retirementConflictIndex}{peek ? null : promotionCoverageNotice}{attributionNotice}{shortScreen ? <>{layoutBar}{peek ? null : workLine}{peek ? null : providerNotice}</> : <>{workLine}{providerNotice}</>}</>;
   withHeaderRef.current = listHeader !== null;
 
@@ -3510,7 +3506,7 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
           unavailable: allSelected ? null : !canStart || bulkOpen ? "Selection waits for the host and any running archive." : !bulkScopeIds.length ? "No session matches."
             : !(rawState.status === "ready" && rawState.inventoryComplete === true) ? "The session list is not complete yet; select sessions one by one."
             : new Set([...bulkSelection.selected, ...bulkScopeIds]).size > ARCHIVE_BATCH_LIMIT ? `More than ${ARCHIVE_BATCH_LIMIT} sessions: narrow the view, or select one by one.` : null }} /> : null}
-      {lifecycle.batch ? <BulkArchiveToolbar selection={bulkSelection} lifecycle={lifecycle} colors={colors} maxHeight={shortScreen ? 2 * FILTERS_TOUCH_TARGET : undefined} announce={!bulkOpen} /> : null}
+      {lifecycle.batch ? <BulkArchiveToolbar selection={bulkSelection} lifecycle={lifecycle} colors={colors} maxHeight={shortScreen ? 2 * CONTROL_HEIGHT : undefined} announce={!bulkOpen} /> : null}
       <FlatList
         ref={listRef}
         testID="sessions-list"
@@ -3569,8 +3565,8 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
         scrollEventThrottle={16}
         contentContainerStyle={rows.length === 0 ? { flexGrow: 1, ...scrollSlack } : { paddingBottom: 16, ...scrollSlack }}
         ListHeaderComponent={listHeader === null ? null : <View onLayout={rowLayout.onHeaderLayout}>{listHeader}</View>}
-        renderItem={({ item }) => {
-          const row = item.kind === "result" || item.kind === "session" ? sessionListRow(item.entry, item.kind === "result") : null;
+        renderItem={({ item, index }) => {
+          const row = item.kind === "result" || item.kind === "session" ? sessionListRow(item.entry, item.kind === "result", sessionSeparated(rows[index + 1])) : null;
           const pulseRow = <SessionPulseContext.Provider value={{ live: state.live, visible: Platform.OS === "web" || pulseRows.has(listRowKey(item)) }}>{row}</SessionPulseContext.Provider>;
           if (item.kind === "result") return pulseRow;
           const key = listRowKey(item);
@@ -3610,7 +3606,7 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
                 accessibilityRole="button"
                 accessibilityLabel="Clear filters"
                 onPress={handleClearFilters}
-                style={{ minHeight: compact || COARSE_POINTER ? FILTERS_TOUCH_TARGET : 32, justifyContent: "center", paddingHorizontal: 8 }}
+                style={{ minHeight: CONTROL_HEIGHT, justifyContent: "center", paddingHorizontal: 8 }}
               >
                 <Text style={{ color: readableInk(colors.accent, colors, 4.5), fontSize: 13, fontWeight: "600" }}>
                   Clear filters
@@ -3621,7 +3617,7 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
                 accessibilityRole="button"
                 accessibilityLabel="Retry reading sessions"
                 onPress={refresh}
-                style={{ paddingVertical: 6 }}
+                style={{ minHeight: CONTROL_HEIGHT, justifyContent: "center" }}
               >
                 <Text style={{ color: readableInk(colors.accent, colors, 4.5), fontSize: 13, fontWeight: "600" }}>
                   Retry
@@ -3638,16 +3634,16 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
         takeover={{ unavailable: ops.takeover(selectedSeats).unavailable, onPress: ops.takeover(selectedSeats).start }}
         auto={{ unavailable: ops.takeover(selectedSeats).auto, onPress: ops.takeover(selectedSeats).choose }}
         archive={{ unavailable: !canStart ? "Archive waits for the host and any running archive." : bulkOpen ? "The archive review is open." : includeArchived ? "Leave Archived to archive sessions." : null,
-          onPress: () => { if (!canStart || bulkOpen || !bulkSelection.selected.length) return; lifecycle.clear(); setBulkOpen(true); void lifecycle.prepare("archive", "filtered", [...bulkSelection.selected], true); } }} /> : null}
+          onPress: () => { if (canStart) bulkReview.begin(); } }} /> : null}
       {ops.layer}
       {optionMenuLayer}
       {detailsLayer}
       {quickChooserLayer}
-      {bulkOpen ? <BulkArchiveDialog lifecycle={lifecycle} root={rootRef} anchor={bulkReviewRef} rootSize={rootSize} colors={colors} compact={compact}
+      {bulkOpen ? <BulkArchiveDialog lifecycle={bulkReview.lifecycle} root={rootRef} anchor={bulkReviewRef} rootSize={rootSize} colors={colors} compact={compact}
         onClose={(archived) => {
           // Archived sessions leave the frozen selection; a blocked one stays for the batch's follow-ups.
           bulkSelection.remove(archived);
-          bulkReturnFocusRef.current = true; setBulkOpen(false);
+          bulkReturnFocusRef.current = true; bulkReview.close();
         }}
         onFinished={(summary) => toast.show(summary)} /> : null}
       {questions.open ? <SessionQuestionsSheet questions={questions} colors={colors} /> : null}

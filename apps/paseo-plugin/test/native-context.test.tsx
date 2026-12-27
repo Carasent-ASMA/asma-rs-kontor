@@ -27,6 +27,26 @@ describe("explicit epic context selection", () => {
     expect(resolveContextPlan(route, [source], {}, []).sourceId).toBeNull();
     expect(resolveContextPlan({ ...route, epicKey: null }, [source], {}).sourceId).toBeNull();
   });
+  it("scopes a saved folder to Sessions and restores its view on Back without changing a native project", () => {
+    const host = "saved-folder", folderId = "folder:" + "a".repeat(64);
+    const folder = navigate(host, { ...INITIAL_ROUTE, tab: "Sessions", folderId });
+    const key = sessionScopeKey(host, folder);
+    patchSessionView(key, { query: "roses", status: "idle", scrollOffset: 47 });
+    writeRouteView(host, folder, { query: "private search", offset: 27 });
+    const overview = navigate(host, { tab: "Overview", ...tabScope(host, "Overview") });
+    expect(overview).toEqual(INITIAL_ROUTE);
+    expect(readRouteView(host, overview)).toEqual({ query: "", offset: 0 });
+    const restored = goBack(host);
+    expect(restored).toEqual(folder);
+    expect(readRouteView(host, restored)).toEqual({ query: "private search", offset: 27 });
+    expect(readSessionView(sessionScopeKey(host, restored))).toMatchObject({ query: "roses", status: "idle", scrollOffset: 47 });
+    const native = navigate(host, { projectId: "native-garden" });
+    expect(native.folderId).toBeUndefined();
+    expect(native.projectId).toBe("native-garden");
+    expect(readSessionView(sessionScopeKey(host, native)).query).toBe("");
+    expect(goBack(host)).toEqual(folder);
+    expect(navigate(host, { epicKey: "ASMA-1234" }).folderId).toBeUndefined();
+  });
   it("retains selection through every destination and restores query, offset and session filters through clear/Back without crossing hosts", () => {
     const host = "all-destination-header", other = "other-destination-header";
     const chosen = { projectId: "project", epicKey: "ASMA-8539", sourceId: source.id, sourceRevision: "revision-a", originAgentId: "agent" };

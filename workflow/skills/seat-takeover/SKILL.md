@@ -9,9 +9,9 @@ description: Resume unfinished work or resume after legitimate wait on the same 
 occupant, or a healthy occupant when the user explicitly requests it, with
 **one** successor on the same logical seat, scope and phase.
 
-Vocabulary: [Kontor glossary](../../../docs/GLOSSARY.md#roles-seats-and-personas).
+Vocabulary: [Kontor glossary](../../../_docs/GLOSSARY.md#roles-seats-and-personas).
 Compaction: [autonomous TPM operation](../epic-orchestration/references/autonomous-tpm-operation.md#context-policy).
-Contract: [the workflow guide](../../../docs/WORKFLOW.md#3-kickoff-to-closeout).
+Contract: [the workflow guide](../../../_docs/WORKFLOW.md#3-kickoff-to-closeout).
 
 ## Orchestration surface
 

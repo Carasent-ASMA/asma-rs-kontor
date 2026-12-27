@@ -51,6 +51,7 @@ vi.mock("@getpaseo/plugin/client", () => ({
 vi.mock("@getpaseo/plugin/client/react-native", () => ({ FlatList: "FlatList", Icon: "Icon", ScrollView: "ScrollView", TextInput: "TextInput", useToast: () => fake.toast }));
 vi.mock("../client/use-session-directory", () => ({ useSessionDirectory: () => ({ state: fake.state, refresh: fake.refresh }) }));
 
+import { PendingQuestionsButton } from "../client/session-questions";
 import { SessionsScreen } from "../client/sessions-screen";
 import { ArchiveRowFeedback, BulkArchiveDialog, BulkArchiveToolbar } from "../client/bulk-archive";
 import { DenseSessionRow } from "../client/dense-session-row";
@@ -61,6 +62,7 @@ import { SelectionBar, SelectionHeader, type SelectionControl } from "../client/
 import type { SessionAction } from "../client/session-actions-menu";
 import { DEFAULT_RECOVERY_TARGET, type LifecycleRow } from "../shared/session-lifecycle";
 import { clearSessionViews, patchSessionView } from "../client/session-view-store";
+import { createSessionFolder } from "../client/use-session-folder";
 import { sessionEntry } from "./session-fixtures";
 
 type Element = { type?: unknown; props: Record<string, unknown> };
@@ -116,8 +118,9 @@ const review = (ids: string[]) => ({ id: "00000000-0000-4000-8000-000000000001",
 
 describe.each(["full", "slim", "compact"] as const)("bulk archive on the %s Sessions screen", (layout) => {
   let executing: Array<(row: LifecycleRow) => void>;
-  const mount = () => {
-    harness.render(() => SessionsScreen({ host: { id: fake.host, label: "Fixture host" }, layout: { compact: layout === "compact", platform: layout === "compact" ? "ios" : "web" },
+  let folder: Parameters<typeof SessionsScreen>[0]["folder"];
+  const mount = (scope: { projectId?: string; epicKey?: string } = {}) => {
+    harness.render(() => SessionsScreen({ folder, ...scope, host: { id: fake.host, label: "Fixture host" }, layout: { compact: layout === "compact", platform: layout === "compact" ? "ios" : "web" },
       theme: { colors } as PluginTheme, navigation: { openAgent: vi.fn(), openBrowser: vi.fn(), openWorkspace: vi.fn() }, params: {} } as Parameters<typeof SessionsScreen>[0]));
     (list().props.ref as { current: unknown }).current = { scrollToOffset() {}, scrollToIndex() {} };
     if (layout === "slim") {
@@ -129,7 +132,7 @@ describe.each(["full", "slim", "compact"] as const)("bulk archive on the %s Sess
     }
   };
   beforeEach(() => {
-    clearSessionViews({ status: "current" }); patchSessionView("host-a", { layout: "flat" }); fake.host = "host-a"; fake.calls = []; executing = [];
+    folder = undefined; clearSessionViews({ status: "current" }); patchSessionView("host-a", { layout: "flat" }); fake.host = "host-a"; fake.calls = []; executing = [];
     fake.refresh = vi.fn(() => new Promise(() => {})); fake.toast.show.mockReset(); fake.toast.error.mockReset();
     fake.state = { entries: ["a", "b", "other"].map((id) => sessionEntry(id, { status: "idle" })), status: "ready", live: true, error: null, staleReason: null, pages: 1, lastUpdatedAt: 0, inventoryComplete: true, includeArchived: false };
     fake.rpc = { "sessions.lifecycle-review": async () => null, "sessions.lifecycle-dispositions": async () => ({}),
@@ -138,6 +141,97 @@ describe.each(["full", "slim", "compact"] as const)("bulk archive on the %s Sess
     };
   });
   afterEach(() => harness.unmount());
+  it.each([{ projectId: "prj_1" }, { epicKey: "ASMA-1" }])("identifies permission counts as host-wide in %o", (scope) => {
+    fake.state = { ...fake.state as object, entries: [sessionEntry("a", { labels: { epic: "ASMA-1" } }),
+      sessionEntry("other", { projectKey: "outside", pendingPermissionCount: 3 })] };
+    mount(scope);
+    const buttons = all().flatMap(node => [node, ...walk(node.props.action)]).filter(node => node.type === PendingQuestionsButton);
+    expect(buttons.length).toBeGreaterThan(0);
+    for (const button of buttons) expect(button.props).toMatchObject({ count: 3, scoped: true });
+  });
+  it.each([false, true])("revokes a folder archive review when a selected session leaves (preview pending %s)", async pending => {
+    const project = { id: "folder:" + "a".repeat(64), name: "Garden", path: "/garden", icon: "House", color: "#75bb8b" } as const;
+    folder = { project, workspaces: new Set(), includes: entry => entry.id !== "other" };
+    let finish!: () => void;
+    if (pending) fake.rpc["sessions.lifecycle-preview"] = async input => {
+      if ((input.agentIds as string[]).includes("a")) await new Promise<void>(resolve => { finish = resolve; });
+      return review(input.agentIds as string[]);
+    };
+    mount(); await settle(); start(); pick("a", "b"); openReview(); await settle();
+    search("Session b");
+    expect(sheet()).toBeDefined();
+    const oldConfirm = pending ? null : byId(dialog(), "bulk-archive-confirm").props.onPress as () => void;
+    folder = { ...folder, includes: entry => entry.id === "b" };
+    harness.flush();
+    expect(sheet()).toBeUndefined();
+    folder = { ...folder, includes: () => true };
+    if (pending) finish();
+    await settle(); search("");
+    expect(sheet()).toBeUndefined(); expect(checked()).toEqual(["b"]);
+    openReview(); await settle();
+    expect(fake.calls.filter(([name]) => name === "sessions.lifecycle-preview").at(-1)?.[1].agentIds).toEqual(["b"]);
+    oldConfirm?.(); await settle();
+    expect(executing).toHaveLength(0);
+    confirm(); await settle();
+    expect(fake.calls.filter(([name]) => name === "sessions.lifecycle-execute-item").map(([, input]) => input.agentId)).toEqual(["b"]);
+  });
+  it("keeps in-flight and uncertain archive results when a confirmed session leaves the folder", async () => {
+    const project = { id: "folder:" + "a".repeat(64), name: "Garden", path: "/garden", icon: "House", color: "#75bb8b" } as const;
+    folder = { project, workspaces: new Set(), includes: () => true };
+    mount(); await settle(); hold("a"); openReview(); await settle(); confirm(); await settle();
+    folder = { ...folder, includes: entry => entry.id !== "a" };
+    harness.flush(); expect(sheet()).toBeDefined();
+    executing.shift()!(row("a", { outcome: "uncertain", runtime: "unconfirmed" })); await settle();
+    expect(summary()).toBe("Archived 0 · 1 not confirmed");
+    expect(dialog().some(button => button.props.label === "Refresh status")).toBe(true);
+    expect(executing).toHaveLength(0);
+  });
+  it("filters the Sessions list with the shared project desk-room rule", async () => {
+    const alpha = { id: "folder:" + "a".repeat(64), name: "Alpha", path: "/work/alpha", icon: "House", color: "#75bb8b" } as const;
+    const beta = { ...alpha, id: "folder:" + "b".repeat(64), name: "Beta", path: "/work/beta" };
+    const entries = [
+      sessionEntry("owned-a", { cwd: "/work/alpha/desk", projectKey: "prj_a", projectName: "DESK • PR REVIEW", workspaceId: "w-a" }),
+      sessionEntry("room-pr", { cwd: "/desk/pr/fix", projectKey: "prj_pr", projectName: "DESK • PR REVIEW", workspaceId: "w-pr" }),
+      sessionEntry("loose-ticket", { cwd: "/desk/tickets/one", projectKey: "prj_tickets", projectName: "DESK • TICKETS", workspaceId: "w-ticket" }),
+      sessionEntry("owned-b", { cwd: "/work/beta/thing", projectKey: "prj_b", projectName: "Project", workspaceId: "w-b" }),
+    ];
+    fake.state = { ...fake.state as object, entries };
+    folder = createSessionFolder(alpha, [alpha, beta], entries, new Set(), true);
+    mount(); await settle();
+    expect(listed().sort()).toEqual(["loose-ticket", "owned-a", "room-pr"]);
+    folder = createSessionFolder(beta, [alpha, beta], entries, new Set(), true);
+    harness.flush(); await settle();
+    expect(listed().sort()).toEqual(["loose-ticket", "owned-b"]);
+  });
+  it("keeps switcher search within saved folders when every row also has a No epic linked placement", async () => {
+    const project = { id: "folder:" + "a".repeat(64), name: "Garden", path: "/garden", icon: "House", color: "#75bb8b" } as const;
+    folder = { project, workspaces: new Set(), includes: entry => entry.id !== "other" };
+    fake.state = { ...fake.state as object, entries: [sessionEntry("a", { title: "Linked team" }), sessionEntry("b", { title: "Root team" }), sessionEntry("other", { title: "Linked elsewhere" })] };
+    mount(); await settle();
+    search("Linked");
+    expect(listed()).toEqual(["a"]);
+    search("");
+    expect(listed()).toEqual(["a", "b"]);
+  });
+  it("keeps search-hidden selections, removes departed folder members and never selects other projects", async () => {
+    const project = { id: "folder:" + "a".repeat(64), name: "Garden", path: "/garden", icon: "House", color: "#75bb8b" } as const;
+    folder = { project, workspaces: new Set(), includes: entry => entry.id !== "other" };
+    mount(); await settle();
+    expect(listed()).toEqual(["a", "b"]);
+    start(); pick("a", "b");
+    search("Session b");
+    expect(listed()).toEqual(["b"]);
+    expect(bar()!.props.count).toBe(2);
+    folder = { ...folder, includes: entry => entry.id === "b" };
+    harness.flush();
+    expect(bar()!.props.count).toBe(1);
+    folder = { ...folder, includes: entry => entry.id !== "other" };
+    search("");
+    expect(checked()).toEqual(["b"]);
+    openReview(); await settle();
+    expect(fake.calls.filter(([name]) => name === "sessions.lifecycle-preview").at(-1)?.[1]).toMatchObject({ agentIds: ["b"] });
+    expect(executing).toHaveLength(0);
+  });
   it("selects exact shown rows, confirms once, keeps pending/blocked rows and reports partial results truthfully", async () => {
     mount(); await settle();
     // The toolbar's actions entry stands where Resume stood, with the rows' Select sessions and no Resume.
@@ -188,7 +282,7 @@ describe.each(["full", "slim", "compact"] as const)("bulk archive on the %s Sess
     closeReview(); await settle();
     expect(fallback.focus).toHaveBeenCalledTimes(1);
     const pending = BulkArchiveToolbar(toolbar().props as Parameters<typeof BulkArchiveToolbar>[0]);
-    expect(pending.props.style).toMatchObject({ flexGrow: 0, flexShrink: 0, maxHeight: layout === "compact" ? 88 : undefined });
+    expect(pending.props.style).toMatchObject({ flexGrow: 0, flexShrink: 0, maxHeight: layout === "compact" ? 80 : undefined });
     expect(walk(pending).some((element) => element.props.label === "Stop before next session")).toBe(true);
     expect(walk(pending).find((element) => element.props.testID === "sessions-bulk-status")!.props.accessibilityLiveRegion).toBe("polite");
     expect(executing).toHaveLength(1);
@@ -252,6 +346,8 @@ describe.each(["full", "slim", "compact"] as const)("bulk archive on the %s Sess
     expect(toolbar().props.lifecycle).toMatchObject({ batch: { announcement: "Stopped before the next session. Archived 1 · 1 not attempted" } });
   });
   it("adds only an idle child by exact ID for a second review, never a running one, and sends nothing before confirmation", async () => {
+    const project = { id: "folder:" + "a".repeat(64), name: "Garden", path: "/garden", icon: "House", color: "#75bb8b" } as const;
+    folder = { project, workspaces: new Set(), includes: entry => entry.id === "a" || entry.id === "b" };
     const children = [{ id: "idle-child", title: "Idle child", status: "idle", workspaceId: null }, { id: "busy-child", title: "Busy child", status: "running", workspaceId: null }];
     fake.rpc["sessions.lifecycle-preview"] = async (input) => ({ ...review([]), rows: (input.agentIds as string[]).map((id) => id === "b"
       ? row("b", { eligible: false, category: "excluded", reason: "Archive blocked: native archive can cascade to these children. Preserve or finish them through the owning workflow first.", children }) : row(id)) });
@@ -312,11 +408,11 @@ describe.each(["full", "slim", "compact"] as const)("bulk archive on the %s Sess
     if (layout === "compact") {
       expect(list().props.style).toEqual(expect.arrayContaining([{ minHeight: 288, flex: 1 }]));
       // R38 F3: a short root cannot afford the floor and the bar's buttons — the floor yields to the
-      // measured list top: 330 − 190 (chrome + header above the list) − 4 breath − 112 button reserve.
+      // measured list top: 330 − 190 (chrome + header above the list) − 4 breath − 104 button reserve.
       (screenRoot().props.onLayout as (event: unknown) => void)({ nativeEvent: { layout: { x: 0, y: 0, width: 393, height: 330 } } });
       listLayout(190);
       harness.flush();
-      expect(list().props.style).toEqual(expect.arrayContaining([{ minHeight: 24, flex: 1 }]));
+      expect(list().props.style).toEqual(expect.arrayContaining([{ minHeight: 32, flex: 1 }]));
       // Without the measured list top the cap falls back to the full root; the 666 pt floor holds again.
       (screenRoot().props.onLayout as (event: unknown) => void)({ nativeEvent: { layout: { x: 0, y: 0, width: 393, height: 666 } } });
       listLayout(0);

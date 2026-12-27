@@ -213,8 +213,6 @@ export interface SessionDirectoryOptions {
   readonly client: () => DirectoryClient;
   readonly includeArchived: boolean;
   readonly onChange: (state: DirectoryState) => void;
-  /** Rows of the first subscription page shown while a cold directory walks; default 1 keeps the minimal page. */
-  readonly bootstrapLimit?: number;
   /** Delay before retrying a directory that has never completed a walk; default 500 ms. */
   readonly retryDelayMs?: number;
   /** Maximum exponential retry delay; default 30 s. */
@@ -513,12 +511,14 @@ function abortable<T>(promise: Promise<T>, signal: AbortSignal | undefined): Pro
 /**
  * Reads every page of the native agent directory. The loop never stops on a
  * visible page count and rejects a repeated or malformed cursor instead of
- * returning a silently partial inventory.
+ * returning a silently partial inventory. `onFirstPage` gets the first page's
+ * rows while more are still to be read.
  */
 export async function collectDirectory(
   client: DirectoryClient,
   includeArchived: boolean,
   signal?: AbortSignal,
+  onFirstPage?: (entries: readonly DirectoryEntry[]) => void,
 ): Promise<CollectedDirectory> {
   const entries = new Map<string, DirectoryEntry>();
   const seenCursors = new Set<string>();
@@ -566,6 +566,7 @@ export async function collectDirectory(
     }
     seenCursors.add(nextCursor);
     cursor = nextCursor;
+    if (pages === 1) onFirstPage?.([...entries.values()]);
   }
 }
 
@@ -629,15 +630,16 @@ export const SessionDirectory: SessionDirectoryConstructor = function SessionDir
   let unsubscribe: (() => void) | null = null;
   let subscriptionActive = false;
   let subscriptionEpoch = 0;
+  /** The filter the active subscription was opened with; archive rows are only maintained while it is archive-inclusive. */
+  let subscriptionIncludeArchived: boolean | null = null;
+  /** Archived rows from a complete archive-inclusive inventory, kept while the ordinary scope is shown. */
+  const archivedCache = new Map<string, DirectoryEntry>();
+  let archivedCacheComplete = false;
   let refreshSubscriptionEpoch = -1;
   let pendingUpdates: PendingUpdate[] = [];
   let pendingOverflow = false;
   let hostOnline = false;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
-  const bootstrapLimit = Math.min(
-    DIRECTORY_PAGE_LIMIT,
-    Math.max(1, Math.floor(options.bootstrapLimit ?? 1)),
-  );
   const initialRetryDelay = Math.max(
     0,
     options.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS,
@@ -691,11 +693,18 @@ export const SessionDirectory: SessionDirectoryConstructor = function SessionDir
     subscriptionAbort = null;
   }
 
+  function clearArchivedCache(): void {
+    archivedCache.clear();
+    archivedCacheComplete = false;
+  }
+
   function releaseSubscription(expectedGeneration: number = generation): void {
     if (expectedGeneration !== generation) {
       return;
     }
     subscriptionActive = false;
+    subscriptionIncludeArchived = null;
+    clearArchivedCache();
     const currentUnsubscribe = unsubscribe;
     unsubscribe = null;
     if (currentUnsubscribe) {
@@ -749,6 +758,7 @@ export const SessionDirectory: SessionDirectoryConstructor = function SessionDir
   function applyUpdate(update: PaseoAgentUpdate): void {
     if (update.kind === "remove") {
       entries.delete(update.agentId);
+      archivedCache.delete(update.agentId);
       return;
     }
     if (!includeArchived && (update.agent.archivedAt ?? null) !== null) {
@@ -756,10 +766,17 @@ export const SessionDirectory: SessionDirectoryConstructor = function SessionDir
       // scope, but direct is known complete through its instant.
       const observed = latestHostTime([update.agent]);
       if (observed !== null) directKnownThrough = Math.max(directKnownThrough ?? observed, observed);
+      if (archivedCacheComplete) {
+        const previous = entries.get(update.agent.id) ?? archivedCache.get(update.agent.id);
+        archivedCache.set(
+          update.agent.id,
+          toDirectoryEntry({ agent: update.agent, project: update.project ?? null }, previous),
+        );
+      }
       entries.delete(update.agent.id);
       return;
     }
-    const previous = entries.get(update.agent.id);
+    const previous = entries.get(update.agent.id) ?? archivedCache.get(update.agent.id);
     const entry = toDirectoryEntry(
       {
         agent: update.agent,
@@ -768,6 +785,7 @@ export const SessionDirectory: SessionDirectoryConstructor = function SessionDir
       previous,
     );
     entries.set(update.agent.id, entry);
+    if (!includeArchived) archivedCache.delete(update.agent.id);
     const observed = latestHostTime([entry]);
     if (observed !== null) directKnownThrough = Math.max(directKnownThrough ?? observed, observed);
   }
@@ -791,6 +809,7 @@ export const SessionDirectory: SessionDirectoryConstructor = function SessionDir
         pendingUpdates.push({ generation: expectedGeneration, update });
       } else {
         pendingOverflow = true;
+        clearArchivedCache();
       }
       return;
     }
@@ -805,6 +824,7 @@ export const SessionDirectory: SessionDirectoryConstructor = function SessionDir
     const runGeneration = generation;
     const runEpoch = readEpoch;
     const runSubscriptionEpoch = subscriptionEpoch;
+    const walkedIncludeArchived = includeArchived;
     refreshSubscriptionEpoch = runSubscriptionEpoch;
     const controller = new AbortController();
     refreshAbort = controller;
@@ -812,8 +832,21 @@ export const SessionDirectory: SessionDirectoryConstructor = function SessionDir
     try {
       collected = await collectDirectory(
         options.client(),
-        includeArchived,
+        walkedIncludeArchived,
         controller.signal,
+        // The page is evidence, not a completed inventory: a cold directory shows it now, as "loading" (also after a
+        // failed attempt) and with lastUpdatedAt null, until the full walk finishes.
+        (firstPage) => {
+          if (runGeneration !== generation || runEpoch !== readEpoch || disposed) return;
+          if (entries.size > 0 || lastUpdatedAt !== null || firstPage.length === 0) return;
+          for (const entry of firstPage) {
+            if (!includeArchived && isArchivedSession(entry)) continue;
+            entries.set(entry.id, entry);
+          }
+          status = "loading";
+          error = null;
+          emit();
+        },
       );
     } catch (refreshError) {
       if (runGeneration !== generation || runEpoch !== readEpoch || disposed) {
@@ -840,19 +873,33 @@ export const SessionDirectory: SessionDirectoryConstructor = function SessionDir
       return;
     }
 
+    const observedLive = subscriptionActive && subscriptionEpoch === runSubscriptionEpoch;
+    const liveArchiveSubscription = observedLive && subscriptionIncludeArchived === true;
+    const keepArchivedCache =
+      !walkedIncludeArchived && !includeArchived && archivedCacheComplete && liveArchiveSubscription && !pendingOverflow;
+    if (!keepArchivedCache) clearArchivedCache();
     entries.clear();
     for (const entry of collected.entries) {
+      // A narrowing to the ordinary scope while this archive walk ran keeps its
+      // archived rows for the next widening instead of reading them all again.
+      if (!includeArchived && isArchivedSession(entry)) {
+        if (walkedIncludeArchived && liveArchiveSubscription) archivedCache.set(entry.id, entry);
+        continue;
+      }
       entries.set(entry.id, entry);
+      archivedCache.delete(entry.id);
+    }
+    if (!includeArchived && walkedIncludeArchived && liveArchiveSubscription) {
+      archivedCacheComplete = true;
     }
     applyPendingUpdates();
     pages = collected.pages;
     // The walk is complete through the newest host-stamped fact it observed.
     // Paseo does not stamp the response itself; this is a conservative host
     // lower bound, never the plugin client's Date.now().
-    const walkedThrough = latestHostTime(entries.values());
+    const walkedThrough = latestHostTime([...entries.values(), ...archivedCache.values()]);
     if (walkedThrough !== null) directKnownThrough = Math.max(directKnownThrough ?? walkedThrough, walkedThrough);
     lastUpdatedAt = Date.now();
-    const observedLive = subscriptionActive && subscriptionEpoch === runSubscriptionEpoch;
     inventoryComplete = observedLive;
     error = null;
     staleReason = observedLive
@@ -924,21 +971,20 @@ export const SessionDirectory: SessionDirectoryConstructor = function SessionDir
       return;
     }
     releaseSubscription(expectedGeneration);
+    const subscriptionArchivedScope = includeArchived;
     let result: PaseoAgentListResult & {
       subscriptionId: string;
       subscription: OwnedSubscription<PaseoAgentListResult>;
     };
-    // Only a cold directory hydrates from a larger first page. Every later
-    // subscription keeps the minimal page; its rows come from the walk instead.
-    const hydrationLimit = entries.size === 0 ? bootstrapLimit : 1;
     const controller = new AbortController();
     subscriptionAbort = controller;
     try {
       result = await abortable(
         options.client().agents.list({
-          filter: filterOptions(includeArchived),
+          filter: filterOptions(subscriptionArchivedScope),
           sort: AGENT_SORT,
-          page: { limit: hydrationLimit },
+          // The minimal page: every row comes from the walk.
+          page: { limit: 1 },
           subscribe: {},
           signal: controller.signal,
           timeout: DIRECTORY_REQUEST_TIMEOUT_MS,
@@ -979,22 +1025,7 @@ export const SessionDirectory: SessionDirectoryConstructor = function SessionDir
 
     subscription = result.subscription;
     subscriptionActive = true;
-    // The page is evidence, not a completed inventory: render it now, keep the
-    // status "loading" and lastUpdatedAt null until the full walk finishes.
-    if (
-      hydrationLimit > 1 &&
-      result.entries.length > 0 &&
-      entries.size === 0 &&
-      lastUpdatedAt === null
-    ) {
-      for (const entry of result.entries) {
-        if (!includeArchived && (entry.agent.archivedAt ?? null) !== null) {
-          continue;
-        }
-        entries.set(entry.agent.id, toDirectoryEntry(entry));
-      }
-      emit();
-    }
+    subscriptionIncludeArchived = subscriptionArchivedScope;
     let snapshots = 0;
     try {
       unsubscribe = result.subscription.subscribe({
@@ -1017,6 +1048,7 @@ export const SessionDirectory: SessionDirectoryConstructor = function SessionDir
           readEpoch += 1;
           pendingUpdates = [];
           pendingOverflow = false;
+          clearArchivedCache();
           status = "stale";
           staleReason = "Paseo reconnected; reconciling the full directory.";
           live = false;
@@ -1059,7 +1091,7 @@ export const SessionDirectory: SessionDirectoryConstructor = function SessionDir
     }
   }
 
-  async function connect(): Promise<void> {
+  async function connect(options: { readonly reconcile?: "reading" } = {}): Promise<void> {
     if (disposed || !hostOnline) {
       return;
     }
@@ -1079,6 +1111,13 @@ export const SessionDirectory: SessionDirectoryConstructor = function SessionDir
     inventoryComplete = false;
     error = null;
     if (entries.size === 0) {
+      status = "loading";
+      staleReason = null;
+      error = null;
+      emit();
+    } else if (options.reconcile === "reading") {
+      // A wider archive scope keeps the complete rows it already read while the
+      // archive-inclusive reconciliation runs: reading, never stale.
       status = "loading";
       staleReason = null;
       error = null;
@@ -1124,10 +1163,11 @@ export const SessionDirectory: SessionDirectoryConstructor = function SessionDir
       return refreshPromise ?? Promise.resolve();
     }
     refreshing = true;
-    // Provisional bootstrap rows are not stale: they never completed a walk.
-    // A routine refresh of a live, complete, ready directory also stays calm;
-    // every other completed state keeps today's stale marking.
-    if (entries.size > 0 && lastUpdatedAt !== null && !(status === "ready" && subscriptionActive && inventoryComplete && staleReason === null)) {
+    // Provisional bootstrap rows and an archive-scope reading are not stale:
+    // neither has published a replaced inventory. A routine refresh of a live,
+    // complete, ready directory also stays calm; every other completed state
+    // keeps today's stale marking.
+    if (status !== "loading" && entries.size > 0 && lastUpdatedAt !== null && !(status === "ready" && subscriptionActive && inventoryComplete && staleReason === null)) {
       status = "stale";
       staleReason = staleReason ?? reason;
       emit();
@@ -1192,6 +1232,7 @@ export const SessionDirectory: SessionDirectoryConstructor = function SessionDir
     live = false;
     subscriptionActive = false;
     releaseSubscription(generation);
+    clearArchivedCache();
     if (entries.size > 0) {
       status = "stale";
       staleReason = reason;
@@ -1208,14 +1249,61 @@ export const SessionDirectory: SessionDirectoryConstructor = function SessionDir
     if (disposed || nextIncludeArchived === includeArchived) {
       return;
     }
-    includeArchived = nextIncludeArchived;
+    // Narrowing to the non-archived scope is already known from the archive-inclusive
+    // rows in hand: archived rows merely leave the view while live updates keep
+    // arriving. A complete live archive-inclusive inventory keeps its archived rows
+    // and the archive-inclusive subscription, so widening back needs no new walk.
+    if (!nextIncludeArchived) {
+      const cacheable =
+        hostOnline &&
+        status === "ready" &&
+        live &&
+        inventoryComplete &&
+        staleReason === null &&
+        subscriptionActive &&
+        subscriptionIncludeArchived === true &&
+        !refreshing;
+      includeArchived = false;
+      clearArchivedCache();
+      for (const [id, entry] of entries) {
+        if (isArchivedSession(entry)) {
+          if (cacheable) archivedCache.set(id, entry);
+          entries.delete(id);
+        }
+      }
+      archivedCacheComplete = cacheable;
+      emit();
+      return;
+    }
+    // A complete archived cache kept live by the archive-inclusive subscription is
+    // already the wider inventory: restore it without reconnecting or re-walking.
+    if (
+      archivedCacheComplete &&
+      hostOnline &&
+      status === "ready" &&
+      live &&
+      inventoryComplete &&
+      staleReason === null &&
+      subscriptionActive &&
+      subscriptionIncludeArchived === true &&
+      !refreshing
+    ) {
+      includeArchived = true;
+      for (const [id, entry] of archivedCache) {
+        if (!entries.has(id)) entries.set(id, entry);
+      }
+      clearArchivedCache();
+      emit();
+      return;
+    }
+    // Widening a directory that is still reading its first walk is not stale: it
+    // keeps its provisional rows and reads the wider scope calmly.
+    const calm = hostOnline && entries.size > 0 &&
+      (status === "loading" || (status === "ready" && live && inventoryComplete && staleReason === null));
+    includeArchived = true;
     clearRetryTimer();
     abortRefresh();
     abortSubscriptionAttempt();
-    // The new scope applies immediately, including while its replacement read waits or fails.
-    if (!includeArchived) {
-      for (const [id, entry] of entries) if (isArchivedSession(entry)) entries.delete(id);
-    }
     generation += 1;
     pendingUpdates = [];
     pendingOverflow = false;
@@ -1225,6 +1313,15 @@ export const SessionDirectory: SessionDirectoryConstructor = function SessionDir
     releaseSubscription(generation);
     if (hostOnline) {
       inventoryComplete = false;
+      if (calm) {
+        // Widening needs the archive rows read again, but the rows in hand stay a
+        // complete ordinary inventory (or a loading read) instead of reporting stale.
+        status = "loading";
+        staleReason = null;
+        emit();
+        await connect({ reconcile: "reading" });
+        return;
+      }
       status = entries.size > 0 ? "stale" : "loading";
       staleReason = entries.size > 0 ? "Refreshing the archive scope." : null;
       emit();
@@ -1255,6 +1352,7 @@ export const SessionDirectory: SessionDirectoryConstructor = function SessionDir
     live = false;
     subscriptionActive = false;
     await releaseSubscription(generation);
+    clearArchivedCache();
   }
 
   const directory: SessionDirectory = {

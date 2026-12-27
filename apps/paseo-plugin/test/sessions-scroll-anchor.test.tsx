@@ -73,6 +73,9 @@ const walk = (node: unknown): Element[] => {
   return [element, ...walk(element.props.children), ...walk(element.props.ListHeaderComponent)];
 };
 const list = () => walk(harness.flush()).find((element) => element.props.testID === "sessions-list")!;
+const flatStyle = (style: unknown): Record<string, unknown> => Array.isArray(style)
+  ? Object.assign({}, ...style.filter((entry): entry is Record<string, unknown> => !!entry))
+  : (style as Record<string, unknown> | undefined) ?? {};
 const colors = { accent: "#05f", accentForeground: "#fff", border: "#ccc", foreground: "#111", foregroundMuted: "#666", surface0: "#fff", surface1: "#f4f4f4", surface2: "#eee", statusDanger: "#c00", statusSuccess: "#080", statusWarning: "#c80" } as unknown as PluginTheme["colors"];
 // Newest first, as the directory orders them: a long idle history under the live rows.
 const minute = (n: number) => new Date(Date.UTC(2026, 9, 24, 12, 0) - n * 60_000).toISOString();
@@ -606,11 +609,11 @@ describe("Sessions list place across live updates", () => {
   it("native keeps its own scroll view; only a browser opts out of scroll anchoring", () => {
     patchSessionView("host-a", { status: "all", layout: "flat" });
     mount();
-    expect(list().props.style).toBeUndefined();
+    expect(flatStyle(list().props.style)).not.toHaveProperty("overflowAnchor");
     harness.unmount();
     (globalThis as { document?: unknown }).document = {};
     mount();
-    expect(list().props.style).toEqual({ overflowAnchor: "none" });
+    expect(flatStyle(list().props.style)).toHaveProperty("overflowAnchor", "none");
     expect(list().props.maintainVisibleContentPosition).toBeUndefined();
   });
 });

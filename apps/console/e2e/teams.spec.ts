@@ -45,7 +45,7 @@ for (const [name, viewport] of [
     await attach(page)
     await expect(page.locator('[data-slot="architect"]')).toBeVisible()
     await page.screenshot({
-      path: `../../evidence/ASMA-7854-PLAYWRIGHT-${name.toUpperCase()}.png`,
+      path: `../../_docs/evidence/ASMA-7854-PLAYWRIGHT-${name.toUpperCase()}.png`,
       fullPage: true,
     })
   })

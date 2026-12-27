@@ -8,7 +8,7 @@ jira: ASMA-8196
 
 # ASMA-8196 abandoned replacement bridge selection
 
-> **Public tree, 2026-10-17 (ASMA-8511):** the run receipts and deployment records this document linked were removed from the public tree. Their links are now plain text. Each removed file is listed with its SHA-256 in the [removed-evidence manifest](../../docs/evidence/removed-run-evidence-2026-10-17.tsv), and stays in git history at `0971674d`.
+> **Public tree, 2026-10-17 (ASMA-8511):** the run receipts and deployment records this document linked were removed from the public tree. Their links are now plain text. Each removed file is listed with its SHA-256 in the [removed-evidence manifest](../../_docs/evidence/removed-run-evidence-2026-10-17.tsv), and stays in git history at `0971674d`.
 
 ## Observed defect and authority
 

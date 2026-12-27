@@ -2,6 +2,7 @@
 
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -327,6 +328,31 @@ class ImpactTests(unittest.TestCase):
 
 
 class BroadSuiteTests(unittest.TestCase):
+    def test_no_implicit_pnpm_install_in_verification_children(self) -> None:
+        key = "pnpm_config_verify_deps_before_run"
+        probe = [
+            sys.executable, "-I", "-c",
+            "import os; print([(k, v) for k, v in os.environ.items() "
+            f"if k.lower() == {key!r}])",
+        ]
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            cases = [
+                {key: "install"},
+                {key.upper(): "false"},
+                {key: "error", key.upper(): "true"},
+                {key: "false", "PNPM_CONFIG_verify_deps_before_run": "install"},
+            ]
+            for index, inherited in enumerate(cases):
+                with self.subTest(inherited=inherited), mock.patch.dict(os.environ, inherited):
+                    log = root / f"{index}.log"
+                    self.assertEqual(
+                        verifier.lanes.run_streaming(probe, log, False, root), 0
+                    )
+                    self.assertEqual(log.read_text().strip(), repr([(key, "error")]))
+                    for name, value in inherited.items():
+                        self.assertEqual(os.environ[name], value)
+
     def test_old_broad_recipes_are_refused(self) -> None:
         for argv in [
             ["cargo", "test", "--workspace"],

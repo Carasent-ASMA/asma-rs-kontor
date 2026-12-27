@@ -3,26 +3,28 @@
 > **Status:** Current pre-1.0 repository contract. "Merged" means present on the
 > default branch; qualification, release, deployment and realm enablement are
 > separate evidence rungs and are not claimed here. The rungs are defined in
-> [`docs/GLOSSARY.md`](docs/GLOSSARY.md#the-evidence-ladder), and the method is
-> in [`docs/WORKFLOW.md`](docs/WORKFLOW.md).
+> [`_docs/GLOSSARY.md`](_docs/GLOSSARY.md#the-evidence-ladder), and the method is
+> in [`_docs/WORKFLOW.md`](_docs/WORKFLOW.md).
 >
 > **Scope:** Governing principles, authority boundaries, consistency model,
 > technology choices and extension rules for `asma-rs-kontor`.
 
 ## Purpose
 
-Kontor is a workflow for **autonomous delivery** and **trusted delivery**.
+Kontor is an organizational framework for **trusted autonomous delivery**.
 The human team sets the outcome, limits and decisions it reserves. The Kontor
 AI team plans, implements, verifies and corrects changes within that authority.
-The [governing principles](docs/PRINCIPLES.md#the-two-values) apply with or
-without a daemon.
+The [constitution](_docs/PRINCIPLES.md#constitution) applies on both surfaces.
+Keep stable obligations separate from [changeable design, policy and configuration](_docs/PRINCIPLES.md#where-a-rule-belongs).
+A runtime observation establishes what happened. Only an authorized decision
+can change what is allowed.
 
 ## Delegation and enforcement
 
 Two independent questions shape the architecture. [Six example conversations](_docs/operations/2026-12-16-21-29-runbook-adopt-kontor.md)
 show how the answers change during the life of one feature.
 
-1. **What may the Kontor AI team decide?** The [delegation levels](docs/GLOSSARY.md#delegation-levels)
+1. **What may the Kontor AI team decide?** The [delegation levels](_docs/GLOSSARY.md#delegation-levels)
    describe choices ranging from a single directed step to ongoing responsibility.
    The actual authority comes from approved scope, permissions and policy.
 2. **Who checks that the work stays within those limits?** On Paseo-direct the
@@ -56,7 +58,7 @@ levels remains a target.
 **A change in delegation is a change in coordination.** In the Adam desk,
 [New chat](apps/paseo-plugin/README.md#start-or-switch-and-recent) starts
 an ad hoc LSA. When an existing implementation request is clear, the LSA
-can initiate the [ticket handoff](docs/WORKFLOW.md#from-conversation-to-ticket)
+can initiate the [ticket handoff](_docs/WORKFLOW.md#from-conversation-to-ticket)
 without a mode change. The receiving roles still need their own authority.
 A chat has no implicit right to write to the tracker or assume ownership
 of a running epic.
@@ -105,7 +107,7 @@ alone establishes none of them.
 The sections below describe the control plane for governed work.
 `kontord` keeps policy, intent and evidence across restarts. Execution
 runtimes own native sessions, tools, permissions, transcripts and provider
-authentication. The [rollout guide](docs/SETUP-A-PROJECT.md#12-qualify-governed-orchestration)
+authentication. The [rollout guide](_docs/SETUP-A-PROJECT.md#12-qualify-governed-orchestration)
 lists the proof needed before relying on this arrangement.
 
 ### Thin authority, not a small product
@@ -160,9 +162,12 @@ Optional derived projection: Cognee experience recall (off by default)
 
 The daemon is the composition root. API, CLI, MCP and UI are clients of the
 same realm-qualified contract; none creates a parallel scheduler or state
-store. One deliberate read path needs no daemon: the CLI's local fleet-policy
-resolution reads the activated policy from the state root through the same
-verified reader the daemon's placement uses, and writes nothing.
+store. The CLI's local operations need no daemon: `git-policy`,
+`git-worktree-add`, `git-task-integrate`, `guidance`, `project-init`,
+`shell-init` and `fleet-policy-resolve`. Each is an in-process handler with no
+route; `fleet-policy-resolve` reads the activated policy from the state root
+through the same verified reader the daemon's placement uses, and writes
+nothing.
 
 ## Authority boundaries
 
@@ -209,7 +214,7 @@ prompt content or authority, and an absent, stale, failed or malformed projectio
 degrades to lexical recall. The transport is off by default. An ordinary daemon
 start never constructs a Cognee client and refuses a `memory-cognee.json` with
 `enabled: true`; only an embedding or test composition can supply one today. See
-[Configuration](docs/CONFIGURATION.md).
+[Configuration](_docs/CONFIGURATION.md).
 
 Publication identity is judged, not inferred. A branch follows one grammar,
 `<type>/<PROJECT>-<number>-<slug>` (plus keyless `releases/v<x.y.z>`), and the
@@ -224,7 +229,7 @@ publication-identity name in `project.check_runs` and performs a
 squash merge only after re-judging the pull request's current head, refusing a
 head that moved. An App `check_name` must agree with that selection; without the
 App file the gateway is inert. See
-[native naming](docs/NATIVE_NAMING.md#publication-attestation).
+[native naming](_docs/NATIVE_NAMING.md#publication-attestation).
 
 ## Consistency model
 
@@ -309,7 +314,7 @@ to four rules:
 These rules cover the recovery cases recorded in the repository history.
 Backup, restore, export and import are separate
 operator procedures in [Recovery](RECOVERY.md); consultation-seat recovery is in
-[consultation lifecycle](docs/CONSULTATION_LIFECYCLE.md).
+[consultation lifecycle](_docs/CONSULTATION_LIFECYCLE.md).
 
 ### Runtime-owned session content
 
@@ -320,11 +325,19 @@ session content through the daemon so runtime credentials never reach clients.
 
 ### Persistent seats and workspaces
 
+The [Kontor AI team](_docs/GLOSSARY.md#roles-seats-and-personas) is an
+enduring part of Kontor. Its hierarchy organizes scopes of work. A
+coordinator can assign a review within its mandate. That position gives
+it no power to decide the reviewer's findings or waive a failed gate.
+
 A pinned Team Definition JSON revision declares stable role-slot IDs,
 capabilities, hierarchy and native naming. One non-terminal native session
 may occupy a `(team_run_id, role_slot_id)` at a time. Admission is claimed
 atomically before the first native effect; replay and concurrent launch are
-refused. A replacement must cite and close the prior binding.
+refused. A replacement must cite and close the prior binding. A new
+definition can change the roster or hierarchy for future runs. An
+existing run keeps its revision until an authorized upgrade explicitly
+adopts another.
 
 For Paseo, one Jira epic maps to one project. Inside it: one **ECP** (Epic
 Control Plane) workspace holding the epic's persistent `LSA` and `TPM` seats;
@@ -412,7 +425,7 @@ confirmed, project-scoped binding; a missing, ambiguous or non-canonical binding
 refuses as `placement_blocked` before any native effect. Item-code tokens, which
 the seeded operational fixture still uses, keep their meaning for every
 definition pinned to them until an explicit upgrade. See
-[`docs/NATIVE_NAMING.md`](docs/NATIVE_NAMING.md), which records the migration of
+[`_docs/NATIVE_NAMING.md`](_docs/NATIVE_NAMING.md), which records the migration of
 one epic; other epics keep their historical pins.
 
 Jira materialization recovery preserves the failed create batch as the sole
@@ -460,7 +473,7 @@ choice, with the same recorded reasons, for the same policy, key and stated
 eligibility. Once an activation exists, a failed verification refuses placement
 and never falls back to `fleet.yml` or template routing. The resolver chooses a
 route; the scheduler's rules still decide whether that choice launches now,
-waits or escalates. See [Configuration](docs/CONFIGURATION.md#activated-fleet-policy-asma-8280)
+waits or escalates. See [Configuration](_docs/CONFIGURATION.md#activated-fleet-policy-asma-8280)
 and the [live fleet routing decision](_docs/architecture/2026-09-24-20-45-architecture-live-fleet-routing.md).
 No live realm activation is recorded here.
 
@@ -549,7 +562,7 @@ verdict. Claude seats use an ordinary turn with a registry-bound tool guard;
 Codex seats receive an explicit read-only sandbox. After durable settlement,
 the bounded session-release scanner persists an exact native-identity intent,
 archives through the runtime adapter, and confirms by readback. It never derives
-settlement from an idle session. See [consultation lifecycle](docs/CONSULTATION_LIFECYCLE.md)
+settlement from an idle session. See [consultation lifecycle](_docs/CONSULTATION_LIFECYCLE.md)
 for startup configuration, recovery and rollback behavior.
 
 **Epic completion** compiles a pinned profile into ordinary task, team, gate and
@@ -616,23 +629,38 @@ control-plane boundary.
 ## One vocabulary: registry, MCP and CLI
 
 The CLI and the MCP server expose the same operations at the same authorities
-with the same arguments, because the CLI command tree is **generated from
-`kontor_mcp::REGISTRY`**. Adding a tool adds a command; a command naming a route
-the registry does not have cannot be written. The only thing the CLI decides is
-spelling — `kontor_epic_apply` becomes `kontor epic-apply`, mechanically — and a
-drift test asserts the two lists are the same list.
+with the same arguments, because the CLI command tree for operations is
+**generated from `kontor_mcp::REGISTRY`**. Adding a tool adds a command; a
+command naming a route the registry does not have cannot be written. The only
+thing the CLI decides is spelling — `kontor_epic_apply` becomes
+`kontor epic-apply`, mechanically — and a drift test asserts the generated
+commands and the registry are the same list.
+
+Hand-written command groups for people live beside those generated commands in
+the same clap tree when a command is local plain text with no MCP tool, route,
+realm or credential; `git`, `jira` and `session` are those groups. Such a group
+is declared once in the CLI, completion is derived from the same command tree,
+and a test refuses a group name that collides with a generated command. The
+registry comparison keeps covering every generated command. `kontor session
+key` sets the calling ad hoc lead chat's visible Jira key through Paseo;
+`--as-given` skips Jira, config folder and login, and `--correct` replaces a
+key. The Paseo plugin's `set_chat_key` tool invokes the same command for the
+chat's own agent id.
 
 Each registry row is one tool: name, minimum caller tier, execution, operation
 kind and argument schema. Execution is one `/v1` route (method and path
-template) for every tool but one: `kontor_fleet_policy_resolve` is the single
-local operation, an in-process CLI handler with no route, admitted by the same
-tier gate and argument validation, which MCP neither lists nor dispatches. The
-JSON Schema a client is shown is derived from the same rows the dispatch path
-validates against, with `additionalProperties: false` on every tool.
+template) for routed tools or `Execution::Local` naming one in-process CLI
+handler: `kontor_git_policy`, `kontor_git_worktree_add`,
+`kontor_git_task_integrate`, `kontor_guidance`, `kontor_project_init`,
+`kontor_shell_init` and `kontor_fleet_policy_resolve`. A local operation has no
+route, is admitted by the same tier gate and argument validation, and MCP
+neither lists nor dispatches it. The JSON Schema a client is shown is derived
+from the same rows the dispatch path validates against, with
+`additionalProperties: false` on every tool.
 
 The registry declares three credential tiers, `admin`, `operator` and
 `observer`. The CLI exposes every entry. An admin-tier MCP server lists all but
-the local operation and `kontor_account_profile_amend`, which is kept off
+the local operations and `kontor_account_profile_amend`, which is kept off
 `tools/list` to save every seat's context but stays callable by name. Read the
 live registry for current counts; this is a source contract, not a live
 tool-discovery observation.
@@ -645,8 +673,8 @@ running two servers.
 
 | Tier | Reaches |
 | --- | --- |
-| `observer` | Reads, including session content |
-| `operator` | Reads plus the work path: claim, settle, gate verdicts, session follow-up, intake, memory and experience proposals, consultation settlement, publication attestation and merge, desk-seat declaration and reconciliation, local fleet resolution |
+| `observer` | Reads, including session content; local Git inspection, guidance and shell setup |
+| `operator` | Reads plus the work path: claim, settle, gate verdicts, session follow-up, intake, memory and experience proposals, consultation settlement, publication attestation and merge, desk-seat declaration and reconciliation, local worktree creation, task integration, project initialization and fleet resolution |
 | `admin` | Everything: project and account creation, epic apply, arming and disarming, selection correction, cutover attestation, gate waiver, memory approval, fleet policy and bundle publication and activation, launch-intent supersession |
 
 Two refinements matter. A gate *waiver* is an authority-changing decision rather
@@ -783,6 +811,10 @@ The workspace is split by authority rather than by technical layer alone:
 - `kontor-jira`, `kontor-intake`, `kontor-memory-cognee`: external boundaries —
   the native Jira connector, the durable event-intake seam, and the bounded,
   candidate-only Cognee transport for derived experience projections;
+- `kontor-review-desk`: the pull request review desk — the prepared room, the
+  fixed risk rules, the read-only sessions, the decision, and the loop that finds
+  new commits and posts the result. The daemon starts that loop and shares
+  nothing else with it. Its results are advice;
 - `kontor-api`, `kontor-daemon`, `kontor-cli`, `kontor-mcp`: one public control
   contract, one tool registry and its transports; the daemon is the composition
   root and hosts the GitHub App publication gateway;
@@ -808,13 +840,13 @@ The workspace is split by authority rather than by technical layer alone:
 The repository contract above is intentionally concise. The public method and
 governing principles are:
 
-- [Kontor workflow](docs/WORKFLOW.md) — both surfaces, roles, gates, holds and
+- [Kontor workflow](_docs/WORKFLOW.md) — both surfaces, roles, gates, holds and
   closeout;
-- [Kontor glossary](docs/GLOSSARY.md) — the one dictionary for codes, records,
+- [Kontor glossary](_docs/GLOSSARY.md) — the one dictionary for codes, records,
   evidence and status;
-- [Kontor governing principles](docs/PRINCIPLES.md) — autonomous delivery, trusted
-  delivery and the fourteen principles derived from them;
-- [Kontor decisions](docs/decisions/README.md) — the reviewed decisions that
+- [Kontor governing principles](_docs/PRINCIPLES.md) — the constitution and
+  the current engineering and workflow commitments;
+- [Kontor decisions](_docs/decisions/README.md) — the reviewed decisions that
   govern this repository and the workflow pack.
 
 This file governs the public repository boundary and must stay readable without

@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { PaseoWorkspace } from "@getpaseo/client";
@@ -13,8 +13,30 @@ import { contributeSessionCreate, createSessionCreateService, type CreateClient 
 import { emptyProjects, readProjectFolder, type ProjectLibrary } from "../shared/project-folders";
 import { checkCreate, createOptionsSchema, createRequestSchema, readCreateOptions, type CreateRequest } from "../shared/session-create";
 
+const statDev = vi.hoisted(() => ({ value: null as bigint | null }));
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const real = await importOriginal<typeof import("node:fs/promises")>();
+  const mockedStat = (async (...args: unknown[]) => {
+    const [path, options] = args as [Parameters<typeof real.stat>[0], { bigint?: boolean } | undefined];
+    const stats = options?.bigint ? await real.stat(path, { bigint: true }) : await real.stat(path);
+    if (statDev.value === null) return stats;
+    const copy = Object.create(Object.getPrototypeOf(stats), Object.getOwnPropertyDescriptors(stats));
+    Object.defineProperty(copy, "dev", { value: options?.bigint ? statDev.value : Number(statDev.value), enumerable: true, configurable: true });
+    return copy;
+  }) as typeof real.stat;
+  return { ...real, stat: mockedStat };
+});
+
+const digest = (parts: string[]) => "folder:" + createHash("sha256").update(JSON.stringify(parts)).digest("hex");
+async function oldFormId(hostId: string, path: string, requested?: string) {
+  const canonical = await realpath(path);
+  const info = await stat(canonical, { bigint: true });
+  return digest([hostId, canonical, String(info.dev), String(info.ino), ...(requested === undefined ? [] : [requested])]);
+}
+
 const roots: string[] = [];
 afterEach(async () => {
+  statDev.value = null;
   vi.unstubAllEnvs();
   for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true });
 });
@@ -86,6 +108,33 @@ async function fixture(adam = false) {
 }
 
 describe("project chat routing", () => {
+  it("saves a direct root and creates only in the matching, already bound Paseo workspace", async () => {
+    const s = await fixture(true);
+    const path = join(s.root, "volume");
+    await rename(s.cwd, path);
+    await symlink(path, s.cwd);
+    const { id, aliasId } = await inspectFolder("host", s.cwd, "verify");
+    const project = s.library.projects[0]!;
+    project.path = path;
+    s.library.selected = project.id = id;
+    expect((await s.service.options({ projectId: id })).enabled).toBe(false);
+    project.workspacePath = s.cwd;
+    expect((await s.service.options({ projectId: id })).enabled).toBe(false);
+    s.library.selected = project.id = aliasId!;
+    const options = await s.service.options({ projectId: aliasId! });
+    expect(options).toMatchObject({ enabled: true, desks: [{ cwd: s.cwd, lead: { ADHOC: "workspace" } }] });
+    const request = () => s.request({ ...quick, projectId: options.catalogProjectId! });
+    expect((await s.service.create(request())).state).toBe("verified");
+    project.path = s.root;
+    expect((await s.service.create(request())).state).toBe("refused");
+    project.path = path;
+    await rm(s.cwd);
+    await symlink(s.root, s.cwd);
+    expect((await s.service.create(request())).state).toBe("refused");
+    expect(s.create).toHaveBeenCalledOnce();
+    expect(s.provision).not.toHaveBeenCalled();
+  });
+
   it("keeps the native workspace path only after explicitly binding the moved folder", async () => {
     const s = await fixture(true);
     const destination = join(s.root, "moved");
@@ -108,6 +157,57 @@ describe("project chat routing", () => {
     expect((await s.service.create(request())).state).toBe("refused");
     expect(s.create).toHaveBeenCalledOnce();
     expect(s.provision).not.toHaveBeenCalled();
+  });
+
+  it("keeps New chat options and creation working after the device number changes", async () => {
+    const s = await fixture();
+    const realDev = (await stat(s.cwd, { bigint: true })).dev;
+    statDev.value = realDev + 1n;
+    const options = await s.service.options({ projectId: s.id });
+    expect(options).toMatchObject({ enabled: true, desks: [{ cwd: s.cwd, lead: { ADHOC: "workspace" } }] });
+    const input = s.request({ ...quick, projectId: options.catalogProjectId! });
+    expect(await s.service.create(input)).toMatchObject({ state: "verified", agentId: s.created.id });
+    expect(s.create).toHaveBeenCalledOnce();
+    expect(s.provision).not.toHaveBeenCalled();
+  });
+
+  it("accepts a saved old-form direct token without reporting a readback difference", async () => {
+    const s = await fixture();
+    const oldId = await oldFormId("host", s.cwd);
+    s.library.selected = s.library.projects[0]!.id = oldId;
+    const options = await s.service.options({ projectId: oldId });
+    expect(options.enabled).toBe(true);
+    const input = s.request({ ...quick, projectId: options.catalogProjectId! });
+    expect(await s.service.create(input)).toMatchObject({ state: "verified", agentId: s.created.id });
+    expect(s.create).toHaveBeenCalledOnce();
+    expect(s.provision).not.toHaveBeenCalled();
+  });
+
+  it("accepts a saved old-form workspacePath alias token without reporting a readback difference", async () => {
+    const s = await fixture(true);
+    const path = join(s.root, "volume");
+    await rename(s.cwd, path);
+    await symlink(path, s.cwd);
+    const oldAlias = await oldFormId("host", s.cwd, s.cwd);
+    const project = s.library.projects[0]!;
+    project.path = path;
+    project.workspacePath = s.cwd;
+    s.library.selected = project.id = oldAlias;
+    const options = await s.service.options({ projectId: oldAlias });
+    expect(options).toMatchObject({ enabled: true, desks: [{ cwd: s.cwd, lead: { ADHOC: "workspace" } }] });
+    const input = s.request({ ...quick, projectId: options.catalogProjectId! });
+    expect(await s.service.create(input)).toMatchObject({ state: "verified", agentId: s.created.id });
+    expect(s.create).toHaveBeenCalledOnce();
+    expect(s.provision).not.toHaveBeenCalled();
+  });
+
+  it("refuses an old-form token after the device number changes", async () => {
+    const s = await fixture();
+    const oldId = await oldFormId("host", s.cwd);
+    s.library.selected = s.library.projects[0]!.id = oldId;
+    const realDev = (await stat(s.cwd, { bigint: true })).dev;
+    statDev.value = realDev + 1n;
+    expect((await s.service.options({ projectId: oldId })).enabled).toBe(false);
   });
 
   it.each(["before dispatch", "after dispatch", "different selection", "missing folder"] as const)
@@ -281,7 +381,7 @@ describe("project chat routing", () => {
     const context = { paseo: s.client, signal: new AbortController().signal };
     const hook = (name: string) => addHook.mock.calls.find(([key]) => key === name)![1];
     const open = await hook("agent.open.before")({ request: { ...agent, agentId: agent.id, purpose: "interactive", tools: [] } }, context);
-    expect(open.tools.map((tool: { name: string }) => tool.name)).toEqual(["propose_chat_topic"]);
+    expect(open.tools.map((tool: { name: string }) => tool.name)).toEqual(["propose_chat_topic", "set_chat_key", "offer_new_lsa"]);
     const turn = () => hook("agent.turn.after")({ agent, turnId: "turn", outcome: { kind: "completed" } }, context);
     await turn();
     expect(update).not.toHaveBeenCalled();

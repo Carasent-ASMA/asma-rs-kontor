@@ -25,15 +25,25 @@ Resolve the surface first with the
 [transition rule](references/orchestration-surface-transition.md#orchestration-surface-transition-rule).
 This skill applies to `workflow: kontor` plans; a `workflow: free` plan follows
 only the safety floor plus the pieces it asks for
-([workflow field](../../../docs/WORKFLOW.md#1-words-before-rules)).
+([workflow field](../../../_docs/WORKFLOW.md#1-words-before-rules)).
 The short `orchestration` field
 ([plan field](../../../workflow/templates/plan.md)) never replaces the paired
 governance marker.
 
 ## Paseo-direct procedure (default surface)
 
-The baton is the tracker epic with its plan. The coordinator (Adam on new work,
-the TPM seat on existing work):
+The baton is the tracker epic with its plan. Agreed work goes to a Kontor team
+by default: a builder makes the change and an independent tester checks it.
+The lead designs, gives the orders, checks the results and reports, and the
+lead architect (LSA) does the work personally only under the
+[direct LSA delivery](../../../_docs/WORKFLOW.md#direct-lsa-delivery)
+exceptions, naming the reason. This gives no other role any authority. A plan
+or a question is not a go-ahead. On Paseo-direct work, send a correction to the
+same worker with `fleet dispatch` and a new goal ID; a chat message is only for
+a hint while the job is open. On a Kontor-governed epic, a correction goes
+through the TPM and the gates.
+
+The coordinator (Adam on new work, the TPM seat on existing work):
 
 1. Passes the [entry gate](#entry-gate).
 2. Reconciles the tracker task graph against the plan's waves.
@@ -107,13 +117,18 @@ may give the operator combined LSA/TPM/lead responsibility.
 
 Applies to new work.
 
-- Seats heal and finish their own work; no one babysits them.
-- Only a real human decision that seats, advisors and committees cannot
-  resolve goes to `{{ project.decision_authorities.platform }}`. No status
-  questions, no "what next" questions, no heartbeat-like pings.
-- When a real decision is missing: notify `{{ project.decision_authorities.platform }}`,
-  start advisor children the decision owner can talk to, and stop only the
-  blocked ticket and the tickets that depend on it. All other work keeps moving.
+- Own the agreed outcome through authorized delivery and verification.
+  [Recover within the mandate](../../../_docs/WORKFLOW.md#after-the-human-team-says-go).
+  Check the original effect, available remedies and remaining budget.
+  A routine correction, handoff or eligible fallback needs no new approval.
+- Keep one decision with the original operation in the owning plan or issue.
+  Check for an existing answer or pending request before asking. Share a
+  valid answer across coordinators. Reopen only on material change.
+- Consult on the [defined triggers](../agent-dispatch/SKILL.md#adam-lsa-and-advisor-triggers).
+  Take a reserved decision directly to its owner. For platform matters
+  that is `{{ project.decision_authorities.platform }}`. When safe authority
+  runs out, give the evidence, options, recommendation and resume condition
+  once. Hold only dependent work. Silence grants nothing.
 - Merge, build and release happen only as `{{ project.merge_authority.role }}`
   grants under `{{ project.merge_authority.policy }}`. Without a grant, prepare
   the change and stop at the gate.
@@ -206,14 +221,14 @@ This heading stays as a stable inbound anchor.
 
 Before dispatching work:
 
-1. Read the project entry file, the Paseo watchdog/recovery policy at
-   `<state-root>/supervision.yml` (sample
-   [`config/examples/paseo-supervision.yml`](../../../config/examples/paseo-supervision.yml)),
-   and the TPM cadence profile (`{{ project.supervision }}` in the selected
-   config folder); for Paseo-direct placement, the
+1. Read the project entry file and the TPM cadence profile
+   (`{{ project.supervision }}` in the selected config folder).
+   For Paseo-direct follow the
    [native placement reference](references/paseo-direct-native-placement.md).
-   The two supervision files stay distinct; `project.supervision` is not the
-   Paseo watchdog policy.
+   For governed runs check the daemon's optional watchdog policy at
+   `<config-dir>/paseo-supervision.yml`. Absence leaves automatic succession
+   off. The [example](../../../config/examples/paseo-supervision.yml)
+   enables it and requires explicit adoption.
 2. For memory context, follow the project's
    [experience-memory procedure](../experience-memory/SKILL.md): cite the
    existing frozen binding or use bounded eligible recall after verifying its

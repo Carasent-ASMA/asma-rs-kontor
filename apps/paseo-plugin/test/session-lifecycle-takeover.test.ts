@@ -7,7 +7,7 @@ import { createProceduralTakeover, takeoverCheckout, takeoverHash } from "../ser
 import { takeoverModeSchema, type ProceduralAdmission } from "../shared/procedural-takeover";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { cp, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -18,8 +18,11 @@ import { discoverCanonical } from "../server/session-canonical";
 import { promotionRecordSchema } from "../shared/session-promotion";
 import * as readSources from "../server/read-sources";
 import * as teamsAdapter from "../server/teams-source-adapter";
-import { createStateRoot, createSessionCreateService, SCOPE_LABEL_RULE, personaVersion, reissuePersona, type JiraSearch } from "../server/session-create";
+import { createStateRoot, createSessionCreateService, personaVersion, reissuePersona, type JiraSearch } from "../server/session-create";
+import { SCOPE_LABEL_RULE } from "./prompt-expectations";
 import { createPromotionService } from "../server/session-promotion";
+import { activate, builtinCatalog, loadPromptCatalog, preview, promptsRoot, resolveSessionPrompts, unbind, type PromptCatalog } from "../server/session-prompts";
+import { DEFAULT_SESSION_PROMPTS_YAML } from "../server/session-prompts-default";
 import { contributeSessionSwitch } from "../server/session-switch";
 import { contributeSessionRename } from "../server/session-rename";
 import { switchProvider } from "../shared/session-switch";
@@ -81,7 +84,8 @@ async function host({ predecessor = agent("agent-1"), others = [] as Agent[], ar
         refresh: async () => id === workspace.id ? workspace : null,
         agents: { create: async (input: { idempotencyKey: string; title: string; labels: Record<string, string>; config: { provider: string; modeId?: string; thinkingOptionId?: string; featureValues?: Record<string, string | boolean> }; prompt?: string }) => {
           effects.create.push(input);
-          const [provider, model] = input.config.provider.split("/");
+          const [provider, ...modelParts] = input.config.provider.split("/");
+          const model = modelParts.join("/");
           const successor = agent(`successor-${++created}`, { title: input.title, labels: input.labels, provider, model, cwd: workspace.workspaceDirectory!, workspaceId: id,
             currentModeId: input.config.modeId, effectiveThinkingOptionId: input.config.thinkingOptionId, status: successorStatus as Agent["status"], lastError: undefined,
             pendingPermissions: successorPendingPermissions,
@@ -627,13 +631,24 @@ describe("takeover review", () => {
     expect(reads).toBe(1);
   });
 
-  it("offers a model choice when operator profiles cannot be read and no chain is recorded", async () => {
+  it("recovers an interrupted profile read on the same binding without dispatching during review", async () => {
+    const h = await host();
+    const discovery = vi.fn(h.deps.operatorFleetDiscovery)
+      .mockRejectedValueOnce(Object.assign(new Error("interrupted"), { code: "EINTR" }));
+    h.deps.operatorFleetDiscovery = discovery;
+    const review = await h.service.review({ agentId: "agent-1", bindingKey: KEY });
+    expect(discovery).toHaveBeenCalledTimes(2);
+    expect(review).toMatchObject({ state: "ready", association: { bindingKey: KEY } });
+    expect([...h.effects.archive, ...h.effects.create, ...h.effects.send]).toEqual([]);
+  });
+
+  it("holds an unreadable catalog without asking for a model when no chain is recorded", async () => {
     const h = await host();
     h.deps.operatorFleetDiscovery = async () => { throw new Error("Source ID is not an authorized Teams adapter entry in the host catalog"); };
     const review = await h.service.review({ agentId: "agent-1", bindingKey: null });
-    expect(review).toMatchObject({ state: "choose", successor: null, association: { bindingKey: null, source: null, choices: [] } });
+    expect(review).toMatchObject({ state: "unknown", successor: null, association: { bindingKey: null, source: null, choices: [] } });
     expect(review.message).toContain("Source ID is not an authorized Teams adapter entry in the host catalog");
-    expect(review.message).toContain("Take over model menu");
+    expect(review.message).not.toContain("Take over model menu");
     expect([h.effects.archive, h.effects.create, h.effects.send, h.effects.resolve, h.effects.detach]).toEqual([[], [], [], [], []]);
     expect([...h.agents.keys()]).toEqual(["agent-1"]);
   });
@@ -2181,18 +2196,127 @@ describe("PR506 review rework", () => {
     expect(await h.apply(review)).toMatchObject({ state: "succeeded" });
     const successor = [...h.agents.values()].find((entry) => entry.id !== predecessor.id)!;
     expect(successor.title).toBe(title);
-    expect(successor.labels).toMatchObject({ role: "LSA", epic: "ASMA-100", "title.auto": title, persona: personaVersion("lsa-bound", true) });
+    expect(successor.labels).toMatchObject({ role: "LSA", epic: "ASMA-100", "title.auto": title, persona: personaVersion("lsa-bound", true),
+      "persona.revision": builtinCatalog(DEFAULT_SESSION_PROMPTS_YAML).builtin.revision });
     const config = h.effects.create[0]!.config as { systemPrompt?: string };
     expect(config.systemPrompt).toContain("and the orchestration label its owning workflow prescribes for that launch");
-    expect(config.systemPrompt).toContain("Coordinate authorized releases through the assigned delivery SWE.");
-    expect(config.systemPrompt).toContain("Lead status gives no installation authority.");
+    // ASMA-9626: an upgraded LSA successor carries operator-requested delivery, never the removed delivery-seat bans.
+    expect(config.systemPrompt).toContain("The operator's own explicit request in this session is sufficient task authority for you to deliver the agreed work, including the merging, release and installation that the request asks for and the relevant prerequisite recovery and issue work. Merging, release and installation that the request covers need no delivery-seat handoff and no PR review desk.");
+    expect(config.systemPrompt).toContain("Before acting, confirm the request is the operator's own message in this session.");
     expect(config.systemPrompt).toContain("No release grant authorizes scheduler changes.");
-    expect(config.systemPrompt).toContain("No package installs, hook installs or scheduler writes.");
-    expect(config.systemPrompt).toContain("never restore or install packages personally.");
+    expect(config.systemPrompt).toContain("No hook installs or scheduler writes.");
+    expect(config.systemPrompt).toContain("never under a release grant.");
     expect(config.systemPrompt).toContain("Suspend only the affected operation or scope and continue unrelated work within existing authorization.");
+    expect(config.systemPrompt).not.toContain("Coordinate authorized releases through the assigned delivery SWE.");
+    expect(config.systemPrompt).not.toContain("never restore or install packages personally.");
     expect(config.systemPrompt).not.toContain("Never write a kontor.* label or an orchestration label.");
     expect(h.agents.get(predecessor.id)!.archivedAt).not.toBeNull();
     expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([1, 1, 1]);
+  });
+
+  // ASMA-9626: a bound LSA the ASMA-9561 host started carries that retired default's full revision as its pin.
+  const RETIRED_DEFAULT = "a6512f562c64fd19453e2a6599d97027ba867a0b12065c1c57915434223bf332";
+  it.each([
+    ["the exact retired template", "kontor-lsa-bound@ef62c1f8b151", true],
+    ["the exact retired bootstrap template", "kontor-lsa-bound+bootstrap@ef62c1f8b151", true],
+    ["the new template", personaVersion("lsa-bound", true), false],
+    ["an older unrelated template", "kontor-lsa-bound@45f06ec082fe", false],
+    ["another kind's retired template", "kontor-lsa-bound@14af94c4d850", false],
+  ] as const)("takes over a retired-default pinned bound LSA only with %s", async (_name, persona, accepted) => {
+    const requestId = "0f1e2d3c-4b5a-4968-8776-655443322113", title = "LSA • ASMA-100 • Route review";
+    const predecessor = agent("agent-1", { title, labels: { role: "LSA", epic: "ASMA-100", "title.auto": title, persona, "persona.revision": RETIRED_DEFAULT, "create.request": requestId } });
+    const h = await host({ predecessor, workspace: { ...WORKSPACE, name: "LSA" }, targetProvider: "claude" });
+    h.deps.create = { ...h.deps.create, record: async () => ({
+      request: { requestId, title, cwd: predecessor.cwd, workspaceId: predecessor.workspaceId!, labels: predecessor.labels!, provider: predecessor.provider, model: predecessor.model!, effort: "high", modeId: "default", at: "2026-12-18T08:00:00Z" },
+      outcome: { requestId, state: "verified", title, agentId: predecessor.id, workspaceId: predecessor.workspaceId!, message: "Verified", differences: [], persona: "supported", checkedAt: "2026-12-18T08:00:00Z" },
+    }) };
+    const review = await h.ready();
+    if (!accepted) {
+      expect(review).toMatchObject({ state: "refused", message: expect.stringContaining("not a revision this project can reissue") });
+      expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([0, 0, 0]);
+      return;
+    }
+    expect(review.state, review.message).toBe("ready");
+    expect(await h.apply(review)).toMatchObject({ state: "succeeded" });
+    const successor = [...h.agents.values()].find((entry) => entry.id !== predecessor.id)!;
+    // Only the retired hashes are kept, so the successor is issued, and pinned, as the current compiled-in default.
+    expect(successor.labels).toMatchObject({ persona: personaVersion("lsa-bound", true), "persona.revision": builtinCatalog(DEFAULT_SESSION_PROMPTS_YAML).builtin.revision });
+    const config = h.effects.create[0]!.config as { systemPrompt?: string };
+    expect(config.systemPrompt).toContain("The operator's own explicit request in this session is sufficient task authority for you to deliver the agreed work, including the merging, release and installation that the request asks for and the relevant prerequisite recovery and issue work. Merging, release and installation that the request covers need no delivery-seat handoff and no PR review desk.");
+    expect(config.systemPrompt).not.toContain("Coordinate authorized releases through the assigned delivery SWE.");
+    expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([1, 1, 1]);
+  });
+
+  it.each(["active", "default", "unknown", "foreign"] as const)("reissues exactly the pinned %s revision, its messages included, when two revisions differ only in messages", async (pinned) => {
+    const builtin = builtinCatalog(DEFAULT_SESSION_PROMPTS_YAML).builtin;
+    const current = resolveSessionPrompts(DEFAULT_SESSION_PROMPTS_YAML.replace("Handoff summary from the source session", "Messages-only handoff"));
+    expect(current.templates).toEqual(builtin.templates);
+    const catalog: PromptCatalog = { builtin, current, projectKey: pinned === "foreign" ? "EXM" : "ASMA", active: null, problem: null, known: [builtin, current] };
+    const pin = pinned === "active" || pinned === "foreign" ? current.revision : pinned === "default" ? builtin.revision : "f".repeat(64);
+    const requestId = "0f1e2d3c-4b5a-4968-8776-655443322112", title = "LSA • ASMA-100 • Route review";
+    const predecessor = agent("agent-1", { title, labels: { role: "LSA", epic: "ASMA-100", "title.auto": title, persona: personaVersion("lsa-bound", true), "persona.revision": pin, "create.request": requestId } });
+    const h = await host({ predecessor, workspace: { ...WORKSPACE, name: "LSA" }, targetProvider: "claude" });
+    const reader = vi.fn(async () => catalog);
+    h.deps.prompts = reader;
+    h.deps.create = { ...h.deps.create, record: async () => ({
+      request: { requestId, title, cwd: predecessor.cwd, workspaceId: predecessor.workspaceId!, labels: predecessor.labels!, provider: predecessor.provider, model: predecessor.model!, effort: "high", modeId: "default", at: "2026-10-25T08:00:00Z" },
+      outcome: { requestId, state: "verified", title, agentId: predecessor.id, workspaceId: predecessor.workspaceId!, message: "Verified", differences: [], persona: "supported", checkedAt: "2026-10-25T08:00:00Z" },
+    }) };
+    const review = await h.ready();
+    expect(reader).toHaveBeenCalledWith(WORKSPACE.projectId);
+    if (pinned === "unknown" || pinned === "foreign") {
+      expect(review).toMatchObject({ state: "refused", message: expect.stringContaining(pinned === "foreign"
+        ? "outside this project's prompt binding" : "not a revision this project can reissue") });
+      expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([0, 0, 0]);
+      return;
+    }
+    expect(review.state, review.message).toBe("ready");
+    expect(await h.apply(review)).toMatchObject({ state: "succeeded" });
+    const successor = [...h.agents.values()].find((entry) => entry.id !== predecessor.id)!;
+    expect(successor.labels).toMatchObject({ persona: personaVersion("lsa-bound", true), "persona.revision": pin });
+    const sent = String(h.effects.create[0]!.prompt);
+    expect(sent).toContain(pinned === "active" ? "Messages-only handoff" : "Handoff summary from the source session");
+    expect(sent).not.toContain(pinned === "active" ? "Handoff summary from the source session" : "Messages-only handoff");
+  });
+
+  it.each(["issued", "later"] as const)("after its Paseo project is unbound, takes over a session pinned to the %s messages-only revision only if that project issued it", async (pinned) => {
+    const scratch = await mkdtemp(join(tmpdir(), "kontor-unbound-")); dirs.push(scratch);
+    const config = join(scratch, "exm"), state = promptsRoot(join(scratch, "paseo"));
+    await cp(join(__dirname, "..", "..", "..", "config", "examples"), config, { recursive: true });
+    const source = join(config, "packs", "session-prompts.yml"), defaultText = await readFile(source, "utf8");
+    await writeFile(source, defaultText.replace("Handoff summary from the source session", "Messages-only handoff"));
+    const issued = (await preview({ configDir: config })).revision;
+    await activate(state, { configDir: config, revision: issued, expectedActive: "none", paseoProjects: [WORKSPACE.projectId] });
+    await unbind(state, { configDir: config, paseoProjects: [WORKSPACE.projectId] });
+    // A revision the project retains after the unbind, active for another Paseo project, was never issued here.
+    await writeFile(source, defaultText.replace("Handoff summary from the source session", "Later handoff"));
+    const later = (await preview({ configDir: config })).revision;
+    await activate(state, { configDir: config, revision: later, expectedActive: issued, paseoProjects: ["prj-other"] });
+    const pin = pinned === "issued" ? issued : later;
+
+    const requestId = "0f1e2d3c-4b5a-4968-8776-655443322113", title = "LSA • ASMA-100 • Route review";
+    const predecessor = agent("agent-1", { title, labels: { role: "LSA", epic: "ASMA-100", "title.auto": title, persona: personaVersion("lsa-bound", true), "persona.revision": pin, "create.request": requestId } });
+    const h = await host({ predecessor, workspace: { ...WORKSPACE, name: "LSA" }, targetProvider: "claude" });
+    h.deps.prompts = (paseoProject) => loadPromptCatalog(state, DEFAULT_SESSION_PROMPTS_YAML, paseoProject);
+    h.deps.create = { ...h.deps.create, record: async () => ({
+      request: { requestId, title, cwd: predecessor.cwd, workspaceId: predecessor.workspaceId!, labels: predecessor.labels!, provider: predecessor.provider, model: predecessor.model!, effort: "high", modeId: "default", at: "2026-10-25T08:00:00Z" },
+      outcome: { requestId, state: "verified", title, agentId: predecessor.id, workspaceId: predecessor.workspaceId!, message: "Verified", differences: [], persona: "supported", checkedAt: "2026-10-25T08:00:00Z" },
+    }) };
+    // New launches in the unbound Paseo project use the compiled-in default.
+    const now = await loadPromptCatalog(state, DEFAULT_SESSION_PROMPTS_YAML, WORKSPACE.projectId);
+    expect([now.projectKey, now.current!.revision]).toEqual([null, builtinCatalog(DEFAULT_SESSION_PROMPTS_YAML).builtin.revision]);
+    const review = await h.ready();
+    if (pinned === "later") {
+      expect(review).toMatchObject({ state: "refused", message: expect.stringContaining("not a revision this project can reissue") });
+      expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([0, 0, 0]);
+      return;
+    }
+    expect(review.state, review.message).toBe("ready");
+    expect(await h.apply(review)).toMatchObject({ state: "succeeded" });
+    const successor = [...h.agents.values()].find((entry) => entry.id !== predecessor.id)!;
+    expect(successor.labels).toMatchObject({ persona: personaVersion("lsa-bound", true), "persona.revision": issued });
+    expect(String(h.effects.create[0]!.prompt)).toContain("Messages-only handoff");
+    expect(String(h.effects.create[0]!.prompt)).not.toContain("Later handoff");
   });
 
   it.each([
@@ -2905,6 +3029,40 @@ it("keeps an exact confirmed opening title while reconciling the operator title 
   expect(await h.fence()).toEqual([]);
 });
 
+it("takes over a renamed lead chat whose visible title carries its jira.issue key while title.auto stays ADHOC", async () => {
+  const requestId = randomUUID(), autoTitle = "LSA • ADHOC • CHECK THE PARSER", visibleTitle = "LSA • ASMA-123 • CHECK THE PARSER";
+  const original = "LSA • ADHOC • NEW CONVERSATION ABCDEF12";
+  const creationLabels = { role: "LSA", "create.request": requestId, "title.auto": original, persona: personaVersion("lsa-chat", true) };
+  for (const jiraLabel of [undefined, "ASMA-999"]) {
+    const predecessor = agent("chat-keyed", { title: visibleTitle,
+      labels: { ...creationLabels, "title.auto": autoTitle, ...(jiraLabel ? { "jira.issue": jiraLabel } : {}) } });
+    const h = await host({ predecessor, workspace: { ...WORKSPACE, name: "ADHOC" }, targetProvider: "claude" });
+    const record = { request: { requestId, title: original, openingChat: true, autoTopic: true, projectId: WORKSPACE.projectId,
+      cwd: predecessor.cwd, workspaceId: predecessor.workspaceId!, labels: creationLabels,
+      provider: predecessor.provider, model: predecessor.model!, effort: "high", modeId: "default", at: "2026-10-25T08:00:00Z" },
+      outcome: { requestId, state: "verified" as const, title: original, agentId: predecessor.id, workspaceId: predecessor.workspaceId!,
+        message: "Created and verified", differences: [], persona: "supported" as const, checkedAt: "2026-10-25T08:00:00Z" } };
+    h.deps.create = { ...h.deps.create, record: async () => record };
+    const review = () => h.service.review({ agentId: predecessor.id, bindingKey: null, route: { provider: "claude", model: "claude-opus-5", effort: "xhigh" } });
+    const dir = join(h.createRoot, "topics");
+    await makeDirectory(dir, { recursive: true });
+    await writeFile(join(dir, requestId + ".named"), predecessor.id);
+    await writeFile(join(dir, requestId + ".confirmed"), JSON.stringify({ requestId, agentId: predecessor.id, title: autoTitle, creation: hash(JSON.stringify(record)) }));
+    const accepted = await review();
+    expect(accepted.state, accepted.message).toBe("ready");
+    expect(accepted.successor?.title).toBe(visibleTitle);
+    await writeFile(join(dir, requestId + ".confirmed"), JSON.stringify({ requestId, agentId: predecessor.id, title: visibleTitle, creation: hash(JSON.stringify(record)) }));
+    expect((await review()).state).toBe("ready");
+    expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([0, 0, 0]);
+    expect(await h.fence()).toEqual([]);
+    const applied = await h.apply(await review());
+    expect(applied, applied.message).toMatchObject({ state: "succeeded", phase: "done" });
+    const successor = [...h.agents.values()].find((entry) => entry.id !== predecessor.id)!;
+    expect(successor.title).toBe(visibleTitle);
+    expect(successor.labels).toMatchObject({ "title.auto": autoTitle, "jira.issue": "ASMA-123" });
+  }
+});
+
 describe("created and promoted lead refresh under supported takeover", () => {
   const originalTitle = "LSA • ADHOC • Route review";
   const epicSearch: JiraSearch = async ({ query }) => ({
@@ -2929,7 +3087,7 @@ describe("created and promoted lead refresh under supported takeover", () => {
     expect(await promotion.promote({ requestId: randomUUID(), agentId: source.id, epic: "ASMA-100" })).toMatchObject({ state: "promoted" });
     if (variation === "provider-switch") {
       const handle = vi.fn();
-      const stop = contributeSessionSwitch({ handle } as unknown as PluginServerContext, { paseoHost: "fixture" }, async () => ({ createHostClient: () => ({
+      const { stop } = contributeSessionSwitch({ handle } as unknown as PluginServerContext, { paseoHost: "fixture" }, async () => ({ createHostClient: () => ({
         connect: async () => {}, close: async () => {},
         getLastServerInfoMessage: () => ({ serverId: "fixture-host", features: { providerSwitching: true } }),
         switchAgentProvider: async (id: string, options: { provider: string; model?: string | null; modeId?: string | null; thinkingOptionId?: string | null }) => {
@@ -2984,7 +3142,7 @@ describe("created and promoted lead refresh under supported takeover", () => {
     const recordLabels = { ...labels, ...opts.recordLabelsExtra };
     const predecessor = agent("agent-history", { title: opts.displayTitle ?? "Operator display name", status: "idle", provider: "claude", model: "opus",
       labels: { ...labels, ...opts.liveLabels }, ...opts.livePatch });
-    const h = await host({ predecessor, workspace: { ...WORKSPACE, name: opts.liveWorkspace ?? workspace, title: null }, targetProvider: "claude" });
+    const h = await host({ predecessor, workspace: { ...WORKSPACE, name: opts.liveWorkspace ?? workspace, title: null }, targetProvider: "claude", features: opts.livePatch?.features });
     const base = { requestId, title, cwd: predecessor.cwd, workspaceId: predecessor.workspaceId!, labels: recordLabels, provider: "claude", model: "opus", effort: "high", modeId: "default", at: "2026-10-25T08:00:00Z" };
     const request = shape === "adam-v1"
       ? { requestId, topic: "Route review", workspaceId: predecessor.workspaceId!, provider: "claude", model: "opus", effort: "high", modeId: "default", title, cwd: predecessor.cwd, labels: recordLabels, at: base.at, ...opts.recordExtra }
@@ -3000,6 +3158,82 @@ describe("created and promoted lead refresh under supported takeover", () => {
     }
     return { h, predecessor, record, requestId, labels };
   }
+  async function dsfTakeover(fault = "") {
+    const opencode = "opencode", model = "deepseek/deepseek-flash", mode = "kontor-epic", effort = "max";
+    const features = [{ type: "toggle" as const, id: "auto_accept", label: "Auto accept", value: true }];
+    const { h, predecessor } = await historicalSeat({ shape: "adam-v1", persistRecord: true, livePatch: {
+      provider: opencode, model, currentModeId: mode, effectiveThinkingOptionId: effort, features, lastError: undefined,
+    }, recordExtra: { provider: opencode, model, modeId: mode, effort }, outcomePatch: { persona: "unverified" } });
+    const snapshot = async () => ({ ...SNAPSHOT, generatedAt: new Date().toISOString(), entries: [{
+      ...SNAPSHOT.entries[0]!, provider: opencode, defaultModeId: mode,
+      modes: [{ id: mode, label: "Epic", colorTier: "safe" }],
+      models: [{ provider: opencode, id: model, label: "Flash", thinkingOptions: [{ id: effort, label: "Max" }] }],
+    }] });
+    h.deps.snapshot = h.client.providers.snapshot = snapshot;
+    h.deps.openCodeHost = async () => fault === "offline" ? null : { serverId: "host", version: fault === "version" ? "0.19.1" : "0.21.6" };
+    const ref = h.client.agents.ref;
+    h.client.agents.ref = id => {
+      const handle = ref(id);
+      if (id === predecessor.id) return handle;
+      const created = h.effects.create.at(-1)!;
+      const prompt = (created.config as { systemPrompt: string }).systemPrompt;
+      const reply = prompt?.match(/KONTOR-ACCEPTED-[a-f0-9]{32}/)?.[0] ?? "";
+      const successor = h.agents.get(id)!;
+      const sessionId = "session-" + id;
+      successor.persistence = { provider: opencode, sessionId, metadata: { systemPrompt: fault === "prompt" ? "different" : prompt + "\nHost footer" } };
+      successor.runtimeInfo = { provider: opencode, sessionId, model: fault === "model" ? "other" : model, modeId: mode, thinkingOptionId: effort };
+      return { ...handle, timeline: { refetch: async () => {
+        const entries = h.timelines.get(id)!;
+        const user = { ...entries[0], provider: opencode, turnId: "bootstrap" };
+        const answer = { item: { type: "assistant_message", text: fault === "reply" ? "ok" : reply },
+          provider: fault === "provider" ? "other" : opencode, turnId: fault === "turn" ? "other" : "bootstrap" };
+        const agent = fault === "session" ? { ...successor, persistence: { ...successor.persistence, sessionId: "other" } } : successor;
+        return { agent, entries: [user, answer, ...entries.slice(1)] } as never;
+      } } };
+    };
+    const review = await h.service.review({ agentId: predecessor.id, bindingKey: null,
+      route: { provider: opencode, model, effort, featureValues: { auto_accept: true } } });
+    return { h, review, predecessor };
+  }
+
+  it("takes over a renamed historical ADAM lead on explicit DSF with verified instructions exactly once", async () => {
+    const { h, review } = await dsfTakeover();
+    expect(review.state, review.message).toBe("ready");
+    const result = await h.apply(review);
+    expect(result, result.message).toMatchObject({ state: "succeeded" });
+    expect(await h.apply(review)).toEqual(result);
+    expect(h.effects.create[0]).toMatchObject({ title: "Operator display name",
+      labels: { persona: personaVersion("lsa-ad-hoc", true), "title.auto": originalTitle },
+      config: { provider: "opencode/deepseek/deepseek-flash", modeId: "kontor-epic", thinkingOptionId: "max",
+        featureValues: { auto_accept: true }, systemPrompt: expect.stringContaining(SCOPE_LABEL_RULE) },
+      prompt: expect.stringContaining(SUMMARY) });
+    expect(h.effects.create[0]?.prompt).not.toContain("KONTOR-ACCEPTED-");
+    expect(h.effects.create[0]?.prompt).not.toContain(SCOPE_LABEL_RULE);
+    expect((await h.deps.create.record(review.successor!.requestId))?.outcome?.persona).toBe("supported");
+    expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([1, 1, 1]);
+  });
+  it.each(["offline", "version", "drift"])("keeps the original before DSF retirement on host %s", async fault => {
+    const { h, review } = await dsfTakeover(fault);
+    if (fault === "drift") {
+      expect(review.state, review.message).toBe("ready");
+      h.deps.openCodeHost = async () => ({ serverId: "other", version: "0.21.6" });
+      expect((await h.apply(review)).state).toBe("refused");
+    } else {
+      expect(review.digest).toBeNull();
+      expect(review.state).toBe(fault === "offline" ? "unknown" : "refused");
+      expect(review.message).toContain(fault === "offline" ? "OpenCode host" : "Paseo version");
+    }
+    expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([0, 0, 0]);
+  });
+  it.each(["prompt", "reply", "turn", "session", "provider", "model"])("holds DSF continuation with a mismatched %s", async fault => {
+    const { h, review } = await dsfTakeover(fault);
+    expect(review.state, review.message).toBe("ready");
+    const result = await h.apply(review);
+    expect(result, result.message).toMatchObject({ state: "partial", phase: "verify" });
+    expect(await h.service.check(review.reviewId)).toEqual(result);
+    expect([h.effects.create.length, h.effects.send.length]).toEqual([1, 0]);
+  });
+
   async function writeLegacyBinding(h: Awaited<ReturnType<typeof host>>, sourceId: string, epic: string,
     opts: { agentId?: string; persona?: string; workspaceId?: string } = {}) {
     await makeDirectory(join(h.createRoot, "promotion-v1"), { recursive: true });
@@ -3331,7 +3565,8 @@ describe("created and promoted lead refresh under supported takeover", () => {
     expect(successor.labels).toMatchObject({ role: "LSA", epic: "ASMA-100", "title.auto": originalTitle, persona: personaVersion("lsa-chat", true) });
     const config = h.effects.create.at(-1)!.config as { systemPrompt?: string };
     expect(config.systemPrompt).toContain("and the orchestration label its owning workflow prescribes for that launch");
-    expect(config.systemPrompt).toContain("Coordinate authorized releases through the assigned delivery SWE.");
+    expect(config.systemPrompt).toContain("The operator's own explicit request in this session is sufficient task authority for you to deliver the agreed work, including the merging, release and installation that the request asks for and the relevant prerequisite recovery and issue work. Merging, release and installation that the request covers need no delivery-seat handoff and no PR review desk.");
+    expect(config.systemPrompt).not.toContain("Coordinate authorized releases through the assigned delivery SWE.");
     expect(config.systemPrompt).not.toContain("Never write a kontor.* label or an orchestration label.");
     expect(config.systemPrompt).toContain(`Your Paseo title is "${originalTitle}"`);
     if (variation === "operator-title" || variation === "operator-unprefixed-title") {
@@ -3356,9 +3591,10 @@ describe("created and promoted lead refresh under supported takeover", () => {
     const successor = [...h.agents.values()].find((entry) => entry.id !== sourceId)!;
     expect(successor.labels).toMatchObject({ role: "LSA", epic: "ASMA-100", "title.auto": originalTitle, persona: personaVersion("lsa-chat", true) });
     const config = h.effects.create.at(-1)!.config as { systemPrompt?: string };
-    expect(config.systemPrompt).toContain("Coordinate authorized releases through the assigned delivery SWE.");
-    expect(config.systemPrompt).toContain("Lead status gives no installation authority.");
-    expect(config.systemPrompt).toContain("never restore or install packages personally.");
+    expect(config.systemPrompt).toContain("The operator's own explicit request in this session is sufficient task authority for you to deliver the agreed work, including the merging, release and installation that the request asks for and the relevant prerequisite recovery and issue work. Merging, release and installation that the request covers need no delivery-seat handoff and no PR review desk.");
+    expect(config.systemPrompt).toContain("lead status alone gives no installation authority.");
+    expect(config.systemPrompt).not.toContain("Lead status gives no installation authority.");
+    expect(config.systemPrompt).not.toContain("never restore or install packages personally.");
     expect(config.systemPrompt).not.toContain("Never write a kontor.* label or an orchestration label.");
     expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([1, 1, 1]);
   });
@@ -3697,12 +3933,16 @@ describe("created and promoted lead refresh under supported takeover", () => {
   async function asPriorHostAdamSuccessor(first: FirstAdam, persona = PRIOR_ASMA_9520_ADHOC) {
     const successorId = first.successor.id, requestId = first.firstReview.successor!.requestId;
     const successor = first.h.agents.get(successorId)!;
-    first.h.agents.set(successorId, { ...successor, labels: { ...successor.labels, persona } });
+    // A prior host wrote only the persona label: no session-prompts revision pin.
+    const { "persona.revision": _pin, ...priorLabels } = successor.labels ?? {};
+    first.h.agents.set(successorId, { ...successor, labels: { ...priorLabels, persona } });
     await patchJsonFile(join(first.h.createRoot, `${requestId}.json`), (value) => {
       value.request.labels.persona = persona;
+      delete value.request.labels["persona.revision"];
     });
     await patchJsonFile(chainReviewPath(first), (value) => {
       value.pinned.spec.labels.persona = persona;
+      delete value.pinned.spec.labels["persona.revision"];
       if (value.review.successor) value.review.successor.persona = persona;
       value.review.digest = hash(JSON.stringify([value.nonce, value.review.reviewId, value.review.revision, value.review.agentId, value.pinned]));
     });
@@ -3749,9 +3989,10 @@ describe("created and promoted lead refresh under supported takeover", () => {
       "takeover.predecessor": prior.id, ...(bound ? { epic: "ASMA-100", "title.auto": keyedTitle } : {}) });
     if (!bound) expect(next.labels).not.toHaveProperty("epic");
     const prompt = (first.h.effects.create.at(-1)!.config as { systemPrompt?: string }).systemPrompt!;
-    expect(prompt).toContain("Coordinate authorized releases through the assigned delivery SWE.");
+    expect(prompt).toContain("The operator's own explicit request in this session is sufficient task authority for you to deliver the agreed work, including the merging, release and installation that the request asks for and the relevant prerequisite recovery and issue work. Merging, release and installation that the request covers need no delivery-seat handoff and no PR review desk.");
     expect(prompt).toContain("No release grant authorizes scheduler changes.");
-    expect(prompt).toContain("never restore or install packages personally.");
+    expect(prompt).toContain("restore declared dependencies only in isolation through the project's approved setup workflow, never under a release grant.");
+    expect(prompt).not.toContain("never restore or install packages personally.");
     expect(prompt).toContain("Preserve mandatory ticket-level stops.");
     if (bound) {
       expect(await discoverCanonical(first.h.client as never, first.h.createRoot, "ASMA-100")).toMatchObject({ kind: "one", agent: { id: next.id } });

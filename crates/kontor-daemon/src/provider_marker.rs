@@ -27,7 +27,7 @@
 //! every settings writer shares, refusing if the file changed since the plan
 //! was computed, so two writers cannot silently overwrite each other. A manual
 //! editor cannot take that lock: hand edits must happen with the daemon
-//! stopped, as `docs/CONFIGURATION.md` states. Neither function touches a
+//! stopped, as `_docs/CONFIGURATION.md` states. Neither function touches a
 //! runtime, a seat or the store: the whole correction is one member of one
 //! configuration file.
 

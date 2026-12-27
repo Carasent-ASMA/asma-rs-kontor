@@ -81,7 +81,8 @@ other two.
 | [`tracker-linked-creation`](tracker-linked-creation/SKILL.md) | Create, link or reconcile a tracker epic and its tasks under the content contracts. |
 | [`long-task-commit-checkpoints`](long-task-commit-checkpoints/SKILL.md) | Branch, checkpoint, publish and land a long or multi-phase job. |
 | [`kontor-communication`](kontor-communication/SKILL.md) | Write comments, notices, reviews, fix requests, status messages and handoffs. |
-| [`pr-review`](pr-review/SKILL.md) | Review, re-review, fix and merge a pull request through the PR review desk. |
+| [`kontor-product-ux`](kontor-product-ux/SKILL.md) | Design or review the Kontor product interface. |
+| [`pr-review`](pr-review/SKILL.md) | Review a PR directly, distinguish desk advice from keeper handoffs and verify acceptance before merge. |
 | [`committee-protocol`](committee-protocol/SKILL.md) | Run a formal committee with read-only seats, contrasting reviewers and a fresh judge. |
 | [`seat-cards`](seat-cards/SKILL.md) | Brief a role from its card, map role code, fleet slot, seed role and seat label, and apply the release installation boundary. |
 | [`experience-memory`](experience-memory/SKILL.md) | Propose and verify an evidence-backed experience from settled work. |
@@ -123,7 +124,7 @@ in the pack copy named below, not carried as a stale fact.
 | Row | Source skill | Disposition |
 | --- | --- | --- |
 | WP03-INV-01 | `epic-orchestration`, `orchestration-surface-transition` | Project-specific named authorities and personal escalation wording are replaced by `{{ project.decision_authorities.platform }}`; the parameter value names the platform authority, and the skill names no person. The architecture/ADR authority part belongs to WP-04. |
-| WP03-INV-02 | `epic-orchestration`, `paseo-direct-native-placement`, `seat-handoff` | The TPM cadence profile is `{{ project.supervision }}`; the Paseo watchdog/recovery policy is `<state-root>/supervision.yml`, sampled by `config/examples/paseo-supervision.yml`. One key does not stand for both files, and neither is a mirror of an owner-local state file. |
+| WP03-INV-02 | `epic-orchestration`, `paseo-direct-native-placement`, `seat-handoff` | The selected TPM cadence profile is `{{ project.supervision }}`. The daemon reads its optional watchdog policy from `<config-dir>/paseo-supervision.yml`. Paseo-direct requires no daemon policy. |
 | WP03-INV-03 | `agent-dispatch` | Host asset paths, account/keychain items and the real worktree example are removed; host values belong in `host.yml`, and examples use synthetic paths. |
 | WP03-INV-04 | `mini-project-kickoff`, `tracker-linked-creation` | Tracker scope is `{{ project.tracker.project_key }}`; issue types, status names and transition ids are read live from the pinned tracker catalog, never copied into the skill. |
 | WP03-INV-05 | `paseo-direct-native-placement` | Capacity 7/4 becomes `{{ project.capacity.max_parallel_tasks }}` (ceiling) and `{{ project.capacity.start_admission }}` (initial admission). `{{ project.capacity.max_delivery_seats }}` is a separate owner-set per-team-run value, not team-run admission. |
@@ -142,7 +143,7 @@ unchanged.
 | WP04-INV-04 | `pr-review`, `epic-orchestration` | Fixed: capacity stays owned by the placement rule (`{{ project.capacity.max_parallel_tasks }}`, `{{ project.capacity.start_admission }}`); the PR desk command, pinned policy and both round limits resolve from `project.pr_desk.command` and `project.pr_desk.settings` (`orchestration/pr-desk.yml`). The skill copies no limit. |
 | WP04-INV-05 | `pr-review`, `long-task-commit-checkpoints`, `create-implementation-plan` | Base-branch references resolve from `{{ project.forge.base_branch }}`; branch grammar resolves from `{{ project.branch.pattern }}`. The PR review skill names no default branch. |
 | WP04-INV-06 | `pr-review` | Organization scope is `{{ project.forge.organization }}`; the runtime port is a fact read from the runtime, not a copied project value. |
-| WP04-INV-07 | `experience-memory`, `pr-review` | The review checklist owns 11 checks including Done means; the judge card, the comment format and the memory skill refer to check (11) instead of keeping a second count or a dated time. |
+| WP04-INV-07 | `experience-memory`, `pr-review` | The review checklist owns 11 checks including Done means; the checker, the comment format and the memory skill refer to check (11) instead of keeping a second count or a dated time. |
 
 WP04-INV-02 and WP04-INV-04 are fixed by the merged `project.pr_desk` block:
 the command, pinned settings and history root are read from the project, and
@@ -153,7 +154,7 @@ the host keeps only the optional `host.paths.pr_desk` override.
 The pack is public. It contains no private repository path, person, account,
 cost, credential, host path or tracker key. A skill may describe a project
 decision in neutral words and link to this repository's public
-[`docs/WORKFLOW.md`](../../docs/WORKFLOW.md),
-[`docs/GLOSSARY.md`](../../docs/GLOSSARY.md),
-[`docs/PRINCIPLES.md`](../../docs/PRINCIPLES.md) and
-[`docs/decisions/`](../../docs/decisions/README.md).
+[Workflow](../../_docs/WORKFLOW.md),
+[Glossary](../../_docs/GLOSSARY.md),
+[Principles](../../_docs/PRINCIPLES.md) and
+[Decisions](../../_docs/decisions/README.md).

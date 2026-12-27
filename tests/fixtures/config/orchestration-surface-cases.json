@@ -1,0 +1,135 @@
+{
+  "description": "Shared accept/refuse cases for the optional orchestration_surface block of orchestration/orchestration.yml. Each block is appended to an otherwise valid entry file; the Paseo plugin reader and kontord's bundle reader must agree on every case.",
+  "cases": [
+    {
+      "name": "absent",
+      "accept": true,
+      "block": ""
+    },
+    {
+      "name": "documented",
+      "accept": true,
+      "block": "orchestration_surface:\n  surfaces:\n    paseo:\n      field_values: [paseo, paseo-direct]\n      marker: 'Orchestration: paseo'\n      label: null\n      label_aliases: []\n    kontor:\n      field_values: [kontor, kontor-governed]\n      marker: 'Orchestration: kontor'\n      label: orchestration-kontor\n      label_aliases: [kontor-governed]\n"
+    },
+    {
+      "name": "surfaces in either order",
+      "accept": true,
+      "block": "orchestration_surface:\n  surfaces:\n    kontor:\n      field_values: [kontor, kontor-governed]\n      marker: 'Orchestration: kontor'\n      label: orchestration-kontor\n      label_aliases: [kontor-governed]\n    paseo:\n      field_values: [paseo, paseo-direct]\n      marker: 'Orchestration: paseo'\n      label: null\n      label_aliases: []\n"
+    },
+    {
+      "name": "null label written as tilde",
+      "accept": true,
+      "block": "orchestration_surface:\n  surfaces:\n    paseo:\n      field_values: [paseo, paseo-direct]\n      marker: 'Orchestration: paseo'\n      label: ~\n      label_aliases: []\n    kontor:\n      field_values: [kontor, kontor-governed]\n      marker: 'Orchestration: kontor'\n      label: orchestration-kontor\n      label_aliases: [kontor-governed]\n"
+    },
+    {
+      "name": "paseo label present",
+      "accept": true,
+      "block": "orchestration_surface:\n  surfaces:\n    paseo:\n      field_values: [paseo, paseo-direct]\n      marker: 'Orchestration: paseo'\n      label: paseo-direct\n      label_aliases: []\n    kontor:\n      field_values: [kontor, kontor-governed]\n      marker: 'Orchestration: kontor'\n      label: orchestration-kontor\n      label_aliases: [kontor-governed]\n"
+    },
+    {
+      "name": "block is null",
+      "accept": false,
+      "block": "orchestration_surface: null\n"
+    },
+    {
+      "name": "block is a list",
+      "accept": false,
+      "block": "orchestration_surface: []\n"
+    },
+    {
+      "name": "unknown key beside surfaces",
+      "accept": false,
+      "block": "orchestration_surface:\n  surfaces:\n    paseo:\n      field_values: [paseo, paseo-direct]\n      marker: 'Orchestration: paseo'\n      label: null\n      label_aliases: []\n    kontor:\n      field_values: [kontor, kontor-governed]\n      marker: 'Orchestration: kontor'\n      label: orchestration-kontor\n      label_aliases: [kontor-governed]\n  default: paseo\n"
+    },
+    {
+      "name": "no surfaces",
+      "accept": false,
+      "block": "orchestration_surface: {}\n"
+    },
+    {
+      "name": "surfaces is a list",
+      "accept": false,
+      "block": "orchestration_surface:\n  surfaces: []\n"
+    },
+    {
+      "name": "kontor surface missing",
+      "accept": false,
+      "block": "orchestration_surface:\n  surfaces:\n    paseo:\n      field_values: [paseo, paseo-direct]\n      marker: 'Orchestration: paseo'\n      label: null\n      label_aliases: []\n"
+    },
+    {
+      "name": "unknown surface",
+      "accept": false,
+      "block": "orchestration_surface:\n  surfaces:\n    paseo:\n      field_values: [paseo, paseo-direct]\n      marker: 'Orchestration: paseo'\n      label: null\n      label_aliases: []\n    kontor:\n      field_values: [kontor, kontor-governed]\n      marker: 'Orchestration: kontor'\n      label: orchestration-kontor\n      label_aliases: [kontor-governed]\n    other:\n      field_values: [paseo, paseo-direct]\n      marker: 'Orchestration: paseo'\n      label: null\n      label_aliases: []\n"
+    },
+    {
+      "name": "unknown key in a surface",
+      "accept": false,
+      "block": "orchestration_surface:\n  surfaces:\n    paseo:\n      field_values: [paseo, paseo-direct]\n      marker: 'Orchestration: paseo'\n      label: null\n      label_aliases: []\n      label_prefix: x\n    kontor:\n      field_values: [kontor, kontor-governed]\n      marker: 'Orchestration: kontor'\n      label: orchestration-kontor\n      label_aliases: [kontor-governed]\n"
+    },
+    {
+      "name": "label key missing",
+      "accept": false,
+      "block": "orchestration_surface:\n  surfaces:\n    paseo:\n      field_values: [paseo, paseo-direct]\n      marker: 'Orchestration: paseo'\n      label_aliases: []\n    kontor:\n      field_values: [kontor, kontor-governed]\n      marker: 'Orchestration: kontor'\n      label: orchestration-kontor\n      label_aliases: [kontor-governed]\n"
+    },
+    {
+      "name": "label_aliases key missing",
+      "accept": false,
+      "block": "orchestration_surface:\n  surfaces:\n    paseo:\n      field_values: [paseo, paseo-direct]\n      marker: 'Orchestration: paseo'\n      label: null\n      label_aliases: []\n    kontor:\n      field_values: [kontor, kontor-governed]\n      marker: 'Orchestration: kontor'\n      label: orchestration-kontor\n"
+    },
+    {
+      "name": "empty field_values",
+      "accept": false,
+      "block": "orchestration_surface:\n  surfaces:\n    paseo:\n      field_values: []\n      marker: 'Orchestration: paseo'\n      label: null\n      label_aliases: []\n    kontor:\n      field_values: [kontor, kontor-governed]\n      marker: 'Orchestration: kontor'\n      label: orchestration-kontor\n      label_aliases: [kontor-governed]\n"
+    },
+    {
+      "name": "field_values is text",
+      "accept": false,
+      "block": "orchestration_surface:\n  surfaces:\n    paseo:\n      field_values: paseo\n      marker: 'Orchestration: paseo'\n      label: null\n      label_aliases: []\n    kontor:\n      field_values: [kontor, kontor-governed]\n      marker: 'Orchestration: kontor'\n      label: orchestration-kontor\n      label_aliases: [kontor-governed]\n"
+    },
+    {
+      "name": "empty marker",
+      "accept": false,
+      "block": "orchestration_surface:\n  surfaces:\n    paseo:\n      field_values: [paseo, paseo-direct]\n      marker: ''\n      label: null\n      label_aliases: []\n    kontor:\n      field_values: [kontor, kontor-governed]\n      marker: 'Orchestration: kontor'\n      label: orchestration-kontor\n      label_aliases: [kontor-governed]\n"
+    },
+    {
+      "name": "marker is a number",
+      "accept": false,
+      "block": "orchestration_surface:\n  surfaces:\n    paseo:\n      field_values: [paseo, paseo-direct]\n      marker: 7\n      label: null\n      label_aliases: []\n    kontor:\n      field_values: [kontor, kontor-governed]\n      marker: 'Orchestration: kontor'\n      label: orchestration-kontor\n      label_aliases: [kontor-governed]\n"
+    },
+    {
+      "name": "marker is a boolean",
+      "accept": false,
+      "block": "orchestration_surface:\n  surfaces:\n    paseo:\n      field_values: [paseo, paseo-direct]\n      marker: true\n      label: null\n      label_aliases: []\n    kontor:\n      field_values: [kontor, kontor-governed]\n      marker: 'Orchestration: kontor'\n      label: orchestration-kontor\n      label_aliases: [kontor-governed]\n"
+    },
+    {
+      "name": "marker holds a control character",
+      "accept": false,
+      "block": "orchestration_surface:\n  surfaces:\n    paseo:\n      field_values: [paseo, paseo-direct]\n      marker: \"Orchestration:\\u0007paseo\"\n      label: null\n      label_aliases: []\n    kontor:\n      field_values: [kontor, kontor-governed]\n      marker: 'Orchestration: kontor'\n      label: orchestration-kontor\n      label_aliases: [kontor-governed]\n"
+    },
+    {
+      "name": "empty label",
+      "accept": false,
+      "block": "orchestration_surface:\n  surfaces:\n    paseo:\n      field_values: [paseo, paseo-direct]\n      marker: 'Orchestration: paseo'\n      label: null\n      label_aliases: []\n    kontor:\n      field_values: [kontor, kontor-governed]\n      marker: 'Orchestration: kontor'\n      label: ''\n      label_aliases: [kontor-governed]\n"
+    },
+    {
+      "name": "label is a list",
+      "accept": false,
+      "block": "orchestration_surface:\n  surfaces:\n    paseo:\n      field_values: [paseo, paseo-direct]\n      marker: 'Orchestration: paseo'\n      label: null\n      label_aliases: []\n    kontor:\n      field_values: [kontor, kontor-governed]\n      marker: 'Orchestration: kontor'\n      label: [orchestration-kontor]\n      label_aliases: [kontor-governed]\n"
+    },
+    {
+      "name": "empty label alias",
+      "accept": false,
+      "block": "orchestration_surface:\n  surfaces:\n    paseo:\n      field_values: [paseo, paseo-direct]\n      marker: 'Orchestration: paseo'\n      label: null\n      label_aliases: []\n    kontor:\n      field_values: [kontor, kontor-governed]\n      marker: 'Orchestration: kontor'\n      label: orchestration-kontor\n      label_aliases: ['']\n"
+    },
+    {
+      "name": "label_aliases is null",
+      "accept": false,
+      "block": "orchestration_surface:\n  surfaces:\n    paseo:\n      field_values: [paseo, paseo-direct]\n      marker: 'Orchestration: paseo'\n      label: null\n      label_aliases: null\n    kontor:\n      field_values: [kontor, kontor-governed]\n      marker: 'Orchestration: kontor'\n      label: orchestration-kontor\n      label_aliases: [kontor-governed]\n"
+    },
+    {
+      "name": "field value is a number",
+      "accept": false,
+      "block": "orchestration_surface:\n  surfaces:\n    paseo:\n      field_values: [paseo, 1]\n      marker: 'Orchestration: paseo'\n      label: null\n      label_aliases: []\n    kontor:\n      field_values: [kontor, kontor-governed]\n      marker: 'Orchestration: kontor'\n      label: orchestration-kontor\n      label_aliases: [kontor-governed]\n"
+    }
+  ]
+}

@@ -17,7 +17,10 @@ vi.mock("../server/paseo-cli", async (importOriginal) => {
 });
 vi.mock("../server/paseo-host", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../server/paseo-host")>();
-  return { ...actual, createCompleteScheduleReader: vi.fn((config: Parameters<typeof actual.createCompleteScheduleReader>[0]) =>
+  return { ...actual, loadPublicHostConnector: async () => ({
+    createHostClient: () => ({ connect: async () => {}, close: async () => {},
+      getLastServerInfoMessage: () => ({ serverId: "fixture", version: "0.21.6" }) }),
+  }), createCompleteScheduleReader: vi.fn((config: Parameters<typeof actual.createCompleteScheduleReader>[0]) =>
     actual.createCompleteScheduleReader(config, async () => ({
       createHostClient(connection: string) {
         seen.connections.push(connection);
@@ -53,6 +56,16 @@ describe("installed takeover wiring", () => {
     } finally {
       await rm(home, { recursive: true, force: true });
     }
+  });
+
+  it.each(["matching", "foreign", "redirected"])("verifies the DSF adapter only on the selected host (%s)", async route => {
+    vi.stubEnv("KONTOR_PLUGIN_PASEO_HOST", "127.0.0.1:7124");
+    const host = {
+      agents: {}, workspaces: {}, hosts: { list: async () => ({ self: { serverId: route === "foreign" ? "other" : "fixture" } }) },
+      config: { get: async () => ({ config: { providers: route === "redirected" ? { opencode: { extends: "other" } } : {} } }) },
+    };
+    const deps = installedTakeoverDeps(host as never, "/fixtures/state");
+    expect(await deps.openCodeHost!()).toEqual(route === "matching" ? { serverId: "fixture", version: "0.21.6" } : null);
   });
 
   it("checks the designated summary workspace through the configured file and the host, so a running source is never stopped without it (N2)", async () => {

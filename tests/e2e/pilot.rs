@@ -104,6 +104,6 @@ fn bundle_note(root: &std::path::Path, run_id: &str) -> String {
     format!(
         "{} (retained: {})",
         root.join("target/kontor-pilot").join(run_id).display(),
-        root.join("docs/evidence/KON-MVP-18").join(run_id).display()
+        root.join("_docs/evidence/KON-MVP-18").join(run_id).display()
     )
 }

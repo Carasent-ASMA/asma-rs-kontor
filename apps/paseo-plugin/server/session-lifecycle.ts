@@ -1,3 +1,4 @@
+import { selectedIssue } from "./project-identity";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { mkdir, open, readdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
@@ -8,12 +9,15 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import type { SummaryPin, SummaryRevision } from "../shared/session-navigator";
 import { readConfig, type KontorPluginConfig } from "./config";
 import { chatFleet } from "./chat-route";
+import { withPublicHostClient } from "./host-connector";
+import { harnessBase, OPENCODE_ROUTE } from "./provider-catalog";
 import { parent, seatBinding } from "./labels";
 import { within } from "./placement";
 import { sourceCatalog } from "./read-sources";
-import { canonicalBindingProblem, discoverCanonical, placement, promotionBindingFor, transferPromotion } from "./session-canonical";
+import { canonicalBindingProblem, discoverCanonical, placement, promotionBindingFor, revisionPin, transferPromotion } from "./session-canonical";
 import { isProtectedLabel, protectedLabels } from "./label-match";
-import { adamLineagePersona, bootstrapPrompt, createSessionCreateService, createStateRoot, createSwitchFile, effectValidityProblem, expectedPlacementProblem, historicalLiveLabelsProblem, historicalPersonaProvenance, readbackDifferences, reconciledCreationReadback, reissuePersona, verifiedHistoricalCreation, type CreateRecord, type LegacyAdamPlacement, type SeatCreateSpec } from "./session-create";
+import { adamLineagePersona, bootstrapPrompt, builtinPrompts, createSessionCreateService, createStateRoot, installedPrompts, createSwitchFile, effectValidityProblem, expectedPlacementProblem, historicalLiveLabelsProblem, historicalPersonaProvenance, readbackDifferences, reconciledCreationReadback, reissuePersona, dsfTakeoverRoute, type OpenCodeTakeoverHost, verifiedHistoricalCreation, type CreateRecord, type LegacyAdamPlacement, type PromptReader, type ReissuedPersona, type SeatCreateSpec } from "./session-create";
+import type { PromptCatalog } from "./session-prompts";
 import { createSessionSummaryService, summaryStateRoot } from "./session-summaries";
 import { summaryPlacementReady } from "./stock-summary-generator";
 import {
@@ -28,7 +32,7 @@ import { createBackgroundReader } from "./background-reader";
 import { verifiedVendorRoute } from "./vendor-usage";
 import { createPaseoPublicCli, type PaseoPublicCli } from "./paseo-cli";
 import { createCompleteScheduleReader, type CompleteScheduleReader } from "./paseo-host";
-import { CREATE_REQUEST_LABEL, CREATE_SCOPE, JIRA_KEY_PATTERN, TITLE_AUTO_LABEL, TITLE_SEPARATOR, deskName, type CreateOutcome } from "../shared/session-create";
+import { CREATE_REQUEST_LABEL, CREATE_SCOPE, PROMPTS_REVISION_LABEL, TITLE_AUTO_LABEL, TITLE_SEPARATOR, deskName, leadKeyFromTitle, type CreateOutcome } from "../shared/session-create";
 import { teamsSourceBindings } from "../shared/teams-source-bindings";
 import {
   TAKEOVER_LIMIT, RESUME_REMOVED, ARCHIVE_BATCH_LIMIT, KEEP_CHILDREN_UNAVAILABLE, LIFECYCLE_BUDGET_MS, LIFECYCLE_EXECUTE_BUDGET_MS, LIFECYCLE_READ_CONCURRENCY, archiveOrder, lifecycleReviewSchema, lifecycleRowSchema, unresolvedArchive,
@@ -49,6 +53,17 @@ export type LifecycleClient = {
   providers: Pick<PaseoApi["providers"], "snapshot">;
 };
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
+
+// Reading a profile has no dispatch effects. Re-observe an interrupted read once.
+// A permission failure, ambiguous selection or invalid document is never a transient observation.
+async function readProfile<T>(read: () => Promise<T>): Promise<T> {
+  try { return await read(); }
+  catch (error) {
+    if (!(error instanceof Error) || !("code" in error) ||
+      !["EINTR", "EAGAIN", "ETIMEDOUT", "ECONNRESET"].includes(String(error.code))) throw error;
+    return read();
+  }
+}
 /** Keep one second of the RPC wall for the durable review save; smaller test budgets keep a quarter. */
 const SAVE_RESERVE_MS = 1_000;
 const budgetDeadline = (budgetMs: number) => Date.now() + Math.max(1, budgetMs - Math.min(SAVE_RESERVE_MS, Math.floor(budgetMs / 4)));
@@ -773,6 +788,8 @@ export type TakeoverDeps = {
   summaryPlacement: () => Promise<void>;
   /** The host provider snapshot session creation reads; explicit model choices are validated against it. */
   snapshot: (input: { cwd: string }) => Promise<ProviderRouteSnapshot>;
+  /** Host identity and adapter version from the public connector, never from the picker. */
+  openCodeHost?: () => Promise<OpenCodeTakeoverHost | null>;
   /** Durable promotion records, shared with the New-session writer. */
   promotionRoot: string;
   /** One operator configured-source read per assess: profile choices and account-alias catalog share one revision. */
@@ -792,6 +809,8 @@ export type TakeoverDeps = {
   settleMs?: number;
   /** Bound for waiting on a successor's bootstrap turn before its task is released. */
   bootstrapWaitMs?: number;
+  /** The session prompts of the session's Paseo project. Recovery reads only the revisions that project retained. */
+  prompts?: PromptReader;
 };
 /** Everything a confirmation pins; apply recomputes it and refuses any difference. */
 type Pinned = {
@@ -1037,7 +1056,7 @@ export function createTakeoverService(client: TakeoverClient, root: string, deps
    * archived session and a verified creation receipt at the same workspace/checkout. Labels or titles alone prove
    * nothing. Returns null only when the complete chain is established.
    */
-  async function adamLineageProblem(agentId: string, record: CreateRecord): Promise<string | null> {
+  async function adamLineageProblem(agentId: string, record: CreateRecord, catalog: PromptCatalog): Promise<string | null> {
     const refusal = (detail: string) => `This session's current lsa-ad-hoc persona in the historical ADAM placement cannot continue: ${detail} Reconcile the verified upgrade chain on its host or start a fresh lead through New session; nothing was retired.`;
     const workspaceId = record.request?.workspaceId, cwd = record.request?.cwd;
     if (typeof workspaceId !== "string" || !workspaceId || typeof cwd !== "string" || !cwd)
@@ -1076,7 +1095,7 @@ export function createTakeoverService(client: TakeoverClient, root: string, deps
         }
         return null;
       }
-      if (!adamLineagePersona(persona) || request.labels.role !== "LSA")
+      if (!adamLineagePersona(persona, catalog, request.labels[PROMPTS_REVISION_LABEL]) || request.labels.role !== "LSA")
         return refusal("a predecessor receipt does not carry an accepted upgraded lsa-ad-hoc LSA identity.");
       if (!isDeepStrictEqual(protectedLabels(currentAgent.labels ?? {}), protectedLabels(request.labels)))
         return refusal("a live session's protected labels do not match its verified creation receipt.");
@@ -1190,6 +1209,10 @@ export function createTakeoverService(client: TakeoverClient, root: string, deps
     const historicalAdamPlacement = workspaceName.toUpperCase() === "ADAM"
       && (deskName(workspace.projectCustomName ?? workspace.projectDisplayName ?? "") ?? "").toUpperCase() === "ADAM";
     if (workspace.workspaceDirectory !== first.cwd) return answer("refused", CWD_DRIFT);
+    // Takeover reissues the revision a persona label names in this project, never whatever is active now.
+    let prompts: PromptCatalog;
+    try { prompts = await (deps.prompts ?? builtinPrompts)(workspace.projectId ?? null); }
+    catch (error) { return answer("unknown", `This project's session prompts could not be read: ${errorText(error)}.`); }
     const sourceSettings = sourceFeatureValues(first);
     let children: Agent[];
     try { children = childrenOf(first, await inventory(client)); }
@@ -1226,8 +1249,8 @@ export function createTakeoverService(client: TakeoverClient, root: string, deps
           return answer("refused", `Legacy epic ownership for ${epic} is not exclusively established: ${detail} Reconcile canonical ownership before takeover; nothing was retired.`);
         }
       }
-      if (adamLineagePersona(reconciledLabels.persona ?? "") && historicalAdamPlacement) {
-        const lineageProblem = await adamLineageProblem(agentId, record);
+      if (adamLineagePersona(reconciledLabels.persona ?? "", prompts, reconciledLabels[PROMPTS_REVISION_LABEL]) && historicalAdamPlacement) {
+        const lineageProblem = await adamLineageProblem(agentId, record, prompts);
         if (lineageProblem) return answer("refused", lineageProblem);
         const autoTitle = reconciledLabels[TITLE_AUTO_LABEL] ?? "";
         const [titleRole, titleScope] = autoTitle.split(TITLE_SEPARATOR);
@@ -1237,7 +1260,7 @@ export function createTakeoverService(client: TakeoverClient, root: string, deps
           return answer("refused", `This session's historical ADAM scope labels disagree (${labelEpic} and ${keyed}). Reconcile canonical ownership or start a fresh bound lead; nothing was retired.`);
         const claimed = labelEpic ?? keyed;
         if (claimed !== null && claimed !== undefined) {
-          if (!JIRA_KEY_PATTERN.test(claimed))
+          if (!selectedIssue(claimed))
             return answer("refused", `This session's historical ADAM epic claim (${claimed}) is not a valid epic key. Reconcile canonical ownership or start a fresh bound lead; nothing was retired.`);
           if (promotion.state !== "settled" || promotion.record.state !== "promoted" || promotion.record.agentId !== agentId || promotion.record.epic !== claimed)
             return answer("refused", `This session's historical ADAM placement claims epic ${claimed} without an authoritative promoted canonical binding owned by this exact session. Reconcile canonical ownership or start a fresh bound lead; nothing was retired.`);
@@ -1267,10 +1290,14 @@ export function createTakeoverService(client: TakeoverClient, root: string, deps
       if (record.request.openingChat && !chosenRoute && promotion.state === "none") {
         if (!workspace.projectId || (record.request.projectId && record.request.projectId !== workspace.projectId))
           return answer("refused", "This chat no longer matches its original project.");
-        try { chat = await chatFleet(workspace.projectId); }
-        catch { return answer("choose", "No verified LSA profile matches this project and active revision. Choose a model for this takeover."); }
+        const projectId = workspace.projectId;
+        const pin = reconciledLabels[PROMPTS_REVISION_LABEL];
+        const slot = prompts.known.find(revision => revision.revision === pin)?.fleetSlots["lsa-chat"];
+        try { chat = await readProfile(() => chatFleet(projectId, undefined, undefined, slot)); }
+        catch { return answer("unknown", "The LSA profile could not be verified. Restore its project and fleet binding before resuming takeover."); }
         const previous = record.request.chatProfile;
-        if (previous && !isDeepStrictEqual(previous, chat.profile)) return answer("choose", "The original LSA profile changed. Choose a model.");
+        if (previous && !isDeepStrictEqual(previous, chat.profile))
+          return answer("refused", "The original LSA profile changed. Reconcile its binding before resuming takeover.");
         if (previous || chat.associated) chatBinding = chat.profile.bindingKey;
       }
     }
@@ -1291,14 +1318,12 @@ export function createTakeoverService(client: TakeoverClient, root: string, deps
       try {
         if (chat && recorded && recorded !== chat.profile.bindingKey) return answer("refused", "The recorded chain conflicts with this chat's LSA binding.");
         recorded ??= chatBinding;
-        const discovery = chat ? { choices: [{ bindingKey: chat.profile.bindingKey, chain: chat.profile.chain }], catalog: chat.catalog } : await deps.operatorFleetDiscovery();
+        const discovery = chat ? { choices: [{ bindingKey: chat.profile.bindingKey, chain: chat.profile.chain }], catalog: chat.catalog } : await readProfile(() => deps.operatorFleetDiscovery());
         choices = discovery.choices;
         fleetCatalog = discovery.catalog;
       } catch (error) {
-        // A chosen profile is pointless to retry, and a recorded binding still proceeds on its own chain. With
-        // neither, a model choice is the remaining takeover route; never infer a chain or reach for another source.
-        if (chosen) return answer("unknown", `The configured profiles could not be read: ${errorText(error)}.`);
-        if (!recorded) return answer("choose", `The configured profiles could not be read: ${errorText(error)}. Choose a model for this takeover from the Take over model menu.`);
+        // Retain any recorded chain. A failed catalog read does not create a model decision.
+        if (chosen || !recorded) return answer("unknown", `The configured profiles could not be read: ${errorText(error)}.`);
       }
       association = { bindingKey: recorded, source: recorded ? "recorded" : null, choices: choices ?? [] };
       if (chosen) {
@@ -1362,17 +1387,28 @@ export function createTakeoverService(client: TakeoverClient, root: string, deps
       route = await resolveTakeoverRoute(deps.config, direct, { agentId, bindingKey: association.bindingKey }, health, deps.run);
       if (route.state !== "selected" || !route.selected || !route.provenance || !route.validity) return answer(route.state === "selected" ? "unknown" : route.state, route.message);
       if (chat && (route.provenance.policyHash !== chat.profile.policyHash || route.provenance.chain !== chat.profile.chain ||
-        route.selected.account !== first.provider)) return answer("refused", "The LSA policy or provider account changed. Choose a model.");
+        route.selected.account !== first.provider)) return answer("refused", "The LSA policy or provider account changed. Reconcile the approved route before takeover.");
       evidence = routeEvidenceDigest(health, sessionRefusal, fleetCatalog.revision);
     }
     if (route.state !== "selected" || !route.selected || !route.provenance || !route.validity) return answer(route.state === "selected" ? "unknown" : route.state, route.message);
     const selected = route.selected, labels = reconciledLabels ?? first.labels ?? {};
-    let persona: { text: string; supported: boolean; version: string } | null = null;
+    let persona: ReissuedPersona | null = null;
+    let acceptance: SeatCreateSpec["persona"]["acceptance"];
     if (labels.persona !== undefined) {
+      const dsf = chosenRoute && dsfTakeoverRoute(selected.account, selected.model);
+      const host = dsf ? await deps.openCodeHost?.().catch(() => null) : null;
+      if (dsf && !host) return answer("unknown", "Kontor could not verify the OpenCode host for this replacement. The original session is unchanged.");
       const issued = reissuePersona(labels, selected.account, { desk: workspace.projectCustomName ?? workspace.projectDisplayName ?? "", workspace: (workspace.title ?? workspace.name ?? "").trim(), workspaceId: workspace.id },
-        legacyAdamPlacement ? { legacyAdamPlacement } : undefined);
+        legacyAdamPlacement ? { legacyAdamPlacement } : undefined, prompts, host ? { model: selected.model, host } : undefined);
       if ("refused" in issued) return answer("refused", issued.refused);
+      if (host && !issued.supported) return answer("refused", "This Paseo version has not been verified for DSF role delivery. Choose Claude or Codex for this replacement. Your original session is unchanged.");
       if (!issued.supported) return answer("refused", "This route only sends the role card as a bootstrap message. Instruction delivery and acceptance are not qualified for that profile, so this session cannot be taken over on it.");
+      if (host) {
+        // Only the system channel carries the expected reply. Preserve the exact role template and handoff text.
+        const reply = "KONTOR-ACCEPTED-" + hash(JSON.stringify([requestId, host.serverId, issued.text])).slice(0, 32);
+        acceptance = { host, reply };
+        issued.text += `\n\nOn the first handoff message only, read the role instructions and summary. Do no work. If you accept the role, reply with exactly ${reply}`;
+      }
       persona = issued;
     }
     if (direct.basis === "orchestrated") limits = [...limits, SUPERVISOR_LIMIT];
@@ -1402,20 +1438,22 @@ export function createTakeoverService(client: TakeoverClient, root: string, deps
     // copied. A session without creation provenance keeps the existing plain carry list unchanged.
     const carried = reconciledLabels ? protectedLabels(reconciledLabels)
       : Object.fromEntries(CARRIED_LABELS.flatMap((key) => labels[key] === undefined ? [] : [[key, labels[key]!]]));
+    const issueKey = leadKeyFromTitle(first.title);
+    if (issueKey) carried["jira.issue"] = issueKey;
     const recovered = promotion.state === "settled" ? promotion.record.epic : null;
     const bindingContext = recovered ? `\n\nKontor recovered canonical epic binding: ${recovered}. Treat this successor as the epic's canonical LSA; the promoted native origin is retained.` : "";
     const summaryPin: SummaryPin | null = saved ? { summaryId: saved.summaryId, revision: saved.revision } : null;
     const spec: SeatCreateSpec = {
       requestId, title: first.title!, provider: selected.account, model: selected.model, effort: selected.effort, modeId: mode,
       ...(featureValues && Object.keys(featureValues).length ? { featureValues } : {}),
-      labels: { ...carried, ...(recovered ? { epic: recovered } : {}), ...(parent(first) ? { "paseo.parent-agent-id": parent(first)! } : {}), ...(persona ? { persona: persona.version } : {}), [CREATE_REQUEST_LABEL]: requestId, [TAKEOVER_PREDECESSOR_LABEL]: agentId },
+      labels: { ...carried, ...(recovered ? { epic: recovered } : {}), ...(parent(first) ? { "paseo.parent-agent-id": parent(first)! } : {}), ...(persona ? { persona: persona.version, [PROMPTS_REVISION_LABEL]: persona.revision } : {}), [CREATE_REQUEST_LABEL]: requestId, [TAKEOVER_PREDECESSOR_LABEL]: agentId },
       workspaceId: workspace.id, anchorWorkspaceId: workspace.id, workspaceName: (workspace.title ?? workspace.name ?? "").trim(), cwd: first.cwd,
       expectedPlacement: { workspaceId: workspace.id, cwd: first.cwd },
       effectValidity: { route: route.validity, continuity: { observedAt: continuity.observedAt, validUntil: new Date(Date.parse(continuity.observedAt) + 60_000).toISOString() } },
       createWorkspace: null, revalidate: null,
       // A plain session stays plain: no persona, no system prompt.
-      persona: persona ? { text: persona.text, supported: persona.supported } : { text: "", supported: false },
-      bootstrap: bootstrapPrompt(persona?.text ?? "", saved?.text ?? RUNNING_SUMMARY_PREVIEW, persona?.supported ?? true) + bindingContext,
+      persona: persona ? { text: persona.text, supported: persona.supported, ...(acceptance ? { acceptance } : {}) } : { text: "", supported: false },
+      bootstrap: bootstrapPrompt(persona?.text ?? "", saved?.text ?? RUNNING_SUMMARY_PREVIEW, persona?.supported ?? true, persona?.messages) + bindingContext,
     };
     if (prepared) {
       spec.labels[TITLE_AUTO_LABEL] = prepared.brief.originalTitle;
@@ -1569,6 +1607,28 @@ export function createTakeoverService(client: TakeoverClient, root: string, deps
     if (entries === null) return "its handoff summary read failed";
     return onBootstrap ? null : "its handoff summary does not read back";
   }
+  /** A saved prompt alone cannot prove that the provider saw it. Bind the response to the exact handoff turn. */
+  async function acceptedRole(spec: SeatCreateSpec, id: string): Promise<boolean> {
+    const expected = spec.persona.acceptance;
+    const page = await client.agents.ref(id).timeline.refetch({ direction: "tail", limit: SUCCESSOR_BOOTSTRAP_TIMELINE_LIMIT }).catch(() => null);
+    if (!expected || !page || ("error" in page && page.error) || page.agent?.id !== id
+      || page.agent.provider !== spec.provider || page.agent.persistence?.provider !== spec.provider) return false;
+    const agent = await exact(id), handle = agent?.persistence;
+    if (!agent || agent.status !== "idle" || active(agent) || agent.pendingPermissions.length || agent.archivedAt || agent.background
+      || readbackDifferences(agent, { ...spec, workspaceId: spec.workspaceId!, at: "" }).length
+      || !handle?.sessionId || handle.provider !== spec.provider || agent.runtimeInfo?.provider !== spec.provider
+      || handle.sessionId !== agent.runtimeInfo.sessionId || agent.runtimeInfo.model !== spec.model
+      || handle.sessionId !== page.agent.persistence?.sessionId) return false;
+    const prompt = handle.metadata?.systemPrompt;
+    if (typeof prompt !== "string" || (prompt !== spec.persona.text && !prompt.startsWith(spec.persona.text + "\n"))) return false;
+    const index = page.entries.findLastIndex(entry => entry.item.type === "user_message");
+    const bootstrap = page.entries[index];
+    const answer = page.entries.slice(index + 1).findLast(entry => entry.item.type === "assistant_message");
+    return bootstrap?.item.type === "user_message" && bootstrap.item.text === spec.bootstrap
+      && bootstrap.provider === spec.provider && !!bootstrap.turnId
+      && answer?.item.type === "assistant_message" && answer.provider === spec.provider && answer.turnId === bootstrap.turnId
+      && answer.item.text.trim() === expected.reply;
+  }
   /** Null when the successor is created and verified; otherwise the outcome that stops before its task is released. */
   async function afterCreate(record: TakeoverRecord, spec: SeatCreateSpec, created: CreateOutcome): Promise<TakeoverOutcome | null> {
     const named = { requestId: spec.requestId, agentId: created.agentId, title: spec.title };
@@ -1601,6 +1661,8 @@ export function createTakeoverService(client: TakeoverClient, root: string, deps
       if (active(afterWait) || afterWait.pendingPermissions.length)
         return outcome(record, "partial", "verify", `Successor ${created.agentId} was created, but it is still executing or waiting for input after its bootstrap turn, so its task was not released.`, named, "none");
     }
+    if (spec.persona.acceptance && !await acceptedRole(spec, created.agentId))
+      return outcome(record, "partial", "verify", "The replacement did not confirm its role instructions on the handoff turn. Its task was not released.", named, "none");
     const promotion = await promotionBindingFor(deps.promotionRoot, record.review.agentId, spec.labels.epic ?? null);
     if (promotion.state === "blocked") return outcome(record, "partial", "verify", `Successor ${created.agentId} was created, but ${promotion.message} Its task was not released.`, named, "none");
     if (promotion.state === "none") return null;
@@ -1608,7 +1670,7 @@ export function createTakeoverService(client: TakeoverClient, root: string, deps
     if (!successor) return outcome(record, "partial", "verify", `Successor ${created.agentId} was created, but its exact placement could not be read back, so its task was not released.`, named, "none");
     if (backgroundProblem(successor.agent)) return backgroundRefusal();
     const transfer = await transferPromotion(deps.promotionRoot, record.review.agentId, { agentId: created.agentId, native: successor.native,
-      persona: successor.agent.labels?.persona ?? "" }, promotion.record.epic);
+      persona: successor.agent.labels?.persona ?? "", revision: revisionPin(successor.agent.labels) }, promotion.record.epic);
     return transfer ? outcome(record, "partial", "verify", `Successor ${created.agentId} was created, but ${transfer} Its task was not released.`, named, "none") : null;
   }
   const preparedAcknowledgement = (record: TakeoverRecord, id: string, sessionId: string) => ({
@@ -2004,11 +2066,20 @@ export function installedTakeoverDeps(paseo: PaseoApi, root: string): TakeoverDe
   const publicCli = createPaseoPublicCli(config), completeSchedules = createCompleteScheduleReader(config);
   return {
     config, create: createSessionCreateService(paseo, createStateRoot(), createSwitchFile()), promotionRoot: createStateRoot(), operatorFleetDiscovery: readOperatorFleetDiscovery,
+    prompts: installedPrompts(),
     summaries: createSessionSummaryService(paseo, summaryStateRoot()),
     summaryPlacement: () => summaryPlacementReady(paseo),
     snapshot: (input) => paseo.providers.snapshot({ cwd: input.cwd }),
     evidence: async ({ mode, cwd, catalog }) => routeHealthFromProviderSnapshot(await paseo.providers.snapshot({ cwd }), mode, catalog),
     publicCli, completeSchedules,
+    openCodeHost: async () => {
+      const self = (await paseo.hosts.list()).self.serverId;
+      const overrides = (await paseo.config.get()).config.providers;
+      if (harnessBase(OPENCODE_ROUTE, overrides) !== OPENCODE_ROUTE) return null;
+      const result = await withPublicHostClient(config.paseoHost ?? "", "kontor-takeover-role", self,
+        async client => client.getLastServerInfoMessage?.()?.version);
+      return result.ok && result.value ? { serverId: result.serverId, version: result.value } : null;
+    },
     background: createBackgroundReader({ exact: async (id) => (await client.agents.ref(id).refresh())?.agent ?? null, revision: lifecycleRevision,
       route: (provider) => verifiedVendorRoute(paseo, provider), stateRoot: join(root, "background-v1") }),
     continuity: (agentId, requestId) => readTakeoverContinuity(client, root, agentId, requestId, { completeSchedules }),

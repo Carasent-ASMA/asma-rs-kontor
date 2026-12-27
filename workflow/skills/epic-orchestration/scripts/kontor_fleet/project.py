@@ -1,0 +1,411 @@
+"""Select one project's configuration independently of all other checkouts.
+
+A source is a complete project folder. Only the fleet document can be shared,
+and only by explicit enrollment. Local input is pinned before first use. No
+runtime authority, account state or machine credentials are copied from peers.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import os
+import re
+import stat
+import tempfile
+from collections.abc import Callable
+from pathlib import Path
+
+from . import direct, guidance, tracking
+from .tracking import SelectionError
+
+ENTRY = Path("orchestration/orchestration.yml")
+_SNAPSHOT_OWNER_REASON = (
+    "The project folder of this saved snapshot cannot be found or read; "
+    "name the present configuration folder with --config-dir."
+)
+
+
+class OtherConfiguration(SelectionError):
+    """The project identity is registered to another configuration directory."""
+
+
+def _folder(path: Path) -> Path:
+    if not path.is_absolute() or path.resolve(strict=True) != path or not path.is_dir():
+        raise SelectionError("Expected an existing absolute directory without links.")
+    return path
+
+
+def _regular(path: Path) -> bytes:
+    if path.resolve(strict=True) != path or path.stat().st_size > 4 * 1024 * 1024:
+        raise SelectionError("Invalid configuration input.")
+    if not stat.S_ISREG(path.lstat().st_mode):
+        raise SelectionError("Expected a regular configuration file.")
+    return path.read_bytes()
+
+
+def _yaml(data: bytes) -> dict:
+    try:
+        return direct._mapping(direct.load_settings(data))
+    except direct.yaml.YAMLError:
+        raise SelectionError("Invalid YAML configuration.") from None
+
+
+def _fleet(root: Path) -> Path:
+    entry = _yaml(_regular(root / ENTRY))
+    project = direct._mapping(entry.get("project"))
+    if entry.get("schema_version") != 1 or entry.get("fleet") != project.get("fleet"):
+        raise SelectionError("Inconsistent project configuration.")
+    return direct._reference(root, entry["fleet"])
+
+
+def _identity(root: Path) -> str:
+    policy = _yaml(_regular(_fleet(root)))
+    if policy.get("schema_version") != 2 or not all(
+        isinstance(policy.get(k), dict) and policy[k]
+        for k in ("domains", "models", "chains", "bindings")
+    ):
+        raise SelectionError("Invalid fleet policy.")
+    return guidance._config(root, include_settings=True)[0]
+
+
+def _read_local(root: Path, shared: Path | None) -> dict[Path, bytes]:
+    """Only configuration documents belong in history. Host mapping stays local."""
+    _folder(root)
+    data = {}
+    fleet = _fleet(root).relative_to(root)
+    for entry in root.rglob("*"):
+        name = entry.relative_to(root)
+        if entry.is_symlink():
+            raise SelectionError("Linked configuration entry.")
+        if entry.is_dir() or entry.suffix not in {".yaml", ".yml"} or name == Path("host.yml"):
+            continue
+        data[name] = _regular(shared if shared is not None and name == fleet else entry)
+    return data
+
+
+def _digest(files: dict[Path, bytes]) -> str:
+    return guidance._hash({str(k): hashlib.sha256(v).hexdigest() for k, v in files.items()})
+
+
+def _private(path: Path) -> None:
+    _folder(path)
+    info = path.lstat()
+    if info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise SelectionError("Expected private project state.")
+
+
+def _state_root() -> Path:
+    root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+    if not root.is_absolute():
+        raise SelectionError("Invalid state root.")
+    return root
+
+
+def enrolled() -> Path:
+    """The one private folder registered on this computer, for a person who names none."""
+    found = set()
+    for record in (_state_root() / "kontor/projects").glob("*/source.json"):
+        try:
+            value, _ = guidance._json(record)
+            folder = Path(guidance._text(value.get("config_dir")))
+        except ValueError:
+            raise SelectionError(
+                "A project record on this computer is unreadable. Choose the folder with --config-dir."
+            ) from None
+        if value.get("source") == "local" and folder.is_dir():
+            found.add(folder)
+    if len(found) != 1:
+        raise SelectionError(
+            f"This computer has {len(found) or 'no'} registered private folders. "
+            "Choose one with --config-dir."
+        )
+    return found.pop()
+
+
+class Project:
+    """One private selector per established identity. Never infer from cwd."""
+
+    def __init__(self, config_dir: Path, *, create_state: bool = True):
+        self.config = _folder(config_dir)
+        self.identity = _identity(self.config)
+        root = _state_root()
+        # A machine may mount its existing XDG state via a home-directory alias.
+        # Resolve that root once. Never create the mount or follow a project link.
+        if create_state and not root.exists() and not os.environ.get("XDG_STATE_HOME"):
+            home = Path.home().resolve(strict=True)
+            if root.resolve().is_relative_to(home):
+                root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        root = root.resolve(strict=True)
+        self.state = root / "kontor/projects" / self.identity
+        if self.state.resolve() != self.state:
+            raise SelectionError("Linked project state.")
+        if self.state.is_relative_to(self.config) or self.config.is_relative_to(self.state):
+            raise SelectionError("Keep project state outside the configuration.")
+        self.record = self.state / "source.json"
+        self.selector = self.state / "selected"
+        self.history = self.state / "history"
+
+    @classmethod
+    def snapshot_owner(cls, folder: Path) -> Project | None:
+        """Return the registered owner of a saved snapshot, refusing other state folders."""
+        try:
+            root = _state_root().resolve(strict=True)
+        except FileNotFoundError:
+            return None
+        projects = root / "kontor/projects"
+        if not folder.is_relative_to(projects):
+            return None
+        relative = folder.relative_to(projects)
+        if len(relative.parts) != 3 or relative.parts[1] not in ("history", "releases"):
+            raise SelectionError("Keep project state outside the configuration.")
+        state = projects / relative.parts[0]
+        _private(state)
+        record = state / "source.json"
+        try:
+            if not (record.exists() or record.is_symlink()):
+                raise FileNotFoundError
+            value, _ = guidance._json(record)
+            owner = cls(Path(guidance._text(value.get("config_dir"))), create_state=False)
+        except (OSError, ValueError):
+            raise SelectionError(_SNAPSHOT_OWNER_REASON) from None
+        if owner.state != state:
+            raise SelectionError("This folder belongs to another project.")
+        try:
+            owner._profile()
+        except (OSError, ValueError):
+            raise SelectionError(_SNAPSHOT_OWNER_REASON) from None
+        try:
+            retained = owner.retained(folder.name)
+        except (OSError, guidance.GuidanceError):
+            raise SelectionError(_SNAPSHOT_OWNER_REASON) from None
+        if retained != folder:
+            raise SelectionError("This folder is not a retained snapshot.")
+        return owner
+
+    def _profile(self) -> dict:
+        _private(self.state)
+        value, _ = guidance._json(self.record)
+        if value.get("config_dir") != str(self.config) or value.get("project") != self.identity:
+            raise OtherConfiguration("This identity belongs to another configuration directory.")
+        return value
+
+    def tracker(self, *, before_select: Callable[[Path], None] | None = None) -> tracking.Tracker:
+        conf = self._profile()
+        if conf["source"] != "tracked":
+            raise SelectionError("Git tracking requires a repository binding.")
+
+        return tracking.Tracker(
+            self.selector,
+            _identity,
+            _fleet,
+            conf["branch"],
+            conf["config_path"],
+            self._profile,
+            before_select=before_select,
+        )
+
+    def bind(
+        self,
+        *,
+        repo: Path | None = None,
+        branch: str = "master",
+        shared: Path | None = None,
+    ) -> Path:
+        """Enroll once. Changing ownership requires a separate migration."""
+        if shared is not None:
+            if (
+                repo is not None
+                or not shared.is_absolute()
+                or shared.suffix not in {".yaml", ".yml"}
+            ):
+                raise SelectionError("A shared fleet needs an explicit local YAML source.")
+            _regular(shared)
+        self.state.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _private(self.state)
+        source = dict(
+            config_dir=str(self.config),
+            project=self.identity,
+            source="tracked" if repo else "local",
+        )
+        if repo:
+            _folder(repo)
+            if Path(tracking._git(repo, "rev-parse", "--show-toplevel").decode().strip()) != repo:
+                raise SelectionError("Expected the repository root.")
+            name = self.config.relative_to(repo).as_posix()
+            source.update(
+                repo=str(repo),
+                branch=branch,
+                config_path=name,
+                origin=tracking._origin(repo),
+            )
+        if shared:
+            source["shared_fleet"] = str(shared)
+        # Serialize enrollment separately from the selector lock taken by follow.
+        lock = self.state / "enrollment"
+        lock.mkdir(mode=0o700, exist_ok=True)
+        _private(lock)
+        with tracking.selection_lock(lock / "lock"):
+            created = not os.path.lexists(self.record)
+            if not created:
+                if self._profile() != source:
+                    raise SelectionError("An existing project binding cannot be silently replaced.")
+            else:
+                if os.path.lexists(self.selector) or os.path.lexists(
+                    self.state / "releases/follow.json"
+                ):
+                    raise SelectionError("Unidentified selector state.")
+                tracking._save(self.record, source)
+            try:
+                if repo:
+                    tracker = self.tracker()
+                    if not tracker.selector.exists():
+                        return tracker.follow(repo, self.config)
+                return self.current(force=True)
+            except (OSError, ValueError):
+                if (
+                    created
+                    and not os.path.lexists(self.selector)
+                    and not os.path.lexists(self.state / "releases/follow.json")
+                    and self._profile() == source
+                ):
+                    self.record.unlink()
+                raise
+
+    def current(
+        self, *, force: bool = False, before_select: Callable[[Path], None] | None = None,
+        _locked: bool = False,
+    ) -> Path:
+        """Admit the request under the selector lock, before publishing its selection."""
+        if before_select is not None and not force:
+            raise SelectionError("An admission requires a fresh source.")
+        source = self._profile()
+        if source["source"] == "tracked":
+            tracker = self.tracker(before_select=before_select)
+            if self.selector.is_symlink() or not self.selector.is_file():
+                raise SelectionError("Missing tracked selector.")
+            saved = Path(self.selector.read_text().strip())
+            if saved.parent != tracker._root():
+                raise SelectionError("Invalid tracked selector.")
+            return tracker.refresh(saved, force=force)
+        if source["source"] != "local":
+            raise SelectionError("Unknown configuration source.")
+        shared = Path(source["shared_fleet"]) if "shared_fleet" in source else None
+        lock = contextlib.nullcontext() if _locked else tracking.selection_lock(self.selector)
+        with lock:
+            files = _read_local(self.config, shared)
+            digest = _digest(files)
+            self.history.mkdir(mode=0o700, exist_ok=True)
+            _private(self.history)
+            pin = self.history / digest
+            if not os.path.lexists(pin):
+                with tempfile.TemporaryDirectory(dir=self.history) as tmp:
+                    stage = Path(tmp) / "config"
+                    for rel, raw in files.items():
+                        dest = stage / rel
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        dest.write_bytes(raw)
+                        dest.chmod(0o400)
+                    if _identity(stage) != self.identity:
+                        raise SelectionError("Changed project identity.")
+                    stage.rename(pin)
+            if self.retained(digest) != pin or files != _read_local(self.config, shared):
+                raise SelectionError("Selection changed during snapshot.")
+            if self.selector.is_symlink():
+                raise SelectionError("Linked selection.")
+            if before_select is not None:
+                before_select(pin)
+            if not self.selector.exists() or self.selector.read_text().strip() != str(pin):
+                tracking.write_selection(self.selector, pin)
+            return pin
+
+    def selected(self) -> Path:
+        """Read the recorded selector without refreshing the source or writing a pin."""
+        _private(self.state)
+        info = self.selector.lstat()
+        if info.st_uid != os.getuid() or info.st_nlink != 1 or info.st_mode & 0o077:
+            raise SelectionError("Unsafe project selector.")
+        raw = _regular(self.selector).decode("utf-8").removesuffix("\n")
+        pin = self.retained(Path(raw).name)
+        if raw != str(pin):
+            raise SelectionError("Invalid snapshot selector.")
+        return pin
+
+    def retained(self, digest: str) -> Path:
+        """Verify a historical snapshot without moving the default selector."""
+        profile = self._profile()
+        if not re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", digest):
+            raise SelectionError("Invalid snapshot identity.")
+        if profile["source"] == "tracked":
+            tracker = self.tracker()
+            pin = tracker._root() / digest
+            tracker._check_root(pin.parent)
+            tracker.verify_snapshot(
+                pin, tracking._blobs(Path(profile["repo"]), digest), self.identity
+            )
+        elif profile["source"] == "local":
+            pin = self.history / digest
+            _private(self.history)
+            if _digest(_read_local(pin, None)) != digest or _identity(pin) != self.identity:
+                raise SelectionError("Modified configuration history.")
+        else:
+            raise SelectionError("Unknown configuration source.")
+        info = pin.lstat()
+        if info.st_uid != os.getuid() or info.st_mode & 0o022:
+            raise SelectionError("Unsafe saved snapshot.")
+        return pin
+
+    def check_watch_state(self) -> None:
+        """An existing supervisor must still refer to the current runtime's ledger."""
+        root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+        if (
+            not root.is_absolute()
+            or root.resolve(strict=True) / "kontor/projects" / self.identity != self.state
+        ):
+            raise SelectionError("Project state root changed.")
+        _private(self.state)
+
+    @staticmethod
+    def check_admission(pin: Path) -> None:
+        """Respect explicit project stops before a new grant or enrollment."""
+        project = direct._mapping(_yaml(_regular(pin / ENTRY))["project"])
+        if "capacity" in project:
+            limits = direct._mapping(project["capacity"])
+            for key in ("max_delivery_seats", "max_parallel_tasks", "start_admission"):
+                if type(limits.get(key)) is not int or limits[key] <= 0:
+                    raise SelectionError("Project is not admitting new assignments.")
+            if limits["start_admission"] > limits["max_parallel_tasks"]:
+                raise SelectionError("Invalid project admission limit.")
+
+    def local_watch_origin(self, pin: Path, *, retained: bool) -> str:
+        """Verify a local selection without promoting edits or creating snapshots."""
+        self.check_watch_state()
+        profile = self._profile()
+        if profile.get("source") != "local":
+            raise SelectionError("Expected a local project.")
+        shared = Path(profile["shared_fleet"]) if "shared_fleet" in profile else None
+        if shared is not None and (
+            not shared.is_absolute() or shared.suffix not in {".yaml", ".yml"}
+        ):
+            raise SelectionError("Invalid shared fleet source.")
+        selected = self.selected()
+        if pin != selected and (not retained or self.retained(pin.name) != pin):
+            raise SelectionError("Expected the selected local snapshot.")
+        if (
+            _digest(_read_local(self.config, shared)) != selected.name
+            or self._profile() != profile
+            or self.selected() != selected
+        ):
+            raise SelectionError("Local configuration is not the selected snapshot.")
+        return guidance._hash(profile)
+
+    def report(self, pin: Path) -> dict:
+        profile = self._profile()
+        return dict(
+            project=self.identity,
+            source=profile["source"],
+            config_dir=str(pin),
+            snapshot=pin.name,
+            shared_fleet="shared_fleet" in profile,
+            policy_hash=hashlib.sha256(_regular(_fleet(pin))).hexdigest(),
+        )

@@ -18,8 +18,11 @@ import { contributeSessionQuestions } from "./server/session-questions";
 import { contributePinnedPermissionDisposition } from "./server/pinned-permission-disposition";
 import { resolvePaseoHomeAuthority } from "./server/scoped-permission-goals";
 import { contributeSessionCreate } from "./server/session-create";
+import { contributeSessionPage } from "./server/session-page";
 import { contributeSessionRename } from "./server/session-rename";
 import { contributeSessionSwitch } from "./server/session-switch";
+import { contributeLimitSwitch } from "./server/limit-switch";
+import { contributeFleet } from "./server/fleet";
 import { readConfig } from "./server/config";
 import { contributeSessionPromotion } from "./server/session-promotion";
 import { contributeResponsibility } from "./server/responsibility";
@@ -30,8 +33,22 @@ import { readInstalledNavigatorCapabilities } from "./server/session-navigator";
 import { contributeSessionSummaries } from "./server/session-summaries";
 import { contributeMyWorkJira } from "./server/my-work-jira";
 import { contributeWorkCatalog } from "./server/work-catalog";
+import { contributeGoalOperations, type GoalOperationAuthority } from "./server/goal-operations";
 
+/** Capabilities only trusted composition code can supply; no file, label, environment value or request can. */
+export type TrustedCapabilities = { readonly goalOperations?: GoalOperationAuthority };
+
+/** The installed entry: the host passes one argument, so every trusted capability is absent and inert. */
 export default function plugin(server: PluginServerContext): () => void {
+  return composePlugin(server, {});
+}
+
+/** A separate entry for trusted composition that holds a protected authority. Not installed by default. */
+export function withTrustedCapabilities(trusted: TrustedCapabilities): (server: PluginServerContext) => () => void {
+  return (server) => composePlugin(server, trusted);
+}
+
+function composePlugin(server: PluginServerContext, trusted: TrustedCapabilities): () => void {
   const permissionHome = resolvePaseoHomeAuthority();
   contributeTokenomics(server);
   contributeDesk(server);
@@ -42,6 +59,7 @@ export default function plugin(server: PluginServerContext): () => void {
   // Registered whatever the floor; each request reads create.json: absent defaults on, explicit off or invalid/unreadable paths fail closed.
   const settings = server.registerSettings(organizationSettings);
   server.handle(readProjectHost, async (_, { paseo }) => (await paseo.hosts.list()).self.serverId);
+  contributeSessionPage(server);
   server.handle(readProjectFolder, async (input, { paseo }) => {
     if (input.hostId !== (await paseo.hosts.list()).self.serverId) throw new Error("Choose a folder on the current Paseo host.");
     if (input.action !== "verify") return inspectFolder(input.hostId, input.path, input.action);
@@ -60,9 +78,11 @@ export default function plugin(server: PluginServerContext): () => void {
   contributeSessionPromotion(server);
   const sessionConfig = readConfig();
   contributeSessionRename(server, sessionConfig);
-  const stopSwitch = contributeSessionSwitch(server, sessionConfig);
+  const sessionSwitch = contributeSessionSwitch(server, sessionConfig);
+  const stopLimitSwitch = contributeLimitSwitch(server, sessionSwitch.switchSession);
   contributeVendorUsage(server);
   const stopCapacity = contributeCapacity(server);
+  const stopFleet = contributeFleet(server);
   contributeSessionSummaries(server, { capabilities: (paseo) => readInstalledNavigatorCapabilities(paseo, sessionConfig.paseoHost) });
   server.registerSettings(keyboardSettings);
   const stopHostMonitor = contributeHostMonitor(server);
@@ -84,5 +104,7 @@ export default function plugin(server: PluginServerContext): () => void {
   const stopHooks = floor.enabled ? contribute(server) : () => {};
   // Registered whatever the floor; each creation reads placement.json, and absent follows the floor.
   const stopPlacement = contributePlacement(server, floor.enabled);
-  return () => { stopChatTitles(); stopSwitch(); stopSources(); stopStatus(); stopCatalog(); stopHooks(); stopPlacement(); stopPinnedPermissions(); stopCapacity(); stopHostMonitor(); };
+  // Inert unless trusted composition supplied the protected authority.
+  const stopGoalOperations = contributeGoalOperations(server, trusted.goalOperations);
+  return () => { stopChatTitles(); stopLimitSwitch(); sessionSwitch.stop(); stopSources(); stopStatus(); stopCatalog(); stopHooks(); stopPlacement(); stopPinnedPermissions(); stopCapacity(); stopFleet(); stopHostMonitor(); stopGoalOperations(); };
 }

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { goBack, hostNavigation, linkedPlans, navigate, readRouteView, refreshSourceRevision, sessionScopeKey, writeRouteView } from "../client/navigation-state";
-import { inboxEntries, jiraIssueUrl, nativeSummary, portfolioFilter, portfolioRows, searchRecords, recordedDecisions, type PortfolioFilter } from "../client/page-data";
+import { inboxEntries, jiraIssueUrl, nativeProjects, nativeSummary, portfolioFilter, portfolioRows, searchRecords, recordedDecisions, type PortfolioFilter } from "../client/page-data";
 import { jiraHistorySchema } from "../shared/read-sources";
 import type { SourceRead } from "../shared/read-sources";
 import { reorderedSiblings } from "../client/organization-order";
@@ -9,6 +9,24 @@ import { patchSessionView, readSessionView } from "../client/session-view-store"
 
 const keys = (rows: ReturnType<typeof portfolioRows>, filter: PortfolioFilter) => rows.filter((row) => portfolioFilter(row, filter)).map((row) => row.id);
 describe("read-only navigation and data truth", () => {
+  it("groups ordinary sessions by this host's native project ID, independent of the epic portfolio", () => {
+    const entries = [
+      sessionEntry("root", { projectKey: "one", projectName: "Same", status: "running" }),
+      sessionEntry("linked", { projectKey: "one", cwd: "/linked", workspaceId: "linked", status: "closed", labels: { epic: "EXT-7" } }),
+      sessionEntry("unplaced", { projectKey: "one", workspaceId: null, status: "error", needsInput: true, requiresAttention: true }),
+      sessionEntry("peer", { projectKey: "two", projectName: "Same", labels: { epic: "ASMA-1" } }),
+      { ...sessionEntry("no-id", { projectName: "Same" }), projectKey: null },
+      sessionEntry("blank-id", { projectKey: " " }),
+      sessionEntry("archived", { projectKey: "archived", archivedAt: "2026-11-08T08:00:00Z", needsInput: true }),
+    ];
+    expect(nativeProjects(entries)).toMatchObject({ unresolved: 2, archived: 1, rows: [
+      { projectId: "one", missingWorkspace: 1, finished: 0, sessions: { total: 3, running: 1, closed: 1, errors: 1, needsInput: 1, attention: 1 } },
+      { projectId: "two", missingWorkspace: 0, sessions: { total: 1, idle: 1 } },
+    ] });
+    expect(portfolioRows(entries, [], true).map(row => row.epicKey)).toEqual(["ASMA-1"]);
+    const otherHost = nativeProjects([sessionEntry("other", { projectKey: "one", projectName: null, requiresAttention: true, attentionReason: "finished" })]);
+    expect(otherHost.rows).toMatchObject([{ projectId: "one", name: "one", finished: 1, sessions: { total: 1 } }]);
+  });
   it("filters existing attention observations and keeps Unknown decision coverage distinct from captured zero", () => {
     const entries = [sessionEntry("permission", { labels: { epic: "ASMA-1" }, attentionReason: "permission", requiresAttention: false }), sessionEntry("quiet", { labels: { epic: "ASMA-2" } })];
     const empty: SourceRead = { source: { id: "decisions", title: "Captured decisions", kind: "decisions", path: "/configured/decisions.json", epic: "ASMA-1", projectId: null, workstream: null, revisionKind: "working copy" }, status: "ready", readAt: "now", modifiedAt: null, revision: "hash", content: null, graph: null, records: { teams: [], decisions: [], delivery: [] }, diagnostics: [] };

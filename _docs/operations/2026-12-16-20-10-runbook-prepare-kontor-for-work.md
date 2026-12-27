@@ -8,7 +8,7 @@
 
 ## When to Load
 
-Use this guide for a new project, a new machine or a change of models or accounts. For a first delivery, start with a small, reversible ticket on **Paseo-direct**. You can use this path without the Kontor plugin or `kontord`. For an existing daemon installation, see [configuration and migration](../../docs/CONFIGURATION.md#daemon-startup).
+Use this guide for a new project, a new machine or a change of models or accounts. For a first delivery, start with a small, reversible ticket on **Paseo-direct**. You can use this path without the Kontor plugin or `kontord`. For an existing daemon installation, see [configuration and migration](../../_docs/CONFIGURATION.md#daemon-startup).
 
 **Before the first ticket**, confirm that the intended project loads, each account can run its assigned model and an independent reviewer can catch a known defect. Agree on which decisions go back to the human team.
 
@@ -42,7 +42,45 @@ PROJECT='<absolute path to your project checkout>'
 CONFIG="$PROJECT/config"
 ```
 
-**For a new folder only**, run this from a Unix shell with `tar` and `mktemp`. It exports the committed [neutral examples](../../config/examples/README.md) for the verified revision. It skips the optional alert files and the watchdog sample, which enables automatic succession. If a step fails, leave the partial folder unselected.
+### Join an existing project on a new machine
+
+If the checkout already contains a fleet, keep it. A familiar vendor list or account slot can come from the shared project policy. It tells you which models the project allows. To find out whose login will run a task, check the local mapping and the runtime in step 3.
+
+1. Confirm the configuration folder and revision selected by the project CLI. Set `CONFIG` to the approved editable folder. Keep generated snapshots unchanged. Check both `fleet` and `project.fleet` in `orchestration/orchestration.yml` against the same policy.
+2. Check whether the launcher supplies a separate host file. If it does, inspect that file locally. Otherwise look for `$CONFIG/host.yml`. Preserve existing files and compare them with the [host template](../../config/examples/host.example.yml). Stop if the file is tracked, a link or of uncertain ownership.
+3. **Only if the local file is missing**, use the project's host template. If the Git checkout has no template, the following command creates only `host.yml` from the approved Kontor commit. It requires an ignored destination and refuses to replace an existing path.
+
+```sh
+python3 - "$PACK" "$PACK_REVISION" "$CONFIG" <<'PY'
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+pack, revision, folder = sys.argv[1:]
+if Path(folder).resolve() != Path(folder):
+    sys.exit("Use the absolute configuration path without symlinks.")
+head = subprocess.check_output(["git", "-C", pack, "rev-parse", "HEAD"], text=True)
+if head.strip() != revision:
+    sys.exit("Check the approved Kontor revision.")
+if subprocess.run(["git", "-C", folder, "check-ignore", "-q", "--", "host.yml"]).returncode:
+    sys.exit("Confirm that host.yml is untracked and ignored before continuing.")
+template = subprocess.check_output([
+    "git", "-C", pack, "cat-file", "blob", revision + ":config/examples/host.example.yml"
+])
+os.umask(0o077)
+with (Path(folder) / "host.yml").open("xb") as host:
+    host.write(template)
+PY
+```
+
+Keep the template out of use until you replace its example paths, tools, endpoints and account mappings. Verify the shared settings in step 2 and configure your own routes in step 3. Skip folder creation, policy authoring and workflow rendering when joining a configured project. Pulling new source alone leaves your private file and existing sessions unchanged.
+
+### Start a new project
+
+For a new folder, use [project-init](../SETUP-A-PROJECT.md#71-select-the-folder-explicitly) and complete the checklist in the copied README. Confirm your own accounts and keep credentials in your secret store.
+
+**Source-only alternative for a new folder.** This Unix example needs `tar` and `mktemp`. It exports the [examples](../../config/examples/README.md) from the verified revision. It moves the alert and watchdog samples into an inactive folder before the configuration is used. If a step fails, leave the partial folder unselected.
 
 ```sh
 (
@@ -53,17 +91,18 @@ CONFIG="$PROJECT/config"
   archive=$(mktemp)
   trap 'rm -f "$archive"' EXIT
   git -C "$PACK" -c tar.umask=0077 archive --format=tar -o "$archive" \
-    "$PACK_REVISION:config/examples" .gitignore README.md host.example.yml \
-    orchestration packs tracker forge quota-signals.yml
+    "$PACK_REVISION:config/examples"
   mkdir "$CONFIG"
   tar -xf "$archive" -C "$CONFIG"
+  mkdir "$CONFIG/optional"
+  mv "$CONFIG/attention.env" "$CONFIG/attention.yml" "$CONFIG/paseo-supervision.yml" "$CONFIG/optional/"
   cp "$CONFIG/host.example.yml" "$CONFIG/host.yml"
 )
 ```
 
-**Already configured?** Keep the existing folder and compare it with the [replacement checklist](../../config/examples/README.md#replace-before-use). Preserve machine settings. If the folder is in Git, confirm that `git -C "$CONFIG" check-ignore -v host.yml` names the ignore rule before adding any local values.
+Follow the [replacement checklist](../../config/examples/README.md#replace-before-use). If the folder is in Git, confirm that `git -C "$CONFIG" check-ignore -v host.yml` names the ignore rule before adding any local values.
 
-Pass `--config-dir "$CONFIG"` to the pack commands below. The flag takes precedence over `KONTOR_CONFIG_DIR`. [Record the resolved path locally](../../docs/SETUP-A-PROJECT.md#72-record-the-resolved-path) and keep credentials in your secret store. YAML contains references only.
+Pass `--config-dir "$CONFIG"` to the pack commands below. The flag takes precedence over `KONTOR_CONFIG_DIR`. [Record the resolved path locally](../../_docs/SETUP-A-PROJECT.md#72-record-the-resolved-path) and keep credentials in your secret store. YAML contains references only.
 
 ## 2. Connect the project, repositories and tracker
 
@@ -76,9 +115,9 @@ All paths in this table start at `$CONFIG`. Replace the synthetic values before 
 | [host.yml](../../config/examples/host.example.yml) | Set local checkout paths, executable paths, project CLI, runtime endpoints and account mappings. Keep this file private. |
 | [orchestration/teams/core-team.yml](../../config/examples/orchestration/teams/core-team.yml) and [packs/team.yml](../../config/examples/packs/team.yml) | Choose the role catalog, required leads, delivery profiles and review rules. Replace example IDs and hashes with the revisions the project uses. |
 
-Configuration references such as `project.fleet` resolve from the configuration folder. Documentation paths start with a `project.resource_roots` key that identifies a repository. For example, `project/docs` means the `docs/` directory in the checkout named `project`.
+Configuration references such as `project.fleet` resolve from the configuration folder. Documentation paths start with a `project.resource_roots` key that identifies a repository. For example, `project/_docs` means the `_docs/` directory in the checkout named `project`.
 
-**Prove access.** Use the project’s tools to read a known ticket and the target repository’s default branch. Confirm the returned project key and repository. Check the permissions needed to create a worktree, open a pull request and update the ticket. Keep permission to merge or release separate. In a governed installation, the [Jira connector](../../docs/CONFIGURATION.md#jira-connector-and-credentials) and optional [GitHub App](../../config/examples/forge/github-app.example.yml) need their own setup. A field map alone gives no access.
+**Prove access.** Use the project’s tools to read a known ticket and the target repository’s default branch. Confirm the returned project key and repository. Check the permissions needed to create a worktree, open a pull request and update the ticket. Keep permission to merge or release separate. In a governed installation, the [Jira connector](../../_docs/CONFIGURATION.md#jira-connector-and-credentials) and optional [GitHub App](../../config/examples/forge/github-app.example.yml) need their own setup. A field map alone gives no access.
 
 ## 3. Connect providers and accounts
 
@@ -88,52 +127,41 @@ A **vendor** makes the model. A **provider** supplies access. A **harness** runs
 2. Allow the provider and harness pair in `project.runtime.matrix`. List logical slots under `domains.<domain>.accounts` in [orchestration/fleet.yml](../../config/examples/orchestration/fleet.yml).
 3. In [host.yml](../../config/examples/host.example.yml), give each enabled slot a `provider_accounts` entry with its provider, harness, native alias, credential reference and `serves` mapping. Set the host’s preference order under `routes`.
 
+### Check whose account will run
+
+For an existing fleet, keep the project's slot names. In your private host file, list only slots you can use under `routes.<domain>`. Give each one a matching `provider_accounts` entry with your own `native_alias`. For example, if only DeepSeek is available, keep `deepseek: [opencode-deepseek]` and omit the Meta mapping. Leave the shared fleet intact. Independent verification will need another eligible vendor.
+
+1. Use `paseo provider ls --json` and `paseo provider models "$ALIAS" --json` locally, with `ALIAS` set to your native alias. Check that it is enabled and offers the model ID and effort. The [Direct resolver](../../workflow/skills/epic-orchestration/scripts/kontor_fleet/direct.py) requires the same provider and exact model ID. A qualified cross-provider route uses a different [resolution path](../../config/examples/README.md#route-join).
+2. Use the project's Direct preview for an approved role and the intended host file. Compare `policy_hash` and `host_hash` with the SHA-256 digests of the selected files. In the proposal, `account` is the shared slot and `provider` is the local runtime alias. Check both before sending work.
+3. If the alias is unfamiliar or no eligible route remains, pause that launch. Recheck the selected folder, host file, slot spelling and local sign-in. Never copy someone else's host file or credentials. If the shared policy lacks a suitable slot, ask the fleet owner to review it.
+4. For an authorized, harmless test in a fresh session, confirm the actual account, model and effort in the runtime. Keep private details local. A preview alone proves only the proposed route.
+
 ### Example with two accounts
 
-These are excerpts from the example files. Replace the synthetic model IDs, aliases and credential references. With one account, omit the second account entry and remove its slot from both lists. With two, map each slot to a distinct working login.
+The starter shows two vendor sign-ins through OpenCode. After you verify the ordinary local `opencode` alias, the corresponding entries in your private `host.yml` can look like this. Replace the store references. If your installation uses separate aliases, set each one explicitly.
 
 ```yaml
-# orchestration/fleet.yml
-domains:
-  claude:
-    provider: claude
-    accounts: [claude-primary, claude-secondary]
-
-models:
-  opus-example:
-    domain: claude
-    id: claude-opus-example
-    vendor: anthropic
-    efforts: [xhigh]
-    vision: false
-    calibrated: false
-```
-
-```yaml
-# host.yml
 provider_accounts:
-  claude-primary:
-    provider: claude
-    harness: paseo
-    native_alias: laptop-claude-1
-    credential: keychain:kontor-example/claude-primary
-    serves: {opus-example: claude-opus-example}
-  claude-secondary:
-    provider: claude
-    harness: paseo
-    native_alias: laptop-claude-2
-    credential: keychain:kontor-example/claude-secondary
-    serves: {opus-example: claude-opus-example}
-
+  opencode-deepseek:
+    provider: opencode
+    harness: opencode
+    native_alias: opencode
+    credential: keychain:kontor-example/deepseek
+    serves: {deepseek-flash: deepseek/deepseek-flash}
+    efforts: [max]
+  opencode-meta:
+    provider: opencode
+    harness: opencode
+    native_alias: opencode
+    credential: keychain:kontor-example/meta
+    serves: {muse-ember: meta/muse-ember-1.1}
+    efforts: [max]
 routes:
-  claude: [claude-primary, claude-secondary]
+  deepseek: [opencode-deepseek]
+  meta: [opencode-meta]
 ```
 
-Here, `opus-example` is the name in the fleet. Both accounts map it to the same launch ID. The model starts uncalibrated. For a role that requires a different vendor, add another eligible vendor and route. Switching accounts leaves the vendor unchanged.
-
-If the first account lacks credits, check that the second can run the same model at the required effort. Send a harmless test request and confirm which account served it. If you use ZeroSub, [AI capacity](../../apps/paseo-plugin/README.md#ai-capacity) can display its reports. A usage report alone cannot establish that a model will run.
-
-For a different provider or launch ID, follow the [route qualification rules](../../config/examples/README.md#route-join). A qualifying record ties the actual route to the canonical vendor, model and effort. Keep the canonical identity intact.
+The two vendors share one provider. An OpenCode outage can affect both. A role that requires a different provider needs another approved route. Additional fleet examples are commented out. Enable one only after verifying its model, provider, local slot and permissions.
 
 ## 4. Configure and calibrate the fleet
 
@@ -173,33 +201,13 @@ Try the first qualified option in each row. Check permissions, capabilities, cal
 | Final audit | Premium reviewer independent of the builder → equally qualified independent backup |
 | Visual inspection | Vision-tested specialist → backup that passed the same visual trial |
 
-In a [fleet chain](../../docs/CONFIGURATION.md#fleet-configuration-fleetyml), a failure domain groups accounts that could become unavailable together. Try eligible accounts in the current domain before moving to the next. Use each domain only once per chain. If the reviewer has no eligible route, leave the verdict pending.
+In a [fleet chain](../../_docs/CONFIGURATION.md#fleet-configuration-fleetyml), a failure domain groups accounts that could become unavailable together. Try eligible accounts in the current domain before moving to the next. Use each domain only once per chain. If the reviewer has no eligible route, leave the verdict pending.
 
 ### Worked example with a builder and reviewer
 
-This example uses the [neutral fleet](../../config/examples/orchestration/fleet.yml) and the two Claude slots from step 3. The model names and team ID are placeholders. Replace them with your tested routes and team ID. Merge the entries below into the existing sections, preserving the other bindings and rules. Reset example calibration flags until your own trials pass. On Paseo-direct, verify the actual route at launch. For pinned routing with `kontord`, follow the activation checks in step 6.
+The [example fleet](../../config/examples/orchestration/fleet.yml) prefers DeepSeek Flash for implementation and Meta Muse Ember for verification. Replace the sample team ID with the project's ID. Both models start uncalibrated. Until a reviewer passes the trials below, the verification route should be refused.
 
-```yaml
-chains:
-  build:
-    - [opus-example@xhigh]
-    - [sol-example@xhigh]
-  review:
-    - [sol-example@xhigh]
-    - [grok-example@high]
-
-bindings:
-  team/01936f5a-0000-7000-8000-000000000001/implement: build
-  team/01936f5a-0000-7000-8000-000000000001/verify: review
-
-rules:
-  calibration_required:
-    - team/01936f5a-0000-7000-8000-000000000001/verify
-  independent_of:
-    team/01936f5a-0000-7000-8000-000000000001/verify: team/01936f5a-0000-7000-8000-000000000001/implement
-```
-
-Suppose the primary Claude account runs out of credits. If the secondary account can still run `opus-example`, the first review choice remains `sol-example`. If both accounts are unavailable and `sol-example` builds the change, the reviewer must skip that vendor. The next candidate is `grok-example`, provided it qualifies. Test both cases before relying on this chain.
+If DeepSeek implements, exclude its vendor when requesting verification. If Ember implements after a fallback, exclude Meta instead. Keep the verdict pending if there is no qualified alternative. Confirm the actual route at launch. For pinned routing with `kontord`, follow the activation checks in step 6.
 
 The example uses two steps for clarity. The [full design recommendations](../reference/2026-09-04-23-35-reference-recommended-teams-and-seats.md#4-chain-composition-principles) suggest four distinct budgets across at least three platforms and reserve verdicts for the first two steps. Confirm which restrictions your project enforces.
 
@@ -216,7 +224,7 @@ Use a disposable task with a known answer. For the [weather app example](../../R
 
 Record the task revision, expected and observed results, model, route, effort and date in the project’s private evaluation record. Repeat the affected trials when the model or route changes. See the [model evaluation procedure](../reference/2026-09-04-23-35-reference-recommended-teams-and-seats.md#6-the-model-evaluation-pipeline--how-a-new-model-enters-the-fleet).
 
-**Apply the results.** Mark a model `calibrated: true` only after the relevant trials pass. The flag is a declaration. Keep the evidence behind it. Use [fleet rules](../../docs/CONFIGURATION.md#the-three-rules) to require calibrated models for verdicts, vision for visual checks and a different vendor for independent review. Check `rules.independent_of` against the implementer’s actual vendor after any fallback.
+**Apply the results.** Mark a model `calibrated: true` only after the relevant trials pass. The flag is a declaration. Keep the evidence behind it. Use [fleet rules](../../_docs/CONFIGURATION.md#the-three-rules) to require calibrated models for verdicts, vision for visual checks and a different vendor for independent review. Check `rules.independent_of` against the implementer’s actual vendor after any fallback.
 
 ### Use Tokenomics to tune the fleet
 
@@ -238,7 +246,7 @@ In this example the workhorse costs less per accepted ticket. Check missed defec
 
 ## 5. Assign the team and agree on limits
 
-The [team configuration](../../docs/SETUP-A-PROJECT.md#6-teams-and-fleet-86) identifies the people or roles responsible for each decision. For the first ticket, agree on three things.
+The [team configuration](../../_docs/SETUP-A-PROJECT.md#6-teams-and-fleet-86) identifies the people or roles responsible for each decision. For the first ticket, agree on three things.
 
 - **Human team** — Set the outcome, acceptance criteria, permitted repositories, access limits, release authority and where to send decisions.
 - **Kontor AI team** — Assign coordination, implementation and independent review. Give concurrent writers separate checkouts. The implementer corrects defects and a separate reviewer verifies the new revision.
@@ -252,7 +260,7 @@ With the plugin, open **Start or switch → New chat** on the Adam desk. This st
 
 For a quick second opinion, try one of the [manual requests](2026-12-16-21-29-runbook-adopt-kontor.md#small-requests-with-a-high-return). Ask for the riskiest assumption or the smallest failing test. You can stop there and decide what to do next.
 
-Try [L1 conversational delivery](../../docs/WORKFLOW.md#from-conversation-to-ticket) on **Paseo-direct**, the current default. Give the AI lead architect (LSA) an outcome and the limits that matter.
+Try [L1 conversational delivery](../../_docs/WORKFLOW.md#from-conversation-to-ticket) on **Paseo-direct**, the current default. Give the AI lead architect (LSA) an outcome and the limits that matter.
 
 > **You** — “Older phones sometimes show a blank forecast. Can we reproduce it?”
 >
@@ -260,13 +268,13 @@ Try [L1 conversational delivery](../../docs/WORKFLOW.md#from-conversation-to-tic
 >
 > **You** — “Yes. Fix the client and add a regression test. Ask me before changing the API or paying for extra capacity.”
 
-Once the request and limits are clear, the LSA can initiate the delivery handoff without asking you to select a level. The authorized lead checks for existing work. Use a [standalone ticket](../../workflow/skills/epic-orchestration/references/tickets-desk.md#routing) when no active parent owns the outcome. Its description can be the planning record. For work in an active epic, coordinate with its lead and reference the current plan. If several outcomes need separate acceptance, discuss splitting them or planning a [first epic](../../docs/SETUP-A-PROJECT.md#10-the-first-paseo-direct-epic).
+Once the request and limits are clear, the LSA can initiate the delivery handoff without asking you to select a level. The authorized lead checks for existing work. Use a [standalone ticket](../../workflow/skills/epic-orchestration/references/tickets-desk.md#routing) when no active parent owns the outcome. Its description can be the planning record. For work in an active epic, coordinate with its lead and reference the current plan. If several outcomes need separate acceptance, discuss splitting them or planning a [first epic](../../_docs/SETUP-A-PROJECT.md#10-the-first-paseo-direct-epic).
 
 Agree on what the Kontor AI team can do without asking again. It can try a qualified backup within budget and rerun verification after a correction. If the remaining routes exceed the budget or cannot provide independent review, keep the affected work pending and bring the human team options.
 
 ### Choose enforcement separately
 
-The [six levels](../../docs/GLOSSARY.md#delegation-levels) describe what you delegate. You can keep using Paseo-direct with launch checks, fleet rules and independent review. For a governed epic, [`kontord` adds enforcement](../../ARCHITECTURE.md#delegation-and-enforcement) for supported actions. Check actual capabilities before relying on automatic recovery.
+The [six levels](../../_docs/GLOSSARY.md#delegation-levels) describe what you delegate. You can keep using Paseo-direct with launch checks, fleet rules and independent review. For a governed epic, [`kontord` adds enforcement](../../ARCHITECTURE.md#delegation-and-enforcement) for supported actions. Check actual capabilities before relying on automatic recovery.
 
 Record the project default in your setup record. Choose explicitly for each new or amended epic plan. Keep `workflow: kontor` for the common method. Add one YAML field, the matching marker near the start and a short italic explanation.
 
@@ -275,18 +283,18 @@ Record the project default in your setup record. Choose explicitly for each new 
 | Paseo-direct | `orchestration: paseo` | `Orchestration: paseo` | None |
 | Kontor-governed | `orchestration: kontor` | `Orchestration: kontor` | `orchestration-kontor` |
 
-**If you plan to use `kontord`**, keep the governed plan [on hold](../../docs/SETUP-A-PROJECT.md#11-validate-both-plans-against-the-same-yaml-source) until activation and deployment are verified and the pilot is authorized. [G-01](../../docs/SETUP-A-PROJECT.md#13-known-gaps-and-stop-points) remains open. For pinned routing, [preview, publish and activate](../../docs/CONFIGURATION.md#activated-fleet-policy-asma-8280) the reviewed policy, then compare the active hash with the approved hash. Editing YAML alone leaves pinned runs unchanged. A [default change](../../workflow/skills/epic-orchestration/references/orchestration-surface-transition.md) requires resolved daemon gaps, a pilot completed without a new gap and a dated decision by the platform authority.
+**If you plan to use `kontord`**, keep the governed plan [on hold](../../_docs/SETUP-A-PROJECT.md#11-validate-both-plans-against-the-same-yaml-source) until activation and deployment are verified and the pilot is authorized. [G-01](../../_docs/SETUP-A-PROJECT.md#13-known-gaps-and-stop-points) remains open. For pinned routing, [preview, publish and activate](../../_docs/CONFIGURATION.md#activated-fleet-policy-asma-8280) the reviewed policy, then compare the active hash with the approved hash. Editing YAML alone leaves pinned runs unchanged. A [default change](../../workflow/skills/epic-orchestration/references/orchestration-surface-transition.md) requires resolved daemon gaps, a pilot completed without a new gap and a dated decision by the platform authority.
 
 ## 7. Load the workflow and check it
 
-Run these steps in the project checkout. For a new project, copy the pinned workflow, glossary and principles into your documentation root. Create the [documentation index and project records](../../docs/SETUP-A-PROJECT.md#2-documentation-governance-82), including the decision index, setup record and gap ledger. Give each document one index entry.
+Run these steps in the project checkout. For a new project, copy the pinned workflow, glossary and principles into your documentation root. Create the [documentation index and project records](../../_docs/SETUP-A-PROJECT.md#2-documentation-governance-82), including the decision index, setup record and gap ledger. Give each document one index entry.
 
 ```sh
 cd "$PROJECT"
 python3 -B "$PACK/scripts/pack.py" --config-dir "$CONFIG" render "$PROJECT"
 ```
 
-Fill in [AGENTS.md](../../workflow/templates/AGENTS.md) with the project values. Keep `CLAUDE.md` to one line, `@AGENTS.md`. The renderer writes `.github/skills` and its `.agents/skills` mirror. Follow the [tool-specific instructions](../../docs/SETUP-A-PROJECT.md#3-instruction-setup-and-what-each-harness-reads-83) to link the Claude catalog, including the hidden `.pack` directory.
+Fill in [AGENTS.md](../../workflow/templates/AGENTS.md) with the project values. Keep `CLAUDE.md` to one line, `@AGENTS.md`. The renderer writes `.github/skills` and its `.agents/skills` mirror. Follow the [tool-specific instructions](../../_docs/SETUP-A-PROJECT.md#3-instruction-setup-and-what-each-harness-reads-83) to link the Claude catalog, including the hidden `.pack` directory.
 
 **For an epic only**, fill the [plan template](../../workflow/templates/plan.md) with the confirmed tracker keys, dependencies, checks and completion criteria. Add the plan to the documentation index. Set `PLAN` to its actual path before running these commands.
 
@@ -295,13 +303,13 @@ python3 -B "$PACK/scripts/pack.py" --config-dir "$CONFIG" sync "$PLAN"
 python3 -B "$PACK/scripts/pack.py" --config-dir "$CONFIG" validate "$PLAN"
 ```
 
-**For every project**, run the check. For multiple repositories, append one `--resource-root KEY=PATH` per [declared root](../../docs/SETUP-A-PROJECT.md#9-render-adapt-and-check).
+**For every project**, run the check. For multiple repositories, append one `--resource-root KEY=PATH` per [declared root](../../_docs/SETUP-A-PROJECT.md#9-render-adapt-and-check).
 
 ```sh
 python3 -B "$PACK/scripts/pack.py" --config-dir "$CONFIG" check "$PROJECT"
 ```
 
-Look for `pack check passed` and the intended absolute folder. Then [test each agent tool](../../docs/SETUP-A-PROJECT.md#15-harness-checks-repeatable) in a fresh session. Ask it to identify the project key, a rendered skill and a document from the index. A passing pack check alone cannot confirm account access, model availability or live tracker permissions.
+Look for `pack check passed` and the intended absolute folder. Then [test each agent tool](../../_docs/SETUP-A-PROJECT.md#15-harness-checks-repeatable) in a fresh session. Ask it to identify the project key, a rendered skill and a document from the index. A passing pack check alone cannot confirm account access, model availability or live tracker permissions.
 
 ## 8. Prove the first delivery
 
@@ -315,4 +323,4 @@ Use the ticket from step 6 and check its [acceptance criteria](../../workflow/sk
 
 **Before leaving work unattended**, rehearse an interruption on a disposable task. Verify that the supervisor resumes the right work or completes an authorized takeover with one writer. Confirm that the last action is not repeated, unaffected work continues and a real exception reaches the human team. [See the overnight example](2026-12-16-21-29-runbook-adopt-kontor.md#what-happens-while-you-are-away).
 
-Report the [highest result you can prove](../../docs/GLOSSARY.md#the-evidence-ladder). If the change merged, name the commit. If it reached users, identify the release and the check that confirmed the running version and behavior.
+Report the [highest result you can prove](../../_docs/GLOSSARY.md#the-evidence-ladder). If the change merged, name the commit. If it reached users, identify the release and the check that confirmed the running version and behavior.

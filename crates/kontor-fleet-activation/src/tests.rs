@@ -835,6 +835,88 @@ fn joint(value: serde_json::Value) -> JointAllocationRequest {
 }
 
 #[test]
+fn only_the_activated_source_commitment_can_prove_a_formal_position() {
+    let mut bundle = published_bundle();
+    let old_record = bundle.record();
+    let policy = load(bundle.path()).unwrap().policy;
+    let presets = kontor_profiles::seeds::bundled_consultation_presets().unwrap();
+    let original = presets
+        .committee_templates
+        .iter()
+        .find(|template| {
+            template.template_id.to_string() == kontor_fleet::INDEPENDENT_REVIEW_TEMPLATE_ID
+        })
+        .expect("the exact formal preset");
+    let sources = BTreeMap::from([(
+        "committee-presets.yml".to_owned(),
+        ContentHash::of(b"fixture presets"),
+    )]);
+    bundle.manifest.sources.extend(sources.clone());
+    let mut ambiguous = presets.clone();
+    let mut other = original.clone();
+    other.version = serde_json::from_value(serde_json::json!(2)).unwrap();
+    ambiguous.committee_templates.push(other);
+    let mut manifest = bundle.manifest.clone();
+    assert!(
+        commit_formal_review(&mut manifest, &policy, &ambiguous, &sources)
+            .unwrap()
+            .is_none()
+    );
+    assert!(!manifest.sources.contains_key(FORMAL_REVIEW_SOURCE));
+
+    let source = commit_formal_review(&mut bundle.manifest, &policy, &presets, &sources)
+        .unwrap()
+        .unwrap();
+    assert!(commit_formal_review(&mut bundle.manifest, &policy, &presets, &sources).is_err());
+    let manifest = bundle.manifest.canonicalize().unwrap();
+    bundle.bundle_hash = manifest.hash().clone();
+    private(
+        &manifest_path(bundle.path(), manifest.hash()),
+        manifest.json().as_bytes(),
+    );
+    private(
+        &routes::source_path(bundle.path(), source.hash()),
+        source.json().as_bytes(),
+    );
+
+    assert_eq!(load(bundle.path()).unwrap().record, old_record);
+    assert!(load(bundle.path()).unwrap().formal_review().is_none());
+    bundle.write_record(&bundle.record());
+    let active = load(bundle.path()).unwrap();
+    let review = active.formal_review().unwrap();
+    let position = review
+        .position("reviewer-a", AllocationRole::Reviewer, 1)
+        .unwrap();
+    assert_eq!(position.issuer, bundle.bundle_hash);
+    assert_eq!(
+        &position.definition_hash,
+        original.canonicalize().unwrap().hash()
+    );
+    assert_eq!(position.binding_key, COMMITTEE);
+    assert_eq!((position.occurrence, position.declared_sub_step), (1, 1));
+    let mut different_definition = original.clone();
+    different_definition.slots.swap(0, 1);
+    let different_hash = different_definition.canonicalize().unwrap().hash().clone();
+    assert!(!review.matches(&different_definition, &different_hash));
+    assert!(!review.matches(original, &ContentHash::of(b"foreign definition")));
+    assert!(
+        review
+            .position("reviewer-a", AllocationRole::Judge, 1)
+            .is_none()
+    );
+    assert!(
+        review
+            .position("reviewer-a", AllocationRole::Reviewer, 0)
+            .is_none()
+    );
+
+    private(&routes::source_path(bundle.path(), source.hash()), b"{}");
+    assert_eq!(
+        refused(load(bundle.path())),
+        "host_route_source_hash_mismatch"
+    );
+}
+#[test]
 fn a_joint_allocation_resolves_every_slot_from_one_snapshot() {
     let bundle = published_bundle();
     let activated = load(bundle.path()).expect("the bundle verifies");

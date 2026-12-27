@@ -42,34 +42,27 @@ The ticket lead owns its issues' tracker state.
 
 ## Wall protocol
 
-A ticket lead stops that ticket's delivery and asks the operator when it
-observes any of these triggers:
+The lead checks the ticket's outcome, delegated scope, applicable decisions
+and remaining budget before escalating. A recurring review finding is a
+signal to investigate. Reconcile prior effects, change the diagnosis or
+approach, and seek eligible independent help when useful. Verify the
+correction. Keep earlier evidence and spent budget. A count of attempts
+alone never requires an operator question. Respect hard stops and limits.
 
-1. acceptance needs a change to a module, public contract, schema or shared
-   library that the ticket's Delivery context does not name;
-2. an accepted decision record or architecture rule would need a deviation;
-3. the same blocking review finding returns after two fix rounds;
-4. the work splits into two or more independently acceptable outcomes.
+Check whether a newly discovered module, contract, schema or shared library
+is already covered. An implementation split within the same outcome can
+proceed. A deviation from an accepted decision follows its decision owner.
+When authority, scope or the intended outcomes must change, hold only the
+affected work unless an existing rule requires a wider stop.
 
-The lead then:
-
-- comments on the tracker issue with the trigger, evidence, options and its
-  recommendation;
-- records a hold with reason, owner, lifts-when and a review date at most 30 days
-  ahead;
-- asks the operator one question with these options:
-  - **A — widen this ticket and refactor now:** rewrite the issue's scope and
-    continue in the same `TSW` through the same gates.
-  - **B — split into new tickets:** create the new issues, link them, narrow
-    the current one and continue it.
-  - **C — plan an epic:** hand off to a new LSA in the desk's `LSA` workspace.
-    That LSA plans and creates the epic and re-parents the ticket, and the
-    ticket continues in a `TSW` of the new `ESW` ([routing](#routing)). The old
-    `TSW` retires after the handoff readback.
-
-Other tickets continue. The operator's answer is recorded verbatim on the
-issue, and the lead continues without further prompts. Without an answer by
-the review date, the lead raises attention again; the ticket is never dropped.
+Record the evidence, owner, resumption condition and review date on the
+ticket. Reuse an applicable answer across coordinators. For a remaining
+reserved choice, ask its owner once with a recommendation. Offer only
+applicable options, such as widening the scope, splitting independent
+outcomes or planning an epic. Record the decision and resume through the
+existing gates. A move to an epic requires a verified handoff before retiring
+the ticket workspace. A review date triggers rechecking the condition.
+It never grants permission or requires repeating an unchanged question.
 
 ## Team staffing
 

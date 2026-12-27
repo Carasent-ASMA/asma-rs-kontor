@@ -1,8 +1,8 @@
-import { useEffect, useRef, useState, type RefObject } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { Platform, Pressable, Text, View } from "react-native";
 import { Icon, Modal, ScrollView } from "@getpaseo/plugin/client/react-native";
 import { ARCHIVE_BATCH_LIMIT, archiveSummary, unresolvedArchive, type LifecycleRow } from "../shared/session-lifecycle";
-import { Action, COARSE_POINTER, Disclosure, type Colors } from "./page-controls";
+import { Action, CONTROL_HEIGHT, Disclosure, type Colors } from "./page-controls";
 import { AnchoredMenu, type MenuSize } from "./anchored-menu";
 import type { useSessionLifecycle } from "./use-session-lifecycle";
 import { RECOVERY_STATES, recoveryState } from "./archive-feedback";
@@ -19,8 +19,12 @@ const progress = (rows: readonly LifecycleRow[]) => { const sent = rows.filter((
  * The exact session IDs chosen on one host. A change of filters never adds or drops one: `hidden` counts the selected
  * sessions the current view no longer shows. Only a shown session can be added; any selected one can be removed.
  */
-export function useArchiveSelection(hostId: string, shown: readonly string[]) {
-  const [selecting, setSelecting] = useState(false), [selected, setSelected] = useState<string[]>([]);
+export function useArchiveSelection(hostId: string, shown: readonly string[], scopeEntries?: readonly { id: string }[]) {
+  const [selecting, setSelecting] = useState(false), [chosen, setSelected] = useState<string[]>([]);
+  // Search and status can hide a chosen row. Leaving the project or epic drops it immediately,
+  // including from the next preview, even if the workspace later returns.
+  const selected = scopeEntries ? chosen.filter(id => scopeEntries.some(entry => entry.id === id)) : chosen;
+  useEffect(() => { if (selected.length !== chosen.length) setSelected(selected); }, [chosen, selected]);
   useEffect(() => { setSelecting(false); setSelected([]); }, [hostId]);
   const toggle = (id: string) => {
     if (!shown.includes(id) && !selected.includes(id)) return;
@@ -32,6 +36,46 @@ export function useArchiveSelection(hostId: string, shown: readonly string[]) {
   return { selecting, selected, hidden: selected.filter((id) => !shown.includes(id)).length, toggle, selectAll, selectShown: () => selectAll(shown),
     remove: (ids: readonly string[]) => setSelected((current) => current.filter((id) => !ids.includes(id))),
     clear: () => { setSelecting(false); setSelected([]); }, start: () => setSelecting(true) };
+}
+
+/** Bind confirmation to the original selection, including while the host preview is pending. Search can
+ * hide these IDs. Explicitly adding a managed child still uses the complete host preflight. */
+export function useBulkArchiveReview(scope: string, selected: readonly string[], lifecycle: Lifecycle) {
+  const [request, setRequest] = useState<{ scope: string; ids: readonly string[] } | null>(null);
+  const departed = request && (request.scope !== scope || request.ids.some(id => !selected.includes(id)));
+  // Once confirmed, the batch owns its progress and any uncertain results, even if a row disappears.
+  const revoked = !!departed && !lifecycle.batch;
+  const open = !!request && !revoked;
+  const current = useRef<{ request: typeof request; review: Lifecycle["review"] } | null>(null);
+  const ownsReview = () => current.current?.request === request && current.current.review === lifecycle.review;
+  useLayoutEffect(() => {
+    if (revoked) setRequest(null);
+    current.current = open && lifecycle.review && !lifecycle.busy && !lifecycle.running ? { request, review: lifecycle.review } : null;
+    return () => { current.current = null; };
+  }, [request, revoked, open, lifecycle.busy, lifecycle.running, lifecycle.review]);
+  const close = () => { current.current = null; setRequest(null); };
+  const begin = () => {
+    if (open || !selected.length || lifecycle.busy || lifecycle.running) return;
+    lifecycle.clear(); setRequest({ scope, ids: selected });
+    void lifecycle.prepare("archive", "filtered", [...selected], true);
+  };
+  // A queued press must still own the exact preview, even after the same IDs return or are reviewed again.
+  const guarded: Lifecycle = {
+    ...lifecycle,
+    run: async () => {
+      if (!ownsReview() || lifecycle.batch) return null;
+      current.current = null;
+      return lifecycle.run();
+    },
+    prepare: async (action, filter, ids) => {
+      if (!request || !ownsReview()) return null;
+      const original = request.ids.filter(id => ids.includes(id));
+      if (request.scope !== scope || original.some(id => !selected.includes(id))) { close(); return null; }
+      current.current = null; lifecycle.clear(); setRequest({ scope, ids: original });
+      return lifecycle.prepare(action, filter, ids, true);
+    },
+  };
+  return { begin, close, open, lifecycle: guarded };
 }
 
 /**
@@ -64,7 +108,7 @@ export function ArchiveRowFeedback({ row, colors }: { row: LifecycleRow | undefi
   if (!archiveFeedbackShown(row)) return null;
   return <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
     <Icon name="CircleAlert" size={12} color={colors.statusWarning} />
-    <Text numberOfLines={2} style={{ flexShrink: 1, color: colors.statusWarning, fontSize: 12, lineHeight: 17 }}>{row.outcome === "blocked" ? `Archive blocked · ${archiveIssue(row).text}` : archiveIssue(row).text}</Text>
+    <Text numberOfLines={2} style={{ flexShrink: 1, color: colors.statusWarning, fontSize: 12, lineHeight: 16 }}>{row.outcome === "blocked" ? `Archive blocked · ${archiveIssue(row).text}` : archiveIssue(row).text}</Text>
   </View>;
 }
 
@@ -78,8 +122,8 @@ export function BulkArchiveToolbar({ selection, lifecycle, colors, maxHeight, an
   return <ScrollView testID="sessions-bulk-archive" style={{ flexGrow: 0, flexShrink: 0, maxHeight }} contentContainerStyle={{ gap: 4 }} keyboardShouldPersistTaps="handled">
     {running && batch ? <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}><Action colors={colors} label="Stop before next session" onPress={lifecycle.stop} /></View> : null}
     {batch ? <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
-      {running ? <Text style={{ color: colors.foreground, fontSize: 12 }}>{`Archiving ${progress(review?.rows ?? [])}`}</Text> : null}
-      {announce ? <Text testID="sessions-bulk-status" role="status" accessibilityLiveRegion="polite" style={{ flexShrink: 1, color: colors.foreground, fontSize: 12 }}>{batch.announcement}</Text> : null}
+      {running ? <Text style={{ color: colors.foreground, fontSize: 12, lineHeight: 16 }}>{`Archiving ${progress(review?.rows ?? [])}`}</Text> : null}
+      {announce ? <Text testID="sessions-bulk-status" role="status" accessibilityLiveRegion="polite" style={{ flexShrink: 1, color: colors.foreground, fontSize: 12, lineHeight: 16 }}>{batch.announcement}</Text> : null}
       {announce && blocked.length ? <Action small colors={colors} label="Deselect blocked" accessibilityLabel={`Deselect ${plural(blocked.length, "blocked session")}`} onPress={() => selection.remove(blocked)} /> : null}
       {announce && !running ? <Action small colors={colors} label="Dismiss" accessibilityLabel="Dismiss archive results" onPress={lifecycle.clear} /> : null}
     </View> : null}
@@ -107,7 +151,7 @@ export function BulkArchiveDialog({ lifecycle, root, anchor, rootSize, colors, c
   const closeButton = useRef<View | null>(null), closed = useRef(false), { review, busy, running, batch } = lifecycle;
   const [details, setDetails] = useState<string | null>(null), [stopping, setStopping] = useState(false);
   useEffect(() => { const timer = setTimeout(() => (closeButton.current as View & { focus?: () => void } | null)?.focus?.(), 0); return () => clearTimeout(timer); }, []);
-  const muted = { color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 };
+  const muted = { color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 };
   // Review again replaces the review's rows, so the sessions earlier batches archived are kept here for the caller.
   const archived = useRef(new Set<string>());
   for (const row of review?.rows ?? []) if (row.outcome === "archived" || row.outcome === "already_archived" || row.outcome === "absent") archived.current.add(row.id);
@@ -136,7 +180,7 @@ export function BulkArchiveDialog({ lifecycle, root, anchor, rootSize, colors, c
           {note ? <Text style={muted}>{note}</Text> : null}
         </View>
         <Pressable accessibilityRole="button" accessibilityLabel={`Details for ${row.title}`} accessibilityState={{ expanded: open }} aria-expanded={open} onPress={() => setDetails(open ? null : row.id)}
-          style={({ focused }: { pressed: boolean; focused?: boolean }) => ({ width: 44, height: 44, alignItems: "center", justifyContent: "center", borderRadius: 8, borderWidth: 2, borderColor: focused ? colors.foreground : "transparent" })}>
+          style={({ focused }: { pressed: boolean; focused?: boolean }) => ({ width: CONTROL_HEIGHT, height: CONTROL_HEIGHT, alignItems: "center", justifyContent: "center", borderRadius: 8, borderWidth: 2, borderColor: focused ? colors.foreground : "transparent" })}>
           <Icon name="Info" size={16} color={colors.foregroundMuted} />
         </Pressable>
       </View>
@@ -179,7 +223,7 @@ export function BulkArchiveDialog({ lifecycle, root, anchor, rootSize, colors, c
           return <View key={section} style={{ gap: 6 }}>
             <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
               {warn ? <Icon name="CircleAlert" size={14} color={colors.statusWarning} /> : null}
-              <Text accessibilityRole="header" style={{ color: warn ? colors.statusWarning : colors.foregroundMuted, fontSize: 12, fontWeight: "600" }}>{heading}</Text>
+              <Text accessibilityRole="header" style={{ color: warn ? colors.statusWarning : colors.foregroundMuted, fontSize: 12, lineHeight: 16, fontWeight: "600" }}>{heading}</Text>
             </View>
             {list(entries)}
           </View>;
@@ -196,7 +240,7 @@ export function BulkArchiveDialog({ lifecycle, root, anchor, rootSize, colors, c
           </View>
         </Disclosure>
       </> : null}
-      {lifecycle.error ? <Text accessibilityRole="alert" style={{ color: colors.statusWarning, fontSize: 12 }}>{lifecycle.error}</Text> : null}
+      {lifecycle.error ? <Text accessibilityRole="alert" style={{ color: colors.statusWarning, fontSize: 12, lineHeight: 16 }}>{lifecycle.error}</Text> : null}
     </ScrollView>
     {review && !reading ? <View style={{ paddingHorizontal: 7 }}>
       {running ? <SheetFooter colors={colors} secondary={{ testID: "bulk-archive-stop", label: "Stop before next session", onPress: () => { setStopping(true); lifecycle.stop(); } }} />

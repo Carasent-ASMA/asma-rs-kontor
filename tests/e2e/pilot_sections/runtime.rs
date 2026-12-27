@@ -1170,7 +1170,7 @@ async fn accounts(bundle: &mut Bundle) {
         .artifact(
             "runtime/account-secrecy.json",
             &json!({
-                "scanned_roots": ["target/kontor-pilot", "docs/evidence"],
+                "scanned_roots": ["target/kontor-pilot", "_docs/evidence"],
                 "needle_classes": [
                     "credential material planted inside each approved home",
                     "the canonical path of each approved home",

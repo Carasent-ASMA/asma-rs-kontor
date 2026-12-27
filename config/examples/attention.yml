@@ -1,4 +1,4 @@
-# Copy to <state-root>/attention.yml only when this Realm should emit alerts.
+# Copy to <config-folder>/attention.yml only when this realm should emit alerts.
 # An absent file means Kontor emits nothing; there is no default destination.
 schema_version: 1
 

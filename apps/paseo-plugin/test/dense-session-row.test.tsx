@@ -1,7 +1,7 @@
 import { isValidElement, type ReactElement, type ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-// Refs, state and effects persist across renders of one row, so a pending open can meet a later press or mode.
+// Refs, state and effects persist across renders of one row.
 const harness = await vi.hoisted(async () => { const { deferredReact } = await import("./hermes-scoping"); const box = { current: deferredReact(), fresh: () => { box.current = deferredReact(); } }; return box; });
 vi.mock("react", async (original) => ({ ...await original<typeof import("react")>(),
   ...Object.fromEntries((["useState", "useRef", "useMemo", "useCallback", "useEffect"] as const).map((name) => [name, (...args: unknown[]) => (harness.current.react[name] as (...values: unknown[]) => unknown)(...args)])),
@@ -13,7 +13,6 @@ vi.mock("@getpaseo/plugin/client/react-native", () => ({ Icon: "Icon", copyText:
   Modal: Object.assign(function Modal() { return null; }, { Content: function ModalContent() { return null; } }) }));
 
 import { DenseSessionRow, type DenseRowMode } from "../client/dense-session-row";
-import { SessionActionsMenu } from "../client/session-actions-menu";
 import type { SessionTotals } from "../client/session-row-format";
 import { sessionEntry } from "./session-fixtures";
 
@@ -40,11 +39,31 @@ function row(mode?: DenseRowMode, totals?: SessionTotals | null, note?: string, 
   return { ...draw(), draw, onPress, onSelectStart };
 }
 const tap = (node: Element) => (node.props.onPress as () => void)();
-const settle = () => new Promise((resolve) => setTimeout(resolve, 320));
 
 afterEach(() => { vi.useRealTimers(); });
 
 describe("DenseSessionRow", () => {
+  it("marks the open session with a 2px bar over its square edge, moving nothing and leaving no outline after a click", () => {
+    const draw = (current: boolean) => { harness.fresh(); return elements(harness.current.render(() => DenseSessionRow({ entry: sessionEntry("agent-a"), colors: COLORS, clock: { now: NOW, zone: "UTC" }, opened: null, current, onPress() {} }))); };
+    const plain = draw(false), marked = draw(true);
+    expect(byTestId(plain, "session-row-marker")).toBeUndefined();
+    expect(byTestId(marked, "session-row-marker").props).toMatchObject({ pointerEvents: "none", style: { position: "absolute", left: 0, top: 0, bottom: 0, width: 2 } });
+    // Only the fill differs between the two rows, so their content stands in the same place.
+    expect(marked[0]!.props.style).toEqual({ ...(plain[0]!.props.style as object), backgroundColor: "#ddd" });
+    expect(marked[0]!.props.style).toMatchObject({ borderRadius: 0 }); expect(marked[0]!.props.style).not.toHaveProperty("borderLeftWidth");
+    const look = byTestId(marked, "session-row-body").props.style as (state: object) => Record<string, unknown>;
+    vi.stubGlobal("document", {});
+    expect(look({ focused: true })).toEqual(look({})); expect(look({})).toMatchObject({ borderRadius: 0, borderColor: "transparent" });
+    vi.unstubAllGlobals();
+    expect(look({ focused: true })).toMatchObject({ borderColor: "#111" });
+  });
+
+  it("keeps 4px above and below its content, and draws the groups' separator only when another session follows", () => {
+    const style = (separated?: boolean) => { harness.fresh(); return elements(harness.current.render(() => DenseSessionRow({ entry: sessionEntry("agent-a"), colors: { ...(COLORS as object), border: "#ccc" } as never, clock: { now: NOW, zone: "UTC" }, opened: null, separated, onPress() {} })))[0]!.props.style; };
+    expect(style()).toMatchObject({ paddingVertical: 4 }); expect(style()).not.toHaveProperty("borderBottomWidth");
+    expect(style(true)).toMatchObject({ paddingVertical: 4, borderBottomWidth: 1, borderColor: "#ccc" });
+  });
+
   it.each([["select", "checkbox"], ["pick", "radio"]] as const)("toggles once from the body in %s mode, with its %s inside the body", (kind, role) => {
     const { tree, body, onPress } = row({ kind, selected: false });
     expect(body.props.role).toBe(role);
@@ -56,27 +75,29 @@ describe("DenseSessionRow", () => {
     expect(inside.filter((node) => node.props.onPress)).toEqual([body]);
   });
 
-  it("opens after the double-tap window on a single tap of the state icon", () => {
-    vi.useFakeTimers();
-    const { state, onPress, onSelectStart } = row();
-    tap(state);
-    expect(onPress).not.toHaveBeenCalled();
-    vi.advanceTimersByTime(279);
-    expect(onPress).not.toHaveBeenCalled();
-    vi.advanceTimersByTime(1);
-    expect(onPress).toHaveBeenCalledTimes(1);
-    expect(onSelectStart).not.toHaveBeenCalled();
+  it("leads with a plain state icon inside the row, which takes no press or focus and explains itself to the mouse", () => {
+    const { body, state, tree } = row();
+    expect(state.type).toBe("View"); expect(elements(body)).toContain(state);
+    expect(tree.filter((node) => node.props.onPress)).toEqual([body]);
+    expect(state.props).toMatchObject({ accessibilityElementsHidden: true, importantForAccessibility: "no-hide-descendants", style: { width: 32, height: 32 } });
+    expect(state.props).not.toHaveProperty("accessibilityRole"); expect(state.props).not.toHaveProperty("onFocus");
+    // The mark never takes the press itself: redrawn mid-press, it would lose the click.
+    expect(elements(state)[1]!.props.pointerEvents).toBe("none");
+    expect(state.props.onPointerEnter).toBeTypeOf("function"); expect(state.props.onPointerLeave).toBeTypeOf("function");
   });
 
-  it("enters selection on a double tap of the state icon without opening", () => {
-    vi.useFakeTimers();
-    const { state, onPress, onSelectStart } = row();
-    tap(state);
-    vi.advanceTimersByTime(200);
-    tap(state);
-    vi.advanceTimersByTime(1_000);
-    expect(onSelectStart).toHaveBeenCalledTimes(1);
-    expect(onPress).not.toHaveBeenCalled();
+  it.each(["idle", "closed"] as const)("distinguishes an unread finished turn from a question on %s sessions", status => {
+    const { body, tree } = row(undefined, undefined, undefined, { status, requiresAttention: true, attentionReason: "finished" });
+    expect(body.props.accessibilityLabel).toContain("Turn finished");
+    expect(text(byTestId(tree, "session-row-origin"))).toContain("Turn finished");
+  });
+
+  it("never announces a finished turn over a live state, a permission request or a cleared notice", () => {
+    const finished = { requiresAttention: true, attentionReason: "finished" as const };
+    for (const patch of [{ status: "running" as const }, { status: "error" as const }, { needsInput: true }, { requiresAttention: false }]) {
+      const { body } = row(undefined, undefined, undefined, { ...finished, ...patch });
+      expect(body.props.accessibilityLabel).not.toContain("Turn finished");
+    }
   });
 
   it("shows reported background work on the row note and keeps it spoken", () => {
@@ -138,88 +159,33 @@ describe("DenseSessionRow", () => {
     expect(text(tree[0]!)).not.toContain("Native ID agent-a");
   });
 
-  // Real timers: the pending open is a real setTimeout, and nothing may fire after the window.
-  it("drops a pending state-icon open when the body is pressed, so the session opens once", async () => {
-    const { state, body, onPress } = row();
-    tap(state);
-    tap(body);
-    expect(onPress).toHaveBeenCalledTimes(1);
-    await settle();
-    expect(onPress).toHaveBeenCalledTimes(1);
-  });
-
-  it("drops a pending state-icon open on a long press, which only selects", async () => {
-    const { state, body, onPress, onSelectStart } = row();
-    tap(state);
-    (body.props.onLongPress as () => void)();
-    await settle();
-    expect(onSelectStart).toHaveBeenCalledTimes(1);
-    expect(onPress).not.toHaveBeenCalled();
-  });
-
-  it("drops a pending state-icon open when the row's menu is touched", async () => {
-    const { state, onPress, draw } = row();
-    const withMenu = draw({ kind: "open", actions: "menu" });
-    tap(withMenu.state);
-    const wrapper = withMenu.tree.find((node) => typeof node.props.onStartShouldSetResponderCapture === "function")!;
-    expect((wrapper.props.onStartShouldSetResponderCapture as () => boolean)()).toBe(false);
-    await settle();
-    expect(onPress).not.toHaveBeenCalled();
-    expect(state).toBeDefined();
-  });
-
-  it("drops a pending state-icon open when the row enters selection before the window ends", async () => {
-    const { state, onPress, draw } = row();
-    tap(state);
-    draw({ kind: "select", selected: true });
-    await settle();
-    expect(onPress).not.toHaveBeenCalled();
-  });
-
-  // R9: one delayed open is shared by every row, so a later intent anywhere in the list drops an earlier row's open.
-  it("drops row A's pending open when row B's menu is touched within the window", async () => {
-    const a = row();
-    tap(a.state);
-    const b = row(undefined).draw({ kind: "open", actions: "menu" });
-    const wrapper = b.tree.find((node) => typeof node.props.onStartShouldSetResponderCapture === "function")!;
-    (wrapper.props.onStartShouldSetResponderCapture as () => boolean)();
-    await settle();
-    expect(a.onPress).not.toHaveBeenCalled();
-  });
-
-  it("drops row A's pending open when a menu opens by keyboard, which no touch precedes", async () => {
-    const a = row();
-    tap(a.state);
+  it("fills the whole row under the mouse, icon and menu included, as the open session does but without its bar", () => {
     harness.fresh();
-    const menu = elements(harness.current.render(() => SessionActionsMenu({ entry: { id: "agent-b", title: "Billing" }, colors: COLORS, actions: [] })));
-    // Enter or Space on the focused ellipsis presses it; no responder capture runs first.
-    (menu.find((node) => node.props["aria-haspopup"] === "menu")!.props.onPress as () => void)();
-    await settle();
-    expect(a.onPress).not.toHaveBeenCalled();
+    const listeners = new Map<string, (event: { pointerType?: string }) => void>();
+    const element = { addEventListener: (type: string, listener: (event: { pointerType?: string }) => void) => { listeners.set(type, listener); }, removeEventListener() {} };
+    const draw = () => elements(harness.current.render(() => {
+      const node = DenseSessionRow({ entry: sessionEntry("agent-a"), colors: COLORS, clock: { now: NOW, zone: "UTC" }, opened: null, onPress() {} }) as Element;
+      (node.props.ref as { current: unknown }).current = element; // As React does, before the effects run.
+      return node;
+    }));
+    const fill = (tree: Element[]) => (tree[0]!.props.style as { backgroundColor?: string }).backgroundColor;
+    expect(fill(draw())).toBeUndefined();
+    listeners.get("pointerenter")!({ pointerType: "mouse" });
+    const over = draw();
+    expect(fill(over)).toBe("#ddd");
+    expect(byTestId(over, "session-row-marker")).toBeUndefined();
+    // The body draws no hover of its own, so the row reads as one.
+    expect((byTestId(over, "session-row-body").props.style as (state: object) => { backgroundColor?: string })({ pressed: false, hovered: true }).backgroundColor).toBeUndefined();
+    listeners.get("pointerleave")!({});
+    expect(fill(draw())).toBeUndefined();
+    listeners.get("pointerenter")!({ pointerType: "touch" });
+    expect(fill(draw())).toBeUndefined();
   });
 
-  it("lets row B's state tap replace row A's pending open, so only B opens, once", async () => {
-    const a = row();
-    tap(a.state);
-    const b = row();
-    tap(b.state);
-    await settle();
-    expect(a.onPress).not.toHaveBeenCalled();
-    expect(b.onPress).toHaveBeenCalledTimes(1);
-    expect(b.onSelectStart).not.toHaveBeenCalled();
-  });
-
-  it("drops row A's pending open when row B's body is pressed or held", async () => {
-    const a = row();
-    tap(a.state);
-    tap(row().body);
-    await settle();
-    expect(a.onPress).not.toHaveBeenCalled();
-    const c = row();
-    tap(c.state);
-    (row().body.props.onLongPress as () => void)();
-    await settle();
-    expect(c.onPress).not.toHaveBeenCalled();
+  it("fills a chosen row whole, and not one that cannot be chosen", () => {
+    const fill = (mode: DenseRowMode) => (row(mode).tree[0]!.props.style as { backgroundColor?: string }).backgroundColor;
+    expect(fill({ kind: "select", selected: true })).toBe("#ddd");
+    expect(fill({ kind: "select", selected: false })).toBeUndefined();
   });
 
   it("enters selection on a long press of the body", () => {
@@ -253,4 +219,26 @@ it("keeps recorded partial usage on one compact line with exact values left to D
  expect(text(body)).not.toContain("completeness"); expect(text(body)).not.toContain("451,900,000");
  expect(body.props.accessibilityLabel).toContain("Partial child response usage");
  expect(body.props.accessibilityLabel).toContain("Details");
+});
+
+it("keeps the asked age in the row's right column and shortens the origin before it", () => {
+  type Overrides = NonNullable<Parameters<typeof sessionEntry>[1]> & { lastUserMessageAt?: string | null };
+  const draw = (overrides: Overrides) => {
+    harness.fresh();
+    const tree = elements(harness.current.render(() => DenseSessionRow({
+      entry: { ...sessionEntry("agent-a", overrides), lastUserMessageAt: overrides.lastUserMessageAt ?? null },
+      colors: COLORS, clock: { now: NOW, zone: "UTC" }, opened: null, originTime: "asked", onPress: vi.fn(),
+    })));
+    return [byTestId(tree, "session-row-origin").props.children].flat(Infinity) as Element[];
+  };
+  // The place takes the line that is left and truncates there; the age is its own element, aligned on the row's right edge.
+  const [lead, age] = draw({ title: "LSA • ADHOC • align the asked age", workspaceName: "TSW • ASMA-9760 a long workspace name", lastUserMessageAt: "2026-10-22T11:55:00.000Z" });
+  expect(text(lead!)).toContain("LSA · ADHOC"); expect(text(lead!)).toContain("a long workspace name");
+  expect(lead!.props).toMatchObject({ numberOfLines: 1, style: { flex: 1, minWidth: 0 } });
+  expect(age!.props).toMatchObject({ testID: "session-row-origin-age", numberOfLines: 1, style: { flexShrink: 0, textAlign: "right", fontVariant: ["tabular-nums"] } });
+  expect(text(age!)).toBe("asked 5m");
+  // An origin that is only the age still holds the right column, behind the spacer that takes the line.
+  const [spacer, onlyAge] = draw({ title: "loose", workspaceName: null, workspaceId: null, projectName: null, cwd: "", lastUserMessageAt: "2026-10-22T11:55:00.000Z" });
+  expect(spacer!.type).toBe("View"); expect(spacer!.props.style).toEqual({ flex: 1 });
+  expect(onlyAge!.props.testID).toBe("session-row-origin-age"); expect(text(onlyAge!)).toBe("asked 5m");
 });

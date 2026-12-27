@@ -11,6 +11,15 @@ sits beside a root may expose it through a committed relative link; if you are
 inside such a repository, the linked documentation tree is the same tree, not a
 copy. Never conclude "no docs here" without following that link.
 
+## Read only what the task needs
+
+Match the question to a when-to-load entry. Follow its section anchor,
+check scope, status and supersession, then stop at the next heading of
+equal or higher level. For a long guide, list headings first and read
+only the selected range. Expand to linked prerequisites when the answer
+depends on them. For a past event, list files for its ticket and open the
+one relevant receipt. Exclude history and raw evidence from routine reads.
+
 ## 1. Entry points, in order
 
 1. **The root's `index.md`** — the project or domain router. Every root and

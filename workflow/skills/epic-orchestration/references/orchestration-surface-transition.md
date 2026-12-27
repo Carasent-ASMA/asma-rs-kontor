@@ -13,9 +13,9 @@ dated commit, the default orchestration surface is **Paseo-direct**, and
 
 - **One workflow, two lasting surfaces.** Both surfaces run the unified Kontor
   workflow. What each surface adds, and why the workflow leads and `kontord`
-  follows, is in the [workflow guide](../../../../docs/WORKFLOW.md#the-kontor-workflow).
+  follows, is in the [workflow guide](../../../../_docs/WORKFLOW.md#the-kontor-workflow).
   What a bare "Kontor" means is in the
-  [glossary](../../../../docs/GLOSSARY.md#the-kontor-value).
+  [glossary](../../../../_docs/GLOSSARY.md#the-kontor-value).
 - **Plan spelling and compatibility.** The surface vocabulary — plan field
   values, plan markers and tracker labels — is defined once in the consuming
   project's orchestration configuration
@@ -33,15 +33,15 @@ dated commit, the default orchestration surface is **Paseo-direct**, and
   parsers or pins.
 - **Workflow field.** `workflow: kontor | free` (default `kontor`) is
   independent of the surface; `workflow: free` with `orchestration: kontor` is
-  forbidden. Follow the [workflow field](../../../../docs/WORKFLOW.md#1-words-before-rules).
+  forbidden. Follow the [workflow field](../../../../_docs/WORKFLOW.md#1-words-before-rules).
 - **Marker.** An epic is Kontor-governed when its tracker epic carries the
   label `orchestration-kontor` **and** its plan states `Orchestration: kontor`
   in the frontmatter or first section. The legacy label `kontor-governed` and
   the legacy marker `Orchestration: kontor-governed` are accepted on read
   only, during a dual-accept window; writers write only the canonical label
-  and marker. The window ends only after a tracker sweep proves that no epic
-  still carries the legacy label — as of 2026-12-10, a tracker sweep verified
-  zero such epics; that is as-of evidence, not a permanent fact.
+  and marker. Before retiring the legacy label, verify that no epic in the
+  consuming project's tracker still uses it and follow that project's
+  transition rule. A prior sweep alone cannot change the selected policy.
   Paseo-direct carries no tracker governance label. Either element alone is a
   request to add the other, not a selection; the word "Kontor" or a feature
   hosted in the Kontor app selects nothing. Everything else, including every

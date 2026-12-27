@@ -10,8 +10,8 @@ Turns a bounded short request into one correctly placed, briefed occupant for a
 the selected workflow; it does not resolve model chains, publish YAML, route
 through the task/path router, or substitute for [epic-orchestration](../epic-orchestration/SKILL.md) admission.
 
-Vocabulary: [Kontor glossary](../../../docs/GLOSSARY.md#roles-seats-and-personas).
-Contract: [the workflow guide](../../../docs/WORKFLOW.md#3-kickoff-to-closeout).
+Vocabulary: [Kontor glossary](../../../_docs/GLOSSARY.md#roles-seats-and-personas).
+Contract: [the workflow guide](../../../_docs/WORKFLOW.md#3-kickoff-to-closeout).
 
 ## When to use
 
@@ -107,14 +107,18 @@ tab the operator talks to. The **LSA is an on-demand premium advisor child**:
 Adam starts it for a hard question and it reports back to him. It is not a
 standing second coordinator.
 
-Start an advisor child when any fixed trigger holds:
+First check the mandate, prior decisions and available evidence. Resolve
+routine facts and setup within scope. A reserved choice goes directly to
+its owner. Advice cannot grant authority. For a question requiring advice,
+reuse the existing consultation for that decision or start an advisor child
+when a fixed trigger holds:
 
 - an architecture or decision-record question;
 - a scope change;
 - two reviewers disagree on a blocking finding;
 - a second rejection;
 - security, tenant data or money is involved;
-- Adam is not sure.
+- Adam remains unsure after checking the available facts.
 
 A fleet-declared hard-decision chain in `{{ project.fleet }}`, when the
 selected fleet defines one, is for these rare questions only. Choose it on
@@ -149,6 +153,12 @@ Existing epics keep their names, seats and placement.
    forbidden effects, instruction/skill paths by reference, and absolute paths
    for the receiving checkout. Use `$HOME` or the host configuration for
    host-specific roots; never paste a personal home path into the skill.
+   For new Paseo-direct assignments on a guidance-capable project, use
+   [proportional guidance](../epic-orchestration/references/fleet-selection.md#proportional-guidance-on-paseo-direct)
+   to compose the complete brief with the selected model. Pass the original
+   goal ID, role, operation and risk. Keep every required instruction and
+   verify the prompt digest. The coordinator owns this selection and records
+   the independently checked outcome. The operator need not choose a level.
 7. **Launch** through the correct supervisor path so native parentage matches the
    intended tree: on existing work, Adam launches the TPM and the TPM launches
    delivery; on new work, Adam launches the workforce directly. Watchdog-created

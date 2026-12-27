@@ -163,7 +163,7 @@ function PlanGraphView({ graph, hostId, theme, store, compact = false, textScale
     return value;
   };
   const label = (value: ReactNode, muted = false) => <Text style={{ color: muted ? colors.foregroundMuted : colors.foreground }}>{value}</Text>;
-  const small = (value: ReactNode) => <Text selectable style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>{value}</Text>;
+  const small = (value: ReactNode) => <Text selectable style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{value}</Text>;
   /** `expanded` marks a disclosure trigger; plain controls omit it. */
   const control = (title: string, onPress: () => void, disabled = false, caption = title, expanded?: boolean) => {
     const icons: Record<string, string> = { "Zoom out": "Minus", "Fit graph": "Maximize", "Zoom in": "Plus", "Previous task": "ChevronLeft", "Next task": "ChevronRight", "Copy the canonical graph JSON": "Copy" };
@@ -332,7 +332,7 @@ function PlanGraphView({ graph, hostId, theme, store, compact = false, textScale
   // The untouched default camera says nothing; any camera action shows (and announces) the status.
   const untouched = cameraRevision === 0 && scale === 1 && !fitStatus && !alternate;
   const zoomStatus = <Text testID="plan-graph-zoom-status" accessibilityLiveRegion="polite" accessibilityLabel={zoom} {...(compact ? { numberOfLines: 1 } : {})}
-    style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 18, ...(compact ? { flexShrink: 1 } : {}) }}>
+    style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16, ...(compact ? { flexShrink: 1 } : {}) }}>
     {untouched ? "" : zoom}
   </Text>;
   // Graph-first: one title row, then the canvas. The epic, the depth note, the hint and (compact)
@@ -346,7 +346,7 @@ function PlanGraphView({ graph, hostId, theme, store, compact = false, textScale
     <View testID="plan-graph-title-row" style={{ flexDirection: "row", flexWrap: compact ? "nowrap" : "wrap", alignItems: "center", gap: compact ? 6 : 8 }}>
       <View style={{ flexGrow: 1, flexShrink: 1, flexBasis: compact ? 0 : 240, minWidth: 0, gap: 2 }}>
         <Text accessibilityRole="header" {...(compact ? { numberOfLines: 1 } : {})} style={{ color: colors.foreground, fontSize: 15, fontWeight: "600" }}>Plan dependencies</Text>
-        {compact ? null : <Text selectable accessibilityLabel={summary} style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>{counts}</Text>}
+        {compact ? null : <Text selectable accessibilityLabel={summary} style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{counts}</Text>}
       </View>
       <View style={{ flexDirection: "row", gap: 6 }}>
         <View role="group" accessibilityLabel="Graph zoom" style={{ flexDirection: "row", gap: 6 }}>

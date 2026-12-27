@@ -1,3 +1,4 @@
+import { projectIdentity, selectedIssue, type ProjectIdentity } from "./project-identity";
 import { z } from "zod";
 import { deskSnapshot, type DeskRow, type DeskSnapshot } from "../shared/pr-desk";
 
@@ -24,28 +25,59 @@ const source = z.object({
   attention: dict(z.object({ pr: text, head: text, round: text, state: text })).optional(),
   attention_failure: z.unknown().optional(), events: z.array(z.object({ at: text, pr: text, kind: text, text })).optional(),
   fixes: dict(z.object({ pr: text, status: text, ended_at: text })).optional(),
+  availability: z.unknown().optional(),
 });
 type Source = z.infer<typeof source>;
 function setupReason(error?: string | null) {
+  // The desk's own words, shown on GitHub too.
+  if (error?.startsWith("Not reviewed: ")) return error.slice(14, 110);
   if (/no pnpm lockfile/i.test(error ?? "")) return "Missing pnpm lockfile";
   if (/cursor compatibility/i.test(error ?? "")) return "Cursor compatibility check";
   if (/collision/i.test(error ?? "")) return "Workspace file conflict";
   if (/pnpm/i.test(error ?? "")) return "Dependency setup failed";
   return "Workspace setup failed";
 }
-function row(ref: string, stage: string, key: string | null | undefined, since: string | null | undefined, now: number): DeskRow {
+function row(project: ProjectIdentity, ref: string, stage: string, key: string | null | undefined, since: string | null | undefined, now: number): DeskRow {
   const at = observed(since, now);
   const elapsed = now - Date.parse(at ?? "");
   return { ref, prVerified: false, since: at, events: [], limit: null, completedAt: null, reviewedAt: null, confirmed: null,
-    key: key && key.length <= 32 && /^ASMA-[1-9]\d*$/.test(key) ? key : "", stage, minutes: elapsed >= 0 ? Math.floor(elapsed / 60000) : null,
-    head: "", github: "", ci: "", draft: false, ready: false, ordered: false, attempted: false, takeover: false,
+    key: key && key.length <= 32 && selectedIssue(key, project) ? key : "", stage, minutes: elapsed >= 0 ? Math.floor(elapsed / 60000) : null,
+    trackerSite: project.site, head: "", github: "", ci: "", draft: false, ready: false, ordered: false, attempted: false, takeover: false,
     reviewExhausted: false, correctionExhausted: false, attempts: null, setup: "", mergeIssue: "", changed: false,
-    flagged: false, blockers: 0, alerts: null, round: "" };
+    flagged: false, blockers: 0, alerts: null, round: "", coverageMissing: [] };
 }
-const stages = ["done", "reviewing", "re-review", "fixing", "starting", "judge", "posted", "waiting for author"];
+const stages = ["done", "reviewing", "re-review", "fixing", "starting", "judge", "posted", "waiting for author", "incomplete"];
 const iso = z.iso.datetime({ offset: true }).max(48);
 function observed(value: string | null | undefined, now: number) {
   return value && iso.safeParse(value).success && Date.parse(value) <= now ? value : null;
+}
+// Board labels are bounded safe tokens only. Raw desk reasons, model names,
+// paths and role prose never leave the server.
+const SAFE_SEAT = /^[A-Za-z0-9][A-Za-z0-9 _-]{0,23}$/;
+function safeNames(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const out: string[] = [];
+  for (const item of value) {
+    if (typeof item !== "string" || !SAFE_SEAT.test(item)) continue;
+    if (!out.includes(item) && out.length < 12) out.push(item);
+  }
+  return out;
+}
+function validInstant(value: unknown): string | null {
+  return typeof value === "string" && iso.safeParse(value).success ? value : null;
+}
+function availabilityOf(raw: unknown) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const value = raw as Record<string, unknown>;
+  const reviewer = value.reviewer;
+  if (reviewer !== "covered" && reviewer !== "general" && reviewer !== "none") return null;
+  return { reviewer, missing: safeNames(value.missing_advisors), at: validInstant(value.at) };
+}
+function missingCoverage(error?: string | null) {
+  const match = /^Not reviewed: specialist missing: ([^.;]*)/.exec(error ?? "");
+  return match
+    ? { incomplete: true, seats: safeNames(match[1]!.split(",").map(name => name.trim())) }
+    : { incomplete: false, seats: [] };
 }
 const eventNames = new Map<string, DeskRow["events"][number]["label"]>([
   ["queue", "Queued"], ["requeue", "Returned to queue"], ["start", "Review coordinator started"],
@@ -81,13 +113,14 @@ const hash = (s: string | null | undefined) => s && /^(?:[a-f0-9]{40}|[a-f0-9]{6
 const timestamp = (s: string | null | undefined) => s && Number.isFinite(Date.parse(s)) ? s : null;
 
 export function projectDesk(raw: unknown, now: number, history?: History): DeskSnapshot {
+  const project = projectIdentity();
   const s = source.parse(raw);
   const age = now - Date.parse(s.updated_at);
   const stale = age > 15 * 60000 || age < -5 * 60000;
   const alertsAvailable = !!s.attention && !s.attention_failure;
   const rows = new Map<string, DeskRow>();
   for (const [ref, e] of Object.entries(s.active)) {
-    const r = row(ref, stages.includes(e.stage) ? e.stage : "other", e.key, e.last_event_at, now);
+    const r = row(project, ref, stages.includes(e.stage) ? e.stage : "other", e.key, e.last_event_at, now);
     const head = hash(e.head_sha), github = hash(e.github_head);
     const current = !!head && head === github;
     const budget = e.review_budget;
@@ -125,22 +158,28 @@ export function projectDesk(raw: unknown, now: number, history?: History): DeskS
     const entry = s.active[ref]!, b = entry.review_budget;
     if (entry.head_sha === alert.head && alert.round === (b?.active?.id || b?.pending?.id || "")) r.alerts++;
   }
-  for (const q of s.queue) if (!rows.has(q.pr)) rows.set(q.pr, row(q.pr, "queued", s.seen[q.pr]?.key, q.since, now));
+  for (const q of s.queue) if (!rows.has(q.pr)) rows.set(q.pr, row(project, q.pr, "queued", s.seen[q.pr]?.key, q.since, now));
   for (const [ref, f] of Object.entries(s.failed)) {
     if (s.seen[ref]?.status === "closed" || rows.has(ref)) continue;
-    rows.set(ref, { ...row(ref, "failed", f.key ?? s.seen[ref]?.key, f.failed_at, now), setup: setupReason(f.error) });
+    const coverage = missingCoverage(f.error);
+    rows.set(ref, {
+      ...row(project, ref, coverage.incomplete ? "incomplete" : "failed", f.key ?? s.seen[ref]?.key, f.failed_at, now),
+      setup: coverage.incomplete ? "" : setupReason(f.error),
+      coverageMissing: coverage.seats,
+    });
   }
   for (const e of (s.events ?? []).slice(-200)) {
     const r = e.pr && rows.get(e.pr), at = observed(e.at, now), label = eventNames.get(e.kind ?? "");
     if (r && label && at) r.events.push({ at, label });
   }
   for (const r of rows.values()) {
-    const repo = "Carasent-ASMA/" + r.ref.split("#")[0];
+    const repo = project.organization + "/" + r.ref.split("#")[0];
     const recorded = [s.active[r.ref]?.repo, s.seen[r.ref]?.repo].filter(value => value != null);
     r.prVerified = recorded.length > 0 && recorded.every(value => value === repo);
+    if (r.prVerified) r.forgeOwner = project.organization;
     r.events = r.events.sort((a, b) => Date.parse(b.at) - Date.parse(a.at)).slice(0, 4);
   }
-  return deskSnapshot.parse({ readAt: new Date(now).toISOString(), asOf: s.updated_at, stale, alertsAvailable, rows: [...rows.values()], trend: deskTrend(s, history ?? {}, now) });
+  return deskSnapshot.parse({ readAt: new Date(now).toISOString(), asOf: s.updated_at, stale, alertsAvailable, rows: [...rows.values()], trend: deskTrend(s, history ?? {}, now), availability: stale ? null : availabilityOf(s.availability) });
 }
 
 export type History = {

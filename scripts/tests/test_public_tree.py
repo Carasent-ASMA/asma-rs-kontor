@@ -121,6 +121,7 @@ class RunReceiptTests(unittest.TestCase):
         refused = [
             "docs/evidence/KON-MVP-18/run-0123456789abcdef/summary.md",
             "docs/evidence/ASMA-1/receipts/launch.json",
+            "_docs/evidence/ASMA-1/deployed-dddb7287/status.txt",
             "_docs/reports/evidence/ASMA-1/deployed-dddb7287/status.txt",
             "_docs/reports/evidence/ASMA-1/audit/publication-receipt.json",
             "evidence/ASMA-1/receipt.json",

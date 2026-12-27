@@ -129,7 +129,7 @@ the need to.
 - **MIT-001 (NEG-001):** The shipped example is byte-equal to the plan's
   Appendix A and is parsed by a unit test; the removal order (chains first,
   `models` only when no live seat is frozen on the route) is documented in
-  [`docs/CONFIGURATION.md`](../../docs/CONFIGURATION.md).
+  [`docs/CONFIGURATION.md`](../../_docs/CONFIGURATION.md).
 - **MIT-002 (NEG-002):** Retention is listed in the deferred set below.
 - **MIT-003 (NEG-003):** The state root is backed up with the database before a
   release, as the deployment procedure already requires.
@@ -201,17 +201,17 @@ recorded; this section notes what later merged.
   as `leadership/<core-team-revision-hash>/<role-slot-id>`. `core/<role_code>`
   keys are still rejected.
 
-Operator detail is in [`docs/CONFIGURATION.md`](../../docs/CONFIGURATION.md).
+Operator detail is in [`docs/CONFIGURATION.md`](../../_docs/CONFIGURATION.md).
 
 ## References
 
-- [`docs/CONFIGURATION.md`](../../docs/CONFIGURATION.md) — operator guide for the
+- [`docs/CONFIGURATION.md`](../../_docs/CONFIGURATION.md) — operator guide for the
   file, its schema, the three rules, readback and the removal order.
 - [`config/examples/orchestration/fleet.yml`](../../config/examples/orchestration/fleet.yml) — the shipped
   neutral example, not a live state-root file; the current v1 reader refuses it.
 - Plan: Kontor Live Fleet Configuration Implementation Plan (historical
   planning record) — the binding implementation decisions DEC-001…DEC-017.
-- [`docs/QUOTA-FALLBACK-PLAN.md`](../../docs/QUOTA-FALLBACK-PLAN.md) — how quota evidence
+- [`docs/QUOTA-FALLBACK-PLAN.md`](../../_docs/QUOTA-FALLBACK-PLAN.md) — how quota evidence
   and takeover interact with a declared chain.
 - [PR #267](https://github.com/Carasent-ASMA/asma-rs-kontor/pull/267) — the
   bridge commands this decision makes unnecessary for ordinary routing.

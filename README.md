@@ -2,15 +2,15 @@
 
 **Autonomous delivery. Trusted delivery.**
 
-Kontor is a workflow for delivering software with AI agents. **If you can describe what you want, you can start using Kontor.** The human team sets direction and supervises. The Kontor AI team handles the details within the limits you set.
+Kontor is an organizational framework for trusted autonomous delivery with AI agents. **If you can describe what you want, you can start using Kontor.** The human team sets the goal and the limits. The Kontor AI team takes responsibility for delivery within them.
 
-[Explore six conversations](_docs/operations/2026-12-16-21-29-runbook-adopt-kontor.md) · [Prepare Kontor for work](_docs/operations/2026-12-16-20-10-runbook-prepare-kontor-for-work.md) · [Try the interface](apps/kontor-prototype/README.md#run) · [Workflow](docs/WORKFLOW.md) · [Architecture](ARCHITECTURE.md)
+[Explore six conversations](_docs/operations/2026-12-16-21-29-runbook-adopt-kontor.md) · [Prepare Kontor for work](_docs/operations/2026-12-16-20-10-runbook-prepare-kontor-for-work.md) · [Try the interface](apps/kontor-prototype/README.md#run) · [Workflow](_docs/WORKFLOW.md) · [Architecture](ARCHITECTURE.md)
 
-![A human lead chooses a path on the plan while the Kontor AI team presents test results for supervision.](docs/images/kontor-team.webp)
+![A human lead chooses a path on the plan while the Kontor AI team presents test results for supervision.](_docs/images/kontor-team.webp)
 
 ## What we want to achieve
 
-Our goal is **trusted autonomous delivery** from the first idea through release and ongoing support. It depends on [two equally important principles](docs/PRINCIPLES.md#the-two-values).
+The Kontor AI team stays responsible from the first idea through release and ongoing support. As models improve, the [roles and hierarchy](_docs/WORKFLOW.md#2-roles-and-personas) can change. The [Kontor constitution](_docs/PRINCIPLES.md#constitution) protects the ability to challenge a decision even when one agent could do all the work.
 
 | Autonomous delivery | Trusted delivery |
 | --- | --- |
@@ -28,7 +28,7 @@ Open [New chat](apps/paseo-plugin/README.md#start-or-switch-and-recent) on the A
 
 From there, the goal is **delivery on autopilot within your limits**. The Kontor AI team handles planning, staffing, fixes and independent verification. With qualified supervision it can [recover from interruptions and continue](_docs/operations/2026-12-16-21-29-runbook-adopt-kontor.md#l3-autonomous-delivery) without another “go.” You can inspect progress, redirect or pause at any time.
 
-[See how a conversation becomes a ticket](docs/WORKFLOW.md#from-conversation-to-ticket) · [What if something is missing?](_docs/operations/2026-12-16-21-29-runbook-adopt-kontor.md#what-do-we-need-to-go-further)
+[See how a conversation becomes a ticket](_docs/WORKFLOW.md#from-conversation-to-ticket) · [What if something is missing?](_docs/operations/2026-12-16-21-29-runbook-adopt-kontor.md#what-do-we-need-to-go-further)
 
 ## Why Kontor?
 
@@ -42,20 +42,20 @@ The Kontor AI team handles routine fixes. When a change affects a product commit
 >
 > **Kontor AI team** — “We’ve updated the plan. We’ll fix the compatibility issue, rerun the test and have a separate agent verify the result before release.”
 
-Only the work that depends on your answer waits. Other ready tasks continue. The team [records the question and your decision](docs/WORKFLOW.md#4-planning-questions-and-ambiguity) in the plan or ticket so the next agent can act on it.
+Only the work that depends on your answer waits. Other ready tasks continue. The team [records the question and your decision](_docs/WORKFLOW.md#4-planning-questions-and-ambiguity) in the plan or ticket so the next agent can act on it.
 
 ## From idea to outcome
 
-![In the Build room, Kontor asks whether to delay the release. The human lead chooses to support older phones. Separate agents correct and verify the change before release and support.](docs/images/kontor-house.webp)
+![In the Build room, Kontor asks whether to delay the release. The human lead chooses to support older phones. Separate agents correct and verify the change before release and support.](_docs/images/kontor-house.webp)
 
 1. **Idea** — The human team sets the goal of bringing better forecasts to the app.
 2. **Plan** — The Kontor AI team maps dependencies, checks permissions and identifies decisions that need human judgment.
 3. **Build** — Agents test the client and API together. When compatibility puts the deadline at risk, the human lead chooses the path forward.
-4. **Verify and correct** — An [independent AI reviewer](docs/WORKFLOW.md#35-review-and-gates) reports defects. The implementing agent fixes them and reruns the tests. The reviewer checks that the new revision works on older phones.
+4. **Verify and correct** — An [independent AI reviewer](_docs/WORKFLOW.md#35-review-and-gates) reports defects. The implementing agent fixes them and reruns the tests. The reviewer checks that the new revision works on older phones.
 5. **Release** — Within the approved scope, the team records the release and verifies which versions are running.
 6. **Support** — The team watches for failures, corrects regressions and carries approved lessons into future work.
 
-For an epic, [completion](docs/WORKFLOW.md#36-completion) requires integration checks, an independent verdict and the records of what shipped. The [evidence ladder](docs/GLOSSARY.md#the-evidence-ladder) distinguishes a merged change, a release, a verified deployment and a feature enabled for users. [View the journey as a road through the fjord](docs/images/delivery-journey.webp).
+For an epic, [completion](_docs/WORKFLOW.md#36-completion) requires integration checks, an independent verdict and the records of what shipped. The [evidence ladder](_docs/GLOSSARY.md#the-evidence-ladder) distinguishes a merged change, a release, a verified deployment and a feature enabled for users. [View the journey as a road through the fjord](_docs/images/delivery-journey.webp).
 
 ## How much can you delegate?
 
@@ -74,15 +74,15 @@ For an epic, [completion](docs/WORKFLOW.md#36-completion) requires integration c
 | **L4 · Continuous ownership** | “Keep forecasts reliable after release.” | Ongoing monitoring, triage and authorized maintenance. |
 | **L5 · Self-improving organization** | “Learn from incidents and prevent repeats.” | Measuring results, testing improvements and proposing changes to shared practices. |
 
-**Where we are today.** Start with L0–L2. L3 is a target to qualify in your environment. L4 and L5 describe longer-term goals. You retain decisions about purpose, risk, spending and release authority. [See the human decisions at each level](docs/GLOSSARY.md#delegation-levels).
+**Where we are today.** Start with L0–L2. L3 is a target to qualify in your environment. L4 and L5 describe longer-term goals. You retain decisions about purpose, risk, spending and release authority. [See the human decisions at each level](_docs/GLOSSARY.md#delegation-levels).
 
 ### What does `kontord` add?
 
 Delegation and enforcement are separate choices. **Paseo-direct** runs the Kontor workflow without a daemon. The Kontor AI team uses your tools, checks and independent reviews. You can keep this arrangement permanently.
 
-**Kontor-governed** adds machine enforcement for an explicitly selected epic. For example, `kontord` can block a task until its dependencies are satisfied and keep a record of an interrupted action for recovery. [Compare the two paths at each level](docs/SETUP-A-PROJECT.md#where-additional-enforcement-helps) or [see how enforcement works](ARCHITECTURE.md#delegation-and-enforcement).
+**Kontor-governed** adds machine enforcement for an explicitly selected epic. For example, `kontord` can block a task until its dependencies are satisfied and keep a record of an interrupted action for recovery. [Compare the two paths at each level](_docs/SETUP-A-PROJECT.md#where-additional-enforcement-helps) or [see how enforcement works](ARCHITECTURE.md#delegation-and-enforcement).
 
-Kontor is pre-1.0. Paseo-direct is the default. The public setup guide still has an [open prerequisite for a governed pilot](docs/SETUP-A-PROJECT.md#13-known-gaps-and-stop-points).
+Kontor is pre-1.0. Paseo-direct is the default. The public setup guide still has an [open prerequisite for a governed pilot](_docs/SETUP-A-PROJECT.md#13-known-gaps-and-stop-points).
 
 ## Get started
 
@@ -90,7 +90,7 @@ Kontor is pre-1.0. Paseo-direct is the default. The public setup guide still has
 
 Connect Jira and GitHub, set up provider accounts and verify a first delivery. The guide shows how to balance premium and workhorse models, order fallbacks, calibrate reviewers and use Tokenomics to compare cost per accepted ticket.
 
-Start with Git, Python 3.11+, a project checkout and Paseo. The plugin and daemon are optional on Paseo-direct. See the [workflow pack reference](docs/SETUP-A-PROJECT.md#01-executable-order) for the complete project layout and commands.
+Start with Git, Python 3.11+, a project checkout and Paseo. The plugin and daemon are optional on Paseo-direct. See the [workflow pack reference](_docs/SETUP-A-PROJECT.md#01-executable-order) for the complete project layout and commands.
 
 ### Choose who coordinates each plan
 
@@ -105,17 +105,17 @@ Each new or amended plan states its own choice of **orchestration surface**. Use
 | Marker near the top | `Orchestration: paseo` | `Orchestration: kontor` |
 | Tracker epic label | None | `orchestration-kontor` |
 
-Include a short italic explanation of the choice. Governance requires both the [plan marker and epic label](docs/GLOSSARY.md#orchestration-surface-spellings). A plan edit cannot transfer a running epic. The public setup guide keeps a governed plan [on hold](docs/SETUP-A-PROJECT.md#11-validate-both-plans-against-the-same-yaml-source) pending activation checks, deployment verification and pilot authorization.
+Include a short italic explanation of the choice. Governance requires both the [plan marker and epic label](_docs/GLOSSARY.md#orchestration-surface-spellings). A plan edit cannot transfer a running epic. The public setup guide keeps a governed plan [on hold](_docs/SETUP-A-PROJECT.md#11-validate-both-plans-against-the-same-yaml-source) pending activation checks, deployment verification and pilot authorization.
 
 ### Choose the right desk
 
 A [desk](workflow/skills/epic-orchestration/references/paseo-direct-native-placement.md) is a persistent Paseo project for related work. A project can use several desks. These are the reference names for Paseo-direct.
 
 - **DESK • TICKETS** gives each [standalone ticket](workflow/skills/epic-orchestration/references/tickets-desk.md) its own workspace and the same delivery checks as an epic ticket. It takes tickets with no parent epic or a completed parent.
-- **DESK • ADAM** is where epic leads coordinate work. [Adam](docs/GLOSSARY.md#roles-seats-and-personas) is the coordinator persona. Tickets under an active epic stay in that epic’s project.
+- **DESK • ADAM** is where epic leads coordinate work. [Adam](_docs/GLOSSARY.md#roles-seats-and-personas) is the coordinator persona. Tickets under an active epic stay in that epic’s project.
 - **DESK • PR REVIEW** coordinates pull request reviews in dedicated rooms when the [project owner enables it](CONTRIBUTING.md#product-availability).
 
-For governed work, the project must [configure its desks](docs/CONFIGURATION.md#durable-desks-desk-seats-and-pr-reviews) explicitly. The default team definition includes none.
+For governed work, the project must [configure its desks](_docs/CONFIGURATION.md#durable-desks-desk-seats-and-pr-reviews) explicitly. The default team definition includes none.
 
 ### Preview the interface
 
@@ -131,6 +131,54 @@ pnpm --filter @carasent/kontor-paseo-plugin-prototype dev
 Open `http://127.0.0.1:58141/?scenario=integrated-review` and choose **Overview → AI capacity** to explore provider usage and reset times.
 
 For native use, the [plugin manifest](apps/paseo-plugin/paseo-plugin.json) requires Paseo 0.19.1 or later. See [installation](apps/paseo-plugin/README.md#install-and-uninstall), [running without the daemon](apps/paseo-plugin/README.md#running-without-kontord), [AI capacity and ZeroSub](apps/paseo-plugin/README.md#ai-capacity) and [Tokenomics](apps/paseo-plugin/README.md#native-tokenomics-reports).
+
+## Operations utilities
+
+Is Paseo slow on your Mac, or does New chat say "The host did not answer"? Run this:
+
+```sh
+python3 -I operations/scripts/macos-priority-check.py
+```
+
+Then follow [Is macOS slowing down Paseo?](_docs/operations/2026-12-26-04-06-runbook-macos-slows-down-paseo.md) for the repair and undo.
+
+Scripts in [`operations/`](operations) serve a running Kontor installation and its host. The [operations index](_docs/operations/index.md) lists the guides and runbooks.
+
+| Utility | What it is for | Guide |
+| --- | --- | --- |
+| [`operations/scripts/macos-priority-check.py`](operations/scripts/macos-priority-check.py) | Read-only check that tells you if macOS is slowing down the Paseo service, `kontord`, the OpenCode service or the sccache server | [Is macOS slowing down Paseo?](_docs/operations/2026-12-26-04-06-runbook-macos-slows-down-paseo.md) |
+| [`operations/scripts/kontor-ops.py`](operations/scripts/kontor-ops.py) | Records the build commit beside each Kontor binary and runs the post-deploy readback | [Deploy, readback, rollback and host repair](operations/DEPLOY-READBACK-ROLLBACK.md) |
+| [`operations/scripts/install-launchd-agents.sh`](operations/scripts/install-launchd-agents.sh) | Installs or removes the daily snapshot and log-rotation host agents | [Deploy, readback, rollback and host repair](operations/DEPLOY-READBACK-ROLLBACK.md) |
+| [`operations/scripts/kontor-log-rotate.sh`](operations/scripts/kontor-log-rotate.sh) | Rotates the daemon log in place without restarting it | [Deploy, readback, rollback and host repair](operations/DEPLOY-READBACK-ROLLBACK.md) |
+
+## Helper programs
+
+`kontor NAME ...` starts an extra program named `kontor-NAME` found on `PATH`
+when `kontor` has no command or group called `NAME`. The program receives the
+arguments after `NAME` unchanged, without a shell, inherits standard input,
+output, error and the environment, and returns its exit status (a signal ending
+returns `128 + signal`). A real `kontor` command always wins.
+
+For example, put this executable `kontor-hello` on `PATH`:
+
+```sh
+#!/bin/sh
+printf 'hello %s\n' "$*"
+```
+
+Then `kontor hello world` runs `kontor-hello world` and prints `hello world`.
+No configuration key is needed. Helper names match `^[a-z][a-z0-9-]*$`;
+anything with `/`, `..`, uppercase letters, spaces or control characters is
+never a helper. Only `PATH` is searched: empty entries and the current folder
+are skipped. A non-executable `kontor-NAME` anywhere on `PATH` blocks the
+helper, even if an executable copy exists elsewhere, and the diagnostic names
+that file. Two different executables with the same name on `PATH` also print
+one diagnostic line on standard error and exit 2 without running the helper.
+Global options before `NAME` are consumed by
+`kontor` as usual and are not passed to the helper. `kontor help --all` lists
+executable `kontor-NAME` programs found on `PATH`, and Tab completion offers
+their names in zsh and fish. Without a helper, the unknown-command answer is
+unchanged.
 
 ## Architecture
 
@@ -178,7 +226,7 @@ In **terminal 1**, from the repository root, run the following block. It copies 
 ```
 
 > [!WARNING]
-> Keep the demo separate from an existing installation. The full [example folder](config/examples/README.md) includes a [watchdog sample](config/examples/paseo-supervision.yml) that **enables automatic succession**. The demo omits it and the alert samples. For a real project, follow the [configuration copy procedure](docs/SETUP-A-PROJECT.md#71-select-the-folder-explicitly) and replace the placeholders.
+> Keep the demo separate from an existing installation. The full [example folder](config/examples/README.md) includes a [watchdog sample](config/examples/paseo-supervision.yml) that **enables automatic succession**. The demo omits it and the alert samples. For a real project, follow the [configuration copy procedure](_docs/SETUP-A-PROJECT.md#71-select-the-folder-explicitly) and replace the placeholders.
 
 #### Inspect the realm
 
@@ -192,21 +240,21 @@ In **terminal 2**, from the same repository root, wait for the daemon to listen.
 
 `realm-get` returns the realm identity and freshness. Expect empty project and runtime lists on a fresh demo. Selecting YAML alone does not create a project or activate a fleet policy. When finished, stop the daemon with **Ctrl+C** in terminal 1. The temporary directory contains credentials. Remove only that demo directory when you no longer need it.
 
-The CLI defaults to [observer](crates/kontor-mcp/seats/README.md). If startup fails, check [configuration and legacy file conflicts](docs/CONFIGURATION.md#daemon-startup). The daemon refuses old configuration files such as `fleet.yml` and `runtimes.json` in the state root. A local demo supplies no proof of deployment or pilot readiness.
+The CLI defaults to [observer](crates/kontor-mcp/seats/README.md). If startup fails, check [configuration and legacy file conflicts](_docs/CONFIGURATION.md#daemon-startup). The daemon refuses old configuration files such as `fleet.yml` and `runtimes.json` in the state root. A local demo supplies no proof of deployment or pilot readiness.
 
 ## Current capabilities and limits
 
 - **Work profiles.** The [starter pack](crates/kontor-profiles/fixtures/mvp-profile-pack.json) includes executable profiles for code changes, UX and UI layout, research and documentation.
 - **Runtime.** The [daemon](crates/kontor-daemon/src/runtimes.rs) supports Paseo and refuses standalone `ao` and `codex` runtimes. Codex can be a provider inside Paseo. The [Paseo adapter](crates/kontor-runtime-paseo/src/adapter.rs) refuses planning pairs because it cannot confirm their required tool restrictions.
-- **Scheduling.** [Quota signals](docs/CONFIGURATION.md#provider-quota-signals) can block launches. The [daemon](crates/kontor-daemon/src/applications.rs) currently allows scheduling outside working hours.
+- **Scheduling.** [Quota signals](_docs/CONFIGURATION.md#provider-quota-signals) can block launches. The [daemon](crates/kontor-daemon/src/applications.rs) currently allows scheduling outside working hours.
 - **Local access.** One daemon serves one local realm over loopback. [Remote access and federation](ARCHITECTURE.md#explicit-non-goals-for-the-mvp) are outside the current design.
-- **Recovery.** Automatic succession needs an explicitly enabled [supervision policy](docs/CONFIGURATION.md#seat-supervision). Use the [recovery runbook](RECOVERY.md) for snapshots, restore, migration and credential rotation.
+- **Recovery.** Automatic succession needs an explicitly enabled [supervision policy](_docs/CONFIGURATION.md#seat-supervision). Use the [recovery runbook](RECOVERY.md) for snapshots, restore, migration and credential rotation.
 
 <details>
 <summary>What’s left to deliver</summary>
 
-- Make setup repeatable on a fresh project, including agent instructions, tool connections and routing checks. The [setup guide](docs/SETUP-A-PROJECT.md#13-known-gaps-and-stop-points) tracks the open issues.
-- Verify that `kontord` applies only activated settings, confirm the deployed version and permissions, then complete an authorized [governed pilot](docs/SETUP-A-PROJECT.md#12-qualify-governed-orchestration).
+- Make setup repeatable on a fresh project, including agent instructions, tool connections and routing checks. The [setup guide](_docs/SETUP-A-PROJECT.md#13-known-gaps-and-stop-points) tracks the open issues.
+- Verify that `kontord` applies only activated settings, confirm the deployed version and permissions, then complete an authorized [governed pilot](_docs/SETUP-A-PROJECT.md#12-qualify-governed-orchestration).
 - Build and test the [work profiles](crates/kontor-profiles/fixtures/mvp-profile-pack.json) for release management, operations, incident response and maintenance in a real deployment.
 - Automatically flag [review evidence](ARCHITECTURE.md#completion-is-a-machine-not-a-claim) that needs to be collected again after a code change. Reviewers check this manually today.
 
@@ -216,7 +264,7 @@ Longer term, the goal is to show blocked work, decisions and delivery evidence i
 
 ## Further reading
 
-[Design principles](docs/PRINCIPLES.md) · [Glossary](docs/GLOSSARY.md) · [Design decisions](docs/decisions/README.md) · [Repository map](ARCHITECTURE.md#repository-boundaries) · [API contract](crates/kontor-api/contract/openapi.json)
+[Documentation index](_docs/index.md) · [Design principles](_docs/PRINCIPLES.md) · [Glossary](_docs/GLOSSARY.md) · [Design decisions](_docs/decisions/README.md) · [Repository map](ARCHITECTURE.md#repository-boundaries) · [API contract](crates/kontor-api/contract/openapi.json)
 
 [Contributing](CONTRIBUTING.md) covers the [tests and evidence](CONTRIBUTING.md#tests-and-evidence) required for a change. The [scripted pilot](tests/e2e/pilot.rs) simulates runtimes. The [live probe](tests/e2e/pilot_live.rs) requires explicit opt-in with `KONTOR_PILOT_LIVE=1`.
 

@@ -60,7 +60,7 @@ LICENCE_AND_ATTRIBUTION = frozenset(
 # Home directories of made-up users in synthetic fixtures and examples.
 SYNTHETIC_HOME_USERS = frozenset({"me", "operator", "someone", "test"})
 
-EVIDENCE_ROOTS = ("docs/evidence/", "_docs/reports/evidence/", "evidence/")
+EVIDENCE_ROOTS = ("_docs/evidence/", "docs/evidence/", "_docs/reports/evidence/", "evidence/")
 
 # Directories that hold build output rather than source, skipped when the tree
 # is not a git checkout. They mirror .gitignore.
