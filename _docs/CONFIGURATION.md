@@ -1542,8 +1542,12 @@ Lead lookup requires the exact requested chat id in the fetched answer.
 An active lead must have role `LSA` or `TPM`, the ticket as `task` (or
 `epic` when there is no task), and `pr` equal to `owner/name#number`.
 Repository matching ignores case. New leads get the same labels. The keeper
-checks the previous handover and then the most recent eligible builder's
-parent. Either can identify a lead that is itself a child. The fallback
+checks the previous handover first. Builders labeled for this PR take
+precedence over more recent builders with only the ticket. If the labeled
+builders name different parents the keeper asks the owner. Otherwise it
+checks their parent, or the latest ticket-only builder's parent when no
+PR-specific parent is known. A parent must itself match the PR and ticket.
+These paths can identify a lead that is itself a child. The fallback
 requires a single matching top-level chat. Multiple matches, missing PR
 labels and an active chat that no longer owns the PR leave ownership
 unconfirmed. The same checks apply to retries, reminders and owner notices.

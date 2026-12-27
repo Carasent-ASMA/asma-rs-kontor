@@ -974,17 +974,28 @@ async fn find_lead(
     }
 
     let swe = label_map(&[("task", key), ("role", "SWE")]);
-    let newest_swe = newest(agents(paseo, &swe, false, folder).await?)
-        .into_iter()
-        .find(|a| {
+    let builders = newest(agents(paseo, &swe, false, folder).await?);
+    // Exact PR evidence outranks activity on the same ticket. Multiple
+    // builders can report to one lead, but conflicting parents need an owner.
+    let mut parents: BTreeSet<_> = builders
+        .iter()
+        .filter(|a| {
             a.labels
                 .get("pr")
-                .is_none_or(|pr| pr.eq_ignore_ascii_case(reference))
-        });
-    if let Some(agent) = newest_swe
-        && let Some(parent) = agent.parent_agent_id()
+                .is_some_and(|pr| pr.eq_ignore_ascii_case(reference))
+        })
+        .filter_map(PaseoAgent::parent_agent_id)
+        .collect();
+    ensure(parents.len() <= 1, LEAD_UNPROVEN)?;
+    let parent = parents.pop_first().or_else(|| {
+        builders
+            .iter()
+            .find(|a| !a.labels.contains_key("pr"))
+            .and_then(PaseoAgent::parent_agent_id)
+    });
+    if let Some(parent) = parent
         && let Some(lead) = fetch_exact(paseo, parent, folder).await?
-        && lead.archived_at.is_none()
+        && possible_lead(&lead)
     {
         if owns_pull(&lead, key, reference) {
             return Ok(Some((lead.id, "parent_of_newest_swe")));
@@ -8748,6 +8759,142 @@ mod tests {
         r.cyc(5).await.unwrap();
         assert_eq!(handovers(&r.trial_logs()), vec![vec!["tag"]]);
         assert_eq!(r.trial_state().prs["example/demo#7"].desk_handed, 1);
+    }
+
+    #[tokio::test]
+    async fn proof_exact_builder_evidence_takes_priority_over_ticket_activity() {
+        for send in [false, true] {
+            let mut r = rig(send);
+            qa_start(&mut r);
+            r.cfg.only = vec!["example/demo#7".into()];
+            r.paseo.agent(
+                "child",
+                "idle",
+                &[("role", "LSA"), ("task", "KEY-1"), ("pr", "Example/Demo#7")],
+                Some("root"),
+                None,
+                false,
+            );
+            r.paseo.agent(
+                "builder",
+                "idle",
+                &[("role", "SWE"), ("task", "KEY-1"), ("pr", "example/demo#7")],
+                Some("child"),
+                Some("2026-01-20T08:00:00Z"),
+                false,
+            );
+            qa_lead(&r, "other", "KEY-1", 8);
+            r.paseo.agent(
+                "newer",
+                "idle",
+                &[("role", "SWE"), ("task", "KEY-1")],
+                Some("other"),
+                Some("2026-01-20T09:00:00Z"),
+                false,
+            );
+            let mut pr = qa_pr(7, "KEY-1", "h");
+            add_comment(
+                &mut pr,
+                entry("c", "alice", at(1), "Please check", "MEMBER"),
+            );
+            r.write(vec![pr]);
+            r.cyc(2).await.unwrap();
+            if send {
+                assert_eq!(r.paseo.delivered().len(), 1);
+                assert_eq!(r.paseo.delivered()[0].chat, "child");
+            } else {
+                assert!(
+                    r.trial_logs()
+                        .iter()
+                        .any(|log| log["event"] == "would_send" && log["chat"] == "child")
+                );
+                assert!(r.paseo.calls().is_empty());
+            }
+            assert!(r.paseo.run_commands().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn proof_two_exact_builders_with_conflicting_parents_need_an_owner() {
+        let mut r = rig(true);
+        qa_start(&mut r);
+        r.cfg.only = vec!["example/demo#7".into()];
+        for (id, parent) in [("a", "one"), ("b", "two")] {
+            qa_lead(&r, parent, "KEY-1", 7);
+            r.paseo.agent(
+                id,
+                "idle",
+                &[("role", "SWE"), ("task", "KEY-1"), ("pr", "example/demo#7")],
+                Some(parent),
+                None,
+                false,
+            );
+        }
+        let mut pr = qa_pr(7, "KEY-1", "h");
+        add_comment(
+            &mut pr,
+            entry("c", "alice", at(1), "Please check", "MEMBER"),
+        );
+        r.write(vec![pr]);
+        for minute in [2, 14] {
+            r.cyc(minute).await.unwrap();
+        }
+        assert!(r.paseo.calls().is_empty());
+        assert!(r.paseo.run_commands().is_empty());
+        assert!(r.state().prs["example/demo#7"].owner_ask.is_some());
+    }
+
+    #[tokio::test]
+    async fn proof_a_builder_link_does_not_restore_a_former_lead_role() {
+        for send in [false, true] {
+            let mut r = rig(send);
+            r.cfg.only = vec!["example/demo#7".into()];
+            r.lead();
+            r.paseo.agent(
+                "builder",
+                "idle",
+                &[("role", "SWE"), ("task", "KEY-1"), ("pr", "example/demo#7")],
+                Some("lead"),
+                None,
+                false,
+            );
+            let mut pr = qa_pr(7, "KEY-1", "h");
+            add_comment(
+                &mut pr,
+                entry("c", "alice", at(1), "Please check", "MEMBER"),
+            );
+            r.write(vec![pr.clone()]);
+            r.cyc(2).await.unwrap();
+            r.paseo
+                .inner
+                .lock()
+                .unwrap()
+                .agents
+                .get_mut("lead")
+                .unwrap()
+                .labels
+                .insert("role".into(), "QA".into());
+            add_comment(
+                &mut pr,
+                entry("c2", "alice", at(3), "Check again", "MEMBER"),
+            );
+            r.write(vec![pr]);
+            r.cyc(4).await.unwrap();
+            let state = if send { r.state() } else { r.trial_state() };
+            assert_eq!(
+                state.prs["example/demo#7"]
+                    .owner_ask
+                    .as_ref()
+                    .map(|ask| ask.reason),
+                Some(AskReason::NoLeadChat),
+                "send={send}"
+            );
+            assert_eq!(r.paseo.calls().len(), usize::from(send));
+            if !send {
+                assert_eq!(handovers(&r.trial_logs()).len(), 1);
+            }
+            assert!(r.paseo.run_commands().is_empty());
+        }
     }
 
     fn qa_start(r: &mut Rig) {
