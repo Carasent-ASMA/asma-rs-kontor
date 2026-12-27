@@ -105,73 +105,70 @@ function toNativeErrorReason(error: string | null, fallbackKind?: FailureKind): 
 }
 
 /**
- * Safe coverage detail for client view.
+ * Free-text coverage detail stays on the host; the structural subject and state are kept so diagnostics still
+ * find and label each coverage line.
  */
 const SAFE_COVERAGE_DETAIL = "[detail redacted]";
 /**
- * Safe coverage state for client view.
- */
-const SAFE_COVERAGE_STATE = "unknown";
-/**
- * Safe conflict message for client view.
+ * Free-text conflict message stays on the host; the structural kind, subject and observedAt are kept.
  */
 const SAFE_CONFLICT_MESSAGE = "[conflict detail redacted]";
 /**
- * Safe source error for client view.
+ * Free-text source error stays on the host; the client gets a safe human-readable reason.
  */
-const SAFE_SOURCE_ERROR = "Unavailable";
+function toSourceErrorReason(error: string): string {
+  const message = error.toLowerCase();
+  if (message.includes("credential") || message.includes("keychain") || message.includes("unauthorized") || message.includes("forbidden") || message.includes("permission")) {
+    return "The source's credential or permission was refused; details remain on the host.";
+  }
+  if (message.includes("timeout") || message.includes("timed out") || message.includes("rate limit") || message.includes("429")) {
+    return "The source timed out or was rate limited; details remain on the host.";
+  }
+  if (message.includes("config") || message.includes("not configured") || message.includes("missing") || message.includes("invalid")) {
+    return "The source configuration is incomplete or invalid; details remain on the host.";
+  }
+  if (message.includes("connect") || message.includes("transport") || message.includes("network") || message.includes("reach")) {
+    return "The source could not be reached; details remain on the host.";
+  }
+  return "The source reported an error; details remain on the host.";
+}
 /**
- * Safe entry conflict message for client view.
+ * Free-text entry conflict message stays on the host; the structural kind and observedAt are kept.
  */
 const SAFE_ENTRY_CONFLICT = "[entry conflict redacted]";
-/**
- * Neutral subject for coverage/conflicts.
- */
-const NEUTRAL_SUBJECT = "catalog";
-/**
- * Safe conflict kind for source conflicts.
- */
-const SAFE_CONFLICT_KIND = "catalog_conflict";
-/**
- * Safe conflict kind for entry conflicts.
- */
-const SAFE_ENTRY_CONFLICT_KIND = "entry_conflict";
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 
 /**
  * Normalize a UTC timestamp to canonical form with exactly 3 fractional digits.
+ * The daemon emits jiff timestamps with up to 9 fractional digits, trailing zeros trimmed; extra digits are
+ * truncated consistently, never rounded into a different millisecond.
  * Examples:
- *   "2026-10-25T06:14:01Z"         -> "2026-10-25T06:14:01.000Z"
- *   "2026-10-25T06:14:01.1Z"       -> "2026-10-25T06:14:01.100Z"
- *   "2026-10-25T06:14:01.12Z"      -> "2026-10-25T06:14:01.120Z"
- *   "2026-10-25T06:14:01.123Z"     -> "2026-10-25T06:14:01.123Z"
- *   "2026-10-25T06:14:01.1234Z"    -> "2026-10-25T06:14:01.123Z" (truncated)
+ *   "2026-10-25T06:14:01Z"           -> "2026-10-25T06:14:01.000Z"
+ *   "2026-10-25T06:14:01.1Z"         -> "2026-10-25T06:14:01.100Z"
+ *   "2026-10-25T06:14:01.12Z"        -> "2026-10-25T06:14:01.120Z"
+ *   "2026-10-25T06:14:01.123456Z"    -> "2026-10-25T06:14:01.123Z" (truncated)
+ *   "2026-10-25T06:14:01.123456789Z" -> "2026-10-25T06:14:01.123Z" (truncated)
  */
-function normalizeToCanonicalUtc(value: string): string {
-  const match = value.match(/^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,3}))?Z$/);
-  if (!match) return value; // shouldn't happen if regex validated
+function normalizeToCanonicalUtc(value: string): string | null {
+  const match = value.match(/^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?Z$/);
+  if (!match) return null;
   const [, base, frac = ""] = match;
   const frac3 = (frac + "000").slice(0, 3);
   return `${base}.${frac3}Z`;
 }
 
 /**
- * Validate that a string is a strictly valid ISO 8601 UTC timestamp.
- * Returns the original input string if valid, otherwise null.
- * Accepts formats like "2026-10-25T06:14:01Z" or "2026-10-25T06:14:01.000Z" or "2026-10-25T06:14:01.1Z" etc.
+ * Validate that a string is a strictly valid ISO 8601 UTC timestamp and return its canonical 3-digit form.
+ * Returns null for anything else. Accepts 0-9 fractional digits, covering jiff's trailing-zero-trimmed output.
  */
 function validateIsoUtcTimestamp(value: string | null | undefined): string | null {
   if (!value || typeof value !== "string") return null;
-  // Strict ISO 8601 UTC regex: YYYY-MM-DDTHH:mm:ss(.sss)?Z (1-3 fractional digits)
-  const isoUtcRegex = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/;
-  if (!isoUtcRegex.test(value)) return null;
-  const date = new Date(value);
-  if (isNaN(date.getTime())) return null;
-  // Compare canonical forms: both normalized to exactly 3 fractional digits
   const canonicalInput = normalizeToCanonicalUtc(value);
-  const canonicalDate = date.toISOString(); // always has .000
-  return canonicalInput === canonicalDate ? value : null;
+  if (canonicalInput === null) return null;
+  const date = new Date(canonicalInput);
+  if (isNaN(date.getTime())) return null;
+  return canonicalInput === date.toISOString() ? canonicalInput : null;
 }
 
 function parse(text: string): unknown {
@@ -614,25 +611,33 @@ export function projectWorkCatalog(sources: DaemonSourcesView, entries: DaemonEn
 
 /**
  * Redacted in memory on the way out: whatever view a read, a v1 or v2 snapshot or a retained plan carries, no entry
- * names a workstream, and every other field is kept. The snapshot file and its history are not rewritten.
- * Source coverage details, conflict messages, source errors, and entry conflict messages are replaced with
- * fixed safe constants to prevent workstream leakage; counts are preserved.
- * Diagnostic subjects/kinds are replaced with neutral safe values; observedAt timestamps are validated
- * and only returned when strictly valid ISO UTC, otherwise null for source conflicts and empty string for entry conflicts.
+ * names a workstream, and every other structural field is kept. The snapshot file and its history are not rewritten.
+ * Free-text coverage details, conflict messages and source errors are replaced with fixed safe values to prevent
+ * workstream leakage; structural coverage subjects/states and conflict kinds/subjects stay so the Sources and
+ * coverage display can still find and label them. observedAt timestamps are canonicalized when valid, otherwise null
+ * for source conflicts and empty string for entry conflicts.
  */
 export function clientWorkCatalogView(view: WorkCatalogView): ClientWorkCatalogView {
   return {
     ...view,
     sources: view.sources.map((source) => ({
       ...source,
-      coverage: source.coverage.map((cov) => ({ ...cov, subject: NEUTRAL_SUBJECT, detail: SAFE_COVERAGE_DETAIL, state: SAFE_COVERAGE_STATE })),
-      conflicts: source.conflicts.map((conf) => ({ ...conf, kind: SAFE_CONFLICT_KIND, subject: NEUTRAL_SUBJECT, message: SAFE_CONFLICT_MESSAGE, observedAt: validateIsoUtcTimestamp(conf.observedAt) })),
-      error: source.error !== null ? SAFE_SOURCE_ERROR : null,
+      coverage: source.coverage.map((cov) => ({ ...cov, detail: SAFE_COVERAGE_DETAIL })),
+      conflicts: source.conflicts.map((conf) => ({
+        ...conf,
+        message: SAFE_CONFLICT_MESSAGE,
+        observedAt: validateIsoUtcTimestamp(conf.observedAt),
+      })),
+      error: source.error !== null ? toSourceErrorReason(source.error) : null,
     })),
     entries: view.entries.map((entry) => ({
       ...entry,
       workstream: null,
-      conflicts: entry.conflicts.map((conf) => ({ ...conf, kind: SAFE_ENTRY_CONFLICT_KIND, message: SAFE_ENTRY_CONFLICT, observedAt: validateIsoUtcTimestamp(conf.observedAt) ?? "" })),
+      conflicts: entry.conflicts.map((conf) => ({
+        ...conf,
+        message: SAFE_ENTRY_CONFLICT,
+        observedAt: validateIsoUtcTimestamp(conf.observedAt) ?? "",
+      })),
     })),
   };
 }

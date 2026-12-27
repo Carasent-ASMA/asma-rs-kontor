@@ -5,8 +5,10 @@ import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vites
 import { readConfig } from "../server/config";
 import { readWorkCatalog } from "../shared/work-catalog";
 import {
+  clientWorkCatalogView,
   loadWorkCatalog,
   observeWorkCatalog,
+  projectWorkCatalog,
   readWorkCatalogSnapshot,
   workCatalogSnapshotPath,
   writeWorkCatalogSnapshot,
@@ -229,7 +231,10 @@ describe("the plugin's shared catalog read", () => {
     expect(read.error).toBeNull();
     expect(read.view?.sources.map((value) => value.source)).toEqual(["plan", "jira", "native"]);
     expect(read.view?.sources[0]).toMatchObject({ state: "complete", generation: 4, asOf: AS_OF, pendingVerification: 3 });
-    expect(read.view?.sources[1]?.conflicts[0]).toMatchObject({ kind: "catalog_conflict", subject: "catalog" });
+    expect(read.view?.sources[0]?.coverage[0]).toMatchObject({ subject: "collection", state: "complete", detail: "[detail redacted]" });
+    expect(read.view?.sources[1]?.conflicts[0]).toMatchObject({
+      kind: "moved_key", subject: "ASMA-1", message: "[conflict detail redacted]", observedAt: "2026-10-25T06:14:01.000Z",
+    });
     expect(read.view?.entries.map((value) => value.logicalPlanId)).toEqual(["plan-a", "plan-b", "plan-c"]);
     expect(read.view?.entries.find((value) => value.logicalPlanId === "plan-a")).toMatchObject({
       sourceIds: ["source-a"], epic: "ASMA-1", workstream: null, pendingVerification: 1,
@@ -604,6 +609,43 @@ describe("the plugin's shared catalog read", () => {
   it("keeps the snapshot path inside the plugin configuration directory", async () => {
     const { paseoHome, configDirectory } = await sandbox();
     expect(workCatalogSnapshotPath(configFor("kontor-mcp", paseoHome))).toBe(join(configDirectory, WORK_CATALOG_SNAPSHOT_FILE));
+  });
+});
+
+describe("the client work catalog projection", () => {
+  const secret = "sentinel-hidden-ws";
+  const projected = () => {
+    const sources = {
+      schema_version: 1,
+      sources: [
+        { ...source("plan"), error: `source error ${secret}`, coverage: [{ subject: "collection", state: "complete", detail: `contains ws:${secret}` }] },
+        { ...source("jira"), conflicts: [{ kind: "moved_key", subject: "ASMA-1", message: `ws:${secret} moved`, observed_at: "2026-10-25T06:14:01.123456Z" }] },
+        source("native"),
+      ],
+    };
+    const entries = [entry("plan-a", "source-a", {
+      conflicts: [{ kind: "rendered_changed", logical_plan_id: "plan-a", message: `ws:${secret} changed`, observed_at: "2026-10-25T06:14:01.123456789Z" }],
+    })];
+    return clientWorkCatalogView(projectWorkCatalog(
+      sources as unknown as Parameters<typeof projectWorkCatalog>[0],
+      entries as unknown as Parameters<typeof projectWorkCatalog>[1],
+      false,
+    ));
+  };
+
+  it("accepts 6- and 9-digit observedAt timestamps and canonicalizes them consistently", () => {
+    const view = projected();
+    expect(view.sources[1]?.conflicts[0]?.observedAt).toBe("2026-10-25T06:14:01.123Z");
+    expect(view.entries[0]?.conflicts[0]?.observedAt).toBe("2026-10-25T06:14:01.123Z");
+  });
+
+  it("keeps structural coverage and conflict fields while redacting free text and mapping source errors", () => {
+    const view = projected();
+    expect(view.sources[0]?.coverage).toEqual([{ subject: "collection", state: "complete", detail: "[detail redacted]" }]);
+    expect(view.sources[0]?.error).toBe("The source reported an error; details remain on the host.");
+    expect(view.sources[1]?.conflicts).toEqual([{ kind: "moved_key", subject: "ASMA-1", message: "[conflict detail redacted]", observedAt: "2026-10-25T06:14:01.123Z" }]);
+    expect(view.entries[0]?.conflicts).toEqual([{ kind: "rendered_changed", message: "[entry conflict redacted]", observedAt: "2026-10-25T06:14:01.123Z" }]);
+    expect(JSON.stringify(view)).not.toContain(secret);
   });
 });
 

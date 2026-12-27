@@ -4,6 +4,26 @@ import { Copy, type Colors } from "./page-controls";
 
 const count = (value: number, noun: string) => `${value} ${noun}${value === 1 ? "" : "s"}`;
 
+/** Stable server reason codes, rendered as sentences; any other string is already human-readable. */
+const ERROR_SENTENCES: Readonly<Record<string, string>> = {
+  observer_unavailable: "The observer could not be reached.",
+  observer_incompatible: "The installed observer does not support this read; upgrade kontor-mcp.",
+  native_error: "The native inventory could not be read.",
+  no_snapshot: "No last-known snapshot is stored for this host.",
+  native_mismatched_host: "The catalog native runtime does not match this host.",
+  native_no_generation: "The native census has no complete generation yet.",
+  native_frame_exceeded: "A native inventory response exceeded the bounded read.",
+  native_unknown: "The native inventory is unavailable for an unknown reason.",
+  snapshot_no_native: "No native snapshot is stored for this host.",
+  fallback_error: "The fallback snapshot could not be read.",
+};
+
+/** A reason as one readable sentence, never a bare code. */
+export function catalogErrorSentence(error: string): string {
+  const sentence = ERROR_SENTENCES[error] ?? error;
+  return /[.!?]$/.test(sentence) ? sentence : `${sentence}.`;
+}
+
 function stateWord(source: WorkCatalogSource): string {
   switch (source.state) {
     case "not_configured": return "not configured";
@@ -59,7 +79,7 @@ export function WorkCatalogStatus({ state, colors }: { state: WorkCatalogRead | 
   if (state.view === null) {
     return <View testID="work-catalog-status" style={{ gap: 2 }}>
       <Text style={{ color: colors.foreground, fontSize: 12, lineHeight: 16, fontWeight: "600" }}>Shared catalog unavailable. Direct source readers remain active.</Text>
-      {state.error !== null ? <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{state.error}</Text> : null}
+      {state.error !== null ? <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{catalogErrorSentence(state.error)}</Text> : null}
     </View>;
   }
   const snapshot = state.mode === "snapshot";
@@ -72,14 +92,14 @@ export function WorkCatalogStatus({ state, colors }: { state: WorkCatalogRead | 
       {snapshot && state.snapshot !== null
         ? `Snapshot saved ${state.snapshot.savedAt}; ${freshness}.`
         : freshness.charAt(0).toUpperCase() + freshness.slice(1) + "."}
-      {state.error !== null ? ` ${state.error}` : ""}
+      {state.error !== null ? ` ${catalogErrorSentence(state.error)}` : ""}
     </Text>
     {state.view.sources.map((source) => <SourceBlock key={source.source} source={source} colors={colors} />)}
     {state.native.mode === "catalog" && state.native.view !== null
       ? <Copy colors={colors} small>{`Native inventory: shared catalog ${state.native.runtimeInstance} · generation ${state.native.view.generation} · as of ${state.native.view.asOf ?? "Unknown"}${state.native.view.truncated ? " · bounded" : ""}${state.native.view.archiveScope ? "" : " · archived sessions not collected"}.`}</Copy>
       : state.native.mode === "snapshot" && state.native.view !== null
         ? <Copy colors={colors} small>{`Native inventory: last-known snapshot${state.native.snapshotSavedAt ? ` saved ${state.native.snapshotSavedAt}` : ""} · ${state.native.runtimeInstance ?? "runtime Unknown"} · as of ${state.native.view.asOf ?? "Unknown"}${state.native.view.truncated ? " · bounded" : ""}.`}</Copy>
-        : <Copy colors={colors} muted small>{`Native inventory unavailable: ${state.native.error ?? "no catalog runtime matched this host"}. Direct Paseo readers remain active.`}</Copy>}
+        : <Copy colors={colors} muted small>{`Native inventory unavailable: ${state.native.error === null ? "no catalog runtime matched this host." : catalogErrorSentence(state.native.error)} Direct Paseo readers remain active.`}</Copy>}
     {state.view.entriesTruncated ? <Copy colors={colors} muted small>Entry pages are bounded; the catalog holds more entries than this view.</Copy> : null}
   </View>;
 }

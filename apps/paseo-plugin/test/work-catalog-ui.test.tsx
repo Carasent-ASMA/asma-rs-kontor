@@ -6,7 +6,8 @@ vi.mock("@getpaseo/plugin/client/react-native", () => ({ TextInput: "TextInput",
 import { WorkCatalogStatus } from "../client/catalog-status";
 import { ReadOnlyPage } from "../client/read-only-pages";
 import { emptyDirectoryState } from "../client/session-directory";
-import type { WorkCatalogNativeRead, WorkCatalogNativeView, WorkCatalogRead, WorkCatalogSource, ClientWorkCatalogView } from "../shared/work-catalog";
+import { clientWorkCatalogView } from "../server/work-catalog";
+import type { WorkCatalogNativeRead, WorkCatalogNativeView, WorkCatalogRead, WorkCatalogSource, WorkCatalogView, ClientWorkCatalogView } from "../shared/work-catalog";
 
 function text(node: ReactNode): string {
   if (typeof node === "string" || typeof node === "number") return String(node);
@@ -104,6 +105,50 @@ describe("the shared-catalog display", () => {
     }));
     expect(rendered).toContain("Shared catalog unavailable. Direct source readers remain active.");
     expect(rendered).toContain("no observer");
+  });
+
+  it("renders projected structural coverage, conflict kinds and subjects, and readable error reasons without free text", () => {
+    const secret = "sentinel-hidden-ws";
+    const raw: WorkCatalogView = {
+      schemaVersion: 1,
+      sources: [
+        source("plan", {
+          error: `source error ${secret}`,
+          coverage: [{ subject: "collection", state: "complete", detail: `contains ws:${secret}` }],
+          conflicts: [{ kind: "moved_key", subject: "ASMA-1", message: `ws:${secret} moved`, observedAt: "2026-10-25T06:14:01.123456Z" }],
+        }),
+        source("jira", {
+          coverage: [
+            { subject: "scope", state: "complete", detail: `scope ws:${secret}` },
+            { subject: "schedule", state: "overdue", detail: `last sweep ws:${secret}` },
+          ],
+        }),
+        source("native", { coverage: [{ subject: "archive coverage", state: "covered", detail: `archive ws:${secret}` }] }),
+      ],
+      entries: [],
+      entriesTruncated: false,
+    };
+    const projected = clientWorkCatalogView(raw);
+    expect(projected.sources.map((item) => item.coverage)).toEqual([
+      [{ subject: "collection", state: "complete", detail: "[detail redacted]" }],
+      [{ subject: "scope", state: "complete", detail: "[detail redacted]" }, { subject: "schedule", state: "overdue", detail: "[detail redacted]" }],
+      [{ subject: "archive coverage", state: "covered", detail: "[detail redacted]" }],
+    ]);
+    const read: WorkCatalogRead = {
+      ...live,
+      mode: "snapshot",
+      view: projected,
+      error: "observer_incompatible",
+      snapshot: { savedAt: "2026-10-25T08:00:00Z", sourceAsOf: asOf },
+      native: native({ mode: "unavailable", runtimeInstance: null, view: null, error: "native_frame_exceeded" }),
+    };
+    const rendered = text(WorkCatalogStatus({ state: read, colors: {} as Parameters<typeof WorkCatalogStatus>[0]["colors"] }));
+    expect(rendered).toContain("The installed observer does not support this read; upgrade kontor-mcp.");
+    expect(rendered).toContain("Error: The source reported an error; details remain on the host.");
+    expect(rendered).toContain("Conflict (moved_key, ASMA-1): [conflict detail redacted]");
+    expect(rendered).toContain("overdue ([detail redacted])");
+    expect(rendered).toContain("A native inventory response exceeded the bounded read.");
+    expect(rendered).not.toContain(secret);
   });
 
   it("places the catalog statement inside Overview's Sources and coverage", () => {
