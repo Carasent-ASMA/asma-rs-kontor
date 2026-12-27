@@ -553,7 +553,7 @@ async fn refuse_second_desk(owner: u32, job: &str) -> Result<(), String> {
 }
 
 /// Write a file that is always complete for its readers.
-fn replace(file: &Path, content: &Value) -> Result<(), String> {
+pub(crate) fn replace(file: &Path, content: &Value) -> Result<(), String> {
     let new = file.with_extension("new");
     fs::write(&new, content.to_string())
         .and_then(|()| fs::rename(new, file))
@@ -1868,9 +1868,12 @@ mod tests {
         buried.posts.push(Post {
             by: "desk".to_owned(),
             at: now(),
-            body: format!(
-                "<!-- kontor-pr-desk {} -->\n<!-- kontor-pr-desk-attempt {token} -->",
-                pr.head
+            body: forge::stamp(
+                format!(
+                    "Review feedback.\n\n<!-- kontor-pr-desk {} passed -->",
+                    pr.head
+                ),
+                &token,
             ),
             member: true,
             own: true,
