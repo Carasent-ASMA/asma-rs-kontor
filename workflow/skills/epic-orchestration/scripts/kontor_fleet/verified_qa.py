@@ -1,4 +1,4 @@
-"""Owner-pinned external Verified QA instructions for supervised QA review.
+"""Owner-pinned external instructions for supervised QA and ordinary audit.
 
 The project checker chooses sources and creates the bundle. This module only
 validates the portable layout, binds its exact paths, identities and bytes and
@@ -16,7 +16,8 @@ import stat
 import subprocess
 from pathlib import Path
 
-_VERSION = "Verified QA v1"
+AUD_VERSION = "Verified AUD v1"
+_VERSIONS = {"QA": "Verified QA v1", "AUD": AUD_VERSION}
 _MAX_LINKS = 4096
 _COMMIT = re.compile(r"[0-9a-f]{40}")
 _DIGEST = re.compile(r"[0-9a-f]{64}")
@@ -189,7 +190,26 @@ def _reference(name: str) -> re.Pattern[str]:
     )
 
 
-def _pin_record(bundle: Path, cwd: Path, commit: str) -> dict:
+def _version(role: str) -> str:
+    if not isinstance(role, str) or role not in _VERSIONS:
+        raise ValueError("Unknown instruction role.")
+    return _VERSIONS[role]
+
+
+def bundle_role(place: dict) -> str | None:
+    """Identify the bundle family even when one of its fields is missing."""
+    qa = "qa_bundle" in place or "qa_digest" in place
+    aud = "aud_bundle" in place or "aud_digest" in place
+    if (qa and aud) or ((qa or aud) and "instruction_digest" in place):
+        raise ValueError("Cannot combine instruction pins.")
+    if qa:
+        return "QA"
+    return "AUD" if aud else None
+
+
+def _pin_record(bundle: Path, cwd: Path, commit: str, *, role: str = "QA") -> dict:
+    version = _version(role)
+    document = f"{role}.md"
     if not isinstance(commit, str) or not _COMMIT.fullmatch(commit):
         raise ValueError("Verified QA requires an exact lowercase commit.")
     if any(name in os.environ for name in _GIT_OVERRIDES):
@@ -214,9 +234,9 @@ def _pin_record(bundle: Path, cwd: Path, commit: str) -> dict:
             raise ValueError("Verified QA bundle changed.")
         with os.scandir(root_fd) as entries:
             names = sorted(entry.name for entry in entries)
-        if names != ["QA.md", "links"]:
-            raise ValueError("Verified QA bundle must contain only QA.md and links.")
-        qa_info = os.stat("QA.md", dir_fd=root_fd, follow_symlinks=False)
+        if names != [document, "links"]:
+            raise ValueError(f"Verified {role} bundle must contain only {document} and links.")
+        qa_info = os.stat(document, dir_fd=root_fd, follow_symlinks=False)
         if (
             not stat.S_ISREG(qa_info.st_mode)
             or qa_info.st_uid != os.geteuid()
@@ -224,33 +244,33 @@ def _pin_record(bundle: Path, cwd: Path, commit: str) -> dict:
             or qa_info.st_mode & 0o022
             or qa_info.st_mode & 0o111
         ):
-            raise ValueError("Verified QA QA.md must be an owned regular file.")
+            raise ValueError(f"Verified {role} {document} must be an owned regular file.")
         try:
-            qa_fd = os.open("QA.md", flags, dir_fd=root_fd)
+            qa_fd = os.open(document, flags, dir_fd=root_fd)
         except OSError:
-            raise ValueError("Verified QA QA.md cannot be opened.") from None
+            raise ValueError(f"Verified {role} {document} cannot be opened.") from None
         try:
             opened = os.fstat(qa_fd)
             if _identity(opened) != _identity(qa_info):
-                raise ValueError("Verified QA QA.md changed.")
+                raise ValueError(f"Verified {role} {document} changed.")
             raw = _read_fd(qa_fd, opened)
             if _identity(os.fstat(qa_fd)) != _identity(qa_info):
-                raise ValueError("Verified QA QA.md changed.")
+                raise ValueError(f"Verified {role} {document} changed.")
         finally:
             os.close(qa_fd)
-        if _identity(os.stat("QA.md", dir_fd=root_fd, follow_symlinks=False)) != _identity(
+        if _identity(os.stat(document, dir_fd=root_fd, follow_symlinks=False)) != _identity(
             qa_info
         ):
-            raise ValueError("Verified QA QA.md changed.")
+            raise ValueError(f"Verified {role} {document} changed.")
         try:
             text = raw.decode("utf-8")
         except UnicodeDecodeError:
-            raise ValueError("Verified QA QA.md must be UTF-8.") from None
-        header = f"{_VERSION}\nCheckout: {checkout}\nCommit: {commit}\n"
+            raise ValueError(f"Verified {role} {document} must be UTF-8.") from None
+        header = f"{version}\nCheckout: {checkout}\nCommit: {commit}\n"
         if not text.startswith(header):
-            raise ValueError("Verified QA QA.md header does not match the checkout.")
+            raise ValueError(f"Verified {role} {document} header does not match the checkout.")
         if not text[len(header) :].strip():
-            raise ValueError("Verified QA QA.md needs instruction text.")
+            raise ValueError(f"Verified {role} {document} needs instruction text.")
 
         links_info = os.stat("links", dir_fd=root_fd, follow_symlinks=False)
         if (
@@ -310,7 +330,7 @@ def _pin_record(bundle: Path, cwd: Path, commit: str) -> dict:
                 ):
                     raise ValueError("Verified QA link changed.")
                 if not _reference(name).search(text):
-                    raise ValueError("Verified QA QA.md must reference every link.")
+                    raise ValueError(f"Verified {role} {document} must reference every link.")
                 records.append(
                     {
                         "name": name,
@@ -332,7 +352,7 @@ def _pin_record(bundle: Path, cwd: Path, commit: str) -> dict:
                 )
             )
             if references != set(link_names):
-                raise ValueError("Verified QA QA.md references do not match the links.")
+                raise ValueError(f"Verified {role} {document} references do not match the links.")
             if _identity(os.fstat(links_fd)) != _identity(links_info):
                 raise ValueError("Verified QA links changed.")
         finally:
@@ -351,12 +371,12 @@ def _pin_record(bundle: Path, cwd: Path, commit: str) -> dict:
     except OSError:
         raise ValueError("Verified QA bundle changed.") from None
     return {
-        "version": _VERSION,
+        "version": version,
         "bundle": {"path": str(bundle_path), "identity": _identity(bundle_info)},
         "checkout": str(checkout),
         "commit": commit,
-        "qa": {
-            "path": str(bundle_path / "QA.md"),
+        role.lower(): {
+            "path": str(bundle_path / document),
             "identity": _identity(qa_info),
             "bytes": len(raw),
             "sha256": hashlib.sha256(raw).hexdigest(),
@@ -369,17 +389,19 @@ def _pin_record(bundle: Path, cwd: Path, commit: str) -> dict:
     }
 
 
-def pin(bundle: Path, cwd: Path, commit: str) -> str:
-    """Return the owner-pinned SHA-256 of one verified QA bundle."""
-    record = _pin_record(bundle, cwd, commit)
+def pin(bundle: Path, cwd: Path, commit: str, *, role: str = "QA") -> str:
+    """Return the owner-pinned SHA-256 of one role-specific bundle."""
+    record = _pin_record(bundle, cwd, commit, role=role)
     encoded = json.dumps(
         record, sort_keys=True, separators=(",", ":"), ensure_ascii=True
     ).encode()
     return hashlib.sha256(encoded).hexdigest()
 
 
-def directive(bundle: Path, digest: str) -> str:
-    """Return the exact final brief line that identifies the pinned QA bundle."""
+def directive(bundle: Path, digest: str, *, role: str = "QA") -> str:
+    """Return the exact final brief line that identifies the pinned bundle."""
+    _version(role)
+    document = f"{role}.md"
     if not isinstance(digest, str) or not _DIGEST.fullmatch(digest):
         raise ValueError("Verified QA requires a lowercase SHA-256 digest.")
     try:
@@ -396,15 +418,19 @@ def directive(bundle: Path, digest: str) -> str:
     if path.exists() or path.is_symlink():
         path, _ = _bundle_root(path)
     return (
-        f"Verified QA: before reviewing, read {path / 'QA.md'} and its linked "
-        f"instructions; review is read-only; qa_digest {digest}."
+        f"Verified {role}: before reviewing, read {path / document} and its linked "
+        f"instructions; review is read-only; {role.lower()}_digest {digest}."
     )
 
 
 def require_pin(place: dict) -> str:
     """Require the exact owner-supplied bundle and pin from a placement."""
-    bundle = place.get("qa_bundle")
-    digest = place.get("qa_digest")
+    role = bundle_role(place)
+    if role is None:
+        raise ValueError("Missing instruction bundle.")
+    prefix = role.lower()
+    bundle = place.get(f"{prefix}_bundle")
+    digest = place.get(f"{prefix}_digest")
     cwd = place.get("cwd")
     commit = place.get("commit")
     if (
@@ -413,12 +439,12 @@ def require_pin(place: dict) -> str:
         or not isinstance(cwd, str)
         or not isinstance(commit, str)
     ):
-        raise ValueError("Verified QA requires flat qa_bundle and qa_digest strings.")
+        raise ValueError(f"Verified {role} requires flat {prefix}_bundle and {prefix}_digest strings.")
     if not _DIGEST.fullmatch(digest):
-        raise ValueError("Verified QA requires a lowercase SHA-256 qa_digest.")
-    actual = pin(Path(bundle), Path(cwd), commit)
+        raise ValueError(f"Verified {role} requires a lowercase SHA-256 {prefix}_digest.")
+    actual = pin(Path(bundle), Path(cwd), commit, role=role)
     if actual != digest:
-        raise ValueError("Verified QA bundle does not match its owner pin.")
+        raise ValueError(f"Verified {role} bundle does not match its owner pin.")
     return actual
 
 

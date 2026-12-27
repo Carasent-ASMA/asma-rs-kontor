@@ -1,4 +1,4 @@
-"""Owner-pinned external Verified QA instructions through dispatch and recovery."""
+"""Owner-pinned QA and ordinary audit instructions through dispatch and recovery."""
 
 import hashlib
 import json
@@ -663,10 +663,13 @@ class DispatchRejectionTests(Fixture):
         self.assertEqual(self.sent, [])
 
 
-class WatchedQARecovery(unittest.TestCase):
+class WatchedReviewFixture(unittest.TestCase):
     """Mock provider transport with real Git and Verified QA bundle checks."""
 
-    QA_TITLE = "QA • TEST-1 • Independent verification"
+    BINDING = "team/example/make"
+    ROLE = "QA"
+    EXCLUDED = ("excluded",)
+    TITLE = "QA • TEST-1 • Independent verification"
     resolve = legacy.NativeRecovery.resolve
     paseo = legacy.Dispatch.paseo
     scan = legacy.NativeRecovery.scan
@@ -708,12 +711,12 @@ class WatchedQARecovery(unittest.TestCase):
         qa.chmod(0o600)
         self.digest = verified_qa.pin(self.bundle, self.cwd, self.commit)
         self.qa_brief = (
-            self.QA_TITLE
+            self.TITLE
             + "\nVerify the change read-only.\n"
             + verified_qa.directive(self.bundle, self.digest)
         )
         self.qa_prompt = self.qa_brief + "\n\nReturn evidence."
-        title = patch.object(legacy, "TITLE", self.QA_TITLE)
+        title = patch.object(legacy, "TITLE", self.TITLE)
         title.start()
         self.addCleanup(title.stop)
         self.assignment.write_text(
@@ -755,10 +758,10 @@ class WatchedQARecovery(unittest.TestCase):
         self.config = self.root / "orchestration/tooling.yml"
         self.config.write_text(
             "direct_delivery:\n"
-            "  roles: {team/example/make: QA}\n"
+            f"  roles: {{{self.BINDING}: {self.ROLE}}}\n"
             "  modes: {codex: auto-review, claude: auto, other: auto}\n"
-            "  watch_bindings: [team/example/make]\n"
-            "  native_switch_bindings: [team/example/make]\n"
+            f"  watch_bindings: [{self.BINDING}]\n"
+            f"  native_switch_bindings: [{self.BINDING}]\n"
         )
         self.host.write_text(
             "provider_accounts: {one: {native_alias: codex}, "
@@ -820,7 +823,8 @@ class WatchedQARecovery(unittest.TestCase):
         self.a["info"]["Status"] = self.a["seat"]["status"] = "error"
         self.a["rows"].extend(
             [
-                dict(type="tool_call", name="Edit", status="completed", callId="write"),
+                dict(type="tool_call", name="Read" if self.ROLE == "AUD" else "Edit",
+                     status="completed", callId="tool"),
                 dict(type="assistant_message", text="[System Error] Quota exceeded"),
             ]
         )
@@ -904,11 +908,11 @@ class WatchedQARecovery(unittest.TestCase):
         return dispatch.dispatch(
             self.root,
             self.host,
-            "team/example/make",
+            self.BINDING,
             self.assignment,
             self.place,
             (),
-            ("excluded",),
+            self.EXCLUDED,
             lambda *_: None,
             **kwargs,
         )
@@ -1061,7 +1065,7 @@ class WatchedQARecovery(unittest.TestCase):
             info = dict(
                 Id="12345678-0000-0000-0000-000000000099",
                 Cwd=str(self.cwd),
-                Name=self.QA_TITLE,
+                Name=self.TITLE,
                 Archived=False,
                 ParentAgentId="parent",
                 PendingPermissions=[],
@@ -1123,6 +1127,8 @@ class WatchedQARecovery(unittest.TestCase):
                     outcome = str(error)
             return dict(fired=fired, ready=ready, outcome=outcome, sends=len(self.sends))
 
+
+class WatchedQARecovery(WatchedReviewFixture):
     def test_confirm_grant_withdrawal_during_both_reads_blocks_transport(self):
         def withdraw(case, _extra):
             case.grant = None
@@ -1380,6 +1386,155 @@ class WatchedQARecovery(unittest.TestCase):
         state = dispatch._read_state(self.project, GOAL)
         self.assertEqual(state["phase"], "accepted")
         self.assertEqual(state["recovery"]["attempts"], [])
+
+
+class WatchedAuditRecovery(WatchedReviewFixture):
+    ROLE = "AUD"
+    BINDING = "team/example/audit"
+    TITLE = "AUD • TEST-1 • Independent audit"
+
+    def setUp(self):
+        super().setUp()
+        self.qa_place = self.placement.copy()
+        self.bundle = self.root / "aud-bundle"
+        self.bundle.mkdir(mode=0o700)
+        links = self.bundle / "links"
+        links.mkdir(mode=0o700)
+        self.source_file = self.root / "sources" / "instructions.md"
+        (links / "0001").symlink_to(os.path.relpath(self.source_file, links))
+        doc = self.bundle / "AUD.md"
+        doc.write_text(
+            f"Verified AUD v1\nCheckout: {self.cwd}\nCommit: {self.commit}\n"
+            "Read links/0001 before auditing.\n",
+            encoding="utf-8",
+        )
+        doc.chmod(0o600)
+        self.digest = verified_qa.pin(self.bundle, self.cwd, self.commit, role="AUD")
+        self.qa_brief = (
+            self.TITLE + "\nInspect the frozen evidence.\n"
+            + verified_qa.directive(self.bundle, self.digest, role="AUD")
+        )
+        self.qa_prompt = self.qa_brief + "\n\nReturn evidence."
+        self.order = dict(
+            goal_id=GOAL, role="AUD", operation="evidence-audit",
+            risk="routine", brief=self.qa_brief,
+        )
+        self.assignment.write_text(json.dumps(self.order), encoding="utf-8")
+        del self.placement["qa_bundle"], self.placement["qa_digest"]
+        self.placement.update(aud_bundle=str(self.bundle), aud_digest=self.digest)
+        self.place.write_text(json.dumps(self.placement), encoding="utf-8")
+        binding = patch.object(legacy, "BINDING", self.BINDING)
+        binding.start()
+        self.addCleanup(binding.stop)
+
+    def test_audit_readonly_recovery_uses_one_assignment_and_one_work_input(self):
+        self.assertIn(f"read {self.bundle / 'AUD.md'}", self.qa_brief)
+        self.assertIn(f"read-only; aud_digest {self.digest}.", self.qa_brief)
+        self.start()
+        self.assertEqual(self._deliver(supervise=True)["status"], "reply_observed")
+        self.assertEqual(self.calls, ["plan", "switch", "proof"])
+        self.assertEqual(self.sends, [self.qa_prompt])
+        self.assertEqual(len(self.agents), 1)
+
+    def test_qa_and_audit_documents_are_not_interchangeable(self):
+        self.assertEqual(verified_qa.require_pin(self.placement), self.digest)
+        for other in (
+            dict(self.placement, aud_digest=self.qa_place["qa_digest"]),
+            dict(self.placement, aud_bundle=self.qa_place["qa_bundle"]),
+            dict(self.qa_place, qa_bundle=str(self.bundle), qa_digest=self.digest),
+            self.placement | self.qa_place,
+            dict(self.placement, instruction_digest=self.digest),
+            dict(self.placement, aud_digest="BAD"),
+        ):
+            with self.subTest(keys=list(other)), self.assertRaises(ValueError):
+                continuation.snapshot(other, allow_descendant=True)
+        with self.assertRaises(ValueError):
+            verified_qa.pin(self.bundle, self.cwd, self.commit, role="SWE")
+        doc = self.bundle / "AUD.md"
+        doc.write_text(doc.read_text().replace("Verified AUD", "Verified QA"))
+        with self.assertRaises(ValueError):
+            verified_qa.pin(self.bundle, self.cwd, self.commit, role="AUD")
+
+    def test_wrong_assignment_never_starts_audit(self):
+        self.mount()
+        for change in (
+            {"role": "QA"}, {"role": "SWE"}, {"operation": "independent-verification"},
+            {"operation": "audit"}, {"brief": self.qa_brief + "\nextra"},
+        ):
+            self.assignment.write_text(json.dumps(self.order | change))
+            with self.subTest(change=tuple(change)), self.assertRaises(ValueError):
+                self._deliver(supervise=True)
+        self.assignment.write_text(json.dumps(self.order))
+        with self.assertRaises(ValueError):
+            self._deliver(supervise=False)
+        with self.assertRaises(ValueError):
+            self._deliver(supervise=True, bind_review=lambda *_: "formal", require_watch=True)
+        self.place.write_text(json.dumps(self.qa_place))
+        with self.assertRaises(ValueError):
+            self._deliver(supervise=True)
+        self.assertEqual(self.agents, [])
+
+    def test_ordinary_audit_requires_contributor_exclusions(self):
+        self.mount()
+        self.EXCLUDED = ()
+        with self.assertRaisesRegex(ValueError, "contributor"):
+            self._deliver(supervise=True)
+        self.assertEqual(self.agents, [])
+
+    def test_formal_slot_cannot_be_repurposed_by_using_the_aud_role(self):
+        self.BINDING = "team/example/judge"
+        self.mount()
+        with self.assertRaisesRegex(ValueError, "ordinary team"):
+            self._deliver(supervise=True)
+        self.assertEqual(self.agents, [])
+
+    def test_recovery_refuses_checkout_drift_including_a_descendant(self):
+        self.start()
+        (self.cwd / "module.txt").write_text("new revision")
+        self.git("commit", "-qam", "new revision")
+        with self.assertRaises(ValueError):
+            self._deliver(supervise=True)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.sends, [self.qa_prompt])
+
+    def test_changed_source_stops_recovery_without_another_send(self):
+        self.start()
+        self.source_file.write_bytes(self.source_file.read_bytes())
+        with self.assertRaises(ValueError):
+            self._deliver(supervise=True)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.sends, [self.qa_prompt])
+
+    def test_audit_release_rechecks_the_watch_after_readiness(self):
+        with self.assertRaisesRegex(ValueError, "Watch authorization changed"):
+            self.deliver_during("release", lambda place: setattr(self, "grant", None))
+        self.assertEqual(self.fired, ["release"])
+        self.assertEqual(self.sends, [])
+
+    def test_changed_native_mode_prevents_audit_recovery(self):
+        self.start()
+        self.a["info"]["Mode"] = "different"
+        self.assertEqual(self._deliver(supervise=True)["status"], "held")
+        self.assertEqual(self.sends, [self.qa_prompt])
+        self.assertEqual(self.calls, [])
+
+    def test_audit_rechecks_link_identity_before_any_input(self):
+        self.mount()
+        link = self.bundle / "links" / "0001"
+        target = os.readlink(link)
+        link.unlink()
+        link.symlink_to(target)
+        with self.assertRaisesRegex(ValueError, "owner pin"):
+            self._deliver(supervise=True)
+        self.assertEqual(self.agents, [])
+        self.assertEqual(self.sends, [])
+
+    def test_audit_release_rechecks_expiry(self):
+        clock, advance = self.advancing_clock()
+        with patch.object(dispatch, "datetime", clock), self.assertRaises(ValueError):
+            self.deliver_during("release", advance)
+        self.assertEqual(self.fired, ["release"])
+        self.assertEqual(self.sends, [])
 
 
 if __name__ == "__main__":
