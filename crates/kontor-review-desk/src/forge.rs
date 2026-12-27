@@ -113,7 +113,25 @@ pub struct Marked {
 /// The token marker carried in a status target URL.
 const STATUS_TOKEN: &str = "#kontor-pr-desk-attempt-";
 
-fn status_token(target: &str) -> Option<String> {
+// The status links back to the exact attempt. Bind the receipt to the
+// same inputs as same_scope so an old status cannot validate an edited PR.
+pub(crate) fn publication_scope(pr: &PullRequest) -> kontor_core::id::ContentHash {
+    let inputs = json!([
+        pr.repository.to_ascii_lowercase(),
+        pr.number,
+        pr.base,
+        pr.head,
+        pr.title,
+        pr.body
+    ]);
+    kontor_core::id::ContentHash::of(inputs.to_string().as_bytes())
+}
+
+pub(crate) fn publication_token(pr: &PullRequest) -> String {
+    format!("{}.{}", uuid::Uuid::now_v7(), publication_scope(pr))
+}
+
+pub(crate) fn status_token(target: &str) -> Option<String> {
     target
         .rsplit_once(STATUS_TOKEN)
         .map(|(_, token)| token.to_owned())

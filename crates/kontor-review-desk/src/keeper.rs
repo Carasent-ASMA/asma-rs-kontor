@@ -68,7 +68,7 @@ const IN_WORK: usize = 2;
 const TOTAL: usize = 40_000;
 const UNCERTAIN_WAIT_MINUTES: i64 = 10;
 const LOOKUP_UNPROVEN: &str = "the chat directory could not prove absence";
-const LEAD_UNPROVEN: &str = "only child chats matched the ticket and the lead is still unknown";
+const LEAD_UNPROVEN: &str = "the lead chat for this ticket and pull request could not be verified";
 const WORKSPACE_UNPROVEN: &str = "the workspace list could not be read completely";
 const AGENT_PAGE: u32 = 100;
 const AGENT_PAGES: usize = 500;
@@ -81,8 +81,11 @@ const STATE: &str = "keeper.json";
 const TRIAL_STATE: &str = "state-trial.json";
 const TRIAL_LOG: &str = "keeper-trial.jsonl";
 const TRIAL_CHAT: &str = "would-start";
+const NO_ARCHIVE_GUARD: &str =
+    "Paseo cannot refuse archived chats at message admission; keep sending off";
 const STOP_MSG: &str = "the STOP file is there";
-const FIELDS: &str = r#"id repository{nameWithOwner} number title headRefName headRefOid isDraft state author{login __typename}
+const FIELDS: &str = r#"id repository{nameWithOwner} number title body baseRefOid headRefName headRefOid isDraft state author{login __typename}
+ commits(last:1){nodes{commit{oid status{context(name:"kontor-pr-desk"){state targetUrl}}}}}
  comments(last:$talk){pageInfo{hasPreviousPage} nodes{id body createdAt url authorAssociation author{login __typename}}}
  reviews(last:$reviews){pageInfo{hasPreviousPage} nodes{id body createdAt url authorAssociation author{login __typename}}}
  reviewThreads(last:$talk){pageInfo{hasPreviousPage} nodes{id isResolved comments(last:$talk){pageInfo{hasPreviousPage} nodes{id body createdAt url authorAssociation author{login __typename}}}}}"#;
@@ -371,8 +374,19 @@ enum PendingKind {
     Owner,
 }
 
+/// One desk result can be selected per handover. Keep the receipt with
+/// unsent work so an input edit during STOP cannot revive stale findings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PendingReview {
+    id: String,
+    token: String,
+    counted: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Pending {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    review: Option<PendingReview>,
     id: String,
     chat: String,
     text: String,
@@ -425,6 +439,7 @@ impl Pending {
         Self {
             id,
             chat,
+            review: None,
             text: bounded_text(text),
             comments,
             kind: PendingKind::Handover,
@@ -443,6 +458,7 @@ impl Pending {
         Self {
             id,
             chat,
+            review: None,
             text: bounded_text(text),
             comments: Vec::new(),
             kind: PendingKind::Reminder,
@@ -461,6 +477,7 @@ impl Pending {
         Self {
             id,
             chat,
+            review: None,
             text: bounded_text(text),
             comments: Vec::new(),
             kind: PendingKind::Owner,
@@ -497,6 +514,8 @@ struct Pull {
     draft: bool,
     viewer: String,
     comments: Vec<Comment>,
+    // Only a matching commit status can confirm an attempt-tagged review.
+    confirmed: Option<(String, String)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -508,6 +527,8 @@ enum BrokenKind {
 #[derive(Debug)]
 struct Broken {
     reference: String,
+    // Even when a comments page overflowed, the routing fields may be complete.
+    routing: Option<(String, String)>,
     reason: String,
     kind: BrokenKind,
 }
@@ -537,7 +558,7 @@ impl Pull {
 }
 
 fn stop_check(folder: &Path) -> Res<()> {
-    if folder.join("STOP").exists() {
+    if folder.join("STOP").try_exists().unwrap_or(true) {
         Err(STOP_MSG.to_owned())
     } else {
         Ok(())
@@ -770,9 +791,10 @@ async fn call<T: DeserializeOwned>(
 ) -> Res<T> {
     stop_check(folder)?;
     let frame = paseo
-        .request(&request)
+        .request_unless_stopped(&request, &folder.join("STOP"))
         .await
-        .map_err(|_| format!("Paseo did not answer for {what}"))?;
+        .map_err(|_| format!("Paseo did not answer for {what}"))?
+        .ok_or_else(|| STOP_MSG.to_owned())?;
     frame
         .resolve(&request, what)
         .map_err(|_| format!("Paseo gave no valid answer for {what}"))
@@ -834,7 +856,29 @@ fn role_allowed(agent: &PaseoAgent) -> bool {
     agent
         .labels
         .get("role")
-        .is_none_or(|role| matches!(role.as_str(), "LSA" | "TPM"))
+        .is_some_and(|role| matches!(role.as_str(), "LSA" | "TPM"))
+}
+
+// A known non-lead role ends the previous assignment. A missing role
+// leaves ownership unproven and must not trigger replacement.
+fn possible_lead(agent: &PaseoAgent) -> bool {
+    agent.archived_at.is_none() && (!agent.labels.contains_key("role") || role_allowed(agent))
+}
+
+// A ticket may have many pull requests. Neither a parent's identity nor
+// a previous delivery is evidence that a chat still owns this one.
+fn owns_pull(agent: &PaseoAgent, ticket: &str, reference: &str) -> bool {
+    agent.archived_at.is_none()
+        && role_allowed(agent)
+        && agent
+            .labels
+            .get("task")
+            .or_else(|| agent.labels.get("epic"))
+            .is_some_and(|key| key == ticket)
+        && agent
+            .labels
+            .get("pr")
+            .is_some_and(|pr| pr.eq_ignore_ascii_case(reference))
 }
 
 async fn fetch_agent(
@@ -914,24 +958,49 @@ fn newest(mut agents: Vec<PaseoAgent>) -> Vec<PaseoAgent> {
 async fn find_lead(
     paseo: &dyn PaseoTransport,
     key: &str,
+    reference: &str,
     previous: Option<&str>,
     folder: &Path,
 ) -> Lead {
+    let mut conflicting = false;
     if let Some(chat) = previous
-        && fetch_agent(paseo, chat, folder).await?.is_some()
+        && let Some(agent) = fetch_exact(paseo, chat, folder).await?
+        && possible_lead(&agent)
     {
-        return Ok(Some((chat.to_owned(), "previous_handover")));
+        if owns_pull(&agent, key, reference) {
+            return Ok(Some((chat.to_owned(), "previous_handover")));
+        }
+        conflicting = true;
     }
 
     let swe = label_map(&[("task", key), ("role", "SWE")]);
-    let newest_swe = newest(agents(paseo, &swe, false, folder).await?)
-        .into_iter()
-        .next();
-    if let Some(agent) = newest_swe
-        && let Some(parent) = agent.parent_agent_id()
-        && let Some(lead) = fetch_agent(paseo, parent, folder).await?
+    let builders = newest(agents(paseo, &swe, false, folder).await?);
+    // Exact PR evidence outranks activity on the same ticket. Multiple
+    // builders can report to one lead, but conflicting parents need an owner.
+    let mut parents: BTreeSet<_> = builders
+        .iter()
+        .filter(|a| {
+            a.labels
+                .get("pr")
+                .is_some_and(|pr| pr.eq_ignore_ascii_case(reference))
+        })
+        .filter_map(PaseoAgent::parent_agent_id)
+        .collect();
+    ensure(parents.len() <= 1, LEAD_UNPROVEN)?;
+    let parent = parents.pop_first().or_else(|| {
+        builders
+            .iter()
+            .find(|a| !a.labels.contains_key("pr"))
+            .and_then(PaseoAgent::parent_agent_id)
+    });
+    if let Some(parent) = parent
+        && let Some(lead) = fetch_exact(paseo, parent, folder).await?
+        && possible_lead(&lead)
     {
-        return Ok(Some((lead.id, "parent_of_newest_swe")));
+        if owns_pull(&lead, key, reference) {
+            return Ok(Some((lead.id, "parent_of_newest_swe")));
+        }
+        conflicting = true;
     }
 
     let mut found = Vec::new();
@@ -943,14 +1012,18 @@ async fn find_lead(
     }
     // Consultations can carry the same ticket and role as their parent.
     // A child needs the stronger handover or builder evidence checked above.
-    if found.is_empty() {
+    if found.is_empty() && !conflicting {
         return Ok(None);
     }
-    let lead = newest(found)
+    // A chat may be listed under both task and epic. An activity timestamp
+    // cannot disambiguate two different chats claiming the same PR.
+    let mut leads: BTreeSet<_> = found
         .into_iter()
-        .find(|a| a.parent_agent_id().is_none())
-        .ok_or_else(|| LEAD_UNPROVEN.to_owned())?;
-    Ok(Some((lead.id, "newest_lead_or_tpm")))
+        .filter(|a| a.parent_agent_id().is_none() && owns_pull(a, key, reference))
+        .map(|a| a.id)
+        .collect();
+    ensure(leads.len() == 1, LEAD_UNPROVEN)?;
+    Ok(leads.pop_first().map(|id| (id, "unique_lead_or_tpm")))
 }
 
 fn same_path(a: &str, b: &Path) -> bool {
@@ -1045,6 +1118,7 @@ async fn prepare_start(
     let mut labels = label_map(&[("task", key), ("role", "LSA")]);
     labels.insert("orchestration".to_owned(), "paseo-direct".to_owned());
     labels.insert("keeper-start".to_owned(), identity.to_owned());
+    labels.insert("pr".to_owned(), pr.reference());
     let title = format!("LSA • {key} • {}#{}", pr.repository, pr.number);
     let prompt = format!(
         "You are the lead chat for {key} on pull request {} ({}). The PR keeper will send comments that need an answer on GitHub.",
@@ -1155,11 +1229,69 @@ fn marker(body: &str) -> Option<(&str, &str)> {
     crate::forge::desk_marker(body)
 }
 
+const ATTEMPT: &str = "<!-- kontor-pr-desk-attempt ";
+
+fn confirmed_publication(node: &Value, repo: &str, number: u64) -> Option<(String, String)> {
+    let commit = node.pointer("/commits/nodes/0/commit")?;
+    let status = commit.pointer("/status/context")?;
+    let url = status.get("targetUrl")?.as_str()?;
+    let token = crate::forge::status_token(url)?;
+    let (id, scope) = token.split_once('.')?;
+    uuid::Uuid::parse_str(id).ok()?;
+    let pr = crate::room::PullRequest {
+        repository: repo.to_owned(),
+        number,
+        title: node.get("title")?.as_str()?.to_owned(),
+        body: node.get("body")?.as_str()?.to_owned(),
+        base: node.get("baseRefOid")?.as_str()?.to_owned(),
+        head: node.get("headRefOid")?.as_str()?.to_owned(),
+    };
+    if commit.get("oid")?.as_str()? != pr.head
+        || !url.eq_ignore_ascii_case(&format!(
+            "{}#kontor-pr-desk-attempt-{token}",
+            pull_link(repo, number)
+        ))
+        || crate::forge::publication_scope(&pr).as_str() != scope
+    {
+        return None;
+    }
+    Some((token, status.get("state")?.as_str()?.to_owned()))
+}
+
+fn desk_confirmed(body: &str, pr: &Pull) -> bool {
+    // Older desks did not publish an attempt receipt. Never downgrade a
+    // malformed, stale or still pending receipt to that legacy format.
+    if !body.contains("<!-- kontor-pr-desk-attempt") {
+        return true;
+    }
+    let Some((token, state)) = &pr.confirmed else {
+        return false;
+    };
+    let Some((head, word)) = marker(body) else {
+        return false;
+    };
+    let Some((before, _)) = body.rsplit_once(crate::forge::MARK) else {
+        return false;
+    };
+    head == pr.head
+        && before
+            .trim_end()
+            .ends_with(&format!("{ATTEMPT}{token} -->"))
+        && matches!(
+            (word, state.as_str()),
+            ("changes", "FAILURE")
+                | ("passed", "SUCCESS")
+                | ("look", "PENDING")
+                | ("none", "ERROR")
+        )
+}
+
 fn latest_desk<'a>(pr: &'a Pull, cfg: &Settings) -> Option<&'a Comment> {
     pr.comments
         .iter()
         .filter(|c| is_desk(c, cfg))
         .max_by(|a, b| (a.post.at, a.id.as_str()).cmp(&(b.post.at, b.id.as_str())))
+        .filter(|c| desk_confirmed(&c.post.body, pr))
 }
 
 fn listed(cfg: &Settings, reference: &str) -> bool {
@@ -1190,6 +1322,10 @@ fn disposition(
 
     if is_desk(c, cfg) {
         deny(handed, "already_handed")?;
+        deny(
+            !desk_confirmed(&c.post.body, pr),
+            "desk_publication_unconfirmed",
+        )?;
         let id = Some(c.id.as_str());
         deny(latest != id, "superseded_by_newer_desk_post")?;
         let (head, word) = marker(&c.post.body).ok_or("desk_marker_missing")?;
@@ -1308,7 +1444,13 @@ fn desk_text(body: &str) -> String {
         .iter()
         .rposition(|l| !l.trim().is_empty())
         .unwrap_or(0);
-    lines[..at].join("\n")
+    let text = lines[..at].join("\n");
+    match text.rsplit_once(ATTEMPT) {
+        Some((prefix, receipt)) if receipt.trim_end().ends_with("-->") => {
+            prefix.trim_end().to_owned()
+        }
+        _ => text,
+    }
 }
 
 fn render_template(template: &str, slots: &[(&str, &str)]) -> String {
@@ -1544,13 +1686,15 @@ fn proven_pre_admission_refusal(chat: &str, error: &str) -> bool {
 
 async fn send_queue(paseo: &dyn PaseoTransport, p: &Pending, folder: &Path) -> Res<SendResult> {
     stop_check(folder)?;
+    ensure(paseo.rejects_archived_messages(), NO_ARCHIVE_GUARD)?;
     let text = bounded_text(p.text.clone());
     let mut req = PaseoRpc::send_message(session::id(), &p.chat, &p.id, &text);
     req.message["activeTurnBehavior"] = json!("queue");
     let frame = paseo
-        .request(&req)
+        .request_unless_stopped(&req, &folder.join("STOP"))
         .await
-        .map_err(|_| "Paseo did not answer for PaseoMessageAccepted".to_owned())?;
+        .map_err(|_| "Paseo did not answer for PaseoMessageAccepted".to_owned())?
+        .ok_or_else(|| STOP_MSG.to_owned())?;
     let answer: PaseoMessageAccepted = frame
         .resolve(&req, "PaseoMessageAccepted")
         .map_err(|_| "Paseo gave no valid answer for PaseoMessageAccepted".to_owned())?;
@@ -1846,6 +1990,7 @@ fn read_pull(node: &Value, repo: &str, number: u64, viewer: &str) -> Read<Pull> 
     let branch = txt(node, "headRefName")?.to_owned();
     let head = txt(node, "headRefOid")?.to_owned();
     Ok(Pull {
+        confirmed: confirmed_publication(node, repo, number),
         repository: repo.to_owned(),
         number,
         title,
@@ -1930,11 +2075,16 @@ async fn fetch_inner(forge: &Forge, repositories: &[String], stop: Option<&Path>
                     reference,
                     reason: too_many(limit),
                     kind: BrokenKind::TooMany,
+                    routing: node["headRefName"]
+                        .as_str()
+                        .zip(node["title"].as_str())
+                        .map(|(branch, title)| (branch.to_owned(), title.to_owned())),
                 }),
                 Err(ReadError::Bad) => broken.push(Broken {
                     reference,
                     reason: bad(),
                     kind: BrokenKind::Malformed,
+                    routing: None,
                 }),
             }
         }
@@ -2012,6 +2162,8 @@ fn pending_subject_ids(p: &Pending) -> Vec<String> {
 }
 
 struct Keeper<'a> {
+    // Fresh GitHub evidence for every send, including retries and notices.
+    tickets: BTreeMap<String, String>,
     cfg: &'a Settings,
     paseo: &'a dyn PaseoTransport,
     now: Timestamp,
@@ -2291,7 +2443,7 @@ impl<'a> Keeper<'a> {
             return Ok(());
         };
         let folder = &self.cfg.folder;
-        let (chat, _) = match find_lead(self.paseo, &ticket, None, folder).await {
+        let (chat, _) = match find_lead(self.paseo, &ticket, key, None, folder).await {
             Ok(Some(found)) => found,
             Err(error) if error == STOP_MSG => return Err(error),
             _ => return ev!(self, "owner_relay_unavailable", pr: key),
@@ -2299,11 +2451,7 @@ impl<'a> Keeper<'a> {
         let Some(lead) = fetch_agent(self.paseo, &chat, folder).await? else {
             return Ok(());
         };
-        if !["task", "epic"]
-            .iter()
-            .any(|label| lead.labels.get(*label) == Some(&ticket))
-            || !lead.labels.contains_key("role")
-        {
+        if !owns_pull(&lead, &ticket, key) {
             return Ok(());
         }
         let notice = Pending::owner(
@@ -2326,7 +2474,16 @@ impl<'a> Keeper<'a> {
         let accepted = match send_queue(self.paseo, &notice, folder).await {
             Ok(SendResult::Sent) => Some(true),
             Ok(SendResult::Refused) => Some(false),
-            Err(error) if error == STOP_MSG => return Err(error),
+            Err(error) if error == STOP_MSG => {
+                self.set(key, |p| {
+                    if let Some(ask) = p.owner_ask.as_mut()
+                        && ask.relay.as_ref().is_some_and(|relay| relay.id == id)
+                    {
+                        ask.relay = None;
+                    }
+                })?;
+                return Err(error);
+            }
             Err(_) => None,
         };
         self.set(key, |p| {
@@ -2346,7 +2503,7 @@ impl<'a> Keeper<'a> {
         {
             return Ok(());
         }
-        match fetch_agent(self.paseo, chat, &self.cfg.folder).await {
+        match self.verified_lead(key, chat).await {
             Ok(Some(_)) => self.deliver(key).await,
             Ok(None) => {
                 self.set(key, |p| {
@@ -2515,8 +2672,23 @@ impl<'a> Keeper<'a> {
         .await
     }
 
+    async fn verified_lead(&self, key: &str, chat: &str) -> Res<Option<PaseoAgent>> {
+        let agent = fetch_exact(self.paseo, chat, &self.cfg.folder)
+            .await?
+            .filter(possible_lead);
+        if let Some(a) = &agent {
+            ensure(
+                self.tickets
+                    .get(key)
+                    .is_some_and(|ticket| owns_pull(a, ticket, key)),
+                LEAD_UNPROVEN,
+            )?;
+        }
+        Ok(agent)
+    }
+
     async fn fetch_agent_tracked(&mut self, key: &str, chat: &str) -> Res<Option<PaseoAgent>> {
-        let agent = fetch_agent(self.paseo, chat, &self.cfg.folder).await?;
+        let agent = self.verified_lead(key, chat).await?;
         self.end_lookup_unknown(key, "lookup_confirmed")?;
         Ok(agent)
     }
@@ -2586,6 +2758,21 @@ impl<'a> Keeper<'a> {
         }))
     }
 
+    async fn recover_trial(&mut self, pr: &Pull) -> Res<()> {
+        self.recheck_unsent_review(pr)?;
+        let key = pr.reference();
+        if let Some(p) = self.ps_or_default(&key).pending {
+            if p.start.is_none() && !self.trial_logged("would_send", &p.id)? {
+                ensure(
+                    self.verified_lead(&key, &p.chat).await?.is_some(),
+                    LEAD_UNPROVEN,
+                )?;
+            }
+            self.finish_trial(&key, &p).await?;
+        }
+        Ok(())
+    }
+
     async fn finish_trial(&mut self, key: &str, p: &Pending) -> Res<()> {
         if let Some(start) = &p.start
             && !self.trial_logged("would_start", &p.id)?
@@ -2617,11 +2804,28 @@ impl<'a> Keeper<'a> {
         if !self.cfg.send {
             return self.finish_trial(key, &p).await;
         }
-        self.set_pending_attempt_time(key, &p)?;
-        match send_queue(self.paseo, &p, &self.cfg.folder).await? {
+        match self.attempt_delivery(key, &p).await? {
             SendResult::Sent => self.sent(key, self.now),
             SendResult::Refused => self.refused(key).await,
         }
+    }
+
+    async fn attempt_delivery(&mut self, key: &str, p: &Pending) -> Res<SendResult> {
+        if self.verified_lead(key, &p.chat).await?.is_none() {
+            return Err(LEAD_UNPROVEN.into());
+        }
+        self.set_pending_attempt_time(key, p)?;
+        let result = send_queue(self.paseo, p, &self.cfg.folder).await;
+        // STOP is explicitly pre-wire. Restore the original saved attempt
+        // flags only in that case. Every uncertain write stays attempted.
+        if result.as_ref().is_err_and(|err| err == STOP_MSG) {
+            self.set(key, |state| {
+                if state.pending.as_ref().is_some_and(|saved| saved.id == p.id) {
+                    state.pending = Some(p.clone());
+                }
+            })?;
+        }
+        result
     }
 
     fn set_pending_attempt_time(&mut self, key: &str, p: &Pending) -> Res<()> {
@@ -2853,8 +3057,7 @@ impl<'a> Keeper<'a> {
             if p.kind != PendingKind::Owner && !self.ensure_slot(key, open)? {
                 return Ok(());
             }
-            self.set_pending_attempt_time(key, &p)?;
-            match send_queue(self.paseo, &p, &self.cfg.folder).await? {
+            match self.attempt_delivery(key, &p).await? {
                 SendResult::Sent => {
                     self.sent(key, self.now)?;
                     ev!(self, "message_resent", pr: key, chat: p.chat, message: p.id)?;
@@ -2941,14 +3144,21 @@ impl<'a> Keeper<'a> {
                 project: start.project.clone(),
             });
         }
-        let pending_saved = pending.clone();
         self.set(key, |p| {
-            let fresh_desk = hand
-                .iter()
-                .filter(|c| {
-                    is_desk(c, cfg) && p.decisions.get(&c.id).map(String::as_str) != Some("handed")
-                })
-                .count() as u8;
+            let desk = hand.iter().find(|c| is_desk(c, cfg));
+            let fresh =
+                desk.is_some_and(|c| p.decisions.get(&c.id).map(String::as_str) != Some("handed"));
+            let mut pending_saved = pending.clone();
+            if let Some(c) = desk
+                && c.post.body.contains(ATTEMPT)
+                && let Some((token, _)) = &pr.confirmed
+            {
+                pending_saved.review = Some(PendingReview {
+                    id: c.id.clone(),
+                    token: token.clone(),
+                    counted: fresh,
+                });
+            }
             for c in &hand {
                 p.decisions.insert(c.id.clone(), "handed".into());
                 p.active.retain(|a| a.id != c.id);
@@ -2956,11 +3166,11 @@ impl<'a> Keeper<'a> {
             }
             p.admitted = cfg.send;
             p.chat = Some(chat.into());
-            p.desk_handed = p.desk_handed.saturating_add(fresh_desk);
+            p.desk_handed = p.desk_handed.saturating_add(u8::from(fresh));
             p.reminded_at = None;
             p.rest_since = None;
             p.refusals = 0;
-            p.pending = Some(pending_saved.clone());
+            p.pending = Some(pending_saved);
         })?;
         ev!(self, "lead", pr: key, chat: chat, reason: lead_reason, replaces: replaced)?;
         if let Some(start) = &pending.start {
@@ -3161,7 +3371,7 @@ impl<'a> Keeper<'a> {
                             c.unresolved_since = None;
                         }
                     })?;
-                    if agent.archived_at.is_none() && role_allowed(&agent) {
+                    if owns_pull(&agent, &ticket, key) {
                         return Ok(Some((chat, "started_new_lead")));
                     }
                     if previous_owned.is_none() {
@@ -3177,13 +3387,14 @@ impl<'a> Keeper<'a> {
         if let Some((chat, found)) = find_lead(
             self.paseo,
             &ticket,
+            key,
             previous_owned.as_deref(),
             &self.cfg.folder,
         )
         .await?
         {
             let ps = self.ps_or_default(key);
-            if found == "newest_lead_or_tpm"
+            if found == "unique_lead_or_tpm"
                 && !ps.started
                 && (ps.start_unconfirmed || ps.start_failures != 0)
             {
@@ -3551,6 +3762,48 @@ impl<'a> Keeper<'a> {
             .await?;
         }
         Ok(())
+    }
+
+    fn recheck_unsent_review(&mut self, pr: &Pull) -> Res<()> {
+        let key = pr.reference();
+        let Some(p) = self.state.prs.get(&key).and_then(|s| s.pending.as_ref()) else {
+            return Ok(());
+        };
+        // Never recompose a possibly transmitted message, even on a stale
+        // status. Its original identity is still needed for reconciliation.
+        if p.kind != PendingKind::Handover
+            || (p.attempted && !p.attempt_refused)
+            || (!self.cfg.send && self.trial_logged("would_send", &p.id)?)
+        {
+            return Ok(());
+        }
+        let Some(review) = &p.review else {
+            return Ok(());
+        };
+        if latest_desk(pr, self.cfg).is_some_and(|c| c.id == review.id)
+            && pr
+                .confirmed
+                .as_ref()
+                .is_some_and(|(token, _)| token == &review.token)
+        {
+            return Ok(());
+        }
+        let review = review.clone();
+        let id = p.id.clone();
+        self.set(&key, |ps| {
+            if let Some(pending) = ps.pending.take() {
+                if review.counted {
+                    ps.desk_handed = ps.desk_handed.saturating_sub(1);
+                    ps.decisions.remove(&review.id);
+                }
+                for comment in pending.comments {
+                    if comment != review.id && !ps.undelivered.contains(&comment) {
+                        ps.undelivered.push(comment);
+                    }
+                }
+            }
+        })?;
+        ev!(self, "message_dropped", pr: key, message: id, reason: "desk_publication_unconfirmed")
     }
 
     async fn follow(&mut self, pr: &Pull, open: &BTreeSet<String>) -> Res<()> {
@@ -4093,6 +4346,12 @@ async fn cycle(cfg: &Settings, paseo: &dyn PaseoTransport, gh: &Forge, now: Time
     }
     stop_check(&cfg.folder)?;
 
+    // The stock runtime can revive an archived chat on delivery. A second
+    // lookup cannot close the gap between a lookup and message admission.
+    ensure(
+        !cfg.send || paseo.rejects_archived_messages(),
+        NO_ARCHIVE_GUARD,
+    )?;
     let (state_file, log_file) = if cfg.send {
         (STATE, LOG)
     } else {
@@ -4101,6 +4360,7 @@ async fn cycle(cfg: &Settings, paseo: &dyn PaseoTransport, gh: &Forge, now: Time
     let (state, reset) = load_state(&cfg.folder, state_file, log_file, now)?;
     let first_live = cfg.send && !cfg.folder.join(STATE).exists() && !cfg.folder.join(LOG).exists();
     let mut k = Keeper {
+        tickets: BTreeMap::new(),
         cfg,
         paseo,
         now,
@@ -4181,6 +4441,19 @@ async fn cycle(cfg: &Settings, paseo: &dyn PaseoTransport, gh: &Forge, now: Time
         (a.repository.to_lowercase(), a.number).cmp(&(b.repository.to_lowercase(), b.number))
     });
 
+    k.tickets = ready
+        .iter()
+        .filter_map(|pr| ticket_key(pr, &cfg.ticket).map(|ticket| (pr.reference(), ticket)))
+        .collect();
+
+    for item in &broken {
+        if let Some((branch, title)) = &item.routing
+            && let Some(ticket) =
+                find_ticket(branch, &cfg.ticket).or_else(|| find_ticket(title, &cfg.ticket))
+        {
+            k.tickets.insert(item.reference.clone(), ticket.to_owned());
+        }
+    }
     let mut baselines = Vec::new();
     for pr in &ready {
         let key = pr.reference();
@@ -4239,6 +4512,7 @@ async fn cycle(cfg: &Settings, paseo: &dyn PaseoTransport, gh: &Forge, now: Time
                 k.save()?;
                 return Err(error);
             }
+            k.recheck_unsent_review(pr)?;
             if let Err(error) = k.follow(pr, &open).await {
                 if error == STOP_MSG || stop_check(&cfg.folder).is_err() {
                     k.save()?;
@@ -4254,9 +4528,7 @@ async fn cycle(cfg: &Settings, paseo: &dyn PaseoTransport, gh: &Forge, now: Time
                 return Err(error);
             }
             let key = pr.reference();
-            if let Some(p) = k.ps_or_default(&key).pending.clone()
-                && let Err(error) = k.finish_trial(&key, &p).await
-            {
+            if let Err(error) = k.recover_trial(pr).await {
                 if error == STOP_MSG || stop_check(&cfg.folder).is_err() {
                     k.save()?;
                     return Err(STOP_MSG.to_owned());
@@ -4391,6 +4663,9 @@ mod tests {
 
     #[derive(Debug)]
     struct Inner {
+        archive_on_admission: bool,
+        stop_on_admission: bool,
+        active_guard: bool,
         server_id: String,
         version: String,
         features: BTreeMap<String, bool>,
@@ -4441,6 +4716,9 @@ mod tests {
         fn new(server: &str) -> Self {
             Self {
                 inner: Mutex::new(Inner {
+                    archive_on_admission: false,
+                    stop_on_admission: false,
+                    active_guard: true,
                     server_id: server.to_owned(),
                     version: "0.22.4".to_owned(),
                     features: [("agentRequestReceipts".to_owned(), true)]
@@ -4825,6 +5103,26 @@ mod tests {
             }
         }
 
+        fn rejects_archived_messages(&self) -> bool {
+            self.inner.lock().unwrap().active_guard
+        }
+
+        async fn request_unless_stopped(
+            &self,
+            request: &PaseoRpc,
+            stop: &Path,
+        ) -> RuntimeResult<Option<PaseoFrame>> {
+            if request.request_type == "send_agent_message_request"
+                && self.inner.lock().unwrap().stop_on_admission
+            {
+                fs::write(stop, "").unwrap();
+            }
+            if stop.try_exists().unwrap_or(true) {
+                return Ok(None);
+            }
+            self.request(request).await.map(Some)
+        }
+
         async fn request(&self, request: &PaseoRpc) -> RuntimeResult<PaseoFrame> {
             let delay = self.inner.lock().unwrap().request_delay_ms;
             if delay > 0 {
@@ -5021,6 +5319,14 @@ mod tests {
                 }
                 "send_agent_message_request" => {
                     let chat = request.message["agentId"].as_str().unwrap_or("").to_owned();
+                    if inner.archive_on_admission {
+                        inner.agents.get_mut(&chat).unwrap().archived = true;
+                    }
+                    if inner.active_guard && inner.agents.get(&chat).is_none_or(|a| a.archived) {
+                        return Ok(ok(
+                            json!({"requestId":request.request_id,"agentId":chat,"accepted":false,"error":format!("Agent not found: {chat}")}),
+                        ));
+                    }
                     let message_id = request.message["messageId"]
                         .as_str()
                         .unwrap_or("")
@@ -5408,7 +5714,7 @@ mod tests {
             self.paseo.agent(
                 "lead",
                 "idle",
-                &[("task", "KEY-1"), ("role", "LSA")],
+                &[("task", "KEY-1"), ("role", "LSA"), ("pr", "example/demo#7")],
                 None,
                 Some("2026-01-20T11:00:00Z"),
                 false,
@@ -5691,7 +5997,7 @@ mod tests {
         r.paseo.agent(
             "child",
             "idle",
-            &[("task", "KEY-1"), ("role", "LSA")],
+            &[("task", "KEY-1"), ("role", "LSA"), ("pr", "example/demo#7")],
             Some("lead"),
             Some("2026-01-20T11:59:00Z"),
             false,
@@ -5768,7 +6074,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lead_is_found_by_parent_previous_or_newest_and_started_once() {
+    async fn lead_is_found_by_parent_previous_or_unique_match_and_started_once() {
         let r = rig(true);
         r.paseo.agent(
             "swe1",
@@ -5797,7 +6103,7 @@ mod tests {
         r.paseo.agent(
             "lead-old",
             "idle",
-            &[("task", "KEY-1"), ("role", "LSA")],
+            &[("task", "KEY-1"), ("role", "LSA"), ("pr", "example/demo#7")],
             None,
             Some("2026-01-20T09:00:00Z"),
             false,
@@ -5805,7 +6111,7 @@ mod tests {
         r.paseo.agent(
             "lead-new",
             "idle",
-            &[],
+            &[("task", "KEY-1"), ("role", "LSA"), ("pr", "example/demo#7")],
             None,
             Some("2026-01-20T09:30:00Z"),
             false,
@@ -5813,7 +6119,7 @@ mod tests {
         r.paseo.agent(
             "other",
             "idle",
-            &[("task", "KEY-1"), ("role", "LSA")],
+            &[("task", "KEY-1"), ("role", "LSA"), ("pr", "example/demo#7")],
             None,
             Some("2026-01-20T11:59:00Z"),
             false,
@@ -5828,12 +6134,12 @@ mod tests {
         let lead = r.logs().into_iter().find(|l| l["event"] == "lead").unwrap();
         assert_eq!(lead["reason"], "parent_of_newest_swe");
 
-        // Newest LSA/TPM by activity, archived skipped.
+        // Unique active match. Ignore another PR and an archived lead.
         let r2 = rig(true);
         r2.paseo.agent(
             "archived",
             "idle",
-            &[("task", "KEY-1"), ("role", "LSA")],
+            &[("task", "KEY-1"), ("role", "LSA"), ("pr", "example/demo#7")],
             None,
             Some("2026-01-20T11:59:00Z"),
             true,
@@ -5841,7 +6147,7 @@ mod tests {
         r2.paseo.agent(
             "tpm",
             "idle",
-            &[("epic", "KEY-1"), ("role", "TPM")],
+            &[("epic", "KEY-1"), ("role", "TPM"), ("pr", "example/demo#8")],
             None,
             Some("2026-01-20T10:00:00Z"),
             false,
@@ -5849,7 +6155,7 @@ mod tests {
         r2.paseo.agent(
             "lsa",
             "idle",
-            &[("task", "KEY-1"), ("role", "LSA")],
+            &[("task", "KEY-1"), ("role", "LSA"), ("pr", "example/demo#7")],
             None,
             Some("2026-01-20T10:30:00Z"),
             false,
@@ -5864,7 +6170,7 @@ mod tests {
         assert!(
             r2.logs()
                 .iter()
-                .any(|l| l["event"] == "lead" && l["reason"] == "newest_lead_or_tpm")
+                .any(|l| l["event"] == "lead" && l["reason"] == "unique_lead_or_tpm")
         );
         // A later comment goes to the previous handover chat.
         add_comment(&mut pr2, entry("p2", "alice", at(3), "another", "MEMBER"));
@@ -6188,7 +6494,9 @@ mod tests {
     #[tokio::test]
     async fn at_most_two_pull_requests_are_in_work() {
         let r = rig(true);
-        r.lead();
+        for n in 1..=3 {
+            qa_lead(&r, &format!("lead{n}"), "KEY-1", n);
+        }
         let nodes = || {
             [1_u64, 2, 3]
                 .map(|n| node(n, "KEY-1 Add", "feat/KEY-1-add", "h1", VIEWER))
@@ -6371,7 +6679,7 @@ mod tests {
         r.paseo.agent(
             "lead2",
             "idle",
-            &[("task", "KEY-2"), ("role", "LSA")],
+            &[("task", "KEY-2"), ("role", "LSA"), ("pr", "example/demo#2")],
             None,
             Some("2026-01-20T11:00:00Z"),
             false,
@@ -6769,8 +7077,8 @@ mod tests {
         for course in 0..200 {
             let mut r = rig(true);
             r.lead();
-            qa_lead(&r, "lead2", "KEY-2");
-            qa_lead(&r, "lead3", "KEY-3");
+            qa_lead(&r, "lead2", "KEY-2", 8);
+            qa_lead(&r, "lead3", "KEY-3", 9);
             qa_start(&mut r);
             let mut draft = false;
             let mut pr = node(7, "KEY-1 Random", "feat/KEY-1-random", "h0", VIEWER);
@@ -6912,7 +7220,7 @@ mod tests {
                                 r.paseo.agent(
                                     &id,
                                     "idle",
-                                    &[("task", "KEY-1"), ("role", "LSA")],
+                                    &[("task", "KEY-1"), ("role", "LSA"), ("pr", "example/demo#7")],
                                     None,
                                     Some("2026-01-20T11:00:00Z"),
                                     false,
@@ -7627,7 +7935,7 @@ mod tests {
         r.paseo.agent(
             "lead2",
             "idle",
-            &[("task", "KEY-1"), ("role", "LSA")],
+            &[("task", "KEY-1"), ("role", "LSA"), ("pr", "example/demo#7")],
             None,
             Some("2026-01-20T11:30:00Z"),
             false,
@@ -7661,7 +7969,7 @@ mod tests {
         r.paseo.agent(
             "lead3",
             "idle",
-            &[("task", "KEY-1"), ("role", "LSA")],
+            &[("task", "KEY-1"), ("role", "LSA"), ("pr", "example/demo#7")],
             None,
             Some("2026-01-20T11:40:00Z"),
             false,
@@ -7705,7 +8013,7 @@ mod tests {
         r2.paseo.agent(
             "lead2",
             "idle",
-            &[("task", "KEY-1"), ("role", "LSA")],
+            &[("task", "KEY-1"), ("role", "LSA"), ("pr", "example/demo#7")],
             None,
             Some("2026-01-20T11:30:00Z"),
             false,
@@ -7791,7 +8099,7 @@ mod tests {
 
         // No ticket key: owner asked once, tried again on a new comment, then handed once fixed.
         let r2 = rig(true);
-        r2.lead();
+        qa_lead(&r2, "lead", "KEY-1", 9);
         r2.write(vec![node(9, "No ticket here", "feat/no-key", "h1", VIEWER)]);
         r2.cyc(0).await.unwrap();
         let mut pr = node(9, "No ticket here", "feat/no-key", "h1", VIEWER);
@@ -7903,7 +8211,7 @@ mod tests {
     #[tokio::test]
     async fn one_overfull_list_leaves_only_that_pull_request_out_and_asks_owner_once() {
         let r = rig(true);
-        r.lead();
+        qa_lead(&r, "lead", "KEY-1", 8);
         let mut good = node(8, "KEY-1 Good", "feat/KEY-1-good", "h1", VIEWER);
         let mut bad = node(7, "KEY-1 Overfull", "feat/KEY-1-overfull", "h1", VIEWER);
         bad["comments"]["pageInfo"]["hasPreviousPage"] = json!(true);
@@ -8018,15 +8326,575 @@ mod tests {
         )
     }
 
-    fn qa_lead(r: &Rig, id: &str, key: &str) {
+    fn qa_lead(r: &Rig, id: &str, key: &str, number: u64) {
         r.paseo.agent(
             id,
             "idle",
-            &[("task", key), ("role", "LSA")],
+            &[
+                ("task", key),
+                ("role", "LSA"),
+                ("pr", &format!("example/demo#{number}")),
+            ],
             None,
             Some("2026-01-20T11:00:00Z"),
             false,
         );
+    }
+
+    #[tokio::test]
+    async fn proof_route_ignores_a_newer_lead_on_another_pull() {
+        for send in [false, true] {
+            let mut r = rig(send);
+            r.cfg.only = vec!["example/demo#7".into()];
+            for (id, reference, updated) in [
+                ("right", "example/demo#7", "2026-01-20T08:00:00Z"),
+                ("other", "example/demo#8", "2026-01-20T10:00:00Z"),
+                ("fork", "other/demo#7", "2026-01-20T11:00:00Z"),
+            ] {
+                r.paseo.agent(
+                    id,
+                    "idle",
+                    &[("task", "KEY-1"), ("role", "LSA"), ("pr", reference)],
+                    None,
+                    Some(updated),
+                    false,
+                );
+            }
+            let mut pr = qa_pr(7, "KEY-1", "h1");
+            add_comment(
+                &mut pr,
+                entry("person", "alice", at(1), "Please check", "MEMBER"),
+            );
+            r.write(vec![pr]);
+            r.cyc(2).await.unwrap();
+            if send {
+                assert_eq!(r.paseo.delivered()[0].chat, "right");
+            } else {
+                let logs = r.trial_logs();
+                assert_eq!(
+                    logs.iter().find(|e| e["event"] == "would_send").unwrap()["chat"],
+                    "right"
+                );
+                assert!(r.paseo.calls().is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn proof_unbound_lead_cannot_receive_comments_or_trigger_creation() {
+        let mut r = rig(true);
+        qa_start(&mut r);
+        r.cfg.only = vec!["example/demo#7".into()];
+        r.paseo.agent(
+            "ambiguous",
+            "idle",
+            &[("task", "KEY-1"), ("role", "LSA")],
+            None,
+            None,
+            false,
+        );
+        let mut pr = qa_pr(7, "KEY-1", "h1");
+        add_comment(
+            &mut pr,
+            entry("c", "alice", at(1), "Please check", "MEMBER"),
+        );
+        r.write(vec![pr]);
+        for minute in [2, 5, 14, 20] {
+            r.cyc(minute).await.unwrap();
+        }
+        assert!(r.paseo.calls().is_empty());
+        assert!(r.paseo.run_commands().is_empty());
+        assert!(r.state().prs["example/demo#7"].owner_ask.is_some());
+    }
+
+    #[tokio::test]
+    async fn proof_unconfirmed_desk_result_does_not_spend_a_correction() {
+        let mut r = rig(false);
+        r.cfg.only = vec!["example/demo#7".into()];
+        r.paseo.agent(
+            "right",
+            "idle",
+            &[("task", "KEY-1"), ("role", "LSA"), ("pr", "example/demo#7")],
+            None,
+            None,
+            false,
+        );
+        let mut pr = qa_pr(7, "KEY-1", "h1");
+        let mut post = desk("d1", VIEWER, at(1), "h1", "changes");
+        post["body"] = json!(crate::forge::stamp(
+            post["body"].as_str().unwrap().to_owned(),
+            "pending"
+        ));
+        add_review(&mut pr, post);
+        pr["baseRefOid"] = json!("changed");
+        pr["body"] = json!("edited during publication");
+        r.write(vec![pr]);
+        r.cyc(2).await.unwrap();
+        assert!(handovers(&r.trial_logs()).is_empty());
+        assert_eq!(r.trial_state().prs["example/demo#7"].desk_handed, 0);
+    }
+
+    #[tokio::test]
+    async fn proof_archive_at_admission_never_delivers() {
+        let mut r = rig(true);
+        r.lead();
+        r.cfg.only = vec!["example/demo#7".into()];
+        let mut pr = qa_pr(7, "KEY-1", "h");
+        add_comment(
+            &mut pr,
+            entry("c", "alice", at(1), "Please check", "MEMBER"),
+        );
+        r.write(vec![pr]);
+        r.paseo.inner.lock().unwrap().archive_on_admission = true;
+        r.cyc(2).await.unwrap();
+        assert!(r.paseo.delivered().is_empty());
+        let ps = &r.state().prs["example/demo#7"];
+        assert!(ps.pending.is_some() || ps.owner_ask.is_some() || !ps.undelivered.is_empty());
+    }
+
+    #[tokio::test]
+    async fn proof_no_archive_guard_blocks_send_and_start_but_allows_trial() {
+        let mut r = rig(true);
+        qa_start(&mut r);
+        r.cfg.only = vec!["example/demo#7".into()];
+        r.paseo.inner.lock().unwrap().active_guard = false;
+        let mut pr = qa_pr(7, "KEY-1", "h");
+        add_comment(
+            &mut pr,
+            entry("c", "alice", at(1), "Please check", "MEMBER"),
+        );
+        r.write(vec![pr]);
+        assert_eq!(r.cyc(2).await.unwrap_err(), NO_ARCHIVE_GUARD);
+        assert!(!r.cfg.folder.join(STATE).exists());
+        r.cfg.send = false;
+        r.cyc(3).await.unwrap();
+        assert_eq!(handovers(&r.trial_logs()).len(), 1);
+        assert!(r.paseo.calls().is_empty());
+        assert!(r.paseo.run_commands().is_empty());
+    }
+
+    #[tokio::test]
+    async fn proof_stop_before_dispatch_recovers_the_same_message_once() {
+        let mut r = rig(true);
+        r.lead();
+        r.cfg.only = vec!["example/demo#7".into()];
+        let mut pr = qa_pr(7, "KEY-1", "h");
+        add_comment(
+            &mut pr,
+            entry("c", "alice", at(1), "Please check", "MEMBER"),
+        );
+        r.write(vec![pr]);
+        r.paseo.inner.lock().unwrap().stop_on_admission = true;
+        assert_eq!(r.cyc(2).await.unwrap_err(), STOP_MSG);
+        assert!(r.paseo.calls().is_empty());
+        let saved = r.state().prs["example/demo#7"].pending.clone().unwrap();
+        assert!(!saved.attempted);
+        r.paseo.inner.lock().unwrap().stop_on_admission = false;
+        fs::remove_file(r.cfg.folder.join("STOP")).unwrap();
+        r.cyc(3).await.unwrap();
+        r.cyc(4).await.unwrap();
+        assert_eq!(r.paseo.delivered().len(), 1);
+        assert_eq!(r.paseo.delivered()[0].id, saved.id);
+    }
+
+    fn tagged_review(pr: &mut Value, word: &str, state: &str, minute: i64) {
+        if !pr["body"].is_string() {
+            pr["body"] = json!("Description");
+        }
+        pr["baseRefOid"] = json!("base");
+        let scope = crate::room::PullRequest {
+            repository: "example/demo".into(),
+            number: 7,
+            base: "base".into(),
+            body: pr["body"].as_str().unwrap().to_owned(),
+            title: pr["title"].as_str().unwrap().to_owned(),
+            head: pr["headRefOid"].as_str().unwrap().to_owned(),
+        };
+        let token = crate::forge::publication_token(&scope);
+        let mut review = desk("tag", VIEWER, at(minute), &scope.head, word);
+        review["body"] = json!(crate::forge::stamp(
+            review["body"].as_str().unwrap().to_owned(),
+            &token
+        ));
+        add_review(pr, review);
+        let url = format!("https://github.com/example/demo/pull/7#kontor-pr-desk-attempt-{token}");
+        pr["commits"] = json!({"nodes":[{"commit":{"oid":scope.head,"status":{"context":{"state":state,"targetUrl":url}}}}]});
+    }
+
+    #[tokio::test]
+    async fn proof_only_the_matching_desk_attempt_counts_after_restart() {
+        let mut r = rig(true);
+        r.lead();
+        r.cfg.only = vec!["example/demo#7".into()];
+        let mut pr = qa_pr(7, "KEY-1", "h");
+        tagged_review(&mut pr, "changes", "FAILURE", 1);
+        for path in [
+            "/title",
+            "/body",
+            "/baseRefOid",
+            "/commits/nodes/0/commit/oid",
+            "/commits/nodes/0/commit/status/context/state",
+            "/commits/nodes/0/commit/status/context/targetUrl",
+            "/reviews/nodes/0/body",
+        ] {
+            let mut stale = pr.clone();
+            let field = stale.pointer_mut(path).unwrap();
+            *field = match path {
+                "/reviews/nodes/0/body" => json!(
+                    field
+                        .as_str()
+                        .unwrap()
+                        .replace("-attempt ", "-attempt wrong")
+                ),
+                "/commits/nodes/0/commit/status/context/state" => json!("SUCCESS"),
+                "/title" => json!("KEY-1 Changed"),
+                _ => json!("other"),
+            };
+            r.write(vec![stale]);
+            r.cyc(2).await.unwrap();
+            assert!(r.paseo.calls().is_empty(), "{path}");
+            assert_eq!(r.state().prs["example/demo#7"].desk_handed, 0);
+        }
+        let mut waiting = pr.clone();
+        waiting["commits"] = Value::Null;
+        add_comment(
+            &mut waiting,
+            entry("c", "alice", at(3), "Please check", "MEMBER"),
+        );
+        r.write(vec![waiting]);
+        r.cyc(4).await.unwrap();
+        assert_eq!(handovers(&r.logs()), vec![vec!["c"]]);
+        r.write(vec![pr]);
+        r.cyc(5).await.unwrap();
+        r.cyc(6).await.unwrap();
+        assert_eq!(handovers(&r.logs()), vec![vec!["c"], vec!["tag"]]);
+        assert_eq!(r.state().prs["example/demo#7"].desk_handed, 1);
+        let delivered = r.paseo.delivered();
+        let text = &delivered.last().unwrap().text;
+        assert!(text.contains("Review findings."));
+        assert!(!text.contains("kontor-pr-desk"));
+    }
+
+    #[tokio::test]
+    async fn proof_a_stale_pass_never_resumes_a_stopped_review() {
+        let mut r = rig(true);
+        r.lead();
+        r.cfg.only = vec!["example/demo#7".into()];
+        for (minute, id) in [(1, "one"), (3, "two"), (5, "three")] {
+            let mut pr = qa_pr(7, "KEY-1", "h");
+            add_review(&mut pr, desk(id, VIEWER, at(minute), "h", "changes"));
+            r.write(vec![pr]);
+            r.cyc(minute + 1).await.unwrap();
+        }
+        let mut pr = qa_pr(7, "KEY-1", "h");
+        tagged_review(&mut pr, "passed", "SUCCESS", 7);
+        let mut stale = pr.clone();
+        stale["body"] = json!("New requirements");
+        r.write(vec![stale]);
+        r.cyc(8).await.unwrap();
+        assert_eq!(
+            r.state().prs["example/demo#7"]
+                .owner_ask
+                .as_ref()
+                .unwrap()
+                .reason,
+            AskReason::EndlessTalk
+        );
+        r.write(vec![pr]);
+        r.cyc(9).await.unwrap();
+        assert!(r.state().prs["example/demo#7"].owner_ask.is_none());
+    }
+
+    #[tokio::test]
+    async fn proof_conflicting_leads_or_a_wrong_ticket_parent_prevent_creation() {
+        for conflict in [true, false] {
+            let mut r = rig(true);
+            qa_start(&mut r);
+            r.cfg.only = vec!["example/demo#7".into()];
+            if conflict {
+                r.lead();
+                qa_lead(&r, "other", "KEY-1", 7);
+            } else {
+                qa_lead(&r, "wrong", "KEY-2", 7);
+                r.paseo.agent(
+                    "swe",
+                    "idle",
+                    &[("role", "SWE"), ("task", "KEY-1")],
+                    Some("wrong"),
+                    None,
+                    false,
+                );
+            }
+            let mut pr = qa_pr(7, "KEY-1", "h");
+            add_comment(
+                &mut pr,
+                entry("c", "alice", at(1), "Please check", "MEMBER"),
+            );
+            r.write(vec![pr]);
+            for minute in [2, 14] {
+                r.cyc(minute).await.unwrap();
+            }
+            assert!(r.paseo.calls().is_empty());
+            assert!(r.paseo.run_commands().is_empty());
+            assert!(r.state().prs["example/demo#7"].owner_ask.is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn proof_recheck_a_saved_batch_before_any_dispatch() {
+        let mut r = rig(true);
+        r.lead();
+        r.cfg.only = vec!["example/demo#7".into()];
+        let mut pr = qa_pr(7, "KEY-1", "h");
+        add_comment(
+            &mut pr,
+            entry("c", "alice", at(1), "Human request", "MEMBER"),
+        );
+        tagged_review(&mut pr, "changes", "FAILURE", 2);
+        r.write(vec![pr.clone()]);
+        r.paseo.inner.lock().unwrap().stop_on_admission = true;
+        assert_eq!(r.cyc(3).await.unwrap_err(), STOP_MSG);
+        r.paseo.inner.lock().unwrap().stop_on_admission = false;
+        fs::remove_file(r.cfg.folder.join("STOP")).unwrap();
+        let mut stale = pr.clone();
+        stale["baseRefOid"] = json!("changed");
+        r.write(vec![stale]);
+        r.cyc(4).await.unwrap();
+        let deliveries = r.paseo.delivered();
+        assert_eq!(deliveries.len(), 1);
+        assert!(deliveries[0].text.contains("Human request"));
+        assert!(!deliveries[0].text.contains("Review findings."));
+        assert_eq!(r.state().prs["example/demo#7"].desk_handed, 0);
+        r.write(vec![pr]);
+        r.cyc(5).await.unwrap();
+        assert_eq!(r.state().prs["example/demo#7"].desk_handed, 1);
+        assert_eq!(r.paseo.delivered().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn proof_recheck_a_saved_chat_before_retry_or_reminder() {
+        for refused in [true, false] {
+            let mut r = rig(true);
+            r.lead();
+            r.cfg.only = vec!["example/demo#7".into()];
+            let mut pr = qa_pr(7, "KEY-1", "h");
+            add_comment(
+                &mut pr,
+                entry("c", "alice", at(1), "Human request", "MEMBER"),
+            );
+            r.write(vec![pr]);
+            if refused {
+                r.paseo.set_outcomes(&[Outcome::Refuse]);
+            }
+            r.cyc(2).await.unwrap();
+            assert_eq!(r.paseo.calls().len(), 1);
+            qa_lead(&r, "lead", "KEY-1", 8);
+            for minute in [5, 18, 35] {
+                r.cyc(minute).await.unwrap();
+            }
+            assert_eq!(r.paseo.calls().len(), 1);
+            assert!(r.state().prs["example/demo#7"].owner_ask.is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn proof_trial_reports_a_confirmed_change_of_role_immediately() {
+        let mut r = rig(false);
+        r.cfg.only = vec!["example/demo#7".into()];
+        r.lead();
+        let mut pr = qa_pr(7, "KEY-1", "h");
+        add_comment(
+            &mut pr,
+            entry("c1", "alice", at(1), "Please check", "MEMBER"),
+        );
+        r.write(vec![pr.clone()]);
+        r.cyc(2).await.unwrap();
+        assert_eq!(handovers(&r.trial_logs()).len(), 1);
+        r.paseo
+            .inner
+            .lock()
+            .unwrap()
+            .agents
+            .get_mut("lead")
+            .unwrap()
+            .labels
+            .insert("role".into(), "tester".into());
+        add_comment(
+            &mut pr,
+            entry("c2", "alice", at(3), "Check again", "MEMBER"),
+        );
+        r.write(vec![pr]);
+        r.cyc(4).await.unwrap();
+        assert_eq!(handovers(&r.trial_logs()).len(), 1);
+        assert_eq!(
+            r.trial_state().prs["example/demo#7"]
+                .owner_ask
+                .as_ref()
+                .map(|a| a.reason),
+            Some(AskReason::NoLeadChat)
+        );
+        assert!(r.paseo.calls().is_empty());
+        assert!(r.paseo.run_commands().is_empty());
+    }
+
+    #[tokio::test]
+    async fn proof_an_empty_description_is_distinct_from_missing_scope() {
+        let mut r = rig(false);
+        r.cfg.only = vec!["example/demo#7".into()];
+        r.lead();
+        let mut pr = qa_pr(7, "KEY-1", "h");
+        pr["body"] = json!("");
+        tagged_review(&mut pr, "changes", "FAILURE", 1);
+        assert_eq!(pr["body"], json!(""));
+        let mut incomplete = pr.clone();
+        incomplete["body"] = Value::Null;
+        r.write(vec![incomplete.clone()]);
+        r.cyc(2).await.unwrap();
+        incomplete.as_object_mut().unwrap().remove("body");
+        r.write(vec![incomplete]);
+        r.cyc(3).await.unwrap();
+        assert!(handovers(&r.trial_logs()).is_empty());
+        r.write(vec![pr]);
+        r.cyc(4).await.unwrap();
+        r.cyc(5).await.unwrap();
+        assert_eq!(handovers(&r.trial_logs()), vec![vec!["tag"]]);
+        assert_eq!(r.trial_state().prs["example/demo#7"].desk_handed, 1);
+    }
+
+    #[tokio::test]
+    async fn proof_exact_builder_evidence_takes_priority_over_ticket_activity() {
+        for send in [false, true] {
+            let mut r = rig(send);
+            qa_start(&mut r);
+            r.cfg.only = vec!["example/demo#7".into()];
+            r.paseo.agent(
+                "child",
+                "idle",
+                &[("role", "LSA"), ("task", "KEY-1"), ("pr", "Example/Demo#7")],
+                Some("root"),
+                None,
+                false,
+            );
+            r.paseo.agent(
+                "builder",
+                "idle",
+                &[("role", "SWE"), ("task", "KEY-1"), ("pr", "example/demo#7")],
+                Some("child"),
+                Some("2026-01-20T08:00:00Z"),
+                false,
+            );
+            qa_lead(&r, "other", "KEY-1", 8);
+            r.paseo.agent(
+                "newer",
+                "idle",
+                &[("role", "SWE"), ("task", "KEY-1")],
+                Some("other"),
+                Some("2026-01-20T09:00:00Z"),
+                false,
+            );
+            let mut pr = qa_pr(7, "KEY-1", "h");
+            add_comment(
+                &mut pr,
+                entry("c", "alice", at(1), "Please check", "MEMBER"),
+            );
+            r.write(vec![pr]);
+            r.cyc(2).await.unwrap();
+            if send {
+                assert_eq!(r.paseo.delivered().len(), 1);
+                assert_eq!(r.paseo.delivered()[0].chat, "child");
+            } else {
+                assert!(
+                    r.trial_logs()
+                        .iter()
+                        .any(|log| log["event"] == "would_send" && log["chat"] == "child")
+                );
+                assert!(r.paseo.calls().is_empty());
+            }
+            assert!(r.paseo.run_commands().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn proof_two_exact_builders_with_conflicting_parents_need_an_owner() {
+        let mut r = rig(true);
+        qa_start(&mut r);
+        r.cfg.only = vec!["example/demo#7".into()];
+        for (id, parent) in [("a", "one"), ("b", "two")] {
+            qa_lead(&r, parent, "KEY-1", 7);
+            r.paseo.agent(
+                id,
+                "idle",
+                &[("role", "SWE"), ("task", "KEY-1"), ("pr", "example/demo#7")],
+                Some(parent),
+                None,
+                false,
+            );
+        }
+        let mut pr = qa_pr(7, "KEY-1", "h");
+        add_comment(
+            &mut pr,
+            entry("c", "alice", at(1), "Please check", "MEMBER"),
+        );
+        r.write(vec![pr]);
+        for minute in [2, 14] {
+            r.cyc(minute).await.unwrap();
+        }
+        assert!(r.paseo.calls().is_empty());
+        assert!(r.paseo.run_commands().is_empty());
+        assert!(r.state().prs["example/demo#7"].owner_ask.is_some());
+    }
+
+    #[tokio::test]
+    async fn proof_a_builder_link_does_not_restore_a_former_lead_role() {
+        for send in [false, true] {
+            let mut r = rig(send);
+            r.cfg.only = vec!["example/demo#7".into()];
+            r.lead();
+            r.paseo.agent(
+                "builder",
+                "idle",
+                &[("role", "SWE"), ("task", "KEY-1"), ("pr", "example/demo#7")],
+                Some("lead"),
+                None,
+                false,
+            );
+            let mut pr = qa_pr(7, "KEY-1", "h");
+            add_comment(
+                &mut pr,
+                entry("c", "alice", at(1), "Please check", "MEMBER"),
+            );
+            r.write(vec![pr.clone()]);
+            r.cyc(2).await.unwrap();
+            r.paseo
+                .inner
+                .lock()
+                .unwrap()
+                .agents
+                .get_mut("lead")
+                .unwrap()
+                .labels
+                .insert("role".into(), "QA".into());
+            add_comment(
+                &mut pr,
+                entry("c2", "alice", at(3), "Check again", "MEMBER"),
+            );
+            r.write(vec![pr]);
+            r.cyc(4).await.unwrap();
+            let state = if send { r.state() } else { r.trial_state() };
+            assert_eq!(
+                state.prs["example/demo#7"]
+                    .owner_ask
+                    .as_ref()
+                    .map(|ask| ask.reason),
+                Some(AskReason::NoLeadChat),
+                "send={send}"
+            );
+            assert_eq!(r.paseo.calls().len(), usize::from(send));
+            if !send {
+                assert_eq!(handovers(&r.trial_logs()).len(), 1);
+            }
+            assert!(r.paseo.run_commands().is_empty());
+        }
     }
 
     fn qa_start(r: &mut Rig) {
@@ -8209,7 +9077,7 @@ mod tests {
     async fn qa_bug_refusing_chats_end_in_an_owner_ask_and_free_their_slots() {
         let r = rig(true);
         for n in 1..=3 {
-            qa_lead(&r, &format!("lead{n}"), &format!("KEY-{n}"));
+            qa_lead(&r, &format!("lead{n}"), &format!("KEY-{n}"), n);
         }
         let mut prs: Vec<Value> = (1..=3)
             .map(|n| qa_pr(n, &format!("KEY-{n}"), "h1"))
@@ -8325,7 +9193,7 @@ mod tests {
     async fn qa_bug_trial_mode_reports_every_pull_request() {
         let r = rig(false);
         for n in 1..=4 {
-            qa_lead(&r, &format!("lead{n}"), &format!("KEY-{n}"));
+            qa_lead(&r, &format!("lead{n}"), &format!("KEY-{n}"), n);
         }
         let mut prs: Vec<Value> = (1..=4)
             .map(|n| qa_pr(n, &format!("KEY-{n}"), "h1"))
@@ -8481,7 +9349,7 @@ mod tests {
     async fn qa_guard_closed_pull_requests_free_their_slot() {
         let r = rig(true);
         for n in 1..=3 {
-            qa_lead(&r, &format!("lead{n}"), &format!("KEY-{n}"));
+            qa_lead(&r, &format!("lead{n}"), &format!("KEY-{n}"), n);
         }
         let mut prs: Vec<Value> = (1..=3)
             .map(|n| qa_pr(n, &format!("KEY-{n}"), "h1"))
@@ -8557,7 +9425,7 @@ mod tests {
         thread_comment(&mut pr, "t1", entry("a1", VIEWER, at(3), "Fixed.", "OWNER"));
         r.write(vec![pr]);
         r.paseo.archive("lead");
-        qa_lead(&r, "lead-b", "KEY-1");
+        qa_lead(&r, "lead-b", "KEY-1", 7);
         r.cyc(4).await.unwrap();
         let second = r.paseo.delivered()[1].clone();
         assert_eq!(second.chat, "lead-b");
@@ -8633,7 +9501,7 @@ mod tests {
     #[tokio::test]
     async fn prove_overfull_pull_request_outside_only_asks_nobody() {
         let mut r = rig(true);
-        r.lead();
+        qa_lead(&r, "lead", "KEY-1", 8);
         r.cfg.only = vec!["example/demo#8".to_owned()];
         let mut good = node(8, "KEY-1 Good", "feat/KEY-1-good", "h1", VIEWER);
         add_review(&mut good, desk("d8", VIEWER, at(1), "h1", "changes"));
@@ -8806,7 +9674,7 @@ mod tests {
     async fn prove_two_refusing_pull_requests_free_third_for_service() {
         let r = rig(true);
         for n in 1..=3 {
-            qa_lead(&r, &format!("lead{n}"), &format!("KEY-{n}"));
+            qa_lead(&r, &format!("lead{n}"), &format!("KEY-{n}"), n);
         }
         let mut prs: Vec<Value> = (1..=3)
             .map(|n| qa_pr(n, &format!("KEY-{n}"), "h1"))
@@ -8949,7 +9817,7 @@ mod tests {
         qa_start(&mut r);
         r.paseo.inner.lock().unwrap().workspaces.clear();
         for n in 1..=3 {
-            qa_lead(&r, &format!("l{n}"), &format!("KEY-{n}"));
+            qa_lead(&r, &format!("l{n}"), &format!("KEY-{n}"), n);
         }
         let prs: Vec<Value> = (1..=3)
             .map(|n| qa_pr(n, &format!("KEY-{n}"), "h1"))
@@ -9631,8 +10499,8 @@ mod tests {
     #[tokio::test]
     async fn qa2_ticket_setting_reads_colon_title_and_prefers_the_branch_key() {
         let r = rig(true);
-        qa_lead(&r, "lead1", "KEY-1");
-        qa_lead(&r, "lead2", "KEY-2");
+        qa_lead(&r, "lead1", "KEY-1", 7);
+        qa_lead(&r, "lead2", "KEY-2", 7);
         let mut pr = node(7, "KEY-1 Add", "feat/KEY-2-add", "h1", VIEWER);
         r.write(vec![pr.clone()]);
         r.cyc(0).await.unwrap();
@@ -9642,7 +10510,7 @@ mod tests {
         assert_eq!(r.paseo.delivered()[0].chat, "lead2");
 
         let r2 = rig(true);
-        qa_lead(&r2, "lead8", "KEY-8");
+        qa_lead(&r2, "lead8", "KEY-8", 8);
         let mut pr8 = node(8, "KEY-8: Add export", "add-export", "h1", VIEWER);
         r2.write(vec![pr8.clone()]);
         r2.cyc(0).await.unwrap();
@@ -9686,8 +10554,8 @@ mod tests {
     #[tokio::test]
     async fn qa2_a_broken_pr_owner_ask_error_is_noted_and_the_round_continues() {
         let r = rig(true);
-        qa_lead(&r, "lead7", "KEY-7");
-        qa_lead(&r, "lead8", "KEY-8");
+        qa_lead(&r, "lead7", "KEY-7", 7);
+        qa_lead(&r, "lead8", "KEY-8", 8);
         let mut seven = node(7, "KEY-7 Add", "feat/KEY-7-add", "h1", VIEWER);
         let eight = node(8, "KEY-8 Add", "feat/KEY-8-add", "h1", VIEWER);
         r.write(vec![seven.clone(), eight.clone()]);
@@ -10045,7 +10913,7 @@ mod tests {
         r.paseo.agent(
             "ext-lead",
             "idle",
-            &[("task", "KEY-1"), ("role", "LSA")],
+            &[("task", "KEY-1"), ("role", "LSA"), ("pr", "example/demo#7")],
             None,
             Some("2026-01-20T11:00:00Z"),
             false,
@@ -10188,7 +11056,7 @@ mod tests {
     async fn r3_a_comment_answered_while_waiting_for_a_slot_is_not_handed_over() {
         let r = rig(true);
         for n in 1..=3 {
-            qa_lead(&r, &format!("lead{n}"), &format!("KEY-{n}"));
+            qa_lead(&r, &format!("lead{n}"), &format!("KEY-{n}"), n);
         }
         let mut prs: Vec<Value> = (1..=3)
             .map(|n| qa_pr(n, &format!("KEY-{n}"), "h1"))
@@ -10235,7 +11103,7 @@ mod tests {
         assert_eq!(r.paseo.delivered().len(), 1);
         r.write(vec![qa_pr(7, "KEY-1", "h1")]);
         r.paseo.archive("lead");
-        qa_lead(&r, "lead-b", "KEY-1");
+        qa_lead(&r, "lead-b", "KEY-1", 7);
         r.cyc(4).await.unwrap();
         r.cyc(7).await.unwrap();
         assert_eq!(r.paseo.delivered().len(), 1);
@@ -10387,8 +11255,8 @@ mod tests {
         let eight = qa_pr(8, "KEY-8", "h1");
         r.write(vec![seven.clone(), eight.clone()]);
         r.cyc(0).await.unwrap();
-        qa_lead(&r, "lead7", "KEY-7");
-        qa_lead(&r, "lead8", "KEY-8");
+        qa_lead(&r, "lead7", "KEY-7", 7);
+        qa_lead(&r, "lead8", "KEY-8", 8);
         add_comment(
             &mut seven,
             entry("p7", "alice", at(2), "Fix seven.", "MEMBER"),
@@ -10626,7 +11494,7 @@ mod tests {
         r.paseo.agent(
             "other",
             "idle",
-            &[("task", "KEY-1"), ("role", "LSA")],
+            &[("task", "KEY-1"), ("role", "LSA"), ("pr", "example/demo#7")],
             None,
             Some("2026-01-20T11:00:00Z"),
             false,
@@ -10809,7 +11677,7 @@ mod tests {
     async fn rev_5_a_paused_pull_request_waits_for_a_slot_when_a_person_writes() {
         let r = rig(true);
         for n in 1..=3 {
-            qa_lead(&r, &format!("lead{n}"), &format!("KEY-{n}"));
+            qa_lead(&r, &format!("lead{n}"), &format!("KEY-{n}"), n);
         }
         let mut prs: Vec<Value> = (1..=3)
             .map(|n| qa_pr(n, &format!("KEY-{n}"), "h1"))
@@ -11787,7 +12655,7 @@ mod tests {
         r.paseo.agent(
             "ext-lead",
             "idle",
-            &[("task", "OTHER"), ("role", "LSA")],
+            &[("task", "KEY-1"), ("role", "LSA"), ("pr", "example/demo#7")],
             None,
             Some("2026-01-20T11:00:00Z"),
             false,
@@ -11892,7 +12760,7 @@ mod tests {
     #[tokio::test]
     async fn independent_reply_before_confirmation() {
         let r = rig(true);
-        r.lead();
+        qa_lead(&r, "lead", "KEY-1", 1);
         let mut pr = commented(1, "c1");
         r.write(vec![pr.clone()]);
         r.paseo.set_outcomes(&[Outcome::StoreLose]);
@@ -11907,7 +12775,7 @@ mod tests {
     #[tokio::test]
     async fn independent_archived_pending_no_lead() {
         let r = rig(true);
-        r.lead();
+        qa_lead(&r, "lead", "KEY-1", 1);
         let mut pr = commented(1, "c1");
         r.write(vec![pr.clone()]);
         r.paseo.set_outcomes(&[Outcome::Drop]);
@@ -11916,7 +12784,7 @@ mod tests {
         r.paseo.archive("lead");
         r.cyc(3).await.unwrap();
         assert!(r.state().prs["example/demo#1"].owner_ask.is_some());
-        qa_lead(&r, "other", "KEY-1");
+        qa_lead(&r, "other", "KEY-1", 1);
         add_comment(&mut pr, entry("c2", "mate", at(4), "again", "MEMBER"));
         r.write(vec![pr]);
         r.cyc(6).await.unwrap();
@@ -11926,7 +12794,7 @@ mod tests {
     #[tokio::test]
     async fn independent_skipped_sequence() {
         let r = rig(true);
-        r.lead();
+        qa_lead(&r, "lead", "KEY-1", 1);
         r.write(vec![commented(1, "c1")]);
         r.paseo.push_timeline("lead", "older", "one");
         r.paseo.set_outcomes(&[Outcome::StoreLose]);
@@ -11939,7 +12807,7 @@ mod tests {
     async fn independent_draft_return_all_pending() {
         let r = rig(true);
         for n in 1..=3 {
-            qa_lead(&r, &format!("lead{n}"), &format!("KEY-{n}"));
+            qa_lead(&r, &format!("lead{n}"), &format!("KEY-{n}"), n);
         }
         let prs = vec![commented(1, "c1"), commented(2, "c2"), commented(3, "c3")];
         r.paseo.set_outcomes(&[Outcome::Refuse; 3]);
@@ -11970,7 +12838,7 @@ mod tests {
     #[tokio::test]
     async fn independent_case_change_malformed() {
         let r = rig(true);
-        r.lead();
+        qa_lead(&r, "lead", "KEY-1", 1);
         let mut pr = commented(1, "c1");
         r.write(vec![pr.clone()]);
         r.cyc(1).await.unwrap();
@@ -12011,7 +12879,7 @@ mod tests {
     async fn independent_stale_undelivered() {
         let r = rig(true);
         for n in 1..=3 {
-            qa_lead(&r, &format!("lead{n}"), &format!("KEY-{n}"));
+            qa_lead(&r, &format!("lead{n}"), &format!("KEY-{n}"), n);
         }
         r.write(vec![commented(1, "c1")]);
         r.paseo.set_outcomes(&[Outcome::Refuse; 5]);
@@ -12036,7 +12904,7 @@ mod tests {
     #[tokio::test]
     async fn independent_changed_text() {
         let r = rig(true);
-        r.lead();
+        qa_lead(&r, "lead", "KEY-1", 1);
         let mut pr = commented(1, "c1");
         r.write(vec![pr.clone()]);
         r.paseo.set_outcomes(&[Outcome::Refuse]);
@@ -12067,11 +12935,11 @@ mod tests {
     #[tokio::test]
     async fn independent_missing_lookup_shape() {
         let r = rig(true);
-        r.lead();
+        qa_lead(&r, "lead", "KEY-1", 1);
         r.write(vec![commented(1, "c1")]);
         r.cyc(1).await.unwrap();
         r.paseo.inner.lock().unwrap().agents.remove("lead");
-        qa_lead(&r, "replacement", "KEY-1");
+        qa_lead(&r, "replacement", "KEY-1", 1);
         for t in [4, 7, 10, 13, 16] {
             r.cyc(t).await.unwrap();
         }
@@ -12084,7 +12952,7 @@ mod tests {
     #[tokio::test]
     async fn independent_timeline_wrong_agent() {
         let r = rig(true);
-        r.lead();
+        qa_lead(&r, "lead", "KEY-1", 1);
         r.write(vec![commented(1, "c1")]);
         r.paseo.set_outcomes(&[Outcome::Drop]);
         r.cyc(1).await.unwrap();
@@ -12096,7 +12964,7 @@ mod tests {
     #[tokio::test]
     async fn independent_delivered_desk_needs_answer_after_archive() {
         let r = rig(true);
-        r.lead();
+        qa_lead(&r, "lead", "KEY-1", 1);
         let mut pr = qa_pr(1, "KEY-1", "h1");
         add_comment(&mut pr, desk("d1", VIEWER, at(1), "h1", "changes"));
         r.write(vec![pr.clone()]);
@@ -12117,7 +12985,7 @@ mod tests {
     #[tokio::test]
     async fn independent_cleaned_login() {
         let r = rig(false);
-        r.lead();
+        qa_lead(&r, "lead", "KEY-1", 1);
         let mut pr = commented(1, "c1");
         pr["comments"]["nodes"][0]["body"] =
             json!(format!("hi {}{}{}", &VIEWER[..3], '\u{180f}', &VIEWER[3..]));
@@ -12134,7 +13002,7 @@ mod tests {
     async fn independent_returning_reminder_slot() {
         let r = rig(true);
         for n in 1..=3 {
-            qa_lead(&r, &format!("lead{n}"), &format!("KEY-{n}"));
+            qa_lead(&r, &format!("lead{n}"), &format!("KEY-{n}"), n);
         }
         let prs = vec![commented(1, "c1"), commented(2, "c2"), commented(3, "c3")];
         r.write(prs[..1].to_vec());
@@ -12313,7 +13181,7 @@ mod tests {
         r.paseo.agent(
             "lead",
             "idle",
-            &[("task", "KEY-1"), ("role", "LSA")],
+            &[("task", "KEY-1"), ("role", "LSA"), ("pr", "example/demo#7")],
             None,
             Some("2026-01-20T11:00:00Z"),
             false,
@@ -12334,7 +13202,7 @@ mod tests {
         r.paseo.agent(
             "other",
             "idle",
-            &[("task", "KEY-1"), ("role", "LSA")],
+            &[("task", "KEY-1"), ("role", "LSA"), ("pr", "example/demo#7")],
             None,
             Some("2026-01-20T11:00:00Z"),
             false,
@@ -12360,7 +13228,7 @@ mod tests {
         r.paseo.set_outcomes(&[Outcome::Drop]);
         r.cyc(2).await.unwrap();
         r.paseo.archive("lead");
-        qa_lead(&r, "replacement", "KEY-1");
+        qa_lead(&r, "replacement", "KEY-1", 7);
         r.paseo.set_outcomes(&[Outcome::Accept]);
         r.cyc(3).await.unwrap();
         assert_eq!(r.paseo.calls().len(), 2);
@@ -12723,6 +13591,7 @@ mod tests {
     fn r2_failed_update_runs_candidate_and_keeps_memory_unchanged() {
         let r = rig(true);
         let mut k = Keeper {
+            tickets: BTreeMap::new(),
             cfg: &r.cfg,
             paseo: &r.paseo,
             now: at(0),
@@ -12828,7 +13697,7 @@ mod tests {
     async fn r2_refused_deleted_comment_leaves_undelivered_and_frees_slot() {
         let r = rig(true);
         for n in 1..=3 {
-            qa_lead(&r, &format!("lead{n}"), &format!("KEY-{n}"));
+            qa_lead(&r, &format!("lead{n}"), &format!("KEY-{n}"), n);
         }
         let mut prs: Vec<Value> = (1..=3)
             .map(|n| qa_pr(n, &format!("KEY-{n}"), "h1"))
@@ -12898,7 +13767,7 @@ mod tests {
     async fn r2_pending_resend_waits_for_admission() {
         let r = rig(true);
         for n in 1..=3 {
-            qa_lead(&r, &format!("l{n}"), &format!("KEY-{n}"));
+            qa_lead(&r, &format!("l{n}"), &format!("KEY-{n}"), n);
         }
         let mut prs: Vec<Value> = (1..=3)
             .map(|n| qa_pr(n, &format!("KEY-{n}"), "h1"))
@@ -13010,7 +13879,7 @@ mod tests {
         assert!(ps.owner_ask.is_none());
         assert_eq!(r.paseo.calls().len(), 1);
         r.paseo.inner.lock().unwrap().timeline_error = None;
-        qa_lead(&r, "replacement", "KEY-1");
+        qa_lead(&r, "replacement", "KEY-1", 7);
         r.paseo.set_outcomes(&[Outcome::Accept]);
         r.cyc(4).await.unwrap();
         assert_eq!(r2_count(&r, "#comment-c1"), 1);
@@ -13021,7 +13890,7 @@ mod tests {
     async fn r2_reminder_retry_waits_for_admission() {
         let r = rig(true);
         for n in 1..=3 {
-            qa_lead(&r, &format!("lead{n}"), &format!("KEY-{n}"));
+            qa_lead(&r, &format!("lead{n}"), &format!("KEY-{n}"), n);
         }
         let mut prs: Vec<Value> = (1..=3)
             .map(|n| qa_pr(n, &format!("KEY-{n}"), "h1"))
@@ -13110,7 +13979,7 @@ mod tests {
         let mut r = rig(true);
         qa_start(&mut r);
         r.paseo.set_run_mode(RunMode::Err);
-        qa_lead(&r, "lead3", "KEY-3");
+        qa_lead(&r, "lead3", "KEY-3", 3);
         let mut prs = vec![
             qa_pr(1, "KEY-1", "h1"),
             qa_pr(2, "KEY-2", "h1"),
@@ -13213,6 +14082,7 @@ mod tests {
                 ("keeper-start", identity.as_str()),
                 ("task", "KEY-1"),
                 ("role", "LSA"),
+                ("pr", "example/demo#1"),
             ],
             None,
             Some("2026-01-20T11:30:00Z"),
@@ -13272,8 +14142,8 @@ mod tests {
     async fn rev_7_unreadable_history_asks_owner_frees_slot_and_confirms_later() {
         let r = rig(true);
         r.lead();
-        qa_lead(&r, "lead2", "KEY-2");
-        qa_lead(&r, "lead3", "KEY-3");
+        qa_lead(&r, "lead2", "KEY-2", 8);
+        qa_lead(&r, "lead3", "KEY-3", 9);
         let mut prs = vec![
             qa_pr(7, "KEY-1", "h1"),
             qa_pr(8, "KEY-2", "h1"),
@@ -13391,7 +14261,7 @@ mod tests {
             );
         }
         r.paseo.set_agent_page_size(100);
-        qa_lead(&r, "lead2", "KEY-1");
+        qa_lead(&r, "lead2", "KEY-1", 7);
         r.cyc(3).await.unwrap();
         let delivered = r.paseo.delivered();
         assert_eq!(
@@ -13411,7 +14281,7 @@ mod tests {
         r.paseo.agent(
             "ext-lead",
             "idle",
-            &[("task", "KEY-1"), ("role", "LSA")],
+            &[("task", "KEY-1"), ("role", "LSA"), ("pr", "example/demo#7")],
             None,
             Some("2026-01-20T11:00:00Z"),
             false,
@@ -13455,8 +14325,8 @@ mod tests {
     async fn rev_7_unproven_absence_asks_owner_once_and_recovers() {
         let r = rig(true);
         r.lead();
-        qa_lead(&r, "lead2", "KEY-2");
-        qa_lead(&r, "lead3", "KEY-3");
+        qa_lead(&r, "lead2", "KEY-2", 8);
+        qa_lead(&r, "lead3", "KEY-3", 9);
         let mut prs = vec![
             qa_pr(7, "KEY-1", "h1"),
             qa_pr(8, "KEY-2", "h1"),
@@ -13530,7 +14400,7 @@ mod tests {
             "freeing the slot did not serve the third"
         );
         r.paseo.set_agent_list_missing_cursor(false);
-        qa_lead(&r, "lead-rep", "KEY-1");
+        qa_lead(&r, "lead-rep", "KEY-1", 7);
         add_comment(&mut prs[1], entry("a8", VIEWER, at(20), "Done.", "MEMBER"));
         add_comment(&mut prs[2], entry("a9", VIEWER, at(20), "Done.", "MEMBER"));
         r.write(prs);
@@ -13624,7 +14494,7 @@ mod tests {
         assert_eq!(r.paseo.delivered().len(), 1);
         pr["headRefOid"] = json!("h2");
         r.paseo.archive("lead");
-        qa_lead(&r, "replacement", "KEY-1");
+        qa_lead(&r, "replacement", "KEY-1", 7);
         r.write(vec![pr.clone()]);
         r.cyc(3).await.unwrap();
         let delivered = r.paseo.delivered();
@@ -13739,7 +14609,7 @@ mod tests {
     async fn waiting_for_replacement() -> (Rig, Value, Value, Value) {
         let r = rig(true);
         for n in 1..=3 {
-            qa_lead(&r, &format!("lead{n}"), &format!("KEY-{n}"));
+            qa_lead(&r, &format!("lead{n}"), &format!("KEY-{n}"), n);
         }
         let mut a = qa_pr(1, "KEY-1", "h1");
         add_comment(&mut a, entry("c1", "mate", at(1), "please check", "MEMBER"));
@@ -13762,7 +14632,7 @@ mod tests {
     #[tokio::test]
     async fn waiting_owner_notice_is_not_work_and_an_uncertain_reply_cannot_delay_work() {
         let (r, mut a, mut b, c) = waiting_for_replacement().await;
-        qa_lead(&r, "new1", "KEY-1");
+        qa_lead(&r, "new1", "KEY-1", 1);
         a["headRefOid"] = json!("h2");
         r.write(vec![a.clone(), b.clone(), c.clone()]);
         r.paseo.push_outcome(Outcome::StoreLose);
@@ -13806,6 +14676,7 @@ mod tests {
             &[
                 ("task", "KEY-1"),
                 ("role", "LSA"),
+                ("pr", "example/demo#1"),
                 ("paseo.parent-agent-id", "lead1"),
             ],
             Some("lead1"),
@@ -13824,7 +14695,7 @@ mod tests {
     #[tokio::test]
     async fn rev_7_lost_chat_no_slot_delivers_person_comment_despite_obsolete_desk_question() {
         let (r, mut a, b, c) = waiting_for_replacement().await;
-        qa_lead(&r, "new1", "KEY-1");
+        qa_lead(&r, "new1", "KEY-1", 1);
         a["headRefOid"] = json!("h2");
         r.write(vec![a.clone(), b.clone(), c.clone()]);
         r.cyc(9).await.unwrap();
@@ -13952,7 +14823,7 @@ mod tests {
     }
 
     async fn q8_mixed(r: &Rig, others: Vec<Value>) -> Value {
-        qa_lead(r, "lead1", "KEY-1");
+        qa_lead(r, "lead1", "KEY-1", 1);
         r.write(vec![qa_pr(1, "KEY-1", "h1")]);
         r.cyc(0).await.unwrap();
         let mut pr = qa_pr(1, "KEY-1", "h1");
@@ -13968,7 +14839,7 @@ mod tests {
         assert_eq!(r.paseo.delivered().len(), 1);
         pr["headRefOid"] = json!("h2");
         r.paseo.archive("lead1");
-        qa_lead(r, "new1", "KEY-1");
+        qa_lead(r, "new1", "KEY-1", 1);
         let mut all = vec![pr.clone()];
         all.extend(others);
         r.write(all);
@@ -14118,8 +14989,8 @@ mod tests {
     #[tokio::test]
     async fn rev_8_mixed_replacement_still_counts_against_two_slots() {
         let r = rig(true);
-        qa_lead(&r, "lead2", "KEY-2");
-        qa_lead(&r, "lead3", "KEY-3");
+        qa_lead(&r, "lead2", "KEY-2", 2);
+        qa_lead(&r, "lead3", "KEY-3", 3);
         let pr = q8_mixed(&r, vec![]).await;
         r.write(vec![pr, q8_pr(2, "b1", 4), q8_pr(3, "k1", 4)]);
         r.cyc(5).await.unwrap();
@@ -14328,8 +15199,8 @@ mod tests {
     async fn rev_8_withdrawn_queue_is_not_resurrected_and_escalates_once() {
         let r = rig(true);
         r.lead();
-        qa_lead(&r, "lead2", "KEY-2");
-        qa_lead(&r, "lead3", "KEY-3");
+        qa_lead(&r, "lead2", "KEY-2", 8);
+        qa_lead(&r, "lead3", "KEY-3", 9);
         r.write(vec![qa_pr(7, "KEY-1", "h1")]);
         r.cyc(0).await.unwrap();
         let mut pr = qa_pr(7, "KEY-1", "h1");
@@ -14466,7 +15337,7 @@ mod tests {
     async fn rev_8_paused_unknown_frees_slot_for_unrelated_work() {
         let r = rig(true);
         for n in 1..=3 {
-            qa_lead(&r, &format!("lead{n}"), &format!("KEY-{n}"));
+            qa_lead(&r, &format!("lead{n}"), &format!("KEY-{n}"), n);
         }
         let mut prs = vec![
             qa_pr(1, "KEY-1", "h1"),

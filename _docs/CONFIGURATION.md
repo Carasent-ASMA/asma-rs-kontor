@@ -1334,6 +1334,12 @@ Without it, or with a `STOP` file in its `folder`, the keeper does nothing.
 | `start` | Optional `project`, `cwd`, `provider`, `model` and `effort` for a new lead chat when no lead is found. Without it the owner is asked instead. |
 | `desk` | Optional name of a separate desk account; today the desk shares the logged-in account. |
 
+Create a private `folder` before enabling the keeper. Leave `send: false` on
+the stock Paseo transport. It cannot reject an archived destination at the
+instant it accepts a message. With `send: true` the keeper refuses the round
+before changing delivery state or starting a chat unless the transport
+guarantees that check. A trial can still show who would receive a message.
+
 One keeper works in a `folder` at a time. Each round takes an exclusive lock on
 `keeper.lock` (and refuses an overlapping keeper in the same process); a second
 keeper whose lock cannot be taken records that the folder is locked and changes
@@ -1341,7 +1347,9 @@ nothing. `STOP` is checked before every external effect: each GitHub request,
 each Paseo request, each user-message send and each chat start. A request
 already in flight finishes or reaches its own timeout (60 seconds for a GitHub
 call) before the next check, so a `STOP` stops new effects within the ticket's
-three-minute bound. An unknown send result stays pending.
+three-minute bound. The Paseo transport checks again after connecting and
+waiting for the socket writer. A stop before dispatch preserves the saved
+message for a later attempt. An unknown send result stays pending.
 
 The keeper keeps `keeper.json` and `keeper.jsonl` in its `folder`: decisions,
 handed-over comments (`active`), undelivered handovers (`undelivered`), work-slot
@@ -1381,7 +1389,14 @@ baseline is still owed; the first later complete read performs the
 A desk post counts only when its last non-empty line begins with the shared
 hidden desk note, read by the same last-line parser used by the desk so an
 earlier quoted marker cannot decide the verdict; the note is left out of the
-text sent to the lead. The keeper counts desk posts handed over since the last
+text sent to the lead. When the desk stamps a post with an attempt receipt,
+the keeper also needs the matching `kontor-pr-desk` status on the current
+head. Its result and target must match that post and pull request. The receipt
+binds the repository, number, base, head, title and description. The keeper
+leaves the receipt out of the message. It rechecks unconfirmed posts each
+round, including after restart. An older receipt without the input digest
+stays unconfirmed. A post without any receipt uses the original marker rule.
+The keeper counts desk posts handed over since the last
 comment of a person:
 `changes`, `look` and "not reviewed" (`none`) count alike, on a new commit or
 the same one. Two corrections are handed over; a third desk request asks the
@@ -1524,11 +1539,19 @@ accepted condition resumes an owner-paused pull request only when a slot is
 free, and its waiting work remains saved until then.
 
 Lead lookup requires the exact requested chat id in the fetched answer.
-Only `LSA` and `TPM` qualify when a role is present. The keeper first checks
-the previous handover and then the newest builder's parent. Either can
-identify a lead that is itself a child. The fallback search by ticket and
-role considers only top-level chats because a read-only consultation can
-share both labels with the lead. If only child chats match, the keeper
+An active lead must have role `LSA` or `TPM`, the ticket as `task` (or
+`epic` when there is no task), and `pr` equal to `owner/name#number`.
+Repository matching ignores case. New leads get the same labels. The keeper
+checks the previous handover first. Builders labeled for this PR take
+precedence over more recent builders with only the ticket. If the labeled
+builders name different parents the keeper asks the owner. Otherwise it
+checks their parent, or the latest ticket-only builder's parent when no
+PR-specific parent is known. A parent must itself match the PR and ticket.
+These paths can identify a lead that is itself a child. The fallback
+requires a single matching top-level chat. Multiple matches, missing PR
+labels and an active chat that no longer owns the PR leave ownership
+unconfirmed. The same checks apply to retries, reminders and owner notices.
+While the lead is uncertain, the keeper
 keeps the comments pending, releases the slot and checks again. After ten
 minutes it asks the owner once. It starts no replacement while the lead
 is uncertain. A confirmed lead resumes the handover.
@@ -1584,7 +1607,7 @@ uses `lookup_unknown` instead. A dispatched unclear start counts once, is saved 
 unresolved creation, and is not dispatched again until its correlated label
 finds the chat, so a late chat cannot become a second chat. The failed-start
 count is cleared only by successful handover delivery to a working lead or by
-the `start_failed` owner question; creation recovery, parent or newest-lead
+the `start_failed` owner question; creation recovery, parent or unique-lead
 discovery, pre-dispatch classification, the `start_unknown` question and other
 owner questions do not clear it. A chat found as the parent of a new SWE or by a
 previous id does not prove a keeper start. Refusal counts are not reset by another owner question; an
