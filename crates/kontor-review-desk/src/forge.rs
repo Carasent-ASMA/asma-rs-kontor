@@ -703,11 +703,28 @@ pub fn post(
     not_checked: &[String],
     book: &crate::roles::Book,
 ) -> Option<String> {
+    post_with_progress(outcome, head, not_checked, book, None)
+}
+
+/// Only the live attempt can attest that the checker already finished.
+pub(crate) fn post_with_progress(
+    outcome: &Outcome,
+    head: &str,
+    not_checked: &[String],
+    book: &crate::roles::Book,
+    progress: Option<&str>,
+) -> Option<String> {
     let (word, title) = match &outcome.mark {
         Mark::Passed => ("passed", "Passed".to_owned()),
         Mark::ChangesNeeded => ("changes", "Changes needed".to_owned()),
         Mark::NeedsPerson(_) => ("look", PERSON.to_owned()),
-        Mark::NotReviewed(reason) => ("none", format!("Not reviewed ({})", shorten(reason, 200))),
+        Mark::NotReviewed(reason) => (
+            "none",
+            progress.map_or_else(
+                || format!("Not reviewed ({})", shorten(reason, 200)),
+                |summary| shorten(summary, 220),
+            ),
+        ),
     };
     let person = match &outcome.mark {
         Mark::NeedsPerson(reason) => format!("\n**{PERSON}**\n\n{}\n", plain(reason)),

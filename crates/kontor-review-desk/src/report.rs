@@ -6,7 +6,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::roles::{AdvisorRules, Book};
-use crate::room::Risk;
+use crate::room::{ChangedFile, Risk};
 
 /// A problem that the change brings in. [`Finding::blocks`] says whether it
 /// stops the merge.
@@ -142,11 +142,18 @@ impl Report {
     /// The harm decides where an entry belongs, not the list the reviewer put it
     /// in. A suggestion about a leak or lost data is a question, and so is real
     /// harm that the author wrongly calls solved. A question without harm is a
-    /// suggestion.
-    fn sort_by_harm(&mut self, rules: &AdvisorRules) {
+    /// suggestion. A wording suggestion about unsaved work in a guide is
+    /// editorial. Explicit risks, contradicted claims and leaks still escalate.
+    fn sort_by_harm(&mut self, rules: &AdvisorRules, prose: &[ChangedFile]) {
         let (grave, small): (Vec<_>, Vec<_>) = std::mem::take(&mut self.suggestions)
             .into_iter()
-            .partition(|s| s.harm.is_grave() || (s.claimed_solved && s.harm != Harm::None));
+            .partition(|s| {
+                let editorial = s.harm == Harm::Data
+                    && !s.claimed_solved
+                    && !s.text.trim().is_empty()
+                    && prose.iter().any(|file| file.path == s.file);
+                !editorial && (s.harm.is_grave() || (s.claimed_solved && s.harm != Harm::None))
+            });
         let (real, harmless): (Vec<_>, Vec<_>) = std::mem::take(&mut self.questions)
             .into_iter()
             .partition(|q| q.harm != Harm::None);
@@ -210,6 +217,16 @@ impl Report {
         unreadable: &[&str],
         rules: &AdvisorRules,
     ) -> Result<Self, String> {
+        Self::read_in_room(text, asked, unreadable, rules, &[])
+    }
+
+    pub(crate) fn read_in_room(
+        text: &str,
+        asked: Option<usize>,
+        unreadable: &[&str],
+        rules: &AdvisorRules,
+        prose: &[ChangedFile],
+    ) -> Result<Self, String> {
         type Object = serde_json::Map<String, serde_json::Value>;
         // Counted in the text and not among the objects, so a broken report
         // beside a quoted one, or the same list twice, is refused as well.
@@ -243,7 +260,7 @@ impl Report {
         // From the text, because the object above already lost what is given twice.
         let mut report: Self = serde_json::from_str(raw)
             .map_err(|e| format!("the JSON object has the wrong form: {e}"))?;
-        report.sort_by_harm(rules);
+        report.sort_by_harm(rules, prose);
         for question in &report.questions {
             if !rules.knows(&question.ask) {
                 return Err(format!(
