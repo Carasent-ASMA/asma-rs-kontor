@@ -599,7 +599,9 @@ def _check_desk(service: Service, config: Path) -> list[str]:
             capture_output=True, timeout=30, check=False,
             env={"HOME": str(Path.home()), "PATH": os.defpath},
         )
-        report = json.loads(result.stdout)
+        # On rejection the daemon prints the JSON diagnostic, then logs
+        # its process exit on stdout. Keep successful responses strict.
+        report = json.loads(result.stdout.partition(b"\n")[0] if result.returncode else result.stdout)
     except (OSError, ValueError, subprocess.SubprocessError):
         raise ApplyError("Cannot validate the review desk with the installed daemon.") from None
     if isinstance(report, dict) and isinstance(report.get("error"), str):
