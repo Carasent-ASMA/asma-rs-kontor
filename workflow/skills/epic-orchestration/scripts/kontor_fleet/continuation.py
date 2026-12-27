@@ -385,14 +385,19 @@ async function openCodeSession(sid,cwd) {
       session.parentID!=null || session.fork || session.revert) throw Error();
   return session;
 }
+function openCodeCursor(cursor) {
+  return cursor!==null && typeof cursor==="object" && !Array.isArray(cursor) &&
+    Object.hasOwn(cursor,"previous") && Object.hasOwn(cursor,"next");
+}
 async function openCodeEdge(sid,cursor) {
   // Some versions return cursors even for the first and last page.
-  // Require an empty terminal page before treating one as a boundary.
-  if (cursor==null) return true;
+  // Require an exact cursor and an empty terminal page before treating it as a boundary.
+  if (cursor===null) return true;
   if (typeof cursor!=="string" || !cursor.trim()) return false;
   const edge=await openCodeRead("GET","/api/session/"+sid+"/message?cursor="+encodeURIComponent(cursor));
   return Array.isArray(edge?.data) && !edge.data.length &&
-    edge.cursor?.previous===null && edge.cursor.next===null;
+    openCodeCursor(edge.cursor) &&
+    edge.cursor.previous===null && edge.cursor.next===null;
 }
 export async function readProviderTurn({provider, sid, cwd, model, effort, blocks, running=false}) {
   const {createHash} = await import("node:crypto");
@@ -436,8 +441,8 @@ export async function readProviderTurn({provider, sid, cwd, model, effort, block
       const check = async () => requireMatch(matches((await openCodeSession(sid,cwd)).model));
       await check();
       const page = await openCodeRead("GET", "/api/session/"+sid+"/message?limit=16&order=asc");
-      requireMatch(Array.isArray(page?.data) && page.cursor && typeof page.cursor==="object" &&
-        !Array.isArray(page.cursor) && await openCodeEdge(sid,page.cursor.previous));
+      requireMatch(Array.isArray(page?.data) && openCodeCursor(page.cursor) &&
+        await openCodeEdge(sid,page.cursor.previous));
       const rows = page.data;
       let i=0;
       while (["agent-switched","model-switched"].includes(rows[i]?.type)) {
