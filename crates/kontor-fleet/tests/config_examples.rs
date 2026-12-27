@@ -81,6 +81,31 @@ fn is_safe_relative_path(path: &str) -> bool {
             .any(|component| matches!(component, std::path::Component::ParentDir))
 }
 
+fn validate_cli_env_file(path: &str) -> Result<(), &'static str> {
+    if path.is_empty() {
+        return Err("must not be empty");
+    }
+    if path.chars().any(char::is_control) {
+        return Err("must not contain control characters");
+    }
+    if path.starts_with('/') {
+        return Err("must be relative, not absolute");
+    }
+    if path.contains('\\') {
+        return Err("must not contain a backslash");
+    }
+    if path.split('/').any(|part| matches!(part, "" | "." | "..")) {
+        return Err("must contain only normal path components");
+    }
+    if !Path::new(path)
+        .components()
+        .all(|component| matches!(component, std::path::Component::Normal(_)))
+    {
+        return Err("must contain only normal path components");
+    }
+    Ok(())
+}
+
 fn resource_roots<'a>(project: &'a Value, path: &str) -> &'a Mapping {
     required_map(project, "resource_roots", path)
 }
@@ -450,6 +475,15 @@ fn validate_project(value: &Value, path: &str) -> Mapping {
         )
         .is_empty()
     );
+    if let Some(cli) = value.get("cli").and_then(Value::as_mapping)
+        && let Some(env_file) = cli.get("env_file")
+    {
+        let env_file = env_file
+            .as_str()
+            .unwrap_or_else(|| panic!("{path}.cli.env_file must be a relative path string"));
+        validate_cli_env_file(env_file)
+            .unwrap_or_else(|reason| panic!("{path}.cli.env_file {reason}"));
+    }
 
     for key in ["role", "policy"] {
         assert!(
@@ -582,6 +616,38 @@ fn the_neutral_orchestration_matches_the_project_schema() {
 }
 
 #[test]
+fn examples_accept_a_safe_cli_env_file_and_refuse_bad_paths() {
+    let mut document = read("config/examples/orchestration/orchestration.yml");
+    let cli = document["project"]["cli"]
+        .as_mapping_mut()
+        .expect("project.cli is a mapping");
+    cli.insert(
+        Value::String("env_file".to_owned()),
+        Value::String("tools/cli/.env".to_owned()),
+    );
+    validate_project(&document["project"], "project");
+
+    for accepted in ["tools/cli/.env", "a", "tools/a-b_c.env"] {
+        assert!(validate_cli_env_file(accepted).is_ok(), "{accepted:?}");
+    }
+    for refused in [
+        "",
+        "/etc/login.env",
+        "../login.env",
+        "tools/../login.env",
+        "tools/./login.env",
+        "tools\\login.env",
+        "tools/\tlogin.env",
+        "tools//login.env",
+        "tools/login.env/",
+        ".",
+        "..",
+    ] {
+        assert!(validate_cli_env_file(refused).is_err(), "{refused:?}");
+    }
+}
+
+#[test]
 fn publication_is_an_optional_explicit_project_policy_in_the_same_schema() {
     use kontor_core::id::{ExternalName, ProjectId};
     use kontor_core::publication::PublicationPolicy;
@@ -590,8 +656,66 @@ fn publication_is_an_optional_explicit_project_policy_in_the_same_schema() {
     let schema = read("config/examples/orchestration/orchestration.schema.yml");
     assert_eq!(
         schema_keys(&schema["project"]["optional"], "project.optional"),
-        ["project_id", "publication", "consultation_layout"]
+        [
+            "project_id",
+            "publication",
+            "consultation_layout",
+            "repository_catalog",
+            "commit_message",
+            "repository_scopes",
+            "workspaces",
+            "work_prompt",
+        ]
     );
+    assert_eq!(
+        schema_keys(
+            &schema["project"]["nested"]["commit_message"]["optional"],
+            "project.nested.commit_message.optional"
+        ),
+        ["service", "prompt_file", "user_env", "token_env"]
+    );
+    assert_eq!(
+        schema_keys(
+            &schema["project"]["nested"]["work_prompt"]["optional"],
+            "project.nested.work_prompt.optional"
+        ),
+        [
+            "service",
+            "prompt_file",
+            "user_env",
+            "token_env",
+            "field",
+            "field_title",
+            "design_note",
+            "leave_out",
+        ]
+    );
+    let work_prompt_rule = string(
+        &schema["project"]["nested"]["work_prompt"]["rule"],
+        "project.nested.work_prompt.rule",
+    );
+    assert!(work_prompt_rule.contains("project.commit_message"));
+    assert!(work_prompt_rule.contains("Start text"));
+    assert!(work_prompt_rule.contains("design_note"));
+    assert!(work_prompt_rule.contains("leave_out"));
+    assert!(work_prompt_rule.contains("--force"));
+    assert!(work_prompt_rule.contains("redirects"));
+    assert!(work_prompt_rule.contains("project.work_prompt.service is not configured"));
+    assert!(work_prompt_rule.contains("project.work_prompt.token_env is not configured"));
+    assert!(work_prompt_rule.contains("project.work_prompt.field is not configured"));
+    assert!(work_prompt_rule.contains("marker the command recognises"));
+    assert!(work_prompt_rule.contains("user names and e-mail addresses stay readable"));
+    let commit_message_rule = string(
+        &schema["project"]["nested"]["commit_message"]["rule"],
+        "project.nested.commit_message.rule",
+    );
+    assert!(commit_message_rule.contains("127.0.0.1"));
+    assert!(commit_message_rule.contains("prompt_file"));
+    assert!(commit_message_rule.contains("user_env"));
+    assert!(commit_message_rule.contains("token_env"));
+    assert!(commit_message_rule.contains("project.commit_message.token_env is not configured"));
+    assert!(!commit_message_rule.contains("ASMA_AI_API_TOKEN"));
+    assert!(commit_message_rule.contains("redirects"));
     assert_eq!(
         schema_keys(
             &schema["publication_contract"]["required"],
@@ -646,6 +770,49 @@ fn the_schema_file_and_both_examples_agree() {
     let project_schema = &schema["project"];
     let required_keys = schema_keys(&project_schema["required"], "project.required");
     assert_eq!(
+        schema_keys(
+            &project_schema["nested"]["cli"]["optional"],
+            "project.nested.cli.optional"
+        ),
+        ["operations", "alias", "env_file"]
+    );
+    let cli_rule = string(
+        &project_schema["nested"]["cli"]["rule"],
+        "project.nested.cli.rule",
+    );
+    assert!(cli_rule.contains("env_file"));
+    assert!(cli_rule.contains("1 MiB"));
+    assert!(cli_rule.contains("repository_catalog"));
+    assert!(cli_rule.contains("existing process variables always win"));
+    assert!(cli_rule.contains("^[a-z][a-z0-9-]{0,31}$"));
+    assert!(cli_rule.contains("git-checkout"));
+    assert!(cli_rule.contains("git-branch"));
+    assert!(cli_rule.contains("worktree"));
+    assert!(cli_rule.contains("git-commit"));
+    assert!(cli_rule.contains("git-merge-pr"));
+    assert!(cli_rule.contains("jira-search"));
+    assert!(cli_rule.contains("jira-transition"));
+    assert!(cli_rule.contains("acp"));
+    assert!(cli_rule.contains("jira-create"));
+    assert!(cli_rule.contains("jira-describe"));
+    assert!(cli_rule.contains("jira-assign"));
+    assert!(cli_rule.contains("plan"));
+    assert!(cli_rule.contains("kontor plan"));
+    assert!(cli_rule.contains("sync"));
+    assert!(cli_rule.contains("git init"));
+    assert!(cli_rule.contains("git pull"));
+    assert!(cli_rule.contains("prune-branches"));
+    assert!(cli_rule.contains("verify-pointer"));
+    assert!(cli_rule.contains("git sync-check"));
+    assert!(cli_rule.contains("one setting"));
+    assert!(cli_rule.contains("workspace"));
+    assert!(cli_rule.contains("prompt"));
+    assert!(cli_rule.contains("confluence"));
+    assert!(cli_rule.contains("kontor"));
+    assert!(cli_rule.contains("interactive shells"));
+    assert!(cli_rule.contains("older daemon ignores"));
+    assert!(cli_rule.contains("older kontor has no shell-init"));
+    assert_eq!(
         required_keys,
         [
             "key",
@@ -687,6 +854,8 @@ fn the_schema_file_and_both_examples_agree() {
             "project.supervision",
             "project.tracker.spec",
             "project.pr_desk.settings",
+            "project.commit_message.prompt_file",
+            "project.work_prompt.prompt_file",
         ]
     );
     assert_eq!(
@@ -696,6 +865,18 @@ fn the_schema_file_and_both_examples_agree() {
             "project.gap_ledger",
             "project.glossary",
             "project.decision_authorities.decision_records_root",
+        ]
+    );
+    assert_eq!(
+        schema_keys(
+            &paths["workspace_root_relative_paths"]["keys"],
+            "workspace-root paths"
+        ),
+        [
+            "project.repository_catalog",
+            "project.repository_scopes",
+            "project.workspaces",
+            "project.cli.env_file"
         ]
     );
     assert_eq!(
@@ -830,11 +1011,14 @@ fn every_folder_reference_resolves_inside_the_example() {
         "orchestration/tpm-supervision.yml",
         "orchestration/pr-desk.yml",
         "orchestration/pr-desk-fleet.yml",
+        "orchestration/review-desk.yml",
+        "orchestration/pr-keeper.yml",
         "orchestration/fix-consent.yml",
         "orchestration/merge-permissions.yml",
         "orchestration/tooling.yml",
         "paseo-supervision.yml",
         "packs/team.yml",
+        "packs/advisors.yml",
         "tracker/jira.yml",
         "tracker/ticket-fields.yml",
         "tracker/external-workflow.yml",
@@ -1198,13 +1382,16 @@ fn the_neutral_fleet_example_is_schema_2_and_names_no_real_account() {
     }
 
     let parsed = read("config/examples/orchestration/fleet.yml");
-    let allowed = [
-        "claude-primary",
-        "claude-secondary",
-        "codex-primary",
-        "cursor",
-        "opencode",
-    ];
+    let allowed = ["opencode-deepseek", "opencode-meta"];
+    assert_eq!(map(&parsed["models"], "models").len(), 2);
+    assert_eq!(map(&parsed["domains"], "domains").len(), 2);
+    for (key, id) in [
+        ("deepseek-flash", "deepseek/deepseek-flash"),
+        ("muse-ember", "meta/muse-ember-1.1"),
+    ] {
+        assert_eq!(parsed["models"][key]["id"].as_str(), Some(id));
+        assert_eq!(parsed["models"][key]["calibrated"].as_bool(), Some(false));
+    }
     let domains = map(required(&parsed, "domains", "fleet"), "fleet.domains");
     for (name, domain) in domains {
         let name = name.as_str().expect("a domain name");
@@ -1402,6 +1589,7 @@ fn the_remaining_neutral_files_are_well_formed_yaml() {
         "config/examples/quota-signals.yml",
         "config/examples/tracker/jira.yml",
         "config/examples/packs/team.yml",
+        "config/examples/packs/advisors.yml",
         "config/examples/packs/profiles.yml",
         "config/examples/packs/operational-domain.yml",
         "config/examples/packs/committee-presets.yml",
@@ -1816,8 +2004,8 @@ fn route_snapshot(
 
 #[test]
 fn the_same_fleet_resolves_under_two_different_hosts() {
-    let fleet = read("config/examples/orchestration/fleet.yml");
-    let first = read("config/examples/host.example.yml");
+    let fleet = read("tests/fixtures/config/fleet-multi-provider.yml");
+    let first = read("tests/fixtures/config/host-multi-provider.yml");
     let second = read("tests/fixtures/config/host-alternate.yml");
 
     let first_route = resolve_on_host(&fleet, &first, "claude", "opus-example", "xhigh");
@@ -1864,8 +2052,8 @@ fn the_same_fleet_resolves_under_two_different_hosts() {
     // PIN-001: the snapshot is bound to the placement. A later host edit
     // changes the new placement's host-route hash, never the frozen canonical
     // fields or the old snapshot.
-    let fleet_text = text("config/examples/orchestration/fleet.yml");
-    let first_text = text("config/examples/host.example.yml");
+    let fleet_text = text("tests/fixtures/config/fleet-multi-provider.yml");
+    let first_text = text("tests/fixtures/config/host-multi-provider.yml");
     let frozen = route_snapshot(
         &first_route,
         &fleet_text,
@@ -1898,7 +2086,7 @@ fn the_same_fleet_resolves_under_two_different_hosts() {
 }
 
 const PROJECT: &str = "config/examples/orchestration/orchestration.yml";
-const QUALIFICATIONS: &str = "config/examples/orchestration/route-qualifications.yml";
+const QUALIFICATIONS: &str = "tests/fixtures/config/route-qualifications-multi-provider.yml";
 
 fn project() -> Value {
     read(PROJECT)["project"].clone()
@@ -1910,11 +2098,11 @@ const VERIFY_BINDING: &str = "team/01936f5a-0000-7000-8000-000000000001/verify";
 
 #[test]
 fn the_same_fleet_resolves_through_a_different_provider_route() {
-    let fleet = read("config/examples/orchestration/fleet.yml");
+    let fleet = read("tests/fixtures/config/fleet-multi-provider.yml");
     let qualifications = qualifications();
     let opencode_route = resolve_binding(
         &fleet,
-        &read("config/examples/host.example.yml"),
+        &read("tests/fixtures/config/host-multi-provider.yml"),
         &qualifications,
         &project(),
         OPEN_BINDING,
@@ -1952,7 +2140,7 @@ fn the_same_fleet_resolves_through_a_different_provider_route() {
 
 #[test]
 fn an_unqualified_cross_provider_route_is_refused() {
-    let fleet = read("config/examples/orchestration/fleet.yml");
+    let fleet = read("tests/fixtures/config/fleet-multi-provider.yml");
     let qualifications = qualifications();
     let mut host = read("tests/fixtures/config/host-cross-provider.yml");
     host["provider_accounts"]["opencode"]
@@ -1988,7 +2176,7 @@ fn an_unqualified_cross_provider_route_is_refused() {
 
 #[test]
 fn qualification_activation_and_records_are_hash_bound() {
-    let fleet = read("config/examples/orchestration/fleet.yml");
+    let fleet = read("tests/fixtures/config/fleet-multi-provider.yml");
     let cross = read("tests/fixtures/config/host-cross-provider.yml");
 
     let base = qualifications();
@@ -2071,7 +2259,7 @@ fn qualification_activation_and_records_are_hash_bound() {
 
 #[test]
 fn qualification_binds_canonical_identity_and_route_model_id() {
-    let fleet = read("config/examples/orchestration/fleet.yml");
+    let fleet = read("tests/fixtures/config/fleet-multi-provider.yml");
     let qualifications = qualifications();
     let cross = read("tests/fixtures/config/host-cross-provider.yml");
     assert!(
@@ -2126,7 +2314,7 @@ fn qualification_binds_canonical_identity_and_route_model_id() {
 
 #[test]
 fn a_route_that_does_not_serve_the_model_is_refused() {
-    let fleet = read("config/examples/orchestration/fleet.yml");
+    let fleet = read("tests/fixtures/config/fleet-multi-provider.yml");
     let qualifications = qualifications();
     let mut host = read("tests/fixtures/config/host-cross-provider.yml");
     let mut serves = Mapping::new();
@@ -2144,9 +2332,9 @@ fn a_route_that_does_not_serve_the_model_is_refused() {
 
 #[test]
 fn a_same_provider_remap_without_qualification_is_refused() {
-    let fleet = read("config/examples/orchestration/fleet.yml");
+    let fleet = read("tests/fixtures/config/fleet-multi-provider.yml");
     let qualifications = qualifications();
-    let mut host = read("config/examples/host.example.yml");
+    let mut host = read("tests/fixtures/config/host-multi-provider.yml");
     host["provider_accounts"]["opencode"]["serves"]["open-example"] =
         Value::String("unproven-route-model".to_owned());
     assert_eq!(
@@ -2158,7 +2346,7 @@ fn a_same_provider_remap_without_qualification_is_refused() {
 
 #[test]
 fn an_incompatible_route_falls_through_the_configured_chain() {
-    let fleet = read("config/examples/orchestration/fleet.yml");
+    let fleet = read("tests/fixtures/config/fleet-multi-provider.yml");
     let qualifications = qualifications();
     let cross = read("tests/fixtures/config/host-cross-provider.yml");
 
@@ -2183,7 +2371,7 @@ fn an_incompatible_route_falls_through_the_configured_chain() {
     // silently take the fallback.
     let direct = resolve_binding(
         &fleet,
-        &read("config/examples/host.example.yml"),
+        &read("tests/fixtures/config/host-multi-provider.yml"),
         &qualifications,
         &project(),
         FALLBACK_BINDING,
@@ -2197,7 +2385,7 @@ fn an_incompatible_route_falls_through_the_configured_chain() {
 
 #[test]
 fn a_chain_with_no_compatible_route_is_refused_without_substitution() {
-    let fleet = read("config/examples/orchestration/fleet.yml");
+    let fleet = read("tests/fixtures/config/fleet-multi-provider.yml");
     let qualifications = qualifications();
     let mut host = read("tests/fixtures/config/host-cross-provider.yml");
     host["routes"]["codex"] = Value::Sequence(vec![]);
@@ -2226,7 +2414,7 @@ fn independent_vendor(
 
 #[test]
 fn vendor_independence_skips_the_partners_vendor_on_a_cross_provider_route() {
-    let mut fleet = read("config/examples/orchestration/fleet.yml");
+    let mut fleet = read("tests/fixtures/config/fleet-multi-provider.yml");
     let qualifications = qualifications();
     let cross = read("tests/fixtures/config/host-cross-provider.yml");
 
@@ -2262,9 +2450,9 @@ fn vendor_independence_skips_the_partners_vendor_on_a_cross_provider_route() {
 
 #[test]
 fn vendor_independence_falls_through_the_chain_without_relaxing_the_vendor() {
-    let fleet = read("config/examples/orchestration/fleet.yml");
+    let fleet = read("tests/fixtures/config/fleet-multi-provider.yml");
     let qualifications = qualifications();
-    let mut host = read("config/examples/host.example.yml");
+    let mut host = read("tests/fixtures/config/host-multi-provider.yml");
     host["routes"]["claude"] = Value::Sequence(vec![]);
 
     let implement = resolve_binding(
@@ -2295,7 +2483,7 @@ fn vendor_independence_falls_through_the_chain_without_relaxing_the_vendor() {
 
 #[test]
 fn vendor_independence_is_refused_when_no_route_remains() {
-    let mut fleet = read("config/examples/orchestration/fleet.yml");
+    let mut fleet = read("tests/fixtures/config/fleet-multi-provider.yml");
     let qualifications = qualifications();
     let mut host = read("tests/fixtures/config/host-cross-provider.yml");
     for domain in ["claude", "codex", "cursor"] {
@@ -2336,6 +2524,7 @@ fn the_project_runtime_matrix_allows_every_host_route() {
     let pairs = runtime_pairs(project);
     for relative in [
         "config/examples/host.example.yml",
+        "tests/fixtures/config/host-multi-provider.yml",
         "tests/fixtures/config/host-alternate.yml",
         "tests/fixtures/config/host-cross-provider.yml",
     ] {
@@ -2361,9 +2550,9 @@ fn the_project_runtime_matrix_allows_every_host_route() {
 
 #[test]
 fn placement_refuses_a_route_outside_the_project_matrix() {
-    let fleet = read("config/examples/orchestration/fleet.yml");
+    let fleet = read("tests/fixtures/config/fleet-multi-provider.yml");
     let qualifications = qualifications();
-    let mut host = read("config/examples/host.example.yml");
+    let mut host = read("tests/fixtures/config/host-multi-provider.yml");
     host["provider_accounts"]["opencode"]["harness"] = Value::String("unlisted-harness".to_owned());
     assert_eq!(
         resolve_binding(&fleet, &host, &qualifications, &project(), OPEN_BINDING),
@@ -2651,6 +2840,28 @@ fn path_classes_are_distinct() {
             .expect("worktree layout")
             .contains("<key-slug>"),
         "worktree_layout is a convention, not a resolved path"
+    );
+    assert_eq!(
+        project["repository_catalog"].as_str(),
+        Some("modules.yml"),
+        "the repository catalog is workspace-root-relative"
+    );
+    assert!(
+        !root
+            .join(project["repository_catalog"].as_str().unwrap())
+            .exists(),
+        "repository_catalog is not captured inside the config folder"
+    );
+    assert_eq!(
+        project["repository_scopes"].as_str(),
+        Some(".kontor/scopes.json"),
+        "the repository scopes file is workspace-root-relative"
+    );
+    assert!(
+        !root
+            .join(project["repository_scopes"].as_str().unwrap())
+            .exists(),
+        "repository_scopes is not captured inside the config folder"
     );
 
     // Host paths are absolute and validated as host state, not as config refs.

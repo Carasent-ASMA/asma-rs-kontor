@@ -23,8 +23,9 @@ _INPUTS = {
     "teams/core-team.yml": "--core-team",
 }
 _DOMAIN = "packs/operational-domain.yml"
+ENTRY_SOURCE = "orchestration/orchestration.yml"
 _SOURCES = {
-    *_INPUTS, "orchestration/orchestration.yml", _DOMAIN,
+    *_INPUTS, ENTRY_SOURCE, _DOMAIN,
     "packs/committee-presets.yml", "packs/profiles.yml", "packs/team.yml",
 }
 _HASHES = ("policy_hash", "source_bundle_hash", "core_team_revision_hash")
@@ -180,26 +181,57 @@ class _Target:
                  "active or unknown runtime bindings")
 
 
+def _source_path(name: str) -> str:
+    """The selected-folder path of one bundle source key."""
+    return f"orchestration/{name}" if name in _INPUTS else name
+
+
 def _check_sources(manifest: Document, files: dict[str, bytes],
-                   *, include_fleet: bool) -> None:
+                   *, include_fleet: bool,
+                   approved_orchestration: str | None = None) -> None:
     """Pin local inputs and leave the derived review hash to Kontor."""
     sources = _object(manifest["sources"])
-    _require(all(_digest(data) == sources[name]
-                 for name, data in files.items()
-                 if include_fleet or name != "fleet.yml"),
-             "fleet inputs differ from realm projection")
+    for name, data in sorted(files.items()):
+        if not include_fleet and name == "fleet.yml":
+            continue
+        if (name in ("orchestration.yml", ENTRY_SOURCE)
+                and approved_orchestration is not None
+                and _digest(data) == approved_orchestration):
+            continue
+        _require(_digest(data) == sources.get(name),
+                 f"fleet inputs differ from realm projection: {_source_path(name)}")
+
+
+def _manifest_file(manifest: Document, key: str) -> str:
+    """Name the authored file behind one manifest field."""
+    if key in ("core_team_revision_hash", "role_catalog"):
+        return _source_path("teams/core-team.yml")
+    if key == "operational_domain":
+        pin = manifest.get("operational_domain")
+        if isinstance(pin, dict) and isinstance(pin.get("source"), str):
+            return cast(str, pin["source"])
+        return _DOMAIN
+    if key == "qualification":
+        return "orchestration/route-qualifications.yml"
+    if key == "policy_schema_version":
+        return _source_path("fleet.yml")
+    return _source_path("orchestration.yml")
 
 
 def _preview(target: _Target, old: Document, files: dict[str, bytes],
              inputs: list[str]) -> tuple[Document, str]:
-    """Only fleet.yml and its derived review commitment may differ."""
+    """Only the allowed sources and their derived hashes may differ."""
     response = target.call("fleet-bundle-preview", *inputs)
     new = _manifest(response.get("manifest"))
     _check_sources(new, files, include_fleet=True)
     changing = {"sources", "policy_hash", "source_bundle_hash"}
-    _require(all(new.get(k) == old.get(k)
-                 for k in (old.keys() | new.keys()) - changing),
-             "fleet preview changes roster or realm policy")
+    moved = sorted(k for k in (old.keys() | new.keys()) - changing
+                   if old.get(k) != new.get(k))
+    if moved:
+        names = sorted({_manifest_file(new, key) for key in moved}
+                       | {_manifest_file(old, key) for key in moved})
+        raise _Hold("fleet preview changes roster or realm policy: "
+                    + ", ".join(names))
     intent = {
         "schema_version": 1,
         "operation": "fleet_bundle_preview",
@@ -313,6 +345,7 @@ def replicate(
     realm_id: str,
     expected_policy_hash: str,
     *,
+    approved_orchestration_hash: str | None = None,
     authorized: bool = False,
     kontor: Path,
     receipt_dir: Path,
@@ -320,8 +353,10 @@ def replicate(
 ) -> Document:
     """Adopt one approved fleet with explicit, separate replica authority.
 
-    Return activated, unchanged or held. Retry a hold through this same entry
-    point so a lost reply is reconciled from the active bundle before writes.
+    Only a caller that names the exact approved orchestration hash may change
+    orchestration/orchestration.yml. Return activated, unchanged or held. Retry
+    a hold through this same entry point so a lost reply is reconciled from the
+    active bundle before writes.
     """
     try:
         _require(authorized is True, "replica update requires opt-in")
@@ -333,10 +368,18 @@ def replicate(
         files = _sources(root)
         _require(_digest(files["fleet.yml"]) == _hash(expected_policy_hash),
                  "approved fleet hash mismatch")
+        approved = None
+        if approved_orchestration_hash is not None:
+            approved = _hash(approved_orchestration_hash)
+            _require(_digest(files[ENTRY_SOURCE]) == approved,
+                     "approved orchestration hash mismatch")
         activation, old = target.current()
-        _check_sources(old, files, include_fleet=False)
+        _check_sources(old, files, include_fleet=False,
+                       approved_orchestration=approved)
         update = _Update(target, root, files, activation, old, receipt_dir)
-        if old["policy_hash"] == expected_policy_hash:
+        entry = _digest(files[ENTRY_SOURCE])
+        if (old["policy_hash"] == expected_policy_hash
+                and old["sources"].get(ENTRY_SOURCE) == entry):
             _require(_sources(root) == files, "fleet inputs changed")
             return {"status": "unchanged",
                     "source_bundle_hash": old["source_bundle_hash"],

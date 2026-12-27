@@ -1,7 +1,7 @@
 import { useEffect, useRef, type ReactNode, type Ref } from "react";
 import { AccessibilityInfo, BackHandler, findNodeHandle, Platform, Pressable, Text, View } from "react-native";
 import { ScrollView } from "@getpaseo/plugin/client/react-native";
-import { Action, type Colors } from "./page-controls";
+import { Action, CONTROL_HEIGHT, type Colors } from "./page-controls";
 
 /** Restore keyboard focus on web and screen-reader focus on native without opening the keyboard. */
 export function focusControl(target: View | null): void {
@@ -65,7 +65,7 @@ export function MobileFiltersTrigger({ colors, count, onPress, ref }: {
   return <Pressable ref={ref} testID="sessions-mobile-filters-trigger" accessibilityRole="button"
     accessibilityLabel={count ? `Filters and view, ${count} active filters or view choices` : "Filters and view"}
     accessibilityHint="Opens the full filter page. Choices apply immediately."
-    onPress={onPress} style={{ minHeight: 44, minWidth: 44, paddingHorizontal: 12, borderRadius: 7, borderWidth: 1, borderColor: colors.accent, backgroundColor: colors.surface2, justifyContent: "center" }}>
+    onPress={onPress} style={{ minHeight: CONTROL_HEIGHT, minWidth: CONTROL_HEIGHT, paddingHorizontal: 12, borderRadius: 7, borderWidth: 1, borderColor: colors.accent, backgroundColor: colors.surface2, justifyContent: "center" }}>
     <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>Filters{count ? ` · ${count}` : ""}</Text>
   </Pressable>;
 }

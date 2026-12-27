@@ -1,10 +1,12 @@
-//! The read-only Jira seam for observational catalog collection.
+//! The direct read-only Jira seam for observational catalog collection and the
+//! human CLI commands.
 //!
 //! This is deliberately **not** [`crate::JiraConnector`]. The governed
 //! connector is project-keyed, privately constructed, and its authenticated
 //! operation can transition, assign and edit. The catalog needs the opposite
-//! shape: one explicitly configured scope, GET requests only, and an interface
-//! that cannot carry a mutation even by mistake.
+//! shape: one explicitly configured scope and GET requests, plus the one CLI
+//! workflow transition in [`JiraReadOnly::apply_transition`], which is sent
+//! once with no retry and never reads the response body.
 //!
 //! What is shared with the governed path is the part that should never diverge:
 //! [`crate::credentials::JiraCredentialScope`] addresses the keychain entry,
@@ -28,11 +30,11 @@ use std::time::Duration;
 use futures::StreamExt;
 use kontor_accounts::{KeychainBackend, SystemKeychain};
 use kontor_core::id::RealmId;
-use reqwest::header::{ACCEPT, RETRY_AFTER};
+use reqwest::header::{ACCEPT, CONTENT_TYPE, RETRY_AFTER};
 use reqwest::{Client, Method, StatusCode, Url};
 use secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use url::form_urlencoded;
 
 use crate::credentials::{JiraCredentialScope, parse_credentials, validate_alias};
@@ -275,26 +277,59 @@ pub struct JiraReadError {
     pub backoff_until: Option<String>,
     /// The counters observed before the error.
     pub stats: Box<JiraReadStats>,
-    detail: &'static str,
+    detail: std::borrow::Cow<'static, str>,
+    server_reason: Option<String>,
+    missing_issue_key: bool,
 }
 
 impl JiraReadError {
-    fn new(failure: JiraReadFailure, stats: JiraReadStats, detail: &'static str) -> Self {
+    pub(crate) fn new(
+        failure: JiraReadFailure,
+        stats: JiraReadStats,
+        detail: impl Into<std::borrow::Cow<'static, str>>,
+    ) -> Self {
         Self {
             failure,
             status: stats.last_status,
             retry_after_seconds: stats.retry_after_seconds,
             backoff_until: stats.backoff_until.clone(),
             stats: Box::new(stats),
-            detail,
+            detail: detail.into(),
+            server_reason: None,
+            missing_issue_key: false,
         }
     }
 
-    fn with_status(
+    pub(crate) fn with_server_reason(mut self, reason: String) -> Self {
+        self.server_reason = Some(reason);
+        self
+    }
+
+    fn with_missing_issue_key(mut self) -> Self {
+        self.missing_issue_key = true;
+        self
+    }
+
+    /// Whether Jira accepted the create request with valid JSON but omitted a
+    /// usable issue key.
+    #[must_use]
+    pub fn missing_issue_key(&self) -> bool {
+        self.missing_issue_key
+    }
+
+    /// Jira's bounded reason extracted from a write refusal body, when the
+    /// answer had the `errorMessages`/`errors` shape. The caller still applies
+    /// terminal sanitizing and credential redaction before printing it.
+    #[must_use]
+    pub fn server_reason(&self) -> Option<&str> {
+        self.server_reason.as_deref()
+    }
+
+    pub(crate) fn with_status(
         failure: JiraReadFailure,
         status: u16,
         stats: JiraReadStats,
-        detail: &'static str,
+        detail: impl Into<std::borrow::Cow<'static, str>>,
     ) -> Self {
         let mut stats = stats;
         stats.last_status = Some(status);
@@ -303,8 +338,8 @@ impl JiraReadError {
 
     /// A structural explanation. It is safe for a diagnostic.
     #[must_use]
-    pub const fn detail(&self) -> &'static str {
-        self.detail
+    pub fn detail(&self) -> &str {
+        &self.detail
     }
 
     /// Whether this failure leaves prior observations uncertain but not gone.
@@ -403,17 +438,25 @@ pub struct JiraPreflight {
     pub stats: JiraReadStats,
 }
 
-/// The read-only Jira client.
+enum CredentialSource {
+    Keychain {
+        alias: String,
+        scope: JiraCredentialScope,
+        keychain: Arc<dyn KeychainBackend>,
+    },
+    Direct(crate::credentials::JiraCredentials),
+}
+
+/// The direct Jira client for human CLI commands.
 ///
-/// It has no method that can issue a Jira write. The credential is resolved for
-/// each request and never retained in a public field or a `Debug` rendering.
+/// Reads retry within the configured bound; writes are sent at most once and
+/// never retried. The credential is resolved for each request and never
+/// retained in a public field or a `Debug` rendering.
 pub struct JiraReadOnly {
     endpoint: Url,
     project_key: String,
     scope_jql: String,
-    credential_alias: String,
-    credential_scope: JiraCredentialScope,
-    keychain: Arc<dyn KeychainBackend>,
+    source: CredentialSource,
     client: Client,
     limits: JiraReadLimits,
     retry: JiraRetryPolicy,
@@ -469,7 +512,62 @@ impl JiraReadOnly {
                 "the credential alias is empty, oversized or unsupported",
             )
         })?;
-        let project_key = config.project_key.trim().to_owned();
+        Self::compose(
+            config.endpoint,
+            config.project_key,
+            config.scope_jql,
+            CredentialSource::Keychain {
+                alias: config.credential_alias,
+                scope: credential_scope,
+                keychain,
+            },
+            config.limits,
+            config.retry,
+        )
+    }
+
+    /// Compose a read-only client with a directly supplied e-mail and API token,
+    /// for a person at a shell who has no Kontor realm keychain entry.
+    ///
+    /// # Errors
+    /// A refused configuration or an empty, oversized or control-character
+    /// credential.
+    pub fn with_credentials(
+        endpoint: impl Into<String>,
+        project_key: impl Into<String>,
+        scope_jql: impl Into<String>,
+        email: impl Into<String>,
+        api_token: impl Into<String>,
+        limits: JiraReadLimits,
+        retry: JiraRetryPolicy,
+    ) -> Result<Self, JiraReadError> {
+        let credentials = crate::credentials::direct_credentials(email.into(), api_token.into())
+            .map_err(|_| {
+                JiraReadError::new(
+                    JiraReadFailure::Credential,
+                    JiraReadStats::default(),
+                    "the supplied credential is not supported",
+                )
+            })?;
+        Self::compose(
+            endpoint.into(),
+            project_key.into(),
+            scope_jql.into(),
+            CredentialSource::Direct(credentials),
+            limits,
+            retry,
+        )
+    }
+
+    fn compose(
+        endpoint: String,
+        project_key: String,
+        scope_jql: String,
+        source: CredentialSource,
+        limits: JiraReadLimits,
+        retry: JiraRetryPolicy,
+    ) -> Result<Self, JiraReadError> {
+        let project_key = project_key.trim().to_owned();
         if project_key.is_empty()
             || project_key.len() > MAX_PROJECT_KEY
             || !project_key.bytes().enumerate().all(|(index, byte)| {
@@ -486,7 +584,7 @@ impl JiraReadOnly {
                 "the project key is not an uppercase Jira project key",
             ));
         }
-        let scope_jql = config.scope_jql.trim().to_owned();
+        let scope_jql = scope_jql.trim().to_owned();
         if scope_jql.is_empty()
             || scope_jql.chars().count() > MAX_SCOPE_JQL
             || scope_jql.chars().any(char::is_control)
@@ -497,9 +595,9 @@ impl JiraReadOnly {
                 "the scope JQL is empty, oversized or contains a control character",
             ));
         }
-        let limits = validated_limits(config.limits)?;
-        let retry = validated_retry(config.retry)?;
-        let endpoint = validated_endpoint(&config.endpoint)?;
+        let limits = validated_limits(limits)?;
+        let retry = validated_retry(retry)?;
+        let endpoint = validated_endpoint(&endpoint)?;
         let client = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(limits.connect_timeout)
@@ -516,9 +614,7 @@ impl JiraReadOnly {
             endpoint,
             project_key,
             scope_jql,
-            credential_alias: config.credential_alias,
-            credential_scope,
-            keychain,
+            source,
             client,
             limits,
             retry,
@@ -546,7 +642,10 @@ impl JiraReadOnly {
     /// The credential alias, never the secret.
     #[must_use]
     pub fn credential_reference(&self) -> &str {
-        &self.credential_alias
+        match &self.source {
+            CredentialSource::Keychain { alias, .. } => alias,
+            CredentialSource::Direct(_) => "",
+        }
     }
 
     /// Prove the keychain entry resolves and Jira accepts an authenticated
@@ -564,16 +663,7 @@ impl JiraReadOnly {
     /// # Errors
     /// Any request refusal, a repeated page token, or a page/issue bound.
     pub async fn search_all(&self, jql: &str) -> Result<JiraSearch, JiraReadError> {
-        if jql.trim().is_empty()
-            || jql.chars().count() > MAX_SCOPE_JQL
-            || jql.chars().any(char::is_control)
-        {
-            return Err(JiraReadError::new(
-                JiraReadFailure::Configuration,
-                JiraReadStats::default(),
-                "the search JQL is empty, oversized or contains a control character",
-            ));
-        }
+        validate_search_jql(jql)?;
         let mut token: Option<String> = None;
         let mut seen_tokens = BTreeSet::new();
         let mut issues: Vec<JiraReadIssue> = Vec::new();
@@ -688,6 +778,535 @@ impl JiraReadOnly {
         })
     }
 
+    /// Read one enhanced-search page with explicit fields, page size and
+    /// continuation token. Parsing stays with the caller.
+    ///
+    /// # Errors
+    /// Any request refusal, an invalid search parameter or a non-JSON body.
+    pub async fn search_values_page(
+        &self,
+        jql: &str,
+        fields: &str,
+        max_results: u32,
+        next_page_token: Option<&str>,
+    ) -> Result<Value, JiraReadError> {
+        validate_search_jql(jql)?;
+        if fields.is_empty()
+            || fields.len() > 256
+            || !fields
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b',' | b'_'))
+        {
+            return Err(JiraReadError::new(
+                JiraReadFailure::Configuration,
+                JiraReadStats::default(),
+                "the search fields are empty, oversized or unsupported",
+            ));
+        }
+        if max_results == 0 || max_results > 100 {
+            return Err(JiraReadError::new(
+                JiraReadFailure::Configuration,
+                JiraReadStats::default(),
+                "the search page size is outside its supported range",
+            ));
+        }
+        let mut query = vec![
+            ("jql".to_owned(), jql.to_owned()),
+            ("maxResults".to_owned(), max_results.to_string()),
+            ("fields".to_owned(), fields.to_owned()),
+        ];
+        if let Some(token) = next_page_token {
+            query.push(("nextPageToken".to_owned(), token.to_owned()));
+        }
+        let (value, _stats) = self.get_json("rest/api/3/search/jql", &query).await?;
+        Ok(value)
+    }
+
+    /// Read the live transitions offered for one issue address. The address
+    /// may be an issue key or Jira's bare numeric id.
+    ///
+    /// # Errors
+    /// A refused address or any request refusal.
+    pub async fn issue_transitions_value(&self, key: &str) -> Result<Value, JiraReadError> {
+        let encoded = encode_issue_address(key)?;
+        let (value, _stats) = self
+            .get_json(&format!("rest/api/3/issue/{encoded}/transitions"), &[])
+            .await?;
+        Ok(value)
+    }
+
+    /// Read one issue's `fields.status` object. The address may be an issue
+    /// key or Jira's bare numeric id.
+    ///
+    /// # Errors
+    /// A refused address or any request refusal.
+    pub async fn issue_status_value(&self, key: &str) -> Result<Value, JiraReadError> {
+        let encoded = encode_issue_address(key)?;
+        let query = vec![("fields".to_owned(), "status".to_owned())];
+        let (value, _stats) = self
+            .get_json(&format!("rest/api/3/issue/{encoded}"), &query)
+            .await?;
+        Ok(value)
+    }
+
+    /// Send one workflow transition exactly once. A timeout or broken
+    /// connection is returned as a lost answer and is never retried.
+    ///
+    /// # Errors
+    /// A refused address or transition id, a non-success answer, a redirect or
+    /// a lost answer. Response bodies are never read or returned.
+    pub async fn apply_transition(
+        &self,
+        key: &str,
+        transition_id: &str,
+    ) -> Result<(), JiraReadError> {
+        let encoded = encode_issue_address(key)?;
+        if transition_id.is_empty()
+            || transition_id.len() > MAX_KEY
+            || transition_id.chars().any(char::is_control)
+        {
+            return Err(JiraReadError::new(
+                JiraReadFailure::Configuration,
+                JiraReadStats::default(),
+                "the transition id is empty, oversized or contains a control character",
+            ));
+        }
+        let credentials = self.credentials().await?;
+        let url = self.url(&format!("rest/api/3/issue/{encoded}/transitions"))?;
+        let body = json!({"transition": {"id": transition_id}}).to_string();
+        let mut stats = JiraReadStats {
+            requests: 1,
+            ..JiraReadStats::default()
+        };
+        let response = self
+            .client
+            .request(Method::POST, url)
+            .basic_auth(
+                credentials.email.expose_secret(),
+                Some(credentials.api_token.expose_secret()),
+            )
+            .header(ACCEPT, "application/json")
+            .header(CONTENT_TYPE, "application/json")
+            .body(body)
+            .send()
+            .await
+            .map_err(|error| {
+                let failure = if error.is_timeout() {
+                    JiraReadFailure::Timeout
+                } else {
+                    JiraReadFailure::Transport
+                };
+                JiraReadError::new(
+                    failure,
+                    stats.clone(),
+                    if failure == JiraReadFailure::Timeout {
+                        "the Jira transition request exceeded its request bound"
+                    } else {
+                        "the Jira transition transport failed"
+                    },
+                )
+            })?;
+        let status = response.status();
+        stats.last_status = Some(status.as_u16());
+        if status.is_success() {
+            return Ok(());
+        }
+        if status.is_redirection() {
+            return Err(JiraReadError::with_status(
+                JiraReadFailure::Rejected,
+                status.as_u16(),
+                stats,
+                "Jira redirects are not followed",
+            ));
+        }
+        let (failure, detail) = match status {
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => (
+                JiraReadFailure::Permission,
+                "Jira refused this credential the transition permission",
+            ),
+            StatusCode::NOT_FOUND => (
+                JiraReadFailure::NotFound,
+                "Jira does not answer for this transition address",
+            ),
+            StatusCode::BAD_REQUEST => (
+                JiraReadFailure::Rejected,
+                "Jira rejected the transition request",
+            ),
+            StatusCode::TOO_MANY_REQUESTS => (
+                JiraReadFailure::RateLimited,
+                "Jira is rate limiting the transition request",
+            ),
+            _ if status.is_server_error() => (
+                JiraReadFailure::RateLimited,
+                "Jira failed while processing the transition request",
+            ),
+            _ => (
+                JiraReadFailure::Transport,
+                "Jira returned a non-success transition status",
+            ),
+        };
+        Err(JiraReadError::with_status(
+            failure,
+            status.as_u16(),
+            stats,
+            detail,
+        ))
+    }
+
+    /// Read one issue's complete REST payload, addressed by key or numeric id.
+    ///
+    /// # Errors
+    /// A refused address or any request refusal.
+    pub async fn issue_payload_value(&self, key: &str) -> Result<Value, JiraReadError> {
+        let encoded = encode_issue_address(key)?;
+        let (value, _stats) = self
+            .get_json(&format!("rest/api/3/issue/{encoded}"), &[])
+            .await?;
+        Ok(value)
+    }
+
+    /// Read one attachment from the configured Jira origin, bounded in bytes.
+    ///
+    /// Redirects are never followed, credentials in the URL are refused and an
+    /// address on another origin is refused before any request is sent.
+    ///
+    /// # Errors
+    /// A refused address, a non-success answer, a redirect or an oversized body.
+    pub async fn attachment_bytes(
+        &self,
+        raw_url: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, JiraReadError> {
+        let refused = |detail: &'static str| {
+            JiraReadError::new(
+                JiraReadFailure::Configuration,
+                JiraReadStats::default(),
+                detail,
+            )
+        };
+        if max_bytes == 0 {
+            return Err(refused("the attachment byte bound is empty"));
+        }
+        let mut url = Url::parse(raw_url.trim())
+            .map_err(|_| refused("the attachment URL is not an absolute http or https URL"))?;
+        if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+            return Err(refused(
+                "the attachment URL is not an absolute http or https URL",
+            ));
+        }
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(refused("the attachment URL must not contain credentials"));
+        }
+        if url.scheme() != self.endpoint.scheme()
+            || url.host_str() != self.endpoint.host_str()
+            || url.port_or_known_default() != self.endpoint.port_or_known_default()
+        {
+            return Err(refused(
+                "the attachment URL is not on the configured Jira site",
+            ));
+        }
+        url.set_fragment(None);
+        let credentials = self.credentials().await?;
+        let mut stats = JiraReadStats {
+            requests: 1,
+            ..JiraReadStats::default()
+        };
+        let response = self
+            .client
+            .get(url)
+            .basic_auth(
+                credentials.email.expose_secret(),
+                Some(credentials.api_token.expose_secret()),
+            )
+            .header(ACCEPT, "application/json")
+            .send()
+            .await
+            .map_err(|error| {
+                let failure = if error.is_timeout() {
+                    JiraReadFailure::Timeout
+                } else {
+                    JiraReadFailure::Transport
+                };
+                JiraReadError::new(
+                    failure,
+                    stats.clone(),
+                    if failure == JiraReadFailure::Timeout {
+                        "the Jira attachment read exceeded its request bound"
+                    } else {
+                        "the Jira attachment transport failed"
+                    },
+                )
+            })?;
+        let status = response.status();
+        stats.last_status = Some(status.as_u16());
+        if status.is_redirection() {
+            return Err(JiraReadError::with_status(
+                JiraReadFailure::Rejected,
+                status.as_u16(),
+                stats,
+                "Jira redirects are not followed",
+            ));
+        }
+        if !status.is_success() {
+            let (failure, detail) = match status {
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => (
+                    JiraReadFailure::Permission,
+                    "Jira refused this credential the attachment permission",
+                ),
+                StatusCode::NOT_FOUND => (
+                    JiraReadFailure::NotFound,
+                    "Jira does not answer for this attachment address",
+                ),
+                StatusCode::BAD_REQUEST => (
+                    JiraReadFailure::Rejected,
+                    "Jira rejected the attachment request",
+                ),
+                StatusCode::TOO_MANY_REQUESTS => (
+                    JiraReadFailure::RateLimited,
+                    "Jira is rate limiting the attachment request",
+                ),
+                _ if status.is_server_error() => (
+                    JiraReadFailure::RateLimited,
+                    "Jira failed while processing the attachment request",
+                ),
+                _ => (
+                    JiraReadFailure::Transport,
+                    "Jira returned a non-success attachment status",
+                ),
+            };
+            return Err(JiraReadError::with_status(
+                failure,
+                status.as_u16(),
+                stats,
+                detail,
+            ));
+        }
+        if response
+            .content_length()
+            .is_some_and(|length| length > max_bytes as u64)
+        {
+            return Err(JiraReadError::with_status(
+                JiraReadFailure::Oversized,
+                status.as_u16(),
+                stats,
+                "Jira returned an oversized attachment",
+            ));
+        }
+        let mut stream = response.bytes_stream();
+        let mut bytes = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|error| {
+                let failure = if error.is_timeout() {
+                    JiraReadFailure::Timeout
+                } else {
+                    JiraReadFailure::Transport
+                };
+                JiraReadError::with_status(
+                    failure,
+                    status.as_u16(),
+                    stats.clone(),
+                    "the Jira attachment body failed",
+                )
+            })?;
+            if bytes.len().saturating_add(chunk.len()) > max_bytes {
+                return Err(JiraReadError::with_status(
+                    JiraReadFailure::Oversized,
+                    status.as_u16(),
+                    stats,
+                    "Jira returned an oversized attachment",
+                ));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(bytes)
+    }
+
+    /// Read selected fields of one issue, addressed by key or numeric id.
+    ///
+    /// # Errors
+    /// A refused address or any request refusal.
+    pub async fn issue_fields_value(
+        &self,
+        key: &str,
+        fields: &str,
+    ) -> Result<Value, JiraReadError> {
+        let encoded = encode_issue_address(key)?;
+        if fields.is_empty() || fields.len() > MAX_KEY * 8 || fields.chars().any(char::is_control) {
+            return Err(JiraReadError::new(
+                JiraReadFailure::Configuration,
+                JiraReadStats::default(),
+                "the requested Jira fields are empty, oversized or contain a control character",
+            ));
+        }
+        let query = vec![("fields".to_owned(), fields.to_owned())];
+        let (value, _stats) = self
+            .get_json(&format!("rest/api/3/issue/{encoded}"), &query)
+            .await?;
+        Ok(value)
+    }
+
+    /// Read the authenticated principal from `/rest/api/3/myself`.
+    ///
+    /// # Errors
+    /// Any request or schema refusal.
+    pub async fn myself_value(&self) -> Result<Value, JiraReadError> {
+        let (value, _stats) = self.get_json("rest/api/3/myself", &[]).await?;
+        Ok(value)
+    }
+
+    /// Create one issue with a single POST. The answer body is bounded and
+    /// parsed; the request is never repeated after a timeout or lost answer.
+    ///
+    /// # Errors
+    /// A refused address, a non-success answer, a lost answer or a missing key.
+    pub async fn create_issue(&self, fields: &Value) -> Result<String, JiraReadError> {
+        let (value, status) = self
+            .send_write_once(
+                Method::POST,
+                "rest/api/3/issue",
+                json!({"fields": fields}),
+                true,
+            )
+            .await?;
+        let key = value
+            .get("key")
+            .and_then(Value::as_str)
+            .filter(|key| !key.is_empty() && !key.chars().any(char::is_control));
+        if let Some(key) = key {
+            return Ok(key.to_owned());
+        }
+        Err(JiraReadError::with_status(
+            JiraReadFailure::Malformed,
+            status,
+            JiraReadStats {
+                requests: 1,
+                last_status: Some(status),
+                ..JiraReadStats::default()
+            },
+            "Jira did not return an issue key",
+        )
+        .with_missing_issue_key())
+    }
+
+    /// Update fields on one issue with a single PUT, never retried.
+    ///
+    /// # Errors
+    /// A refused address, a non-success answer or a lost answer.
+    pub async fn update_issue_fields(
+        &self,
+        key: &str,
+        fields: &Value,
+    ) -> Result<(), JiraReadError> {
+        let encoded = encode_issue_address(key)?;
+        self.send_write_once(
+            Method::PUT,
+            &format!("rest/api/3/issue/{encoded}"),
+            json!({"fields": fields}),
+            false,
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn send_write_once(
+        &self,
+        method: Method,
+        path: &str,
+        body: Value,
+        read_answer: bool,
+    ) -> Result<(Value, u16), JiraReadError> {
+        let credentials = self.credentials().await?;
+        let url = self.url(path)?;
+        let mut stats = JiraReadStats {
+            requests: 1,
+            ..JiraReadStats::default()
+        };
+        let response = self
+            .client
+            .request(method, url)
+            .basic_auth(
+                credentials.email.expose_secret(),
+                Some(credentials.api_token.expose_secret()),
+            )
+            .header(ACCEPT, "application/json")
+            .header(CONTENT_TYPE, "application/json")
+            .body(body.to_string())
+            .send()
+            .await
+            .map_err(|error| {
+                let failure = if error.is_timeout() {
+                    JiraReadFailure::Timeout
+                } else {
+                    JiraReadFailure::Transport
+                };
+                JiraReadError::new(
+                    failure,
+                    stats.clone(),
+                    if failure == JiraReadFailure::Timeout {
+                        "the Jira write request exceeded its request bound"
+                    } else {
+                        "the Jira write transport failed"
+                    },
+                )
+            })?;
+        let status = response.status();
+        stats.last_status = Some(status.as_u16());
+        if status.is_success() {
+            let status_code = status.as_u16();
+            if !read_answer {
+                return Ok((Value::Null, status_code));
+            }
+            let value = self.read_body(response, &mut stats, false).await?;
+            return Ok((value, status_code));
+        }
+        if status.is_redirection() {
+            return Err(JiraReadError::with_status(
+                JiraReadFailure::Rejected,
+                status.as_u16(),
+                stats,
+                "Jira redirects are not followed",
+            ));
+        }
+        let server_reason = if status.is_client_error() {
+            match self.read_body(response, &mut stats, true).await {
+                Ok(value) => jira_error_reason(&value),
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+        let (failure, detail) = match status {
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => (
+                JiraReadFailure::Permission,
+                "Jira refused this credential the write permission",
+            ),
+            StatusCode::NOT_FOUND => (
+                JiraReadFailure::NotFound,
+                "Jira does not answer for this issue address",
+            ),
+            StatusCode::BAD_REQUEST => {
+                (JiraReadFailure::Rejected, "Jira rejected the write request")
+            }
+            StatusCode::TOO_MANY_REQUESTS => (
+                JiraReadFailure::RateLimited,
+                "Jira is rate limiting the write request",
+            ),
+            _ if status.is_server_error() => (
+                JiraReadFailure::RateLimited,
+                "Jira failed while processing the write request",
+            ),
+            _ => (
+                JiraReadFailure::Transport,
+                "Jira returned a non-success write status",
+            ),
+        };
+        let error = JiraReadError::with_status(failure, status.as_u16(), stats, detail);
+        Err(match server_reason {
+            Some(reason) => error.with_server_reason(reason),
+            None => error,
+        })
+    }
+
     /// Read one issue by its current or historical key.
     ///
     /// A 404 is `Ok(None)`: Jira answers the same for a deleted issue and one
@@ -730,8 +1349,16 @@ impl JiraReadOnly {
     }
 
     async fn credentials(&self) -> Result<crate::credentials::JiraCredentials, JiraReadError> {
-        let keychain = Arc::clone(&self.keychain);
-        let target = self.credential_scope.target(&self.credential_alias);
+        let (alias, scope, keychain) = match &self.source {
+            CredentialSource::Direct(credentials) => return Ok(credentials.clone()),
+            CredentialSource::Keychain {
+                alias,
+                scope,
+                keychain,
+            } => (alias, scope, keychain),
+        };
+        let keychain = Arc::clone(keychain);
+        let target = scope.target(alias);
         let secret = tokio::time::timeout(
             MAX_CREDENTIAL_TIMEOUT,
             tokio::task::spawn_blocking(move || keychain.secret(&target)),
@@ -878,7 +1505,7 @@ impl JiraReadOnly {
                             "Jira returned a non-success status",
                         ));
                     }
-                    let value = self.read_body(response, &mut stats).await?;
+                    let value = self.read_body(response, &mut stats, true).await?;
                     return Ok((value, stats));
                 }
                 Err(error) => {
@@ -916,7 +1543,11 @@ impl JiraReadOnly {
                             ));
                         }
                         other => {
-                            return Err(JiraReadError::new(other, stats, error.detail()));
+                            return Err(JiraReadError::new(
+                                other,
+                                stats,
+                                error.detail().to_owned(),
+                            ));
                         }
                     }
                 }
@@ -964,6 +1595,7 @@ impl JiraReadOnly {
         &self,
         response: reqwest::Response,
         stats: &mut JiraReadStats,
+        allow_empty: bool,
     ) -> Result<Value, JiraReadError> {
         let status = response.status().as_u16();
         if response
@@ -999,7 +1631,15 @@ impl JiraReadOnly {
             bytes.extend_from_slice(&chunk);
         }
         if bytes.is_empty() {
-            return Ok(Value::Null);
+            if allow_empty {
+                return Ok(Value::Null);
+            }
+            return Err(JiraReadError::with_status(
+                JiraReadFailure::Malformed,
+                status,
+                stats.clone(),
+                "Jira returned a malformed JSON response",
+            ));
         }
         serde_json::from_slice(&bytes).map_err(|_| {
             JiraReadError::with_status(
@@ -1022,6 +1662,92 @@ impl JiraReadOnly {
 }
 
 const READ_FIELDS: &str = "summary,status,issuetype,parent,labels,updated";
+
+fn jira_error_reason(value: &Value) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(messages) = value.get("errorMessages").and_then(Value::as_array) {
+        for message in messages {
+            if let Some(text) = message.as_str() {
+                let text = text.trim();
+                if !text.is_empty() {
+                    parts.push(text.to_owned());
+                }
+            }
+        }
+    }
+    if let Some(errors) = value.get("errors").and_then(Value::as_object) {
+        let mut fields: Vec<(&String, &Value)> = errors.iter().collect();
+        fields.sort_by(|left, right| left.0.cmp(right.0));
+        for (field, value) in fields {
+            let Some(text) = value.as_str() else {
+                continue;
+            };
+            let field = field.trim();
+            let text = text.trim();
+            if text.is_empty() {
+                continue;
+            }
+            if field.is_empty() {
+                parts.push(text.to_owned());
+            } else {
+                parts.push(format!("{field}: {text}"));
+            }
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("; "))
+    }
+}
+
+fn validate_search_jql(jql: &str) -> Result<(), JiraReadError> {
+    if jql.trim().is_empty()
+        || jql.chars().count() > MAX_SCOPE_JQL
+        || jql.chars().any(char::is_control)
+    {
+        return Err(JiraReadError::new(
+            JiraReadFailure::Configuration,
+            JiraReadStats::default(),
+            "the search JQL is empty, oversized or contains a control character",
+        ));
+    }
+    Ok(())
+}
+
+fn encode_issue_address(key: &str) -> Result<String, JiraReadError> {
+    if !valid_issue_address(key) {
+        return Err(JiraReadError::new(
+            JiraReadFailure::Configuration,
+            JiraReadStats::default(),
+            "the issue key is not a Jira issue key",
+        ));
+    }
+    Ok(form_urlencoded::byte_serialize(key.as_bytes()).collect::<String>())
+}
+
+fn valid_issue_address(key: &str) -> bool {
+    if key.is_empty() || key.len() > MAX_KEY {
+        return false;
+    }
+    if key.bytes().all(|byte| byte.is_ascii_digit()) {
+        return true;
+    }
+    let Some((project, number)) = key.rsplit_once('-') else {
+        return false;
+    };
+    !project.is_empty()
+        && project.len() <= MAX_PROJECT_KEY
+        && project.bytes().enumerate().all(|(index, byte)| {
+            if index == 0 {
+                byte.is_ascii_uppercase()
+            } else {
+                byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_'
+            }
+        })
+        && !number.is_empty()
+        && number.bytes().all(|byte| byte.is_ascii_digit())
+}
 
 fn validated_limits(limits: JiraReadLimits) -> Result<JiraReadLimits, JiraReadError> {
     if limits.max_response_bytes < 1024

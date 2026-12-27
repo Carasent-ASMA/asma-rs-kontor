@@ -20,9 +20,9 @@ export type CanonicalClient = {
 export type Discovery =
   | { kind: "none" }
   | { kind: "one"; agent: Agent }
-  | { kind: "archived"; message: string }
-  | { kind: "ambiguous"; message: string }
-  | { kind: "inflight"; message: string };
+  | { kind: "archived"; message: string; retryable?: boolean }
+  | { kind: "ambiguous"; message: string; retryable?: boolean }
+  | { kind: "inflight"; message: string; retryable?: boolean };
 
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -115,18 +115,19 @@ function promotedBindingProblem(record: PromotionRecord, current: { agent: Agent
   return null;
 }
 
-/** Exact canonical provenance for a receiver: a matching record, or an LSA-workspace label and title for an existing lead. */
-export async function canonicalBindingProblem(client: CanonicalClient, root: string, epic: string, agentId: string): Promise<string | null> {
+type BindingProblem = { problem: string; retryable: boolean };
+
+async function canonicalBindingDetail(client: CanonicalClient, root: string, epic: string, agentId: string): Promise<BindingProblem | null> {
   const current = await placement(client, agentId);
-  if (!current) return "The canonical LSA could not be read at its exact native placement.";
-  if (current.agent.archivedAt) return "The canonical LSA is archived.";
+  if (!current) return { problem: "The canonical LSA could not be read at its exact native placement.", retryable: true };
+  if (current.agent.archivedAt) return { problem: "The canonical LSA is archived.", retryable: false };
   const labels = current.agent.labels ?? {};
-  if (labels.role !== "LSA") return "The recorded canonical session no longer has the LSA role.";
-  if (labels.ticket) return "The recorded canonical session is ticket-bound, not an epic LSA.";
-  if (labels.epic && labels.epic !== epic) return `The recorded canonical session is bound to ${labels.epic}, not ${epic}.`;
+  if (labels.role !== "LSA") return { problem: "The recorded canonical session no longer has the LSA role.", retryable: false };
+  if (labels.ticket) return { problem: "The recorded canonical session is ticket-bound, not an epic LSA.", retryable: false };
+  if (labels.epic && labels.epic !== epic) return { problem: `The recorded canonical session is bound to ${labels.epic}, not ${epic}.`, retryable: false };
   let stored: PromotionRecord[];
   try { stored = await records(root); }
-  catch (error) { return `Promotion state could not be revalidated: ${errorText(error)}.`; }
+  catch (error) { return { problem: `Promotion state could not be revalidated: ${errorText(error)}.`, retryable: true }; }
   const record = stored.filter((entry) => entry.epic === epic && entry.agentId === agentId && entry.state === "promoted")
     .sort((a, b) => a.updatedAt.localeCompare(b.updatedAt)).at(-1)
     ?? stored.filter((entry) => entry.epic === epic && entry.canonicalAgentId === agentId && entry.state === "handoff")
@@ -137,41 +138,54 @@ export async function canonicalBindingProblem(client: CanonicalClient, root: str
   const personaProblem = () => BOUND_PERSONA.test(labels.persona ?? "") ? null : "The canonical LSA does not carry a supported bound-lead persona.";
   if (record) {
     if (record.state === "handoff") {
-      if (current.native.workspace.toUpperCase() !== "LSA") return "The handoff receiver must live in the native LSA workspace.";
-      if (labels.epic !== epic) return "The handoff receiver must retain its exact epic label.";
-      if (titleProblem) return "The handoff receiver must have an LSA • <epic> • <topic> title.auto.";
-      return personaProblem();
+      if (current.native.workspace.toUpperCase() !== "LSA") return { problem: "The handoff receiver must live in the native LSA workspace.", retryable: false };
+      if (labels.epic !== epic) return { problem: "The handoff receiver must retain its exact epic label.", retryable: false };
+      if (titleProblem) return { problem: "The handoff receiver must have an LSA • <epic> • <topic> title.auto.", retryable: false };
+      const persona = personaProblem();
+      return persona ? { problem: persona, retryable: false } : null;
     }
-    return promotedBindingProblem(record, current);
+    const promoted = promotedBindingProblem(record, current);
+    return promoted ? { problem: promoted, retryable: false } : null;
   }
-  if (labels.epic !== epic) return "A label-only canonical LSA must retain its exact epic label.";
-  if (current.native.workspace.toUpperCase() !== "LSA") return "A label-only canonical LSA must live in the native LSA workspace.";
-  if (titleProblem) return "A label-only canonical LSA must have an LSA • <epic> • <topic> title.auto.";
-  return personaProblem();
+  if (labels.epic !== epic) return { problem: "A label-only canonical LSA must retain its exact epic label.", retryable: false };
+  if (current.native.workspace.toUpperCase() !== "LSA") return { problem: "A label-only canonical LSA must live in the native LSA workspace.", retryable: false };
+  if (titleProblem) return { problem: "A label-only canonical LSA must have an LSA • <epic> • <topic> title.auto.", retryable: false };
+  const persona = personaProblem();
+  return persona ? { problem: persona, retryable: false } : null;
 }
 
+/** Exact canonical provenance for a receiver: a matching record, or an LSA-workspace label and title for an existing lead. */
+export async function canonicalBindingProblem(client: CanonicalClient, root: string, epic: string, agentId: string): Promise<string | null> {
+  return (await canonicalBindingDetail(client, root, epic, agentId))?.problem ?? null;
+}
 
-/** A durable New-session intent for the same epic epic LSA is a writer in flight, even before it gets labels. */
-export async function unsettledCreateProblem(root: string, epic: string): Promise<string | null> {
+type CreateProblem = { problem: string; retryable: boolean };
+
+async function unsettledCreateDetail(root: string, epic: string): Promise<CreateProblem | null> {
   let names: string[];
   try { names = (await readdir(root)).filter((name) => /^[0-9a-f-]{36}\.json$/i.test(name)).sort(); }
   catch (error) {
     if (error instanceof Error && "code" in error && error.code === "ENOENT") return null;
-    return `New-session state could not be read: ${errorText(error)}.`;
+    return { problem: `New-session state could not be read: ${errorText(error)}.`, retryable: true };
   }
   for (const name of names) {
     let parsed: unknown;
     try { parsed = JSON.parse(await readFile(join(root, name), "utf8")); }
-    catch { return "A New-session record on the host cannot be read; no canonical admission is allowed."; }
-    if (!parsed || typeof parsed !== "object") return "A New-session record on the host is malformed; no canonical admission is allowed.";
+    catch { return { problem: "A New-session record on the host cannot be read; no canonical admission is allowed.", retryable: true }; }
+    if (!parsed || typeof parsed !== "object") return { problem: "A New-session record on the host is malformed; no canonical admission is allowed.", retryable: true };
     const record = parsed as { request?: { labels?: Record<string, string> }; outcome?: { state?: string } | null };
     const labels = record.request?.labels;
-    if (!labels || typeof labels !== "object") return "A New-session record has no readable scope; no canonical admission is allowed.";
+    if (!labels || typeof labels !== "object") return { problem: "A New-session record has no readable scope; no canonical admission is allowed.", retryable: true };
     const state = record.outcome?.state;
     if (state && state !== "unknown") continue;
-    if (labels.role === "LSA" && labels.epic === epic) return `A New-session request for ${epic} is not settled; no promotion or duplicate lead admission is allowed.`;
+    if (labels.role === "LSA" && labels.epic === epic) return { problem: `A New-session request for ${epic} is not settled; no promotion or duplicate lead admission is allowed.`, retryable: false };
   }
   return null;
+}
+
+/** A durable New-session intent for the same epic epic LSA is a writer in flight, even before it gets labels. */
+export async function unsettledCreateProblem(root: string, epic: string): Promise<string | null> {
+  return (await unsettledCreateDetail(root, epic))?.problem ?? null;
 }
 
 export async function discoverCanonical(client: CanonicalClient, root: string, epic: string, excludeRequestId?: string): Promise<Discovery> {
@@ -179,40 +193,40 @@ export async function discoverCanonical(client: CanonicalClient, root: string, e
   try {
     listed = await allPages((cursor) => client.agents.list({ filter: { labels: { role: "LSA", epic }, includeArchived: true },
       page: { limit: 200, ...(cursor ? { cursor } : {}) } }));
-  } catch (error) { return { kind: "ambiguous", message: `The canonical lead inventory could not be read: ${errorText(error)}.` }; }
+  } catch (error) { return { kind: "ambiguous", message: `The canonical lead inventory could not be read: ${errorText(error)}.`, retryable: true }; }
   const exact = listed.map((entry) => entry.agent).filter((agent) => agent.labels?.role === "LSA" && agent.labels?.epic === epic);
   const active = exact.filter((agent) => agent.archivedAt === null);
   const archived = exact.filter((agent) => agent.archivedAt !== null);
   let stored: PromotionRecord[];
   try { stored = await records(root); }
-  catch (error) { return { kind: "ambiguous", message: `Promotion state could not be read: ${errorText(error)}.` }; }
-  const createProblem = await unsettledCreateProblem(root, epic);
-  if (createProblem) return { kind: "inflight", message: createProblem };
+  catch (error) { return { kind: "ambiguous", message: `Promotion state could not be read: ${errorText(error)}.`, retryable: true }; }
+  const createProblem = await unsettledCreateDetail(root, epic);
+  if (createProblem) return { kind: "inflight", message: createProblem.problem, ...(createProblem.retryable ? { retryable: true } : {}) };
   const promoting = stored.filter((entry) => entry.epic === epic && ["promoting", "unknown"].includes(entry.state) && entry.requestId !== excludeRequestId);
   if (promoting.length) return { kind: "inflight", message: `Another promotion request for ${epic} is not settled; no second admission is allowed.` };
   if (active.length > 1) return { kind: "ambiguous", message: `Multiple active canonical LSAs exist for ${epic}; promotion is refused until the owner reconciles them.` };
   const bound = new Map(active.map((agent) => [agent.id, agent]));
   for (const agent of active) {
-    const problem = await canonicalBindingProblem(client, root, epic, agent.id);
-    if (problem) return { kind: "ambiguous", message: problem };
+    const problem = await canonicalBindingDetail(client, root, epic, agent.id);
+    if (problem) return { kind: "ambiguous", message: problem.problem, ...(problem.retryable ? { retryable: true } : {}) };
   }
   let archivedRecord = false;
   for (const entry of stored.filter((candidate) => candidate.epic === epic && candidate.state === "promoted")) {
     if (bound.has(entry.agentId)) continue;
     const current = await placement(client, entry.agentId).catch(() => null);
-    if (!current) return { kind: "archived", message: `The promoted LSA for ${epic} is unreadable. Its owner must reconcile it before another promotion.` };
+    if (!current) return { kind: "archived", message: `The promoted LSA for ${epic} is unreadable. Its owner must reconcile it before another promotion.`, retryable: true };
     if (current.agent.archivedAt) { archivedRecord = true; continue; }
-    const problem = await canonicalBindingProblem(client, root, epic, current.agent.id);
-    if (problem) return { kind: "ambiguous", message: problem };
+    const problem = await canonicalBindingDetail(client, root, epic, current.agent.id);
+    if (problem) return { kind: "ambiguous", message: problem.problem, ...(problem.retryable ? { retryable: true } : {}) };
     bound.set(current.agent.id, current.agent);
   }
   for (const entry of stored.filter((candidate) => candidate.epic === epic && candidate.state === "handoff" && candidate.canonicalAgentId)) {
     if (bound.has(entry.canonicalAgentId!)) continue;
     const current = await placement(client, entry.canonicalAgentId!).catch(() => null);
-    if (!current) return { kind: "archived", message: `The recorded canonical LSA for ${epic} is unreadable. Its owner must reconcile the handoff before another promotion.` };
+    if (!current) return { kind: "archived", message: `The recorded canonical LSA for ${epic} is unreadable. Its owner must reconcile the handoff before another promotion.`, retryable: true };
     if (current.agent.archivedAt) { archivedRecord = true; continue; }
-    const problem = await canonicalBindingProblem(client, root, epic, current.agent.id);
-    if (problem) return { kind: "ambiguous", message: problem };
+    const problem = await canonicalBindingDetail(client, root, epic, current.agent.id);
+    if (problem) return { kind: "ambiguous", message: problem.problem, ...(problem.retryable ? { retryable: true } : {}) };
     bound.set(current.agent.id, current.agent);
   }
   if (bound.size > 1) return { kind: "ambiguous", message: `Multiple active canonical LSAs exist for ${epic}; promotion is refused until the owner reconciles them.` };

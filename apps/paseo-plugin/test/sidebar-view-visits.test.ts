@@ -15,13 +15,17 @@ const model = vi.hoisted(() => ({
 }));
 
 vi.mock("react", () => ({
+  useRef: (initial: unknown) => harness.current.react.useRef(initial),
+  useSyncExternalStore: (_subscribe: unknown, read: () => unknown) => read(),
   useState: (initial: unknown) => harness.current.react.useState(initial),
   useMemo: (factory: () => unknown) => factory(),
   useEffect: (effect: () => (() => void) | void, deps: unknown[]) => harness.current.react.useEffect(effect, deps),
 }));
-vi.mock("react-native", () => ({ Text: "Text", View: "View" }));
-vi.mock("@getpaseo/plugin/client", () => ({ useHosts: () => model.hosts, useAgents: () => model.agents, useWorkspaces: () => [] }));
-vi.mock("@getpaseo/plugin/client/react-native", () => ({ useToast: () => ({ error: () => {}, show: () => {} }) }));
+vi.mock("react-native", () => ({ Text: "Text", View: "View", Pressable: "Pressable", ScrollView: "ScrollView" }));
+vi.mock("@getpaseo/plugin/client", () => ({ useHosts: () => model.hosts, useAgents: () => model.agents, useWorkspaces: () => [], useSettings: () => ({ status: "loading" }) }));
+vi.mock("@getpaseo/plugin/client/react-native", () => ({ Icon: "Icon", useToast: () => ({ error: () => {}, show: () => {} }) }));
+vi.mock("../client/anchored-menu", () => ({ AnchoredMenu: "AnchoredMenu", MenuItem: "MenuItem" }));
+vi.mock("../client/sidebar-failure", () => ({ SidebarFailureBoundary: "SidebarFailureBoundary" }));
 vi.mock("../client/control-help", () => ({ ControlHelpProvider: "ControlHelpProvider" }));
 vi.mock("../client/use-session-directory", () => ({ useSessionDirectory: () => ({ state: { entries: model.entries } }) }));
 vi.mock("../client/start-switch-sheet", () => ({
@@ -53,7 +57,7 @@ function show(agent: ReturnType<typeof ref> | null, { at = T0, hostId }: { at?: 
     navigation: { openAgent: model.openAgent, openWorkspace: () => {}, openTerminal: () => {}, openProject: () => {} },
     dismiss: () => {}, onOpenKontor: model.openKontor } as unknown as Parameters<typeof KontorSidebarView>[0];
   harness.current.render(() => {
-    const element = KontorSidebarView(props) as unknown as { type: (props: object) => unknown; props: object };
+    const { children: element } = KontorSidebarView(props)!.props as { children: { type: (props: object) => unknown; props: object } };
     return element.type(hostId ? { ...element.props, hostId } : element.props);
   });
 }

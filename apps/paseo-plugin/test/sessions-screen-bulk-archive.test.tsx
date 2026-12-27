@@ -62,6 +62,7 @@ import { SelectionBar, SelectionHeader, type SelectionControl } from "../client/
 import type { SessionAction } from "../client/session-actions-menu";
 import { DEFAULT_RECOVERY_TARGET, type LifecycleRow } from "../shared/session-lifecycle";
 import { clearSessionViews, patchSessionView } from "../client/session-view-store";
+import { createSessionFolder } from "../client/use-session-folder";
 import { sessionEntry } from "./session-fixtures";
 
 type Element = { type?: unknown; props: Record<string, unknown> };
@@ -185,6 +186,23 @@ describe.each(["full", "slim", "compact"] as const)("bulk archive on the %s Sess
     expect(dialog().some(button => button.props.label === "Refresh status")).toBe(true);
     expect(executing).toHaveLength(0);
   });
+  it("filters the Sessions list with the shared project desk-room rule", async () => {
+    const alpha = { id: "folder:" + "a".repeat(64), name: "Alpha", path: "/work/alpha", icon: "House", color: "#75bb8b" } as const;
+    const beta = { ...alpha, id: "folder:" + "b".repeat(64), name: "Beta", path: "/work/beta" };
+    const entries = [
+      sessionEntry("owned-a", { cwd: "/work/alpha/desk", projectKey: "prj_a", projectName: "DESK • PR REVIEW", workspaceId: "w-a" }),
+      sessionEntry("room-pr", { cwd: "/desk/pr/fix", projectKey: "prj_pr", projectName: "DESK • PR REVIEW", workspaceId: "w-pr" }),
+      sessionEntry("loose-ticket", { cwd: "/desk/tickets/one", projectKey: "prj_tickets", projectName: "DESK • TICKETS", workspaceId: "w-ticket" }),
+      sessionEntry("owned-b", { cwd: "/work/beta/thing", projectKey: "prj_b", projectName: "Project", workspaceId: "w-b" }),
+    ];
+    fake.state = { ...fake.state as object, entries };
+    folder = createSessionFolder(alpha, [alpha, beta], entries, new Set(), true);
+    mount(); await settle();
+    expect(listed().sort()).toEqual(["loose-ticket", "owned-a", "room-pr"]);
+    folder = createSessionFolder(beta, [alpha, beta], entries, new Set(), true);
+    harness.flush(); await settle();
+    expect(listed().sort()).toEqual(["loose-ticket", "owned-b"]);
+  });
   it("keeps switcher search within saved folders when every row also has a No epic linked placement", async () => {
     const project = { id: "folder:" + "a".repeat(64), name: "Garden", path: "/garden", icon: "House", color: "#75bb8b" } as const;
     folder = { project, workspaces: new Set(), includes: entry => entry.id !== "other" };
@@ -264,7 +282,7 @@ describe.each(["full", "slim", "compact"] as const)("bulk archive on the %s Sess
     closeReview(); await settle();
     expect(fallback.focus).toHaveBeenCalledTimes(1);
     const pending = BulkArchiveToolbar(toolbar().props as Parameters<typeof BulkArchiveToolbar>[0]);
-    expect(pending.props.style).toMatchObject({ flexGrow: 0, flexShrink: 0, maxHeight: layout === "compact" ? 88 : undefined });
+    expect(pending.props.style).toMatchObject({ flexGrow: 0, flexShrink: 0, maxHeight: layout === "compact" ? 80 : undefined });
     expect(walk(pending).some((element) => element.props.label === "Stop before next session")).toBe(true);
     expect(walk(pending).find((element) => element.props.testID === "sessions-bulk-status")!.props.accessibilityLiveRegion).toBe("polite");
     expect(executing).toHaveLength(1);
@@ -390,11 +408,11 @@ describe.each(["full", "slim", "compact"] as const)("bulk archive on the %s Sess
     if (layout === "compact") {
       expect(list().props.style).toEqual(expect.arrayContaining([{ minHeight: 288, flex: 1 }]));
       // R38 F3: a short root cannot afford the floor and the bar's buttons — the floor yields to the
-      // measured list top: 330 − 190 (chrome + header above the list) − 4 breath − 112 button reserve.
+      // measured list top: 330 − 190 (chrome + header above the list) − 4 breath − 104 button reserve.
       (screenRoot().props.onLayout as (event: unknown) => void)({ nativeEvent: { layout: { x: 0, y: 0, width: 393, height: 330 } } });
       listLayout(190);
       harness.flush();
-      expect(list().props.style).toEqual(expect.arrayContaining([{ minHeight: 24, flex: 1 }]));
+      expect(list().props.style).toEqual(expect.arrayContaining([{ minHeight: 32, flex: 1 }]));
       // Without the measured list top the cap falls back to the full root; the 666 pt floor holds again.
       (screenRoot().props.onLayout as (event: unknown) => void)({ nativeEvent: { layout: { x: 0, y: 0, width: 393, height: 666 } } });
       listLayout(0);

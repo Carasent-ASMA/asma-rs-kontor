@@ -42,11 +42,11 @@ describe("mobile quick filter discovery", () => {
   const shortcuts = (tree: ReturnType<typeof draw>) => tree.filter((node) => String(node.props.testID).startsWith("sessions-quick-")).map((node) => String(node.props.testID).slice("sessions-quick-".length));
   const trigger = (tree: ReturnType<typeof draw>) => tree.find((node) => node.props.testID === "sessions-mobile-filters-trigger")!.props;
 
-  it.each([[0, 4], [296, 4], [366, 5], [600, 9]] as const)("fits whole tiles in a %ipx row with More and Filters pinned after them, never scrolling", (width, shown) => {
+  it.each([[0, 4], [296, 4], [366, 6], [600, 9]] as const)("fits whole tiles in a %ipx row with More and Filters pinned after them, never scrolling", (width, shown) => {
     const tree = draw("recent", width), row = tree.find((node) => node.props.testID === "sessions-mobile-quick-row" && node.props.onLayout)!;
     expect(shortcuts(tree)).toEqual(QUICK_STATUS_FILTERS.slice(0, shown));
     expect((row.props.children as { props: Record<string, unknown> }[]).slice(1).map((node) => node.props.testID)).toEqual(["sessions-mobile-quick-chooser-trigger", "sessions-mobile-filters-trigger"]);
-    expect(tree.filter((node) => String(node.props.testID).startsWith("sessions-quick-") || String(node.props.testID).startsWith("sessions-mobile-")).filter((node) => "target" in node.props).map((node) => node.props.target)).toEqual(Array(shown + 2).fill(44));
+    expect(tree.filter((node) => String(node.props.testID).startsWith("sessions-quick-") || String(node.props.testID).startsWith("sessions-mobile-")).filter((node) => "target" in node.props).map((node) => node.props.target)).toEqual(Array(shown + 2).fill(40));
     expect(tree.some((node) => node.type === "ScrollView")).toBe(false);
     expect(tree.find((node) => node.props.testID === "sessions-quick-recent")!.props).toMatchObject({ label: "Last visited, 2 of 9 sessions", count: counts.recent, icon: "Clock", selected: true });
   });
@@ -54,13 +54,13 @@ describe("mobile quick filter discovery", () => {
   it("keeps a shortcut chosen past the tiles in the last tile, once, as the row narrows and widens", () => {
     expect(shortcuts(draw("attention", 296))).toEqual(["recent", "activity", "running", "attention"]);
     expect(shortcuts(draw("attention", 600))).toEqual(QUICK_STATUS_FILTERS);
-    expect(shortcuts(draw("attention", 366))).toEqual(["recent", "activity", "running", "needs_input", "attention"]);
+    expect(shortcuts(draw("attention", 322))).toEqual(["recent", "activity", "running", "needs_input", "attention"]);
     expect(draw("attention", 296).find((node) => node.props.testID === "sessions-quick-attention")!.props).toMatchObject({ selected: true, icon: "Bell", count: counts.attention });
   });
 
   // Compact Sessions at 320 points keeps 208 beside Attention's Check IDs: room for More and Filters at 72 points, not a state too.
   it.each([[208, 2, []], [296, 2, ["attention"]], [208, 1, ["recent", "attention"]]] as const)("draws only whole targets beside More in a %ipx row at fontScale %i", (width, fontScale, shown) => {
-    const tree = draw("attention", width, fontScale), target = fontScale === 1 ? 44 : 72;
+    const tree = draw("attention", width, fontScale), target = fontScale === 1 ? 40 : 72;
     expect(shortcuts(tree)).toEqual(shown);
     expect(tree.filter((node) => "target" in node.props).map((node) => node.props.target)).toEqual(Array(shown.length + 2).fill(target));
     expect((shown.length + 2) * (target + 4) - 4).toBeLessThanOrEqual(width);
@@ -68,7 +68,7 @@ describe("mobile quick filter discovery", () => {
   });
 
   it("never draws a state tile that would overlap More, at any row width with room for More and the trailing action", () => {
-    for (const target of [44, 72]) for (let width = 2 * target + 4; width <= 800; width++) {
+    for (const target of [40, 72]) for (let width = 2 * target + 4; width <= 800; width++) {
       const controls = visibleQuickFilters(width, "attention", target).length + 2;
       expect(controls * (target + 4) - 4, `${width}px at ${target}`).toBeLessThanOrEqual(width);
     }
@@ -77,8 +77,9 @@ describe("mobile quick filter discovery", () => {
   it("shows a state chosen in Filters on the Filters trigger, never as a tenth shortcut", () => {
     const closed = draw("closed", 296);
     expect(shortcuts(closed)).toEqual(["recent", "activity", "running", "needs_input"]);
-    expect(trigger(closed)).toMatchObject({ label: "Filters and view, state: Closed, 2 of 9 sessions, 1 active filters or view choices", icon: QUICK_FILTER_ICONS.closed, selected: true, count: counts.closed, caption: undefined });
-    expect(trigger(draw("running", 296))).toMatchObject({ label: "Filters and view, 1 active filters or view choices", icon: "SlidersHorizontal", caption: "Filters", selected: undefined, count: undefined });
+    expect(trigger(closed)).toMatchObject({ label: "Filters and view, state: Closed, 2 of 9 sessions, 1 active filters or view choices", icon: QUICK_FILTER_ICONS.closed, count: counts.closed, caption: undefined });
+    expect(trigger(closed)).not.toHaveProperty("selected");
+    expect(trigger(draw("running", 296))).toMatchObject({ label: "Filters and view, 1 active filters or view choices", icon: "SlidersHorizontal", caption: "Filters", count: undefined });
   });
 
   it("opening/reading/closing the named legend never filters; only pressing a choice applies it once", () => {

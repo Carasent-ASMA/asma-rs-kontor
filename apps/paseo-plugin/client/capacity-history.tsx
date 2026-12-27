@@ -11,7 +11,7 @@ import {
   type HistoryRange, type HistorySeries, type HistoryWindowFilter,
 } from "../shared/capacity-history";
 import { observeTimeline, type Reading } from "./capacity-view";
-import { Action, Copy, Disclosure, pressFeedback, type Colors } from "./page-controls";
+import { Action, CONTROL_HEIGHT, Copy, Disclosure, pressFeedback, type Colors } from "./page-controls";
 import { chartSvgLayers } from "./tokenomics-charts";
 import { historyChartScene, nearestHistoryPoint, pointerPoint, type ChartScene } from "./capacity-history-chart";
 import { percent } from "./provider-view";
@@ -90,7 +90,7 @@ function ExactValues({ item, name, colors, sampleIntervalMs, from, to }: {
   return <View style={{ paddingTop: 6, gap: 2 }}>
     <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>{name} · {item.window}</Text>
     <Copy small muted colors={colors}>{points.length} observations · {(observationCoveredMs(spans.map(span => ({ from: new Date(span.from).toISOString(), to: new Date(span.to).toISOString() }))) / 3600000).toFixed(1)} h observed span</Copy>
-    {shown.length ? shown.map((point, index) => <Text selectable key={index} style={{ color: colors.foreground, fontSize: 12 }}>
+    {shown.length ? shown.map((point, index) => <Text selectable key={index} style={{ color: colors.foreground, fontSize: 12, lineHeight: 16 }}>
       {new Date(point.at).toLocaleString()} · {point.used === null ? point.quality : `${percent(point.used)} used`}
       {point.reset ? ` · reset ${new Date(point.reset).toLocaleString()}` : ""}
     </Text>) : <Copy small colors={colors}>No observation.</Copy>}
@@ -139,14 +139,14 @@ function Chart({ data, series, colors, label }: { data: CapacityHistory; series:
             onPointerMove={event => { const point = pointerPoint(event.nativeEvent); if (point) inspect(point.x, point.y); }}
             style={{ position: "absolute", left: 0, top: 0, width: scene.width, height: scene.height }} />
           {selected ? <View pointerEvents="none" style={{ position: "absolute", left: Math.max(0, Math.min(scene.width - 190, selected.x + 10)), top: Math.max(0, Math.min(scene.height - 64, selected.y + 10)), maxWidth: 250, padding: 8, borderWidth: 1, borderColor: colors.border, borderRadius: 8, backgroundColor: colors.surface1, gap: 2 }}>
-            <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>{selected.label}</Text>
-            {selected.values.map((value, index) => <Text key={index} style={{ color: colors.foreground, fontSize: 12 }}>{value}</Text>)}
+            <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{selected.label}</Text>
+            {selected.values.map((value, index) => <Text key={index} style={{ color: colors.foreground, fontSize: 12, lineHeight: 16 }}>{value}</Text>)}
           </View> : null}
         </View>
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 10, marginTop: 6 }}>
           {scene.legend.map((item, index) => <View key={`${item.label}-${index}`} style={{ flexDirection: "row", alignItems: "center", gap: 5, maxWidth: "100%", flexShrink: 1 }}>
             <Swatch colors={colors} color={item.color} line={item.line} />
-            <Text style={{ fontSize: 12, color: colors.foregroundMuted, flexShrink: 1 }}>{item.label}</Text>
+            <Text style={{ fontSize: 12, lineHeight: 16, color: colors.foregroundMuted, flexShrink: 1 }}>{item.label}</Text>
           </View>)}
         </View>
         {selected ? <View style={{ marginTop: 6, padding: 8, borderWidth: 1, borderColor: colors.border, borderRadius: 8, gap: 3 }}>
@@ -272,7 +272,7 @@ export function CapacityHistory({ hostId, colors, reports, routing, revision, ac
   ].filter(Boolean).join(" · ") : "";
 
   const heading = { color: colors.foreground, fontWeight: "600", fontSize: 14 } as const;
-  const field = { color: colors.foreground, minHeight: 40, borderWidth: 1, borderColor: colors.border, borderRadius: 6, paddingHorizontal: 8, fontSize: 13 } as const;
+  const field = { color: colors.foreground, minHeight: CONTROL_HEIGHT, borderWidth: 1, borderColor: colors.border, borderRadius: 6, paddingHorizontal: 8, fontSize: 13 } as const;
   const wrap = { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 } as const;
 
   return <View testID="capacity-history" style={{ minWidth: 0, gap: 8, paddingTop: 4, flexShrink: 0 }}>
@@ -282,7 +282,7 @@ export function CapacityHistory({ hostId, colors, reports, routing, revision, ac
     </View>
     <Copy small muted colors={colors}>Used quotas over local time. Lines break at resets and unobserved gaps; percentages from stale, cached or future readings are never shown.</Copy>
     <View style={wrap}>
-      <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>Last</Text>
+      <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>Last</Text>
       <TextInput accessibilityLabel="Number of days, weeks or months" value={lastValue} onChangeText={setLastValue} keyboardType="number-pad" maxLength={3}
         style={[field, { width: 54 }]} />
       {(["days", "weeks", "months"] as const).map(unit => <Action key={unit} small colors={colors} label={unit[0]!.toUpperCase() + unit.slice(1)} selected={lastUnit === unit} onPress={() => setLastUnit(unit)} />)}
@@ -296,7 +296,7 @@ export function CapacityHistory({ hostId, colors, reports, routing, revision, ac
       <Action colors={colors} small label="Custom" selected={customOpen} expanded={customOpen} onPress={() => customOpen ? setCustomOpen(false) : openCustom()} />
     </View>
     <View style={wrap}>
-      <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>Windows</Text>
+      <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>Windows</Text>
       {([["weekly", "Weekly"], ["five", "5 hours"], ["model", "Models"], ["all", "All windows"]] as const).map(([key, label]) =>
         <Action key={key} colors={colors} small label={label} selected={windowFilter === key}
           onPress={() => { setWindowFilter(key); setTouched(false); setChosen([]); }} />)}

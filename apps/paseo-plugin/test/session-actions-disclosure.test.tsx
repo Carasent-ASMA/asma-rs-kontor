@@ -5,7 +5,6 @@ vi.mock("react", async (original) => ({ ...(await original<typeof import("react"
 vi.mock("react-native", () => ({ Easing: { linear: (t: number) => t }, Platform: { OS: "web" }, Pressable: "Pressable", Text: "Text", View: "View" }));
 vi.mock("@getpaseo/plugin/client/react-native", () => ({ Icon: "Icon", Modal: Object.assign("Modal", { Content: "ModalContent" }) }));
 vi.mock("../client/control-help", () => ({ useActionHelp: () => ({ bindings: {}, dismiss() {} }) }));
-vi.mock("../client/dense-session-row", () => ({ cancelDelayedOpen() {} }));
 import { SessionActionsMenu, type SessionAction } from "../client/session-actions-menu";
 
 type Element = { type: unknown; props: Record<string, any> };

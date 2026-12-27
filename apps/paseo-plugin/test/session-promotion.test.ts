@@ -116,6 +116,16 @@ describe("ADHOC LSA conditional promotion", () => {
     }
   });
 
+  it("promotes an ADHOC lead whose visible title carries its jira.issue key while title.auto stays ADHOC", async () => {
+    const visible = "LSA • ASMA-101 • Route review";
+    const labels = { role: "LSA", [TITLE_AUTO_LABEL]: sourceTitle, "jira.issue": "ASMA-101", persona: PERSONA_VERSION };
+    const source = agent("agent-keyed", { title: visible, labels });
+    const s = await setup({ source });
+    const outcome = await s.service.promote({ requestId: randomUUID(), agentId: source.id, epic: "ASMA-100" });
+    expect(outcome).toMatchObject({ state: "promoted", native: { title: visible, titleAuto: sourceTitle } });
+    expect(s.send).toHaveBeenCalledOnce();
+  });
+
   it("promotes an exactly pinned compiled-in label, keeps the full revision and still promotes an unpinned one", async () => {
     const builtin = builtinCatalog(DEFAULT_SESSION_PROMPTS_YAML).builtin.revision;
     for (const pin of [builtin, null]) {
