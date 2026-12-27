@@ -143,10 +143,10 @@ source of authority.
 | **SWE** | The delivery seat. Implements one scoped task and produces its evidence. | builder; engineer |
 | **QA** | Independent task-level verification. A rejection returns rework to the fix owner. | tester; reviewer |
 | **AUD** | Independent audit of a change or delivery evidence beyond ordinary tests. | QA; reviewer |
-| **REV A**, **REV B** | Read-only PR reviewers: Simple/Medium use REV A; Complex uses both and a JUDGE from three distinct actual vendors, independent of writers. Risk adds specialists. | AUD; author |
-| **JUDGE** | The read-only deciding seat for Complex PRs; checks findings against the exact code after every required independent result is available. Simple/Medium use REV A as the deciding seat. | author; merger |
-| **REV SEC**, **REV DB** | Specialist read-only reviewers for security or database risk. | mandatory seats |
-| **PR Adam** | The coordinator for one PR review room; dispatches read-only review and SWE corrections. It never merges: the shared executor merges only under a configured grant and the shared gate. | JUDGE; merger |
+| **REV A** | Independent read-only checker who decides PR acceptance at every tier after verifying the required advisor evidence. | author, merger |
+| **REV B**, **JUDGE** | Historical PR reviewer and judge labels. Formal committees keep their own judge. | required PR seats |
+| **REV SEC**, **REV DB** | Read-only advisors required for applicable security and database risks. | general reviewers |
+| **PR Adam** | Historical coordinator for a PR review room. The advisory desk reports findings and the keeper routes comments to the delivery lead. | JUDGE; merger |
 | **Seat** | A persistent role occupant bound to one role slot. An idle seat remains reusable. | process; tab; TeamRun |
 | **TeamRun** | Execution state attached to one ticket workspace. It is not a topology node and not a container. | seat; workspace |
 

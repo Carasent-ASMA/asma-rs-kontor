@@ -1,5 +1,10 @@
 import type { OrganizationGroup, OrganizationRow } from "./session-organization";
 import { sessionKey } from "./session-organization";
+/** Whether a session row draws the line under it: not the last row, nor one over a top-level group, which draws its own. */
+export function sessionSeparated(next: OrganizationRow | { readonly kind: "result" } | undefined): boolean {
+  return next !== undefined && !(next.kind === "group" && next.depth === 0);
+}
+
 export function rowKey(row: OrganizationRow): string { return row.kind === "group" ? row.group.key : row.kind === "empty" ? `${row.parentKey}/empty` : sessionKey(row.entry.id); }
 export function siblingKeys(groups: readonly OrganizationGroup[], parentKey: string): string[] {
   if (parentKey === "root") return groups.map((group) => group.key);

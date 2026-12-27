@@ -11,7 +11,7 @@ import { isFolderProject } from "../shared/project-folders";
 import { folderIdentity, folderPlacement, folderToken, isAdamDesk, matchesFolder, verifySelection, type LibraryReader } from "./project-folders";
 import { summaryPinSchema, UNSUPPORTED } from "../shared/session-navigator";
 import { titleProblem } from "../shared/session-rename";
-import { resolveAsmaCommand } from "./asma-cli";
+import { asmaEnvironment, resolveAsmaCommand } from "./asma-cli";
 import { readConfig } from "./config";
 import { chatFleet, chatRoute, type ChatDefaults } from "./chat-route";
 import { contributeChatTitles, reconciledTitleRequest } from "./chat-title";
@@ -655,7 +655,10 @@ export async function reconciledCreationReadback(root: string, record: CreateRec
     return { refused: `${CREATION_MISMATCH} Its parent or supervisor changed.` };
   const { featureValues: _featureValues, ...base } = titled;
   const reconciled: CreateRecord["request"] = { ...base, labels: expectedLabels, provider, model, modeId: mode, effort };
-  if (readbackDifferences(agent, reconciled).length) return { refused: CREATION_MISMATCH };
+  // The visible name decides the chat key; a missing or different jira.issue label is repaired by Kontor, not here.
+  const readbackLabels = { ...expectedLabels };
+  delete readbackLabels["jira.issue"];
+  if (readbackDifferences(agent, { ...reconciled, labels: readbackLabels }).length) return { refused: CREATION_MISMATCH };
   return { request: reconciled, ...(provenance ? { historical: provenance } : {}), ...(legacySelfPromotion ? { legacySelfPromotion } : {}) };
 }
 
@@ -697,7 +700,7 @@ export function parseJiraSearchOutput(stdout: string): Omit<JiraSearchResult, "f
   return { issues: parsed.issues, hasMore: parsed.hasMore, nextPageToken: parsed.nextPageToken ?? null };
 }
 
-type JiraExecute = (file: string, args: readonly string[], options: { timeout: number; maxBuffer: number; encoding: "utf8" }) => Promise<{ stdout: string }>;
+type JiraExecute = (file: string, args: readonly string[], options: { timeout: number; maxBuffer: number; encoding: "utf8"; env: NodeJS.ProcessEnv }) => Promise<{ stdout: string }>;
 type AsmaCommand = () => Promise<string>;
 
 /** The CLI boundary, injectable so the contract can be tested without a live Jira or a child process. */
@@ -706,7 +709,7 @@ export async function runJiraSearch(input: JiraSearchInput, execute: JiraExecute
   try { file = await command(); }
   catch (error) { return { issues: [], hasMore: false, nextPageToken: null, failure: errorText(error) }; }
   try {
-    const { stdout } = await execute(file, jiraSearchArgs(input), { timeout: 15_000, maxBuffer: MAX_BYTES, encoding: "utf8" });
+    const { stdout } = await execute(file, jiraSearchArgs(input), { timeout: 15_000, maxBuffer: MAX_BYTES, encoding: "utf8", env: asmaEnvironment(file) });
     return { ...parseJiraSearchOutput(stdout), failure: null };
   } catch (error) { return { issues: [], hasMore: false, nextPageToken: null, failure: errorText(error) }; }
 }
@@ -868,9 +871,9 @@ export function createSessionCreateService(client: CreateClient, root: string, s
       // The operator can change the sidebar selection after dispatch. Check the recorded
       // destination on this host, even when the workspace still reports the same path.
       const hostId = (await library?.().catch(() => undefined))?.hostId;
-      const current = hostId && await folderIdentity(hostId, record.request.cwd).catch(() => null);
+      const current = hostId ? await folderIdentity(hostId, record.request.cwd).catch(() => null) : null;
       if (!current) return outcome(record, "unknown", agentId, "The project folder could not be verified. Check again.", differences);
-      if (current !== folderId(record.request.folderToken) || !matchesFolder(record.request.folderToken, workspace, record.request.cwd))
+      if (!current.includes(folderId(record.request.folderToken)) || !matchesFolder(record.request.folderToken, workspace, record.request.cwd))
         differences.push("The project or workspace differs from the selected placement.");
     }
     const pin = summaryPinSchema.safeParse(record.request.sourceSummary);

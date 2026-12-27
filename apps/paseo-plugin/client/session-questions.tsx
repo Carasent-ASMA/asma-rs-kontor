@@ -261,7 +261,7 @@ export function SessionQuestionsSheet({ questions, colors }: {
   const done = !!review && !busy && !running && Object.keys(results).length > 0;
   const summary = summaryText(review, results, done);
   const title = running ? "Answering pending permissions…" : done ? "Pending permissions settled" : review ? `Review ${plural(review.items.length, "pending permission request", "pending permission requests")}` : "Pending permissions";
-  const muted = { color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 };
+  const muted = { color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 };
 
   const footer = running
     ? <SheetFooter colors={colors} primary={{ testID: SESSION_QUESTIONS_CONFIRM_TEST_ID, label: "Answering…", disabled: true, onPress: () => {} }} />
@@ -286,13 +286,13 @@ export function SessionQuestionsSheet({ questions, colors }: {
           style={{ padding: 8, gap: 3, borderRadius: 7, borderWidth: 1, borderColor: item.supported ? colors.border : colors.statusWarning, backgroundColor: colors.surface1 }}>
           <Text numberOfLines={2} style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>{item.agentTitle}</Text>
           <Text style={muted}>{`${item.kind} · ${item.title}`}</Text>
-          <Text style={{ color: item.supported ? colors.foreground : colors.statusWarning, fontSize: 12, lineHeight: 17 }}>{item.supported ? item.label : "Needs the operator"}</Text>
+          <Text style={{ color: item.supported ? colors.foreground : colors.statusWarning, fontSize: 12, lineHeight: 16 }}>{item.supported ? item.label : "Needs the operator"}</Text>
           {!item.supported && item.reason ? <Text style={muted}>{item.reason}</Text> : null}
           {item.decision ? <View testID={`session-question-decision-${item.requestId}`} style={{ gap: 3, paddingTop: 4 }}>
-            <Text style={{ color: colors.foreground, fontSize: 12, fontWeight: "600" }}>What you need to decide</Text>
-            <Text style={{ color: colors.foreground, fontSize: 12, lineHeight: 18 }}>{item.decision.message}</Text>
+            <Text style={{ color: colors.foreground, fontSize: 12, lineHeight: 16, fontWeight: "600" }}>What you need to decide</Text>
+            <Text style={{ color: colors.foreground, fontSize: 12, lineHeight: 16 }}>{item.decision.message}</Text>
           </View> : null}
-          {result ? <Text role="status" style={{ color: result.outcome === "answered" ? colors.statusSuccess : result.outcome === "already-answered" ? colors.foregroundMuted : colors.statusWarning, fontSize: 12, lineHeight: 17 }}>
+          {result ? <Text role="status" style={{ color: result.outcome === "answered" ? colors.statusSuccess : result.outcome === "already-answered" ? colors.foregroundMuted : colors.statusWarning, fontSize: 12, lineHeight: 16 }}>
             {`${QUESTION_OUTCOME_LABELS[result.outcome]}${result.message ? ` · ${result.message}` : ""}`}
           </Text> : null}
           {result?.outcome === "uncertain" ? <View style={{ flexDirection: "row" }}>
@@ -302,7 +302,7 @@ export function SessionQuestionsSheet({ questions, colors }: {
         </View>;
       })}
     </View> : null}
-    {summary ? <Text testID="sessions-pending-questions-summary" role="status" accessibilityLiveRegion="polite" style={{ color: colors.foreground, fontSize: 12, lineHeight: 17 }}>{summary}</Text> : null}
-    {error ? <Text accessibilityRole="alert" style={{ color: colors.statusWarning, fontSize: 12, lineHeight: 17 }}>{error}</Text> : null}
+    {summary ? <Text testID="sessions-pending-questions-summary" role="status" accessibilityLiveRegion="polite" style={{ color: colors.foreground, fontSize: 12, lineHeight: 16 }}>{summary}</Text> : null}
+    {error ? <Text accessibilityRole="alert" style={{ color: colors.statusWarning, fontSize: 12, lineHeight: 16 }}>{error}</Text> : null}
   </OperationSheet>;
 }

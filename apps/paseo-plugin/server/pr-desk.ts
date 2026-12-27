@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
@@ -8,9 +9,12 @@ import { configuredRoot, readLiveReport, parseLiveAssignment, readReportFile } f
 import { projectDesk, type History } from "./desk-projection";
 export { projectDesk, deskTrend } from "./desk-projection";
 
-function deskDirectory(): string {
+export function deskDirectory(): string {
   const data = process.env.XDG_DATA_HOME || join(homedir(), ".local", "share");
-  const dir = process.env.PR_DESK_DIR || join(data, "paseo", "desk-projects", "PR-REVIEW");
+  // The desk inside the Kontor server, or the older one where that has never worked.
+  const own = join(data, "kontor", "review-desk");
+  const dir = process.env.PR_DESK_DIR
+    || (existsSync(join(own, "state.json")) ? own : join(data, "paseo", "desk-projects", "PR-REVIEW"));
   if (dir.startsWith("~/")) return join(homedir(), dir.slice(2));
   if (!isAbsolute(dir)) throw new Error("Invalid desk directory");
   return dir;

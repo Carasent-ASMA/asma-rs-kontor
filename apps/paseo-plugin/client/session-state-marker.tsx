@@ -25,10 +25,10 @@ export const SessionPulseContext = createContext({ live: false, visible: false }
  * animate stale data. */
 export const badgeStale = (stale: boolean | undefined, live: boolean | undefined): boolean => stale ?? live === false;
 
-export function SessionStatusIcon({ status, colors, size = 16, session = false, stale = false }: { status: StatusFilter; colors: Colors; size?: number; session?: boolean; stale?: boolean }) {
+export function SessionStatusIcon({ status, colors, size = 16, session = false, stale = false, ink }: { status: StatusFilter; colors: Colors; size?: number; session?: boolean; stale?: boolean; /** A selected control's own color, in place of the state's. */ ink?: string }) {
   return <View testID="session-state-marker" accessible={false} accessibilityElementsHidden importantForAccessibility="no-hide-descendants" aria-hidden
     style={{ width: size, height: Math.max(18, size), flexShrink: 0, alignItems: "center", justifyContent: "center" }}>
-    {session && status === "running"
+    {ink ? <Icon name={QUICK_FILTER_ICONS[status]} color={ink} size={size} /> : session && status === "running"
       ? <RunningSessionMark colors={colors} size={size} />
       : status === "running"
         ? stale

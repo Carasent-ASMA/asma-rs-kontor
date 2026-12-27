@@ -368,6 +368,76 @@ class RenderTests(PackCase):
         self.assertNotEqual(checked.returncode, 0)
         self.assertIn("project.cli.command", checked.stderr)
 
+    def test_cli_alias_is_validated_while_other_cli_keys_are_ignored(self) -> None:
+        config = self.config()
+        orchestration = config / "orchestration" / "orchestration.yml"
+        original = orchestration.read_text(encoding="utf-8")
+        verbs = "    verbs: [status, epic, task, git, fleet]\n"
+        self.assertIn(verbs, original)
+        orchestration.write_text(
+            original.replace(verbs, verbs + "    alias: example-cli\n"),
+            encoding="utf-8",
+        )
+        pack.load_config(config)
+        orchestration.write_text(
+            original.replace(
+                verbs,
+                verbs + "    alias: example-cli\n    future-key: {enabled: true}\n",
+            ),
+            encoding="utf-8",
+        )
+        pack.load_config(config)
+        for alias in ["kontor", "Bad", "example_cli", "example cli", "a;rm", "a" * 33]:
+            orchestration.write_text(
+                original.replace(verbs, verbs + f"    alias: '{alias}'\n"),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(pack.PackError, "project.cli.alias"):
+                pack.load_config(config)
+        orchestration.write_text(
+            original.replace(verbs, verbs + "    alias: [example]\n"),
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(pack.PackError, "project.cli.alias"):
+            pack.load_config(config)
+
+    def test_cli_env_file_is_validated_as_a_normal_relative_path(self) -> None:
+        config = self.config()
+        orchestration = config / "orchestration" / "orchestration.yml"
+        original = orchestration.read_text(encoding="utf-8")
+        # Satisfy the unrelated optional nested blocks required by load_config
+        # until the pre-existing schema/loader mismatch is resolved.
+        original = original.replace(
+            "  owner: Platform Owner\n",
+            "  owner: Platform Owner\n  commit_message: {}\n  work_prompt: {}\n",
+        )
+        verbs = "    verbs: [status, epic, task, git, fleet]\n"
+        self.assertIn(verbs, original)
+        orchestration.write_text(
+            original.replace(verbs, verbs + "    env_file: tools/cli/.env\n"),
+            encoding="utf-8",
+        )
+        pack.load_config(config)
+        for refused in [
+            "''",
+            "'/etc/login.env'",
+            "'../login.env'",
+            "'tools/../login.env'",
+            "'tools/./login.env'",
+            "'tools/login.env/'",
+            "'tools//login.env'",
+            "'tools\\\\login.env'",
+            '"tools/\\tlogin.env"',
+            "[tools/cli/.env]",
+            "null",
+        ]:
+            orchestration.write_text(
+                original.replace(verbs, verbs + f"    env_file: {refused}\n"),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(pack.PackError, "project.cli.env_file"):
+                pack.load_config(config)
+
     def test_an_unclosed_flow_sequence_is_refused(self) -> None:
         config = self.config()
         orchestration = config / "orchestration" / "orchestration.yml"
@@ -1052,6 +1122,47 @@ class ConfigRefusalRenderTests(PackCase):
         ):
             pack.load_config(config)
 
+    def test_optional_nested_schema_keys_are_checked_only_when_present(self) -> None:
+        config = self.copied_config("optional-nested")
+        pack.load_config(config)
+        orchestration = config / "orchestration" / "orchestration.yml"
+        original = orchestration.read_text(encoding="utf-8")
+        marker = "  owner: Platform Owner\n"
+        self.assertIn(marker, original)
+        for key, value in [("commit_message", "null"), ("work_prompt", "[not, mapping]")]:
+            orchestration.write_text(
+                original.replace(marker, marker + f"  {key}: {value}\n"),
+                encoding="utf-8",
+            )
+            with self.subTest(key=key), self.assertRaisesRegex(
+                pack.PackError, rf"project\.{key} must be a mapping"
+            ):
+                pack.load_config(config)
+        orchestration.write_text(
+            original.replace(
+                marker,
+                marker + "  commit_message: {}\n  work_prompt: {}\n",
+            ),
+            encoding="utf-8",
+        )
+        pack.load_config(config)
+        schema = config / "orchestration" / "orchestration.schema.yml"
+        schema.write_text(
+            schema.read_text(encoding="utf-8").replace(
+                "    commit_message:\n      required: []",
+                "    commit_message:\n      required: [prompt_file]",
+            ),
+            encoding="utf-8",
+        )
+        orchestration.write_text(
+            original.replace(marker, marker + "  commit_message: {}\n"),
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(
+            pack.PackError, r"project\.commit_message is missing prompt_file"
+        ):
+            pack.load_config(config)
+
     def test_direct_load_refuses_a_missing_pr_desk_settings_reference(self) -> None:
         config = self.copied_config("missing-pr-desk-settings")
         orchestration = config / "orchestration" / "orchestration.yml"
@@ -1188,11 +1299,13 @@ class ConfigRefusalRenderTests(PackCase):
                 fleet_files = {
                     fleet / name: (REPO_ROOT / "workflow/skills" / fleet / name).read_bytes()
                     for name in (
-                        "__init__.py", "__main__.py", "continuation.py", "defaults.py",
+                        "__init__.py", "__main__.py", "apply.py", "continuation.py", "defaults.py",
+                        "edit.py",
                         "project_checkpoint.py", "tpm_supervision.py",
-                        "direct.py", "dispatch.py", "foreground.py", "guidance.py", "project.py",
+                        "direct.py", "dispatch.py", "follow.py", "foreground.py", "guidance.py", "project.py",
                         "notice.py", "release.py",
                         "replica.py", "reply.py", "review.py", "supervision.py", "tracking.py", "watcher.py",
+                        "plan_graph.py", "plan_graph_scope.py",
                     )
                 }
                 additions = {
@@ -2347,14 +2460,25 @@ class CheckTests(PackCase):
             relative="_docs/plans/plan-example.md",
         )
         self.router(project, [("Example plan", "plans/plan-example.md")])
+        marker = self.tmp / "asma-validator-args.txt"
+        validator = self.tmp / "asma-validator.py"
+        validator.write_text(
+            "import sys\n"
+            "from pathlib import Path\n"
+            f"Path({str(marker)!r}).write_text('\\n'.join(sys.argv[1:]), encoding='utf-8')\n",
+            encoding="utf-8",
+        )
         result = self.run_pack(
             "--config-dir",
             str(config),
             "check",
             str(project),
-            env=clean_env(ASMA_PLAN_GRAPH_VALIDATOR=str(PACK)),
+            env=clean_env(ASMA_PLAN_GRAPH_VALIDATOR=str(validator)),
         )
         self.assertEqual(result.returncode, 0, result.stderr)
+        arguments = marker.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(arguments[:3], ["--project-key", "EXM", "validate"])
+        self.assertTrue(arguments[-1].endswith("plan-example.md"), arguments)
 
     def test_a_neutral_validator_name_is_supported(self) -> None:
         config = self.config()

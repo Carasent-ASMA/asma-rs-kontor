@@ -44,8 +44,8 @@ function Paging({ page, count, onPage, colors, label }: { page: number; count: n
 function CardButton({ title, meta, detail, accessibilityLabel, onPress, colors }: { title: string; meta: string; detail?: string; accessibilityLabel: string; onPress: () => void; colors: Colors }) {
   return <Pressable accessibilityRole="button" accessibilityLabel={accessibilityLabel} onPress={onPress} style={{ minHeight: 44, flexGrow: 1, flexBasis: 220, padding: 10, gap: 2, justifyContent: "center", borderWidth: 1, borderColor: colors.border, borderRadius: 8, backgroundColor: colors.surface1 }}>
     <Text numberOfLines={1} style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>{title}</Text>
-    <Text numberOfLines={2} style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>{meta}</Text>
-    {detail ? <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>{detail}</Text> : null}
+    <Text numberOfLines={2} style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{meta}</Text>
+    {detail ? <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{detail}</Text> : null}
   </Pressable>;
 }
 function Grid({ children }: { children: ReactNode }) {

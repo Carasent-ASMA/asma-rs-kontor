@@ -54,6 +54,8 @@ export function useStartSwitchArchive(hostId: string, directory: DirectoryState,
   });
   const onArchive = async (entry: DirectoryEntry) => {
     if (!online || active.current || lifecycle.busy || lifecycle.running || entry.archivedAt !== null || held.hostId === hostId && held.revisions[entry.id] === entry.updatedAt) return;
+    // A row from before a project change must not archive a session this project no longer shows.
+    if (folder && !folder.includes(entry)) return;
     const ticket = { hostId, id: entry.id, updatedAt: entry.updatedAt, folderId: folder?.project?.id };
     active.current = ticket; parent.current = ticket; setPending(ticket); setNotice(null);
     const result = await lifecycle.prepare("archive", "filtered", [entry.id]);

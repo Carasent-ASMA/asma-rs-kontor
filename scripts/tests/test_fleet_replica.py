@@ -99,10 +99,12 @@ class Realm:
         self.writes: list[str] = []
 
     def sync(self, *, authorized: bool = True, port: str = "7717",
-             expected: str = digest(FLEET)) -> Document:
+             expected: str = digest(FLEET),
+             approved_orchestration: str | None = None) -> Document:
         """Use the real adapter, with no network or provider calls."""
         return replicate(
             self.root, self.state, REALM, expected,
+            approved_orchestration_hash=approved_orchestration,
             authorized=authorized, kontor=self.kontor,
             receipt_dir=self.receipts,
             base_url="http://127.0.0.1:" + port,
@@ -162,9 +164,10 @@ class Realm:
 
     def candidate(self, cmd: str, flags: dict[str, str]) -> Document:
         """Hash the preview and simulate failures at release boundaries."""
-        assert flags["--fleet"].encode() == FLEET
-        assert flags["--orchestration"] == "realm\n"
-        assert flags["--core-team"] == "roster\n"
+        assert flags["--fleet"].encode() == self.files["fleet.yml"]
+        assert flags["--orchestration"].encode() == self.files[
+            "orchestration/orchestration.yml"]
+        assert flags["--core-team"].encode() == self.files["teams/core-team.yml"]
         new = manifest(self.files, self.fault)
         preview = digest({
             "schema_version": 1, "operation": "fleet_bundle_preview",
@@ -286,3 +289,42 @@ def test_lost_acknowledgment_reconciles_on_retry(
     realm.fault = ""
     assert realm.sync()["status"] == "unchanged"
     assert len(realm.writes) == 2
+
+
+def test_changed_orchestration_needs_its_approved_hash(realm: Realm) -> None:
+    """Every other caller stays refused until it names the exact new hash."""
+    changed = b"realm with another setting\n"
+    (realm.root / "orchestration/orchestration.yml").write_bytes(changed)
+    realm.files["orchestration.yml"] = changed
+    realm.files["orchestration/orchestration.yml"] = changed
+    refused = realm.sync()
+    assert refused["status"] == "held"
+    assert "fleet inputs differ from realm projection" in refused["reason"]
+    assert "orchestration/orchestration.yml" in refused["reason"]
+    assert not realm.writes
+    wrong = realm.sync(approved_orchestration="0" * 64)
+    assert wrong["status"] == "held"
+    assert "approved orchestration hash mismatch" in wrong["reason"]
+    assert not realm.writes
+    accepted = realm.sync(approved_orchestration=digest(changed))
+    assert accepted["status"] == "activated"
+    assert len(set(realm.writes)) == 2
+    again = realm.sync(approved_orchestration=digest(changed))
+    assert again["status"] == "unchanged"
+    assert len(realm.writes) == 2
+
+
+@pytest.mark.parametrize("fault, name", [
+    ("roster", "orchestration/teams/core-team.yml"),
+    ("role", "orchestration/teams/core-team.yml"),
+    ("source", "packs/profiles.yml"),
+])
+def test_preview_refusal_names_the_changed_file(
+    realm: Realm, fault: str, name: str,
+) -> None:
+    """A change beyond the allowed manifest fields is refused by file name."""
+    realm.fault = fault
+    refusal = realm.sync()
+    assert refusal["status"] == "held"
+    assert name in refusal["reason"]
+    assert not realm.writes

@@ -3,7 +3,7 @@ import { Pressable, Text, View } from "react-native";
 import { TextInput } from "@getpaseo/plugin/client/react-native";
 import { CountFilter, filterRow } from "./count-filter";
 import { compactCount } from "./capacity-view";
-import { Action, Copy, DisclosureChevron, NO_PRESS_DELAY, type Colors } from "./page-controls";
+import { Action, CONTROL_HEIGHT, Copy, DisclosureChevron, NO_PRESS_DELAY, type Colors } from "./page-controls";
 import { SourceEvidence } from "./source-details";
 import { sourceHealth, statuses, type Catalog, type Health, type SourceHealth } from "./source-health";
 import { shortDates } from "./page-data";
@@ -67,7 +67,7 @@ export function SourceLookup(props: Catalog & LookupProps & { colors: Colors }) 
     </View>
     <TextInput placeholder="Search title or issue key" accessibilityLabel="Search title or issue key" value={view.query}
       onChangeText={query => change({ query })} placeholderTextColor={colors.foregroundMuted}
-      style={{ color: colors.foreground, minHeight: 44, borderWidth: 1, borderColor: colors.border, paddingHorizontal: 10, borderRadius: 8 }} />
+      style={{ color: colors.foreground, minHeight: CONTROL_HEIGHT, borderWidth: 1, borderColor: colors.border, paddingHorizontal: 10, borderRadius: 8 }} />
     <View style={filterRow}>
       {(Object.keys(groups) as Kind[]).map(kind => {
         const count = all.filter(r => r.source.kind === kind).length;
@@ -94,7 +94,7 @@ export function SourceLookup(props: Catalog & LookupProps & { colors: Colors }) 
             padding: 6, backgroundColor: open || pressed ? colors.surface2 : undefined })}>
           <View style={{ flex: 1, gap: 2 }}>
             <Text style={{ color: colors.foreground, fontSize: 14, fontWeight: "500" }}>{title}</Text>
-            <Text style={{ color: item.problem ? colors.foreground : colors.foregroundMuted, fontSize: 12 }}>{caption(item)}</Text>
+            <Text style={{ color: item.problem ? colors.foreground : colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{caption(item)}</Text>
           </View>
           <DisclosureChevron open={open} colors={colors} />
         </Pressable>

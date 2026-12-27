@@ -8,7 +8,7 @@ import { checkCreate, executeCreate, featureValuesProblem, issueDesk, issueTopic
   type ChatProfile, type CreateRequest, type CreateFeature, type CreateOptions, type CreateOutcome, type CreateProvider, type CreateRole, type CreateScope, type CreateStart, type FeatureValues, type JiraIssue } from "../shared/session-create";
 import type { NewLeadDefault } from "../shared/organization";
 import type { SummaryRevision } from "../shared/session-navigator";
-import { Action, COARSE_POINTER, Copy, IconButton, type Colors } from "./page-controls";
+import { Action, COARSE_POINTER, CONTROL_HEIGHT, Copy, IconButton, type Colors } from "./page-controls";
 import { readableInk } from "./session-status-ink";
 import { prefixBeforeSeparator } from "./session-organization";
 import type { CreateOptionsState } from "./start-switch-sheet";
@@ -204,7 +204,7 @@ export function NewLsaForm({ quickChat = false, quickTarget, hostId, colors, com
   const opening = useRef<string | null>(null);
   const [openState, setOpenState] = useState<{ requestId: string; status: "opening" | "opened" | "handed" | "failed"; message?: string } | null>(null);
   const tall = compact || COARSE_POINTER;
-  const muted = { color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 } as const;
+  const muted = { color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 } as const;
   // The footer stays outside the scroll so Create is never below the fold of a short panel.
   // The scroll's bottom inset lets its last line rise fully above the footer.
   const wrap = (children: React.ReactNode, footer?: React.ReactNode, chip: React.ReactNode = null, note: string | null = null) => <>
@@ -212,7 +212,7 @@ export function NewLsaForm({ quickChat = false, quickTarget, hostId, colors, com
     <ScrollView testID="kontor-new-lsa" keyboardShouldPersistTaps="handled" style={{ flexGrow: 0, flexShrink: 1 }} contentContainerStyle={{ gap: 8, padding: 6, paddingBottom: 24 }}>{header === undefined ? chip : null}{children}</ScrollView>
     {footer ? <View style={{ gap: 2, paddingHorizontal: 6, paddingTop: 6, borderTopWidth: 1, borderColor: colors.border }}>
       <View style={{ flexDirection: "row", justifyContent: "space-between", gap: 8 }}>{footer}</View>
-      {note ? <Text testID="kontor-new-lsa-footer-note" style={{ color: colors.foregroundMuted, fontSize: 11, textAlign: "center" }}>{note}</Text> : null}
+      {note ? <Text testID="kontor-new-lsa-footer-note" style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16, textAlign: "center" }}>{note}</Text> : null}
     </View> : null}
   </>;
 
@@ -571,8 +571,8 @@ export function NewLsaForm({ quickChat = false, quickTarget, hostId, colors, com
     settings.save({ newLeadDefault }).then((ok) => { if (!ok && isCurrent()) setDefaultProblem(failed); });
   };
   const fromJira = choice.start === FROM_JIRA;
-  const input = { color: colors.foreground, fontSize: 13, minHeight: tall ? 44 : 34, paddingHorizontal: 9, borderWidth: 1, borderColor: colors.border, borderRadius: 6 } as const;
-  const heading = { color: colors.foreground, fontSize: 12, fontWeight: "600" } as const;
+  const input = { color: colors.foreground, fontSize: 13, minHeight: CONTROL_HEIGHT, paddingHorizontal: 9, borderWidth: 1, borderColor: colors.border, borderRadius: 6 } as const;
+  const heading = { color: colors.foreground, fontSize: 12, lineHeight: 16, fontWeight: "600" } as const;
   const pick = (issue: JiraIssue) => {
     const desk = issueDesk(ready.desks, issue).desk;
     set({ issueKey: issue.key, picked: issue, jiraTopic: draft.issueKey === issue.key ? draft.jiraTopic : undefined, ...(desk ? { projectId: desk.projectId } : {}) });
@@ -598,7 +598,7 @@ export function NewLsaForm({ quickChat = false, quickTarget, hostId, colors, com
   const chip = <View style={{ alignSelf: header === undefined ? "flex-end" : "auto", alignItems: "flex-end", gap: 2, flexShrink: 1, maxWidth: "62%" }}>
     <Pressable ref={lastPicker.current === "model" ? pickerReturn : undefined} testID="kontor-new-lead-model" accessibilityRole="button" onPress={() => setPicker("model")}
       accessibilityLabel={`Model: ${choice.model ? `${choice.model.label}, ${choice.model.id}` : "none chosen"}${chipDetail ? `, ${chipDetail}` : ""}${fast ? ", Fast" : ""}${tag ? `, ${tag}` : ""}. Change model`}
-      style={{ maxWidth: "100%", minHeight: tall ? 44 : 36, flexDirection: "row", alignItems: "center", gap: 8, paddingLeft: 8, paddingRight: 16, paddingVertical: 4, borderWidth: 1, borderColor: colors.border, borderRadius: 8 }}>
+      style={{ maxWidth: "100%", minHeight: CONTROL_HEIGHT, flexDirection: "row", alignItems: "center", gap: 8, paddingLeft: 8, paddingRight: 16, paddingVertical: 2, borderWidth: 1, borderColor: colors.border, borderRadius: 8 }}>
       <VendorMark vendor={modelVendor(choice.model?.id ?? null)} colors={colors} size={18} />
       <View style={{ flexShrink: 1 }}>
         <Text numberOfLines={1} style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>{choice.model ? modelAlias(choice.model.id) : "Choose model"} ▾</Text>
@@ -607,14 +607,14 @@ export function NewLsaForm({ quickChat = false, quickTarget, hostId, colors, com
       {/* The corner is reserved in either speed, so marking Fast never resizes the button. */}
       {fast ? <View testID="kontor-new-lead-model-fast" aria-hidden style={{ position: "absolute", top: 3, right: 3 }}><Icon name="Zap" size={10} color={colors.foreground} /></View> : null}
     </Pressable>
-    {tag ? <Text testID="kontor-new-lead-model-tag" style={{ color: colors.foregroundMuted, fontSize: 11 }}>{tag}</Text> : null}
+    {tag ? <Text testID="kontor-new-lead-model-tag" style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{tag}</Text> : null}
   </View>;
   const toggle = (key: "details") => setOpen(open === key ? null : key);
   // A source from the listed sessions is drawn on the shared row; a host-wide search result keeps its title and state.
   const listed = source ? sources?.find((entry) => entry.id === source.entry.id) ?? null : null;
   const clearSource = () => { setSource(null); setSourceProblem(null); set({ sourceAgentId: undefined }); };
-  const line = { flexDirection: "row", alignItems: "center", gap: 8, minHeight: tall ? 44 : 32 } as const;
-  const value = { flexShrink: 1, color: colors.foreground, fontSize: 12 } as const;
+  const line = { flexDirection: "row", alignItems: "center", gap: 8, minHeight: CONTROL_HEIGHT } as const;
+  const value = { flexShrink: 1, color: colors.foreground, fontSize: 12, lineHeight: 16 } as const;
   const inFolder = isFolderProject(choice.desk?.projectId);
   const deskName = choice.desk?.project ?? null;
   const deskRule = choice.issue && choice.desk ? `Desk: ${choice.desk.project}, because ${choice.issue.key} is ${choice.issue.epic ? "an epic" : `a ${choice.issue.type} without an active parent epic`}.`
@@ -664,7 +664,7 @@ export function NewLsaForm({ quickChat = false, quickTarget, hostId, colors, com
       {choice.issue ? <Text selectable numberOfLines={2} style={{ color: colors.foreground, fontSize: 13 }}>{choice.issue.key} · {choice.issue.summary}</Text> : null}
       {choice.issue ? <Text style={muted}>{choice.issue.type} · {choice.issue.status}</Text> : null}
       <Action ref={lastPicker.current === "jira" ? pickerReturn : undefined} label={choice.issue ? "Change Jira issue" : "Choose Jira issue"} colors={colors} onPress={() => setPicker("jira")} />
-      {ready.jiraProblem ? <Text testID="kontor-new-lsa-jira" style={{ color: colors.statusWarning, fontSize: 12 }}>{ready.jiraProblem}</Text> : null}
+      {ready.jiraProblem ? <Text testID="kontor-new-lsa-jira" style={{ color: colors.statusWarning, fontSize: 12, lineHeight: 16 }}>{ready.jiraProblem}</Text> : null}
       {choice.issue ? <View style={{ gap: 4 }}>
         <Text style={heading}>Topic</Text>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
@@ -680,14 +680,14 @@ export function NewLsaForm({ quickChat = false, quickTarget, hostId, colors, com
       <TextInput testID="kontor-new-lsa-topic" accessibilityLabel="Topic" placeholder={source ? "What this lead is about" : "Named from your conversation"} autoFocus={!compact} maxLength={TOPIC_MAX} value={draft.topic}
         onChangeText={(topic) => set({ topic })} onSubmitEditing={() => { if (!problem) submit(); }} returnKeyType="go"
         placeholderTextColor={colors.foregroundMuted} style={input} />
-      {!source && (choice.desk?.kind === "adam" || isFolderProject(choice.desk?.projectId)) ? <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
+      {!source && (choice.desk?.kind === "adam" || isFolderProject(choice.desk?.projectId)) ? <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>
         Renaming the chat yourself keeps your title.
       </Text> : null}
     </View>}
     <View style={{ gap: 4 }}>
       <View style={{ flexDirection: "row", alignItems: "baseline", gap: 6 }}>
         <Text style={{ ...heading, flex: 1 }}>Source session</Text>
-        <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>Optional</Text>
+        <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>Optional</Text>
       </View>
       {listed ? <DenseSessionRow testID="kontor-source-selected" entry={listed} colors={colors} clock={clock} opened={opened?.get(listed.id) ?? null}
         mode={{ kind: "open", actions: <IconButton label="Clear source" icon="X" colors={colors} onPress={clearSource} /> }} onPress={() => setPicker("source")} />
@@ -702,7 +702,7 @@ export function NewLsaForm({ quickChat = false, quickTarget, hostId, colors, com
         : <Action ref={lastPicker.current === "source" ? pickerReturn : undefined} label="Choose source session" colors={colors} onPress={() => setPicker("source")} />}
       {source?.summary ? <View testID="kontor-source-summary" style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
         <Icon name="FileText" size={14} color={readableInk(colors.accent, colors)} />
-        <Text style={{ color: readableInk(colors.accent, colors, 4.5), fontSize: 12 }}>Saved summary r{source.summary.revision}</Text>
+        <Text style={{ color: readableInk(colors.accent, colors, 4.5), fontSize: 12, lineHeight: 16 }}>Saved summary r{source.summary.revision}</Text>
       </View> : source ? <Text style={muted}>No saved summary: the lead copies this session's last assistant message before its first task.</Text> : null}
     </View>
     <View style={{ gap: 4 }}>
@@ -710,7 +710,7 @@ export function NewLsaForm({ quickChat = false, quickTarget, hostId, colors, com
       <Text selectable testID="kontor-new-lsa-title" style={{ color: choice.title ? colors.foreground : colors.foregroundMuted, fontSize: 13, paddingHorizontal: 9, paddingVertical: 8, borderRadius: 6, backgroundColor: colors.surface2 }}>
         {choice.title || (fromJira ? "Choose a Jira issue to see the title." : "Type a topic to see the title.")}</Text>
     </View>
-    {choice.mode?.dangerous ? <Text testID="kontor-new-lsa-danger" style={{ color: colors.statusWarning, fontSize: 12 }}>⚠ {choice.mode.label} is marked dangerous by this provider.</Text> : null}
+    {choice.mode?.dangerous ? <Text testID="kontor-new-lsa-danger" style={{ color: colors.statusWarning, fontSize: 12, lineHeight: 16 }}>⚠ {choice.mode.label} is marked dangerous by this provider.</Text> : null}
     {/* How the lead is bound and how its persona arrives stay one tap away; the behavior is the same either way. */}
     <Disclosure testID="kontor-new-lead-details" label="Details" value="How this lead starts" open={open === "details"} onToggle={() => toggle("details")} colors={colors} tall={tall}>
       <View testID="kontor-new-lead-details-body" style={{ gap: 4 }}>
@@ -731,13 +731,13 @@ export function NewLsaForm({ quickChat = false, quickTarget, hostId, colors, com
     {ready.providers.some((provider) => provider.status === "unavailable") ? <Text style={muted}>Some providers are unavailable.</Text> : null}
     {/* The hint keeps one line even when empty, so a one-line hint arriving or clearing never moves the footer. */}
     <View style={{ minHeight: 17 }}>
-      {hint ? <Text testID="kontor-new-lsa-problem" accessibilityLiveRegion="polite" style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>{hint}</Text> : null}
+      {hint ? <Text testID="kontor-new-lsa-problem" accessibilityLiveRegion="polite" style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{hint}</Text> : null}
     </View>
   </>, <>
       <Action small label="Cancel" colors={colors} onPress={onCancel} />
       <Pressable testID="kontor-new-lsa-create" accessibilityRole="button" accessibilityLabel={`Create ${choice.title || "lead"}`} accessibilityHint={problem ?? undefined} accessibilityState={{ disabled: !!problem }} aria-disabled={!!problem}
-        disabled={!!problem} onPress={() => void submit()} style={{ minHeight: tall ? 44 : 30, paddingHorizontal: 12, borderRadius: 6, justifyContent: "center", backgroundColor: problem ? colors.surface2 : colors.accent, opacity: problem ? 0.6 : 1 }}>
-        <Text style={{ color: problem ? colors.foregroundMuted : colors.accentForeground, fontSize: 12, fontWeight: "600" }}>Create lead</Text>
+        disabled={!!problem} onPress={() => void submit()} style={{ minHeight: CONTROL_HEIGHT, paddingHorizontal: 12, borderRadius: 6, justifyContent: "center", backgroundColor: problem ? colors.surface2 : colors.accent, opacity: problem ? 0.6 : 1 }}>
+        <Text style={{ color: problem ? colors.foregroundMuted : colors.accentForeground, fontSize: 12, lineHeight: 16, fontWeight: "600" }}>Create lead</Text>
       </Pressable>
   </>, chip, source?.summary ? "Source summary is attached before the first task." : null);
 }

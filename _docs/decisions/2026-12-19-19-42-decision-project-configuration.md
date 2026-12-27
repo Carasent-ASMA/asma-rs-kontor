@@ -1,6 +1,8 @@
 # Keep reusable delivery services in Kontor
 
-> **Status:** Proposed
+> **Status:** Accepted
+>
+> **Approved by:** Configured platform owner on 2026-12-24
 >
 > **Date:** 2026-12-19 19:42 CET
 >
@@ -40,6 +42,32 @@ an authorized daemon service. Only governed orchestration transfers
 deterministic ownership of the task graph to the daemon. Never start a
 second scheduler to compensate for a missing service.
 
+<a id="DEC-02"></a>
+
+The `kontor` command line is the home of every reusable delivery command: Git
+and worktrees, tracker, plans, fleet, state cleanup, evidence, documentation
+publishing, reports and prompts. A project that has its own command line moves
+these commands into Kontor one group at a time. Commands that only one project
+needs stay with that project.
+
+Names, identifiers, addresses, tracker fields and limits that differ between
+projects are read from the selected configuration folder. A missing value is
+refused by name. Kontor never falls back to another project's value.
+
+<a id="DEC-03"></a>
+
+People must not notice the move. While it runs, the project's own program stays
+the entry point and hands each moved command to `kontor`. Kontor never calls the
+project's program. A command group is handed over only when tests show that the
+Kontor version does the same work. The old code is removed in a later release.
+
+<a id="DEC-04"></a>
+
+The installed program supplies its own shell completion from its command list.
+Nobody maintains a second list. A project can configure one alias name for
+`kontor`. Without that setting there is no alias. The project turns it on when
+Kontor covers the commands its people use.
+
 ## Consequences
 
 A new project can exercise the workflow pack independently. A host supplies
@@ -54,6 +82,11 @@ A central project hierarchy dictates where unrelated owners store files.
 Copying a watcher into each project splits eligibility and recovery checks.
 Requiring governed orchestration for each helper would make a local
 configuration read depend on daemon availability.
+
+Keeping two command lines means every shared fix is made twice.
+Copying the project's program into the workflow pack moves the files but keeps
+one project's values in shared code.
+Turning the alias on from the first day hides commands that have not moved yet.
 
 ## Evidence
 

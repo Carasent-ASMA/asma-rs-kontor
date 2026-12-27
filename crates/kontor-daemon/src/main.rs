@@ -460,6 +460,19 @@ async fn serve(
             daemon.state(),
         ));
     }
+    // The review desk gives advice on GitHub and touches no Realm state. Without
+    // its settings file it does nothing.
+    if let Some(folder) = &daemon.config().config_dir {
+        tokio::spawn(kontor_review_desk::live::run(
+            folder.clone(),
+            Some(daemon.config().state_root.clone()),
+            daemon.state().signals().stops(),
+        ));
+        tokio::spawn(kontor_review_desk::keeper::run(
+            folder.join("orchestration/pr-keeper.yml"),
+            daemon.state().signals().stops(),
+        ));
+    }
     let _succession_supervisor = daemon.spawn_succession_supervisor(daemon.jira_reconciler());
     let _completion_scanner = daemon.spawn_completion_scanner(COMPLETION_SCAN_INTERVAL);
     let _admission_reconciler = daemon.spawn_admission_reconciler(COMPLETION_SCAN_INTERVAL);
