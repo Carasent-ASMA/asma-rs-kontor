@@ -103,7 +103,9 @@ class Kontor:
             assert Path(args[0]) == self.program
             assert Path(args[2]) == self.config
             if self.fault == "desk":
-                return subprocess.CompletedProcess(args, 1, b'{"error":"unknown field ccompanies"}', b"")
+                return subprocess.CompletedProcess(
+                    args, 1, b'{"error":"unknown field ccompanies"}\nERROR kontor_daemon the command did not run\n', b""
+                )
             return subprocess.CompletedProcess(args, 0, b'{"warnings":[]}', b"")
         if args[0] == "/bin/launchctl":
             self.events.append(args[1])
