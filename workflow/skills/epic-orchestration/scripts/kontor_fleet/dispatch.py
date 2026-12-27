@@ -3522,10 +3522,6 @@ def _dispatch(
                 for item in prior if "pool_proof" in item),
             "Account pool decision expired.",
         )
-        _deadline(
-            {"expires_at": route["receipt"]["body"]["selected_validity"]["valid_until"]},
-            _CHECKS_EXPIRED if bundle_role else "Placement window expired.",
-        )
         _deadline(place)
 
     def denied_accounts():
@@ -4076,18 +4072,17 @@ def _dispatch(
                 attempts.pop()
                 _save(project, goal, state, "capacity")
                 raise
-            if "reuse" in attempt:
-                if initiator is not None:
-                    with guidance._history(project, wait=False) as db:
-                        _check_pending(db, goal, slot, state)
-                    _release_guarded(project, goal, state, authorize)
-                if initiator is not None or bundle_role:
-                    _deadline(place)
-                    route_window = route["receipt"]["body"]["selected_validity"]
-                    _deadline(
-                        {"expires_at": route_window["valid_until"]},
-                        _CHECKS_EXPIRED if bundle_role else "Placement window expired.",
-                    )
+            if initiator is not None:
+                with guidance._history(project, wait=False) as db:
+                    _check_pending(db, goal, slot, state)
+                _release_guarded(project, goal, state, authorize)
+            if initiator is not None or bundle_role:
+                _deadline(place)
+                route_window = route["receipt"]["body"]["selected_validity"]
+                _deadline(
+                    {"expires_at": route_window["valid_until"]},
+                    _CHECKS_EXPIRED if bundle_role else "Placement window expired.",
+                )
             if "reuse" not in attempt:
                 if "correction" in attempt:
                     if correction_ready(
