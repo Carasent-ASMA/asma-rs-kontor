@@ -19,11 +19,12 @@ import tempfile
 import time
 import uuid
 from contextlib import closing
+from contextvars import ContextVar
 from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import continuation, direct, follow, guidance, notice, reply, supervision
+from . import continuation, direct, follow, guidance, notice, reply, supervision, verified_qa
 
 # Only these native adapters provide independent first-turn payload evidence.
 _POOL_PROVIDERS = frozenset({"codex", "claude"})
@@ -31,13 +32,14 @@ _SWITCH_REASONS = {"capacity", "handoff", "pool_exhausted"}
 _SWITCH_READBACK_SECONDS = 15
 _SEND_READBACK_SECONDS = 20
 _SEND_READBACK_INTERVAL = 1.0
+_LEAD_CORRECTION_NOTE = guidance._LEAD_CORRECTION_NOTE
 _SEND_READBACK_NOTE = (
     "The work was handed to Paseo, is not confirmed yet, Kontor keeps checking, "
-    "do not send it again."
+    "do not send it again. " + _LEAD_CORRECTION_NOTE
 )
 _LEAD_RESTART_NOTE = (
     "Kontor restarts this worker in the same chat after a short connection error, "
-    "normally within 2 minutes; wait that long."
+    "normally within 2 minutes; wait that long. " + _LEAD_CORRECTION_NOTE
 )
 _ZERO_SUB_CONTINUE = (
     "You were interrupted by a usage limit; that has been sorted out. "
@@ -67,6 +69,19 @@ _WORKER_BUSY = (
 _WORKER_LIMIT = (
     "This worker reached a usage limit. Archive this worker and run the command again. "
     "A fresh worker starts then."
+)
+_SLOW_READS_LIMIT = 180
+_CHECKS_EXPIRED = (
+    f"The checks took longer than {direct.MAX_AGE} seconds; nothing was sent. "
+    "Run the same command again."
+)
+_SLOW_CHECKS_EXPIRED = (
+    f"The checks took longer than {_SLOW_READS_LIMIT} seconds; nothing was sent. "
+    "Run the same command again."
+)
+_SEAT_FALLBACK = (
+    "The checks could not be completed; nothing was sent. "
+    "Run the same command again."
 )
 
 
@@ -106,6 +121,48 @@ def _rows(*args: str) -> list[dict]:
     rows = _paseo(*args)
     require(isinstance(rows, list), "Expected native placement records.")
     return [direct._mapping(row) for row in rows]
+
+
+# One watcher round reads the project and workspace lists once for all jobs.
+# A restart never uses them: it starts its own list before each check.
+_listing = ContextVar("listing", default=None)
+
+
+def _listed(*args: str) -> list[dict]:
+    shared = _listing.get()
+    if shared is None:
+        return _rows(*args)
+    if args not in shared:
+        shared[args] = _rows(*args)
+    return shared[args]
+
+
+def _fresh_listing() -> None:
+    """A restart or a send never reads the round's shared lists."""
+    if _listing.get() is not None:
+        _listing.set(None)
+
+
+_SEAT_ID = re.compile(
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.IGNORECASE
+)
+
+
+def _seat_reason(error: BaseException, hidden: tuple[object, ...] = ()) -> str:
+    """Keep a real refusal reason, without ids, paths or account names."""
+    message = str(error).strip()
+    secrets = tuple(item for item in hidden if isinstance(item, str) and len(item) > 3)
+    if (
+        not isinstance(error, ValueError)
+        or not message
+        or "/" in message
+        or "\\" in message
+        or _SEAT_ID.search(message)
+        or any(item in message for item in secrets)
+        or any(ord(char) < 32 for char in message)
+    ):
+        return _SEAT_FALLBACK
+    return message
 
 
 def _session_key(key: str) -> None:
@@ -150,17 +207,47 @@ def _named_place(place, settings):
     return dict(place, project_name=name)
 
 
-def _resolved_place(placement, settings):
+def _placement(placement):
     common = {"project_id", "workspace_id", "cwd", "commit", "task", "expires_at"}
     epic, ticket = common | {"epic"}, common | {"ticket_topic"}
-    place = guidance._fields(
+    return guidance._fields(
         placement,
         epic,
         ticket,
         epic | {"instruction_digest"},
         ticket | {"instruction_digest"},
+        epic | {"qa_bundle", "qa_digest"},
+        ticket | {"qa_bundle", "qa_digest"},
+        epic | {"aud_bundle", "aud_digest"},
+        ticket | {"aud_bundle", "aud_digest"},
     )
+
+
+def _resolved_place(placement, settings):
+    place = _placement(placement)
     return _named_place(place, settings)
+
+
+def _verified_bundle(place: dict) -> bool:
+    return verified_qa.bundle_role(place) is not None
+
+
+def _check_verified_qa(place: dict) -> None:
+    """Recheck the owner pin and clean exact linked checkout before an effect."""
+    if not _verified_bundle(place):
+        return
+    try:
+        verified_qa.require_pin(place)
+        verified_qa.checkout(
+            Path(place["cwd"]), place["commit"], timeout=_CHECKOUT_SECONDS
+        )
+    except ValueError as error:
+        reason = str(error)
+        if reason == "Checkout read timed out.":
+            raise DispatchError(_CHECKOUT_TIMEOUT + ".") from None
+        if reason in ("Checkout or branch changed.", "Checkout is not clean."):
+            raise DispatchError("Checkout changed. Preserve work.") from None
+        raise DispatchError(reason) from None
 
 
 def _checkout_changed_reason(place):
@@ -189,6 +276,9 @@ def _checkout_changed_reason(place):
 
 
 def _require_clean_checkout(place):
+    if _verified_bundle(place):
+        _check_verified_qa(place)
+        return
     try:
         _, status = continuation.snapshot(place, timeout=_CHECKOUT_SECONDS)
     except Exception as error:
@@ -220,11 +310,11 @@ def _workspace(place: dict) -> None:
     space = "TSW • " + place["task"]
     if topic:
         require(project == "DESK • TICKETS", "Standalone ticket needs the Tickets desk.")
-    projects = [r["projectId"] for r in _rows("project", "ls") if r.get("name") == project]
+    projects = [r["projectId"] for r in _listed("project", "ls") if r.get("name") == project]
     require(projects == [place["project_id"]], "Project identity changed.")
     rows = [
         r
-        for r in _rows("workspace", "ls")
+        for r in _listed("workspace", "ls")
         if r.get("project") == project and (
             r.get("name") == space or (topic and str(r.get("name")).startswith(space + " • "))
         )
@@ -253,6 +343,9 @@ def _checkout(place: dict) -> None:
         ),
         "Inherited Git checkout override.",
     )
+    if _verified_bundle(place):
+        _check_verified_qa(place)
+        return
     command = ["git", "-C", place["cwd"], "--no-optional-locks"]
     try:
         head = subprocess.check_output(
@@ -278,11 +371,11 @@ def _checkout(place: dict) -> None:
     )
 
 
-def _deadline(place: dict) -> None:
+def _deadline(place: dict, reason: str = "Placement window expired.") -> None:
     expiry = datetime.strptime(place["expires_at"], "%Y-%m-%dT%H:%M:%SZ").replace(
         tzinfo=timezone.utc
     )
-    require(datetime.now(timezone.utc) < expiry, "Placement window expired.")
+    require(datetime.now(timezone.utc) < expiry, reason)
 
 
 def _has_reservation(project: str, goal: str) -> bool:
@@ -1328,6 +1421,8 @@ def _wait_turn(info, place, attempt):
 def _guard_work(place, attempt, info, rows, recovery, pool=None, *, allow_descendant=False):
     if not info["placement_unchanged"]:
         raise DispatchError("Seat changed or permission pending.")
+    if _verified_bundle(place):
+        allow_descendant = False
     anchor, work = continuation.snapshot(place, allow_descendant=allow_descendant)
     require(anchor == recovery["checkout"], "Checkout identity changed.")
     last_input = next(
@@ -1466,6 +1561,7 @@ def _supervise(
     authorize=lambda: None,
     terminal=None,
     parent_watched=False,
+    side_work=False,
 ):
     """Follow the existing input and resume proven interruptions, never an unknown effect."""
     attempt = _effective(state)
@@ -1495,7 +1591,7 @@ def _supervise(
             _save(project, goal, state, "accepted", accepting=(before_read, authorize()))
         elif not observe:
             _save(project, goal, state, "accepted")
-        if new_assignment:
+        if new_assignment and not side_work:
             try:
                 _session_key(place["epic"] if "epic" in place else place["task"])
             except Exception:
@@ -1645,7 +1741,8 @@ def _supervise(
                         and (checkpoint["work"], checkpoint["seq"])
                         == _guard_work(
                             place, attempt, info, rows, recovery,
-                            allow_descendant=_recovery_descendant(recovery),
+                            allow_descendant=False if _verified_bundle(place)
+                            else _recovery_descendant(recovery),
                         ),
                         "Checkpoint changed.",
                     )
@@ -1660,7 +1757,8 @@ def _supervise(
             try:
                 work, _ = _guard_work(
                     place, attempt, info, rows, recovery,
-                    allow_descendant=_recovery_descendant(recovery),
+                    allow_descendant=False if _verified_bundle(place)
+                    else _recovery_descendant(recovery),
                 )
                 receipt["worktree_changed"] = work != recovery["attempts"][-1]["work"]
             except (OSError, ValueError):
@@ -1770,6 +1868,7 @@ def _supervise(
             or _remaining(place, attempt) <= 0
         ):
             return receipt
+        _fresh_listing()
         offset = next(i for i in reversed(range(len(rows))) if rows[i]["type"] in reply.INPUT_TYPES)
         last = rows[-2] if pool else continuation.closing(info["Status"], rows, attempt["provider"])
         silent = last is continuation.CUT_OFF
@@ -1793,7 +1892,9 @@ def _supervise(
         if reason == "provider_exit" and attempt["provider"] != "codex":
             return receipt
         previous = recovery["attempts"]
-        allow_descendant = _allows_descendant(reason, state, info, rows)
+        allow_descendant = (
+            False if _verified_bundle(place) else _allows_descendant(reason, state, info, rows)
+        )
         restart = False
         try:
             before = guidance._hash(rows)
@@ -1887,11 +1988,15 @@ def _supervise(
                 lead_follow=lead_follow,
             )
             skipped = set()
+            slow_started = time.monotonic()
             while True:
-                route, target, valid_until = renew(reason, failure_text, skipped)
                 recheck()
+                route, target, renewed, refresh_route = renew(
+                    reason, failure_text, skipped
+                )
                 route()
                 require(_remaining(place, attempt) > 0, "Expired continuation.")
+                valid_until = renewed["receipt"]["body"]["selected_validity"]["valid_until"]
                 record = dict(
                     nonce=nonce,
                     reason=reason,
@@ -1988,6 +2093,21 @@ def _supervise(
             recheck()
             authorize()
             require(_remaining(place, attempt) > 0, "Expired continuation.")
+            latest = refresh_route()
+            valid_until = latest["receipt"]["body"]["selected_validity"]["valid_until"]
+            until = min(place["expires_at"], attempt["send_expiry"], valid_until)
+            deadline = datetime.strptime(until, "%Y-%m-%dT%H:%M:%SZ").replace(
+                tzinfo=timezone.utc
+            )
+            expiry = int(deadline.timestamp() * 1000)
+            if switching:
+                record["switch"]["expiry"] = expiry
+            else:
+                record["resume"]["expiry"] = expiry
+            require(
+                time.monotonic() - slow_started <= _SLOW_READS_LIMIT,
+                _SLOW_CHECKS_EXPIRED,
+            )
         except Exception:
             _save(project, goal, state, "accepted")
             raise
@@ -2018,6 +2138,10 @@ def _supervise(
             nonlocal reserved
             authorize()
             require(
+                time.monotonic() - slow_started <= _SLOW_READS_LIMIT,
+                _SLOW_CHECKS_EXPIRED,
+            )
+            require(
                 not reserved
                 and datetime.now(timezone.utc) < deadline
                 and continuation.snapshot(place, allow_descendant=allow_descendant)
@@ -2030,11 +2154,25 @@ def _supervise(
 
             def confirm():
                 require(
+                    time.monotonic() - slow_started <= _SLOW_READS_LIMIT,
+                    _SLOW_CHECKS_EXPIRED,
+                )
+                require(
                     continuation.snapshot(place, allow_descendant=allow_descendant)
                     == (recovery["checkout"], work),
                     "Work changed.",
                 )
+                if _verified_bundle(place):
+                    require(
+                        time.monotonic() - slow_started <= _SLOW_READS_LIMIT,
+                        _SLOW_CHECKS_EXPIRED,
+                    )
                 _release_guarded(project, goal, state, authorize)
+                # The last checkout and authorization reads can exhaust the budget.
+                require(
+                    time.monotonic() - slow_started <= _SLOW_READS_LIMIT,
+                    _SLOW_CHECKS_EXPIRED,
+                )
                 require(datetime.now(timezone.utc) < deadline, "Continuation expired.")
 
             try:
@@ -2153,6 +2291,7 @@ def _send(agent: str, prompt: str, release) -> None:
 
 
 def _start(path: Path, place: dict, attempt: dict, labels: dict, title: str, check: str) -> None:
+    _fresh_listing()
     command = [
         "run",
         "--title",
@@ -2230,6 +2369,7 @@ def dispatch(
     require_watch=False,
     bind_review=None,
     review_target=None,
+    side_work=False,
 ):
     """Optionally bind an existing review owner after readiness, before any work send."""
     if review_target is not None:
@@ -2252,7 +2392,7 @@ def dispatch(
         host = _started_host(project, goal, host)
         return _dispatch(
             path, host, binding, assignment, placement, unavailable, excluded, check_handoff,
-            lease=None,
+            lease=None, side_work=side_work,
         )
     require(
         not require_watch or supervise,
@@ -2287,7 +2427,7 @@ def dispatch(
                     "cannot dispatch unsupervised and nothing was started."
                 )
             require(not require_watch, "Binding is not enabled for watcher enrollment.")
-            return _dispatch(*args, lease=lease, supervise=supervise)
+            return _dispatch(*args, lease=lease, supervise=supervise, side_work=side_work)
 
         registration = watch_grant or supervision.registration
         request = dict(
@@ -2299,6 +2439,7 @@ def dispatch(
             binding=binding,
             unavailable=list(unavailable),
             excluded=list(excluded),
+            **({"side_work": True} if side_work else {}),
         )
         grant = registration(path, binding)
         if agent_new:
@@ -2336,6 +2477,7 @@ def dispatch(
                 require_watch=require_watch,
                 bind_review=bind_review,
                 review_target=review_target,
+                side_work=side_work,
             )
         except KeyboardInterrupt:
             supervision.retire(project, goal, interrupted=request)
@@ -2346,6 +2488,13 @@ def dispatch(
             with guidance._history(project, wait=False) as db:
                 _check_watch(db, goal, request)
         return receipt
+
+
+def _correction_receipt(receipt: dict) -> dict:
+    """Add only the correction sentence to a lead receipt that has no note."""
+    if receipt.get("parent_delivery") is True and "note" not in receipt:
+        return {**receipt, "note": _LEAD_CORRECTION_NOTE}
+    return receipt
 
 
 def _check_pending(db, goal, slot, state):
@@ -2405,6 +2554,7 @@ def _dispatch(
     read_review_result=None,
     bind_review=None,
     review_target=None,
+    side_work=False,
 ) -> dict:
     """Deliver one assignment or reconcile the original native turn."""
     observe = lease is None
@@ -2415,11 +2565,7 @@ def _dispatch(
     )
     supervise = supervise and not observe
     fields = guidance._fields(assignment, guidance._ASSIGNMENT)
-    common = {"project_id", "workspace_id", "cwd", "commit", "task", "expires_at"}
-    epic, ticket = common | {"epic"}, common | {"ticket_topic"}
-    declared = guidance._fields(
-        placement, epic, ticket, epic | {"instruction_digest"}, ticket | {"instruction_digest"}
-    )
+    declared = _placement(placement)
     if "instruction_digest" in declared:
         require(
             bind_review is None and sealed_review is None and (observe or watch)
@@ -2448,6 +2594,47 @@ def _dispatch(
         re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}", goal),
         "Invalid operation ID.",
     )
+    bundle_role = verified_qa.bundle_role(declared)
+    if bundle_role:
+        if bundle_role == "AUD":
+            require(
+                role == "AUD" and fields["operation"] == "evidence-audit"
+                and binding.startswith("team/")
+                and binding.rsplit("/", 1)[-1] in {"audit", "inspector"},
+                "Verified AUD requires an ordinary team evidence-audit assignment.",
+            )
+        else:
+            require(
+                role == "QA" and fields["operation"] == "independent-verification",
+                "Verified QA requires the QA independent-verification operation.",
+            )
+        require(
+            observe or (supervise and watch),
+            f"Verified {bundle_role} requires a watched supervised placement.",
+        )
+        require(
+            bind_review is None and sealed_review is None and review_target is None,
+            f"Verified {bundle_role} cannot be combined with a formal review.",
+        )
+        try:
+            digest = verified_qa.require_pin(declared)
+            line = verified_qa.directive(
+                Path(declared[f"{bundle_role.lower()}_bundle"]), digest, role=bundle_role
+            )
+            verified_qa.checkout(
+                Path(declared["cwd"]), declared["commit"], timeout=_CHECKOUT_SECONDS
+            )
+        except ValueError as error:
+            reason = str(error)
+            if reason == "Checkout read timed out.":
+                raise DispatchError(_CHECKOUT_TIMEOUT + ".") from None
+            if reason in ("Checkout or branch changed.", "Checkout is not clean."):
+                raise DispatchError("Checkout changed. Preserve work.") from None
+            raise DispatchError(reason) from None
+        require(
+            fields["brief"].endswith("\n" + line),
+            f"Verified {bundle_role} brief must end with the exact directive line.",
+        )
     title = fields["brief"].splitlines()[0]
     require(
         fields["risk"] == "routine"
@@ -2475,7 +2662,8 @@ def _dispatch(
     except direct.yaml.YAMLError:
         raise DispatchError("Invalid fleet policy.") from None
     rules = direct._mapping(definition.get("rules", {}))
-    if binding in direct._mapping(rules.get("independent_of", {})):
+    independent = direct._mapping(rules.get("independent_of", {}))
+    if bundle_role == "AUD" or binding in independent:
         require(
             direct._names(excluded),
             "Exclude all contributor vendors for independent work.",
@@ -2506,6 +2694,9 @@ def _dispatch(
             # The initiating caller owns its lease directly, without a watch grant.
             check_inputs()
             return _release_guarded(project, goal, state, authorize)
+        recovering = state.get("phase") in ("checking", "resuming")
+        if observing or recovering:
+            check_inputs()
         if watch and owner:
             require(
                 owner == watch.get("parent")
@@ -2513,7 +2704,9 @@ def _dispatch(
                 "Original parent changed.",
             )
         check_owner = authorize()
-        if require_watch or orphan is not None or checkpoint_watch or observing:
+        # Enrollment stays binding even when the foreground caller did not require it.
+        enrolled_recovery = recovering and "watch_intent" in state
+        if bundle_role or require_watch or orphan is not None or checkpoint_watch or observing or enrolled_recovery:
             if orphan is None:
                 require(eligible(), "Watch authorization changed.")
                 require(
@@ -2525,8 +2718,6 @@ def _dispatch(
                     _check_watch(db, goal, watch)
                     if observing:
                         _check_pending(db, goal, slot, state)
-        if observing or state.get("phase") in ("checking", "resuming"):
-            check_inputs()
         return check_owner
 
     def watched_by_parent():
@@ -2820,11 +3011,12 @@ def _dispatch(
                         rejected.add(key)
                 elif alias not in destinations:
                     rejected.add(key)
+        excluded_accounts = tuple(sorted(rejected))
         route = direct.resolve_direct(
             path,
             host,
             binding,
-            unavailable_accounts=tuple(sorted(rejected)),
+            unavailable_accounts=excluded_accounts,
             excluded_vendors=excluded,
         )
         require(
@@ -2842,6 +3034,33 @@ def _dispatch(
             check_handoff(path, host, route)
             check_inputs()
 
+        def refresh_route():
+            # Choose the route again after slow checks, never transfer the pin.
+            latest = direct.resolve_direct(
+                path,
+                host,
+                binding,
+                unavailable_accounts=excluded_accounts,
+                excluded_vendors=excluded,
+            )
+            require(
+                all(
+                    latest[k] == route[k]
+                    for k in (
+                        "account",
+                        "provider",
+                        "model",
+                        "effort",
+                        "policy_hash",
+                        "host_hash",
+                    )
+                ),
+                "Placement changed before delivery.",
+            )
+            check_handoff(path, host, latest)
+            check_inputs()
+            return latest
+
         target = None
         if switching:
             mode = modes.get(route["provider"])
@@ -2853,7 +3072,7 @@ def _dispatch(
             )
             target = {k: route[k] for k in ("account", "provider", "model", "effort")}
             target["mode"] = mode
-        return check_route, target, route["receipt"]["body"]["selected_validity"]["valid_until"]
+        return check_route, target, route, refresh_route
 
     def correction_allowed():
         return bool(
@@ -2889,6 +3108,11 @@ def _dispatch(
                     and candidate.get("id") == attempt_value["agent_id"],
                     "The worker changed. Run the command again.",
                 )
+                if bundle_role:
+                    check_handoff(path, host, route_value)
+                    guard()
+                    check_inputs()
+                    _deadline(place)
             except Exception as error:
                 release_error = error
                 raise
@@ -2967,15 +3191,19 @@ def _dispatch(
             placing = True
         allow_correction = False
         if observe and state.get("phase") == "capacity":
-            return {**state, "status": "capacity"}
+            return _correction_receipt({**state, "status": "capacity"})
         if placing:
             require(not observe, "No pending effect to observe.")
+            _fresh_listing()
             _deadline(place)
             require(
                 {s.get("id") for s in _native(goal)} == {a["agent_id"] for a in attempts},
                 "Existing operation needs reconciliation.",
             )
-            _checkout(place)
+            if bundle_role:
+                _workspace(place)
+            else:
+                _checkout(place)
             allow_correction = bool(
                 not attempts and correction_allowed() and not skip_correction
             )
@@ -3042,26 +3270,30 @@ def _dispatch(
                 require(observed == sealed_review, "Recorded review changed.")
                 return dict(status="review_rechecked", reply_proof=observed)
             if state["phase"] in ("sending", "accepted", "checking", "resuming"):
-                return _supervise(
-                    project,
-                    fields,
-                    place,
-                    state,
-                    labels,
-                    check,
-                    info,
-                    rows,
-                    supervise,
-                    renew,
-                    retain,
-                    single=orphan is not None,
-                    scan_until=scan_until,
-                    owner=owner,
-                    observe=observe,
-                    authorize=guard,
-                    terminal=terminal,
-                    parent_watched=watched_by_parent(),
+                return _correction_receipt(
+                    _supervise(
+                        project,
+                        fields,
+                        place,
+                        state,
+                        labels,
+                        check,
+                        info,
+                        rows,
+                        supervise,
+                        renew,
+                        retain,
+                        single=orphan is not None,
+                        scan_until=scan_until,
+                        owner=owner,
+                        observe=observe,
+                        authorize=guard,
+                        terminal=terminal,
+                        parent_watched=watched_by_parent(),
+                        side_work=side_work,
+                    )
                 )
+            _fresh_listing()
             while (
                 supervise and info.get("Status") == "running"
                 and _wait_turn(info, place, attempt)
@@ -3072,7 +3304,7 @@ def _dispatch(
             status = (_reuse_ready(info, rows, attempt) if "reuse" in attempt
                       else _probe(info, rows, check, attempt.get("provider")))
             if observe:
-                return {**state, "status": status}
+                return _correction_receipt({**state, "status": status})
             if status == "capacity":
                 check_refusal(attempt)
                 attempt.update(agent_id=info["Id"], refusal_id=rows[0]["messageId"])
@@ -3187,9 +3419,19 @@ def _dispatch(
             )
         labels.update(attempt=attempt["nonce"], guidance=attempt["level"])
         if placing:
+            if bundle_role and "reuse" not in attempt:
+                _check_verified_qa(place)
             check_handoff(path, host, route)
+            if bundle_role and "reuse" not in attempt:
+                # The handoff read can outlive an instruction or checkout change.
+                _require_clean_checkout(place)
             if require_watch:
                 guard()
+            if bundle_role and watch and not require_watch:
+                require(
+                    eligible() and state.get("watch_intent") == guidance._hash(watch),
+                    "Watch authorization changed.",
+                )
             check_inputs()
             _deadline(place)
             attempt["placement_expiry"] = place["expires_at"]
@@ -3201,9 +3443,13 @@ def _dispatch(
                 with guidance._history(project, wait=False) as db:
                     _check_pending(db, goal, slot, state)
                 _release_guarded(project, goal, state, authorize)
+            if initiator is not None or bundle_role:
                 _deadline(place)
                 route_window = route["receipt"]["body"]["selected_validity"]
-                _deadline({"expires_at": route_window["valid_until"]})
+                _deadline(
+                    {"expires_at": route_window["valid_until"]},
+                    _CHECKS_EXPIRED if bundle_role else "Placement window expired.",
+                )
             if "reuse" not in attempt:
                 if "correction" in attempt:
                     if correction_ready(
@@ -3242,25 +3488,6 @@ def _dispatch(
             allow_correction="correction" in attempt,
             project=project,
         )
-        # Readiness may span a route validity window. Renew the same route,
-        # never silently transfer a reservation to a different account.
-        fresh = direct.resolve_direct(
-            path,
-            host,
-            binding,
-            unavailable_accounts=unavailable + failed,
-            excluded_vendors=excluded,
-        )
-        for key in (
-            "account",
-            "provider",
-            "model",
-            "effort",
-            "policy_hash",
-            "host_hash",
-        ):
-            require(route[key] == fresh[key], "Placement changed before delivery.")
-        check_handoff(path, host, fresh)
         require(_policy(path, binding, role) == settings, "Permission settings changed.")
         _deadline(place)
         attempt["send_expiry"] = place["expires_at"]
@@ -3278,7 +3505,6 @@ def _dispatch(
                     if binding in settings.get("zerosub_exhaustion_bindings", []):
                         state["recovery"]["zerosub"] = True
             require(_policy(path, binding, role) == settings, "Delivery settings changed.")
-            check_handoff(path, host, fresh)
             _deadline(place)
         enrolled = (state.get("recovery") or {}).get("watch")
         if "reuse" in attempt:
@@ -3311,15 +3537,20 @@ def _dispatch(
         issued = False
         sent = False
         lead_subscribed = None
+        release_error = None
 
         def release():
             nonlocal issued, lead_subscribed
             require(not needs_watch or enrolled, _ENROLLMENT_FAILED)
-            check_handoff(path, host, fresh)
             guard()
             if enrolled and not require_watch:
                 require(eligible(), "Watch authorization changed.")
-            _checkout(place)
+            slow_started = time.monotonic()
+            if bundle_role:
+                _workspace(place)
+                _check_verified_qa(place)
+            else:
+                _checkout(place)
             if "reuse" in attempt:
                 _same_checkout(place, attempt["reuse"])
             expected = {a["agent_id"] for a in attempts}
@@ -3349,6 +3580,27 @@ def _dispatch(
                 and guidance._hash(events) == readiness["history"],
                 "Readiness or placement changed before work input.",
             )
+            # The route choice is quick to repeat; slow placement reads go first.
+            fresh = direct.resolve_direct(
+                path,
+                host,
+                binding,
+                unavailable_accounts=unavailable + failed,
+                excluded_vendors=excluded,
+            )
+            for key in (
+                "account",
+                "provider",
+                "model",
+                "effort",
+                "policy_hash",
+                "host_hash",
+            ):
+                require(route[key] == fresh[key], "Placement changed before delivery.")
+            check_handoff(path, host, fresh)
+            if bundle_role:
+                # Recheck after native readiness and route reads, before final authorization.
+                _require_clean_checkout(place)
             if enrolled:
                 guard()
                 if not require_watch:
@@ -3368,9 +3620,38 @@ def _dispatch(
                 _check_pending(db, goal, slot, state)
             if initiator is not None:
                 _release_guarded(project, goal, state, authorize)
-            _deadline({"expires_at": fresh["receipt"]["body"]["selected_validity"]["valid_until"]})
+            _deadline(
+                {"expires_at": fresh["receipt"]["body"]["selected_validity"]["valid_until"]},
+                _CHECKS_EXPIRED,
+            )
             _deadline(place)
+            require(
+                time.monotonic() - slow_started <= _SLOW_READS_LIMIT,
+                _SLOW_CHECKS_EXPIRED,
+            )
             issued = True
+
+        def checked_release():
+            nonlocal release_error
+            try:
+                release()
+            except Exception as error:
+                release_error = error
+                raise
+
+        def refusal(error):
+            hidden = (
+                route.get("account"),
+                attempt.get("account"),
+                info.get("Id"),
+                attempt.get("agent_id"),
+                place.get("project_id"),
+                place.get("workspace_id"),
+                place.get("cwd"),
+                str(path),
+                str(host),
+            )
+            return _seat_reason(error, hidden)
 
         try:
             try:
@@ -3386,27 +3667,36 @@ def _dispatch(
                         info["Name"] if "correction" in attempt else title,
                         rows[-1],
                         guide["prompt"],
-                        release,
+                        checked_release,
                     )
                     # Only the native pre-call refusal can undo a release.
                     # Lost replies and process exits remain reserved.
                     if result == {"withheld": True}:
                         issued = False
-                        raise DispatchError("Seat no longer ready.")
+                        reason = refusal(release_error) if release_error else ""
+                        raise DispatchError(
+                            "Seat no longer ready." + (" " + reason if reason else "")
+                        )
                     sent = True
                     if bind_review is not None and "send_response_sha256" in result:
                         state["review_send_sha256"] = guidance._sha(result["send_response_sha256"])
                         _save(project, goal, state, "sending")
                 elif "reuse" in attempt:
-                    result = _send_reused(place, attempt, info["Name"], guide["prompt"], release)
+                    result = _send_reused(
+                        place, attempt, info["Name"], guide["prompt"], checked_release
+                    )
                     if result == {"withheld": True}:
                         # The native gate positively ruled out the call. Keep
                         # this reservation and message ID for renewed preflight.
                         issued = False
-                        raise DispatchError("Retained seat changed before release.")
+                        reason = refusal(release_error) if release_error else ""
+                        raise DispatchError(
+                            "Retained seat changed before release."
+                            + (" " + reason if reason else "")
+                        )
                     sent = True
                 else:
-                    _send(info["Id"], guide["prompt"], release)
+                    _send(info["Id"], guide["prompt"], checked_release)
                     sent = True
             except direct.DirectRouteError:
                 if not issued:
@@ -3439,6 +3729,7 @@ def _dispatch(
             owner=owner,
             authorize=guard,
             parent_watched=by_parent,
+            side_work=side_work,
         )
         if (
             by_parent
@@ -3475,6 +3766,7 @@ def _dispatch(
                         owner=owner,
                         authorize=guard,
                         parent_watched=by_parent,
+                        side_work=side_work,
                     )
                     break
             if receipt.get("status") == "uncertain":
@@ -3483,4 +3775,4 @@ def _dispatch(
             if "note" not in receipt:
                 receipt["note"] = _LEAD_RESTART_NOTE
             return {**receipt, "lead_subscribed": lead_subscribed is True}
-        return receipt
+        return _correction_receipt(receipt)

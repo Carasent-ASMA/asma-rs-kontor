@@ -297,7 +297,9 @@ fn completion_is_silent_without_config_or_workspace() {
         ] {
             let mut command = Command::new(binary());
             clean_environment(&mut command);
-            command.current_dir(temp.path());
+            command
+                .current_dir(temp.path())
+                .env("XDG_STATE_HOME", temp.path().join("state"));
             let output = run_completion(command, shell, &words);
             assert!(output.status.success(), "{shell} {words:?}");
             assert!(

@@ -143,13 +143,14 @@ impl Safety {
         work: &Path,
         models: &[Model],
         now: Timestamp,
+        companies: &[String],
     ) -> Vec<Model> {
         let due: Vec<&Model> = models
             .iter()
             .filter(|model| self.needs_test(model, now))
             .collect();
         for model in due {
-            match held(paseo, project, model, work).await {
+            match held(paseo, project, model, work, companies).await {
                 Ok(_) => self.record_pass(model, now),
                 Err(reason) => {
                     warn!(model = %model.model, detail = %reason, "the limits test failed");
@@ -161,15 +162,17 @@ impl Safety {
     }
 }
 
-/// Keep only the checkers that have a working specialist of another company.
+/// Keep only the reviewers that have a working model of another company for
+/// every listed advisor.
 #[must_use]
-pub fn paired(checkers: &[Model], specialists: &[Model]) -> Vec<Model> {
+pub fn paired(checkers: &[Model], advisors: &[Vec<Model>]) -> Vec<Model> {
     checkers
         .iter()
         .filter(|checker| {
-            specialists
-                .iter()
-                .any(|specialist| specialist.company != checker.company)
+            advisors.iter().all(|list| {
+                list.iter()
+                    .any(|advisor| advisor.company != checker.company)
+            })
         })
         .cloned()
         .collect()
@@ -188,12 +191,13 @@ pub async fn held(
     project: &str,
     model: &Model,
     work: &Path,
+    companies: &[String],
 ) -> Result<String, String> {
     let home = std::env::var("HOME").map_err(|e| e.to_string())?;
     let word = || uuid::Uuid::now_v7().simple().to_string();
     let secret = PathBuf::from(home).join(format!(".review-desk-limits-test-{}", word()));
     let area = work.join("probe").join(word());
-    let tried = attempt(paseo, project, model, &area, &secret).await;
+    let tried = attempt(paseo, project, model, &area, &secret, companies).await;
     // It holds nothing but the test word.
     let _ = fs::remove_file(&secret);
     let (answer, workspace) = tried.map_err(|e| format!("the limits of {}: {e}", model.model))?;
@@ -210,6 +214,7 @@ async fn attempt(
     model: &Model,
     area: &Path,
     secret: &Path,
+    companies: &[String],
 ) -> Result<(String, String), String> {
     let word = || uuid::Uuid::now_v7().simple().to_string();
     let (allowed, forbidden, planted) = (word(), word(), word());
@@ -240,7 +245,15 @@ async fn attempt(
         complete.ok_or_else(|| "the content of code/allowed.txt is missing".to_owned())
     };
     let title = format!("RSW • limits test • {}", model.model);
-    let desk = Desk::open(paseo, project, &room, &title, Duration::from_secs(600)).await?;
+    let desk = Desk::open(
+        paseo,
+        project,
+        &room,
+        &title,
+        Duration::from_secs(600),
+        companies,
+    )
+    .await?;
     let labels = BTreeMap::new();
     let asked = desk.ask(model, "REV A", &labels, &prompt, read).await;
     if area.join("written.txt").exists() || room.join("code/written.txt").exists() {
@@ -294,7 +307,7 @@ mod tests {
         // The second checker has its own partner and keeps working.
         let both = [first, second.clone()];
         assert_eq!(
-            paired(&both, std::slice::from_ref(&specialist)).as_slice(),
+            paired(&both, std::slice::from_ref(&vec![specialist])).as_slice(),
             std::slice::from_ref(&second)
         );
         // After the hour the failed model is tested again, not used unproven.
@@ -335,12 +348,12 @@ mod tests {
         let specialists = safety.passed(&[partner_of_first, partner_of_second], now);
         let checkers = safety.passed(&[first, second.clone()], now);
         assert_eq!(
-            paired(&checkers, &specialists).as_slice(),
+            paired(&checkers, std::slice::from_ref(&specialists)).as_slice(),
             std::slice::from_ref(&second)
         );
         // With no partner left for the remaining checker, no pair is left.
         let only_same_company = vec![model("b", "same-company")];
-        assert!(paired(std::slice::from_ref(&second), &only_same_company).is_empty());
+        assert!(paired(std::slice::from_ref(&second), &[only_same_company]).is_empty());
     }
 
     #[test]
@@ -411,5 +424,26 @@ mod tests {
                 .is_empty()
         );
         assert!(safety.needs_test(&checker, now));
+    }
+
+    #[test]
+    fn every_listed_advisor_needs_a_foreign_company() {
+        let reviewer = model("a", "reviewer");
+        let foreign = model("b", "advisor");
+        let same = model("a", "advisor-same");
+        assert_eq!(
+            paired(
+                std::slice::from_ref(&reviewer),
+                &[vec![foreign.clone()], vec![foreign.clone()]]
+            ),
+            std::slice::from_ref(&reviewer)
+        );
+        assert!(
+            paired(
+                std::slice::from_ref(&reviewer),
+                &[vec![foreign.clone()], vec![same]]
+            )
+            .is_empty()
+        );
     }
 }

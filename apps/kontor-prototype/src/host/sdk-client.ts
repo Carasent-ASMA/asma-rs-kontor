@@ -7,7 +7,7 @@
  */
 import { createContext, useCallback, useContext, useSyncExternalStore } from "react";
 import type { ZodType } from "zod";
-import { currentHostStatus, fakePaseo, fixtureSessions, otherServer, remotePaseo, remoteSessions, HOST_ID, HOST_LABEL, hostMonitorSnapshot, keyboardSnapshot, saveHostMonitor, saveKeyboard, saveSettings, settingsSnapshot, subscribeHost, subscribeHostMonitor, subscribeKeyboard, subscribeSettings } from "./runtime";
+import { currentHostStatus, fakePaseo, fixtureSessions, otherServer, remotePaseo, remoteSessions, HOST_ID, HOST_LABEL, hostMonitorSnapshot, keyboardSnapshot, limitSwitchSnapshot, saveHostMonitor, saveKeyboard, saveLimitSwitch, saveSettings, settingsSnapshot, subscribeHost, subscribeHostMonitor, subscribeKeyboard, subscribeLimitSwitch, subscribeSettings, topicOfferSnapshot, subscribeTopicOffer, saveTopicOffer } from "./runtime";
 import { DEFAULT_ORGANIZATION_SETTINGS } from "../../../paseo-plugin/shared/organization";
 import { logHostEvent } from "./event-log";
 
@@ -73,6 +73,8 @@ const DOCUMENTS: Record<string, SettingsDocument> = {
   "host-monitor": { snapshot: cachedSnapshot(hostMonitorSnapshot), subscribe: subscribeHostMonitor, save: saveHostMonitor },
   // Stays off: there is no Paseo tab row here to hide. Without it the Kontor sidebar view does not render.
   "hide-chat-tabs": { snapshot: cachedSnapshot(() => ({ values: { hideChatTabs: false }, revision: "fixture-1", saving: false })), subscribe: () => () => {}, save: async () => false },
+  "topic-offer": { snapshot: cachedSnapshot(topicOfferSnapshot), subscribe: subscribeTopicOffer, save: saveTopicOffer },
+  "limit-switch": { snapshot: cachedSnapshot(limitSwitchSnapshot), subscribe: subscribeLimitSwitch, save: saveLimitSwitch },
 };
 
 /** The server whose Kontor draws a surface; Paseo gives each installation its own settings. */
@@ -91,7 +93,7 @@ const OTHER_ORGANIZATION: SettingsDocument = {
   },
 };
 
-/** The plugin's three settings documents — organization, keyboard and host-monitor — exist in the fixture host. */
+/** The plugin's settings documents — organization, keyboard, host-monitor, topic-offer and limit-switch — exist in the fixture host. */
 export function useSettings(definition: SettingsDefinition) {
   const other = useContext(InstallationServer) === otherServer;
   const document = other && definition.id === "organization" ? OTHER_ORGANIZATION : DOCUMENTS[definition.id];

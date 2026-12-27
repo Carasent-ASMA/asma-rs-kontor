@@ -10,22 +10,38 @@ mod base;
 mod branch;
 mod catalog;
 pub(crate) mod checkout;
-mod commit;
-mod config;
+pub(crate) mod commit;
+mod completion;
+pub(crate) mod config;
 mod gh;
 mod gitcmd;
 mod jira;
 mod merge_facts;
 mod merge_pr;
 mod name;
+mod pointer_fix;
+mod pointer_targets;
+mod pointer_tracker;
+mod pointers;
+mod prune;
+mod prune_refs;
 mod publication;
+mod pull;
 mod render;
 mod repo;
 mod scope;
 mod status;
+mod sync;
+mod sync_clone;
+mod sync_exec;
+mod sync_lock;
+mod synccheck;
+mod workspace;
 mod worktree;
 
-pub(crate) use config::BranchSettings;
+pub(crate) use config::{
+    BranchSettings, CommitMessageSettings, commit_message_settings, valid_relative_path,
+};
 
 use std::collections::BTreeSet;
 use std::io::IsTerminal as _;
@@ -81,6 +97,22 @@ pub(crate) fn repo_completion(
         .filter(|value| value.to_ascii_lowercase().contains(&needle))
         .map(clap_complete::engine::CompletionCandidate::new)
         .collect()
+}
+
+pub(crate) fn scope_completion(
+    current: &std::ffi::OsStr,
+) -> Vec<clap_complete::engine::CompletionCandidate> {
+    completion::scope_candidates(current)
+}
+
+pub(crate) fn remote_completion(
+    current: &std::ffi::OsStr,
+) -> Vec<clap_complete::engine::CompletionCandidate> {
+    completion::remote_candidates(current)
+}
+
+pub(crate) fn run_sync(sync_matches: &ArgMatches) -> ExitClass {
+    sync::run_top_level(sync_matches)
 }
 
 pub(crate) fn branch_issue_completion(
@@ -196,6 +228,21 @@ pub(crate) fn run(git_matches: &ArgMatches) -> ExitClass {
     if name == "merge-pr" {
         return merge_pr::run(git_matches, status_matches);
     }
+    if name == "init" {
+        return sync::run_git_init(git_matches, status_matches);
+    }
+    if name == "pull" {
+        return pull::run(git_matches, status_matches);
+    }
+    if name == "prune-branches" {
+        return prune::run_command(git_matches, status_matches);
+    }
+    if name == "verify-pointers" || name == "verify-pointer" {
+        return pointers::run(git_matches, status_matches);
+    }
+    if name == "sync-check" {
+        return synccheck::run(git_matches, status_matches);
+    }
     if name != "status" {
         output::note(format!("unknown git command: {name}"));
         return ExitClass::Local;
@@ -221,7 +268,14 @@ pub(crate) fn run(git_matches: &ArgMatches) -> ExitClass {
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty());
 
-    let settings = match config::load(config_dir) {
+    let selected = match crate::selection::selected_config(config_dir.map(Path::new)) {
+        Ok(selected) => selected,
+        Err(problem) => {
+            output::note(problem);
+            return ExitClass::Local;
+        }
+    };
+    let settings = match config::load_from_root(&selected.root) {
         Ok(settings) => settings,
         Err(problem) => {
             output::note(problem);
@@ -235,7 +289,13 @@ pub(crate) fn run(git_matches: &ArgMatches) -> ExitClass {
             return ExitClass::Local;
         }
     };
-    let root = match resolve_workspace_root(&cwd, project_root, &settings.repository_catalog) {
+    let root = match resolve_workspace_root(
+        &cwd,
+        project_root,
+        &selected.root,
+        &settings.repository_catalog,
+        WorkspaceChange::Read,
+    ) {
         Ok(root) => root,
         Err(problem) => {
             output::note(problem);
@@ -355,10 +415,28 @@ fn watch_loop(
     }
 }
 
+/// What a command does to the workspace it selects.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum WorkspaceChange<'a> {
+    Read,
+    WholeWorkspace,
+    Change(Option<&'a str>),
+}
+
+/// The nearest ancestor of `start` that holds the workspace repository catalog.
+pub(crate) fn workspace_root_upward(start: &Path, repository_catalog: &str) -> Option<PathBuf> {
+    start
+        .ancestors()
+        .find(|candidate| candidate.join(repository_catalog).is_file())
+        .map(Path::to_path_buf)
+}
+
 pub(crate) fn resolve_workspace_root(
     cwd: &Path,
     project_root: Option<&str>,
+    settings_root: &Path,
     repository_catalog: &str,
+    change: WorkspaceChange<'_>,
 ) -> Result<PathBuf, String> {
     if let Some(project_root) = project_root {
         let path = Path::new(project_root);
@@ -381,10 +459,21 @@ pub(crate) fn resolve_workspace_root(
         }
         return Ok(resolved);
     }
-    for candidate in cwd.ancestors() {
-        if candidate.join(repository_catalog).is_file() {
-            return Ok(candidate.to_path_buf());
+    if let Some(root) = workspace_root_upward(cwd, repository_catalog) {
+        return Ok(root);
+    }
+    if let Some(root) = workspace_root_upward(settings_root, repository_catalog) {
+        let allowed = match change {
+            WorkspaceChange::Read | WorkspaceChange::WholeWorkspace => true,
+            WorkspaceChange::Change(target) => target.is_some_and(|value| !value.trim().is_empty()),
+        };
+        if !allowed {
+            return Err(
+                "the workspace comes from the selected config folder; pass --repo or a scope to choose the repository"
+                    .to_owned(),
+            );
         }
+        return Ok(root);
     }
     Err(format!(
         "no folder with {repository_catalog} found from {}",

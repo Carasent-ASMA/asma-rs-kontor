@@ -42,6 +42,7 @@ pub(crate) fn checkout_uses_branch_options(matches: &ArgMatches) -> bool {
             .flatten()
             .is_some()
         || matches.get_flag("manual")
+        || matches.get_flag("side_work")
         || matches
             .try_get_one::<String>("branch_type")
             .ok()
@@ -79,6 +80,7 @@ struct Options {
     branch_type: String,
     title: Option<String>,
     manual: bool,
+    side_work: bool,
     dry_run: bool,
     verbose: bool,
     repo: Option<String>,
@@ -93,6 +95,7 @@ fn parse_options(git_matches: &ArgMatches, matches: &ArgMatches) -> Options {
         branch_type: option(matches, "branch_type").unwrap_or_else(|| "auto".to_owned()),
         title: option(matches, "title"),
         manual: matches.get_flag("manual"),
+        side_work: matches.get_flag("side_work"),
         dry_run: matches.get_flag("dry_run"),
         verbose: matches.get_flag("verbose"),
         repo: repo_option(git_matches, matches),
@@ -129,14 +132,18 @@ pub(crate) fn run_branch_list(git_matches: &ArgMatches, matches: &ArgMatches) ->
             return ExitClass::Local;
         }
     };
-    let (settings, root, entries, root_alias) =
-        match selection::load_workspace(config_dir.as_deref(), project_root.as_deref(), &cwd) {
-            Ok(loaded) => loaded,
-            Err(problem) => {
-                error(problem);
-                return ExitClass::Local;
-            }
-        };
+    let (settings, root, entries, root_alias) = match selection::load_workspace(
+        config_dir.as_deref(),
+        project_root.as_deref(),
+        &cwd,
+        super::WorkspaceChange::Read,
+    ) {
+        Ok(loaded) => loaded,
+        Err(problem) => {
+            error(problem);
+            return ExitClass::Local;
+        }
+    };
     let scope = match repo.or_else(|| infer_branch_scope(&root, &entries, &root_alias, &cwd)) {
         Some(scope) => scope,
         None => {
@@ -262,6 +269,7 @@ fn run_create_with(
             options.config_dir.as_deref(),
             options.project_root.as_deref(),
             &cwd,
+            super::WorkspaceChange::Change(options.repo.as_deref()),
         ) {
             Ok(loaded) => loaded,
             Err(problem) => {
@@ -381,6 +389,7 @@ fn run_create_with(
         if class == ExitClass::Success {
             say(format!("Branch ready in 1 repo(s): {branch_name}"));
             if !options.dry_run
+                && !options.side_work
                 && let Some(read) = issue.read.as_ref()
             {
                 crate::session::hook_after_branch(&branch_config, read);
@@ -425,6 +434,7 @@ fn run_create_with(
     if class == ExitClass::Success {
         say(format!("Branch ready in 1 repo(s): {branch_name}"));
         if !options.dry_run
+            && !options.side_work
             && let Some(read) = issue.read.as_ref()
         {
             crate::session::hook_after_branch(&branch_config, read);

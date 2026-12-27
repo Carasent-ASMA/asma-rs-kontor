@@ -25,6 +25,7 @@ const source = z.object({
   attention: dict(z.object({ pr: text, head: text, round: text, state: text })).optional(),
   attention_failure: z.unknown().optional(), events: z.array(z.object({ at: text, pr: text, kind: text, text })).optional(),
   fixes: dict(z.object({ pr: text, status: text, ended_at: text })).optional(),
+  availability: z.unknown().optional(),
 });
 type Source = z.infer<typeof source>;
 function setupReason(error?: string | null) {
@@ -43,12 +44,40 @@ function row(project: ProjectIdentity, ref: string, stage: string, key: string |
     key: key && key.length <= 32 && selectedIssue(key, project) ? key : "", stage, minutes: elapsed >= 0 ? Math.floor(elapsed / 60000) : null,
     trackerSite: project.site, head: "", github: "", ci: "", draft: false, ready: false, ordered: false, attempted: false, takeover: false,
     reviewExhausted: false, correctionExhausted: false, attempts: null, setup: "", mergeIssue: "", changed: false,
-    flagged: false, blockers: 0, alerts: null, round: "" };
+    flagged: false, blockers: 0, alerts: null, round: "", coverageMissing: [] };
 }
-const stages = ["done", "reviewing", "re-review", "fixing", "starting", "judge", "posted", "waiting for author"];
+const stages = ["done", "reviewing", "re-review", "fixing", "starting", "judge", "posted", "waiting for author", "incomplete"];
 const iso = z.iso.datetime({ offset: true }).max(48);
 function observed(value: string | null | undefined, now: number) {
   return value && iso.safeParse(value).success && Date.parse(value) <= now ? value : null;
+}
+// Board labels are bounded safe tokens only. Raw desk reasons, model names,
+// paths and role prose never leave the server.
+const SAFE_SEAT = /^[A-Za-z0-9][A-Za-z0-9 _-]{0,23}$/;
+function safeNames(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const out: string[] = [];
+  for (const item of value) {
+    if (typeof item !== "string" || !SAFE_SEAT.test(item)) continue;
+    if (!out.includes(item) && out.length < 12) out.push(item);
+  }
+  return out;
+}
+function validInstant(value: unknown): string | null {
+  return typeof value === "string" && iso.safeParse(value).success ? value : null;
+}
+function availabilityOf(raw: unknown) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const value = raw as Record<string, unknown>;
+  const reviewer = value.reviewer;
+  if (reviewer !== "covered" && reviewer !== "general" && reviewer !== "none") return null;
+  return { reviewer, missing: safeNames(value.missing_advisors), at: validInstant(value.at) };
+}
+function missingCoverage(error?: string | null) {
+  const match = /^Not reviewed: specialist missing: ([^.;]*)/.exec(error ?? "");
+  return match
+    ? { incomplete: true, seats: safeNames(match[1]!.split(",").map(name => name.trim())) }
+    : { incomplete: false, seats: [] };
 }
 const eventNames = new Map<string, DeskRow["events"][number]["label"]>([
   ["queue", "Queued"], ["requeue", "Returned to queue"], ["start", "Review coordinator started"],
@@ -132,7 +161,12 @@ export function projectDesk(raw: unknown, now: number, history?: History): DeskS
   for (const q of s.queue) if (!rows.has(q.pr)) rows.set(q.pr, row(project, q.pr, "queued", s.seen[q.pr]?.key, q.since, now));
   for (const [ref, f] of Object.entries(s.failed)) {
     if (s.seen[ref]?.status === "closed" || rows.has(ref)) continue;
-    rows.set(ref, { ...row(project, ref, "failed", f.key ?? s.seen[ref]?.key, f.failed_at, now), setup: setupReason(f.error) });
+    const coverage = missingCoverage(f.error);
+    rows.set(ref, {
+      ...row(project, ref, coverage.incomplete ? "incomplete" : "failed", f.key ?? s.seen[ref]?.key, f.failed_at, now),
+      setup: coverage.incomplete ? "" : setupReason(f.error),
+      coverageMissing: coverage.seats,
+    });
   }
   for (const e of (s.events ?? []).slice(-200)) {
     const r = e.pr && rows.get(e.pr), at = observed(e.at, now), label = eventNames.get(e.kind ?? "");
@@ -145,7 +179,7 @@ export function projectDesk(raw: unknown, now: number, history?: History): DeskS
     if (r.prVerified) r.forgeOwner = project.organization;
     r.events = r.events.sort((a, b) => Date.parse(b.at) - Date.parse(a.at)).slice(0, 4);
   }
-  return deskSnapshot.parse({ readAt: new Date(now).toISOString(), asOf: s.updated_at, stale, alertsAvailable, rows: [...rows.values()], trend: deskTrend(s, history ?? {}, now) });
+  return deskSnapshot.parse({ readAt: new Date(now).toISOString(), asOf: s.updated_at, stale, alertsAvailable, rows: [...rows.values()], trend: deskTrend(s, history ?? {}, now), availability: stale ? null : availabilityOf(s.availability) });
 }
 
 export type History = {

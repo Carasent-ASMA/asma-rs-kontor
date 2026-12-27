@@ -53,7 +53,6 @@ fn create_unclear_answer_reports_may_exist_and_never_posts_twice() {
         stderr.contains("Jira issue create failed (502)"),
         "{stderr}"
     );
-    assert!(!stderr.contains(JIRA_EMAIL), "{stderr}");
     assert!(!stderr.contains(JIRA_TOKEN), "{stderr}");
     let combined_text = combined(&output);
     let stdout = String::from_utf8(output.stdout).unwrap();
@@ -62,16 +61,16 @@ fn create_unclear_answer_reports_may_exist_and_never_posts_twice() {
         "{stdout}"
     );
     assert!(stdout.contains("[redacted]"), "{stdout}");
+    assert!(stdout.contains(JIRA_EMAIL), "{stdout}");
     assert!(
         stdout.contains(&format!("Configured tracker: {}", server.url)),
         "{stdout}"
     );
     assert!(!stdout.contains('\u{1b}'), "{stdout:?}");
-    assert!(!stdout.contains(JIRA_EMAIL), "{stdout}");
     assert!(!stdout.contains(JIRA_TOKEN), "{stdout}");
     assert_eq!(server.changes().len(), 1, "one POST only");
     assert_eq!(server.requests().len(), 1, "no readback without a key");
-    assert!(!combined_text.contains(JIRA_EMAIL));
+    assert!(combined_text.contains(JIRA_EMAIL));
     assert!(!combined_text.contains(JIRA_TOKEN));
 
     // A malformed 2xx answer after saving also leaves the result unknown.

@@ -66,7 +66,7 @@ fn preview_creates_nothing_and_install_is_private_and_unselected() {
             assert!(installed.is_file(), "missing shipped template {name}");
         }
     }
-    assert_eq!(files.len(), 28);
+    assert_eq!(files.len(), 30);
     assert_eq!(preview["body"]["setup"], created["body"]["setup"]);
     let setup = &created["body"]["setup"];
     assert_eq!(setup["guide"], "README.md");
@@ -177,7 +177,7 @@ fn simultaneous_calls_publish_one_complete_tree() {
         for worker in workers {
             let (exit, response) = worker.join().unwrap();
             assert_eq!(exit, 0, "{response}");
-            assert_eq!(response["body"]["files"].as_array().unwrap().len(), 28);
+            assert_eq!(response["body"]["files"].as_array().unwrap().len(), 30);
             created += usize::from(response["body"]["status"] == "created");
         }
         assert_eq!(created, 1);

@@ -154,3 +154,62 @@ it("excludes the sole open alert for a different round at an identical head", ()
   const result = projectDesk({ ...state, active: { "api#1": record }, attention: { one: alert } }, now);
   expect(result.rows[0]?.alerts).toBe(0);
 });
+
+it("surfaces desk availability, missing coverage and recovery without private details", () => {
+  const none = projectDesk({ ...state, availability: { reviewer: "none", missing_advisors: [], at, note: "private" } }, now);
+  expect(none.availability).toEqual({ reviewer: "none", missing: [], at });
+  expect(JSON.stringify(none)).not.toContain("private");
+
+  const partial = projectDesk({ ...state, availability: {
+    reviewer: "general", missing_advisors: ["REV DB", "REV DB", "/private/path", "REV API"], at,
+  } }, now);
+  expect(partial.availability).toEqual({ reviewer: "general", missing: ["REV DB", "REV API"], at });
+  expect(JSON.stringify(partial)).not.toContain("private");
+  expect(deskSnapshot.safeParse(partial).success).toBe(true);
+
+  const recovered = projectDesk({ ...state, availability: { reviewer: "covered", missing_advisors: [], at } }, now);
+  expect(recovered.availability).toEqual({ reviewer: "covered", missing: [], at });
+  expect(deskSnapshot.safeParse(recovered).success).toBe(true);
+});
+
+it("shows an incomplete review mark as missing coverage and keeps setup errors separate", () => {
+  const result = projectDesk({ ...state, availability: { reviewer: "general", missing_advisors: ["REV DB"], at },
+    failed: {
+      "app#1": { failed_at: at, error: "Not reviewed: specialist missing: REV DB, /private/path. Tried again in an hour." },
+      "app#2": { failed_at: at, error: "Not reviewed: usage limit reached. Tried again in an hour." },
+      "app#3": { failed_at: at, error: "Not reviewed: specialist missing: /private/path. Tried again in an hour." },
+    } }, now);
+  expect(result.rows.find(r => r.ref === "app#1")).toMatchObject({ stage: "incomplete", setup: "", coverageMissing: ["REV DB"] });
+  expect(result.rows.find(r => r.ref === "app#3")).toMatchObject({ stage: "incomplete", setup: "", coverageMissing: [] });
+  expect(result.rows.filter(deskFilters.coverage).map(r => r.ref)).toEqual(["app#1"]);
+  expect(result.rows.find(r => r.ref === "app#2")).toMatchObject({ stage: "failed", setup: "usage limit reached. Tried again in an hour." });
+  expect(JSON.stringify(result)).not.toContain("private");
+  expect(deskSnapshot.safeParse(result).success).toBe(true);
+});
+
+it("clears missing coverage after recovery and hides availability from stale snapshots", () => {
+  const broken = projectDesk({ ...state,
+    availability: { reviewer: "general", missing_advisors: ["REV DB"], at },
+    failed: { "app#1": { failed_at: at, error: "Not reviewed: specialist missing: REV DB. Tried again in an hour." } },
+  }, now);
+  expect(broken.rows.find(r => r.ref === "app#1")).toMatchObject({ stage: "incomplete", coverageMissing: ["REV DB"] });
+
+  const recovered = projectDesk({ ...state,
+    availability: { reviewer: "covered", missing_advisors: [], at },
+    active: { "app#1": entry },
+  }, now);
+  expect(recovered.availability).toEqual({ reviewer: "covered", missing: [], at });
+  expect(recovered.rows.find(r => r.ref === "app#1")).toMatchObject({ stage: "done", coverageMissing: [] });
+  expect(recovered.rows.filter(deskFilters.coverage)).toEqual([]);
+
+  const stale = projectDesk({ ...state, availability: { reviewer: "covered", missing_advisors: [], at } }, now + 3600000);
+  expect(stale.stale).toBe(true);
+  expect(stale.availability).toBeNull();
+});
+
+it("keeps old desk state without availability compatible", () => {
+  const old = projectDesk({ ...state, active: { "app#1": entry } }, now);
+  expect(old.availability).toBeNull();
+  expect(old.rows[0]?.coverageMissing).toEqual([]);
+  expect(deskSnapshot.safeParse(old).success).toBe(true);
+});

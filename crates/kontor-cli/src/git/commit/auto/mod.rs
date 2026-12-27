@@ -3,8 +3,8 @@
 mod answer;
 mod diff;
 mod heuristic;
-mod prompt;
-mod service;
+pub(crate) mod prompt;
+pub(crate) mod service;
 mod ticket;
 
 use std::path::Path;

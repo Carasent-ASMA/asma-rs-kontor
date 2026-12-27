@@ -117,8 +117,49 @@ struct CommandSpec {
     options: &'static [OptionSpec],
 }
 
+/// Whether a fleet action may run from an exact selected saved history snapshot
+/// without discovering the project login file at startup.
+///
+/// A history snapshot outside the checkout has no `project.repository_catalog`
+/// ancestor for `project.cli.env_file`. This only suppresses login discovery;
+/// `kontor-fleet` still verifies the selection, snapshot and any authority.
+pub(crate) fn uses_saved_history_snapshot(action: &str) -> bool {
+    matches!(action, "recover" | "show" | "result")
+}
+
 /// The one command and option table for the `fleet` group.
 const COMMANDS: &[CommandSpec] = &[
+    CommandSpec {
+        name: "bind",
+        about: "Register a project config folder on this computer.",
+        options: &[
+            hint(
+                value(
+                    "repository",
+                    "repository",
+                    "PATH",
+                    "Approved Git repository holding the config folder",
+                ),
+                ValueHint::DirPath,
+            ),
+            hint(
+                value(
+                    "shared_fleet",
+                    "shared-fleet",
+                    "PATH",
+                    "Shared local fleet file",
+                ),
+                ValueHint::FilePath,
+            ),
+            value(
+                "branch",
+                "branch",
+                "BRANCH",
+                "Approved branch for a repository binding",
+            ),
+            CONFIG_DIR,
+        ],
+    },
     CommandSpec {
         name: "apply",
         about: "Apply your edited private fleet: check, show, ask, then switch or undo.",
@@ -219,6 +260,11 @@ const COMMANDS: &[CommandSpec] = &[
                 "Excluded vendor",
             )),
             flag("observe", "observe", "Read back without starting work"),
+            flag(
+                "side_work",
+                "side-work",
+                "Small side work: do not set this chat's Jira key",
+            ),
             flag("supervise", "supervise", "Supervise with the named watcher"),
             flag(
                 "no_supervise",
@@ -492,7 +538,12 @@ pub(crate) fn run(matches: &ArgMatches) -> ExitClass {
         return ExitClass::Local;
     };
     let flag = command.get_one::<String>("config_dir").map(Path::new);
-    let folder = match crate::selection::selected_config_dir(flag) {
+    let selected = if spec.name == "bind" {
+        crate::selection::selected_bind_config_dir(flag)
+    } else {
+        crate::selection::selected_config_dir(flag)
+    };
+    let folder = match selected {
         Ok(folder) => folder,
         Err(problem) => {
             output::note(problem);
@@ -500,10 +551,7 @@ pub(crate) fn run(matches: &ArgMatches) -> ExitClass {
         }
     };
     let mut program = Command::new(PROGRAM);
-    // Without a named folder the program uses the one it has registered.
-    if let Some(folder) = folder {
-        program.arg(format!("--config-dir={}", folder.display()));
-    }
+    program.arg(format!("--config-dir={}", folder.display()));
     program.arg(spec.name);
     for option in spec.options {
         if option.id == "config_dir" {
@@ -545,9 +593,7 @@ pub(crate) fn run_plan(matches: &ArgMatches) -> ExitClass {
         }
     };
     let mut program = Command::new(PROGRAM);
-    if let Some(folder) = folder {
-        program.arg(format!("--config-dir={}", folder.display()));
-    }
+    program.arg(format!("--config-dir={}", folder.display()));
     if let Some(key) = command.get_one::<String>("project_key") {
         program.arg(format!("--project-key={key}"));
     }
@@ -623,14 +669,11 @@ fn refused(error: &std::io::Error) -> ExitClass {
 
 /// Read binding keys from the selected fleet, without state writes or network.
 fn binding_completion(current: &OsStr) -> Vec<CompletionCandidate> {
-    let Some(config_dir) = selected_completion_config() else {
+    let flag = crate::git::completion_config_dir();
+    let Ok(selected) = crate::selection::selected_config(flag.as_deref().map(Path::new)) else {
         return Vec::new();
     };
-    let Ok(Some(folder)) = crate::selection::selected_config_dir(Some(Path::new(&config_dir)))
-    else {
-        return Vec::new();
-    };
-    let Some(keys) = binding_keys(&folder) else {
+    let Some(keys) = binding_keys(&selected.root) else {
         return Vec::new();
     };
     let prefix = current.to_string_lossy();
@@ -638,12 +681,6 @@ fn binding_completion(current: &OsStr) -> Vec<CompletionCandidate> {
         .filter(|key| key.starts_with(prefix.as_ref()))
         .map(CompletionCandidate::new)
         .collect()
-}
-
-fn selected_completion_config() -> Option<String> {
-    crate::git::completion_config_dir()
-        .or_else(|| std::env::var("KONTOR_CONFIG_DIR").ok())
-        .filter(|value| !value.trim().is_empty())
 }
 
 fn binding_keys(folder: &Path) -> Option<Vec<String>> {

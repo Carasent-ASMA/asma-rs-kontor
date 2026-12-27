@@ -26,6 +26,9 @@ class PortableReviewTests(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("installed_review_evidence", source)
         cls.rules = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cls.rules)
+        cls.profile = (skill / "SKILL.md").read_text()
+        cls.comments = (skill / "references/comment-format.md").read_text()
+        cls.landing = (skill.parent / "long-task-commit-checkpoints/SKILL.md").read_text()
         cls.messages = (skill / "references/desk-messages.md").read_text()
 
     def setUp(self):
@@ -46,6 +49,44 @@ class PortableReviewTests(unittest.TestCase):
         self.git("add", "--", path)
         self.git("commit", "--allow-empty", "-qm", "example")
         return self.git("rev-parse", "HEAD")
+
+    def test_one_deciding_reviewer_in_every_rendered_pr_tier(self):
+        rows = [line.split("|")[3].strip() for line in self.profile.splitlines()
+                if line.startswith(("| Simple |", "| Medium |", "| Complex |"))]
+        self.assertEqual(len(rows), 3)
+        for reviewers in rows:
+            self.assertEqual(reviewers.count("`REV A`"), 1)
+            self.assertNotRegex(reviewers, r"REV B|JUDGE")
+        self.assertIn("required advisors", rows[2])
+        for text in (self.profile, self.messages):
+            content = " ".join(text.split())
+            self.assertNotIn("three distinct vendors", content)
+            self.assertNotIn("JUDGE for Complex", content)
+            self.assertNotIn("For Complex, give every independent reviewer", content)
+
+    def test_advice_and_partial_results_never_supply_merge_acceptance(self):
+        profile = " ".join(self.profile.split())
+        self.assertIn("An advisory result alone cannot authorize a merge", profile)
+        self.assertIn("Missing advisor evidence keeps acceptance pending", profile)
+        self.assertIn("current head/base/criteria", profile)
+        self.assertIn("required external approvals", profile)
+        messages = " ".join(self.messages.split())
+        self.assertIn("REV A decides every tier", messages)
+        self.assertIn("one record per required advisor", messages)
+        self.assertIn("The writer never verifies its own changes", messages)
+
+    def test_desk_advises_keeper_routes_and_delivery_owns_corrections(self):
+        profile = " ".join(self.profile.split())
+        for phrase in ("review-desk.yml", "packs/advisors.yml", "pr-keeper.yml",
+                       "send: false", "one active review", "Waiting for confirmation",
+                       "The keeper never posts to GitHub", "The owning lead"):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, profile)
+        self.assertIn("/desk review", self.profile)
+        self.assertNotIn("/desk merge", self.profile)
+        self.assertNotIn("the PR desk merges", self.landing)
+        self.assertNotIn("The reviewing side dispatches SWE", self.comments)
+        self.assertIn("The advisory desk and the keeper never merge", " ".join(self.landing.split()))
 
     def test_receipts_survive_restart_and_do_not_reward_churn(self):
         self.assertIn("For evidence admission", self.messages)

@@ -64,7 +64,12 @@ pub(super) fn capture_completion_context() {
 /// workspace, repository or Git stays silent and yields no candidates.
 pub(super) fn completion_candidates() -> Vec<CompletionCandidate> {
     let context = COMPLETION_CONTEXT.get().cloned().unwrap_or_default();
-    let Ok(settings) = config::load(context.config_dir.as_deref()) else {
+    let Ok(selected) =
+        crate::selection::selected_config(context.config_dir.as_deref().map(Path::new))
+    else {
+        return Vec::new();
+    };
+    let Ok(settings) = config::load_from_root(&selected.root) else {
         return Vec::new();
     };
     let Ok(cwd) = std::env::current_dir().and_then(|path| path.canonicalize()) else {
@@ -73,7 +78,9 @@ pub(super) fn completion_candidates() -> Vec<CompletionCandidate> {
     let Ok(root) = super::super::resolve_workspace_root(
         &cwd,
         context.project_root.as_deref(),
+        &selected.root,
         &settings.repository_catalog,
+        super::super::WorkspaceChange::Read,
     ) else {
         return Vec::new();
     };
@@ -170,12 +177,16 @@ pub(crate) fn completion_context() -> CompletionContext {
 pub(crate) fn completion_load_branch_workspace()
 -> Option<(Settings, BranchSettings, PathBuf, Vec<RepoEntry>, String)> {
     let context = completion_context();
-    let (settings, branch) = config::load_branch(context.config_dir.as_deref()).ok()?;
+    let selected =
+        crate::selection::selected_config(context.config_dir.as_deref().map(Path::new)).ok()?;
+    let (settings, branch) = config::load_branch_from_root(&selected.root).ok()?;
     let cwd = std::env::current_dir().ok()?.canonicalize().ok()?;
     let root = super::super::resolve_workspace_root(
         &cwd,
         context.project_root.as_deref(),
+        &selected.root,
         &settings.repository_catalog,
+        super::super::WorkspaceChange::Read,
     )
     .ok()?;
     let mut entries = catalog::load(&root, &settings.repository_catalog).ok()?;
@@ -404,9 +415,11 @@ pub(crate) fn load_workspace(
     config_dir: Option<&str>,
     project_root: Option<&str>,
     cwd: &Path,
+    change: super::super::WorkspaceChange<'_>,
 ) -> Result<(Settings, PathBuf, Vec<RepoEntry>, String), String> {
-    let settings = config::load(config_dir)?;
-    load_workspace_with(settings, project_root, cwd)
+    let selected = crate::selection::selected_config(config_dir.map(Path::new))?;
+    let settings = config::load_from_root(&selected.root)?;
+    load_workspace_with(settings, &selected.root, project_root, cwd, change)
 }
 
 /// Branch-creation workspace load: also parse `project.tracker` and
@@ -415,19 +428,39 @@ pub(crate) fn load_branch_workspace(
     config_dir: Option<&str>,
     project_root: Option<&str>,
     cwd: &Path,
+    change: super::super::WorkspaceChange<'_>,
 ) -> Result<(Settings, BranchSettings, PathBuf, Vec<RepoEntry>, String), String> {
-    let (settings, branch) = config::load_branch(config_dir)?;
-    let (settings, root, entries, alias) = load_workspace_with(settings, project_root, cwd)?;
+    let selected = crate::selection::selected_config(config_dir.map(Path::new))?;
+    load_branch_workspace_from(&selected, project_root, cwd, change)
+}
+
+/// Branch-creation workspace load for a folder already selected once.
+pub(crate) fn load_branch_workspace_from(
+    selected: &crate::selection::SelectedConfig,
+    project_root: Option<&str>,
+    cwd: &Path,
+    change: super::super::WorkspaceChange<'_>,
+) -> Result<(Settings, BranchSettings, PathBuf, Vec<RepoEntry>, String), String> {
+    let (settings, branch) = config::load_branch_from_root(&selected.root)?;
+    let (settings, root, entries, alias) =
+        load_workspace_with(settings, &selected.root, project_root, cwd, change)?;
     Ok((settings, branch, root, entries, alias))
 }
 
 fn load_workspace_with(
     settings: Settings,
+    settings_root: &Path,
     project_root: Option<&str>,
     cwd: &Path,
+    change: super::super::WorkspaceChange<'_>,
 ) -> Result<(Settings, PathBuf, Vec<RepoEntry>, String), String> {
-    let root =
-        super::super::resolve_workspace_root(cwd, project_root, &settings.repository_catalog)?;
+    let root = super::super::resolve_workspace_root(
+        cwd,
+        project_root,
+        settings_root,
+        &settings.repository_catalog,
+        change,
+    )?;
     let mut entries =
         catalog::load(&root, &settings.repository_catalog).map_err(|error| error.to_string())?;
     entries.sort_by(|left, right| left.path.cmp(&right.path));

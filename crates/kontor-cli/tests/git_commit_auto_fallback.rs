@@ -399,8 +399,14 @@ fn every_service_and_prompt_failure_falls_back_with_one_reason_line() {
         if matches!(case, Case::HugeAnswer) {
             assert!(text.len() < 5000, "oversized answer leaked: {}", text.len());
         }
-        for secret in [AI_USER_EMAIL, AI_TOKEN, AI_BASIC, AI_HEADER] {
+        for secret in [AI_TOKEN, AI_BASIC, AI_HEADER] {
             assert!(!text.contains(secret), "{expected} leaked {secret}: {text}");
+        }
+        if matches!(case, Case::HttpError) {
+            assert!(
+                text.contains(AI_USER_EMAIL),
+                "{expected} must keep user e-mail readable: {text}"
+            );
         }
     }
 }

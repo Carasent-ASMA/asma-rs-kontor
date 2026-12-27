@@ -954,3 +954,50 @@ impl PaseoMcp for std::sync::Arc<RecordedMcp> {
         self.as_ref().call(tool, arguments).await
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::PaseoTransport;
+
+    #[tokio::test]
+    async fn a_repeated_message_id_is_accepted_once() {
+        let daemon = RecordedPaseo::new().journaling("agent-1", "epoch", Vec::new());
+        let first = PaseoRpc::send_message(
+            "r1".to_owned(),
+            "agent-1",
+            "kontor-topic-summary-offer",
+            "Summary",
+        );
+        let second = PaseoRpc::send_message(
+            "r2".to_owned(),
+            "agent-1",
+            "kontor-topic-summary-offer",
+            "Summary",
+        );
+        assert!(
+            daemon.request(&first).await.is_ok(),
+            "the first send is accepted"
+        );
+        assert!(
+            daemon.request(&second).await.is_ok(),
+            "a repeated send is accepted idempotently"
+        );
+        assert_eq!(daemon.journal_len("agent-1"), 1);
+        assert_eq!(
+            daemon.journal_client_message_ids("agent-1"),
+            vec![Some("kontor-topic-summary-offer".to_owned())]
+        );
+        let other = PaseoRpc::send_message(
+            "r3".to_owned(),
+            "agent-1",
+            "kontor-topic-summary-other",
+            "Other",
+        );
+        assert!(
+            daemon.request(&other).await.is_ok(),
+            "a different id is accepted"
+        );
+        assert_eq!(daemon.journal_len("agent-1"), 2);
+    }
+}

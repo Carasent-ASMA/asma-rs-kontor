@@ -1,3 +1,4 @@
+import { fleetRpc } from "../fixtures/fleet";
 import { fixtureFolder } from "./projects";
 import { tokenomicsRpc } from "../fixtures/tokenomics";
 import { capacityFixture } from "../fixtures/ai-capacity";
@@ -6,6 +7,10 @@ import type { PaseoApi } from "@getpaseo/client";
 import { DEFAULT_ORGANIZATION_SETTINGS, organizationSettingsSchema, type OrganizationSettings } from "../../../paseo-plugin/shared/organization";
 import { DEFAULT_KEYBOARD_SETTINGS, keyboardSettingsSchema, type KeyboardSettings } from "../../../paseo-plugin/shared/keyboard";
 import { DEFAULT_HOST_MONITOR_SETTINGS, hostMonitorSettingsSchema, type HostMonitorSettings } from "../../../paseo-plugin/shared/host-monitor-settings";
+import { topicOfferSettingsSchema, type TopicOfferSettings } from "../../../paseo-plugin/shared/session-create";
+import { separateWorkSessions } from "../fixtures/separate-work";
+import { separateWorkRpc } from "./separate-work";
+import { limitSwitchSettingsSchema, type LimitSwitchSettings } from "../../../paseo-plugin/shared/limit-switch";
 import { baseSessions, deskSessions, DESK_PROJECTS, DESK_WORKSPACES, longSessions, roleSessions, scrollSessions, timeSessions, waitingSessions, WORKSPACES, type FixtureSession } from "../fixtures/sessions";
 import { modelUsageSessions } from "../fixtures/model-usage";
 import { lifecycleSessions } from "../fixtures/lifecycle";
@@ -62,7 +67,7 @@ if (scenario.inventory === "captured") {
   try { globalThis.localStorage?.setItem(recentStorageKey(HOST_ID), JSON.stringify({ clearedAt: null, visits: captured?.visits ?? [] })); } catch { /* storage refused: Last visited starts empty */ }
 }
 const inventory = { none: () => [], large: scrollSessions, long: longSessions, roles: roleSessions, times: timeSessions, base: baseSessions, usage: modelUsageSessions, desks: deskSessions, lifecycle: lifecycleSessions, integration: integrationSessions, recovery: recoverySessions, waiting: waitingSessions,
-  captured: (): FixtureSession[] => captured?.sessions ?? [] }[scenario.inventory];
+  captured: (): FixtureSession[] => captured?.sessions ?? [], "separate-work": separateWorkSessions }[scenario.inventory];
 for (const value of inventory()) sessions.set(value.agent.id, value);
 
 type Observer = { snapshot?: (value: unknown) => void; update?: (message: unknown) => void; error?: (error: unknown) => void };
@@ -218,7 +223,9 @@ export async function invokeRpc(method: string, input: unknown): Promise<unknown
   if (method === "sessions.usage-totals" && params.get("usage") === "pending") return new Promise(() => {});
   if (NAVIGATOR_RPCS.has(method)) return navigator.invoke(method, input);
   if (method.startsWith("sessions.takeover-")) return takeover.invoke(method, input);
+  if (method === "sessions.topic-choice" && scenario.id === "separate-work") return separateWorkRpc(method, input);
   if (method.startsWith("sessions.")) return lifecycleRpc(method, input);
+  if (method.startsWith("fleet.")) return fleetRpc(method, input);
   if (method === "pr-desk.read") {
     const mode = params.get("desk") ?? "normal";
     return scenario.id === "desk-review" && mode !== "missing" ? deskFixture(mode) : null;
@@ -229,7 +236,7 @@ export async function invokeRpc(method: string, input: unknown): Promise<unknown
     case "tokenomics.read":
     case "tokenomics.export":
     case "tokenomics.usage": {
-      if (scenario.tokenomicsSource !== "local") return tokenomicsRpc(method, input, scenario.id === "tokenomics-scroll");
+      if (scenario.tokenomicsSource !== "local") return tokenomicsRpc(method, input, scenario.id === "tokenomics-scroll", scenario.id === "tokenomics-stages");
       const response = await fetch("/__kontor_tokenomics", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ method, input }), cache: "no-store" });
       if (!response.ok) throw new Error("Local Tokenomics report read failed");
       return response.json();
@@ -310,6 +317,30 @@ export async function saveKeyboard(values: unknown, revision: string): Promise<b
   return true;
 }
 
+// The separate-work wait setting is a host document like the one in Kontor Settings; it stays in page memory.
+let topicOfferValues: TopicOfferSettings = topicOfferSettingsSchema.parse({ ...(scenario.topicOffer ?? {}) });
+let topicOfferRevision = 1;
+let topicOfferSaving = false;
+const topicOfferListeners = new Set<SettingsListener>();
+export function topicOfferSnapshot() {
+  return { values: topicOfferValues, revision: `rev-${topicOfferRevision}`, saving: topicOfferSaving };
+}
+export function subscribeTopicOffer(listener: SettingsListener): () => void {
+  topicOfferListeners.add(listener);
+  return () => topicOfferListeners.delete(listener);
+}
+export async function saveTopicOffer(values: unknown, revision: string): Promise<boolean> {
+  if (revision !== `rev-${topicOfferRevision}`) return false;
+  const parsed = topicOfferSettingsSchema.safeParse(values);
+  if (!parsed.success) return false;
+  topicOfferSaving = true; for (const listener of topicOfferListeners) listener();
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  topicOfferValues = parsed.data; topicOfferRevision += 1; topicOfferSaving = false;
+  logHostEvent("topic-offer.save", `rev-${topicOfferRevision} · waitMinutes ${parsed.data.waitMinutes}`);
+  for (const listener of topicOfferListeners) listener();
+  return true;
+}
+
 // The host monitor document is fixture memory only; it starts disabled and never reads host state.
 let hostMonitorValues: HostMonitorSettings = hostMonitorSettingsSchema.parse({ ...DEFAULT_HOST_MONITOR_SETTINGS });
 let hostMonitorRevision = 1;
@@ -331,6 +362,30 @@ export async function saveHostMonitor(values: unknown, revision: string): Promis
   hostMonitorValues = parsed.data; hostMonitorRevision += 1; hostMonitorSaving = false;
   logHostEvent("host-monitor.save", `rev-${hostMonitorRevision} · enabled ${parsed.data.enabled}`);
   for (const listener of hostMonitorListeners) listener();
+  return true;
+}
+
+// The Limit switch settings document lives in fixture memory; it starts empty (off).
+let limitSwitchValues: LimitSwitchSettings = limitSwitchSettingsSchema.parse({});
+let limitSwitchRevision = 1;
+let limitSwitchSaving = false;
+const limitSwitchListeners = new Set<SettingsListener>();
+export function limitSwitchSnapshot() {
+  return { values: limitSwitchValues, revision: `rev-${limitSwitchRevision}`, saving: limitSwitchSaving };
+}
+export function subscribeLimitSwitch(listener: SettingsListener): () => void {
+  limitSwitchListeners.add(listener);
+  return () => limitSwitchListeners.delete(listener);
+}
+export async function saveLimitSwitch(values: unknown, revision: string): Promise<boolean> {
+  if (revision !== `rev-${limitSwitchRevision}`) return false;
+  const parsed = limitSwitchSettingsSchema.safeParse(values);
+  if (!parsed.success) return false;
+  limitSwitchSaving = true; for (const listener of limitSwitchListeners) listener();
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  limitSwitchValues = parsed.data; limitSwitchRevision += 1; limitSwitchSaving = false;
+  logHostEvent("limit-switch.save", `rev-${limitSwitchRevision} · next ${parsed.data.next.length}`);
+  for (const listener of limitSwitchListeners) listener();
   return true;
 }
 

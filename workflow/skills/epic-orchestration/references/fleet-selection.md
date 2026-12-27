@@ -185,6 +185,54 @@ A changed pin, projection or tracked path blocks launch.
 Only the exact untracked instruction entries are excluded from progress.
 Keep the pin through recovery. Omit it for a clean checkout.
 
+For an ordinary watched QA placement that reviews an externally generated
+instruction bundle, first have the project checker select the eligible sources
+and create the trusted pin. The placement adds exactly the two flat strings
+`qa_bundle` (the absolute canonical external directory) and `qa_digest` (its
+lowercase SHA-256). Both are mutually exclusive with `instruction_digest`
+and a formal review. This option is only for role `QA` and operation
+`independent-verification`.
+
+The bundle is a separate owned real directory outside the checkout containing
+only a regular UTF-8 `QA.md` and a real directory `links`. `QA.md` starts with
+the exact lines `Verified QA v1`, `Checkout: <canonical cwd>` and
+`Commit: <commit>`, followed by nonempty generated instruction text that
+references every link as `links/NNNN`. `links` holds 1 through 4096 flat
+relative symlinks named `0001`, `0002` and so on in contiguous order. Each
+link points directly to a canonical regular file outside the bundle, never a
+chain, using deterministic relative path text. The bundle supplies no
+executables or commands.
+
+Expose `verified_qa.pin(bundle: Path, cwd: Path, commit: str) -> str` for the
+owner to pin and `verified_qa.directive(bundle: Path, digest: str)` for the
+exact final brief line. The original brief must end with that line, which
+instructs reading the absolute `QA.md` and its linked instructions before
+reviewing, read-only, and includes the digest. The dispatcher does not rewrite
+the prompt. Before any effect and throughout interrupted recovery, the fleet
+rechecks the owner pin and requires a genuine linked checkout clean at the
+exact original commit, with no hidden index flags, ignored native instruction
+entries, staged, unstaged or untracked changes. The verified QA option allows
+no descendant commit; ordinary writer progress keeps its existing rules.
+
+For an ordinary supervised read-only audit, use a separate verified bundle.
+The `AUD` role uses `evidence-audit` on the selected team's `audit` or
+`inspector` slot. Supply contributor exclusions and preserve the approved
+reviewer separation. Check the watch grant, account, effective model, effort,
+permissions and access to frozen inputs before releasing work. The directive
+instructs the auditor to work read-only. It grants no permissions and cannot
+establish runtime containment.
+
+The project checker creates `AUD.md` beginning with `Verified AUD v1`,
+the same two checkout and commit lines, and a separate `links` directory.
+Call `verified_qa.pin(bundle, cwd, commit, role="AUD")` and
+`verified_qa.directive(bundle, digest, role="AUD")`. Pass only `aud_bundle`
+and `aud_digest` as additional placement fields and end the original brief
+with that exact directive. The normal watch, eligibility, freshness and
+recovery checks apply. Keep the same original instruction files, links,
+checkout and digest through recovery. Reconcile uncertain sends before any
+retry. Never substitute the QA fields, mix instruction pins or use this
+route for writers, advisory assignments, committees or formal review.
+
 The command checks the binding, records intent, asks for readiness and
 verifies the native session before sending the original guided task.
 Only an exact capacity refusal on the readiness exchange with no work or
@@ -698,7 +746,12 @@ For a private local fleet, edit the selected config folder and run
 that change and each changed project setting in `orchestration/orchestration.yml`
 by key with its old and new value, asks the operator, activates the bundle and
 restores the previous one on failure. A comment or layout only edit is shown as
-such and still applied. The service restarts only when a changed project
+such and still applied. It also shows changes in `orchestration/review-desk.yml`
+and each changed key in `packs/advisors.yml` without its role text, copies both
+files to the service folder, and refuses to remove either file from that folder;
+switch the desk off with `live` or the `STOP` file. The desk reads both files
+within a minute, starts no review when it cannot use them, and writes the
+reason to the daemon log. The service restarts only when a changed project
 setting is not read only by command-line programs, or when accounts changed. The
 operator's yes covers only the shown files; a change to the roster, team pack,
 operational domain or realm policy is refused with the file named. An

@@ -287,7 +287,9 @@ impl Fixture {
     fn command(&self, cwd: &Path) -> Command {
         let mut command = Command::new(binary());
         clean_environment(&mut command);
-        command.current_dir(cwd);
+        command
+            .current_dir(cwd)
+            .env("XDG_STATE_HOME", self.temp.path().join("state"));
         command
     }
 

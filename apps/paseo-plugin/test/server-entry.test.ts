@@ -118,6 +118,12 @@ describe("server entry floor mode", () => {
     desk.cleanup();
   });
 
+  it("registers the fleet page reads and its one apply handler once", () => {
+    const started = start();
+    expect(started.handlers.filter(name => name.startsWith("fleet.")).sort()).toEqual(["fleet.apply", "fleet.check", "fleet.read", "fleet.room"]);
+    started.cleanup();
+  });
+
   it("registers summary-only RPCs and exactly one capabilities handler without attachment", () => {
     const started = start();
     for (const name of ["sessions.navigator-capabilities", "sessions.summary-save", "sessions.summary-read", "sessions.summary-latest"]) expect(started.handlers.filter(item => item === name)).toHaveLength(1);
@@ -157,7 +163,7 @@ describe("server entry floor mode", () => {
     expect(off.info).toEqual([{ event: FLOOR_MODE_EVENT, floor: "disabled", reason: "explicit-off", file }, placement("off")]);
     expect(off.events).toEqual(["agent.open.before", "agent.turn.after", "agent.turn.after", "workspace.created"]);
     expect(off.errors).toEqual([]);
-    expect(off.settings).toEqual(["organization", "limit-switch", "keyboard", "host-monitor"]);
+    expect(off.settings).toEqual(["organization", "topic-offer", "limit-switch", "keyboard", "host-monitor"]);
     expect(off.settings).toEqual(on.settings);
     expect(off.handlers).toEqual(on.handlers);
     expect(off.handlers).toEqual(expect.arrayContaining(["sources.list", "sources.summaries", "sources.read", "sources.associations", "kontor.status"]));

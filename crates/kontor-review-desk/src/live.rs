@@ -4,13 +4,13 @@
 //! again every minute, so a change counts at once and removing it turns the desk
 //! off. A file named `STOP` in the desk's folder stops new reviews.
 
-use std::collections::{BTreeMap, HashMap};
-use std::fs::{self, File};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 use std::time::Duration;
 
 use jiff::{Timestamp, ToSpan};
@@ -21,22 +21,117 @@ use tokio::task::{Id, JoinSet};
 use tokio::time::MissedTickBehavior;
 use tracing::{info, warn};
 
-use crate::check::{Review, check};
-use crate::forge::{self, AGAIN, Forge, Open};
+use crate::attempt::{self, Journal};
+use crate::check::{self, DAILY_LIMIT, Review};
+use crate::forge::{self, AGAIN, Forge, Open, Retry, SOON};
+use crate::plan::{self, Models, Plan};
 use crate::probe;
 use crate::report::{Mark, Outcome, PERSON};
+use crate::roles::DeskConfig;
 use crate::room;
 use crate::session::{self, Desk};
-use crate::settings::{Live, Model, Settings};
+use crate::settings::{Live, Model};
 
 const EVERY: Duration = Duration::from_secs(60);
 /// How often one commit is tried in 24 hours.
 const MOST_TRIES: usize = 3;
 /// One line for every start and every end of a review.
 const LOG: &str = "reviews.jsonl";
+const PARTIAL_REVIEW: &str = "General review complete. Checks pending";
+/// Overview failure text while a publication awaits confirmation.
+const UNCONFIRMED_ERROR: &str = "Not reviewed: Waiting for confirmation";
+/// Overview failure text while a definitively refused status waits one hour.
+const REFUSED_RETRY_ERROR: &str = "Not reviewed: Status refused. Retrying in an hour.";
 
-/// Work until `stop` changes.
-pub async fn run(settings: PathBuf, mut stop: watch::Receiver<bool>) {
+static OWNED_FOLDERS: OnceLock<StdMutex<BTreeSet<PathBuf>>> = OnceLock::new();
+
+/// The one live desk allowed to work in a folder, across processes and within
+/// this process. It is dropped when the last job holding it ends.
+#[derive(Debug)]
+struct FolderLock {
+    _file: File,
+    key: PathBuf,
+}
+
+impl FolderLock {
+    fn key(folder: &Path) -> PathBuf {
+        fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf())
+    }
+
+    fn matches(&self, folder: &Path) -> bool {
+        self.key == Self::key(folder)
+    }
+
+    fn acquire(folder: &Path) -> Result<Self, String> {
+        let key = Self::key(folder);
+        let owned = OWNED_FOLDERS.get_or_init(|| StdMutex::new(BTreeSet::new()));
+        {
+            let mut set = owned
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !set.insert(key.clone()) {
+                warn!(
+                    origin = "in-process",
+                    "a desk already holds the in-process folder claim"
+                );
+                return Err("another desk is working in this folder".to_owned());
+            }
+        }
+        let result = (|| -> Result<File, String> {
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(folder.join("desk.lock"))
+                .map_err(|_| "the desk folder could not be locked".to_owned())?;
+            file.try_lock().map_err(|_| {
+                warn!(
+                    origin = "filesystem",
+                    "another desk holds the folder file lock"
+                );
+                "another desk is working in this folder".to_owned()
+            })?;
+            Ok(file)
+        })();
+        match result {
+            Ok(file) => Ok(Self { _file: file, key }),
+            Err(error) => {
+                if let Ok(mut set) = owned.lock() {
+                    set.remove(&key);
+                }
+                Err(error)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+impl FolderLock {
+    /// Whether this process currently holds the in-process claim for a folder.
+    fn claimed(folder: &Path) -> bool {
+        let key = Self::key(folder);
+        let owned = OWNED_FOLDERS.get_or_init(|| StdMutex::new(BTreeSet::new()));
+        owned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&key)
+    }
+}
+
+impl Drop for FolderLock {
+    fn drop(&mut self) {
+        if let Some(owned) = OWNED_FOLDERS.get()
+            && let Ok(mut set) = owned.lock()
+        {
+            set.remove(&self.key);
+        }
+    }
+}
+
+/// Work until `stop` changes. `state_root` selects the activated fleet policy
+/// in the server; `None` reads the draft `orchestration/fleet.yml` of the folder.
+pub async fn run(folder: PathBuf, state_root: Option<PathBuf>, mut stop: watch::Receiver<bool>) {
     let mut shift = Shift::default();
     let mut tick = tokio::time::interval(EVERY);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -46,7 +141,7 @@ pub async fn run(settings: PathBuf, mut stop: watch::Receiver<bool>) {
             _ = stop.changed() => return,
             Some(ended) = shift.jobs.join_next_with_id() => shift.end(ended),
             _ = tick.tick() => {
-                let now = shift.round(&settings).await.err();
+                let now = shift.round(&folder, state_root.as_deref()).await.err();
                 if now != trouble {
                     match &now {
                         Some(reason) => warn!(detail = %reason, "the review desk is not at work"),
@@ -81,6 +176,13 @@ struct Shift {
     paused_until: Option<Timestamp>,
     /// One room is prepared and opened at a time; reviews still run side by side.
     rooms: Arc<Mutex<()>>,
+    /// The omitted routes as they were last written to the log.
+    omitted_logged: Vec<String>,
+    /// The day's allowance, shared by every job of this desk run.
+    daily: Option<Arc<check::Daily>>,
+    daily_folder: PathBuf,
+    /// The folder lock held while jobs of this shift are live.
+    lease: Option<Weak<FolderLock>>,
 }
 
 impl Shift {
@@ -110,16 +212,38 @@ impl Shift {
         }
     }
 
-    async fn round(&mut self, path: &Path) -> Result<(), String> {
-        let text = fs::read_to_string(path).map_err(|_| "it has no settings file")?;
-        let mut settings = Settings::parse(&text)?;
-        let live = settings.live.clone().ok_or("it has no `live` settings")?;
+    async fn round(&mut self, folder: &Path, state_root: Option<&Path>) -> Result<(), String> {
+        let config = Arc::new(DeskConfig::from_folder(folder)?);
+        let live = config
+            .settings
+            .live
+            .clone()
+            .ok_or("it has no `live` settings")?;
         if live.folder.join("STOP").exists() {
             return Err("the STOP file is there".to_owned());
         }
         let owner = fs::metadata(&live.folder)
             .map_err(|_| "its folder is not there")?
             .uid();
+        let lease = match self.lease.as_ref().and_then(Weak::upgrade) {
+            Some(lease) => {
+                if !lease.matches(&live.folder) {
+                    return Err(
+                        "the desk folder changed while reviews are still running".to_owned()
+                    );
+                }
+                lease
+            }
+            None => {
+                let lease = Arc::new(FolderLock::acquire(&live.folder)?);
+                self.lease = Some(Arc::downgrade(&lease));
+                lease
+            }
+        };
+        let idle = self.jobs.is_empty() && self.active.is_empty();
+        if self.daily.is_some() && !idle && self.daily_folder != live.folder {
+            return Err("the desk folder changed while reviews are still running".to_owned());
+        }
         if !live.replaces.is_empty() {
             refuse_second_desk(owner, &live.replaces).await?;
         }
@@ -138,104 +262,268 @@ impl Shift {
         }
 
         let now = Timestamp::now();
+        let policy = plan::load_policy(folder, state_root)?;
+        let host = plan::load_host(folder)?;
+        let plan = plan::models(&config.settings, &policy, &host, now);
+        let omitted: Vec<String> = plan.omitted.iter().map(plan::Omitted::line).collect();
+        if omitted != self.omitted_logged {
+            if omitted.is_empty() {
+                info!("no model is left out of the review desk");
+            } else {
+                for line in &omitted {
+                    warn!(detail = %line, "a model is left out of the review desk");
+                }
+            }
+            self.omitted_logged = omitted;
+        }
+
         let paused = self.paused_until.is_some_and(|until| now < until);
         let mut unavailable = None;
+        let mut models = plan.models.clone();
+        let passed_reviewers;
+        let mut passed_advisors: BTreeMap<String, Vec<Model>> = BTreeMap::new();
         if !paused {
             self.safety.new_version(&format!("{:?}", server.version));
-            let checkers = self
+            let companies = &config.settings.companies;
+            passed_reviewers = self
                 .safety
                 .test_list(
                     &*paseo,
                     &live.project,
                     &live.folder,
-                    &settings.checkers,
+                    &plan.models.reviewer,
                     now,
+                    companies,
                 )
                 .await;
-            let specialists = self
-                .safety
-                .test_list(
-                    &*paseo,
-                    &live.project,
-                    &live.folder,
-                    &settings.specialists,
-                    now,
-                )
-                .await;
-            let kept = probe::paired(&checkers, &specialists);
-            if kept.is_empty() {
+            for advisor in &config.settings.advisors {
+                let list = plan
+                    .models
+                    .advisors
+                    .get(advisor)
+                    .cloned()
+                    .unwrap_or_default();
+                let passed = self
+                    .safety
+                    .test_list(&*paseo, &live.project, &live.folder, &list, now, companies)
+                    .await;
+                passed_advisors.insert(advisor.clone(), passed);
+            }
+        } else {
+            passed_reviewers = self.safety.passed(&plan.models.reviewer, now);
+            for advisor in &config.settings.advisors {
+                let list = plan
+                    .models
+                    .advisors
+                    .get(advisor)
+                    .cloned()
+                    .unwrap_or_default();
+                passed_advisors.insert(advisor.clone(), self.safety.passed(&list, now));
+            }
+        }
+        let (selected, fully_covered) =
+            plan::select_reviewers(&config.settings, &passed_reviewers, &passed_advisors);
+        if !paused {
+            if selected.is_empty() {
                 unavailable = Some(no_checker_reason(
                     &self.safety,
-                    &settings.checkers,
-                    &checkers,
-                    &specialists,
+                    &plan,
+                    &passed_reviewers,
                     now,
                 ));
             } else {
-                settings.checkers = kept;
-                settings.specialists = specialists;
+                models.reviewer = selected.clone();
+                models.advisors = passed_advisors.clone();
             }
         }
+        let reviewer_mode = if selected.is_empty() {
+            "none"
+        } else if fully_covered {
+            "covered"
+        } else {
+            "general"
+        };
+        let missing_advisors = if reviewer_mode == "none" {
+            Vec::new()
+        } else {
+            plan::missing_advisors(&config.settings, &selected, &passed_advisors)
+        };
+        let availability = Availability {
+            reviewer: reviewer_mode.to_owned(),
+            missing_advisors: seats_for(&config, &missing_advisors),
+            at: now,
+        };
 
+        let policy = policy_token(&config, &plan.models);
         let forge = Forge {
             gh: live.gh.clone(),
         };
         let all = forge.open(&live.repositories).await?;
+        let daily = if self.daily.is_none() || idle {
+            let daily = check::Daily::new(Some(live.folder.clone()), live.sessions_per_day);
+            lower_daily(&daily, &live.folder, live.sessions_per_day)?;
+            self.daily = Some(Arc::clone(&daily));
+            self.daily_folder = live.folder.clone();
+            daily
+        } else {
+            let daily = Arc::clone(
+                self.daily
+                    .as_ref()
+                    .ok_or("the daily allowance is not ready")?,
+            );
+            lower_daily(&daily, &live.folder, live.sessions_per_day)?;
+            daily
+        };
 
         let job = Arc::new(Job {
-            settings,
+            config,
+            models,
             live,
             paseo,
             forge,
             rooms: Arc::clone(&self.rooms),
+            daily,
+            policy,
+            _lease: lease,
         });
-        for open in all
-            .iter()
-            .filter(|open| !paused && unavailable.is_none() && open.waits(now))
-        {
+        let available = !paused && unavailable.is_none();
+        let mut held = BTreeMap::new();
+        let mut ready = Vec::new();
+        for open in all.iter() {
             let reference = open.reference();
+            if (self.active.values()).any(|active| active.reference() == reference) {
+                continue;
+            }
+            let mut found = decision(&job.live.folder, &job.policy, open, now, false);
+            if !available {
+                match found {
+                    Decision::Blocked { reason, error } => {
+                        held.insert(reference, Held { reason, error });
+                    }
+                    Decision::CheckPublication => {
+                        held.insert(
+                            reference,
+                            Held {
+                                reason: "the earlier review post could not be confirmed".to_owned(),
+                                error: UNCONFIRMED_ERROR,
+                            },
+                        );
+                    }
+                    Decision::Recover => {
+                        held.insert(
+                            reference,
+                            Held {
+                                reason:
+                                    "the earlier review publication is waiting for confirmation"
+                                        .to_owned(),
+                                error: UNCONFIRMED_ERROR,
+                            },
+                        );
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            if matches!(found, Decision::CheckPublication) {
+                match job.forge.one(&open.pr.repository, open.pr.number).await {
+                    Ok(deep) => {
+                        found = decision(&job.live.folder, &job.policy, &deep, now, true);
+                    }
+                    Err(error) => {
+                        warn!(
+                            detail = %error,
+                            "the review post could not be checked on a deeper read"
+                        );
+                        found = Decision::Blocked {
+                            reason: "the earlier review post could not be confirmed".to_owned(),
+                            error: UNCONFIRMED_ERROR,
+                        };
+                    }
+                }
+            }
+            match found {
+                Decision::Skip | Decision::CheckPublication => continue,
+                Decision::Blocked { reason, error } => {
+                    held.insert(reference, Held { reason, error });
+                    continue;
+                }
+                _ => ready.push(open),
+            }
+        }
+        for open in ready {
             if self.jobs.len() >= job.live.at_once {
                 break;
             }
-            if !(self.active.values()).any(|active| active.reference() == reference) {
-                let task = self.jobs.spawn(Arc::clone(&job).run(open.clone()));
-                self.active.insert(task.id(), open.clone());
-            }
+            let task = self.jobs.spawn(Arc::clone(&job).run(open.clone()));
+            self.active.insert(task.id(), open.clone());
         }
         let active: Vec<&Open> = self.active.values().collect();
         replace(
             &job.live.folder.join("state.json"),
-            &overview(&all, &active, now),
+            &overview(&all, &active, &held, now, &availability),
         )?;
         job.close_rooms(&all, &active).await?;
         unavailable.map_or(Ok(()), Err)
     }
 }
 
-/// Says why no checker is left: each dropped checker's own reason, or the
-/// missing working specialist of another company.
+/// One desk-wide availability snapshot derived fresh from the current eligible
+/// reviewer and advisor lists. A later healthy snapshot overwrites every gap.
+#[derive(Debug, Clone, serde::Serialize)]
+struct Availability {
+    reviewer: String,
+    missing_advisors: Vec<String>,
+    at: Timestamp,
+}
+
+/// A seat label safe to show on the board: bounded ASCII tokens only, never
+/// arbitrary role text, model names, hosts or paths. Anything outside the
+/// closed shape is replaced by a generic word, never copied through.
+fn safe_seat(text: &str) -> String {
+    let trimmed = text.trim();
+    let valid = !trimmed.is_empty()
+        && trimmed.chars().count() <= 24
+        && trimmed
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == ' ' || c == '_' || c == '-');
+    if valid {
+        trimmed.to_owned()
+    } else {
+        "specialist".to_owned()
+    }
+}
+
+fn seats_for(config: &DeskConfig, advisors: &[String]) -> Vec<String> {
+    let mut seats = Vec::new();
+    for advisor in advisors {
+        let seat = safe_seat(config.book.seat(advisor));
+        if !seats.contains(&seat) {
+            seats.push(seat);
+        }
+    }
+    seats
+}
+
+/// Says why no reviewer passed the current limits checks. Route and model
+/// detail stays in the daemon log and is never written to the board state.
 fn no_checker_reason(
     safety: &probe::Safety,
-    checkers: &[Model],
-    passed_checkers: &[Model],
-    specialists: &[Model],
+    plan: &Plan,
+    passed_reviewers: &[Model],
     now: Timestamp,
 ) -> String {
-    let mut parts = Vec::new();
-    for checker in checkers {
-        let name = format!("{}/{}", checker.company, checker.model);
-        if !passed_checkers.contains(checker) {
+    let mut parts: Vec<String> = plan.omitted.iter().map(plan::Omitted::line).collect();
+    for reviewer in &plan.models.reviewer {
+        let name = format!("{}/{}", reviewer.company, reviewer.model);
+        if !passed_reviewers.contains(reviewer) {
             let why = safety
-                .why_not(checker, now)
+                .why_not(reviewer, now)
                 .unwrap_or_else(|| "not available".to_owned());
             parts.push(format!("{name}: {why}"));
-        } else if !specialists
-            .iter()
-            .any(|specialist| specialist.company != checker.company)
-        {
-            parts.push(format!(
-                "{name}: no working specialist from another company"
-            ));
         }
     }
     if parts.is_empty() {
@@ -276,13 +564,13 @@ fn refused(models: &[&Model], failures: &[String]) -> Refusal {
 }
 
 /// What the review did not check, for the post also under ChangesNeeded.
-fn not_checked(settings: &Settings, review: &Review, files: &[room::ChangedFile]) -> Vec<String> {
+fn not_checked(config: &DeskConfig, review: &Review, files: &[room::ChangedFile]) -> Vec<String> {
     let mut found = Vec::new();
     let missing: Vec<&str> = review
         .consultations
         .iter()
         .filter(|consultation| consultation.report.is_err())
-        .map(|consultation| consultation.specialist.seat())
+        .map(|consultation| config.book.seat(&consultation.specialist))
         .collect();
     if !missing.is_empty() {
         found.push(format!("specialist missing: {}", missing.join(", ")));
@@ -291,7 +579,7 @@ fn not_checked(settings: &Settings, review: &Review, files: &[room::ChangedFile]
         .iter()
         .filter(|file| !file.readable)
         .map(|file| file.path.as_str())
-        .filter(|path| !settings.no_text.0.is_match(path))
+        .filter(|path| !config.settings.no_text.0.is_match(path))
         .collect();
     if !unreadable.is_empty() {
         found.push(format!("nobody can read: {}", unreadable.join(", ")));
@@ -316,7 +604,7 @@ async fn refuse_second_desk(owner: u32, job: &str) -> Result<(), String> {
 }
 
 /// Write a file that is always complete for its readers.
-fn replace(file: &Path, content: &Value) -> Result<(), String> {
+pub(crate) fn replace(file: &Path, content: &Value) -> Result<(), String> {
     let new = file.with_extension("new");
     fs::write(&new, content.to_string())
         .and_then(|()| fs::rename(new, file))
@@ -325,15 +613,41 @@ fn replace(file: &Path, content: &Value) -> Result<(), String> {
 
 /// What Kontor shows. It comes from GitHub, so it is right after a restart too.
 /// The form is the one of the desk before this one.
-fn overview(all: &[Open], active: &[&Open], now: Timestamp) -> Value {
-    let (mut shown, mut seen, mut failed) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+fn overview(
+    all: &[Open],
+    active: &[&Open],
+    held: &BTreeMap<String, Held>,
+    now: Timestamp,
+    availability: &Availability,
+) -> Value {
+    let (mut shown, mut seen, mut failed, mut held_out) = (
+        BTreeMap::new(),
+        BTreeMap::new(),
+        BTreeMap::new(),
+        BTreeMap::new(),
+    );
     let mut queue = Vec::new();
     for open in all.iter().filter(|open| open.ready) {
         let (reference, key) = (open.reference(), room::ticket(&open.pr.title));
-        seen.insert(
-            reference.clone(),
-            json!({"status": "open", "key": key, "repo": open.pr.repository}),
-        );
+        let hold = held.get(&reference);
+        let entry = match hold {
+            Some(held) => json!({"status": "open", "key": key, "repo": open.pr.repository,
+                "held": held.reason, "reason": held.reason}),
+            None => json!({"status": "open", "key": key, "repo": open.pr.repository}),
+        };
+        seen.insert(reference.clone(), entry);
+        if let Some(held) = hold {
+            held_out.insert(
+                reference.clone(),
+                json!({"key": key, "repo": open.pr.repository, "reason": held.reason,
+                    "error": held.error, "at": now}),
+            );
+            failed.insert(
+                reference,
+                json!({"key": key, "failed_at": now, "error": held.error}),
+            );
+            continue;
+        }
         let stage = match &open.mark {
             _ if active.iter().any(|a| a.reference() == reference) => "reviewing",
             Some(mark) if mark.state == "SUCCESS" => "done",
@@ -344,9 +658,16 @@ fn overview(all: &[Open], active: &[&Open], now: Timestamp) -> Value {
                 "waiting for author"
             }
             Some(mark) if mark.state == "ERROR" => {
+                // Paseo strips this prefix from desk errors. Without it the
+                // panel treats the status as a workspace setup failure.
+                let error = if mark.text.starts_with(PARTIAL_REVIEW) {
+                    format!("Not reviewed: {}", mark.text)
+                } else {
+                    mark.text.clone()
+                };
                 failed.insert(
                     reference,
-                    json!({"key": key, "failed_at": mark.at, "error": mark.text}),
+                    json!({"key": key, "failed_at": mark.at, "error": error}),
                 );
                 continue;
             }
@@ -365,11 +686,338 @@ fn overview(all: &[Open], active: &[&Open], now: Timestamp) -> Value {
                 "reviewed_at": at.filter(|_| stage != "reviewing")}),
         );
     }
-    json!({"schema_version": 1, "updated_at": now, "active": shown, "seen": seen, "queue": queue, "failed": failed})
+    json!({"schema_version": 1, "updated_at": now, "active": shown, "seen": seen, "queue": queue,
+        "failed": failed, "held": held_out, "availability": availability})
 }
 
-/// What the log says about the last 24 hours: model sessions, and how often
-/// `head` was started.
+/// A stable fingerprint of everything in the review policy that can change a
+/// result, independent of temporary model availability.
+fn policy_token(config: &DeskConfig, models: &Models) -> String {
+    let mut text = String::new();
+    let settings = &config.settings;
+    text.push_str(&format!(
+        "reviewer={}|advisors={:?}|max={}|companies={:?}|timeout={}|skip={}|notext={}\n",
+        settings.reviewer,
+        settings.advisors,
+        settings.max_advisors,
+        settings.companies,
+        settings.timeout_minutes,
+        settings.rules_skip.0.as_str(),
+        settings.no_text.0.as_str()
+    ));
+    for rule in &settings.rules {
+        let path = rule.path.as_ref().map_or("", |pattern| pattern.0.as_str());
+        let code = rule.code.as_ref().map_or("", |pattern| pattern.0.as_str());
+        text.push_str(&format!(
+            "rule={}|{}|{}|{}\n",
+            rule.advisor, rule.reason, path, code
+        ));
+    }
+    let reviewer = &config.book.reviewer;
+    text.push_str(&format!(
+        "reviewer-role={}|{}|{}\n",
+        reviewer.personality,
+        reviewer.looks_for.as_deref().unwrap_or(""),
+        reviewer.skill_text()
+    ));
+    for (name, role) in &config.book.advisors {
+        text.push_str(&format!(
+            "advisor={name}|{}|{}|{:?}|{}|{}|{}\n",
+            role.seat,
+            role.settles,
+            role.harms,
+            role.personality,
+            role.looks_for,
+            role.skill_text()
+        ));
+    }
+    let model = |model: &Model| {
+        format!(
+            "{}:{}:{}:{}",
+            model.company,
+            model.provider,
+            model.model,
+            model.effort.as_deref().unwrap_or("")
+        )
+    };
+    for reviewer in &models.reviewer {
+        text.push_str(&format!("reviewer-model={}\n", model(reviewer)));
+    }
+    for (name, list) in &models.advisors {
+        for advisor in list {
+            text.push_str(&format!("advisor-model={name}={}\n", model(advisor)));
+        }
+    }
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in text.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+/// Lower the shared daily budget under the same lock as every spend, counting
+/// the durable ledger and legacy log entries freshly at that moment.
+fn lower_daily(daily: &check::Daily, folder: &Path, per_day: usize) -> Result<(), String> {
+    let log_path = folder.join(LOG);
+    daily.lower_to_with(per_day, || {
+        let log = match fs::read_to_string(&log_path) {
+            Ok(log) => log,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(error) => return Err(error.to_string()),
+        };
+        let spends = check::spend_times(folder)?;
+        let now = Timestamp::now();
+        Ok(sessions_used(&spends, &log, now))
+    })
+}
+
+/// Sessions recorded in the log that are still counted, skipping new ledger
+/// lines when their durable spend files are already counted.
+fn sessions_from_log(log: &str, now: Timestamp, skip_ledger: bool) -> usize {
+    let mut sessions = 0;
+    for line in log.lines() {
+        let line: Value = serde_json::from_str(line).unwrap_or_default();
+        if skip_ledger && line["ledger"] == true {
+            continue;
+        }
+        let at = line["at"].as_str().and_then(|at| at.parse().ok());
+        if at.is_none_or(|at: Timestamp| at < now - 24.hours()) {
+            continue;
+        }
+        sessions += if line["event"] == "start" {
+            1
+        } else {
+            usize::try_from(line["specialists"].as_u64().unwrap_or(0)).unwrap_or(0)
+        };
+    }
+    sessions
+}
+
+/// All actual session spends in the last 24 hours: durable ledger entries plus
+/// old pre-ledger log lines only, so each launch is counted once on restart.
+fn sessions_used(spends: &[Timestamp], log: &str, now: Timestamp) -> usize {
+    let cutoff = now - 24.hours();
+    let durable = spends.iter().filter(|at| **at >= cutoff).count();
+    durable + sessions_from_log(log, now, true)
+}
+
+/// One held publication and the short text shown in the overview failure map.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Held {
+    reason: String,
+    error: &'static str,
+}
+
+/// What admission decided from the saved attempt before any GitHub shortcut.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Decision {
+    Skip,
+    Restore,
+    Recover,
+    Work,
+    Hold {
+        reason: String,
+        keep_record: bool,
+    },
+    /// A visible local hold without a worker or any GitHub write.
+    Blocked {
+        reason: String,
+        error: &'static str,
+    },
+    /// The shallow scan could not see an outstanding post; read deeper first.
+    CheckPublication,
+}
+
+fn inspect_record(
+    folder: &Path,
+    pr: &room::PullRequest,
+) -> Result<Option<attempt::Record>, String> {
+    match attempt::draft_evidence(folder, pr) {
+        Ok(true) => {
+            return Err("older draft review evidence is present for this pull request".to_owned());
+        }
+        Ok(false) => {}
+        Err(_) => return Err("the review folder could not be read".to_owned()),
+    }
+    attempt::read(folder, pr).map_err(|error| {
+        warn!(detail = %error, "the review attempt record could not be read");
+        "the earlier review record could not be read".to_owned()
+    })
+}
+
+/// Whether the current read shows the exact frozen status of a publication.
+fn pinned_status(open: &Open, publication: &attempt::Publication) -> bool {
+    open.pr.head == publication.head
+        && open.mark.as_ref().is_some_and(|mark| {
+            mark.state.eq_ignore_ascii_case(&publication.state)
+                && mark.text == publication.text
+                && mark.token.as_deref() == Some(publication.token.as_str())
+        })
+}
+
+/// Whether a definitively refused status has waited its hour and may try once.
+fn publication_retry_due(publication: &attempt::Publication, now: Timestamp) -> bool {
+    let Some(retry_after) = publication.retry_after.as_deref() else {
+        return true;
+    };
+    retry_after.parse::<Timestamp>().is_ok_and(|at| now >= at)
+}
+
+/// Whether this pull request and policy still match the frozen publication.
+fn publication_matches(
+    open: &Open,
+    record: &attempt::Record,
+    publication: &attempt::Publication,
+    policy: &str,
+) -> Result<(), &'static str> {
+    if publication.attempt != record.attempt
+        || publication.repository != open.pr.repository
+        || publication.number != open.pr.number
+        || publication.base != open.pr.base
+        || publication.head != open.pr.head
+        || publication.title != open.pr.title
+        || publication.body != open.pr.body
+    {
+        return Err("the pull request changed while the earlier result was being published");
+    }
+    if publication.policy != record.policy || (!record.policy.is_empty() && record.policy != policy)
+    {
+        return Err("the review policy changed while the earlier result was being published");
+    }
+    Ok(())
+}
+
+/// The single admission and recovery decision for a pull request.
+fn decision(folder: &Path, policy: &str, open: &Open, now: Timestamp, deep: bool) -> Decision {
+    if !open.open || !open.ready {
+        return Decision::Skip;
+    }
+    let waiting = open.waits(now);
+    let latest_order = open.latest_order();
+    let record = match inspect_record(folder, &open.pr) {
+        Ok(record) => record,
+        Err(reason) => {
+            return if waiting {
+                Decision::Hold {
+                    reason,
+                    keep_record: false,
+                }
+            } else {
+                Decision::Skip
+            };
+        }
+    };
+    let Some(record) = record else {
+        if !waiting {
+            return Decision::Skip;
+        }
+        return if open
+            .mark
+            .as_ref()
+            .is_some_and(|mark| mark.state == "PENDING" && !mark.text.starts_with(PERSON))
+        {
+            Decision::Hold {
+                reason: "the earlier review attempt has no record".to_owned(),
+                keep_record: false,
+            }
+        } else {
+            Decision::Work
+        };
+    };
+    if let Some(publication) = &record.publication {
+        if !publication_retry_due(publication, now) {
+            return Decision::Blocked {
+                reason: "the earlier review status was refused; retrying in an hour".to_owned(),
+                error: REFUSED_RETRY_ERROR,
+            };
+        }
+        if let Err(reason) = publication_matches(open, &record, publication, policy) {
+            return Decision::Blocked {
+                reason: reason.to_owned(),
+                error: UNCONFIRMED_ERROR,
+            };
+        }
+        if publication.status_attempted && !pinned_status(open, publication) {
+            return Decision::Blocked {
+                reason: "the earlier review status could not be confirmed".to_owned(),
+                error: UNCONFIRMED_ERROR,
+            };
+        }
+        if publication.post && !open.has_attempt_post(&publication.token) {
+            if !deep {
+                return Decision::CheckPublication;
+            }
+            return Decision::Blocked {
+                reason: "the earlier review post could not be confirmed".to_owned(),
+                error: UNCONFIRMED_ERROR,
+            };
+        }
+        return Decision::Recover;
+    }
+    let inputs = record.same_inputs(&open.pr);
+    let policy_ok = record.policy.is_empty() || record.policy == policy;
+    let newer_order = latest_order.is_some_and(|at| record.order_at().is_none_or(|seen| at > seen));
+    let retry_due = open
+        .mark
+        .as_ref()
+        .is_some_and(|mark| now > mark.at + 1.hour());
+    if !inputs || !policy_ok {
+        if record.finished {
+            return Decision::Work;
+        }
+        if record.has_started() {
+            return if waiting || open.mark.is_none() {
+                Decision::Hold {
+                    reason: "the earlier review attempt was interrupted".to_owned(),
+                    keep_record: true,
+                }
+            } else {
+                Decision::Skip
+            };
+        }
+        if newer_order {
+            return Decision::Work;
+        }
+        return if waiting || open.mark.is_none() || retry_due {
+            Decision::Hold {
+                reason: "the earlier review attempt is not settled".to_owned(),
+                keep_record: false,
+            }
+        } else {
+            Decision::Skip
+        };
+    }
+    if record.finished {
+        if newer_order {
+            return Decision::Work;
+        }
+        if waiting {
+            return if open.posted().is_some() {
+                Decision::Restore
+            } else {
+                Decision::Work
+            };
+        }
+        return Decision::Skip;
+    }
+    if record.has_started() {
+        return if waiting || open.mark.is_none() {
+            Decision::Hold {
+                reason: "the earlier review attempt was interrupted".to_owned(),
+                keep_record: true,
+            }
+        } else {
+            Decision::Skip
+        };
+    }
+    if newer_order || waiting || retry_due || record.checker.is_none() {
+        Decision::Work
+    } else {
+        Decision::Skip
+    }
+}
+
 fn spent(log: &str, head: &str, now: Timestamp) -> (usize, usize) {
     let (mut sessions, mut tries) = (0, 0);
     for line in log.lines() {
@@ -402,14 +1050,20 @@ fn spent(log: &str, head: &str, now: Timestamp) -> (usize, usize) {
     (sessions, tries)
 }
 
-fn not_reviewed(reason: &str, again: bool) -> String {
-    let end = if again { AGAIN } else { "" };
+fn not_reviewed(reason: &str, retry: Retry) -> String {
+    incomplete_text("Not reviewed", reason, retry)
+}
+
+fn incomplete_text(prefix: &str, reason: &str, retry: Retry) -> String {
+    let end = match retry {
+        Retry::Never => "",
+        Retry::Hour => AGAIN,
+        Retry::Soon => SOON,
+    };
     // GitHub refuses a longer text, and the end must stay readable.
-    let room = 124 - end.chars().count();
+    let room = 140usize.saturating_sub(prefix.chars().count() + 4 + end.chars().count());
     let reason: String = reason.chars().take(room).collect();
-    format!("Not reviewed: {reason}. {end}")
-        .trim_end()
-        .to_owned()
+    format!("{prefix}: {reason}. {end}").trim_end().to_owned()
 }
 
 fn person_text(reason: &str) -> String {
@@ -430,8 +1084,18 @@ fn restored(mark: Mark) -> (&'static str, String) {
     }
 }
 
+/// The result word stored in a review post and a pending publication.
+fn result_word(mark: &Mark) -> &'static str {
+    match mark {
+        Mark::Passed => "passed",
+        Mark::ChangesNeeded => "changes",
+        Mark::NeedsPerson(_) => "look",
+        Mark::NotReviewed(_) => "none",
+    }
+}
+
 /// The mark for one result, in GitHub's words and in ours.
-fn verdict(outcome: &Outcome, again: bool) -> (&'static str, String) {
+fn verdict(outcome: &Outcome, retry: Retry) -> (&'static str, String) {
     match (&outcome.mark, outcome.open_questions.len()) {
         (Mark::Passed, 0) => ("success", "Passed".to_owned()),
         (Mark::Passed, open) => ("success", format!("Passed, open questions: {open}")),
@@ -440,7 +1104,7 @@ fn verdict(outcome: &Outcome, again: bool) -> (&'static str, String) {
             format!("Changes needed: {}", outcome.blocking.len()),
         ),
         (Mark::NeedsPerson(reason), _) => ("pending", person_text(reason)),
-        (Mark::NotReviewed(reason), _) => ("error", not_reviewed(reason, again)),
+        (Mark::NotReviewed(reason), _) => ("error", not_reviewed(reason, retry)),
     }
 }
 
@@ -466,11 +1130,15 @@ fn old_rooms(mut rooms: Vec<String>, open: &[Open], active: &[&Open]) -> Vec<Str
 
 /// Everything one review needs.
 struct Job {
-    settings: Settings,
+    config: Arc<DeskConfig>,
+    models: Models,
     live: Live,
     paseo: Arc<dyn PaseoTransport>,
     forge: Forge,
     rooms: Arc<Mutex<()>>,
+    daily: Arc<check::Daily>,
+    policy: String,
+    _lease: Arc<FolderLock>,
 }
 
 impl Job {
@@ -486,9 +1154,19 @@ impl Job {
     async fn run(self: Arc<Self>, open: Open) -> Refusal {
         match self.review(&open).await {
             Ok(refusal) => refusal,
-            Err((reason, again)) => {
+            Err((reason, retry)) => {
                 warn!(detail = %reason, "the review of {} failed", open.reference());
-                let text = not_reviewed(&reason, again);
+                let pending = attempt::read(&self.live.folder, &open.pr)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|record| record.publication.is_some());
+                if pending {
+                    warn!(
+                        "the review publication is still pending; its status is left for recovery"
+                    );
+                    return Refusal::None;
+                }
+                let text = not_reviewed(&reason, retry);
                 if let Err(reason) = self.forge.mark(&open.pr, "error", &text).await {
                     warn!(detail = %reason, "the failure could not be marked");
                 }
@@ -499,41 +1177,197 @@ impl Job {
 
     /// Returns whether a company refused more work and which model. An error
     /// says whether trying again can help.
-    async fn review(&self, open: &Open) -> Result<Refusal, (String, bool)> {
+    async fn review(&self, open: &Open) -> Result<Refusal, (String, Retry)> {
         let pr = &open.pr;
-        let fresh = || self.forge.one(&pr.repository, pr.number);
-        let now = fresh().await.map_err(|e| (e, true))?;
-        if now.pr.head != pr.head || !now.open || !now.waits(Timestamp::now()) {
-            return Ok(Refusal::None);
-        }
-        if let Some(mark) = now.posted() {
-            // Only the mark is missing.
-            let (state, text) = restored(mark);
-            let marked = self.forge.mark(pr, state, &text).await;
-            return marked.map(|()| Refusal::None).map_err(|e| (e, true));
+        let now = self
+            .forge
+            .one(&pr.repository, pr.number)
+            .await
+            .map_err(|e| (e, Retry::Hour))?;
+        match decision(
+            &self.live.folder,
+            &self.policy,
+            &now,
+            Timestamp::now(),
+            true,
+        ) {
+            Decision::Skip => return Ok(Refusal::None),
+            Decision::Blocked { reason, .. } => {
+                warn!(detail = %reason, "the review publication is held");
+                return Ok(Refusal::None);
+            }
+            Decision::CheckPublication => return Ok(Refusal::None),
+            Decision::Restore => {
+                let Some(mark) = now.posted() else {
+                    return Ok(Refusal::None);
+                };
+                let (state, text) = restored(mark);
+                return self
+                    .forge
+                    .mark(&now.pr, state, &text)
+                    .await
+                    .map(|()| Refusal::None)
+                    .map_err(|e| (e, Retry::Hour));
+            }
+            Decision::Recover => return self.recover(&now).await,
+            Decision::Hold {
+                reason,
+                keep_record,
+            } => {
+                let held = if keep_record {
+                    match attempt::read(&self.live.folder, &now.pr) {
+                        Ok(Some(record)) => self.hold_record(&now, &record, &reason).await,
+                        _ => self.hold(&now, &reason).await,
+                    }
+                } else {
+                    self.hold(&now, &reason).await
+                };
+                return held.map_err(|e| (e, Retry::Hour));
+            }
+            Decision::Work => {}
         }
         let log = match fs::read_to_string(self.live.folder.join(LOG)) {
             Ok(log) => log,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(error) => return Err((error.to_string(), true)),
+            Err(error) => return Err((error.to_string(), Retry::Hour)),
         };
         let started = Timestamp::now();
-        let (sessions, tries) = spent(&log, &pr.head, started);
+        let (_, tries) = spent(&log, &now.pr.head, started);
         if tries >= MOST_TRIES {
-            return Err(("it failed too often today".to_owned(), false));
-        }
-        if sessions >= self.live.sessions_per_day {
-            return Err(("the daily limit is reached".to_owned(), true));
+            return Err(("it failed too often today".to_owned(), Retry::Never));
         }
         let again = tries + 1 < MOST_TRIES;
-        self.work(&now, started, again)
-            .await
-            .map_err(|reason| (reason, again))
+        self.work(&now, started, again).await.map_err(|reason| {
+            let retry = if reason == DAILY_LIMIT || reason == check::STOPPED || again {
+                Retry::Hour
+            } else {
+                Retry::Never
+            };
+            (reason, retry)
+        })
     }
 
     async fn work(&self, open: &Open, started: Timestamp, again: bool) -> Result<Refusal, String> {
         let (pr, reference) = (&open.pr, open.reference());
-        self.note(&json!({"event": "start", "at": started, "repository": pr.repository, "number": pr.number, "head": pr.head}))?;
+        let folder = self.live.folder.clone();
+        match attempt::draft_evidence(&folder, pr) {
+            Ok(true) => {
+                return self
+                    .hold(
+                        open,
+                        "older draft review evidence is present for this pull request",
+                    )
+                    .await;
+            }
+            Ok(false) => {}
+            Err(_) => {
+                return self.hold(open, "the review folder could not be read").await;
+            }
+        }
+        let existing = match attempt::read(&folder, pr) {
+            Ok(record) => record,
+            Err(error) => {
+                warn!(detail = %error, "the review attempt record could not be read");
+                return self
+                    .hold(open, "the earlier review record could not be read")
+                    .await;
+            }
+        };
+        let latest_order = open.latest_order().map(|at| at.to_string());
+        let journal = match existing {
+            Some(record) => {
+                let inputs = record.same_inputs(pr);
+                let policy_ok = record.policy.is_empty() || record.policy == self.policy;
+                let newer_order = open
+                    .latest_order()
+                    .is_some_and(|at| record.order_at().is_none_or(|seen| at > seen));
+                if record.publication.is_some() {
+                    return self.recover(open).await.map_err(|(reason, _)| reason);
+                }
+                if record.has_started() {
+                    return self
+                        .hold_record(open, &record, "the earlier review attempt was interrupted")
+                        .await;
+                }
+                if !inputs || !policy_ok {
+                    if record.finished || newer_order {
+                        if self.daily.left() == 0 {
+                            return Err(DAILY_LIMIT.to_owned());
+                        }
+                        if let Err(error) = attempt::archive(&folder, pr, &record) {
+                            warn!(detail = %error, "the earlier review record could not be preserved");
+                            return self
+                                .hold(open, "the earlier review record could not be preserved")
+                                .await;
+                        }
+                        match Journal::replace(
+                            &folder,
+                            pr,
+                            &record,
+                            started,
+                            &self.policy,
+                            latest_order.as_deref(),
+                        ) {
+                            Ok(journal) => journal,
+                            Err(error) => {
+                                warn!(detail = %error, "the earlier review record could not be replaced");
+                                return self
+                                    .hold(open, "the earlier review record could not be replaced")
+                                    .await;
+                            }
+                        }
+                    } else {
+                        return self
+                            .hold(open, "the earlier review attempt is not settled")
+                            .await;
+                    }
+                } else if record.finished {
+                    if self.daily.left() == 0 {
+                        return Err(DAILY_LIMIT.to_owned());
+                    }
+                    if let Err(error) = attempt::archive(&folder, pr, &record) {
+                        warn!(detail = %error, "the earlier review record could not be preserved");
+                        return self
+                            .hold(open, "the earlier review record could not be preserved")
+                            .await;
+                    }
+                    match Journal::replace(
+                        &folder,
+                        pr,
+                        &record,
+                        started,
+                        &self.policy,
+                        latest_order.as_deref(),
+                    ) {
+                        Ok(journal) => journal,
+                        Err(error) => {
+                            warn!(detail = %error, "the earlier review record could not be replaced");
+                            return self
+                                .hold(open, "the earlier review record could not be replaced")
+                                .await;
+                        }
+                    }
+                } else {
+                    Journal::load(&folder, pr, record)
+                }
+            }
+            None => {
+                if open
+                    .mark
+                    .as_ref()
+                    .is_some_and(|mark| mark.state == "PENDING" && !mark.text.starts_with(PERSON))
+                {
+                    return self
+                        .hold(open, "the earlier review attempt has no record")
+                        .await;
+                }
+                if self.daily.left() == 0 {
+                    return Err(DAILY_LIMIT.to_owned());
+                }
+                Journal::create(&folder, pr, started, &self.policy, latest_order.as_deref())?
+            }
+        };
+        self.note(&json!({"event": "start", "at": started, "repository": pr.repository, "number": pr.number, "head": pr.head, "ledger": true}))?;
         self.forge.mark(pr, "pending", "Being reviewed").await?;
 
         let (folder, asked, earlier) = (self.live.folder.clone(), pr.clone(), open.earlier());
@@ -543,15 +1377,42 @@ impl Job {
                 .await
                 .map_err(|e| e.to_string())??;
         let title = room::title(&pr.title, &reference);
-        let timeout = Duration::from_secs(self.settings.timeout_minutes * 60);
-        let desk = Desk::open(&*self.paseo, &self.live.project, &room, &title, timeout).await?;
+        let timeout = Duration::from_secs(self.config.settings.timeout_minutes * 60);
+        let desk = Desk::open(
+            &*self.paseo,
+            &self.live.project,
+            &room,
+            &title,
+            timeout,
+            &self.config.settings.companies,
+        )
+        .await?
+        .with_stop(self.live.folder.join("STOP"));
         fs::write(workspace_of(&room), desk.workspace()).map_err(|e| e.to_string())?;
         drop(turn);
         let labels = BTreeMap::from([
             ("pr".to_owned(), reference),
             ("head".to_owned(), pr.head.clone()),
         ]);
-        let review = check(&desk, &self.settings, &files, &labels).await;
+        let review = check::check_with(
+            &desk,
+            &self.config,
+            &self.models,
+            &files,
+            &labels,
+            check::Sharing {
+                journal: Some(&journal),
+                daily: Arc::clone(&self.daily),
+            },
+        )
+        .await;
+        let after = self.forge.one(&pr.repository, pr.number).await?;
+        if !forge::same_scope(&after.pr, pr) {
+            warn!(
+                "the pull request changed while it was being reviewed; its frozen review is not published"
+            );
+            return Ok(Refusal::None);
+        }
 
         let results = self.live.folder.join("results");
         fs::create_dir_all(&results).map_err(|e| e.to_string())?;
@@ -562,38 +1423,281 @@ impl Job {
         )?;
 
         let outcome = &review.outcome;
-        let incomplete =
-            matches!(outcome.mark, Mark::NotReviewed(_)) && !review.failures.is_empty();
-        let models: Vec<&Model> = self
-            .settings
-            .checkers
-            .iter()
-            .chain(&self.settings.specialists)
-            .collect();
-        let refusal = refused(&models, &review.failures);
+        let daily = matches!(&outcome.mark, Mark::NotReviewed(reason) if reason == DAILY_LIMIT);
+        let stopped =
+            matches!(&outcome.mark, Mark::NotReviewed(reason) if reason == check::STOPPED);
+        let incomplete = matches!(outcome.mark, Mark::NotReviewed(_))
+            && (!review.failures.is_empty() || check::missing_work(&review));
+        let mut used: Vec<&Model> = self.models.reviewer.iter().collect();
+        for advisor in &self.config.settings.advisors {
+            if let Some(list) = self.models.advisors.get(advisor) {
+                used.extend(list.iter());
+            }
+        }
+        let refusal = refused(&used, &review.failures);
         let refusal = if incomplete || !matches!(refusal, Refusal::Unknown) {
             refusal
         } else {
             Refusal::None
         };
-        let again = again && incomplete;
-        let after = self.forge.one(&pr.repository, pr.number).await?;
+        let retry = if daily || stopped {
+            Retry::Hour
+        } else if !incomplete || !again {
+            Retry::Never
+        } else {
+            match &refusal {
+                Refusal::Models(resting)
+                    if plan::pair_left(&self.config.settings, &self.models, resting) =>
+                {
+                    Retry::Soon
+                }
+                _ => Retry::Hour,
+            }
+        };
+        let partial = check::missing_work(&review) && self.config.settings.max_advisors > 0;
+        // A partial result retried for the last time is as final as any other
+        // third failure, so it cannot keep retrying the spend check every hour.
+        let exhausted = incomplete && !again;
+        let mut complete = retry == Retry::Never && (!partial || exhausted);
+        if journal.snapshot().has_started() {
+            complete = false;
+        }
         // After the merge only a blocking problem is worth a comment. A yellow
         // result always posts, and a review tried again posts when complete.
         let person = matches!(outcome.mark, Mark::NeedsPerson(_));
-        let missed = not_checked(&self.settings, &review, &files);
-        if let Some(text) = forge::post(outcome, &pr.head, &missed)
-            .filter(|_| !again && (person || after.open || !outcome.blocking.is_empty()))
-        {
-            self.forge.post(pr, &text).await?;
+        let missed = not_checked(&self.config, &review, &files);
+        // A partial review still has an error status and the same receipt word.
+        // Keep the retry suffix intact and never infer coverage from error text.
+        let progress = match &outcome.mark {
+            Mark::NotReviewed(reason) if check::missing_work(&review) => {
+                let detail = if daily || stopped {
+                    format!("{}. {reason}", missed.join(", "))
+                } else {
+                    reason.clone()
+                };
+                Some(incomplete_text(PARTIAL_REVIEW, &detail, retry))
+            }
+            _ => None,
+        };
+        let post_text = forge::post_with_progress(
+            outcome,
+            &pr.head,
+            &missed,
+            &self.config.book,
+            progress.as_deref(),
+        )
+        .filter(|_| {
+            retry == Retry::Never && (person || after.open || !outcome.blocking.is_empty())
+        });
+        let (state, text) =
+            progress.map_or_else(|| verdict(outcome, retry), |text| ("error", text));
+        let text: String = text.chars().take(140).collect();
+        let token = forge::publication_token(pr);
+        let publication = attempt::Publication {
+            attempt: journal.snapshot().attempt,
+            token: token.clone(),
+            result: result_word(&outcome.mark).to_owned(),
+            state: state.to_owned(),
+            text: text.clone(),
+            post: post_text.is_some(),
+            status_attempted: false,
+            retry_after: None,
+            complete,
+            failures: review.failures.clone(),
+            specialists: review.consultations.len() + review.failures.len(),
+            blocking: outcome.blocking.len(),
+            questions: outcome.open_questions.len(),
+            suggestions: outcome.suggestions.len(),
+            open: after.open,
+            repository: pr.repository.clone(),
+            number: pr.number,
+            base: pr.base.clone(),
+            head: pr.head.clone(),
+            title: pr.title.clone(),
+            body: pr.body.clone(),
+            policy: self.policy.clone(),
+        };
+        if let Err(error) = journal.begin_publication(publication.clone()) {
+            return Err(format!(
+                "the review publication could not be recorded: {error}"
+            ));
         }
-        let (state, text) = verdict(outcome, again);
-        self.forge.mark(pr, state, &text).await?;
-        self.note(&json!({"event": "end", "at": Timestamp::now(), "started": started, "committed": open.committed,
-            "repository": pr.repository, "number": pr.number, "head": pr.head, "mark": text, "open": after.open,
-            "blocking": outcome.blocking.len(), "questions": outcome.open_questions.len(),
-            "suggestions": outcome.suggestions.len(), "specialists": review.consultations.len() + review.failures.len(), "failures": review.failures}))?;
+        if let Some(body) = post_text {
+            let body = forge::stamp(body, &token);
+            self.forge.post_tagged(pr, &body, &token).await?;
+            let before_mark = self.forge.one(&pr.repository, pr.number).await?;
+            if !forge::same_scope(&before_mark.pr, pr) {
+                warn!(
+                    "the pull request changed while its result was being posted; it is not marked"
+                );
+                return Ok(Refusal::None);
+            }
+            if !before_mark.has_attempt_post(&token) {
+                warn!(
+                    "the review post could not be confirmed by its receipt; its status is left pending"
+                );
+                return Ok(Refusal::None);
+            }
+        }
+        if let Err(error) = journal.publication_attempted() {
+            return Err(format!(
+                "the review status dispatch could not be recorded: {error}"
+            ));
+        }
+        if let Err(reason) = self.forge.mark_tagged_once(pr, state, &text, &token).await {
+            if Forge::clearly_refused(&reason)
+                && let Err(error) = journal.publication_refused()
+            {
+                warn!(detail = %error, "the refused status could not be deferred");
+            }
+            return Err(reason);
+        }
+        let started_text = journal.snapshot().started;
+        if let Err(error) = self.finish_publication(&journal, &publication, &started_text, &after) {
+            warn!(detail = %error, "the review publication could not be settled");
+            return Err(error);
+        }
         Ok(refusal)
+    }
+
+    /// Recover one persisted publication before any new session or blind re-post.
+    async fn recover(&self, open: &Open) -> Result<Refusal, (String, Retry)> {
+        let folder = &self.live.folder;
+        let record = match attempt::read(folder, &open.pr) {
+            Ok(Some(record)) => record,
+            Ok(None) => return Ok(Refusal::None),
+            Err(error) => {
+                warn!(detail = %error, "the review attempt record could not be read");
+                return self
+                    .hold(open, "the earlier review record could not be read")
+                    .await
+                    .map_err(|e| (e, Retry::Hour));
+            }
+        };
+        let Some(publication) = record.publication.clone() else {
+            return Ok(Refusal::None);
+        };
+        if !publication_retry_due(&publication, Timestamp::now()) {
+            return Ok(Refusal::None);
+        }
+        if let Err(reason) = publication_matches(open, &record, &publication, &self.policy) {
+            warn!(detail = reason, "the earlier review publication is held");
+            return Ok(Refusal::None);
+        }
+        if publication.post && !open.has_attempt_post(&publication.token) {
+            warn!("the earlier review post could not be confirmed; its status is left pending");
+            return Ok(Refusal::None);
+        }
+        let started_text = record.started.clone();
+        let journal = Journal::load(folder, &open.pr, record);
+        if publication.status_attempted {
+            if !pinned_status(open, &publication) {
+                warn!("the earlier review status could not be confirmed; it is left pending");
+                return Ok(Refusal::None);
+            }
+            if let Err(error) = self.finish_publication(&journal, &publication, &started_text, open)
+            {
+                warn!(detail = %error, "the review publication could not be settled");
+                return Err((error, Retry::Hour));
+            }
+            return Ok(Refusal::None);
+        }
+        if let Err(error) = journal.publication_attempted() {
+            return Err((error, Retry::Hour));
+        }
+        if let Err(reason) = self
+            .forge
+            .mark_tagged_once(
+                &open.pr,
+                &publication.state,
+                &publication.text,
+                &publication.token,
+            )
+            .await
+        {
+            if Forge::clearly_refused(&reason)
+                && let Err(error) = journal.publication_refused()
+            {
+                warn!(detail = %error, "the refused status could not be deferred");
+            }
+            return Err((reason, Retry::Hour));
+        }
+        if let Err(error) = self.finish_publication(&journal, &publication, &started_text, open) {
+            warn!(detail = %error, "the review publication could not be settled");
+            return Err((error, Retry::Hour));
+        }
+        Ok(Refusal::None)
+    }
+
+    /// Append this publication's completion accounting once, then retire its
+    /// pending intent. A retry after a local save failure sees the token in the
+    /// log and does not account for the same completion twice.
+    fn finish_publication(
+        &self,
+        journal: &Journal,
+        publication: &attempt::Publication,
+        started: &str,
+        open: &Open,
+    ) -> Result<(), String> {
+        let log = self.live.folder.join(LOG);
+        let logged = match fs::read_to_string(&log) {
+            Ok(text) => text
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .any(|line| line["event"] == "end" && line["token"] == publication.token.as_str()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(format!("the log could not be read: {error}")),
+        };
+        if !logged {
+            self.note(&json!({
+                "event": "end", "at": Timestamp::now(), "started": started,
+                "committed": open.committed, "repository": publication.repository,
+                "number": publication.number, "head": publication.head,
+                "mark": publication.text, "open": publication.open,
+                "blocking": publication.blocking, "questions": publication.questions,
+                "suggestions": publication.suggestions, "specialists": publication.specialists,
+                "failures": publication.failures, "ledger": true, "token": publication.token
+            }))?;
+        }
+        journal
+            .published(publication.complete)
+            .map_err(|error| format!("the review attempt record could not be settled: {error}"))
+    }
+
+    /// A visible yellow hold that waits for a person and changes no record.
+    async fn hold(&self, open: &Open, reason: &str) -> Result<Refusal, String> {
+        let outcome = Outcome {
+            mark: Mark::NeedsPerson(reason.to_owned()),
+            blocking: vec![],
+            suggestions: vec![],
+            open_questions: vec![],
+            left_out: vec![],
+        };
+        self.publish_hold(&open.pr, &outcome).await
+    }
+
+    /// Hold an interrupted attempt, keeping any accepted blocker and gaps.
+    async fn hold_record(
+        &self,
+        open: &Open,
+        record: &attempt::Record,
+        reason: &str,
+    ) -> Result<Refusal, String> {
+        let outcome = check::held_outcome(&self.config, record, reason);
+        self.publish_hold(&open.pr, &outcome).await
+    }
+
+    async fn publish_hold(
+        &self,
+        pr: &room::PullRequest,
+        outcome: &Outcome,
+    ) -> Result<Refusal, String> {
+        let (state, text) = verdict(outcome, Retry::Never);
+        if let Some(body) = forge::post(outcome, &pr.head, &[], &self.config.book) {
+            self.forge.post(pr, &body).await?;
+        }
+        self.forge.mark(pr, state, &text).await?;
+        Ok(Refusal::None)
     }
 
     /// Close the rooms nobody needs any more and delete their copies.
@@ -637,10 +1741,9 @@ fn workspace_of(room: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::forge::Marked;
+    use crate::forge::{Marked, Post};
     use crate::report::Consultation;
     use crate::room::{ChangedFile, PullRequest};
-    use crate::settings::Specialist;
 
     fn now() -> Timestamp {
         "2026-01-20T12:00:00Z".parse().unwrap()
@@ -663,6 +1766,7 @@ mod tests {
                 state: state.to_owned(),
                 text: "Not reviewed: why".to_owned(),
                 at: now(),
+                token: None,
             }),
             posts: vec![],
         }
@@ -708,10 +1812,24 @@ mod tests {
     }
 
     #[test]
+    fn the_durable_spend_ledger_counts_once_with_legacy_logs() {
+        let log = concat!(
+            "{\"event\":\"start\",\"at\":\"2026-01-20T11:50:00Z\",\"head\":\"h\",\"ledger\":true}\n",
+            "{\"event\":\"end\",\"at\":\"2026-01-20T11:51:00Z\",\"head\":\"h\",\"specialists\":2,\"ledger\":true}\n",
+            "{\"event\":\"start\",\"at\":\"2026-01-20T11:40:00Z\",\"head\":\"old\"}\n"
+        );
+        let spends = [now(), now() - 2.hours(), now() - 25.hours()];
+        assert_eq!(sessions_used(&spends, log, now()), 3);
+        assert_eq!(sessions_used(&[], log, now()), 1);
+    }
+
+    #[test]
     fn a_mark_fits_and_keeps_its_end() {
-        let text = not_reviewed(&"long ".repeat(60), true);
+        let text = not_reviewed(&"long ".repeat(60), Retry::Hour);
         assert!(text.chars().count() <= 140 && text.ends_with(AGAIN));
-        assert_eq!(not_reviewed("why", false), "Not reviewed: why.");
+        assert_eq!(not_reviewed("why", Retry::Never), "Not reviewed: why.");
+        let text = not_reviewed(&"long ".repeat(60), Retry::Soon);
+        assert!(text.chars().count() <= 140 && text.ends_with(SOON));
     }
 
     #[test]
@@ -723,7 +1841,7 @@ mod tests {
             open_questions: vec![],
             left_out: vec![],
         };
-        let mark = |mark| verdict(&outcome(mark), true);
+        let mark = |mark| verdict(&outcome(mark), Retry::Hour);
         assert_eq!(mark(Mark::Passed), ("success", "Passed".to_owned()));
         assert_eq!(mark(Mark::ChangesNeeded).0, "failure");
         let (state, text) = mark(Mark::NeedsPerson("nobody can read: a.bin".to_owned()));
@@ -731,6 +1849,8 @@ mod tests {
         assert!(text.starts_with(PERSON) && text.contains("a.bin"));
         let (state, text) = mark(Mark::NotReviewed("why".to_owned()));
         assert_eq!((state, text.ends_with(AGAIN)), ("error", true));
+        let (state, text) = verdict(&outcome(Mark::NotReviewed("why".to_owned())), Retry::Soon);
+        assert_eq!((state, text.ends_with(SOON)), ("error", true));
     }
 
     #[test]
@@ -740,7 +1860,11 @@ mod tests {
             state: "PENDING".to_owned(),
             text: format!("{PERSON}: nobody can read: a.bin"),
             at: now(),
+            token: None,
         });
+        let mut partial = open(7, Some("ERROR"));
+        partial.mark.as_mut().unwrap().text =
+            "General review complete. Checks pending: REV DB.".to_owned();
         let all = [
             open(1, None),
             open(2, Some("SUCCESS")),
@@ -748,16 +1872,200 @@ mod tests {
             open(4, Some("ERROR")),
             open(5, Some("PENDING")),
             yellow,
+            partial,
         ];
-        let shown = overview(&all, &[&all[4]], now());
-        assert_eq!(shown["queue"][0]["pr"], "name#1");
+        let mut held = BTreeMap::new();
+        held.insert(
+            "name#1".to_owned(),
+            Held {
+                reason: "the earlier review post could not be confirmed".to_owned(),
+                error: UNCONFIRMED_ERROR,
+            },
+        );
+        let availability = Availability {
+            reviewer: "covered".to_owned(),
+            missing_advisors: vec![],
+            at: now(),
+        };
+        let shown = overview(&all, &[&all[4]], &held, now(), &availability);
+        assert!(shown["queue"].as_array().unwrap().is_empty());
+        assert_eq!(shown["failed"]["name#1"]["error"], UNCONFIRMED_ERROR);
+        assert_eq!(
+            shown["held"]["name#1"]["reason"],
+            "the earlier review post could not be confirmed"
+        );
+        assert_eq!(shown["held"]["name#1"]["error"], UNCONFIRMED_ERROR);
+        assert_eq!(
+            shown["seen"]["name#1"]["held"],
+            "the earlier review post could not be confirmed"
+        );
+        assert!(shown["active"].get("name#1").is_none());
         assert_eq!(shown["active"]["name#2"]["stage"], "done");
         assert_eq!(shown["active"]["name#3"]["stage"], "waiting for author");
         assert_eq!(shown["failed"]["name#4"]["error"], "Not reviewed: why");
+        assert_eq!(
+            shown["failed"]["name#7"]["error"],
+            "Not reviewed: General review complete. Checks pending: REV DB."
+        );
         assert_eq!(shown["active"]["name#5"]["stage"], "reviewing");
         assert_eq!(shown["active"]["name#5"]["key"], "KEY-1");
         assert_eq!(shown["active"]["name#6"]["stage"], "waiting for author");
         assert!(shown["failed"].get("name#6").is_none());
+        assert_eq!(shown["availability"]["reviewer"], "covered");
+        assert!(
+            shown["availability"]["missing_advisors"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn pending_publication_priority_and_depth_are_visible_and_non_mutating() {
+        let home = tempfile::tempdir().unwrap();
+        let folder = home.path();
+        let pr = open(1, Some("PENDING")).pr;
+        let journal = Journal::create(folder, &pr, now(), "policy-a", None).unwrap();
+        let token = "token-pending".to_owned();
+        journal
+            .begin_publication(attempt::Publication {
+                attempt: journal.snapshot().attempt,
+                token: token.clone(),
+                result: "passed".to_owned(),
+                state: "success".to_owned(),
+                text: "Passed".to_owned(),
+                post: true,
+                status_attempted: false,
+                retry_after: None,
+                complete: true,
+                failures: vec![],
+                specialists: 1,
+                blocking: 0,
+                questions: 0,
+                suggestions: 0,
+                open: true,
+                repository: pr.repository.clone(),
+                number: pr.number,
+                base: pr.base.clone(),
+                head: pr.head.clone(),
+                title: pr.title.clone(),
+                body: pr.body.clone(),
+                policy: "policy-a".to_owned(),
+            })
+            .unwrap();
+        let mut current = open(1, Some("PENDING"));
+        current.mark = Some(Marked {
+            state: "PENDING".to_owned(),
+            text: "Being reviewed".to_owned(),
+            at: now(),
+            token: None,
+        });
+        assert_eq!(
+            decision(folder, "policy-a", &current, now(), false),
+            Decision::CheckPublication
+        );
+        assert!(matches!(
+            decision(folder, "policy-a", &current, now(), true),
+            Decision::Blocked { reason, .. } if reason.contains("post could not be confirmed")
+        ));
+
+        let mut buried = current.clone();
+        buried.posts.push(Post {
+            by: "desk".to_owned(),
+            at: now(),
+            body: forge::stamp(
+                format!(
+                    "Review feedback.\n\n<!-- kontor-pr-desk {} passed -->",
+                    pr.head
+                ),
+                &token,
+            ),
+            member: true,
+            own: true,
+        });
+        assert_eq!(
+            decision(folder, "policy-a", &buried, now(), true),
+            Decision::Recover
+        );
+        // A newer order waits for this matching publication; recovery does not consume it.
+        buried.posts.push(Post {
+            by: "tester".to_owned(),
+            at: now(),
+            body: "/desk review".to_owned(),
+            member: true,
+            own: false,
+        });
+        assert_eq!(
+            decision(folder, "policy-a", &buried, now(), true),
+            Decision::Recover
+        );
+        let mut changed = buried.clone();
+        changed.pr.title = "Changed title".to_owned();
+        assert!(matches!(
+            decision(folder, "policy-a", &changed, now(), false),
+            Decision::Blocked { reason, .. } if reason.contains("pull request changed")
+        ));
+        assert!(matches!(
+            decision(folder, "policy-b", &buried, now(), false),
+            Decision::Blocked { reason, .. } if reason.contains("policy changed")
+        ));
+        journal.publication_refused().unwrap();
+        let mut old_mark = buried.clone();
+        old_mark.mark = Some(Marked {
+            state: "PENDING".to_owned(),
+            text: "Being reviewed".to_owned(),
+            at: now() - 2.hours(),
+            token: None,
+        });
+        assert!(matches!(
+            decision(folder, "policy-a", &old_mark, now(), true),
+            Decision::Blocked { error, .. } if error == REFUSED_RETRY_ERROR
+        ));
+        assert_eq!(
+            decision(
+                folder,
+                "policy-a",
+                &old_mark,
+                Timestamp::now() + 2.hours(),
+                true
+            ),
+            Decision::Recover
+        );
+    }
+
+    #[test]
+    fn competing_desks_are_refused_and_a_release_hands_off_cleanly() {
+        let home = tempfile::tempdir().unwrap();
+        let folder = home.path();
+        let first = FolderLock::acquire(folder).unwrap();
+        assert!(FolderLock::claimed(folder));
+        assert_eq!(
+            FolderLock::acquire(folder).unwrap_err(),
+            "another desk is working in this folder"
+        );
+        assert!(
+            FolderLock::claimed(folder),
+            "a refused claim removed the owner"
+        );
+        drop(first);
+        assert!(!FolderLock::claimed(folder));
+
+        let external = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(folder.join("desk.lock"))
+            .unwrap();
+        external.try_lock().unwrap();
+        assert_eq!(
+            FolderLock::acquire(folder).unwrap_err(),
+            "another desk is working in this folder"
+        );
+        assert!(!FolderLock::claimed(folder), "a file refusal left a claim");
+        drop(external);
+        let again = FolderLock::acquire(folder).unwrap();
+        drop(again);
     }
 
     fn model(company: &str, name: &str) -> Model {
@@ -807,25 +2115,16 @@ mod tests {
         assert_eq!(restored(Mark::NotReviewed("why".to_owned())).0, "error");
     }
 
+    use crate::test_support::config;
+
     #[test]
     fn what_was_not_checked_is_named_under_changes_needed() {
-        let settings = Settings::parse(
-            r"
-checkers: [{company: a, provider: p, model: m}]
-specialists: []
-max_specialists: 2
-timeout_minutes: 1
-rules_skip: 'a^'
-no_text: '\.png$'
-rules: []
-",
-        )
-        .unwrap();
+        let config = config();
         let review = Review {
             risks: vec![],
             checker: None,
             consultations: vec![Consultation {
-                specialist: Specialist::Database,
+                specialist: "database".to_owned(),
                 questions: vec![],
                 report: Err("no answer".to_owned()),
             }],
@@ -852,7 +2151,7 @@ rules: []
                 readable: false,
             },
         ];
-        let missed = not_checked(&settings, &review, &files);
+        let missed = not_checked(&config, &review, &files);
         assert_eq!(
             missed,
             [
@@ -860,7 +2159,7 @@ rules: []
                 "nobody can read: a.bin".to_owned()
             ]
         );
-        let text = forge::post(&review.outcome, "h", &missed).unwrap();
+        let text = forge::post(&review.outcome, "h", &missed, &config.book).unwrap();
         assert!(text.contains("REV DB") && text.contains("a.bin") && !text.contains("pic.png"));
     }
 
@@ -869,18 +2168,35 @@ rules: []
         let now = now();
         let first = model("a", "one");
         let second = model("b", "two");
-        let partner = model("b", "same-company");
         let mut safety = probe::Safety::default();
         safety.new_version("1");
         safety.rest_hour(&first, now, "limits did not hold");
-        let passed = vec![second.clone()];
-        let specialists = vec![partner];
-        let reason = no_checker_reason(&safety, &[first, second], &passed, &specialists, now);
+        let plan = Plan {
+            models: Models {
+                reviewer: vec![first, second],
+                advisors: BTreeMap::new(),
+            },
+            omitted: vec![],
+        };
+        let reason = no_checker_reason(&safety, &plan, &[], now);
         assert!(reason.contains("limits did not hold"), "{reason}");
         assert!(
-            reason.contains("no working specialist from another company"),
-            "{reason}"
+            !reason.contains("no working advisor from another company"),
+            "an advisor shortage must not prevent a general review: {reason}"
         );
+    }
+
+    #[test]
+    fn a_seat_on_the_board_is_bounded_ascii_without_role_text() {
+        let config = config();
+        assert_eq!(seats_for(&config, &["database".to_owned()]), ["REV DB"]);
+        let mut odd = config.clone();
+        odd.book.advisors.get_mut("database").unwrap().seat =
+            "  REV\tDB /private/path@example  ".to_owned();
+        assert_eq!(seats_for(&odd, &["database".to_owned()]), ["specialist"]);
+        assert_eq!(safe_seat("--"), "specialist");
+        assert_eq!(safe_seat("/private/path"), "specialist");
+        assert_eq!(safe_seat("REV API"), "REV API");
     }
 
     #[tokio::test]
@@ -913,6 +2229,8 @@ mod rounds {
     use kontor_runtime_paseo::wire::PaseoServerInfo;
 
     use super::*;
+    use crate::room::PullRequest;
+    use crate::test_support::{ORCHESTRATION, ROLES, SETTINGS, activate};
 
     #[derive(Debug, Clone)]
     enum Says {
@@ -924,6 +2242,7 @@ mod rounds {
     #[derive(Debug, Clone)]
     struct Agent {
         id: String,
+        provider: String,
         model: String,
         seat: String,
         cwd: String,
@@ -932,12 +2251,14 @@ mod rounds {
         lost: bool,
         running: usize,
         turn: u64,
+        active: bool,
     }
 
     #[derive(Debug, Default)]
     struct World {
         says: BTreeMap<(String, String), Says>,
         probe_fail: Vec<String>,
+        stop_fails: bool,
         slow: BTreeMap<String, usize>,
         create_times_out: bool,
         create_gate: Option<Arc<tokio::sync::Notify>>,
@@ -948,6 +2269,10 @@ mod rounds {
         rooms: Vec<(String, String, String)>,
         agents: Vec<Agent>,
         ran: Vec<String>,
+        active_reviews: usize,
+        max_active_reviews: usize,
+        /// Seat and how many review sessions were active when it started.
+        started_with: Vec<(String, usize)>,
     }
 
     #[derive(Debug, Default, Clone)]
@@ -965,7 +2290,7 @@ mod rounds {
     }
 
     fn agent_json(agent: &Agent, status: &str) -> Value {
-        json!({"id": agent.id, "provider": "claude", "model": agent.model, "cwd": agent.cwd,
+        json!({"id": agent.id, "provider": agent.provider, "model": agent.model, "cwd": agent.cwd,
             "status": status, "runtimeInfo": {"model": agent.model}, "options": agent.options})
     }
 
@@ -976,8 +2301,14 @@ mod rounds {
         }
 
         async fn run(&self, command: &PaseoCommand) -> RuntimeResult<PaseoOutput> {
-            self.0.lock().unwrap().ran.push(format!("{command:?}"));
-            Ok(PaseoOutput::new(0, String::new()))
+            let mut world = self.0.lock().unwrap();
+            let shown = format!("{command:?}");
+            world.ran.push(shown.clone());
+            let stop_failed = world.stop_fails && shown.contains("stop");
+            Ok(PaseoOutput::new(
+                if stop_failed { 1 } else { 0 },
+                String::new(),
+            ))
         }
 
         async fn drain_stream(&self, _: &str) -> RuntimeResult<Vec<Value>> {
@@ -1052,6 +2383,7 @@ mod rounds {
                 }
                 "create_agent_request" => {
                     let config = &message["config"];
+                    let provider = text(&config["provider"]);
                     let model = text(&config["model"]);
                     let cwd = text(&config["cwd"]);
                     let seat = text(&config["title"]);
@@ -1089,6 +2421,7 @@ mod rounds {
                     };
                     let agent = Agent {
                         id: format!("agent-{}", world.agents.len() + 1),
+                        provider,
                         running: if probe {
                             0
                         } else {
@@ -1101,27 +2434,48 @@ mod rounds {
                         answer,
                         lost: is_lost,
                         turn: 0,
+                        active: !probe,
                     };
+                    if !probe {
+                        let active = world.active_reviews;
+                        world.started_with.push((agent.seat.clone(), active));
+                        world.active_reviews += 1;
+                        world.max_active_reviews =
+                            world.max_active_reviews.max(world.active_reviews);
+                    }
                     let created = agent_json(&agent, "idle");
                     world.agents.push(agent);
                     json!({"status": "agent_created", "agent": created})
                 }
                 "fetch_agent_request" => {
                     let id = text(&message["agentId"]);
-                    let agent = world
-                        .agents
-                        .iter_mut()
-                        .find(|agent| agent.id == id)
-                        .unwrap();
-                    if agent.lost {
+                    let (status, finished) = {
+                        let agent = world
+                            .agents
+                            .iter_mut()
+                            .find(|agent| agent.id == id)
+                            .unwrap();
+                        let status = if agent.lost {
+                            "lost"
+                        } else if agent.running > 0 {
+                            agent.running -= 1;
+                            "running"
+                        } else {
+                            "idle"
+                        };
+                        let finished = status != "running" && agent.active;
+                        if finished {
+                            agent.active = false;
+                        }
+                        (status, finished)
+                    };
+                    if finished {
+                        world.active_reviews = world.active_reviews.saturating_sub(1);
+                    }
+                    if status == "lost" {
                         return Err(lost());
                     }
-                    let status = if agent.running > 0 {
-                        agent.running -= 1;
-                        "running"
-                    } else {
-                        "idle"
-                    };
+                    let agent = world.agents.iter().find(|agent| agent.id == id).unwrap();
                     json!({"agent": agent_json(agent, status)})
                 }
                 "fetch_agent_timeline_request" => {
@@ -1195,9 +2549,109 @@ mod rounds {
         format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
     }
 
+    const FLEET_MODELS: &[(&str, &str, &str)] = &[
+        ("chk-a", "claude", "a"),
+        ("chk-b", "claude", "b"),
+        ("chk-c", "claude", "c"),
+        ("spec-a", "claude", "a"),
+        ("spec-b", "claude", "b"),
+        ("spec-c", "claude", "c"),
+        ("extra-a", "claude", "a"),
+        ("extra-b", "claude", "b"),
+        ("extra-c", "claude", "c"),
+        ("codex-a", "codex", "a"),
+        ("codex-b", "codex", "b"),
+    ];
+
+    fn account(provider: &str, symbol: &str) -> String {
+        format!("{provider}-{symbol}")
+    }
+
+    const HOST_EXTRA_ACCOUNTS: &[&str] = &["claude-a", "claude-b", "claude-c", "claude-d"];
+
+    fn host_yaml() -> String {
+        let mut out = String::from("schema_version: 1\nprovider_accounts:\n");
+        for name in HOST_EXTRA_ACCOUNTS {
+            let serves = match *name {
+                "claude-a" => "{ma: m-a}",
+                "claude-b" => "{mb1: m-b}",
+                "claude-c" => "{mb2: m-b}",
+                _ => "{sc: spec-c}",
+            };
+            out.push_str(&format!(
+                "  {name}:\n    provider: claude\n    harness: paseo\n    native_alias: {name}\n    credential: env:EXAMPLE_{}\n    serves: {serves}\n",
+                name.to_uppercase().replace('-', "_")
+            ));
+        }
+        for (symbol, provider, _) in FLEET_MODELS {
+            let name = account(provider, symbol);
+            out.push_str(&format!(
+                "  {name}:\n    provider: {provider}\n    harness: paseo\n    native_alias: {name}\n    credential: env:EXAMPLE_{}\n    serves: {{{symbol}: {symbol}}}\n",
+                name.to_uppercase().replace('-', "_")
+            ));
+        }
+        out.push_str("routes:\n");
+        for (symbol, provider, _) in FLEET_MODELS {
+            let name = account(provider, symbol);
+            out.push_str(&format!("  d-{symbol}: [{name}]\n"));
+        }
+        out.push_str("  da: [claude-a]\n  db: [claude-b]\n  dc: [claude-c]\n  dd: [claude-d]\n");
+        out
+    }
+
+    fn chain_lines(models: &[&str]) -> String {
+        if models.is_empty() {
+            return String::new();
+        }
+        models
+            .iter()
+            .map(|model| format!("    - [{model}]\n"))
+            .collect()
+    }
+
+    fn fleet_yaml(plan: &Plan) -> String {
+        let mut out = String::from("schema_version: 2\ndomains:\n");
+        for (symbol, provider, _) in FLEET_MODELS {
+            out.push_str(&format!(
+                "  d-{symbol}: {{provider: {provider}, accounts: [{}]}}\n",
+                account(provider, symbol)
+            ));
+        }
+        out.push_str("models:\n");
+        for (symbol, _, vendor) in FLEET_MODELS {
+            out.push_str(&format!(
+                "  {symbol}: {{domain: d-{symbol}, id: {symbol}, vendor: {vendor}}}\n"
+            ));
+        }
+        out.push_str("chains:\n");
+        out.push_str(&format!("  reviewer:\n{}", chain_lines(plan.reviewer)));
+        out.push_str(&format!("  security:\n{}", chain_lines(plan.security)));
+        out.push_str(&format!("  database:\n{}", chain_lines(plan.database)));
+        out.push_str(&format!("  contracts:\n{}", chain_lines(plan.contracts)));
+        out.push_str("bindings:\n  team/pr-review-desk/reviewer: reviewer\n  advisor/security: security\n  advisor/database: database\n  advisor/contracts: contracts\n");
+        out
+    }
+
+    fn settings_yaml(plan: &Plan, gh: &Path, folder: &Path, repo: &str) -> String {
+        let settings = SETTINGS
+            .replace("max_advisors: 3", &format!("max_advisors: {}", plan.max))
+            .replace(
+                "companies: [deepseek, meta, openai, anthropic]",
+                &format!("companies: {}", plan.companies),
+            );
+        format!(
+            "{settings}live:\n  server: srv\n  paseo: /bin/false\n  gh: {}\n  project: proj\n  folder: {}\n  repositories: [{}]\n  sessions_per_day: {}\n  at_once: 2\n  replaces: ''\n",
+            gh.display(),
+            folder.display(),
+            repo,
+            plan.per_day,
+        )
+    }
+
     struct Harness {
         _home: tempfile::TempDir,
         dir: PathBuf,
+        config: PathBuf,
         repo: String,
         src: PathBuf,
         remote: PathBuf,
@@ -1207,25 +2661,34 @@ mod rounds {
 
     #[derive(Clone, Copy)]
     struct Plan {
-        checkers: &'static str,
-        specialists: &'static str,
+        reviewer: &'static [&'static str],
+        security: &'static [&'static str],
+        database: &'static [&'static str],
+        contracts: &'static [&'static str],
         max: usize,
         per_day: usize,
+        companies: &'static str,
     }
 
     const PLAN: Plan = Plan {
-        checkers: "[{company: a, provider: claude, model: chk-a}, {company: b, provider: claude, model: chk-b}]",
-        specialists: "[{company: b, provider: claude, model: spec-b}, {company: a, provider: claude, model: spec-a}]",
+        reviewer: &["chk-a", "chk-b"],
+        security: &["spec-b", "spec-a"],
+        database: &["spec-b", "spec-a"],
+        contracts: &["spec-b", "spec-a"],
         max: 3,
         per_day: 100,
+        companies: "[a, b, c]",
     };
 
     impl Harness {
         fn new(plan: &Plan) -> Self {
             let home = tempfile::tempdir().unwrap();
             let dir = home.path().to_path_buf();
+            let config = dir.join("config");
             std::fs::create_dir_all(dir.join("desk")).unwrap();
             std::fs::create_dir_all(dir.join("gh-state")).unwrap();
+            std::fs::create_dir_all(config.join("orchestration")).unwrap();
+            std::fs::create_dir_all(config.join("packs")).unwrap();
             let repo = "owner/name".to_owned();
             let src = dir.join("src");
             std::fs::create_dir_all(&src).unwrap();
@@ -1243,8 +2706,6 @@ mod rounds {
                 &remote,
                 &["config", "uploadpack.allowAnySHA1InWant", "true"],
             );
-            // The desk fetches https://github.com/<repo>.git; its own bare cache
-            // points that at the local remote for this test.
             let cache = dir
                 .join("desk/repos")
                 .join(format!("{}.git", repo.replace('/', "__")));
@@ -1270,28 +2731,36 @@ mod rounds {
             std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
             std::fs::write(dir.join("gh-state/state.json"), "{\"prs\": []}").unwrap();
             std::fs::write(
-                dir.join("settings.yml"),
-                format!(
-                    "checkers: {}\nspecialists: {}\nmax_specialists: {}\ntimeout_minutes: 5\nrules_skip: 'a^'\nno_text: '\\.png$'\nrules:\n  - {{specialist: security, reason: auth, path: 'auth'}}\n  - {{specialist: database, reason: db, path: '\\.sql$'}}\nlive:\n  server: srv\n  paseo: /bin/false\n  gh: {}\n  project: proj\n  folder: {}\n  repositories: [{}]\n  sessions_per_day: {}\n  at_once: 2\n  replaces: ''\n",
-                    plan.checkers,
-                    plan.specialists,
-                    plan.max,
-                    gh.display(),
-                    dir.join("desk").display(),
-                    repo,
-                    plan.per_day,
-                ),
+                config.join("orchestration/review-desk.yml"),
+                settings_yaml(plan, &gh, &dir.join("desk"), &repo),
             )
             .unwrap();
+            std::fs::write(config.join("packs/advisors.yml"), ROLES).unwrap();
+            std::fs::write(config.join("orchestration/fleet.yml"), fleet_yaml(plan)).unwrap();
+            std::fs::write(
+                config.join("orchestration/orchestration.yml"),
+                ORCHESTRATION,
+            )
+            .unwrap();
+            std::fs::write(config.join("host.yml"), host_yaml()).unwrap();
             Self {
                 _home: home,
                 dir,
+                config,
                 repo,
                 src,
                 remote,
                 base,
                 paseo: Paseo::default(),
             }
+        }
+
+        fn write(&self, relative: &str, text: &str) {
+            let path = self.config.join(relative);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(path, text).unwrap();
         }
 
         fn world(&self) -> std::sync::MutexGuard<'_, World> {
@@ -1359,7 +2828,7 @@ mod rounds {
         }
 
         async fn start(&self, shift: &mut Shift) -> Result<(), String> {
-            shift.round(&self.dir.join("settings.yml")).await
+            shift.round(&self.config, None).await
         }
 
         async fn drain(shift: &mut Shift) {
@@ -1417,6 +2886,133 @@ mod rounds {
                 .and_then(|text| serde_json::from_str(&text).ok())
                 .unwrap_or(Value::Null)
         }
+
+        fn settings_text(&self, plan: &Plan) -> String {
+            settings_yaml(
+                plan,
+                &self.dir.join("gh"),
+                &self.dir.join("desk"),
+                &self.repo,
+            )
+        }
+
+        async fn round_active(&self, shift: &mut Shift, state: &Path) -> Result<(), String> {
+            let result = shift.round(&self.config, Some(state)).await;
+            Self::drain(shift).await;
+            result
+        }
+
+        fn log(&self) -> Vec<Value> {
+            std::fs::read_to_string(self.dir.join("desk/reviews.jsonl"))
+                .unwrap_or_default()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect()
+        }
+
+        fn results(&self) -> Vec<Value> {
+            let mut files: Vec<PathBuf> = std::fs::read_dir(self.dir.join("desk/results"))
+                .map(|entries| {
+                    entries
+                        .flatten()
+                        .map(|entry| entry.path())
+                        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+                        .collect()
+                })
+                .unwrap_or_default();
+            files.sort();
+            files
+                .iter()
+                .map(|path| serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap())
+                .collect()
+        }
+
+        fn probe_models(&self) -> Vec<String> {
+            self.world()
+                .agents
+                .iter()
+                .filter(|agent| agent.cwd.contains("/probe/"))
+                .map(|agent| agent.model.clone())
+                .collect()
+        }
+
+        fn max_active_reviews(&self) -> usize {
+            self.world().max_active_reviews
+        }
+
+        fn started_with(&self, seat: &str) -> usize {
+            self.world()
+                .started_with
+                .iter()
+                .find(|(seen, _)| seen == seat)
+                .map_or(0, |(_, active)| *active)
+        }
+
+        fn attempt_path(&self, number: u64) -> PathBuf {
+            crate::attempt::path(
+                &self.dir.join("desk"),
+                &PullRequest {
+                    repository: self.repo.clone(),
+                    number,
+                    title: String::new(),
+                    body: String::new(),
+                    base: self.base.clone(),
+                    head: String::new(),
+                },
+            )
+        }
+    }
+
+    async fn restart_after_drain(h: &Harness, drained: Shift) -> Shift {
+        assert!(drained.jobs.is_empty(), "the drained shift still has jobs");
+        assert!(
+            drained.active.is_empty(),
+            "the drained shift still has active reviews"
+        );
+        assert!(
+            drained.lease.as_ref().and_then(Weak::upgrade).is_none(),
+            "the drained shift still holds an upgraded lease"
+        );
+        let folder = h.dir.join("desk");
+        assert!(
+            !FolderLock::claimed(&folder),
+            "the drained shift still holds the folder claim"
+        );
+        drop(drained);
+        let mut restarted = h.shift();
+        for attempt in 0..5 {
+            match h.round(&mut restarted).await {
+                Ok(()) => return restarted,
+                Err(error)
+                    if error == "another desk is working in this folder" && attempt + 1 < 5 =>
+                {
+                    assert!(restarted.jobs.is_empty());
+                    assert!(restarted.active.is_empty());
+                    assert!(
+                        restarted.lease.as_ref().and_then(Weak::upgrade).is_none(),
+                        "a retry cannot hold a new lease"
+                    );
+                    assert!(
+                        !FolderLock::claimed(&folder),
+                        "a retry cannot hold the folder claim"
+                    );
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(error) => panic!("the restarted shift failed: {error}"),
+            }
+        }
+        unreachable!("the restarted shift loop returns or panics")
+    }
+
+    fn test_timestamp_old() -> String {
+        (Timestamp::now() - 2.hours()).to_string()
+    }
+
+    fn age_publication_retry(h: &Harness, number: u64) {
+        let file = h.attempt_path(number);
+        let mut record: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        record["publication"]["retry_after"] = json!((Timestamp::now() - 2.hours()).to_string());
+        std::fs::write(&file, serde_json::to_vec(&record).unwrap()).unwrap();
     }
 
     fn yellow_files() -> Vec<(&'static str, &'static [u8])> {
@@ -1429,7 +3025,7 @@ mod rounds {
 
     #[tokio::test]
     async fn three_gaps_stay_yellow_through_restart_and_a_lost_mark() {
-        let h = Harness::new(&Plan { max: 1, ..PLAN });
+        let h = Harness::new(&Plan { max: 0, ..PLAN });
         h.says("chk-a", "REV A", Says::Report(checker("", LEAK_QUESTION)));
         h.pr(1, &yellow_files());
         let mut shift = h.shift();
@@ -1442,7 +3038,7 @@ mod rounds {
             assert!(post.contains(part), "{part} missing");
         }
         let sessions = h.reviews().len();
-        assert_eq!(sessions, 2, "{:?}", h.reviews());
+        assert_eq!(sessions, 1, "{:?}", h.reviews());
 
         // Again, then after a restart, nothing is reviewed or posted twice.
         h.round(&mut shift).await.unwrap();
@@ -1484,6 +3080,81 @@ mod rounds {
         assert_eq!(h.reviews().len(), sessions * 2);
     }
 
+    fn manual_report() -> String {
+        json!({
+            "blocking": [], "unread": [], "questions": [],
+            "suggestions": [{"file":"guide.md", "line":1, "text":"Warn before switching modes too.",
+                "harm":"data", "claimed_solved":false}]
+        })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn a_manual_warning_is_reviewed_without_a_database_session() {
+        let h = Harness::new(&PLAN);
+        h.says("chk-a", "REV A", Says::Report(manual_report()));
+        h.pr(
+            1,
+            &[
+                ("guide.md", b"Save before switching users.\n"),
+                ("index.md", b"See guide.\n"),
+            ],
+        );
+        h.round(&mut h.shift()).await.unwrap();
+        assert_eq!(h.reviews(), [("REV A".to_owned(), "chk-a".to_owned())]);
+        assert_eq!(h.mark(1).0, "SUCCESS");
+        let posts = h.posts(1);
+        assert_eq!(posts.len(), 1);
+        assert!(posts[0].contains("Suggestions (1)"));
+        assert!(posts[0].contains("Warn before switching modes too."));
+        assert!(!posts[0].contains("lost data"));
+    }
+
+    #[tokio::test]
+    async fn a_missing_independent_advisor_keeps_the_general_review_visible() {
+        let h = Harness::new(&PLAN);
+        h.says("spec-b", "REV DB", Says::Refuse);
+        h.says("chk-a", "REV A", Says::Report(manual_report()));
+        let head = h.pr(
+            1,
+            &[
+                ("guide.md", b"Save before switching.\n"),
+                ("save.sql", b"select 1;\n"),
+            ],
+        );
+        h.round(&mut h.shift()).await.unwrap();
+        assert_eq!(h.mark(1).0, "ERROR");
+        assert!(h.mark(1).1.ends_with(SOON));
+        assert!(h.mark(1).1.contains("General review complete"));
+        assert!(h.mark(1).1.contains("REV DB"));
+        let first = h.reviews();
+        assert_eq!(
+            first,
+            [
+                ("REV A".to_owned(), "chk-a".to_owned()),
+                ("REV DB".to_owned(), "spec-b".to_owned())
+            ]
+        );
+        h.world().probe_fail.push("spec-b".to_owned());
+        h.round(&mut h.shift()).await.unwrap();
+        let (state, text) = h.mark(1);
+        assert_eq!(state, "ERROR");
+        assert_eq!(h.reviews(), first);
+        assert!(
+            text.contains("General review complete") && text.contains("REV DB"),
+            "{text}"
+        );
+        let posts = h.posts(1);
+        assert_eq!(posts.len(), 1);
+        let post = &posts[0];
+        assert!(
+            post.starts_with("### PR desk: General review complete"),
+            "{post}"
+        );
+        assert!(post.contains("REV DB") && post.contains("Warn before switching modes too."));
+        assert_eq!(forge::desk_marker(post), Some((head.as_str(), "none")));
+    }
+
     #[tokio::test]
     async fn a_proven_problem_names_every_gap_in_its_post() {
         let h = Harness::new(&Plan { max: 1, ..PLAN });
@@ -1493,6 +3164,7 @@ mod rounds {
             Says::Report(checker(LEAK_FINDING, LEAK_QUESTION)),
         );
         h.says("spec-b", "REV SEC", Says::Lost);
+        h.says("spec-b", "REV DB", Says::Lost);
         h.pr(1, &yellow_files());
         let mut shift = h.shift();
         h.round(&mut shift).await.unwrap();
@@ -1526,13 +3198,14 @@ mod rounds {
         assert_eq!(h.posts(1).len(), 1);
         let sessions = h.reviews().len();
         h.edit(|state| state["fail_status"] = json!([]));
+        age_publication_retry(&h, 1);
         let mut restarted = h.shift();
         h.round(&mut restarted).await.unwrap();
         assert_eq!(
             h.mark(1),
             (
                 "PENDING".to_owned(),
-                "A person must look, see the review".to_owned()
+                "A person must look: nobody can read: blob.bin".to_owned()
             )
         );
         h.round(&mut restarted).await.unwrap();
@@ -1544,7 +3217,7 @@ mod rounds {
         let h = Harness::new(&PLAN);
         let chk_a = Model {
             company: "a".to_owned(),
-            provider: "claude".to_owned(),
+            provider: "claude-chk-a".to_owned(),
             model: "chk-a".to_owned(),
             effort: None,
         };
@@ -1599,7 +3272,9 @@ mod rounds {
     #[tokio::test]
     async fn a_refusal_rests_only_the_model_it_names() {
         let h = Harness::new(&Plan {
-            specialists: "[{company: b, provider: claude, model: spec-b}, {company: c, provider: claude, model: spec-c}]",
+            security: &["spec-b", "spec-c"],
+            database: &["spec-b", "spec-a"],
+            contracts: &["spec-b", "spec-a"],
             ..PLAN
         });
         h.says("spec-b", "REV SEC", Says::Refuse);
@@ -1620,11 +3295,38 @@ mod rounds {
 
     #[tokio::test]
     async fn a_complete_review_with_an_unknown_refusal_does_not_pause_the_desk() {
-        let h = Harness::new(&Plan {
-            checkers: "[{company: a, provider: claude, model: m-a, effort: max}, {company: b, provider: claude, model: m-b, effort: max}]",
-            specialists: "[{company: b, provider: claude, model: m-b, effort: high}, {company: c, provider: claude, model: spec-c}, {company: a, provider: claude, model: m-a, effort: high}]",
-            ..PLAN
-        });
+        let h = Harness::new(&PLAN);
+        h.write(
+            "orchestration/fleet.yml",
+            r"schema_version: 2
+domains:
+  da: {provider: claude, accounts: [claude-a]}
+  db: {provider: claude, accounts: [claude-b]}
+  dc: {provider: claude, accounts: [claude-c]}
+  dd: {provider: claude, accounts: [claude-d]}
+models:
+  ma: {domain: da, id: m-a, vendor: a, efforts: [max]}
+  mb1: {domain: db, id: m-b, vendor: b, efforts: [max]}
+  mb2: {domain: dc, id: m-b, vendor: b, efforts: [high]}
+  sc: {domain: dd, id: spec-c, vendor: c}
+chains:
+  reviewer:
+    - [ma@max]
+    - [mb1@max]
+  security:
+    - [mb2@high]
+    - [sc]
+  database:
+    - [sc]
+  contracts:
+    - [sc]
+bindings:
+  team/pr-review-desk/reviewer: reviewer
+  advisor/security: security
+  advisor/database: database
+  advisor/contracts: contracts
+",
+        );
         h.says("m-b", "REV SEC", Says::Refuse);
         h.pr(1, &[("auth.rs", b"fn a() {}\n")]);
         let mut shift = h.shift();
@@ -1639,8 +3341,10 @@ mod rounds {
     #[tokio::test]
     async fn no_checker_left_still_writes_the_page_and_closes_rooms() {
         let h = Harness::new(&Plan {
-            checkers: "[{company: a, provider: claude, model: chk-a}]",
-            specialists: "[{company: b, provider: claude, model: spec-b}]",
+            reviewer: &["chk-a"],
+            security: &["spec-b"],
+            database: &["spec-b"],
+            contracts: &["spec-b"],
             ..PLAN
         });
         h.says("chk-a", "REV A", Says::Refuse);
@@ -1692,8 +3396,10 @@ mod rounds {
 
         // An unproven specialist never gets a session in place of the working one.
         let h = Harness::new(&Plan {
-            checkers: "[{company: a, provider: claude, model: chk-a}]",
-            specialists: "[{company: b, provider: claude, model: spec-b}, {company: b, provider: claude, model: spec-c}]",
+            reviewer: &["chk-a"],
+            security: &["spec-b", "spec-c"],
+            database: &["spec-b", "spec-c"],
+            contracts: &["spec-b", "spec-c"],
             ..PLAN
         });
         h.world().probe_fail.push("spec-b".to_owned());
@@ -1852,6 +3558,1808 @@ mod rounds {
         assert!(h.mark(1).1.starts_with(PERSON));
     }
 
+    #[tokio::test]
+    async fn an_active_chain_change_changes_models_without_a_restart() {
+        let h = Harness::new(&PLAN);
+        let state = tempfile::tempdir().unwrap();
+        let active_a = fleet_yaml(&Plan {
+            reviewer: &["chk-a"],
+            security: &["spec-a", "spec-b"],
+            database: &["spec-a", "spec-b"],
+            contracts: &["spec-a", "spec-b"],
+            ..PLAN
+        });
+        activate(state.path(), &active_a);
+        let mut shift = h.shift();
+        h.pr(1, &[("auth.rs", b"fn a() {}\n")]);
+        h.round_active(&mut shift, state.path()).await.unwrap();
+        assert_eq!(h.mark(1).0, "SUCCESS");
+        let first = h.reviews();
+        assert!(
+            first.contains(&("REV A".to_owned(), "chk-a".to_owned())),
+            "{first:?}"
+        );
+        assert!(
+            first.contains(&("REV SEC".to_owned(), "spec-b".to_owned())),
+            "advisor must be from another company than the reviewer: {first:?}"
+        );
+        assert!(
+            !first.contains(&("REV SEC".to_owned(), "spec-a".to_owned())),
+            "{first:?}"
+        );
+
+        // A new active fleet policy changes the chains for the next round,
+        // while the draft fleet file still names the first reviewer.
+        let active_b = fleet_yaml(&Plan {
+            reviewer: &["chk-b"],
+            security: &["spec-b", "spec-a"],
+            database: &["spec-b", "spec-a"],
+            contracts: &["spec-b", "spec-a"],
+            ..PLAN
+        });
+        activate(state.path(), &active_b);
+        let before = h.reviews().len();
+        h.pr(2, &[("auth.rs", b"fn b() {}\n")]);
+        h.round_active(&mut shift, state.path()).await.unwrap();
+        assert_eq!(h.mark(2).0, "SUCCESS");
+        let second = &h.reviews()[before..];
+        assert!(
+            second.contains(&("REV A".to_owned(), "chk-b".to_owned())),
+            "{second:?}"
+        );
+        assert!(
+            second.contains(&("REV SEC".to_owned(), "spec-a".to_owned())),
+            "{second:?}"
+        );
+        assert!(
+            !second.contains(&("REV SEC".to_owned(), "spec-b".to_owned())),
+            "{second:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_draft_chain_change_changes_models_without_a_restart() {
+        let h = Harness::new(&PLAN);
+        let mut shift = h.shift();
+        h.pr(1, &[("auth.rs", b"fn a() {}\n")]);
+        h.round(&mut shift).await.unwrap();
+        assert!(
+            h.reviews()
+                .contains(&("REV A".to_owned(), "chk-a".to_owned()))
+        );
+        h.write(
+            "orchestration/fleet.yml",
+            &fleet_yaml(&Plan {
+                reviewer: &["chk-b"],
+                ..PLAN
+            }),
+        );
+        h.pr(2, &[("auth.rs", b"fn b() {}\n")]);
+        h.round(&mut shift).await.unwrap();
+        assert!(
+            h.reviews()
+                .iter()
+                .filter(|(seat, model)| seat == "REV A" && model == "chk-b")
+                .count()
+                >= 1
+        );
+    }
+
+    #[tokio::test]
+    async fn first_reviewer_refusal_uses_next_model_and_names_the_failed_one() {
+        let h = Harness::new(&PLAN);
+        h.says("chk-a", "REV A", Says::Refuse);
+        h.pr(1, &[("auth.rs", b"fn a() {}\n")]);
+        let mut shift = h.shift();
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(h.mark(1).0, "SUCCESS");
+        let reviews = h.reviews();
+        assert!(
+            reviews.contains(&("REV A".to_owned(), "chk-a".to_owned()))
+                && reviews.contains(&("REV A".to_owned(), "chk-b".to_owned())),
+            "{reviews:?}"
+        );
+        assert!(
+            reviews.contains(&("REV SEC".to_owned(), "spec-a".to_owned())),
+            "advisor must follow the actual reviewer company: {reviews:?}"
+        );
+        let results = h.results();
+        let failures = results.last().unwrap()["review"]["failures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>();
+        assert!(
+            failures
+                .iter()
+                .any(|failure| failure.contains("REV A on chk-a")
+                    && failure.contains(session::LIMIT)),
+            "{failures:?}"
+        );
+        // The failed model rests; the next review does not ask it again.
+        h.pr(2, &[("auth.rs", b"fn b() {}\n")]);
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(h.mark(2).0, "SUCCESS");
+        let first_checker_tries = h
+            .reviews()
+            .iter()
+            .filter(|(seat, model)| seat == "REV A" && model == "chk-a")
+            .count();
+        assert_eq!(first_checker_tries, 1, "{:?}", h.reviews());
+    }
+
+    #[tokio::test]
+    async fn a_partial_refusal_keeps_its_checker_until_its_advisor_returns() {
+        let h = Harness::new(&PLAN);
+        h.says("spec-b", "REV SEC", Says::Refuse);
+        h.pr(1, &[("auth.rs", b"fn a() {}\n")]);
+        let mut shift = h.shift();
+        h.round(&mut shift).await.unwrap();
+        let (state, text) = h.mark(1);
+        assert_eq!(state, "ERROR");
+        assert!(text.ends_with(SOON), "{text}");
+        assert!(h.posts(1).is_empty());
+        let first = h.reviews();
+        assert_eq!(
+            first,
+            [
+                ("REV A".to_owned(), "chk-a".to_owned()),
+                ("REV SEC".to_owned(), "spec-b".to_owned())
+            ]
+        );
+
+        // With spec-b unavailable, the pair changes but the accepted checker
+        // answer is not repeated and no replacement session starts.
+        h.world().probe_fail.push("spec-b".to_owned());
+        let mut restarted = h.shift();
+        h.round(&mut restarted).await.unwrap();
+        assert_eq!(h.reviews(), first, "completed or refused work was repeated");
+        assert_ne!(h.mark(1).0, "SUCCESS");
+        assert_eq!(h.mark(1).0, "ERROR");
+
+        // When spec-b is available again, only the missing advisor resumes.
+        h.world().probe_fail.clear();
+        h.says(
+            "spec-b",
+            "REV SEC",
+            Says::Report(specialist(0, "cannot_tell")),
+        );
+        h.edit(|state| state["prs"][0]["status"]["createdAt"] = json!(test_timestamp_old()));
+        let mut resumed = h.shift();
+        h.round(&mut resumed).await.unwrap();
+        assert_eq!(h.mark(1).0, "SUCCESS");
+        assert_eq!(
+            &h.reviews()[first.len()..],
+            &[("REV SEC".to_owned(), "spec-b".to_owned())],
+            "the checker or prior refusal was duplicated"
+        );
+    }
+
+    #[tokio::test]
+    async fn general_reviews_run_during_an_advisor_outage_and_recover_without_repeating_work() {
+        let plan = Plan {
+            reviewer: &["chk-a", "chk-b"],
+            security: &["spec-b"],
+            database: &["spec-c"],
+            contracts: &["spec-c"],
+            ..PLAN
+        };
+        let h = Harness::new(&plan);
+        let settings = h.settings_text(&plan).replace("at_once: 2", "at_once: 4");
+        h.write("orchestration/review-desk.yml", &settings);
+        h.world().probe_fail.push("spec-b".to_owned());
+        h.world().probe_fail.push("chk-b".to_owned());
+
+        // The outage is visible even while no pull request exists.
+        h.round(&mut h.shift()).await.unwrap();
+        let empty = h.overview();
+        assert_eq!(empty["availability"]["reviewer"], "general");
+        assert_eq!(
+            empty["availability"]["missing_advisors"],
+            json!(["REV SEC"])
+        );
+
+        h.pr(1, &[("auth.rs", b"fn a() {}\n")]);
+        h.pr(2, &[("m.sql", b"select 1;\n")]);
+        h.pr(3, &[("plain.rs", b"fn p() {}\n")]);
+        h.round(&mut h.shift()).await.unwrap();
+        let first = h.reviews();
+        assert_eq!(first.len(), 4, "{first:?}");
+        assert_eq!(
+            first
+                .iter()
+                .filter(|(seat, model)| seat == "REV A" && model == "chk-a")
+                .count(),
+            3,
+            "one checker session per pull request: {first:?}"
+        );
+        assert_eq!(
+            first
+                .iter()
+                .filter(|(seat, model)| seat == "REV DB" && model == "spec-c")
+                .count(),
+            1,
+            "{first:?}"
+        );
+        assert!(
+            first
+                .iter()
+                .all(|(_, model)| model != "spec-b" && model != "chk-b"),
+            "a failed model received work: {first:?}"
+        );
+        assert!(
+            !first.iter().any(|(seat, _)| seat == "REV SEC"),
+            "an unavailable advisor session started: {first:?}"
+        );
+        assert!(
+            !first.iter().any(|(seat, _)| seat == "REV API"),
+            "an irrelevant advisor was required: {first:?}"
+        );
+
+        let (state, text) = h.mark(1);
+        assert_eq!(state, "ERROR", "{text}");
+        assert!(text.contains("specialist missing: REV SEC"), "{text}");
+        assert!(text.ends_with(AGAIN), "{text}");
+        assert!(h.posts(1).is_empty());
+        assert_eq!(h.mark(2), ("SUCCESS".to_owned(), "Passed".to_owned()));
+        assert_eq!(h.mark(3), ("SUCCESS".to_owned(), "Passed".to_owned()));
+
+        // The next round refreshes the visible state without repeating work.
+        h.round(&mut h.shift()).await.unwrap();
+        assert_eq!(h.reviews().len(), first.len());
+        let partial = h.overview();
+        assert_eq!(partial["availability"]["reviewer"], "general");
+        assert_eq!(
+            partial["availability"]["missing_advisors"],
+            json!(["REV SEC"])
+        );
+        assert!(
+            partial["failed"]["name#1"]["error"]
+                .as_str()
+                .unwrap()
+                .contains("specialist missing: REV SEC"),
+            "{partial}"
+        );
+        assert_eq!(partial["active"]["name#2"]["stage"], "done");
+        assert_eq!(partial["active"]["name#3"]["stage"], "done");
+
+        // Once the advisor passes its test again, only the missing advisor resumes.
+        h.world().probe_fail.clear();
+        h.edit(|state| {
+            state["prs"][0]["status"]["createdAt"] = json!(test_timestamp_old());
+        });
+        let before = h.reviews().len();
+        h.round(&mut h.shift()).await.unwrap();
+        assert_eq!(
+            &h.reviews()[before..],
+            &[("REV SEC".to_owned(), "spec-b".to_owned())],
+            "the checker or completed work was repeated"
+        );
+        assert_eq!(h.mark(1), ("SUCCESS".to_owned(), "Passed".to_owned()));
+        h.round(&mut h.shift()).await.unwrap();
+        let recovered = h.overview();
+        assert_eq!(recovered["availability"]["reviewer"], "covered");
+        assert!(
+            recovered["availability"]["missing_advisors"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(recovered["active"]["name#1"]["stage"], "done");
+        assert!(recovered["failed"].get("name#1").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_reviewer_question_still_requires_advice_when_that_advisor_is_out() {
+        let plan = Plan {
+            reviewer: &["chk-a"],
+            security: &["spec-b"],
+            database: &["spec-c"],
+            contracts: &["spec-c"],
+            ..PLAN
+        };
+        let h = Harness::new(&plan);
+        h.world().probe_fail.push("spec-b".to_owned());
+        let question = r#"{"file":"plain.rs","line":1,"question":"Who may read this?","harm":"leak","ask":"security"}"#;
+        h.says("chk-a", "REV A", Says::Report(checker("", question)));
+        h.pr(1, &[("plain.rs", b"fn p() {}\n")]);
+        h.round(&mut h.shift()).await.unwrap();
+        let first = h.reviews();
+        assert_eq!(first, [("REV A".to_owned(), "chk-a".to_owned())]);
+        let (state, text) = h.mark(1);
+        assert_eq!(state, "ERROR", "{text}");
+        assert!(text.contains("specialist missing: REV SEC"), "{text}");
+        h.round(&mut h.shift()).await.unwrap();
+        assert_eq!(h.reviews(), first);
+        assert_eq!(h.overview()["availability"]["reviewer"], "general");
+        assert_eq!(
+            h.overview()["availability"]["missing_advisors"],
+            json!(["REV SEC"])
+        );
+    }
+
+    #[tokio::test]
+    async fn no_reviewer_is_visible_and_recovers_to_a_review() {
+        let h = Harness::new(&PLAN);
+        h.world().probe_fail.push("chk-a".to_owned());
+        h.world().probe_fail.push("chk-b".to_owned());
+        let error = h.round(&mut h.shift()).await.unwrap_err();
+        assert!(error.contains("no checker is left"), "{error}");
+        let none = h.overview();
+        assert_eq!(none["availability"]["reviewer"], "none");
+        assert!(
+            none["availability"]["missing_advisors"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(h.reviews().is_empty());
+
+        h.pr(1, &[("plain.rs", b"fn p() {}\n")]);
+        let error = h.round(&mut h.shift()).await.unwrap_err();
+        assert!(error.contains("no checker is left"), "{error}");
+        assert!(h.reviews().is_empty());
+        assert_eq!(h.mark(1).0, "-");
+
+        h.world().probe_fail.clear();
+        h.round(&mut h.shift()).await.unwrap();
+        assert_eq!(h.mark(1), ("SUCCESS".to_owned(), "Passed".to_owned()));
+        assert_eq!(h.reviews(), [("REV A".to_owned(), "chk-a".to_owned())]);
+        h.round(&mut h.shift()).await.unwrap();
+        assert_eq!(h.overview()["availability"]["reviewer"], "covered");
+        assert_eq!(h.overview()["active"]["name#1"]["stage"], "done");
+    }
+
+    #[tokio::test]
+    async fn a_general_review_never_uses_a_same_company_or_irrelevant_advisor_session() {
+        let plan = Plan {
+            reviewer: &["chk-a"],
+            security: &["spec-a"],
+            database: &["spec-c"],
+            contracts: &["spec-c"],
+            ..PLAN
+        };
+        let h = Harness::new(&plan);
+        h.pr(1, &[("auth.rs", b"fn a() {}\n")]);
+        h.round(&mut h.shift()).await.unwrap();
+        assert_eq!(
+            h.reviews(),
+            [("REV A".to_owned(), "chk-a".to_owned())],
+            "a same-company or irrelevant advisor received work"
+        );
+        let (state, text) = h.mark(1);
+        assert_eq!(state, "ERROR", "{text}");
+        assert!(text.contains("specialist missing: REV SEC"), "{text}");
+        h.round(&mut h.shift()).await.unwrap();
+        assert_eq!(h.overview()["availability"]["reviewer"], "general");
+        assert_eq!(
+            h.overview()["availability"]["missing_advisors"],
+            json!(["REV SEC"])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refusal_without_a_working_pair_waits_an_hour() {
+        let h = Harness::new(&Plan {
+            security: &["spec-b"],
+            database: &["spec-b"],
+            contracts: &["spec-b"],
+            ..PLAN
+        });
+        h.says("spec-b", "REV SEC", Says::Refuse);
+        h.pr(1, &[("auth.rs", b"fn a() {}\n")]);
+        let mut shift = h.shift();
+        h.round(&mut shift).await.unwrap();
+        let (state, text) = h.mark(1);
+        assert_eq!(state, "ERROR");
+        assert!(text.ends_with(AGAIN), "{text}");
+        let before = h.reviews().len();
+        let _ = h.round(&mut shift).await;
+        assert_eq!(h.reviews().len(), before, "the hour has not passed");
+        assert!(h.mark(1).1.ends_with(AGAIN));
+    }
+
+    #[tokio::test]
+    async fn a_third_failed_try_is_not_tried_again() {
+        let h = Harness::new(&PLAN);
+        h.says("chk-a", "REV A", Says::Refuse);
+        h.says("chk-b", "REV A", Says::Refuse);
+        h.pr(1, &[("auth.rs", b"fn a() {}\n")]);
+        for (try_number, expect_retry) in [(1, true), (2, true), (3, false)] {
+            let mut shift = h.shift();
+            if try_number > 1 {
+                h.edit(|state| {
+                    state["prs"][0]["status"]["createdAt"] = json!(test_timestamp_old());
+                });
+            }
+            h.round(&mut shift).await.unwrap();
+            let (state, text) = h.mark(1);
+            assert_eq!(state, "ERROR");
+            assert_eq!(
+                text.ends_with(AGAIN),
+                expect_retry,
+                "try {try_number}: {text}"
+            );
+            if try_number == 3 {
+                assert_eq!(text, "Not reviewed: no checker available.");
+            }
+        }
+        let before = h.reviews().len();
+        let mut restarted = h.shift();
+        h.edit(|state| {
+            state["prs"][0]["status"]["createdAt"] = json!(test_timestamp_old());
+        });
+        h.round(&mut restarted).await.unwrap();
+        assert_eq!(h.reviews().len(), before, "a third failure is final");
+        assert!(
+            h.log()
+                .iter()
+                .filter(|line| line["event"] == "start")
+                .count()
+                == 3
+        );
+    }
+
+    #[tokio::test]
+    async fn an_explicit_order_after_three_failed_tries_starts_no_fourth_try() {
+        let h = Harness::new(&PLAN);
+        h.says("chk-a", "REV A", Says::Refuse);
+        h.says("chk-b", "REV A", Says::Refuse);
+        h.pr(1, &[("auth.rs", b"fn a() {}\n")]);
+        for try_number in 1..=3 {
+            let mut shift = h.shift();
+            if try_number > 1 {
+                h.edit(|state| {
+                    state["prs"][0]["status"]["createdAt"] = json!(test_timestamp_old());
+                });
+            }
+            h.round(&mut shift).await.unwrap();
+            assert_eq!(h.mark(1).0, "ERROR");
+        }
+        let before = h.reviews().len();
+        let starts = || {
+            h.log()
+                .iter()
+                .filter(|line| line["event"] == "start")
+                .count()
+        };
+        assert_eq!(starts(), 3);
+        assert_eq!(
+            h.mark(1),
+            (
+                "ERROR".to_owned(),
+                "Not reviewed: no checker available.".to_owned()
+            )
+        );
+
+        h.edit(|state| {
+            state["prs"][0]["status"]["createdAt"] = json!(test_timestamp_old());
+            state["prs"][0]["comments"].as_array_mut().unwrap().push(
+                json!({"body": "/desk review",
+                    "createdAt": Timestamp::now().to_string(), "authorAssociation": "MEMBER",
+                    "viewerDidAuthor": false, "author": {"login": "someone"}}),
+            );
+        });
+        let mut restarted = h.shift();
+        h.round(&mut restarted).await.unwrap();
+        assert_eq!(
+            h.mark(1),
+            (
+                "ERROR".to_owned(),
+                "Not reviewed: it failed too often today.".to_owned()
+            )
+        );
+        assert_eq!(starts(), 3);
+        assert_eq!(h.reviews().len(), before, "no fourth review runs");
+
+        // Another restart does not start it either.
+        let mut restarted = h.shift();
+        h.round(&mut restarted).await.unwrap();
+        assert_eq!(
+            h.mark(1),
+            (
+                "ERROR".to_owned(),
+                "Not reviewed: it failed too often today.".to_owned()
+            )
+        );
+        assert_eq!(starts(), 3);
+        assert_eq!(h.reviews().len(), before, "no review runs after a restart");
+    }
+
+    #[tokio::test]
+    async fn an_advisor_uses_its_own_chain_and_another_company() {
+        let h = Harness::new(&Plan {
+            reviewer: &["chk-a"],
+            security: &["spec-a", "spec-b"],
+            database: &["spec-c", "spec-a"],
+            contracts: &["extra-b", "extra-a"],
+            ..PLAN
+        });
+        let settings = h.settings_text(&PLAN).replace(
+            "rules:\n",
+            "rules:\n  - {advisor: contracts, reason: api, path: 'api'}\n",
+        );
+        h.write("orchestration/review-desk.yml", &settings);
+        h.pr(
+            1,
+            &[
+                ("auth.rs", b"fn a() {}\n"),
+                ("m.sql", b"select 1;\n"),
+                ("api.rs", b"pub fn api() {}\n"),
+            ],
+        );
+        let mut shift = h.shift();
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(h.mark(1).0, "SUCCESS");
+        let reviews = h.reviews();
+        for expected in [
+            ("REV SEC", "spec-b"),
+            ("REV DB", "spec-c"),
+            ("REV API", "extra-b"),
+        ] {
+            assert!(
+                reviews.contains(&(expected.0.to_owned(), expected.1.to_owned())),
+                "missing {expected:?}: {reviews:?}"
+            );
+        }
+        for forbidden in [
+            ("REV SEC", "spec-a"),
+            ("REV DB", "spec-a"),
+            ("REV API", "extra-a"),
+        ] {
+            assert!(
+                !reviews.contains(&(forbidden.0.to_owned(), forbidden.1.to_owned())),
+                "same company received code: {reviews:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn claims_without_a_called_advisor_go_to_one_advisor() {
+        let h = Harness::new(&PLAN);
+        let roles = ROLES
+            .replace("    harms: [data]\n", "    harms: [data, broken_service]\n")
+            .replace(
+                "    harms: [user_error, broken_service]\n",
+                "    harms: [user_error]\n",
+            );
+        h.write("packs/advisors.yml", &roles);
+        let finding = |line: u32, problem: &str, failure: &str, harm: &str| {
+            format!(
+                r#"{{"file":"plain.rs","line":{line},"problem":"{problem}","failure":"{failure}","harm":"{harm}","normal_use":true}}"#
+            )
+        };
+        let broken = finding(2, "Worker stops", "queue halts", "broken_service");
+        let user_error = finding(1, "Wrong total", "user sees wrong total", "user_error");
+        // The report lists the worse claim last; the desk still picks its owner first.
+        let report = checker(&format!("{broken},{user_error}"), "");
+        h.says("chk-a", "REV A", Says::Report(report));
+        h.pr(1, &[("plain.rs", b"fn plain() {}\n")]);
+        let mut shift = h.shift();
+        h.round(&mut shift).await.unwrap();
+        let reviews = h.reviews();
+        assert!(
+            reviews.contains(&("REV API".to_owned(), "spec-b".to_owned())),
+            "{reviews:?}"
+        );
+        assert!(
+            !reviews.contains(&("REV DB".to_owned(), "spec-b".to_owned())),
+            "one report called several advisors: {reviews:?}"
+        );
+        let results = h.results();
+        let consultations = results.last().unwrap()["review"]["consultations"]
+            .as_array()
+            .unwrap();
+        assert_eq!(consultations.len(), 1, "{consultations:?}");
+        assert_eq!(consultations[0]["specialist"], "contracts");
+        assert_eq!(consultations[0]["questions"].as_array().unwrap().len(), 2);
+
+        // With a called advisor, the first called one gets every claim.
+        h.pr(2, &[("auth.rs", b"fn auth() {}\n")]);
+        h.round(&mut shift).await.unwrap();
+        let results = h.results();
+        let consultations = results.last().unwrap()["review"]["consultations"]
+            .as_array()
+            .unwrap();
+        assert_eq!(consultations.len(), 1, "{consultations:?}");
+        assert_eq!(consultations[0]["specialist"], "security");
+        assert_eq!(consultations[0]["questions"].as_array().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn zero_max_advisors_starts_no_advisor_even_with_a_claim() {
+        let h = Harness::new(&Plan { max: 0, ..PLAN });
+        let claim = r#"{"file":"plain.rs","line":1,"problem":"Wrong total","failure":"user sees wrong total","harm":"user_error","normal_use":true}"#;
+        h.says("chk-a", "REV A", Says::Report(checker(claim, "")));
+        h.pr(1, &[("plain.rs", b"fn plain() {}\n")]);
+        let mut shift = h.shift();
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(h.reviews(), [("REV A".to_owned(), "chk-a".to_owned())]);
+        assert_eq!(
+            h.mark(1),
+            ("SUCCESS".to_owned(), "Passed, open questions: 1".to_owned())
+        );
+        let results = h.results();
+        let last = results.last().unwrap();
+        assert!(!last["review"]["checker"].is_null(), "{last}");
+        let consultations = last["review"]["consultations"].as_array().unwrap();
+        assert!(consultations.is_empty(), "{consultations:?}");
+    }
+
+    #[tokio::test]
+    async fn a_new_speciality_is_added_in_the_settings_alone() {
+        let h = Harness::new(&PLAN);
+        // The contracts advisor keeps user_error and billing owns broken_service.
+        let roles = ROLES.replace(
+            "    harms: [user_error, broken_service]",
+            "    harms: [user_error]",
+        ) + "  billing:\n    seat: REV BILL\n    settles: billing and invoices\n    harms: [broken_service]\n    personality: Exact.\n    looks_for: Your subject is billing.\n    skills: []\n";
+        h.write("packs/advisors.yml", &roles);
+        let settings = h
+            .settings_text(&PLAN)
+            .replace("max_advisors: 3", "max_advisors: 4")
+            .replace(
+                "advisors: [security, database, contracts]",
+                "advisors: [security, database, contracts, billing]",
+            )
+            .replace(
+                "rules:\n",
+                "rules:\n  - {advisor: billing, reason: bills, path: 'bill'}\n",
+            );
+        h.write("orchestration/review-desk.yml", &settings);
+        let fleet = fleet_yaml(&PLAN)
+            .replace(
+                "  contracts:\n    - [spec-b]\n    - [spec-a]\n",
+                "  contracts:\n    - [spec-b]\n    - [spec-a]\n  billing:\n    - [spec-b]\n    - [spec-a]\n",
+            )
+            .replace(
+                "  advisor/contracts: contracts\n",
+                "  advisor/contracts: contracts\n  advisor/billing: billing\n",
+            );
+        h.write("orchestration/fleet.yml", &fleet);
+
+        h.pr(1, &[("bill.rs", b"let total = 1;\n")]);
+        let mut shift = h.shift();
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(h.mark(1).0, "SUCCESS");
+        assert!(
+            h.reviews().iter().any(|(seat, _)| seat == "REV BILL"),
+            "the rule asked the new advisor: {:?}",
+            h.reviews()
+        );
+
+        let question = r#"{"file":"bill.rs","line":1,"question":"Can the invoice be wrong?","harm":"leak","ask":"billing"}"#;
+        h.says("chk-a", "REV A", Says::Report(checker("", question)));
+        h.pr(2, &[("bill.rs", b"let total = 2;\n")]);
+        h.round(&mut shift).await.unwrap();
+        let last = h.results().into_iter().last().unwrap();
+        let consultations = last["review"]["consultations"].as_array().unwrap();
+        assert!(
+            consultations.iter().any(|c| c["specialist"] == "billing"),
+            "the question asked the new advisor: {consultations:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn disallowed_companies_and_uncontained_providers_never_get_a_session() {
+        let h = Harness::new(&Plan {
+            reviewer: &["codex-a", "chk-c", "chk-a"],
+            security: &["codex-b", "spec-b"],
+            database: &["spec-b"],
+            contracts: &["spec-b"],
+            companies: "[a, b]",
+            ..PLAN
+        });
+        h.pr(1, &[("auth.rs", b"fn a() {}\n")]);
+        let mut shift = h.shift();
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(h.mark(1).0, "SUCCESS");
+        let reviews = h.reviews();
+        assert!(
+            reviews
+                .iter()
+                .all(|(_, model)| !model.starts_with("codex-") && model != "chk-c"),
+            "{reviews:?}"
+        );
+        assert!(
+            reviews.contains(&("REV A".to_owned(), "chk-a".to_owned())),
+            "{reviews:?}"
+        );
+        let omitted = shift.omitted_logged.join("\n");
+        assert!(
+            omitted.contains("cannot be limited to reading"),
+            "{omitted}"
+        );
+        assert!(
+            omitted.contains("company `c` is not in companies"),
+            "{omitted}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_limits_test_checks_each_model_once() {
+        let h = Harness::new(&PLAN);
+        h.pr(1, &[("auth.rs", b"fn a() {}\n")]);
+        let mut shift = h.shift();
+        h.round(&mut shift).await.unwrap();
+        let probes = h.probe_models();
+        for model in ["chk-a", "chk-b", "spec-a", "spec-b"] {
+            assert_eq!(
+                probes.iter().filter(|seen| seen.as_str() == model).count(),
+                1,
+                "{model} was tested more than once: {probes:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_broken_fleet_does_not_break_a_running_review() {
+        let h = Harness::new(&PLAN);
+        h.world().slow.insert("chk-a".to_owned(), 100);
+        h.pr(1, &[("auth.rs", b"fn a() {}\n")]);
+        let mut shift = h.shift();
+        h.start(&mut shift).await.unwrap();
+        h.write("orchestration/fleet.yml", "schema_version: 2\nchains: [\n");
+        let error = h.start(&mut shift).await.unwrap_err();
+        assert!(error.contains("orchestration/fleet.yml"), "{error}");
+        Harness::drain(&mut shift).await;
+        assert_eq!(h.mark(1).0, "SUCCESS");
+    }
+
+    #[tokio::test]
+    async fn three_required_roles_complete_within_two_slots() {
+        let h = Harness::new(&Plan {
+            reviewer: &["chk-a"],
+            security: &["spec-b"],
+            database: &["spec-c"],
+            contracts: &["spec-b"],
+            max: 2,
+            ..PLAN
+        });
+        let question = r#"{"file":"auth.rs","line":1,"question":"Can data leak?","harm":"leak","ask":"contracts"}"#;
+        h.says("chk-a", "REV A", Says::Report(checker("", question)));
+        h.says(
+            "spec-b",
+            "REV API",
+            Says::Report(specialist(1, "no_problem")),
+        );
+        h.world().slow.insert("spec-b".to_owned(), 30);
+        h.pr(1, &[("auth.rs", b"fn a() {}\n"), ("m.sql", b"select 1;\n")]);
+        let mut shift = h.shift();
+        h.round(&mut shift).await.unwrap();
+        let reviews = h.reviews();
+        for seat in ["REV A", "REV SEC", "REV DB", "REV API"] {
+            assert!(
+                reviews.iter().any(|(seen, _)| seen == seat),
+                "missing {seat}: {reviews:?}"
+            );
+        }
+        assert_eq!(h.max_active_reviews(), 2, "ran past two slots: {reviews:?}");
+        assert_eq!(
+            h.started_with("REV API"),
+            1,
+            "the third role did not start in the freed slot while the slow one worked: {reviews:?}"
+        );
+        assert_eq!(h.mark(1), ("SUCCESS".to_owned(), "Passed".to_owned()));
+        let last = h.results().into_iter().last().unwrap();
+        assert_eq!(last["review"]["consultations"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            last["review"]["outcome"]["left_out"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn zero_slots_starts_no_advisor_and_holds_required_work() {
+        let h = Harness::new(&Plan { max: 0, ..PLAN });
+        h.says("chk-a", "REV A", Says::Report(checker("", LEAK_QUESTION)));
+        h.pr(1, &[("auth.rs", b"fn a() {}\n"), ("m.sql", b"select 1;\n")]);
+        let mut shift = h.shift();
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(h.reviews(), [("REV A".to_owned(), "chk-a".to_owned())]);
+        let (state, text) = h.mark(1);
+        assert_eq!(state, "PENDING");
+        assert!(text.starts_with(PERSON), "{text}");
+        let post = h.posts(1)[0].clone();
+        for part in ["REV SEC", "REV DB"] {
+            assert!(post.contains(part), "{part} missing in {post}");
+        }
+        let last = h.results().into_iter().last().unwrap();
+        assert_eq!(
+            last["review"]["outcome"]["left_out"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(
+            last["review"]["consultations"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lost_reply_resumes_only_missing_work_after_the_retry_delay() {
+        let h = Harness::new(&Plan {
+            reviewer: &["chk-a"],
+            security: &["spec-b"],
+            database: &["spec-b"],
+            contracts: &["spec-b"],
+            max: 2,
+            ..PLAN
+        });
+        h.says("spec-b", "REV DB", Says::Lost);
+        h.pr(1, &[("auth.rs", b"fn a() {}\n"), ("m.sql", b"select 1;\n")]);
+        let mut shift = h.shift();
+        h.round(&mut shift).await.unwrap();
+        let (state, text) = h.mark(1);
+        assert_eq!(state, "ERROR");
+        assert!(text.ends_with(AGAIN), "{text}");
+        assert!(h.posts(1).is_empty());
+        let first = h.reviews();
+        for seat in ["REV A", "REV SEC", "REV DB"] {
+            assert!(first.iter().any(|(seen, _)| seen == seat), "{first:?}");
+        }
+        let record = crate::attempt::read(
+            &h.dir.join("desk"),
+            &PullRequest {
+                repository: h.repo.clone(),
+                number: 1,
+                title: String::new(),
+                body: String::new(),
+                base: h.base.clone(),
+                head: first_head(&h, 1),
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!record.finished);
+        assert_eq!(
+            record
+                .advisors
+                .iter()
+                .find(|advisor| advisor.specialist == "security")
+                .unwrap()
+                .status,
+            crate::attempt::Status::Done
+        );
+        assert_eq!(
+            record
+                .advisors
+                .iter()
+                .find(|advisor| advisor.specialist == "database")
+                .unwrap()
+                .status,
+            crate::attempt::Status::Failed
+        );
+
+        h.edit(|state| {
+            state["prs"][0]["status"]["createdAt"] = json!(test_timestamp_old());
+        });
+        h.says(
+            "spec-b",
+            "REV DB",
+            Says::Report(specialist(0, "cannot_tell")),
+        );
+        let mut restarted = h.shift();
+        h.round(&mut restarted).await.unwrap();
+        let second = &h.reviews()[first.len()..];
+        assert_eq!(
+            second,
+            [("REV DB".to_owned(), "spec-b".to_owned())],
+            "{second:?}"
+        );
+        assert_eq!(h.mark(1), ("SUCCESS".to_owned(), "Passed".to_owned()));
+    }
+
+    fn first_head(h: &Harness, number: u64) -> String {
+        h.pr_state(number)["head"].as_str().unwrap().to_owned()
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_attempt_holds_only_that_pull_request_and_keeps_its_progress() {
+        let h = Harness::new(&Plan {
+            reviewer: &["chk-a"],
+            security: &["spec-b"],
+            database: &["spec-c"],
+            contracts: &["spec-b"],
+            max: 1,
+            ..PLAN
+        });
+        let question = r#"{"file":"auth.rs","line":1,"question":"Can data leak?","harm":"leak","ask":"contracts"}"#;
+        h.says("chk-a", "REV A", Says::Report(checker("", question)));
+        h.world().slow.insert("spec-c".to_owned(), 10_000);
+        let head = h.pr(1, &[("auth.rs", b"fn a() {}\n"), ("m.sql", b"select 1;\n")]);
+        let mut shift = h.shift();
+        h.start(&mut shift).await.unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !h.reviews().iter().any(|(seat, _)| seat == "REV DB") {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "database never started"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        shift.jobs.abort_all();
+        while shift.jobs.join_next().await.is_some() {}
+        let file = h.attempt_path(1);
+        let bytes = std::fs::read(&file).unwrap();
+        let before = h.reviews();
+        assert!(before.iter().any(|(seat, _)| seat == "REV SEC"));
+
+        h.pr(2, &[("plain.rs", b"fn p() {}\n")]);
+        h.says("chk-a", "REV A", Says::Report(checker("", "")));
+        let mut restarted = h.shift();
+        h.round(&mut restarted).await.unwrap();
+        assert_eq!(
+            h.mark(1),
+            (
+                "PENDING".to_owned(),
+                format!("{PERSON}: the earlier review attempt was interrupted"),
+            )
+        );
+        assert!(h.posts(1)[0].contains("the earlier review attempt was interrupted"));
+        assert_eq!(
+            h.reviews().len(),
+            before.len() + 1,
+            "the held pull request started new sessions: {:?}",
+            &h.reviews()[before.len()..]
+        );
+        assert_eq!(h.reviews().last().unwrap().0, "REV A");
+        assert_eq!(h.mark(2).0, "SUCCESS");
+        assert_eq!(std::fs::read(&file).unwrap(), bytes);
+        let _ = head;
+    }
+
+    #[tokio::test]
+    async fn a_partial_blocker_stays_visible_when_a_request_is_uncertain() {
+        use crate::report::{Finding, Harm, Report as AnswerReport};
+        use crate::session::Seat as SessionSeat;
+        use crate::settings::Model;
+        let h = Harness::new(&PLAN);
+        let head = h.pr(1, &[("auth.rs", b"fn a() {}\n")]);
+        let model = |company: &str, name: &str| Model {
+            company: company.to_owned(),
+            provider: "claude".to_owned(),
+            model: name.to_owned(),
+            effort: None,
+        };
+        let seat = |company: &str, name: &str| SessionSeat {
+            agent: "agent-1".to_owned(),
+            model: model(company, name),
+            corrected: false,
+            seconds: 1,
+        };
+        let record = crate::attempt::Record {
+            schema_version: 1,
+            attempt: "attempt-1".to_owned(),
+            repository: h.repo.clone(),
+            number: 1,
+            base: h.base.clone(),
+            head: head.clone(),
+            title: "A change".to_owned(),
+            body: "B".to_owned(),
+            started: Timestamp::now().to_string(),
+            policy: String::new(),
+            order: None,
+            checker: Some(crate::attempt::Checker {
+                attempt: "attempt-1".to_owned(),
+                request: "checker-1".to_owned(),
+                status: crate::attempt::Status::Done,
+                failures: vec![],
+                seat: Some(seat("a", "chk-a")),
+                report: Some(AnswerReport {
+                    blocking: vec![],
+                    suggestions: vec![],
+                    questions: vec![],
+                    answers: vec![],
+                    unread: vec![],
+                }),
+            }),
+            advisors: vec![
+                crate::attempt::Advisor {
+                    attempt: "attempt-1".to_owned(),
+                    request: "security-1".to_owned(),
+                    specialist: "security".to_owned(),
+                    status: crate::attempt::Status::Done,
+                    questions: vec![],
+                    failures: vec![],
+                    error: None,
+                    seat: Some(seat("b", "spec-b")),
+                    report: Some(AnswerReport {
+                        blocking: vec![Finding {
+                            file: "auth.rs".to_owned(),
+                            line: 1,
+                            problem: "Anybody reads it".to_owned(),
+                            failure: "a stranger reads rows".to_owned(),
+                            harm: Harm::Leak,
+                            normal_use: true,
+                        }],
+                        suggestions: vec![],
+                        questions: vec![],
+                        answers: vec![],
+                        unread: vec![],
+                    }),
+                },
+                crate::attempt::Advisor {
+                    attempt: "attempt-1".to_owned(),
+                    request: "database-1".to_owned(),
+                    specialist: "database".to_owned(),
+                    status: crate::attempt::Status::Started,
+                    questions: vec![],
+                    failures: vec![],
+                    error: None,
+                    seat: None,
+                    report: None,
+                },
+            ],
+            publication: None,
+            finished: false,
+        };
+        record.check().unwrap();
+        let file = h.attempt_path(1);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let bytes = serde_json::to_vec(&record).unwrap();
+        std::fs::write(&file, &bytes).unwrap();
+        let mut shift = h.shift();
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(
+            h.mark(1),
+            ("FAILURE".to_owned(), "Changes needed: 1".to_owned())
+        );
+        assert!(h.posts(1)[0].contains("Anybody reads it"));
+        assert!(h.reviews().is_empty());
+        assert_eq!(std::fs::read(&file).unwrap(), bytes);
+    }
+
+    #[tokio::test]
+    async fn stale_or_unreadable_records_hold_only_their_pull_requests() {
+        let h = Harness::new(&PLAN);
+        h.pr(1, &[("plain.rs", b"fn a() {}\n")]);
+        h.pr(2, &[("plain.rs", b"fn b() {}\n")]);
+        h.pr(3, &[("plain.rs", b"fn c() {}\n")]);
+        let bad = h.attempt_path(1);
+        std::fs::create_dir_all(bad.parent().unwrap()).unwrap();
+        let bad_bytes = b"{not json".to_vec();
+        std::fs::write(&bad, &bad_bytes).unwrap();
+        let stale = crate::attempt::Record {
+            schema_version: 1,
+            attempt: "old-attempt".to_owned(),
+            repository: h.repo.clone(),
+            number: 2,
+            base: h.base.clone(),
+            head: "old-head".to_owned(),
+            title: "A change".to_owned(),
+            body: "B".to_owned(),
+            started: Timestamp::now().to_string(),
+            policy: String::new(),
+            order: None,
+            checker: None,
+            advisors: vec![],
+            publication: None,
+            finished: false,
+        };
+        stale.check().unwrap();
+        let stale_file = h.attempt_path(2);
+        let stale_bytes = serde_json::to_vec(&stale).unwrap();
+        std::fs::write(&stale_file, &stale_bytes).unwrap();
+        let mut shift = h.shift();
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(
+            h.mark(1),
+            (
+                "PENDING".to_owned(),
+                format!("{PERSON}: the earlier review record could not be read"),
+            )
+        );
+        assert_eq!(
+            h.mark(2),
+            (
+                "PENDING".to_owned(),
+                format!("{PERSON}: the earlier review attempt is not settled"),
+            )
+        );
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(h.mark(3), ("SUCCESS".to_owned(), "Passed".to_owned()));
+        assert_eq!(h.reviews(), [("REV A".to_owned(), "chk-a".to_owned())]);
+        assert_eq!(std::fs::read(&bad).unwrap(), bad_bytes);
+        assert_eq!(std::fs::read(&stale_file).unwrap(), stale_bytes);
+    }
+
+    #[tokio::test]
+    async fn old_draft_evidence_is_preserved_and_holds_only_that_pull_request() {
+        let h = Harness::new(&PLAN);
+        h.pr(1, &[("plain.rs", b"fn a() {}\n")]);
+        h.pr(2, &[("plain.rs", b"fn b() {}\n")]);
+        let key1 = "owner__name-1";
+        let draft = h.dir.join(format!("desk/records/record-{key1}.json"));
+        std::fs::create_dir_all(draft.parent().unwrap()).unwrap();
+        let draft_bytes = b"old draft record".to_vec();
+        std::fs::write(&draft, &draft_bytes).unwrap();
+        let legacy = h.dir.join("desk/results/owner__name-2-0001.json");
+        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        let legacy_bytes = b"{\"legacy\": true}".to_vec();
+        std::fs::write(&legacy, &legacy_bytes).unwrap();
+        let mut shift = h.shift();
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(
+            h.mark(1),
+            (
+                "PENDING".to_owned(),
+                format!("{PERSON}: older draft review evidence is present for this pull request"),
+            )
+        );
+        assert_eq!(h.mark(2), ("SUCCESS".to_owned(), "Passed".to_owned()));
+        assert_eq!(h.reviews(), [("REV A".to_owned(), "chk-a".to_owned())]);
+        assert_eq!(std::fs::read(&draft).unwrap(), draft_bytes);
+        assert_eq!(std::fs::read(&legacy).unwrap(), legacy_bytes);
+    }
+
+    #[tokio::test]
+    async fn the_daily_allowance_covers_the_checker_and_stops_further_sessions() {
+        let h = Harness::new(&Plan { per_day: 2, ..PLAN });
+        h.pr(1, &[("auth.rs", b"fn a() {}\n"), ("m.sql", b"select 1;\n")]);
+        let mut shift = h.shift();
+        h.round(&mut shift).await.unwrap();
+        let reviews = h.reviews();
+        assert_eq!(reviews.len(), 2, "{reviews:?}");
+        assert_eq!(reviews[0], ("REV A".to_owned(), "chk-a".to_owned()));
+        let (state, text) = h.mark(1);
+        assert_eq!(state, "ERROR");
+        assert!(text.ends_with(AGAIN), "{text}");
+        assert!(h.posts(1).is_empty());
+
+        h.edit(|state| {
+            state["prs"][0]["status"]["createdAt"] = json!(test_timestamp_old());
+        });
+        let mut restarted = h.shift();
+        h.round(&mut restarted).await.unwrap();
+        assert_eq!(
+            h.reviews().len(),
+            reviews.len(),
+            "the allowance was exceeded"
+        );
+    }
+
+    #[tokio::test]
+    async fn two_pull_requests_share_the_daily_allowance() {
+        let h = Harness::new(&Plan { per_day: 2, ..PLAN });
+        h.pr(1, &[("auth.rs", b"fn a() {}\n")]);
+        h.pr(2, &[("auth.rs", b"fn b() {}\n")]);
+        let mut shift = h.shift();
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(h.reviews().len(), 2, "{:?}", h.reviews());
+        for number in [1, 2] {
+            let (state, text) = h.mark(number);
+            assert!(
+                (state == "ERROR" && text.ends_with(AGAIN)) || state == "SUCCESS",
+                "{number}: {state}: {text}"
+            );
+        }
+        assert!(h.posts(1).is_empty() && h.posts(2).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_pull_request_change_during_review_is_not_published_stale() {
+        let h = Harness::new(&PLAN);
+        h.world().slow.insert("chk-a".to_owned(), 50);
+        h.pr(1, &[("auth.rs", b"fn a() {}\n")]);
+        let mut shift = h.shift();
+        h.start(&mut shift).await.unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while h.reviews().is_empty() {
+            assert!(std::time::Instant::now() < deadline, "review never started");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        h.edit(|state| state["prs"][0]["title"] = json!("A new title"));
+        Harness::drain(&mut shift).await;
+        assert!(h.posts(1).is_empty(), "a stale review was posted");
+        assert_eq!(
+            h.mark(1),
+            ("PENDING".to_owned(), "Being reviewed".to_owned())
+        );
+        let first = h.reviews().len();
+        h.edit(|state| {
+            state["prs"][0]["comments"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({
+                    "body": "/desk review", "createdAt": Timestamp::now().to_string(),
+                    "authorAssociation": "MEMBER", "viewerDidAuthor": false,
+                    "author": {"login": "someone"}
+                }));
+        });
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(h.mark(1), ("SUCCESS".to_owned(), "Passed".to_owned()));
+        assert!(h.posts(1).is_empty());
+        assert!(
+            h.reviews().len() > first,
+            "the changed pull request was not reviewed again"
+        );
+        let history = h.dir.join("desk/attempts/history");
+        assert_eq!(
+            std::fs::read_dir(history).unwrap().count(),
+            1,
+            "the unfinished old record was not preserved separately"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_uncertain_stop_ends_the_chain_and_keeps_its_capacity() {
+        let h = Harness::new(&Plan {
+            reviewer: &["chk-a"],
+            security: &["spec-b", "spec-c"],
+            database: &["spec-b"],
+            contracts: &["spec-b"],
+            max: 1,
+            ..PLAN
+        });
+        h.world().stop_fails = true;
+        h.says("spec-b", "REV SEC", Says::Lost);
+        h.pr(1, &[("auth.rs", b"fn a() {}\n"), ("m.sql", b"select 1;\n")]);
+        let mut shift = h.shift();
+        h.round(&mut shift).await.unwrap();
+        let reviews = h.reviews();
+        assert_eq!(
+            reviews,
+            [
+                ("REV A".to_owned(), "chk-a".to_owned()),
+                ("REV SEC".to_owned(), "spec-b".to_owned())
+            ],
+            "a fallback or successor started after an uncertain stop"
+        );
+        let (state, text) = h.mark(1);
+        assert_eq!(state, "PENDING");
+        assert!(text.starts_with(PERSON), "{text}");
+        assert!(text.contains("outcome is unknown"), "{text}");
+        let record = crate::attempt::read(
+            &h.dir.join("desk"),
+            &PullRequest {
+                repository: h.repo.clone(),
+                number: 1,
+                title: "A change".to_owned(),
+                body: "B".to_owned(),
+                base: h.base.clone(),
+                head: first_head(&h, 1),
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(record.advisors[0].status, crate::attempt::Status::Started);
+        assert_eq!(record.advisors.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn no_session_starts_after_the_daily_allowance_is_spent_on_a_fallback() {
+        let h = Harness::new(&Plan {
+            reviewer: &["chk-a"],
+            security: &["spec-b", "spec-c"],
+            database: &["spec-b"],
+            contracts: &["spec-b"],
+            max: 1,
+            per_day: 2,
+            ..PLAN
+        });
+        h.says("spec-b", "REV SEC", Says::Lost);
+        h.pr(1, &[("auth.rs", b"fn a() {}\n"), ("m.sql", b"select 1;\n")]);
+        let mut shift = h.shift();
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(
+            h.reviews(),
+            [
+                ("REV A".to_owned(), "chk-a".to_owned()),
+                ("REV SEC".to_owned(), "spec-b".to_owned())
+            ],
+            "a slot was refunded that was never acquired"
+        );
+        let (state, text) = h.mark(1);
+        assert_eq!(state, "ERROR");
+        assert!(text.ends_with(AGAIN), "{text}");
+    }
+
+    #[tokio::test]
+    async fn recovered_status_completions_do_not_consume_the_retry_bound() {
+        let h = Harness::new(&PLAN);
+        let head = h.pr(1, &[("plain.rs", b"fn one() {}\n")]);
+        for round in 0..4 {
+            if round > 0 {
+                h.edit(|state| {
+                    state["prs"][0]["comments"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(json!({
+                            "body": "/desk review", "createdAt": Timestamp::now().to_string(),
+                            "authorAssociation": "MEMBER", "viewerDidAuthor": false,
+                            "author": {"login": "someone"}
+                        }));
+                });
+            }
+            if round < 3 {
+                h.edit(|state| state["lose_status"] = json!(["Passed"]));
+            }
+            let before = h.reviews().len();
+            let mut shift = h.shift();
+            h.round(&mut shift).await.unwrap();
+            assert_eq!(h.mark(1).0, "SUCCESS", "round {round}");
+            assert!(
+                h.reviews().len() > before,
+                "order {} was not admitted",
+                round + 1
+            );
+            let sessions = h.reviews().len();
+            let writes = h.gh_state()["status_writes"].as_u64().unwrap();
+            let restarted = restart_after_drain(&h, shift).await;
+            assert!(
+                restarted.jobs.is_empty() && restarted.active.is_empty(),
+                "round {round} left work in the restarted shift"
+            );
+            assert_eq!(h.reviews().len(), sessions, "round {round} repeated work");
+            assert_eq!(
+                h.gh_state()["status_writes"].as_u64().unwrap(),
+                writes,
+                "round {round} repeated its status"
+            );
+            assert_eq!(h.mark(1).0, "SUCCESS");
+            let log = std::fs::read_to_string(h.dir.join("desk/reviews.jsonl")).unwrap();
+            assert_eq!(spent(&log, &head, Timestamp::now()).1, 0);
+            assert_eq!(
+                h.log()
+                    .iter()
+                    .filter(|line| line["event"] == "end" && line["head"] == head.as_str())
+                    .count(),
+                round + 1,
+                "round {round} completion accounting"
+            );
+        }
+        assert_eq!(h.reviews().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn an_unsettled_publication_does_not_starve_another_pull_request() {
+        let h = Harness::new(&PLAN);
+        let settings = h.settings_text(&PLAN).replace("at_once: 2", "at_once: 1");
+        assert!(settings.contains("at_once: 1"));
+        h.write("orchestration/review-desk.yml", &settings);
+        h.pr(1, &[("first.rs", b"fn a() {}\n")]);
+        h.edit(|state| state["lose_status"] = json!(["Passed"]));
+        h.round(&mut h.shift()).await.unwrap();
+        assert_eq!(h.mark(1).0, "SUCCESS");
+        let accepted = h.pr_state(1)["status"].clone();
+        h.edit(|state| {
+            state["prs"][0]["status"] = json!({
+                "state": "PENDING", "description": "Being reviewed",
+                "createdAt": Timestamp::now().to_string()
+            });
+        });
+        h.pr(2, &[("second.rs", b"fn b() {}\n")]);
+        h.round(&mut h.shift()).await.unwrap();
+        assert_eq!(
+            h.mark(2).0,
+            "SUCCESS",
+            "another pull request was starved by the pending publication"
+        );
+        assert_eq!(h.mark(1).0, "PENDING");
+        assert_eq!(h.reviews().len(), 2);
+        assert_eq!(
+            h.overview()["held"]["name#1"]["reason"],
+            "the earlier review status could not be confirmed"
+        );
+
+        h.edit(|state| state["prs"][0]["status"] = accepted);
+        let writes = h.gh_state()["status_writes"].as_u64().unwrap();
+        let sessions = h.reviews().len();
+        let ends = h.log().iter().filter(|line| line["event"] == "end").count();
+        h.round(&mut h.shift()).await.unwrap();
+        assert_eq!(h.gh_state()["status_writes"].as_u64().unwrap(), writes);
+        assert_eq!(h.reviews().len(), sessions);
+        assert_eq!(
+            h.log().iter().filter(|line| line["event"] == "end").count(),
+            ends + 1
+        );
+        h.round(&mut h.shift()).await.unwrap();
+        assert_eq!(
+            h.log().iter().filter(|line| line["event"] == "end").count(),
+            ends + 1,
+            "the settled publication completed twice"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_definitively_refused_status_waits_then_retries_once() {
+        let h = Harness::new(&PLAN);
+        let settings = h.settings_text(&PLAN).replace("at_once: 2", "at_once: 1");
+        assert!(settings.contains("at_once: 1"));
+        h.write("orchestration/review-desk.yml", &settings);
+        h.pr(1, &yellow_files());
+        h.edit(|state| state["fail_status"] = json!(["A person must look"]));
+        h.round(&mut h.shift()).await.unwrap();
+        assert_eq!(h.posts(1).len(), 1);
+        assert_eq!(
+            h.mark(1),
+            ("PENDING".to_owned(), "Being reviewed".to_owned())
+        );
+        let record = crate::attempt::read(
+            &h.dir.join("desk"),
+            &PullRequest {
+                repository: h.repo.clone(),
+                number: 1,
+                title: "A change".to_owned(),
+                body: "B".to_owned(),
+                base: h.base.clone(),
+                head: first_head(&h, 1),
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let publication = record.publication.as_ref().expect("pending publication");
+        assert!(!publication.status_attempted);
+        let retry_after: Timestamp = publication
+            .retry_after
+            .as_deref()
+            .expect("refused retry deadline")
+            .parse()
+            .unwrap();
+        assert!(retry_after > Timestamp::now());
+        let sessions = h.reviews().len();
+        assert_eq!(
+            h.log().iter().filter(|line| line["event"] == "end").count(),
+            0
+        );
+
+        h.pr(2, &[("second.rs", b"fn b() {}\n")]);
+        let mut shift = h.shift();
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(h.mark(2).0, "SUCCESS");
+        let writes = h.gh_state()["status_writes"].as_u64().unwrap();
+        for _ in 0..2 {
+            h.round(&mut shift).await.unwrap();
+        }
+        assert_eq!(
+            h.gh_state()["status_writes"].as_u64().unwrap(),
+            writes,
+            "the refused status was retried before its hour"
+        );
+        assert_eq!(h.mark(2).0, "SUCCESS");
+        assert_eq!(h.posts(1).len(), 1, "the refused publication was reposted");
+        assert_eq!(h.reviews().len(), sessions + 1);
+        assert_eq!(
+            h.log().iter().filter(|line| line["event"] == "end").count(),
+            1,
+            "only the other pull request completed while the refusal waited"
+        );
+        let overview = h.overview();
+        assert_eq!(overview["failed"]["name#1"]["error"], REFUSED_RETRY_ERROR);
+        assert!(overview["active"].get("name#1").is_none());
+        assert!(
+            overview["queue"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|row| row["pr"] != "name#1")
+        );
+        assert!(overview["seen"]["name#1"].get("held").is_some());
+        assert_eq!(overview["held"]["name#1"]["error"], REFUSED_RETRY_ERROR);
+        assert_eq!(
+            h.mark(1),
+            ("PENDING".to_owned(), "Being reviewed".to_owned())
+        );
+
+        age_publication_retry(&h, 1);
+        h.edit(|state| state["fail_status"] = json!([]));
+        let writes = h.gh_state()["status_writes"].as_u64().unwrap();
+        let sessions = h.reviews().len();
+        let ends = h.log().iter().filter(|line| line["event"] == "end").count();
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(
+            h.gh_state()["status_writes"].as_u64().unwrap(),
+            writes + 1,
+            "the due retry did not dispatch the status once"
+        );
+        assert_eq!(h.mark(1).0, "PENDING");
+        assert!(h.mark(1).1.starts_with(PERSON));
+        assert_eq!(h.posts(1).len(), 1);
+        assert_eq!(h.reviews().len(), sessions);
+        assert_eq!(
+            h.log().iter().filter(|line| line["event"] == "end").count(),
+            ends + 1
+        );
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(h.gh_state()["status_writes"].as_u64().unwrap(), writes + 1);
+        assert_eq!(h.posts(1).len(), 1);
+        assert_eq!(h.reviews().len(), sessions);
+        assert_eq!(
+            h.log().iter().filter(|line| line["event"] == "end").count(),
+            ends + 1
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stale_success_with_changed_title_is_shown_only_as_failed_publication() {
+        let h = Harness::new(&PLAN);
+        h.pr(1, &[("plain.rs", b"fn a() {}\n")]);
+        h.edit(|state| state["lose_status"] = json!(["Passed"]));
+        h.round(&mut h.shift()).await.unwrap();
+        assert_eq!(h.mark(1).0, "SUCCESS");
+        let writes = h.gh_state()["status_writes"].as_u64().unwrap();
+        let sessions = h.reviews().len();
+        assert_eq!(
+            h.log().iter().filter(|line| line["event"] == "end").count(),
+            0
+        );
+        h.edit(|state| {
+            let pr = &mut state["prs"][0];
+            pr["title"] = json!("Changed title");
+            pr["comments"].as_array_mut().unwrap().push(json!({
+                "body": "/desk review", "createdAt": Timestamp::now().to_string(),
+                "authorAssociation": "MEMBER", "viewerDidAuthor": false,
+                "author": {"login": "someone"}
+            }));
+        });
+        h.round(&mut h.shift()).await.unwrap();
+        let overview = h.overview();
+        assert_eq!(overview["failed"]["name#1"]["error"], UNCONFIRMED_ERROR);
+        assert!(overview["active"].get("name#1").is_none());
+        assert!(
+            overview["queue"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|row| row["pr"] != "name#1")
+        );
+        assert!(overview["seen"]["name#1"].get("held").is_some());
+        assert!(overview["held"]["name#1"]["reason"].as_str().is_some());
+        assert_eq!(overview["held"]["name#1"]["error"], UNCONFIRMED_ERROR);
+        assert_eq!(h.mark(1).0, "SUCCESS");
+        assert_eq!(h.gh_state()["status_writes"].as_u64().unwrap(), writes);
+        assert_eq!(h.reviews().len(), sessions);
+        assert_eq!(
+            h.log().iter().filter(|line| line["event"] == "end").count(),
+            0
+        );
+        let record = crate::attempt::read(
+            &h.dir.join("desk"),
+            &PullRequest {
+                repository: h.repo.clone(),
+                number: 1,
+                title: "A change".to_owned(),
+                body: "B".to_owned(),
+                base: h.base.clone(),
+                head: first_head(&h, 1),
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert!(record.publication.is_some() && !record.finished);
+    }
+
+    #[tokio::test]
+    async fn a_paused_desk_keeps_a_pending_publication_failed_and_worker_idle() {
+        let h = Harness::new(&PLAN);
+        h.pr(1, &[("plain.rs", b"fn a() {}\n")]);
+        h.edit(|state| state["lose_status"] = json!(["Passed"]));
+        h.round(&mut h.shift()).await.unwrap();
+        assert_eq!(h.mark(1).0, "SUCCESS");
+        h.edit(|state| {
+            let pr = &mut state["prs"][0];
+            pr["title"] = json!("Changed title");
+            pr["comments"].as_array_mut().unwrap().push(json!({
+                "body": "/desk review", "createdAt": Timestamp::now().to_string(),
+                "authorAssociation": "MEMBER", "viewerDidAuthor": false,
+                "author": {"login": "someone"}
+            }));
+        });
+        let record_file = h.attempt_path(1);
+        let record_before = std::fs::read(&record_file).unwrap();
+        let log_file = h.dir.join("desk/reviews.jsonl");
+        let log_before = std::fs::read(&log_file).unwrap();
+        let writes = h.gh_state()["status_writes"].as_u64().unwrap();
+        let sessions = h.reviews().len();
+        let posts = h.posts(1).len();
+
+        let mut shift = h.shift();
+        shift.paused_until = Some(Timestamp::now() + 1.hour());
+        h.round(&mut shift).await.unwrap();
+        assert!(shift.jobs.is_empty() && shift.active.is_empty());
+        let overview = h.overview();
+        assert_eq!(overview["failed"]["name#1"]["error"], UNCONFIRMED_ERROR);
+        assert!(overview["active"].get("name#1").is_none());
+        assert!(
+            overview["queue"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|row| row["pr"] != "name#1")
+        );
+        assert!(overview["seen"]["name#1"].get("held").is_some());
+        assert_eq!(overview["held"]["name#1"]["error"], UNCONFIRMED_ERROR);
+        assert_eq!(h.mark(1).0, "SUCCESS");
+        assert_eq!(std::fs::read(&record_file).unwrap(), record_before);
+        assert_eq!(std::fs::read(&log_file).unwrap(), log_before);
+        assert_eq!(h.gh_state()["status_writes"].as_u64().unwrap(), writes);
+        assert_eq!(h.reviews().len(), sessions);
+        assert_eq!(h.posts(1).len(), posts);
+    }
+
+    #[tokio::test]
+    async fn no_checker_keeps_a_pending_publication_failed_across_restart() {
+        let h = Harness::new(&PLAN);
+        h.pr(1, &[("plain.rs", b"fn a() {}\n")]);
+        h.edit(|state| state["lose_status"] = json!(["Passed"]));
+        h.round(&mut h.shift()).await.unwrap();
+        assert_eq!(h.mark(1).0, "SUCCESS");
+        h.edit(|state| {
+            let pr = &mut state["prs"][0];
+            pr["title"] = json!("Changed title");
+            pr["comments"].as_array_mut().unwrap().push(json!({
+                "body": "/desk review", "createdAt": Timestamp::now().to_string(),
+                "authorAssociation": "MEMBER", "viewerDidAuthor": false,
+                "author": {"login": "someone"}
+            }));
+        });
+        let record_file = h.attempt_path(1);
+        let record_before = std::fs::read(&record_file).unwrap();
+        let log_file = h.dir.join("desk/reviews.jsonl");
+        let log_before = std::fs::read(&log_file).unwrap();
+        let writes = h.gh_state()["status_writes"].as_u64().unwrap();
+        let sessions = h.reviews().len();
+        let posts = h.posts(1).len();
+        for model in ["chk-a", "chk-b", "spec-a", "spec-b"] {
+            h.world().probe_fail.push(model.to_owned());
+        }
+
+        for restart in 0..2 {
+            let mut shift = h.shift();
+            let error = h.round(&mut shift).await.unwrap_err();
+            assert!(error.contains("no checker is left"), "{error}");
+            assert!(
+                shift.jobs.is_empty() && shift.active.is_empty(),
+                "restart {restart} launched work without a checker"
+            );
+            let overview = h.overview();
+            assert_eq!(overview["failed"]["name#1"]["error"], UNCONFIRMED_ERROR);
+            assert!(overview["active"].get("name#1").is_none());
+            assert!(
+                overview["queue"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|row| row["pr"] != "name#1")
+            );
+            assert!(overview["seen"]["name#1"].get("held").is_some());
+            assert_eq!(overview["held"]["name#1"]["error"], UNCONFIRMED_ERROR);
+            assert_eq!(h.mark(1).0, "SUCCESS");
+            assert_eq!(std::fs::read(&record_file).unwrap(), record_before);
+            assert_eq!(std::fs::read(&log_file).unwrap(), log_before);
+            assert_eq!(h.gh_state()["status_writes"].as_u64().unwrap(), writes);
+            assert_eq!(h.reviews().len(), sessions);
+            assert_eq!(h.posts(1).len(), posts);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_folder_change_waits_for_the_drained_lease_before_probes() {
+        let h = Harness::new(&PLAN);
+        h.world().slow.insert("chk-a".to_owned(), 300);
+        h.pr(1, &[("plain.rs", b"fn a() {}\n")]);
+        let mut shift = h.shift();
+        h.start(&mut shift).await.unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while h.reviews().is_empty() {
+            assert!(std::time::Instant::now() < deadline, "review never started");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let old = h.dir.join("desk");
+        let new = h.dir.join("desk2");
+        std::fs::create_dir_all(&new).unwrap();
+        assert!(FolderLock::claimed(&old));
+        assert!(!FolderLock::claimed(&new));
+        let probes = h.probe_models().len();
+        assert_eq!(probes, 4, "{:?}", h.probe_models());
+        let before_settings = h.settings_text(&PLAN);
+        let settings = before_settings.replace(
+            &format!("folder: {}", old.display()),
+            &format!("folder: {}", new.display()),
+        );
+        assert_ne!(settings, before_settings);
+        h.write("orchestration/review-desk.yml", &settings);
+        shift.safety = probe::Safety::default();
+        let error = h.start(&mut shift).await.unwrap_err();
+        assert_eq!(
+            error,
+            "the desk folder changed while reviews are still running"
+        );
+        assert_eq!(
+            h.probe_models().len(),
+            probes,
+            "due probes ran in the new folder before the old lease drained"
+        );
+        assert!(FolderLock::claimed(&old));
+        assert!(!FolderLock::claimed(&new));
+
+        Harness::drain(&mut shift).await;
+        assert!(
+            !FolderLock::claimed(&old),
+            "the old folder claim survived drain"
+        );
+        assert_eq!(h.mark(1).0, "SUCCESS");
+
+        h.pr(2, &[("other.rs", b"fn b() {}\n")]);
+        shift.safety = probe::Safety::default();
+        let before = h.probe_models().len();
+        h.start(&mut shift).await.unwrap();
+        assert_eq!(
+            h.probe_models().len(),
+            before + 4,
+            "due probes did not run after the drained handover"
+        );
+        assert!(FolderLock::claimed(&new));
+        assert!(!FolderLock::claimed(&old));
+        Harness::drain(&mut shift).await;
+        assert!(!FolderLock::claimed(&new));
+    }
+
+    #[tokio::test]
+    async fn an_accepted_status_with_a_lost_reply_is_finalized_by_readback() {
+        let h = Harness::new(&PLAN);
+        h.pr(1, &[("auth.rs", b"fn a() {}\n")]);
+        h.edit(|state| state["lose_status"] = json!(["Passed"]));
+        let mut shift = h.shift();
+        h.round(&mut shift).await.unwrap();
+        assert_eq!(h.mark(1), ("SUCCESS".to_owned(), "Passed".to_owned()));
+        let writes = h.gh_state()["status_writes"].as_u64().unwrap();
+        let first = h.reviews().len();
+        let record = crate::attempt::read(
+            &h.dir.join("desk"),
+            &PullRequest {
+                repository: h.repo.clone(),
+                number: 1,
+                title: "A change".to_owned(),
+                body: "B".to_owned(),
+                base: h.base.clone(),
+                head: first_head(&h, 1),
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!record.finished);
+        assert!(
+            record
+                .publication
+                .as_ref()
+                .is_some_and(|publication| publication.status_attempted)
+        );
+
+        let mut restarted = h.shift();
+        h.round(&mut restarted).await.unwrap();
+        assert_eq!(h.mark(1), ("SUCCESS".to_owned(), "Passed".to_owned()));
+        assert_eq!(
+            h.gh_state()["status_writes"].as_u64().unwrap(),
+            writes,
+            "recovery sent a duplicate status"
+        );
+        assert_eq!(h.reviews().len(), first);
+        let record = crate::attempt::read(
+            &h.dir.join("desk"),
+            &PullRequest {
+                repository: h.repo.clone(),
+                number: 1,
+                title: "A change".to_owned(),
+                body: "B".to_owned(),
+                base: h.base.clone(),
+                head: first_head(&h, 1),
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert!(record.finished && record.publication.is_none());
+    }
+
     #[test]
     #[ignore = "stand-in for the gh command in round tests"]
     fn gh_stand_in() {
@@ -1878,6 +5386,7 @@ mod rounds {
                     0
                 }
                 Err(reason) => {
+                    std::fs::write(&state_file, current.to_string()).unwrap();
                     eprintln!("gh: {reason}");
                     1
                 }
@@ -1972,6 +5481,8 @@ mod rounds {
             return Ok(json!({"data": {"repository": {"pullRequest": found}}}));
         }
         if path.contains("/statuses/") {
+            let writes = state["status_writes"].as_u64().unwrap_or(0) + 1;
+            state["status_writes"] = json!(writes);
             let text = body["description"].as_str().unwrap_or_default().to_owned();
             let blocked = state
                 .get("fail_status")
@@ -1988,11 +5499,25 @@ mod rounds {
             let head = path.rsplit('/').next().unwrap_or_default();
             let now = Timestamp::now().to_string();
             let state_word = body["state"].as_str().unwrap_or_default().to_uppercase();
+            let target = body.get("target_url").cloned().unwrap_or(Value::Null);
             for pr in state["prs"].as_array_mut().unwrap() {
                 if pr["head"] == head {
-                    pr["status"] =
-                        json!({"state": state_word, "description": text, "createdAt": now});
+                    pr["status"] = json!({"state": state_word, "description": text,
+                        "createdAt": now, "targetUrl": target});
                 }
+            }
+            let lost = state
+                .get("lose_status")
+                .and_then(Value::as_array)
+                .is_some_and(|prefixes| {
+                    prefixes
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .any(|prefix| text.starts_with(prefix))
+                });
+            if lost {
+                state["lose_status"] = json!([]);
+                return Err("Bad Gateway (HTTP 502)".to_owned());
             }
             return Ok(json!({}));
         }

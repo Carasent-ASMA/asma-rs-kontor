@@ -52,6 +52,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
+use std::path::Path;
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -279,6 +280,14 @@ pub struct ReviewCreate<'a> {
     pub labels: &'a BTreeMap<String, String>,
     /// The whole assignment.
     pub prompt: &'a str,
+}
+
+/// Whether review sessions on this provider can be limited to reading files.
+///
+/// This asks [`review_containment`], so there is only one list of providers.
+#[must_use]
+pub fn review_containment_supported(provider: &str) -> bool {
+    review_containment(provider).is_ok()
 }
 
 /// The mode and provider options that leave a review session nothing but
@@ -1986,6 +1995,28 @@ pub trait PaseoTransport: Send + Sync + fmt::Debug {
     /// As [`PaseoTransport::run`].
     async fn request(&self, request: &PaseoRpc) -> RuntimeResult<PaseoFrame>;
 
+    /// True only if message admission itself rejects an archived destination.
+    /// A lookup before sending cannot provide this guarantee. The stock
+    /// protocol has no such condition and must not be opted in by version.
+    fn rejects_archived_messages(&self) -> bool {
+        false
+    }
+
+    /// Check the local stop file at dispatch, after any reconnect or wait.
+    /// Only a definite stop before transmission returns `Ok(None)`.
+    ///
+    /// # Errors
+    /// Indeterminate delivery stays a transport error, never a safe retry.
+    async fn request_unless_stopped(
+        &self,
+        _request: &PaseoRpc,
+        _stop: &Path,
+    ) -> RuntimeResult<Option<PaseoFrame>> {
+        Err(RuntimeError::Transport {
+            rule: "transport has no dispatch guard",
+        })
+    }
+
     /// Drain the frames the daemon pushed for `agent_id` since the subscription
     /// was activated.
     ///
@@ -2403,6 +2434,77 @@ fn decode_session_frame(message: &Message) -> Option<serde_json::Value> {
     }
 }
 
+impl PaseoLiveTransport {
+    async fn request_checked(
+        &self,
+        request: &PaseoRpc,
+        stop: Option<&Path>,
+    ) -> RuntimeResult<Option<PaseoFrame>> {
+        let stopped = || stop.is_some_and(|file| file.try_exists().unwrap_or(true));
+        if stopped() {
+            return Ok(None);
+        }
+        // The gate first, always. `gated` establishes the connection if there
+        // is none and re-establishes it if the reader died, so no frame is ever
+        // written before a pushed identity has been read on *this* socket.
+        self.gated().await?;
+        let (answered, waiting) = oneshot::channel();
+        let deadline = Duration::from_secs(self.timeout_seconds);
+        {
+            let mut held = self.connection.lock().await;
+            let connection = held.as_mut().ok_or(RuntimeError::Transport {
+                rule: "the daemon protocol socket is not connected",
+            })?;
+            let message = Message::Text(request.envelope().to_string().into());
+            // The handshake and the writer lock may both have waited.
+            // Refuse before registering a waiter or queuing a frame.
+            if stopped() {
+                return Ok(None);
+            }
+            connection
+                .multiplex
+                .pending
+                .lock()
+                .expect("the transport lock is intact")
+                .insert(request.request_id.clone(), answered);
+            let sent = connection.writer.send(message).await;
+            if sent.is_err() {
+                connection
+                    .multiplex
+                    .pending
+                    .lock()
+                    .expect("the transport lock is intact")
+                    .remove(&request.request_id);
+                return Err(RuntimeError::Transport {
+                    rule: "channel failed before the runtime answered",
+                });
+            }
+        }
+        match tokio::time::timeout(deadline, waiting).await {
+            Ok(Ok(frame)) => frame.map(Some),
+            // The sender was dropped, which means the reader task ended: the
+            // socket died with this request in flight.
+            Ok(Err(_)) => Err(RuntimeError::Transport {
+                rule: "channel failed before the runtime answered",
+            }),
+            Err(_) => {
+                let held = self.connection.lock().await;
+                if let Some(connection) = held.as_ref() {
+                    connection
+                        .multiplex
+                        .pending
+                        .lock()
+                        .expect("the transport lock is intact")
+                        .remove(&request.request_id);
+                }
+                Err(RuntimeError::Transport {
+                    rule: "runtime did not answer within the request deadline",
+                })
+            }
+        }
+    }
+}
+
 #[async_trait]
 impl PaseoTransport for PaseoLiveTransport {
     async fn server_identity(&self) -> RuntimeResult<PaseoServerInfo> {
@@ -2466,61 +2568,19 @@ impl PaseoTransport for PaseoLiveTransport {
     }
 
     async fn request(&self, request: &PaseoRpc) -> RuntimeResult<PaseoFrame> {
-        // The gate first, always. `gated` establishes the connection if there
-        // is none and re-establishes it if the reader died, so no frame is ever
-        // written before a pushed identity has been read on *this* socket.
-        self.gated().await?;
-        let (answered, waiting) = oneshot::channel();
-        let deadline = Duration::from_secs(self.timeout_seconds);
-        {
-            let mut held = self.connection.lock().await;
-            let connection = held.as_mut().ok_or(RuntimeError::Transport {
-                rule: "the daemon protocol socket is not connected",
-            })?;
-            connection
-                .multiplex
-                .pending
-                .lock()
-                .expect("the transport lock is intact")
-                .insert(request.request_id.clone(), answered);
-            let sent = connection
-                .writer
-                .send(Message::Text(request.envelope().to_string().into()))
-                .await;
-            if sent.is_err() {
-                connection
-                    .multiplex
-                    .pending
-                    .lock()
-                    .expect("the transport lock is intact")
-                    .remove(&request.request_id);
-                return Err(RuntimeError::Transport {
-                    rule: "channel failed before the runtime answered",
-                });
-            }
-        }
-        match tokio::time::timeout(deadline, waiting).await {
-            Ok(Ok(frame)) => frame,
-            // The sender was dropped, which means the reader task ended: the
-            // socket died with this request in flight.
-            Ok(Err(_)) => Err(RuntimeError::Transport {
-                rule: "channel failed before the runtime answered",
-            }),
-            Err(_) => {
-                let held = self.connection.lock().await;
-                if let Some(connection) = held.as_ref() {
-                    connection
-                        .multiplex
-                        .pending
-                        .lock()
-                        .expect("the transport lock is intact")
-                        .remove(&request.request_id);
-                }
-                Err(RuntimeError::Transport {
-                    rule: "runtime did not answer within the request deadline",
-                })
-            }
-        }
+        self.request_checked(request, None)
+            .await?
+            .ok_or(RuntimeError::Transport {
+                rule: "request stopped before dispatch",
+            })
+    }
+
+    async fn request_unless_stopped(
+        &self,
+        request: &PaseoRpc,
+        stop: &Path,
+    ) -> RuntimeResult<Option<PaseoFrame>> {
+        self.request_checked(request, Some(stop)).await
     }
 
     async fn drain_stream(&self, agent_id: &str) -> RuntimeResult<Vec<serde_json::Value>> {
@@ -3949,6 +4009,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn proof_stop_while_connecting_prevents_the_request_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let stop = dir.path().join("STOP");
+        let marker = stop.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+            ws.next().await.unwrap().unwrap();
+            std::fs::write(marker, b"").unwrap();
+            let info: serde_json::Value = serde_json::from_str(include_str!(
+                "../tests/fixtures/paseo-0.8.0/protocol/server-info.json"
+            ))
+            .unwrap();
+            ws.send(Message::Text(
+                serde_json::json!({"type":"session","message":{"type":"status","payload":info}})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            matches!(ws.next().await, Some(Ok(Message::Text(_))))
+        });
+        let transport = PaseoLiveTransport::new(
+            "paseo",
+            SecretString::from(address.to_string()),
+            &format!("ws://{address}/ws"),
+            "stop-on-connect",
+            3,
+        )
+        .unwrap();
+        let req = PaseoRpc::send_message("id".into(), "chat", "message", "test");
+        assert!(!stop.exists());
+        let outcome = transport.request_unless_stopped(&req, &stop).await;
+        assert!(stop.exists());
+        drop(transport);
+        assert!(
+            !tokio::time::timeout(Duration::from_secs(4), server)
+                .await
+                .unwrap()
+                .unwrap()
+        );
+        assert!(outcome.unwrap().is_none());
+    }
+
+    #[tokio::test]
     async fn opening_a_live_connection_bumps_the_epoch() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -4359,5 +4466,12 @@ mod tests {
                 .parse::<crate::wire::PaseoCliAgentStarted>("x")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn review_containment_supported_answers_claude_opencode_and_codex() {
+        assert!(review_containment_supported("claude"));
+        assert!(review_containment_supported("opencode"));
+        assert!(!review_containment_supported("codex"));
     }
 }
