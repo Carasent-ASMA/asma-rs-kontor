@@ -117,6 +117,45 @@ def test_reserved_window_is_only_shared_with_potential_work(installed, witnessed
                           "WHERE goal='another'").fetchone() == (json.dumps(second), body)
 
 
+@pytest.mark.parametrize("witnessed", ["CHECKPOINT"], indirect=True)
+def test_shared_scan_uses_deadline_and_drops_listener_budget(installed, witnessed):
+    job, _ = installed
+    client = witnessed
+    watch.lose_owner(client)
+    with guidance._history(client.project) as db:
+        original = json.loads(db.execute("SELECT request FROM supervised").fetchone()[0])
+        second = dict(original, goal_id="another")
+        supervision.register(db, "another", second)
+        active = dict(phase="accepted", revision=3,
+                      recovery=dict(watch=guidance._hash(second)),
+                      attempts=[dict(send_expiry="2099-01-01T00:00:00Z")])
+        db.execute("INSERT INTO dispatch VALUES (?,3,?)", ("another", json.dumps(active)))
+
+    class Clock:
+        elapsed = 0
+
+        def monotonic(self):
+            return time.monotonic() + self.elapsed
+
+        def __getattr__(self, key):
+            return getattr(time, key)
+
+    clock, calls = Clock(), []
+
+    def fake_dispatch(*args, **kwargs):
+        calls.append(kwargs)
+        clock.elapsed += 61
+        return {"status": "accepted"}
+
+    with (
+        patch.object(supervision, "time", clock),
+        patch.object(dispatch, "_dispatch", fake_dispatch),
+    ):
+        results = job.tick()
+    assert results == [{"goal_id": watch.delivery.GOAL, "status": "accepted"}]
+    assert len(calls) == 1 and calls[0]["scan_until"] is None
+
+
 def test_scan_order_counts_only_proven_expiry_and_falls_back_on_read_failure():
     jobs = [("old", ""), ("peer", ""), ("active", "")]
     db = sqlite3.connect(":memory:")
