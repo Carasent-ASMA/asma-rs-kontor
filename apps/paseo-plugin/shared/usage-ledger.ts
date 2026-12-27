@@ -125,10 +125,12 @@ function breakdownOf(acc: RoleAccumulator, plan: RoleDetailPlan): RoleTimeBreakd
 const validTimestamp = (value: string | null | undefined): string | null => typeof value === "string" && parseTimestamp(value) !== null ? value : null;
 const LIVE_PR_REF_LIMIT = 120;
 type RawLiveTimelinePr = Omit<LiveTimelinePr, "ref"> & { rawRef: string };
+/** Code-unit order keeps label assignment deterministic even where localeCompare treats distinct strings alike. */
+const exactOrder = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 /** Human-readable head…tail display within the schema bound; the trailing PR number stays at the end. */
-function livePrRefLabel(raw: string, collision = 0): string {
+function livePrRefLabel(raw: string, marker = ""): string {
   if (raw.length <= LIVE_PR_REF_LIMIT) return raw;
-  const marker = collision ? `~${collision}` : "", hashAt = raw.lastIndexOf("#");
+  const hashAt = raw.lastIndexOf("#");
   const number = hashAt >= 0 ? raw.slice(hashAt) : "", stem = number ? raw.slice(0, hashAt) : raw;
   const available = LIVE_PR_REF_LIMIT - 1 - marker.length;
   const tailBudget = Math.min(available - 1, Math.max(60, number.length + 1));
@@ -137,21 +139,34 @@ function livePrRefLabel(raw: string, collision = 0): string {
   const tailStem = tailStemBudget > 0 ? stem.slice(-tailStemBudget) : "";
   return `${stem.slice(0, available - tailBudget)}…${marker}${tailStem}${numberPart}`;
 }
-/** Disambiguate only labels that actually collide among the displayed PRs for one timeline. */
+/** Reserve short labels, keep noncolliding long labels, then bound and distinguish every colliding long label. */
 function livePrRefLabels(rawRefs: readonly string[]): string[] {
-  const base = rawRefs.map((raw) => livePrRefLabel(raw)), groups = new Map<string, string[]>();
-  rawRefs.forEach((raw, index) => { const label = base[index]!, group = groups.get(label); if (group) group.push(raw); else groups.set(label, [raw]); });
-  const assigned = new Map<string, string>(), used = new Set<string>();
-  for (const [label, refs] of groups) if (refs.length === 1) { assigned.set(refs[0]!, label); used.add(label); }
-  for (const [, refs] of groups) if (refs.length > 1) {
-    for (const raw of [...refs].sort((a, b) => a.localeCompare(b))) {
-      let label = "";
-      for (let collision = 1; !label; collision += 1) {
-        const candidate = livePrRefLabel(raw, collision);
-        if (!used.has(candidate)) { label = candidate; used.add(label); }
-      }
-      assigned.set(raw, label);
+  const assigned = new Map<string, string>(), used = new Set<string>(), longs: string[] = [];
+  for (const raw of rawRefs) {
+    if (raw.length <= LIVE_PR_REF_LIMIT) { assigned.set(raw, raw); used.add(raw); }
+    else longs.push(raw);
+  }
+  const ordered = [...new Set(longs)].sort(exactOrder), baseLabels = new Map<string, string>(), baseGroups = new Map<string, string[]>();
+  for (const raw of ordered) {
+    const base = livePrRefLabel(raw);
+    baseLabels.set(raw, base);
+    const group = baseGroups.get(base);
+    if (group) group.push(raw); else baseGroups.set(base, [raw]);
+  }
+  for (const raw of ordered) {
+    const base = baseLabels.get(raw)!;
+    if (baseGroups.get(base)!.length === 1 && !used.has(base)) { assigned.set(raw, base); used.add(base); }
+  }
+  const maxVariants = rawRefs.length + 1, width = String(maxVariants).length;
+  for (const raw of ordered) {
+    if (assigned.has(raw)) continue;
+    let label = "";
+    for (let attempt = 1; attempt <= maxVariants && !label; attempt += 1) {
+      const candidate = livePrRefLabel(raw, `~${String(attempt).padStart(width, "0")}`);
+      if (!used.has(candidate)) label = candidate;
     }
+    if (!label) throw new Error("Unable to distinguish PR reference");
+    assigned.set(raw, label); used.add(label);
   }
   return rawRefs.map((raw) => assigned.get(raw)!);
 }

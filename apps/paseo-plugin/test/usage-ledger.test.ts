@@ -516,6 +516,36 @@ describe("live Tokenomics role timing and task timeline", () => {
     expect(capped.delivery.prs.every((pr) => pr.ref.length <= 120 && /#2\d\d$/.test(pr.ref))).toBe(true);
   });
 
+  it("keeps a short PR label unchanged when a colliding long variant matches it, in either order", () => {
+    const fixture = usageLedgerSchema.parse(usageLedgerFixture());
+    const live = liveDeliveryFixture(), base = live.delivery!.prs[0]!;
+    const query = tokenomicsQuerySchema.parse({ page: "ledger", usage: { period: "30", measure: "act", split: "role", by: "ticket" } });
+    const digits = "1234567890".repeat(12).slice(0, 118), tail = digits.slice(-116);
+    const shortRef = `r…~1${tail}`, longA = `ra${"x".repeat(8)}#${digits}`, longB = `rb${"x".repeat(8)}#${digits}`, longC = `rx#~1${tail}`;
+    expect(shortRef).toHaveLength(120);
+    expect([longA, longB, longC].every((ref) => ref.length > 120)).toBe(true);
+    const entry = (ref: string, title: string, hourOfDay: number) => ({ ...base, ref, t: title, keys: ["DEMO-2"],
+      hc: `2026-11-11T${String(hourOfDay).padStart(2, "0")}:00:00Z`, hm: `2026-11-11T${String(hourOfDay + 1).padStart(2, "0")}:00:00Z` });
+    const entries = [entry(longA, "Long A", 8), entry(longB, "Long B", 9), entry(longC, "Long C", 10), entry(shortRef, "Short", 11)];
+    const run = (prs: typeof entries) => {
+      live.delivery!.prs = prs;
+      const started = Date.now();
+      const view = usageViewSchema.parse(JSON.parse(JSON.stringify(usageView(fixture, query, "fixture", undefined, NOW, live.delivery))));
+      return { elapsed: Date.now() - started, timeline: view.timelines!.rows.find((row) => row.key === "DEMO-2")! };
+    };
+    const forward = run(entries);
+    expect(forward.elapsed).toBeLessThan(1_000);
+    const reversed = run([...entries].reverse());
+    expect(reversed.elapsed).toBeLessThan(1_000);
+    const labels = (timeline: typeof forward.timeline) => Object.fromEntries(timeline.delivery.prs.map((pr) => [pr.title, pr.ref]));
+    const expected = { "Long A": `r…~2${tail}`, "Long B": `r…~3${tail}`, "Long C": `r…~4${tail}`, Short: shortRef };
+    expect(labels(forward.timeline)).toEqual(expected);
+    expect(labels(reversed.timeline)).toEqual(expected);
+    expect(forward.timeline.delivery.prsTruncated).toBe(false);
+    expect(new Set(Object.values(expected)).size).toBe(4);
+    expect(Object.values(expected).every((ref) => ref.length <= 120 && ref.endsWith(tail))).toBe(true);
+  }, 5_000);
+
   it("exports all 40,000 tickets without projection work and keeps interactive timelines bounded in one pass", () => {
     const count = 40_000, base = usageLedgerFixture(), sessions: UsageLedger["sessions"] = [], issues: UsageLedger["issues"] = {}, facts: UsageLedger["facts"] = [], active: number[] = [];
     const at = hour("2026-11-20T10:00:00Z");
