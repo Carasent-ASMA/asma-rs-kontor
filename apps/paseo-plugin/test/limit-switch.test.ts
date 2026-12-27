@@ -79,6 +79,8 @@ describe("contributeLimitSwitch", () => {
 
   it.each([
     ["an empty list", { next: [] }],
+    ["a review turn", { labels: { pr: "example", head: "abc" } }],
+    ["a direct assignment", { labels: { orchestration: "paseo-direct" } }],
     ["a worker's fleet label", { labels: { fleet: "policy" } }],
     ["a kontord seat's label", { labels: { "kontor.seat_binding_id": "seat" } }],
     ["a vendor ZeroSub does not manage", { provider: "opencode" }],

@@ -1,3 +1,4 @@
+import { hasRouteOwner, type AgentLabels } from "./labels";
 import type { PaseoApi } from "@getpaseo/client";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import type { KontorPluginConfig } from "./config";
@@ -20,6 +21,7 @@ const UNCERTAIN = "Kontor could not confirm the switch; check the session's mode
 const STOPPING = "Kontor is stopping, so nothing was switched.";
 
 type Snapshot = {
+  labels?: AgentLabels;
   id: string; provider?: string | null; model?: string | null; title?: string | null; workspaceId?: string | null;
   status?: string | null; archivedAt?: unknown; lastError?: unknown;
   activeTurn?: { turnId?: string } | null; pendingPermissions?: unknown;
@@ -53,6 +55,7 @@ export type SwitchSession = (input: SwitchInput, paseo: PaseoApi, options?: Swit
 
 /** Why this exact session cannot switch right now, or null when it may. Re-checked before dispatch and after. */
 function blocked(agent: Snapshot, expected: Expected, target: Target, options: SwitchOptions): string | null {
+  if (hasRouteOwner(agent.labels)) return "This assignment uses its own model selection and recovery rules.";
   if (agent.archivedAt) return "Archived sessions cannot switch models.";
   if (agent.provider !== expected.provider) return agent.provider
     ? `This session moved to ${agent.provider} while the picker was open. Reopen Take over to review it.`
@@ -149,10 +152,12 @@ export function contributeSessionSwitch(server: PluginServerContext, config: Pic
       type Work = { kind: "refused"; message: string } | { kind: "queued" } | { kind: "accepted" } | { kind: "unaccepted" };
       const applied = await withPublicHostClient(config.paseoHost ?? "", CLIENT_ID, self, async (client): Promise<Work> => {
         if (disposed) return { kind: "refused", message: STOPPING };
+        const changed = await options.recheck?.();
+        if (changed) return { kind: "refused", message: changed };
         const latest = (await ref.refresh())?.agent as Snapshot | undefined;
         if (disposed) return { kind: "refused", message: STOPPING };
         if (!latest || latest.id !== agentId) return { kind: "refused", message: "This session is no longer on this host. Nothing was switched." };
-        const moved = blocked(latest, expected, target, options) ?? await options.recheck?.();
+        const moved = blocked(latest, expected, target, options);
         if (moved) return { kind: "refused", message: moved };
         if (disposed) return { kind: "refused", message: STOPPING };
         const switchTo = switchMethod(client);
