@@ -161,19 +161,29 @@ export function pairMyWorkJira({ push, signal }: PairingContext, options: Pairin
   const listener = createServer(accept);
   const pairingTimer = setTimeout(() => end("expired"), options.pairingMs ?? PAIRING_MS);
 
-  function end(reason: "expired" | "refused" | "cancelled" | "disconnected" | "invalid" | "revoked"): void {
-    if (over) return;
-    over = true;
+  /** Release every live resource of this subscription, whether a pairing started or not. */
+  function teardown(): void {
     identity = null;
     clearTimeout(pairingTimer);
     clearTimeout(viewTimer);
     if (listener.listening) listener.close();
     peer?.destroy();
-    emit({ state: "ended", reason });
-    // The optional file goes last: the pairing has already ended, whatever the disk does.
+    peer = null;
+  }
+
+  function removeGenerated(): void {
     const file = generated;
     generated = null;
     file?.remove();
+  }
+
+  function end(reason: "expired" | "refused" | "cancelled" | "disconnected" | "invalid" | "revoked"): void {
+    if (over) return;
+    over = true;
+    teardown();
+    emit({ state: "ended", reason });
+    // The optional file goes last: the pairing has already ended, whatever the disk does.
+    removeGenerated();
   }
 
   function emit(event: MyWorkJiraEvent): void {
@@ -307,8 +317,8 @@ export function pairMyWorkJira({ push, signal }: PairingContext, options: Pairin
   function unavailable(): void {
     if (over) return;
     over = true;
-    clearTimeout(pairingTimer);
-    if (listener.listening) listener.close();
+    teardown();
+    removeGenerated();
     deliver({ state: "unavailable" }, () => undefined);
   }
 
