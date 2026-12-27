@@ -155,6 +155,20 @@ describe("waiting chats on Overview", () => {
     const none = lines(read_([sessionEntry("quiet", { waitingOn: 0, labels, projectKey: "A" })]));
     expect([none.host, none.epic]).toEqual([expect.stringContaining("0 running · 0 waiting ·"), expect.stringContaining("0 running · 0 waiting ·")]);
   });
+
+  it("does not print waiting from a retained direct row in a shared catalog read", () => {
+    const mixed = [
+      sessionEntry("catalog-row", { labels, projectKey: "A", projectName: "Alpha" }),
+      sessionEntry("direct-row", { waitingOn: 1, labels, projectKey: "A", projectName: "Alpha" }),
+    ];
+    const tree = overview({ plan }, { query: "all", ...read_(mixed, { source: "catalog", labelsComplete: true }) });
+    const metaText = text(elements(tree).find((node) => node.props.testID === "overview-meta")!);
+    const projects = text(elements(tree).find((node) => node.props.testID === "overview-projects")!);
+    expect(metaText).toContain("2 sessions");
+    expect(metaText).not.toContain("waiting");
+    expect(projects).toContain("2 sessions");
+    expect(projects).not.toContain("waiting");
+  });
 });
 
 describe("compact Overview source evidence", () => {

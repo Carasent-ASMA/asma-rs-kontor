@@ -33,7 +33,7 @@ function signalLine(sessions: ReturnType<typeof nativeSummary>, directory: Direc
   if (sessionsUnknown) return "Sessions unknown · shared catalog rows carry no labels";
   if (directory.inventoryComplete === false && directory.entries.length === 0) return "Session total unknown · partial inventory";
   if (!sessions.total) return "No sessions";
-  return [count(sessions.total, "session"), sessions.running ? `${sessions.running} running` : null, sessions.waiting ? `${sessions.waiting} waiting` : null, sessions.attention ? `${sessions.attention} attention` : null,
+  return [count(sessions.total, "session"), sessions.running ? `${sessions.running} running` : null, waitingUnavailable(directory) === null && sessions.waiting ? `${sessions.waiting} waiting` : null, sessions.attention ? `${sessions.attention} attention` : null,
     sessions.needsInput ? `${sessions.needsInput} need input` : null, sessions.errors ? count(sessions.errors, "error") : null].filter(Boolean).join(" · ");
 }
 /** For the lines that print every number: left out while it is unknown, never "0 waiting" for an unknown one. */
@@ -84,7 +84,8 @@ function ProjectSessions({ entries, directory, epicScoped, colors, compact, onPr
     {rows.length ? <View style={{ borderRadius: 10, backgroundColor: colors.surface1, borderWidth: 1, borderColor: colors.border }}>
       {rows.slice(0, limit).map(({ projectId, name, sessions: s, initializing, missingWorkspace, finished }, index) => {
         const attention = s.attention - finished;
-        const detail = [count(s.total, "session"), s.running && `${s.running} running`, s.waiting && `${s.waiting} waiting`, initializing && `${initializing} initializing`,
+        const waiting = waitingUnavailable(directory) === null ? s.waiting : 0;
+        const detail = [count(s.total, "session"), s.running && `${s.running} running`, waiting && `${waiting} waiting`, initializing && `${initializing} initializing`,
           s.needsInput && `${s.needsInput} need input`, attention && `${attention} attention`, s.errors && count(s.errors, "error"),
           s.idle && `${s.idle} idle`, s.closed && `${s.closed} closed`, finished && `${count(finished, "turn")} finished`,
           missingWorkspace && `${missingWorkspace} without workspace ID`].filter(Boolean).join(" · ");
