@@ -76,6 +76,13 @@ For an epic, [completion](_docs/WORKFLOW.md#36-completion) requires integration 
 
 **Where we are today.** Start with L0–L2. L3 is a target to qualify in your environment. L4 and L5 describe longer-term goals. You retain decisions about purpose, risk, spending and release authority. [See the human decisions at each level](_docs/GLOSSARY.md#delegation-levels).
 
+**What is already built.** The [changelog](CHANGELOG.md) for v0.4.1 records review continuity during advisor outages and fleet recovery that follows the active worker. The repository has working controls and tests for parts of the L3 story. They run on synthetic inputs.
+
+- **Stopped connections and stale work.** On Paseo-direct, [continuation.py](workflow/skills/epic-orchestration/scripts/kontor_fleet/continuation.py) classifies known transport failures, including a stopped local OpenCode server. [Dispatch tests](scripts/tests/test_fleet_dispatch.py) cover that exact message and one recovery path. The stopped-connection test was added in `8964fcbbf` after v0.4.1 and proves classification only. [Restart tests](scripts/tests/test_fleet_real_restart.py) cover more of the scripted recovery. In a `kontord` realm, [reconciliation](crates/kontor-store/tests/reconciliation.rs) keeps a missing session as lost contact, not completed, [command recovery](crates/kontor-store/tests/command_recovery.rs) checks intent before a retry, and [admission](crates/kontor-scheduler/tests/ready_batch.rs) refuses stale evidence.
+- **Corrections and independent review.** [Correction rules](workflow/skills/epic-orchestration/references/fleet-selection.md#dispatch-a-new-routine-assignment) send a correction to the same worker with a new goal ID and the current commit; [tests](scripts/tests/test_fleet_lead_corrections.py) cover the dispatch script. The [example fleet](config/examples/orchestration/fleet.yml) excludes the implementer’s vendor from verification and audit, with [fleet tests](crates/kontor-fleet/tests/config_examples.rs) and [governed tests](crates/kontor-daemon/tests/loopback_api.rs). A changed pull request is [reviewed again](crates/kontor-review-desk/src/live.rs), not published stale. PR acceptance uses one qualified checker under the [PR review profile](workflow/skills/pr-review/SKILL.md); it is not task QA or epic completion.
+
+These controls do not prove your accounts, model calibration, network, permissions or live recovery. The [L3 walkthrough](_docs/operations/2026-12-16-21-29-runbook-adopt-kontor.md#what-is-implemented-and-what-to-verify-on-a-disposable-run) shows what to verify on a disposable run. Configured supervision is an optional `kontord` policy. An absent file, schema v1 or a disabled watchdog starts no automatic succession; the shipped example enables it.
+
 ### What does `kontord` add?
 
 Delegation and enforcement are separate choices. **Paseo-direct** runs the Kontor workflow without a daemon. The Kontor AI team uses your tools, checks and independent reviews. You can keep this arrangement permanently.
@@ -248,7 +255,7 @@ The CLI defaults to [observer](crates/kontor-mcp/seats/README.md). If startup fa
 - **Runtime.** The [daemon](crates/kontor-daemon/src/runtimes.rs) supports Paseo and refuses standalone `ao` and `codex` runtimes. Codex can be a provider inside Paseo. The [Paseo adapter](crates/kontor-runtime-paseo/src/adapter.rs) refuses planning pairs because it cannot confirm their required tool restrictions.
 - **Scheduling.** [Quota signals](_docs/CONFIGURATION.md#provider-quota-signals) can block launches. The [daemon](crates/kontor-daemon/src/applications.rs) currently allows scheduling outside working hours.
 - **Local access.** One daemon serves one local realm over loopback. [Remote access and federation](ARCHITECTURE.md#explicit-non-goals-for-the-mvp) are outside the current design.
-- **Recovery.** Automatic succession needs an explicitly enabled [supervision policy](_docs/CONFIGURATION.md#seat-supervision). Use the [recovery runbook](RECOVERY.md) for snapshots, restore, migration and credential rotation.
+- **Recovery.** In a `kontord` realm, automatic succession needs an explicitly enabled [supervision policy](_docs/CONFIGURATION.md#seat-supervision) in `paseo-supervision.yml` (schema v2 with `watchdog.enabled: true`). An absent file, schema v1 or a disabled watchdog starts no automatic succession; the shipped example enables it. Use the [recovery runbook](RECOVERY.md) for snapshots, restore, migration and credential rotation.
 
 <details>
 <summary>What’s left to deliver</summary>
@@ -256,7 +263,7 @@ The CLI defaults to [observer](crates/kontor-mcp/seats/README.md). If startup fa
 - Make setup repeatable on a fresh project, including agent instructions, tool connections and routing checks. The [setup guide](_docs/SETUP-A-PROJECT.md#13-known-gaps-and-stop-points) tracks the open issues.
 - Verify that `kontord` applies only activated settings, confirm the deployed version and permissions, then complete an authorized [governed pilot](_docs/SETUP-A-PROJECT.md#12-qualify-governed-orchestration).
 - Build and test the [work profiles](crates/kontor-profiles/fixtures/mvp-profile-pack.json) for release management, operations, incident response and maintenance in a real deployment.
-- Automatically flag [review evidence](ARCHITECTURE.md#completion-is-a-machine-not-a-claim) that needs to be collected again after a code change. Reviewers check this manually today.
+- Automatically flag epic [completion evidence](ARCHITECTURE.md#completion-is-a-machine-not-a-claim) that must be collected again after a code change. Reviewers check that on an epic bundle manually today. PR acceptance is separate: the [PR review profile](workflow/skills/pr-review/SKILL.md) requires evidence for the current head, and the [review desk](_docs/CONFIGURATION.md#the-review-desk-inside-kontord) reviews a changed pull request again instead of publishing a stale result. PR acceptance does not replace task QA or epic completion.
 
 Longer term, the goal is to show blocked work, decisions and delivery evidence in one dashboard and use lessons from production to improve future deliveries.
 
