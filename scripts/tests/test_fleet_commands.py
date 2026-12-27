@@ -225,7 +225,7 @@ def test_saved_snapshot_commands_use_it_without_moving_selection(
     assert json.loads(out)["config_dir"] == str(pin)
 
     recovered = []
-    def recover(self, selected_pin, digest):
+    def recover(self, selected_pin, digest, **kwargs):
         recovered.append(
             (self.standing.label, self.schema, self.standing.config, selected_pin, digest)
         )
@@ -491,7 +491,7 @@ def test_older_saved_snapshot_uses_that_snapshot_without_moving_selection(
     recovered = []
     monkeypatch.setattr(
         watcher.Watcher, "recover",
-        lambda self, pin, digest: recovered.append(pin) or [],
+        lambda self, pin, digest, **kwargs: recovered.append(pin) or [],
     )
     code, _, _ = invoke(
         monkeypatch, capsys, "--config-dir", str(old), "recover", "--digest", "a" * 64,
@@ -877,7 +877,7 @@ def test_result_recover_and_authorize_use_the_saved_snapshot(world, monkeypatch,
 
     recovered = []
 
-    def recover(self, selected, digest):
+    def recover(self, selected, digest, **kwargs):
         recovered.append((self.standing.label, self.schema, selected, digest))
         return [{"status": "ok"}]
 
@@ -1004,7 +1004,7 @@ def test_tick_refuses_saved_snapshot(world, monkeypatch, capsys):
     monkeypatch.setattr(
         watcher.Watcher,
         "tick",
-        lambda self: ticks.append(self.standing.label) or [],
+        lambda self, **kwargs: ticks.append(self.standing.label) or [],
     )
     selector = machine.selector.read_bytes()
     code, out, err = invoke(
@@ -1019,7 +1019,7 @@ def test_watcher_commands_use_project_setting_and_explicit_label(world, monkeypa
     _, folder, machine, pin = world
     seen = []
 
-    def recover(self, selected, digest):
+    def recover(self, selected, digest, **kwargs):
         seen.append((self.standing.label, self.schema, selected, digest))
         return []
 
@@ -1040,7 +1040,7 @@ def test_watcher_commands_use_project_setting_and_explicit_label(world, monkeypa
     ticks = []
     monkeypatch.setattr(
         watcher.Watcher, "tick",
-        lambda self: ticks.append((self.standing.label, self.schema)) or [],
+        lambda self, **kwargs: ticks.append((self.standing.label, self.schema)) or [],
     )
     code, out, _ = invoke(monkeypatch, capsys, "--config-dir", str(folder), "tick")
     assert code == 0 and json.loads(out) == []
