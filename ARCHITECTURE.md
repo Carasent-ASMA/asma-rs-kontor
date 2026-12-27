@@ -162,9 +162,12 @@ Optional derived projection: Cognee experience recall (off by default)
 
 The daemon is the composition root. API, CLI, MCP and UI are clients of the
 same realm-qualified contract; none creates a parallel scheduler or state
-store. One deliberate read path needs no daemon: the CLI's local fleet-policy
-resolution reads the activated policy from the state root through the same
-verified reader the daemon's placement uses, and writes nothing.
+store. The CLI's local operations need no daemon: `git-policy`,
+`git-worktree-add`, `git-task-integrate`, `guidance`, `project-init`,
+`shell-init` and `fleet-policy-resolve`. Each is an in-process handler with no
+route; `fleet-policy-resolve` reads the activated policy from the state root
+through the same verified reader the daemon's placement uses, and writes
+nothing.
 
 ## Authority boundaries
 
@@ -626,23 +629,38 @@ control-plane boundary.
 ## One vocabulary: registry, MCP and CLI
 
 The CLI and the MCP server expose the same operations at the same authorities
-with the same arguments, because the CLI command tree is **generated from
-`kontor_mcp::REGISTRY`**. Adding a tool adds a command; a command naming a route
-the registry does not have cannot be written. The only thing the CLI decides is
-spelling — `kontor_epic_apply` becomes `kontor epic-apply`, mechanically — and a
-drift test asserts the two lists are the same list.
+with the same arguments, because the CLI command tree for operations is
+**generated from `kontor_mcp::REGISTRY`**. Adding a tool adds a command; a
+command naming a route the registry does not have cannot be written. The only
+thing the CLI decides is spelling — `kontor_epic_apply` becomes
+`kontor epic-apply`, mechanically — and a drift test asserts the generated
+commands and the registry are the same list.
+
+Hand-written command groups for people live beside those generated commands in
+the same clap tree when a command is local plain text with no MCP tool, route,
+realm or credential; `git`, `jira` and `session` are those groups. Such a group
+is declared once in the CLI, completion is derived from the same command tree,
+and a test refuses a group name that collides with a generated command. The
+registry comparison keeps covering every generated command. `kontor session
+key` sets the calling ad hoc lead chat's visible Jira key through Paseo;
+`--as-given` skips Jira, config folder and login, and `--correct` replaces a
+key. The Paseo plugin's `set_chat_key` tool invokes the same command for the
+chat's own agent id.
 
 Each registry row is one tool: name, minimum caller tier, execution, operation
 kind and argument schema. Execution is one `/v1` route (method and path
-template) for every tool but one: `kontor_fleet_policy_resolve` is the single
-local operation, an in-process CLI handler with no route, admitted by the same
-tier gate and argument validation, which MCP neither lists nor dispatches. The
-JSON Schema a client is shown is derived from the same rows the dispatch path
-validates against, with `additionalProperties: false` on every tool.
+template) for routed tools or `Execution::Local` naming one in-process CLI
+handler: `kontor_git_policy`, `kontor_git_worktree_add`,
+`kontor_git_task_integrate`, `kontor_guidance`, `kontor_project_init`,
+`kontor_shell_init` and `kontor_fleet_policy_resolve`. A local operation has no
+route, is admitted by the same tier gate and argument validation, and MCP
+neither lists nor dispatches it. The JSON Schema a client is shown is derived
+from the same rows the dispatch path validates against, with
+`additionalProperties: false` on every tool.
 
 The registry declares three credential tiers, `admin`, `operator` and
 `observer`. The CLI exposes every entry. An admin-tier MCP server lists all but
-the local operation and `kontor_account_profile_amend`, which is kept off
+the local operations and `kontor_account_profile_amend`, which is kept off
 `tools/list` to save every seat's context but stays callable by name. Read the
 live registry for current counts; this is a source contract, not a live
 tool-discovery observation.
@@ -655,8 +673,8 @@ running two servers.
 
 | Tier | Reaches |
 | --- | --- |
-| `observer` | Reads, including session content |
-| `operator` | Reads plus the work path: claim, settle, gate verdicts, session follow-up, intake, memory and experience proposals, consultation settlement, publication attestation and merge, desk-seat declaration and reconciliation, local fleet resolution |
+| `observer` | Reads, including session content; local Git inspection, guidance and shell setup |
+| `operator` | Reads plus the work path: claim, settle, gate verdicts, session follow-up, intake, memory and experience proposals, consultation settlement, publication attestation and merge, desk-seat declaration and reconciliation, local worktree creation, task integration, project initialization and fleet resolution |
 | `admin` | Everything: project and account creation, epic apply, arming and disarming, selection correction, cutover attestation, gate waiver, memory approval, fleet policy and bundle publication and activation, launch-intent supersession |
 
 Two refinements matter. A gate *waiver* is an authority-changing decision rather
@@ -793,6 +811,10 @@ The workspace is split by authority rather than by technical layer alone:
 - `kontor-jira`, `kontor-intake`, `kontor-memory-cognee`: external boundaries —
   the native Jira connector, the durable event-intake seam, and the bounded,
   candidate-only Cognee transport for derived experience projections;
+- `kontor-review-desk`: the pull request review desk — the prepared room, the
+  fixed risk rules, the read-only sessions, the decision, and the loop that finds
+  new commits and posts the result. The daemon starts that loop and shares
+  nothing else with it. Its results are advice;
 - `kontor-api`, `kontor-daemon`, `kontor-cli`, `kontor-mcp`: one public control
   contract, one tool registry and its transports; the daemon is the composition
   root and hosts the GitHub App publication gateway;

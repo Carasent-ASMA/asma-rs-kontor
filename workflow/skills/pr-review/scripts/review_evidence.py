@@ -134,7 +134,10 @@ def review_progress(entry: dict, head: str, base: str, *, replaced=None) -> dict
     old_head, old_base = prior.get("head"), prior.get("base")
     if not (_commit(old_head) and _commit(old_base)):
         raise ValueError("restore the previous review identity")
+    # Unresolved questions and inherited issues do not prove correction work.
+    # Keep old rows without labels conservative and route new evidence normally.
     open_files = {path for item in entry.get("findings", []) if item.get("outcome") == "open"
+                  and item.get("label") not in {"question", "pre-existing"}
                   for path in [item.get("file"), *(item.get("fix_files") or [])] if path}
     if old_head != head:
         touched = set(os.fsdecode(diff(old_head, head, "--name-only")).split("\0")) - {""}

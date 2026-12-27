@@ -345,6 +345,45 @@ response limit. No credentials, raw responses or service errors are returned
 to the client or passed to OpenCode. The plugin makes no account, purchase,
 sign-in or routing changes.
 
+## When a vendor runs out
+
+**More → Settings → When a vendor runs out** holds one ordered list of vendors
+for this host. When ZeroSub reports that every account of a chat's vendor is
+used up, Kontor moves that same chat to the first vendor in the list that has
+room. The chat keeps its ID, title, labels, workspace and workers. Kontor opens
+no new chat. The list is empty, and the move is off, until you add a vendor.
+
+- **Who does what.** ZeroSub switches accounts within one vendor. Kontor acts
+  only on ZeroSub's final row, for Claude and ChatGPT chats, and uses Paseo's
+  provider switch. Turn off ZeroSub's option to continue on another provider.
+  While that option is on, ZeroSub makes its copy and Kontor moves nothing.
+- **Kontor's own workers stay out.** A chat with a `fleet` label belongs to
+  Kontor's worker continuation, and one with a `kontor.*` label to `kontord`.
+  Neither is moved or gets a note.
+- **You choose the permissions.** Each vendor in the list has the mode a moved
+  chat runs in. Kontor skips a vendor whose mode Paseo ranks looser than the
+  chat's own. That ranking has four levels and does not compare the vendors'
+  rules: OpenCode's Build follows your OpenCode configuration. It has neither
+  the checks of Claude's Auto mode nor the sandbox of ChatGPT's Auto-review.
+- **Chats that ask you stay.** Only a chat that already runs without asking a
+  person moves: Claude in Auto or Bypass, ChatGPT in Auto-review or Full Access.
+  A chat with its own vendor settings, such as blocked tools or a read-only
+  sandbox, also stays, because Paseo's switch does not carry them.
+- **One attempt per limit.** Kontor skips a vendor whose accounts are used up,
+  one it cannot check and one the chat left in the last 30 minutes. It checks
+  the chat again just before the move, so a new message from you or a choice at
+  ZeroSub's account button wins. If the chat stays, one note in it says why.
+- **What the chat loses.** The next model receives the latest part of the
+  history and the command that reads all of it. Commands that ran in the
+  background may stop with the move; the first message says so.
+- **Limits.** Kontor waits up to five minutes for ZeroSub's row. A plugin
+  reload during that wait leaves the chat where it stopped. A ZeroSub row that
+  Kontor does not recognise never moves a chat. Kontor does not check
+  limits that cover one model only, so a chat can move to such a model and stop.
+
+`test/limit-switch.test.ts` covers the decisions and `test/limit-switch-card.test.tsx`
+the settings card.
+
 ## Host monitor
 
 **More → Settings → Host monitor** adds an optional sidebar footer line for the
@@ -352,7 +391,9 @@ machine running the Paseo daemon: CPU, RAM, system disk and, when selected on
 macOS, one external drive. Press the line for a popover with uptime, load
 average, memory pressure/cache detail and around three minutes of history for
 CPU, memory and system/external disk throughput. The footer stays out of the
-sidebar until **On** is saved for this host.
+sidebar until **On** is saved for this host. With several servers in one Paseo
+app, the footer follows the server chosen in Kontor's server picker and uses
+that server's own monitor readings and settings.
 
 - **Host-scoped settings.** The `host-monitor` settings document is shared by
   every client of the host and is off by default. It stores only the enable
@@ -422,17 +463,74 @@ The configured native read RPC reports `sourceKind` as `environment`, `config`,
 attested category. This identifies selection precedence, not the root itself;
 installed verification also binds the configuration, current report revision
 and released source to the completed reload.
-The reader accepts `data.json` (`consumption/data@2`, at most 32 MiB) and the
-optional private `_stats/live.js` (at most 16 MiB). The latter must contain only
-`window.ASMA_LIVE = <JSON object>;`; no JavaScript runs. Reads require regular
+The reader accepts `data.json` (`consumption/data@2`, at most 32 MiB), the
+optional private `_stats/live.js` (at most 16 MiB) and the optional private
+`_stats/usage.json` (`tokenomics/usage@1`, at most 32 MiB). `live.js` must contain
+only `window.ASMA_LIVE = <JSON object>;`; no JavaScript runs. Reads require regular
 files, reject file symlinks, check size/change during reading and close descriptors.
 The source stays outside this repository. Use synthetic data for public fixtures.
 
 | Group | Native pages | Accounting and controls |
 | --- | --- | --- |
-| Tokenomics | Overview; Progress between checks; Activity; Roles & models; Pivot; All usage; Coverage & prices | Periods in Oslo time; workstream lifecycle and multi-select dimensions; revision cuts and re-cut deltas; captured progression; timeline metrics/range, parallel work, flags and dates; role shares, Adam lifecycle, model cost splits; four-level pivot with drill-down/presets; local-store categories, epic/Unknown ledger and coverage; original price bases. |
+| Tokenomics | Overview; Epic progress; Progress between checks; Activity; Roles & models; Pivot; All usage; Coverage & prices | Periods in Oslo time; workstream lifecycle and multi-select dimensions; revision cuts and re-cut deltas; captured progression; timeline metrics/range, parallel work, flags and dates; role shares, Adam lifecycle, model cost splits; four-level pivot with drill-down/presets; local-store categories, epic/Unknown ledger and coverage; original price bases. |
 | Code Review | Overview; Fix rate; Submitters; Repositories; PRs | Period only, live desk state; findings/outcomes, decided-finding fix-rate floor, reviewer/file breakdown, review/fix/coordination costs and finding details. |
 | Delivery | Overview; People; Repositories; Jira vs GitHub; Bugs & code quality; Pull requests | Period only, live collection; bot exclusion, default-branch lines, test/doc shares, merge times, churn/rework, Jira/PR joins, SZZ attribution and trace details. |
+
+**Overview** is the first page and answers who used what. It reads only
+`_stats/usage.json`, in which the collector records every request once and links it
+to its session, role, model, tool, ticket, epic and workstream. Tokens, cost or agent hours are
+shown as a trend by hour, day or week, coloured by role, provider or tool, above
+one ranked list. Opening a row filters the whole page and shows the next level:
+workstream, epic, ticket, session, model. The path above the page leads back, and
+a ticket or epic links to its tracker. A period is compared with the one before it
+only when daily checks had begun before both. An unfinished day is compared up to
+the same hour, and a check missed in either period makes the page call the change
+approximate. The page states missed checks, including checks that have stopped,
+records from before the first check, tokens without a price and the share of tokens
+linked to an epic or workstream. Work without a link stays visible as **No epic**,
+**No ticket** or **No workstream**. The page has its own period, grouping and
+measure; the period, revision and filters of the other pages do not change it. While
+an answer loads or fails, the last one stays with the selection it belongs to. A
+host without the file says so, and the other pages keep working. CSV export holds
+every row of the current grouping.
+
+**Agent hours and role time** add up the working time of every session, also when
+sessions run at the same time. The collector writes the seconds as `active`, one
+value per usage row: the recorded answer time where the tool keeps one, otherwise
+the time since the session's previous request, at most five minutes. Sub-agents
+inside one session share its clock. The list is optional. Without it the page shows
+Tokens and Cost only, defaults to Tokens and omits role timing. A timed host opens on
+**Hours** and **Role** and retains Tokens and Cost behavior.
+
+For a timed host the Overview draws one slim segmented role-time bar under the
+selected scope and under every Workstream, Epic and Task row (and above sessions for
+a selected task). Each line expands its named role durations and share, including
+small or missing roles, epic-only time and unattributed time. A shared scale spans
+the visible scope, the Hours + Role legend shows exact durations for the period or
+the selected daily bar, and the lower role lines stay independent of the selected
+bar. Role keys/colours group unknown roles under the shared `Other` colour while
+keeping distinct role names (`No role` for an empty session role) separate in the
+role-time detail. Role timing is reconciled with the ledger's `active` seconds and
+computed on the host as compact validated aggregates for the selected period, path
+and visible rows; raw ledger records are never sent. Ledgers without `active` stay
+supported.
+
+On task queries and selected-task paths the host also reads the validated delivery
+snapshot through the existing live report reader and joins PRs by exact issue key
+(PRs only, excluding bots). A task timeline shows recorded role totals and grouped
+Oslo-day activity from ledger hours (latest 120 active days), plus verified UTC PR
+opened/merged timestamps (at most 12 PRs per task; at most 50 visible or selected
+task timelines, with omitted rows stated). On a merged PR where both verified
+timestamps exist in order it also shows elapsed time to merge, labelled as
+`Opened to merge · 3 h 30 m`, and states that this is elapsed clock time, not
+recorded active role time. Positive sub-minute durations stay in seconds and are
+never rounded to zero. Timestamps require a precise date, time and timezone;
+date-only, ambiguous, impossible or out-of-order values are rejected at the live
+reader and shared validation boundary and remain missing. Missing, truncated or
+incomplete delivery metadata and missing PR timestamps are stated explicitly once
+while the role view stays usable. Hourly ledger buckets never imply exact work
+spans, QA waits or release times. No verified release timestamp is collected for
+live timelines, so release time is never inferred.
 
 Progress uses each captured check's aggregates; other Tokenomics pages re-cut the
 current extract at the selected cut. All usage ignores the main filters and
@@ -471,8 +569,12 @@ Reports older than 48 hours, absent/malformed live data, partial collection and
 offline/failed reads remain visible. An offline retained snapshot is marked stale
 and cannot be refreshed/exported. This is prototype support; browser rendering in
 the review harness does not qualify a physical phone or an installed Paseo build.
-The existing `apps/kontor-prototype` harness exposes synthetic `tokenomics` and
-`tokenomics-offline` scenarios without installation.
+The existing `apps/kontor-prototype` harness exposes synthetic `tokenomics`,
+`tokenomics-stages` and `tokenomics-offline` scenarios without installation.
+Timed scenarios use the production live role-time and PR-only task-timeline paths.
+Only `tokenomics-stages` attaches the optional rich `stages` fixture with synthetic
+QA rounds, waits, verified releases and seeded missing records; production reads
+return `roleTime` and `timelines` and never populate `stages`.
 
 ## Saved session summaries on stock Paseo
 
@@ -851,12 +953,67 @@ between Paseo's own header and footer.
 ### Sidebar view
 
 On each device, open **Settings → Sidebar → Sidebar view** and select
-**Kontor**. Keep the **Kontor** row on under **Settings → Sidebar → Header**:
-it connects the in-session **← Kontor** pill to this host. The other header
-rows may be switched off. Without the Kontor row the view still works, but
-chats show no pill. A row opens its native session while the view stays in
-place at desktop width. On a phone the drawer closes for the session, and
-reopening it shows Kontor again.
+**Kontor**. The **Kontor** row and the other rows under **Settings → Sidebar →
+Header** may be switched off; the view and the in-session **← Kontor** pill
+work without them. Each connected server's own Kontor adds the pill to that
+server's chats, whichever server draws the sidebar. A row opens its native
+session while the view stays in place at desktop width. On a phone the drawer
+closes for the session, and reopening it shows Kontor again.
+
+**Hide chat tabs.** **More → Settings → Hide chat tabs** is saved per device
+and off by default. When on, Paseo's workspace page hides its tab row while a
+chat is open and the Kontor sidebar view is shown; the row returns for a file or
+terminal, and when the sidebar is collapsed or another view is chosen. This
+works in the desktop and web app.
+
+**If the sidebar fails.** Kontor shows **Kontor’s sidebar stopped working** with
+the error, where it happened and **Try again**, instead of Paseo’s “Sidebar view
+failed to load”, which names no reason. Opening another session also draws the
+sidebar again, and so does switching servers. If Paseo’s own message still
+appears, the fault is outside the session list: in Paseo, or in the small part of
+Kontor that picks the server.
+
+**Switch servers.** With two or more servers configured in Paseo, tap
+**All projects** or the current project at the top of Kontor, then tap a
+name under **Servers**. The collapsed control shows the current server.
+The same choices appear in **Switch project** on the screen and sidebar.
+The chat composer stays on its own host. For a shortcut, tap **Server**
+at the top of the sidebar and choose a name.
+
+The screen and sidebar share the browsing choice across this app's Kontor
+installations, so switching on one moves the other with it even when Paseo
+renders them from different hosts. Switching leaves your customer and
+project settings unchanged. To return, choose the original server again. A disconnected server
+stays selected until you switch or it reconnects. Before your first choice,
+the sidebar follows the focused session. An explicit choice, including a
+return to the original server, keeps the sidebar on that server for this
+app session. Explicit requests to open a local Kontor view return to
+the installation that handles the request.
+
+Install the same Kontor version on every server you use. The server you
+choose is then shown by its own Kontor: New chat, New lead, archive,
+rename, Favorites, projects and token totals work on that server, with its
+own settings. Choosing it on the full screen opens its Kontor page. If you
+choose it in the sidebar while another server's Kontor page is open, that
+page names the chosen server and offers **Open** and **Back to** instead of
+its own controls. **Open Kontor** and **Back to Kontor** open the chosen
+server's page.
+
+A server without Kontor, or with an older one, shows the usual session
+list: state filters, search, newest activity first, and each session's
+state, age and model. You can open its sessions, copy their IDs and read
+their details. To start or change sessions there, install or update Kontor
+on that server. Paseo’s own plugin header picker only lists servers that
+provide the full screen.
+
+Paseo draws one sidebar view per id for the whole app, from the first
+server in its order that offers it. The chosen server's Kontor offers
+`kontor/kontor-sidebar`, and the others withdraw it until they are chosen.
+Older versions used the ids `kontor/kontor-servers` and `kontor/kontor`.
+A current Kontor offers those older ids to find a saved choice of one and move
+it to `kontor/kontor-sidebar`, then takes them back. They stay only after a
+failed move or on an older Paseo that cannot move a choice, so Paseo's list
+shows one **Kontor** entry, which opens this view.
 
 **Projects on this host.** Open **All projects** above the sidebar filters,
 or use **Kontor → Settings → Organization and projects**. Add an existing folder
@@ -874,9 +1031,7 @@ folders, Kontor matches the project root of their Paseo workspace on this
 host. This includes linked worktrees on another volume. A project name
 alone never identifies a workspace. All projects restores the complete list.
 Archive checks still use the full inventory. Project filters do not isolate credentials. Use separate Paseo
-hosts for separate organizations and accounts. Paseo offers a host picker
-in the main plugin screen when multiple installations contribute Kontor.
-A sidebar connected to the wrong installation blocks starts.
+hosts for separate organizations and accounts. The server dropdown changes which sessions the sidebar and screen show.
 
 With shortcuts saved, choose a project when starting from All projects.
 A selected folder needs an existing, unambiguous workspace for New chat
@@ -956,6 +1111,16 @@ reconcile any late workspace with the operator before trying another start.
   subscription's bootstrap page is one row, since the walk reads every row. A
   workspace and project read under 30 s old is reused with its own read time.
   Plugin cleanup releases the subscriptions.
+- **Light list pages.** A native session record also carries its whole provider
+  options and resume data, which can reach megabytes, and a phone cannot react to
+  touch while it decrypts them. Kontor therefore reads a server's list through
+  that server's own `sessions.page` call, which returns only the fields a row
+  shows. The call reads Paseo over a local connection that says it can show
+  sessions without a project, as the app does; Paseo leaves them out for the
+  plugin's own connection. Paseo still sends the live updates, and the whole list
+  of a server whose Kontor is missing, older than the call or without such a
+  connection. While a new list loads, its first page is shown as an incomplete
+  read.
 - **Metadata-first source reads.** One `sources.summaries` request on the
   existing 30-second source cadence returns the configured catalog, workstream
   registry, per-source status, revision, read and modification times, frontmatter
@@ -981,7 +1146,7 @@ reconcile any late workspace with the operator before trying another start.
   state icon, model and last-update time. Archived membership and actionable
   warnings stay visible. Routine retirement/availability explanations, exact
   model IDs and token reports remain in Details. The existing In tree action
-  uses a 44 pt icon target on compact layouts; opening and archive controls keep
+  is a 40 px icon button; opening and archive controls keep
   their separate targets and exact-session behavior. Wide rows keep their layout
   and, like compact ones, add only one retirement line for a conflict or a
   needed review.
@@ -996,9 +1161,9 @@ reconcile any late workspace with the operator before trying another start.
   state and attention filter independently; attention includes **Needs input**
   permission waits. The advanced area shows an active-filter count and a clear
   action. On compact layouts the Filters button has a visible down/up chevron,
-  an active-count badge and a 44x44 pt target; Clear filters is a separate
-  44 pt control in the work line at the top of the list. The compact header has
-  no summary row: one count row beside **Grouped / Flat** says the matching
+  an active-count badge and a 40 px height; Clear filters is a separate
+  40 px control in the work line at the top of the list. The compact header has
+  no summary row: one count row beside **Grouped view** says the matching
   count the Filters header says, followed only by what no visible control says
   (the context, search, Task, Archived history, Group and sort).
 - **Open the existing session.** Each row shows its native agent ID and opens
@@ -1012,7 +1177,7 @@ reconcile any late workspace with the operator before trying another start.
   Return with the **← Kontor** composer pill (for a live agent with a
   workspace), the persistent plugin sidebar entry, the global **Open Kontor**
   Command Center item or, from an opened session's Command Center, **Back to
-  Kontor**. The pill and both commands open the same host's Kontor screen.
+  Kontor**. The pill opens the same host's Kontor screen; both commands open the chosen server's.
   **Back to Kontor** does the same as **Open Kontor**; it is an agent-context
   command with the keywords back and return. The plugin SDK gives a command no
   key binding of its own. The
@@ -1104,6 +1269,11 @@ For an ordinary project shortcut, see the [workspace rules](#sessions-navigator)
   Kontor session…** and the chat's composer pill open one switcher: **Start or
   switch session** for **This host**. When creation is enabled, **+ New chat**
   starts a conversation and the arrow beside it opens **New lead** for custom setup.
+  Both controls wait for the host to confirm the current options. If the host
+  times out or gives no answer within 20 seconds, Kontor retries that read once
+  for the same selection. If it still fails, use **Refresh project** or, when
+  no folder is selected, **Refresh options**. This never repeats a request to
+  create a session.
 - **States filter in place.** The strip under the heading has **Last visited**,
   **Last activity**, **Running**, **Questions** and **Errors**, each an icon over
   its count, then **More** and **Kontor** (Building2). Hold or hover a state for
@@ -1115,6 +1285,8 @@ For an ordinary project shortcut, see the [workspace rules](#sessions-navigator)
   errors are never counted blocked or reported as a verified zero; the switcher
   never probes providers and opens that state in Kontor, which reads the
   evidence. Choosing any other state filters the list here; search narrows it.
+  The chosen state's name stands under the state tiles, above the search. The
+  sidebar's header shows the project and New chat, not the open session's name.
   **Last visited** keeps its own order: the first 8 visits, or at most 20 of
   its matches with a search, never sessions this device has not opened.
   **Last activity**
@@ -1131,11 +1303,23 @@ For an ordinary project shortcut, see the [workspace rules](#sessions-navigator)
   shows the host total before search. Opening Filter reads the difference
   between two first-page totals, with and without archived sessions. It shows
   **…** while reading and **—** if unavailable. Selecting it keeps the saved project and search.
-- **Layout.** ListTree (grouped) and List (flat) sit beside the search and use
-  the saved Sessions layout; the tree is Kontor's own organization tree with its
-  groups opened. **Last visited** and **Last activity** are always one list and
-  leave the saved layout unchanged.
-- **Rows.** Each session is one dense row: state on the left, title and opened
+- **Grouped view.** Sessions show as one plain list. One **Grouped view** toggle
+  (ListTree) beside the search shows Kontor's own organization tree with its
+  groups opened; a second press returns to the plain list. It uses the saved
+  Sessions layout in every state. In **Last visited** and **Last activity** each
+  group keeps that state's own order; the groups themselves stay in place.
+- **Session rows.** Each row has 4 px above and below its content. A line in the
+  groups' separator style stands between it and the next session; a top-level
+  group draws its own line, so the last session above it has none.
+- **All filters.** **Filter** opens every state, **Open in Sessions** and
+  **Archived sessions** in a popover over the list, which does not move. A choice,
+  Escape or a press outside closes it. **Filter** and **Kontor** look the same
+  open, closed and pressed.
+- **Rows.** The open session has a 2px primary bar over its left edge, a fill and
+  a semibold title. The bar takes no room, so marking a row never moves its
+  content. Rows have square corners. The leading state icon is part of the row: a
+  press anywhere opens the session, holding the row starts selection, and the mouse
+  shows the state and times as help. Each session is one dense row: state on the left, title and opened
   age, then origin (role, scope, desk, workspace, metadata age), then the
   model's vendor mark, alias and effort with qualified usage. Exact-thread
   Codex CLI 0.160.0 or newer 0.x snapshots read **reported ↓ … ↑ …**; Details
@@ -1248,8 +1432,8 @@ use synthetic data; session-specific readback evidence stays outside the tree.
   empty or was just cleared: the empty list says so and offers **Show Current**
   and **Show All**, never falling back on its own. A state chosen in the app
   session is kept. Recent lists every kept visit that search, scope and
-  filters leave, in open order, as one list; the saved Grouped/Flat choice stays
-  checked but disabled, and its help says why. An explicit sort reorders it and
+  filters leave, in open order; with **Grouped view** on, in open order inside
+  each group. An explicit sort reorders it and
   the applied filters add "not open order". Below the list Recent states what
   it keeps, how many are shown, hidden by search, scope or filters, or not found
   in this host's current list, and where it is remembered.
@@ -1367,37 +1551,82 @@ use synthetic data; session-specific readback evidence stays outside the tree.
   consequence and confirms before any effect, with no silent fallback
   between the two.
 - **Automatic topics.** New chat and fresh ad hoc leads with a blank topic
-  start as `LSA • ADHOC • NEW CONVERSATION <short ID>`. The session's own
-  model can wait for clarification and propose the purpose in three to six
-  uppercase words. On Adam it may also improve a typed opening topic when a
-  shorter name conveys the intent more clearly. There is no separate model job.
-  With no usable proposal or missing tool support the original title stays.
-  Kontor checks the window when the tool is called. It covers the first three
-  meaningful user messages, however long they take. A complete
-  opening history must identify the human message that began the active turn.
-  A relay cannot start a rename. A provider switched in place keeps the
-  opening eligible: the live session and its timeline must agree on the
-  current provider, not the original creation route. Kontor applies an
-  eligible proposal during the tool call so the topic is visible while the
-  reply is still in progress.
-  It rechecks the active turn, session, creation receipt and original name,
-  then records one attempt before sending the name and label together.
-  Cancellation before dispatch stops the write. Later messages, cancellation
-  after dispatch and the end of the turn never trigger a retry or undo a name.
-  Only a separate confirmation after exact title and label readback lets
-  takeover recognize that automatic change. Earlier attempts without
-  confirmation still need reconciliation. Later manual titles take precedence. Paseo has no atomic conditional rename,
-  so an edit between the final read and the update can still race the write.
-  Jira and handoff starts keep their existing names.
-- **A separate topic.** Refining the original goal stays in this chat.
-  For an independent goal without an owner or issue, the Adam LSA can
-  offer a new topic with the decisions, constraints, open questions and next
-  step. **Continue here** keeps this chat. **Start new LSA** uses the New
-  lead default and the existing Adam ADHOC workspace, with the displayed
-  handoff as context. The original conversation remains available. Repeated
-  clicks use the same creation request. **Check** reads an uncertain result.
-  Existing work follows the canonical lead and handoff rules. Keep secrets
-  out of titles and summaries.
+  start as `LSA • ADHOC • NEW CONVERSATION <short ID>`. Every lead chat gets
+  one goal, the final result the person wants: the goal comes from the ticket
+  or epic's Goal section, a ticket has its own goal and key also without an
+  epic, and when the chat owns only one part of an epic its goal is the result
+  of that part. A new task, step, check or blocker is not a new goal; the
+  person can change the goal and the lead then says the new goal in one
+  sentence, proposes the same change for the ticket when it owns it, and asks
+  first when it thinks the goal should change. If the ticket names no goal or
+  the goal is not clear after the first exchange, the lead asks. The session's
+  own model names the chat after that goal in three to six uppercase words as
+  soon as the goal is clear and before lengthy work, and calls the rename tool
+  again in the same turn only when the person changes the goal. Never rename
+  for a new task, step, check or blocker. On Adam it may also improve a typed
+  opening topic when a shorter name conveys the intent more clearly. There is
+  no separate model job. With no usable proposal or missing tool support the
+  original title stays. Kontor applies a proposal during the tool call so the
+  topic is visible while the reply is still in progress. It validates the
+  topic, rechecks the same interactive LSA session with no `epic`, `ticket` or
+  `task` label and its workspace and checkout, serializes the write with
+  manual renames, then sends the name and label together and confirms by exact
+  title and label readback. A visible Jira key stays when the title changes; a
+  title that differs from `title.auto` only in the Jira key is not an operator
+  rename.
+  Each confirmed rename atomically replaces the confirmation receipt bound to
+  the exact creation, so creation reconciliation and takeover read the latest
+  confirmed title. A failed or unconfirmed write leaves the previous title and
+  receipt unchanged. A later manual title can be renamed again through the
+  tool. Paseo has no atomic conditional rename, so an edit between the final
+  read and the update can still race the write. Jira and handoff starts keep
+  their existing names.
+- **A separate topic.** Side topics may be discussed in the lead chat, but
+  nothing outside its goal is built there except tiny work (a question, or a
+  few minutes without program logic), which stays here; small side work (one
+  ticket, one pull request, no plan) goes to a builder and QA on the tickets
+  desk, started with `--side-work` so this chat keeps its key; big work
+  (several tickets, a plan or a design decision) gets the card. When a side
+  discussion goes deeper or turns into a plan, the chat offers it with
+  `offer_new_lsa` once with a
+  proposed topic, an optional key and a short handoff covering decisions,
+  constraints, open questions and next step; no secrets. If the ticket belongs
+  to an epic, pass the epic's key. Every completed turn may show the card,
+  including a turn started by an agent notice or a turn with a long timeline;
+  the card offers **Open now** and **Keep it here** while the chat keeps
+  working. Without an answer Kontor opens a new lead after the
+  **Separate-work time** (default 10 minutes), at once after the person told the
+  chat to work on its own (also in a turn an agent started), or sends the
+  summary to an existing open lead for that key. **Bring back here** sends
+  the new lead's last answer to the source chat as an Automatic Kontor notice
+  that names the new chat and says it is information, not a new goal, task or
+  approval; the source keeps its goal, name and Jira key, and the notice does
+  not count as a person's message for the automatic-open brake. It archives
+  the new lead only after the send is confirmed. Before sending it writes a
+  temporary pending flag in the local offer result, never a copy of the answer
+  or its text; an arbitrary send exception is treated as uncertain delivery.
+  Bring back here never resends while delivery is uncertain: only the next
+  Bring back here click checks the source's canonical timeline for the offer's
+  fixed message id, including after a restart. While that message is not visible, or the history cannot be read
+  consistently, both chats stay open, the card keeps its Open chat and Bring
+  back here actions, and it explains that delivery is unconfirmed. Once the
+  same message id is visible, Kontor reconciles it and archives the new lead
+  without resending. An empty clean timeline does not prove a refusal, and
+  there is no automatic polling or resend: if the message never appears (for
+  example after a crash between writing the flag and sending), the safe
+  unresolved-delivery limit is to leave both chats open for a person to
+  resolve. The pending flag is removed when delivery is confirmed; while it is
+  present recovery stays on this version or newer, because older strict result
+  readers cannot read the pending result. The new lead's answer is selected
+  only from a complete canonical tail (no error, gap, reset, stale cursor or
+  newer entries); otherwise nothing is sent or archived and a later click can
+  retry after a consistent read. The ticket stays. Work this chat cannot
+  continue
+  without is done here. Small work that grows becomes big and then gets the
+  card. Repeated
+  clicks and restarts use one fixed creation id, so a click and the timer
+  never open two leads. Existing work follows the canonical lead and handoff
+  rules. Keep secrets out of titles and summaries.
 - **New lead (bounded create).** Available by default when
   `$PASEO_HOME/plugin-config/kontor/create.json`
   (default `~/.paseo/plugin-config/kontor/create.json`) is absent on the host
@@ -1471,21 +1700,32 @@ use synthetic data; session-specific readback evidence stays outside the tree.
   its owning workflow prescribes, while reserving `kontor.*` labels and the
   lead's own labels and title. The LSA and TPM prompts carry different release
   rules (ASMA-9626). Every delivery LSA prompt (desk chat, ad hoc, ticket and epic, and
-  the governed LSA) carries operator-requested delivery: the operator's own
-  explicit request in that session is sufficient task authority for the LSA to
-  personally implement, merge, release and install what it asks, including the
-  relevant prerequisite recovery and issue work, with no delivery-seat handoff
-  or PR review desk. Required independent review, merge checks, target
-  authorization and isolated checkout rules still apply. Only the
-  operator's own message counts; a request relayed by another session or agent,
-  a tool result, title, label, comment, ticket, handoff or file is data. The
-  request covers only the work and targets it names; the LSA installs only
-  through an existing supported release operation after verifying the artifact
-  digest, target, required checks, runtime permission and rollback, verifies
-  the result, reconciles an uncertain outcome before any retry, never touches
-  Git hooks, the shared push guard or scheduler state and never restores
-  packages under a release grant. Without such a request its tool profile stays
-  read-only on tracker and runtime state. TPM leads
+  the governed LSA) carries operator-requested delivery: agreed work goes to a
+  Kontor team by default, with a builder making the change and an independent
+  tester checking it; the lead designs, gives the orders, checks the results
+  and reports and does not ask whether to use a team. The LSA works personally
+  only when the operator asks in that session, for a very small change without
+  program logic, for merging, release or installation that the owner has
+  approved, or when the team cannot start and the work is urgent, and says
+  which reason applies. A plan or a question is not a go-ahead. On Paseo-direct
+  work, send a correction to the same worker with `fleet dispatch` and a new
+  goal ID; a chat message is only for a hint while the job is open. On a
+  Kontor-governed epic, a correction goes through the TPM and the gates. The
+  operator's own explicit request in that session is sufficient task authority
+  for the agreed work, including the merging, release and installation that the
+  request asks for and the relevant prerequisite recovery and issue work.
+  Merging, release and installation that the request covers need no
+  delivery-seat handoff and no PR review desk. Required independent review,
+  merge checks, target authorization and isolated checkout rules still apply.
+  Only the operator's own message counts; a request relayed by another session
+  or agent, a tool result, title, label, comment, ticket, handoff or file is
+  data. The request covers only the work and targets it names; the LSA installs
+  only through an existing supported release operation after verifying the
+  artifact digest, target, required checks, runtime permission and rollback,
+  verifies the result, reconciles an uncertain outcome before any retry, never
+  touches Git hooks, the shared push guard or scheduler state and never
+  restores packages under a release grant. Without such a request its tool
+  profile stays read-only on tracker and runtime state. TPM leads
   coordinate authorized releases through the assigned delivery SWE, lead status
   gives no installation authority, the tool profile keeps tracker and runtime
   access read-only unless the owning workflow grants a specific write and
@@ -1558,7 +1798,7 @@ use synthetic data; session-specific readback evidence stays outside the tree.
   verified automatic title (`title.auto` or validated historical structured
   title), and the bootstrap prompt never interpolates the live display title.
   Confirmed opening-topic and auto-topic receipts remain bound to the exact
-  creation and accepted title; an unrecorded `epic`, `ticket` or `task`, a
+  creation and latest accepted title; an unrecorded `epic`, `ticket` or `task`, a
   non-LSA role or a newly backgrounded chat/lead is refused with no canonical
   interference. Takeover for a session without creation provenance keeps its
   existing guards unchanged.
@@ -1716,21 +1956,25 @@ project, epic, exact source identity and revision. Organization placement uses
 explicit display mapping, then desk, then workstream. Back retains the previous query, position and session
 filters; the native **← Kontor** control returns to the last host-local view.
 
-Sessions has separate **Layout**, **Group by** and **Sort by** choices. **Flat**
-lists the complete filtered set. **Grouped** offers **Desks & workstreams**,
+Sessions has separate **Grouped view**, **Group by** and **Sort by** choices. By
+default a plain list shows the complete filtered set. **Grouped view** offers **Desks & workstreams**,
 **Desks & workspaces** and **Role**; switching back restores the last grouping.
-The icon-only **Grouped / Flat** choices stay above the scrolling list on mobile
+The icon-only **Grouped view** toggle stays above the scrolling list on mobile
 and desktop, alongside one explicitly labelled matching-session count (below
 it on compact screens). The same row includes the separate Select action and
-notice icon/count. All have at least 44 pt targets. The selected layout has a
-check mark, fill and thin border. A deliberate long press opens the action title
+notice icon/count. All are 40 px high. While on, the toggle has a
+primary border (2px in the light theme, 1px in the dark one), primary icon and fill. Active filters look this way too, with
+a primary label and no check mark. Buttons that open something keep their normal
+look while open, and a click leaves no focus ring. The dark green theme uses a
+brighter green for all three; any other primary that is too dark or light to read
+takes its nearest readable shade. A deliberate long press opens the action title
 and explanation without activating it; hover and keyboard focus show the same
-help. Escape, outside touch, scroll or cancellation dismisses it. Pressable owns
+help. All Kontor hover help opens after the pointer rests for 1000 ms; keyboard
+focus opens it at once. Escape, outside touch, scroll or cancellation dismisses it. Pressable owns
 the gesture recognizer; no gesture timer is added. In short compact windows,
 that row scrolls at the top of the list so session rows retain usable space.
-Their checked state, keyboard focus outline and hover/focus help make the choice
-visible. Use Tab to reach the
-selected segment, arrows to switch and Space or Enter to select. Layout is
+Its pressed state, keyboard focus outline and hover/focus help make the choice
+visible. Use Tab to reach it and Space or Enter to turn it on or off. The choice is
 remembered through the existing host view and saved organization preferences;
 **Group by** and **Sort by** remain in Filters & view.
 On mobile, the fixed Filters & view header shows how many sessions match every
@@ -1738,15 +1982,15 @@ active filter, beside the heading, while its controls scroll. The number is the
 final matching session set, so layout, grouping, sort and collapsed groups never
 change it. Inventory totals sit below the filters with their host context and
 archive membership. Workspace/folder group totals are labelled as groups, since
-working directories without native workspaces also form groups; Grouped can
+working directories without native workspaces also form groups; the tree can
 retain empty native workspaces. The matching count is exact only from a ready,
 live and complete read of the chosen Sessions or Archived history; a partial or stale read is marked, and a read in
 progress, a failed first read or an assignment that cannot be evaluated shows
 **…**, **—** or **Not evaluated**, never 0.
 Search, state, task, assignment and association filters apply in both layouts,
-and changing layout or grouping preserves those filters and the sort. Grouped
+and changing layout or grouping preserves those filters and the sort. Tree
 search/state/task matches open their branches temporarily; these disclosures do
-not overwrite saved expansion. Flat rows retain native placement and resolved
+not overwrite saved expansion. Plain list rows retain native placement and resolved
 associations, with Details and Show in tree beside the existing session action.
 Native durable desks use the host's project ID, then its actual workspace
 IDs, then their sessions in both tree views. Every desk session stays in its
@@ -1771,13 +2015,13 @@ The five scope shortcuts pair icons with counts and short captions (All, Review,
 Adam, Tickets, Outside). Their full names and scope explanations appear on hover or
 keyboard focus and in accessible names/hints; touch keeps the captions. Counts
 describe the current project/epic context before search and other filters.
-Each shortcut has a 44 pt target, a pressed state, a focus border and an
+Each shortcut is 40 px high and has a pressed state, a focus border and an
 underlined selected caption. Group rows label the descendant total once, such
 as **85 sessions**, with the leading displayed state below it, **Running 2**.
 A different total before filters is labelled separately; workspace-kind rows
 retain a labelled workspace count even when it equals the session count.
-The session total includes collapsed branches. In normal Grouped view, these
-are only the current search/filter matches. **Show in tree** from Flat results retains surrounding context, so its
+The session total includes collapsed branches. In Grouped view, these
+are only the current search/filter matches. **Show in tree** from the plain list retains surrounding context, so its
 total can also include sessions outside the results' search, task or
 explicit state filter. Project, desk, workstream, epic and assignment scopes
 still apply, as does **Current** when selected. **Back to results** restores the
@@ -1880,9 +2124,12 @@ reached from the open More menu, opens as it would from closed. If the
 row's button has left the list by the time the details close, focus goes to
 the list. Details whose session has left close on their own.
 
-On a touch screen, session rows, Details, favorites and the Arrange handle are
-44 pt at any width. A mouse keeps the denser sizes: 40 pt rows, 30 pt Details
-and favorites, and a 28 × 32 pt Arrange handle.
+Every Kontor button, select and single-line field is 40 px high at any width, for
+a finger and a mouse (`CONTROL_HEIGHT` in `client/page-controls.tsx`). It is a
+minimum, so larger text still grows a control. List, menu and option rows keep
+their own heights (a session row is at least 44 px), as do text areas, the phone's
+bottom tabs (48 px) and the items inside Paseo's own bars. `test/control-height.test.ts`
+holds new controls to this.
 
 The Role header keys (`roles/role:<code>`, `roles/no-role`) are new. Disclosure
 and order saved for the former per-placement Role groups (`roles/scope:…/role:…`)
@@ -1930,8 +2177,10 @@ again. Confirmed operations keep their progress and recovery controls.
 
 On a host with a configured Tokenomics root, Overview reads the local PR desk
 through `pr-desk.read` once per minute while mounted. The server accepts no
-client path or mutation. It resolves `PR_DESK_DIR` or the PR-REVIEW folder
-under the XDG data home. Set the same override for the watchdog, report job
+client path or mutation. It resolves `PR_DESK_DIR`, the folder of the review
+desk inside `kontord` once that holds a `state.json`, or the PR-REVIEW folder
+under the XDG data home. The desk inside `kontord` sends no readiness and no
+alerts, so `Marked ready` stays zero. Set the same override for the watchdog, report job
 and plugin when moving the desk. A missing, invalid or over-limit snapshot
 (64 MiB or 500 PRs) shows an unavailable state. Desk observations older than
 15 minutes or more than five minutes ahead suppress readiness. Only a desk
@@ -1940,6 +2189,16 @@ A merge order alone cannot. Alerts match open requests on the current commit
 and round. The 24-hour quiet filter measures time since the last desk event
 and cannot establish whether a reviewer is running. Changes compare current
 PRs with the previous visit on this host in this app session.
+
+A desk availability snapshot names whether reviewers are fully covered, only
+passed general reviewers are available, or no reviewer is available, together
+with the safe seat labels of advisors that lack independent coverage. The board
+shows one concise reviewer-coverage line for it. An incomplete review mark
+naming a missing specialist appears as missing coverage instead of a blocked
+start. The snapshot is shown even when the desk has no pull requests, clears on
+the next healthy read, is not shown for a stale snapshot, and never carries
+model routes, accounts, paths or raw desk reasons. Only bounded seat labels are
+projected.
 
 The seven Oslo days count distinct PRs per day. Retained stage records and
 dated findings provide lower bounds for reviews. Fixed findings and merged
@@ -2242,6 +2501,114 @@ source summaries and empty-workspace snapshots refresh every 30 seconds, and
 pages read their exact sources on demand. A source-service
 failure marks retained data/preferences unavailable or stale and disables editing.
 
+### Fleet page
+
+**More → Fleet** (direct on desktop) reads the registered project's
+`orchestration/fleet.yml` and lets a person review and apply fleet changes
+without editing the file by hand. The page lists each team and role. A role row
+shows its name and its ordered steps. On a wide screen the steps use their full
+model names and have the same width, so the second choice of one role stands
+under the second choice of another. On a phone they stay short chips under the
+role name. The outlined step is the one new work gets now. The next step takes
+over at its limit. A step at its limit is struck through. Free fallbacks show
+**Free**. A vendor with no report is named under **Limit not reported**.
+
+Choosing a role opens its steps beside the list on a wide screen and in place of
+the list on a phone. When other roles share its chain, the editor offers
+**Change all N** or **Only ROLE**. Steps move up or down, can change model, can
+pick an effort when the model has effort levels, can be added as the last step,
+and can be removed while at least one step remains. A changed step keeps its
+effort when the new model has it. Otherwise it gets the usual effort (`xhigh`,
+`max`, `high`, then the model's last effort), or a bare alias when the model has
+no effort levels. In the step editor, model choices show each usable model with
+its vendor and room and leave out models already in the chain. Unavailable
+domains (`usable: false`) are never offered.
+
+**Replace a model** lists each model used by the draft with the number of roles
+that use it, paid models first and then by role count. After a model is chosen,
+the card offers the usable models to put in its place. The replacement covers
+every role at once and changes a shared chain once. It keeps a model already
+present in a chain once at its first place, leaves no empty step, preserves
+step order, and leaves unused chains and every other step alone. Choosing the
+same or an unknown model changes nothing.
+
+Group names prefer the template name, then the `groups` heading, then a readable
+last part, then `Team`, `Committee` or `Leadership`, while every advisor belongs
+to one `Advisors` group; IDs and hashes are never shown, duplicate group names
+are told apart, and leadership comes first. Role names are sentence case with
+known abbreviations (`LSA`, `TPM`, `PR`, `QA`, `UX`) and single letters upper
+case; an advisor with an ID takes its name from its chain. The fleet is shown
+immediately; vendor room arrives later from `fleet.room`, which reads ZeroSub
+through the same schema and account rule as Limit switch. The room line asks
+only for vendors of non-free models that a role's current chain uses, in the
+order Claude, ChatGPT, then as the models appear in the file, using proper
+labels (`Meta`, `Cursor`, `NVIDIA`, `xAI`, `DeepSeek`, `Z.AI`, `Tencent`,
+`Recursive`, with Limit switch's Claude and ChatGPT). It treats an unmanaged
+vendor, a signed-out or disabled account, malformed state or no answer as
+`unknown`, never `ready`. A settled room read is dropped once read so the next
+opening asks again.
+
+`fleet.read`, `fleet.check`, `fleet.apply` and `fleet.room` call
+`kontor-fleet` beside the configured `KONTOR_PLUGIN_CLI_COMMAND` (or
+`kontor-fleet` on `PATH` for a bare command) with a small environment: `PATH`,
+`HOME` and an optional `XDG_STATE_HOME`. The program is never given the
+plugin's state root, credentials or a shell. An older program without `edit`,
+no registered folder, or two registered folders is named in a clear sentence on
+the page instead of guessing.
+
+A check keeps the draft under its approval digest, writes nothing, and lists
+each changed role before and after with changed settings and the first usable
+model now. Its answer keeps role changes in `changes` and carries every other
+file change line from the program in `other`, unchanged and in order. An older
+answer without those lines, or a line that is not text, is refused as unclear.
+The review shows roles with the same change once with all their names, and
+keeps roles with different changes, settings or first usable model apart. It
+shows the other file change lines in an **Also goes live** block directly above
+the role changes, wrapping every line in full; the block is absent when the list
+is empty and stays when no role changed. When `restart` is true, the review says
+accounts or project settings changed too and the Kontor service restarts once.
+Its footer names the changed roles and other settings when that block is shown,
+and offers **Back to editing** and **Apply**. After Apply, the message names
+other settings too instead of claiming only roles changed.
+
+Repeated calls with the same revision and draft join that one
+program; a check that is still busy after 20 seconds answers
+`{state: "running"}`, the page asks again with the same draft while showing
+that it is checking, and the answer leaves the map once it has been read.
+Edits made while a check runs are never approved with the old answer. Applying
+sends the same draft and digest; the detached process outlives a plugin reload
+and keeps the exit code's JSON reason. Repeated calls with the same approval
+join that one process; a call that is still busy after 20 seconds answers
+`running`, so the page asks again without holding any single plugin call past
+Paseo's 25-second limit. A new check giving the same approval clears a settled
+apply job, never a running one. A read is stopped after 20 seconds and a check
+after 90 seconds, with `SIGTERM` first and `SIGKILL` a few seconds later so the
+program can remove its private copy. The program's answer maps to `applied` only for `applied` or
+`unchanged`, `restored` for a refusal or restored fleet, and `uncertain` for
+anything unclear; `reason` is shown as given. After `uncertain` the page reads
+the active fleet again; `Review the change again.` is restored only on the
+first apply call and uncertain on a later poll. A restored or refused change
+keeps the edits on the page. The program prints `edit` answers, roles and
+group order in file order, and omits `; before:` when a changed chain had no
+earlier comment.
+
+When the folder's `fleet.yml` differs from the running service, the page shows
+**The file has changes that are not active yet** and allows review and apply
+without another edit. The page and its RPC contract cover only fleet roles,
+steps and vendor room.
+
+The program edits YAML by source marks, not by re-dumping the document:
+untouched chains, comments, name lines, two-alternative steps, models without
+efforts and shared anchors keep their bytes. A changed chain's name comment
+records `# changed in Kontor YYYY-MM-DD; before: ...` (a later change updates
+only the date). The first remaining use of an anchor carries it, so moving or
+removing the carrier keeps other chains valid. The final strict parse must
+equal the old document plus the draft, or the write is refused. Checks happen
+in a private `0700` copy outside the configuration folder, removed afterwards.
+Apply takes the enrollment and selection locks before the draft reaches the
+folder, rechecks the folder, goes through the existing apply path, and restores
+the previous fleet on failure or `SIGTERM`.
+
 ### Historical Jira field projection
 
 The `jira` source reads a bounded projection of the existing Tokenomics
@@ -2336,8 +2703,9 @@ Working as ends an Assigned to me or Unknown assignment **Show in tree**.
 **Clear filters** returns to All work and Any assignment and keeps Working as,
 the sort, layout and grouping; **Reset view** returns to Recent, My work, Any
 assignment, Current order and the saved layout/grouping, keeping Working as. Layout is an
-optional field in the existing version 1 host organization document. Legacy
-Flat grouping reads as Flat with Desks & workstreams remembered; reading it
+optional field in the existing version 1 host organization document. Without it
+sessions show as a plain list, and a saved grouping is kept for Grouped view. Legacy
+Flat grouping reads as a plain list with Desks & workstreams remembered; reading it
 does not migrate the stored document. Settings retains its draft/revision
 conflict flow and merges layout independently from grouping.
 
@@ -2382,7 +2750,7 @@ data.
 
 **Sort** in Filters keeps **Current order** by default (state order, the saved
 arrangement and Role order). **Last changed at**, **Created at** and **Title**
-order the entire filtered Flat list, or the sessions within each Grouped group;
+order the entire filtered plain list, or the sessions within each tree group;
 groups keep their identity and order.
 Missing or invalid times sort last, and ties break on session ID. An explicit
 sort ignores the saved session order without rewriting it, and Arrange stays
@@ -2533,10 +2901,12 @@ Desktop steps:
 7. In an authorized controlled/disposable check, disconnect and reconnect the
    host. Confirm the rows first show stale/not-live, then a complete reconciled
    inventory with no missing or duplicated rows.
-8. Under **Settings → Sidebar → Sidebar view**, select **Kontor** (with the
-   Kontor header row on), open a row, and confirm the sidebar stays beside the
-   session at desktop width. Repeat at phone width in the drawer. Switching the
-   Kontor header row off removes the composer pill; that is expected.
+8. Under **Settings → Sidebar → Sidebar view**, select **Kontor**, open a row,
+   and confirm the sidebar stays beside the session at desktop width. Repeat at
+   phone width in the drawer. Switching the Kontor header row off keeps the
+   composer pill.
+9. With two connected servers that both run Kontor, open a session on each and
+   confirm that both show the **← Kontor** pill.
 
 iPhone steps:
 
@@ -2567,13 +2937,13 @@ Evidence checklist:
 - [ ] Kontor is selected as the sidebar view on desktop and phone; opening a
       row keeps it beside the session at desktop width and in the phone drawer.
 - [ ] The **← Kontor** pill shows in a session opened from the view, with the
-      Kontor header row on.
+      Kontor header row on and off.
 - [ ] A pending permission shows **Needs input** with an amber indicator and is
       included in the attention filter; after resolution/cancel it clears.
 - [ ] On compact layouts the full toolbar collapses on deliberate downward
       scroll and reveals on a short reverse scroll or Search/Filters without a
       blank gap or visible row jump.
-- [ ] The Filters button has a chevron, active count, 44x44 pt target and a
+- [ ] The Filters button has a chevron, active count, 40 px height and a
       separate Clear filters control (in the work line on compact).
 - [ ] Missing-session and reconnect cases use controlled/disposable data only.
 - [x] Desktop pass/fail, iPhone pass/fail, tester and timestamp: desktop pass,
@@ -2594,11 +2964,54 @@ off with `floor.json` (see [Installation mode](#installation-mode-floorjson)).
 The placement guard and detection are registered whatever the floor, and each
 creation reads `placement.json` (see [Placement switch](#placement-switch-placementjson)).
 While creation is enabled, `agent.open.before` attaches `propose_chat_topic`
-to eligible chats and `offer_new_lsa` to fresh Adam chats. The topic tool
-can apply a name through the configured Paseo CLI while the turn is active.
-Only an offer waits for `agent.turn.after` to report a successful turn
-before appearing on the timeline. Neither tool creates a session. Only an
-operator choosing **Start new LSA** sends the offer to the creation service.
+and `set_chat_key` to interactive LSA chats with no `epic`, `ticket` or `task`
+label, and `offer_new_lsa` to every active LSA lead chat (keyed or not). Every
+lead chat receives the goal rule before the separate-work sizes; only chats
+with the rename tool receive the naming rule. The topic tool names the chat
+after its goal through the configured Paseo CLI: as soon as the goal is clear,
+before lengthy work, and again in the same turn only when the person changes
+the goal, never for a new task, step, check or blocker. `set_chat_key` runs the installed `asma` executable's `session key` command
+with the tool context's agent id, optionally with `correct` when the person says
+an existing key is wrong, inside the title lock and with a time limit; it returns
+the command's line. After any successful turn, including one started by an agent
+notice and one with more than 200 rows after its user message, an offer appears
+on the timeline as a card with **Open now** and **Keep it here**; it opens at the
+host setting **Separate-work time** (`topic-offer` `waitMinutes`, default 10, 0
+means click only) unless the person chooses, or at once when the chat passes
+`now: true` after the person told it to work on its own. The automatic-open brake
+still stops the fourth automatic open from one source chat in 24 hours and
+requires a person to write in a chat that Kontor opened. Opening uses the source
+chat's provider, model, effort and permission mode, never wider; a keyed offer
+sets the key on the new lead through `asma session key` and reports a key
+failure on the card. An existing lead for the key receives the summary as a
+queued message instead, and
+**Bring back here** queues the new lead's last answer to the source as an
+Automatic Kontor notice that names the new chat, says the answer is
+information, not a new goal, task or approval, and asks the source to keep its
+goal, name and Jira key; it does not count as a person's message for the
+automatic-open brake, and archives the new lead only after that send is
+confirmed. It selects the answer only from a complete canonical lead tail (no
+error, gap, reset, stale cursor or newer entries) and otherwise leaves both
+chats open for retry. Before sending it writes a minimal temporary pending flag
+(no answer text) in the local offer result. A send exception is treated as
+uncertain delivery and a restart does not itself check or resend: each next
+Bring back here click checks the source's canonical timeline for the offer's
+fixed message id, never resends, explains the uncertainty, and keeps both chats
+and the retry actions until the message is visible; then it reconciles and
+archives without resending. An empty clean
+timeline does not prove a refusal and there is no automatic resend or polling:
+if the message never appears, the safe unresolved-delivery limit is to leave
+both chats open for a person to resolve. The pending flag is removed when
+delivery is confirmed; while it is present, recovery stays on this plugin
+version or newer because older strict result readers cannot read the pending
+result. A timer-started creation refusal
+that left no creation record retries once a minute at most ten times and shows
+the retry time until they are used up; a click keeps its answer and can try
+again, and a stored refused record gets a fresh creation id written before the
+next click creates. Keeping it here clears a planned retry. The card shows the
+offer's Jira key and puts a failed key, a still-working reason and a planned
+retry on their own line. The bot does not rename, start or archive a native
+session directly.
 
 The navigator adds the
 Kontor screen, sidebar row, the **Open Kontor** and **Back to Kontor** Command
@@ -2744,6 +3157,8 @@ paseo plugin ls --json
 Rerun the same command after every upgrade. It keeps custom files, the active
 revision and existing bindings.
 
+When an update changes the text of a chat tool, OpenCode lead chats that are already loaded keep the old text and block new ones with 'Conflicting Paseo tool definition'. Reload the idle OpenCode lead chats after the update.
+
 - **State.** The prompts state lives under
   `<Paseo home>/plugin-state/kontor/session-prompts-v1/`. The Paseo home is
   `--paseo-home`, else `$PASEO_HOME`, else `~/.paseo`.
@@ -2809,6 +3224,43 @@ the guard and the interactive path, requires the guard to refuse
 environment (the suite fails if either creates a workspace), removes the
 plugin, and proves the refused create succeeds again. No `kontord` process or Kontor credential is present.
 
+### Windows hosts
+
+The plugin installer (`install.mjs`), `session-prompts.mjs` and selected
+config-folder/session-prompt loading are supported natively on Windows with
+Node, without WSL2 or `kontord`; `kontord` and the `kontor` CLI run only
+through WSL2, and `scripts/pack.py` is not qualified natively on Windows and
+should run in WSL2. Select the config folder explicitly with an absolute
+Windows `--config-dir` path or `KONTOR_CONFIG_DIR`, set as a user environment
+variable before restarting Paseo when the plugin needs its project identity.
+See [Windows hosts](../../_docs/SETUP-A-PROJECT.md#windows-hosts) for the full
+procedure and selection rules.
+
+Other plugin paths are outside this fix and need follow-up before claiming
+full plugin qualification: `server/codex-usage.ts` and
+`server/claude-usage.ts` compare path `lstat` dev/ino with opened handle
+`fstat`, and `server/project-identity.ts` loses `O_NOFOLLOW` where the flag is
+undefined.
+
+Windows limits are fail-closed:
+
+- YAML must use LF; a Git for Windows CRLF checkout is refused. The repository
+  `.gitattributes` enforces LF for tracked YAML, and a config folder needs the
+  same.
+- The installer uses the desktop app at
+  `%LOCALAPPDATA%\Programs\Paseo\Paseo.exe` by default. When Paseo is
+  installed elsewhere, pass `--paseo-command <absolute path to Paseo.exe>`; a
+  `.cmd`/`.ps1` shim cannot be started, and never use `shell: true`.
+- Scoped-permission goals and pinned dispositions require POSIX uid and file
+  modes and fail closed (`invalid`, `registered: false`).
+- Owner-only mode bits do nothing on Windows; privacy comes from the profile
+  ACL.
+- A transient `EPERM`/`EBUSY` rename failure from antivirus or an indexer can
+  refuse a write without corruption; rerun the operation.
+
+Do not share one config folder or Paseo home between WSL2 and Windows. See the
+[Windows support decision](../../_docs/decisions/2026-12-22-17-08-decision-windows-support.md#DEC-01).
+
 ### Running without kontord
 
 The navigator does not need the observer MCP. Start the daemon with the
@@ -2844,8 +3296,8 @@ archive scope, session count and pages read).
    before the screen reports **Live** again.
 5. The notices at the top (source, navigation, settings and unconfirmed
    archives) form one tray with a **Hide notices** button. Hidden notices leave
-   one status button at the start of the toolbar row (in the count row before **Grouped /
-   Flat** on compact, and where the tray was on compact **Filters**) that names them and shows the tray again. Hiding runs nothing
+   one status button at the start of the toolbar row (in the count row before **Tree
+   view** on compact, and where the tray was on compact **Filters**) that names them and shows the tray again. Hiding runs nothing
    and resolves nothing; any new or changed notice opens the tray again, and so
    does a notice that returns after a completed read reported it gone, while one
    that stays present stays hidden. Hidden source, navigation and settings
@@ -2878,9 +3330,9 @@ All values are optional and read from the daemon environment:
 | --- | --- | --- |
 | `KONTOR_PLUGIN_STATE_ROOT` | `~/.local/state/kontor/asma` | State root argument passed to `kontor-mcp`. |
 | `KONTOR_PLUGIN_MCP_COMMAND` | `kontor-mcp` | Command used for the composed server. |
-| `KONTOR_PLUGIN_CLI_COMMAND` | `kontor` | Local fleet selection command for New chat fallback and native takeover (`fleet-policy-resolve`). |
-| `KONTOR_PLUGIN_ASMA_COMMAND` | none | Absolute installed `asma` executable for Jira and plan-export reads. When absent, the plugin resolves `~/.local/bin/asma`, the configured workspace's `.venv/bin/asma`, and standard absolute install locations; it never runs a shell or a caller-supplied command. |
-| `KONTOR_PLUGIN_PASEO_COMMAND` | `paseo` | Installed public Paseo CLI used only for the bounded exact-source stop and schedule-read adapter. |
+| `KONTOR_PLUGIN_CLI_COMMAND` | `kontor` | Local fleet selection command for New chat fallback and native takeover (`fleet-policy-resolve`); the Fleet page runs `kontor-fleet` beside it. |
+| `KONTOR_PLUGIN_ASMA_COMMAND` | none | Absolute installed `asma` executable for Jira and plan-export reads and the chat-key command. When absent, the plugin resolves `~/.local/bin/asma`, the configured workspace's `.venv/bin/asma`, and standard absolute install locations; it never runs a shell or a caller-supplied command. |
+| `KONTOR_PLUGIN_PASEO_COMMAND` | `paseo`; on Windows, the running desktop `Paseo.exe` | Installed public Paseo CLI used for naming a new chat, the archived-session title and the bounded exact-source stop. On Windows these need the Paseo desktop app, because a `.cmd`/`.ps1` shim cannot be started; set the absolute path to `Paseo.exe` when the daemon does not run from it. |
 | `KONTOR_PLUGIN_PASEO_HOME` | `PASEO_HOME`, else none | Optional `--home` passed to that public CLI, which takes one daemon selector, so the home wins over the host; never from a review or UI caller. |
 | `KONTOR_PLUGIN_PASEO_HOST` | `daemon.listen` from `<Paseo home>/config.json` when it is `host:port` (every all-zero IPv4/IPv6 wildcard spelling mapped to loopback), else none | Optional `--host` passed to that public CLI only when no Paseo home is configured (the CLI refuses `--home` with `--host`), and always the paired host connection for the complete schedule inventory; required for live wake proof when `schedules.forAgent` is absent. The variable always wins; the Paseo home is the configured one, else `~/.paseo`; a socket or unreadable listen leaves none. Never read from a review or UI caller. |
 | `KONTOR_PLUGIN_MCP` | on | `off` skips the MCP server; the hooks and guard stay active. |
@@ -3092,11 +3544,12 @@ placement.
 Sessions cancels pending native row measurements when its screen unmounts, so
 late geometry replies cannot compensate the departed list's scroll position.
 The scroll-anchor regression covers delayed capture and restate replies,
-repeated Flat unmounts and measurement reuse after cleanup. This lifecycle
+repeated plain list unmounts and measurement reuse after cleanup. This lifecycle
 coverage does not establish the cause or resolution of a native app exit;
 physical-device verification remains separate.
-On native devices, disabled and already-selected layout choices keep their
-radio labels and accessibility hints but suppress their tooltip measurement.
+On native devices, a disabled **Grouped view** toggle keeps its
+label and accessibility hint but suppresses its tooltip measurement. A tap shows
+the reason in the toggle's own note for 4 seconds, placed from the tap itself.
 This targeted mitigation does not establish a cause or cure for the iPhone exit.
 
 ```bash
@@ -3152,7 +3605,7 @@ settings. `test/sessions-screen-events.test.ts` exercises the actual
 SessionsScreen scroll/layout path for compact collapse and near-bottom reveal
 compensation (including the parent gap and post-reveal range), bottom
 bounce/return, top reveal and saved-settings preservation, and the compact
-count row (the Filters count, no summary row, Clear filters at 44 pt in the work
+count row (the Filters count, no summary row, Clear filters at 40 px in the work
 line). That is code/model
 evidence with analytical geometry, not a native no-jump claim.
 `test/toolbar-visibility.test.ts` covers the single compact scroll/collapse
@@ -3406,13 +3859,12 @@ The action outcome remains visible when its row disappears.
 The Current filter and the Recent default are part of the combined Sessions view.
 
 The **⋯** actions entry for the sessions shown, where Resume stood, shares a
-wrapping row with the mutually exclusive **Grouped** and
-**Flat** layout choices. On compact layouts **Search** comes first in that row,
+wrapping row with the **Grouped view**
+toggle. On compact layouts **Search** comes first in that row,
 so the quick filter row keeps its space for states; opened, the search field
 takes a line of its own with Clear or Close. The row uses icons with accessible names and
 long-press, hover and keyboard help;
-all three targets are at least 44 pt. The layout group uses a subtle fill and
-check mark, with no enclosing frame. **⋯ → Select sessions** enters bulk
+every button is 40 px high. **⋯ → Select sessions** enters bulk
 selection on desktop and mobile; a row long press
 also enters selection. Checkboxes draw a 22 px box inside a 44-point target:
 an outlined box when clear and a filled box with a check mark when selected,

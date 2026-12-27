@@ -10,9 +10,23 @@ const MAX_CHILDREN = 250;
 const MAX_VISITS = 4096;
 const problem = "Choose an existing, readable folder on this host. Use its full path or ~/.";
 
-/** This only enumerates names of direct child directories on an explicit folder request. No file contents. */
-export async function inspectFolder(hostId: string, requested: string, action: "browse" | "verify" | "discover",
-  library?: ProjectLibrary): Promise<FolderListing> {
+/**
+ * Accepted saved IDs for one folder binding, current form first: [host, canonical path, inode].
+ * The device number is omitted because macOS assigns a drive a new device number at a restart.
+ * The second ID is the old form [host, canonical path, device, inode] and matches only while its
+ * device number still does; old device numbers are never guessed.
+ * Known limit: another drive mounted at the same path with the same inode is not noticed.
+ */
+export function folderIdForms(hostId: string, path: string, dev: string, ino: string, requested?: string) {
+  const digest = (parts: string[]) => "folder:" + createHash("sha256").update(JSON.stringify(parts)).digest("hex");
+  const tail = requested === undefined ? [] : [requested];
+  return [digest([hostId, path, ino, ...tail]), digest([hostId, path, dev, ino, ...tail])];
+}
+
+type InspectedFolder = { listing: FolderListing; canonicalIds: string[]; aliasIds?: string[] };
+
+async function inspect(hostId: string, requested: string, action: "browse" | "verify" | "discover",
+  library?: ProjectLibrary): Promise<InspectedFolder> {
   const absolute = requested === "~" ? homedir() : requested.startsWith("~/") ? join(homedir(), requested.slice(2)) : requested;
   if (!isAbsolute(absolute)) throw new Error(problem);
   try {
@@ -20,16 +34,18 @@ export async function inspectFolder(hostId: string, requested: string, action: "
     if (dirname(path) === path && action !== "browse") throw new Error(problem);
     const info = await stat(path, { bigint: true });
     if (!info.isDirectory() || (action === "discover" && requested !== path)) throw new Error(problem);
-    const identity = [hostId, path, String(info.dev), String(info.ino)];
-    const digest = (parts: string[]) => "folder:" + createHash("sha256").update(JSON.stringify(parts)).digest("hex");
-    const id = digest(identity);
+    const dev = String(info.dev), ino = String(info.ino);
+    const canonicalIds = folderIdForms(hostId, path, dev, ino);
+    const id = canonicalIds[0]!;
     // A native workspace may retain a logical path after a move. Pin both ends explicitly.
     // A canonical ID alone must never authorize an alias, even to the same directory.
-    const aliasId = action === "verify" && requested !== path && resolve(absolute) === requested
-      ? digest([...identity, requested]) : undefined;
+    const aliasIds = action === "verify" && requested !== path && resolve(absolute) === requested
+      ? folderIdForms(hostId, path, dev, ino, requested) : undefined;
+    const aliasId = aliasIds?.[0];
     // Compare saved bindings with this exact target without reading other projects' directories.
     const matchingIds = action === "verify" && library?.hostId === hostId
-      ? library.projects.filter(p => p.id === id || p.id === digest([...identity, p.workspacePath ?? p.path])).map(p => p.id)
+      ? library.projects.filter(p => canonicalIds.includes(p.id) ||
+          folderIdForms(hostId, path, dev, ino, p.workspacePath ?? p.path).includes(p.id)).map(p => p.id)
       : undefined;
     const children: string[] = [];
     let truncated = false, visits = 0;
@@ -41,16 +57,23 @@ export async function inspectFolder(hostId: string, requested: string, action: "
       if (children.length >= MAX_CHILDREN) { truncated = true; break; }
       children.push(join(path, entry.name));
     }
-    return { id, ...(aliasId ? { aliasId } : {}), ...(matchingIds ? { matchingIds } : {}),
-      path, parent: dirname(path) === path ? null : dirname(path), children: children.sort(), truncated };
+    return { listing: { id, ...(aliasId ? { aliasId } : {}), ...(matchingIds ? { matchingIds } : {}),
+      path, parent: dirname(path) === path ? null : dirname(path), children: children.sort(), truncated },
+      canonicalIds, ...(aliasIds ? { aliasIds } : {}) };
   } catch { throw new Error(problem); }
+}
+
+/** This only enumerates names of direct child directories on an explicit folder request. No file contents. */
+export async function inspectFolder(hostId: string, requested: string, action: "browse" | "verify" | "discover",
+  library?: ProjectLibrary): Promise<FolderListing> {
+  return (await inspect(hostId, requested, action, library)).listing;
 }
 
 export type LibraryReader = () => Promise<ProjectLibrary | undefined>;
 
 export async function folderIdentity(hostId: string, path: string) {
-  const verified = await inspectFolder(hostId, path, "verify");
-  return verified.path === path ? verified.id : verified.aliasId;
+  const { listing, canonicalIds, aliasIds } = await inspect(hostId, path, "verify");
+  return listing.path === path ? canonicalIds : aliasIds;
 }
 
 export async function verifySelection(read: LibraryReader | undefined, id: string) {
@@ -59,11 +82,12 @@ export async function verifySelection(read: LibraryReader | undefined, id: strin
   const changed = "The project selection or folder changed. Open project details and verify the root folder.";
   if (!library || !project || project.id !== id) throw new Error(changed);
   const path = project.workspacePath ?? project.path;
-  const verified = await inspectFolder(library.hostId, path, "verify");
-  // An alias ID pins the host, resolved root, device, inode and exact workspace path together.
-  if (project.workspacePath
-    ? verified.path !== project.path || verified.aliasId !== id
-    : (verified.path === path ? verified.id : verified.aliasId) !== id) throw new Error(changed);
+  const { listing: verified, canonicalIds, aliasIds } = await inspect(library.hostId, path, "verify");
+  // An alias ID pins the host, resolved root, inode and exact workspace path together.
+  const accepted = project.workspacePath
+    ? (verified.path === project.path ? aliasIds : undefined)
+    : (verified.path === path ? canonicalIds : aliasIds);
+  if (!accepted?.includes(id)) throw new Error(changed);
   return project;
 }
 

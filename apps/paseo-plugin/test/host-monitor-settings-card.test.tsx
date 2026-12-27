@@ -29,6 +29,7 @@ vi.mock("@getpaseo/plugin/client", () => ({
 }));
 vi.mock("../client/page-controls", () => ({
   Action: "Action",
+  CONTROL_HEIGHT: 40,
   Card: "Card",
   Copy: "Copy",
 }));

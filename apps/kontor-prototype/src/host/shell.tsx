@@ -1,19 +1,22 @@
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { PaseoApiProvider, PluginRpcProvider } from "paseo-sdk/host";
 import type { PluginPaseoApi } from "paseo-sdk/client";
 import type { PluginSubscribe } from "paseo-sdk/host";
 import { Pressable, ScrollView, Text, View, useWindowDimensions } from "react-native-web";
-import { hostNavigation, navigate, sessionScopeKey } from "../../../paseo-plugin/client/navigation-state";
+import { hostNavigation, navigate, sessionScopeKey, writePageView } from "../../../paseo-plugin/client/navigation-state";
 import { patchSessionView } from "../../../paseo-plugin/client/session-view-store";
+import { tokenomicsQuerySchema } from "../../../paseo-plugin/shared/tokenomics";
 import { simulatedTextScale } from "./react-native";
 import { hostEvents, subscribeHostEvents, logHostEvent } from "./event-log";
 import type { PluginButtonContentProps, PluginButtonIconProps } from "paseo-sdk/client";
 import { contributedScreen, contributedSidebar, contributedSidebarView, pillsFor, registryVersion, setOpenScreenHandler, subscribeRegistry, type HostRoute, type Pill } from "./plugin-host";
 import { PASEO_HEADER_ROWS_HELP, PASEO_HEADER_ROWS_LABEL, PASEO_HEADER_ROWS_START_OPEN } from "./sidebar-chrome";
-import { fakePaseo, fixtureSessions, HOST_ID, HOST_LABEL, invokeRpc, scenario, setHostStatus, simulateUpdate } from "./runtime";
+import { fakePaseo, fixtureSessions, otherServer, remotePaseo, remoteSessions, HOST_ID, HOST_LABEL, invokeOtherRpc, invokeRpc, scenario, setHostStatus, simulateUpdate } from "./runtime";
+import { InstallationServer, useHosts } from "./sdk-client";
 import { Icon, ToastLayer } from "./sdk-react-native";
 import { PluginPopover, SHEET_BELOW_WIDTH } from "./plugin-popover";
+import { SeparateWorkDemo } from "./separate-work-demo";
 import { shellColors, themeName } from "./theme";
 import { WORKSPACES } from "../fixtures/sessions";
 import { PLAN_99101, PLAN_99102 } from "../fixtures/sources";
@@ -28,6 +31,13 @@ const subscribeRpc: PluginSubscribe = (method) => {
   logHostEvent("paseo.unsupported", `subscribe ${method}`);
   throw new Error(`${method} subscriptions are not simulated in the review prototype.`);
 };
+/** Paseo binds every surface to the server whose installation contributed it: its API, plugin calls and settings. */
+function Installation({ serverId, children }: { serverId: string; children: ReactNode }) {
+  const main = serverId === HOST_ID;
+  return <InstallationServer.Provider value={serverId}><PaseoApiProvider paseo={(main ? fakePaseo : remotePaseo) as unknown as PluginPaseoApi}>
+    <PluginRpcProvider invoke={main ? invokeRpc : invokeOtherRpc} subscribe={subscribeRpc}>{children}</PluginRpcProvider>
+  </PaseoApiProvider></InstallationServer.Provider>;
+}
 /** Paseo 0.16: the user picks a plugin's sidebar view under Settings > Sidebar > Sidebar view; `?sidebar=kontor` stands for that choice. */
 const KONTOR_SIDEBAR = new URLSearchParams(window.location.search).get("sidebar") === "kontor";
 /** Paseo's own sidebar width and header rows, as measured on 0.16.1; each row has an on/off switch under Settings > Sidebar > Header. */
@@ -38,8 +48,9 @@ const PASEO_HEADER_ROWS = [{ icon: "Plus", label: "New workspace", keys: "⌘N" 
 const start = scenario.start;
 if (start?.tab && start.tab !== "Sessions") {
   const read = [PLAN_99101, PLAN_99102].find((value) => value.source.id === start.sourceId);
-  navigate(HOST_ID, { tab: start.tab, sourceId: read?.source.id ?? null, sourceRevision: read?.revision ?? null, epicKey: read?.graph?.epic.jira ?? null, projectId: read?.source.projectId ?? null });
+  const route = navigate(HOST_ID, { tab: start.tab, sourceId: read?.source.id ?? null, sourceRevision: read?.revision ?? null, epicKey: read?.graph?.epic.jira ?? null, projectId: read?.source.projectId ?? null });
   hostNavigation(HOST_ID).back = [];
+  if (start.tokenomicsUsage) writePageView(HOST_ID, route, tokenomicsQuerySchema.parse({ page: "ledger", usage: start.tokenomicsUsage }));
 }
 if (start?.query || start?.status || start?.grouping) {
   patchSessionView(sessionScopeKey(HOST_ID, hostNavigation(HOST_ID).route), { query: start.query ?? "", status: start.status ?? "all", ...(start.grouping ? { grouping: start.grouping } : {}) });
@@ -55,7 +66,8 @@ export function HostShell() {
     // With the Kontor sidebar chosen the host opens on a conversation, as Paseo does; the full screen stays one press away on the header item.
     const sessions = KONTOR_SIDEBAR ? fixtureSessions().filter((value) => !value.agent.archivedAt) : [];
     const first = sessions.find((value) => value.agent.status === "running") ?? sessions[0];
-    const start: HostRoute = first ? { kind: "agent", agentId: first.agent.id } : { kind: "screen", screenId: "sessions", params: scenario.start?.sheet ? { sheet: scenario.start.sheet } : scenario.start?.tab === "Settings" ? { tab: "Settings" } : {} };
+    const start: HostRoute = scenario.start?.agentId ? { kind: "agent", agentId: scenario.start.agentId }
+      : first ? { kind: "agent", agentId: first.agent.id } : { kind: "screen", screenId: "sessions", params: scenario.start?.sheet ? { sheet: scenario.start.sheet } : scenario.start?.tab && scenario.start.tab !== "Sessions" ? { tab: scenario.start.tab } : {} };
     return [start];
   });
   const [logOpen, setLogOpen] = useState(false);
@@ -63,30 +75,43 @@ export function HostShell() {
   const [headerRows, setHeaderRows] = useState(PASEO_HEADER_ROWS_START_OPEN);
   useSyncExternalStore(subscribeRegistry, registryVersion);
   const events = useSyncExternalStore(subscribeHostEvents, () => hostEvents().length);
-  useEffect(() => setOpenScreenHandler((route) => setStack((current) => [...current, route])), []);
+  // Paseo closes the phone sidebar before it opens a plugin screen (`showMobileAgent`).
+  useEffect(() => setOpenScreenHandler((route) => { setDrawer(false); setStack((current) => [...current, route]); }), []);
   const push = (route: HostRoute) => setStack((current) => [...current, route]);
   const back = () => setStack((current) => current.length > 1 ? current.slice(0, -1) : current);
   const navigation = useMemo(() => ({
-    openAgent: ({ agentId }: { agentId: string }) => { logHostEvent("navigation.openAgent", agentId); push({ kind: "agent", agentId }); },
+    openAgent: ({ agentId, serverId }: { agentId: string; serverId?: string }) => {
+      logHostEvent("navigation.openAgent", agentId);
+      push({ kind: "agent", agentId, hostId: serverId });
+    },
     openWorkspace: ({ workspaceId }: { workspaceId: string }) => { logHostEvent("navigation.openWorkspace", workspaceId); push({ kind: "workspace", workspaceId }); },
   }), []);
   const route = stack[stack.length - 1]!;
   const theme = { colors };
   const hostProps = { theme, host: { id: HOST_ID, label: HOST_LABEL }, layout: { compact, platform: "web" as const }, navigation };
   // Paseo 0.16 hands a sidebar view refs, not ids, and dismisses the compact sidebar after it navigates.
-  const ref = <Kind extends string>(kind: Kind, id: string) => ({ kind, key: JSON.stringify([HOST_ID, id]), hostId: HOST_ID, id });
-  const activeWorkspaceId = route.kind === "workspace" ? route.workspaceId : route.kind === "agent" ? fixtureSessions().find((value) => value.agent.id === route.agentId)?.agent.workspaceId ?? null : null;
-  const SidebarView = KONTOR_SIDEBAR ? contributedSidebarView()?.Component : undefined;
-  const sidebarView = SidebarView ? <SidebarView theme={theme} layout={hostProps.layout} dismiss={() => setDrawer(false)}
+  const activeHost = route.kind === "agent" ? route.hostId ?? HOST_ID : HOST_ID;
+  const ref = <Kind extends string>(kind: Kind, id: string) => ({ kind, key: JSON.stringify([activeHost, id]), hostId: activeHost, id });
+  const activeWorkspaceId = route.kind === "workspace" ? route.workspaceId : route.kind === "agent" && activeHost === HOST_ID ? fixtureSessions().find((value) => value.agent.id === route.agentId)?.agent.workspaceId ?? null : null;
+  const hosts = useHosts();
+  const chosenView = KONTOR_SIDEBAR ? contributedSidebarView() : null, SidebarView = chosenView?.Component;
+  const sidebarView = SidebarView ? <Installation key={chosenView!.serverId} serverId={chosenView!.serverId}><SidebarView theme={theme} layout={hostProps.layout} dismiss={() => setDrawer(false)}
     active={{ agent: route.kind === "agent" ? ref("agent", route.agentId) : null, workspace: activeWorkspaceId ? ref("workspace", activeWorkspaceId) : null }}
-    navigation={{ openAgent: (agent: { id: string }) => { navigation.openAgent({ agentId: agent.id }); setDrawer(false); }, openWorkspace: (workspace: { id: string }) => { navigation.openWorkspace({ workspaceId: workspace.id }); setDrawer(false); } }} /> : null;
+    navigation={{ openAgent: (agent: { hostId: string; id: string }) => {
+      navigation.openAgent({ agentId: agent.id, serverId: agent.hostId });
+      setDrawer(false);
+    }, openWorkspace: (workspace: { id: string }) => { navigation.openWorkspace({ workspaceId: workspace.id }); setDrawer(false); } }} /></Installation> : null;
 
   let body;
   let title = "Kontor";
   if (route.kind === "screen") {
-    const screen = contributedScreen(route.screenId);
+    const serverId = route.hostId ?? HOST_ID, screen = contributedScreen(route.screenId, serverId);
     const Component = screen?.Component;
-    body = Component ? <Component key={`${stack.length}:${JSON.stringify(route.params)}`} {...hostProps} params={route.params} /> : <Text style={{ color: colors.foreground, padding: 20 }}>Screen {route.screenId} is not contributed.</Text>;
+    body = Component ? <Installation serverId={serverId}><Component key={`${stack.length}:${JSON.stringify(route.params)}`} {...hostProps}
+      host={{ id: serverId, label: hosts.find((host) => host.serverId === serverId)?.label ?? serverId }} params={route.params} /></Installation> : <Text style={{ color: colors.foreground, padding: 20 }}>Screen {route.screenId} is not contributed.</Text>;
+  } else if (route.kind === "agent" && route.hostId === otherServer) {
+    title = remoteSessions.find(row => row.agent.id === route.agentId)?.agent.title ?? "Missing remote session";
+    body = <Text testID="remote-session-title" style={{ color: colors.foreground }}>{title}</Text>;
   } else if (route.kind === "agent") {
     const found = fixtureSessions().find((value) => value.agent.id === route.agentId);
     title = found?.agent.title ?? "Session";
@@ -106,7 +131,7 @@ export function HostShell() {
       <Text style={{ color: colors.foreground, fontSize: 11, textDecorationLine: "underline" }}>Host log ({events})</Text>
     </Pressable>
   </View>;
-  // Simulate the native screen contribution picker, never a second plugin-owned host dropdown.
+  // A second connected server does not necessarily contribute the Kontor screen.
   const hostHeader = <View testID="host-header" style={{ flexDirection: "row", alignItems: "center", gap: 6, minHeight: 44, paddingHorizontal: 6, borderBottomWidth: 1, borderColor: colors.border, backgroundColor: colors.surface0 }}>
     {compact ? <Pressable testID="host-menu" accessibilityRole="button" accessibilityLabel="Open sidebar (host)" accessibilityState={{ expanded: drawer }} onPress={() => setDrawer(true)} style={{ minWidth: 44, minHeight: 44, alignItems: "center", justifyContent: "center" }}>
       <Icon name="Menu" size={18} color={colors.foreground} />
@@ -115,7 +140,7 @@ export function HostShell() {
       <Icon name="ArrowLeft" size={18} color={colors.foreground} />
     </Pressable> : null}
     <Text numberOfLines={1} style={{ flex: 1, color: colors.foreground, fontSize: 14, fontWeight: "600" }}>{title}</Text>
-    {route.kind === "screen" && new URLSearchParams(window.location.search).get("hosts") === "2" ?
+    {route.kind === "screen" && new URLSearchParams(window.location.search).get("hosts") === "2" && new URLSearchParams(window.location.search).get("nativePicker") !== "0" ?
       <Pressable accessibilityRole="button" accessibilityLabel="Switch Paseo host" testID="fixture-host-switch" onPress={() => {
         const next = new URL(window.location.href);
         next.searchParams.set("host", HOST_ID === "srv_personal" ? "work" : "personal");
@@ -215,7 +240,8 @@ function AgentShim({ agentId, hostProps, onOpenWorkspace }: { agentId: string; h
     <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>Labels {Object.entries(agent.labels).map(([key, value]) => `${key}=${value}`).join(", ") || "none"}</Text>
     {agent.workspaceId ? <Pressable accessibilityRole="button" onPress={() => onOpenWorkspace(agent.workspaceId!)} style={{ alignSelf: "flex-start", minHeight: 44, justifyContent: "center" }}><Text style={{ color: colors.foreground, textDecorationLine: "underline" }}>Open workspace</Text></Pressable> : null}
     <View testID="host-chat" style={{ marginTop: 12, padding: 12, borderRadius: 8, borderWidth: 1, borderStyle: "dashed", borderColor: colors.border }}>
-      <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>Fixture chat: in Paseo the conversation shows here. Nothing is loaded or sent in the prototype.</Text>
+      {scenario.id === "separate-work" ? <SeparateWorkDemo agentId={agentId} hostProps={hostProps} />
+        : <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>Fixture chat: in Paseo the conversation shows here. Nothing is loaded or sent in the prototype.</Text>}
     </View>
   </ScrollView>
     <View testID="host-composer" style={{ gap: 6, padding: 8, borderTopWidth: 1, borderColor: colors.border, backgroundColor: colors.surface1 }}>

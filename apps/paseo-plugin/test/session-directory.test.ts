@@ -385,7 +385,7 @@ describe("SessionDirectory", () => {
     vi.useRealTimers();
   });
 
-  it("applies the bootstrap page provisionally and keeps the inventory count unknown until the walk completes", async () => {
+  it("shows the walk's first page provisionally and keeps the inventory count unknown until the walk completes", async () => {
     const rows = Array.from({ length: 60 }, (_, index) => entry(`bootstrap-${index}`));
     const fake = fakeDirectory([rows.slice(0, 40), rows.slice(40)]);
     const held = fake.holdNextPage();
@@ -395,7 +395,6 @@ describe("SessionDirectory", () => {
     const directory = new SessionDirectory({
       client: () => fake.client,
       includeArchived: false,
-      bootstrapLimit: 25,
       onChange: (state) => {
         latest = state;
         states.push(state);
@@ -413,7 +412,7 @@ describe("SessionDirectory", () => {
     await starting;
 
     const provisional = states.find(
-      (state) => state.entries.length === 25 && state.lastUpdatedAt === null,
+      (state) => state.entries.length === 40 && state.lastUpdatedAt === null,
     );
     expect(provisional).toMatchObject({
       status: "loading",
@@ -423,7 +422,7 @@ describe("SessionDirectory", () => {
       inventoryComplete: false,
     });
     expect(new Set(provisional!.entries.map((item) => item.id))).toEqual(
-      new Set(rows.slice(0, 25).map((item) => item.agent.id)),
+      new Set(rows.slice(0, 40).map((item) => item.agent.id)),
     );
 
     held.release();
@@ -491,6 +490,25 @@ describe("SessionDirectory", () => {
     await directory.dispose();
   });
 
+  it("shows a retry's first page as loading, without the failure of the attempt before it", async () => {
+    vi.useFakeTimers();
+    const fake = fakeDirectory([[entry("agent-a")], [entry("agent-b")]]);
+    fake.failAlways();
+    const states: DirectoryState[] = [];
+    const directory = new SessionDirectory({ client: () => fake.client, includeArchived: false, retryDelayMs: 100, onChange: (state) => { states.push(state); } });
+    await directory.start();
+    expect(states.at(-1)).toMatchObject({ status: "error", error: "daemon unavailable", entries: [] });
+
+    fake.recover();
+    await vi.advanceTimersByTimeAsync(150);
+    const firstPage = states.filter((state) => state.entries.length === 1);
+    expect(firstPage.length).toBeGreaterThan(0);
+    for (const state of firstPage) expect(state).toMatchObject({ status: "loading", error: null, live: false, inventoryComplete: false, lastUpdatedAt: null });
+    expect(states.at(-1)).toMatchObject({ status: "ready", inventoryComplete: true });
+    expect(states.at(-1)!.entries).toHaveLength(2);
+    await directory.dispose();
+  });
+
   it("clears a pending retry on dispose and does not read again", async () => {
     vi.useFakeTimers();
     const fake = fakeDirectory([[entry("agent-a")]]);
@@ -511,25 +529,123 @@ describe("SessionDirectory", () => {
     expect(fake.listCalls).toHaveLength(calls);
   });
 
-  it("drops archived rows immediately when leaving history even while the replacement read waits or fails", async () => {
-    const fake = fakeDirectory([[entry("live"), entry("archived", { archivedAt: "2026-10-18T11:00:00Z" })]]);
-    const directory = new SessionDirectory({ client: () => fake.client, includeArchived: true, onChange: () => {} });
+  it("narrows to the ordinary scope locally without reconnecting a live directory", async () => {
+    const archivedAt = "2026-10-18T11:00:00Z";
+    const fake = fakeDirectory([[entry("live"), entry("archived", { archivedAt })]]);
+    let latest = emptyDirectoryState();
+    const directory = new SessionDirectory({ client: () => fake.client, includeArchived: true, onChange: (state) => { latest = state; } });
     await directory.start();
-    expect(directory.getState().entries.map((row) => row.id).sort()).toEqual(["archived", "live"]);
-    const held = fake.holdNextSubscribe();
-    const heldPage = fake.holdNextPage();
-    const changing = directory.setIncludeArchived(false);
+    expect(latest).toMatchObject({ status: "ready", live: true, inventoryComplete: true });
+    expect(latest.entries.map((row) => row.id).sort()).toEqual(["archived", "live"]);
+    const subscribes = fake.listCalls.filter((call) => call.subscribe !== undefined).length;
+    const walks = fake.listCalls.filter((call) => call.subscribe === undefined).length;
+
+    await directory.setIncludeArchived(false);
+    expect(latest.includeArchived).toBe(false);
+    expect(latest.entries.map((row) => row.id)).toEqual(["live"]);
+    expect(latest).toMatchObject({ status: "ready", live: true, inventoryComplete: true, staleReason: null });
+    expect(fake.listCalls.filter((call) => call.subscribe !== undefined)).toHaveLength(subscribes);
+    expect(fake.listCalls.filter((call) => call.subscribe === undefined)).toHaveLength(walks);
+
+    // The one live subscription still filters the narrower scope.
+    fake.emitUpdate({ kind: "upsert", agent: { ...entry("another-archived").agent, archivedAt } } as PaseoAgentUpdate);
+    expect(latest.entries.map((row) => row.id)).toEqual(["live"]);
+    fake.emitUpdate({ kind: "upsert", agent: { ...entry("archived").agent, archivedAt: null } } as PaseoAgentUpdate);
+    expect(latest.entries.map((row) => row.id).sort()).toEqual(["archived", "live"]);
+    await directory.dispose();
+  });
+
+  it("narrows offline from the last-known archive-inclusive rows without discarding them", async () => {
+    const fake = fakeDirectory([[entry("live"), entry("archived", { archivedAt: "2026-10-18T11:00:00Z" })]]);
+    let latest = emptyDirectoryState();
+    const directory = new SessionDirectory({ client: () => fake.client, includeArchived: true, onChange: (state) => { latest = state; } });
+    await directory.start();
+    directory.markHostOffline();
+    await directory.setIncludeArchived(false);
+    expect(latest).toMatchObject({ includeArchived: false, status: "stale", error: null });
+    expect(latest.entries.map((row) => row.id)).toEqual(["live"]);
+    await directory.dispose();
+  });
+
+  it("reads a wider archive scope calmly from a live directory and keeps its rows", async () => {
+    const archivedAt = "2026-10-18T11:00:00.000Z";
+    const fake = fakeDirectory([[entry("live"), entry("archived", { archivedAt })]]);
+    const states: DirectoryState[] = [];
+    let latest = emptyDirectoryState();
+    const directory = new SessionDirectory({ client: () => fake.client, includeArchived: false, onChange: (state) => { latest = state; states.push(state); } });
+    await directory.start();
+    const from = states.length;
+    const held = fake.holdNextPage();
+    const widening = directory.setIncludeArchived(true);
     await held.started;
-    try {
-      expect(directory.getState().entries.map((row) => row.id)).toEqual(["live"]);
-    } finally {
-      fake.failAlways();
-      held.release();
-      heldPage.release();
-      await changing;
-    }
-    expect(directory.getState().status).toBe("stale");
-    expect(directory.getState().entries.map((row) => row.id)).toEqual(["live"]);
+    expect(states.slice(from).some((state) => state.status === "stale")).toBe(false);
+    expect(states.slice(from).some((state) => state.includeArchived && state.status === "loading" && state.entries.length === 1)).toBe(true);
+    held.release();
+    await widening;
+    expect(latest).toMatchObject({ includeArchived: true, status: "ready", live: true, inventoryComplete: true, staleReason: null });
+    expect(latest.entries.map((row) => row.id).sort()).toEqual(["archived", "live"]);
+    await directory.dispose();
+  });
+
+  it("restores a complete archived cache without walking again after narrowing", async () => {
+    const archivedAt = "2026-10-18T11:00:00.000Z";
+    const fake = fakeDirectory([[entry("live"), entry("archived", { archivedAt }), entry("removed-archived", { archivedAt })]]);
+    let latest = emptyDirectoryState();
+    const directory = new SessionDirectory({ client: () => fake.client, includeArchived: true, onChange: (state) => { latest = state; } });
+    await directory.start();
+    expect(latest.entries.map((row) => row.id).sort()).toEqual(["archived", "live", "removed-archived"]);
+    const calls = fake.listCalls.length;
+
+    await directory.setIncludeArchived(false);
+    expect(latest).toMatchObject({ includeArchived: false, status: "ready", live: true, inventoryComplete: true, staleReason: null });
+    expect(latest.entries.map((row) => row.id)).toEqual(["live"]);
+    expect(fake.listCalls).toHaveLength(calls);
+
+    // Live updates keep the hidden archive rows current without re-walking or leaking them into the ordinary scope.
+    fake.emitUpdate({ kind: "upsert", agent: { ...entry("archived", { title: "Renamed archive", archivedAt }).agent } });
+    fake.emitUpdate({ kind: "upsert", agent: { ...entry("late-archived", { archivedAt }).agent } });
+    fake.emitUpdate({ kind: "remove", agentId: "removed-archived" });
+    expect(latest.entries.map((row) => row.id)).toEqual(["live"]);
+    expect(fake.listCalls).toHaveLength(calls);
+
+    await directory.setIncludeArchived(true);
+    expect(latest).toMatchObject({ includeArchived: true, status: "ready", live: true, inventoryComplete: true, staleReason: null });
+    expect(latest.entries.map((row) => row.id).sort()).toEqual(["archived", "late-archived", "live"]);
+    expect(latest.entries.find((row) => row.id === "archived")?.title).toBe("Renamed archive");
+    expect(fake.listCalls).toHaveLength(calls);
+    await directory.dispose();
+  });
+
+  it("widens calmly while a first walk is still loading instead of reporting stale", async () => {
+    const archivedAt = "2026-10-18T11:00:00.000Z";
+    const fake = fakeDirectory([[entry("first")], [entry("archived", { archivedAt })]]);
+    const originalList = fake.client.agents.list as (options?: PaseoAgentListOptions) => Promise<PaseoAgentListResult>;
+    let walkPages = 0;
+    let markSecondStarted!: () => void;
+    const secondStarted = new Promise<void>((resolve) => { markSecondStarted = resolve; });
+    let releaseSecond!: () => void;
+    const secondGate = new Promise<void>((resolve) => { releaseSecond = resolve; });
+    fake.client.agents.list = (async (options: PaseoAgentListOptions = {}) => {
+      if (!options.subscribe && ++walkPages === 3) {
+        markSecondStarted();
+        await secondGate;
+      }
+      return originalList(options);
+    }) as typeof fake.client.agents.list;
+    const states: DirectoryState[] = [];
+    let latest = emptyDirectoryState();
+    const directory = new SessionDirectory({ client: () => fake.client, includeArchived: false, onChange: (state) => { latest = state; states.push(state); } });
+    const starting = directory.start();
+    await secondStarted;
+    expect(latest).toMatchObject({ status: "loading", entries: [{ id: "first" }] });
+    const from = states.length;
+    const widening = directory.setIncludeArchived(true);
+    expect(states.slice(from).some((state) => state.status === "stale")).toBe(false);
+    expect(states.slice(from).some((state) => state.status === "loading" && state.staleReason === null)).toBe(true);
+    releaseSecond();
+    await Promise.all([starting, widening]);
+    expect(latest).toMatchObject({ includeArchived: true, status: "ready", live: true, inventoryComplete: true, staleReason: null });
+    expect(latest.entries.map((row) => row.id).sort()).toEqual(["archived", "first"]);
     await directory.dispose();
   });
   it("keeps prompt and current-turn times separate from metadata updates, and keeps a turn without a start time", () => {

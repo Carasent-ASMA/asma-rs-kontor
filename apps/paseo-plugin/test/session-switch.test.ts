@@ -36,7 +36,7 @@ function fixture({ provider = "codex", model = "gpt-old" as string | null, host 
   }));
   const handle = vi.fn();
   const load = loader ?? (async () => ({ createHostClient }));
-  const stop = contributeSessionSwitch({ handle } as unknown as PluginServerContext, { paseoHost: host }, load);
+  const { stop } = contributeSessionSwitch({ handle } as unknown as PluginServerContext, { paseoHost: host }, load);
   type Handler = (input: unknown, ctx: { paseo: unknown }) => Promise<{ state: string; message: string; provider: string | null; model: string | null }>;
   const handler = handle.mock.calls.find(([rpc]) => (rpc as { name: string }).name === switchProvider.name)![1] as Handler;
   let releaseRefresh: () => void = () => {};

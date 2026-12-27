@@ -3,6 +3,7 @@ import { View } from "react-native";
 import { getPaseoClient } from "@getpaseo/plugin/client";
 import { Action, type Colors } from "./page-controls";
 import { SearchPicker } from "./search-picker";
+import { sessionPageClient } from "./session-pages";
 import { isSourceId, readSource, readSourceCatalog, sourceRows, sourceState, type SourceChoice, type SourceRead, type SourceSession } from "./source-picker";
 
 type Catalog = { hostId: string; entries: SourceSession[]; error: string | null; busy: boolean };
@@ -20,7 +21,7 @@ export function SourceSessionPicker({ hostId, colors, selected, onSelect, onBack
   useEffect(() => {
     const controller = new AbortController();
     setCatalog({ hostId, entries: [], error: null, busy: true });
-    Promise.resolve().then(() => readSourceCatalog(getPaseoClient(hostId), controller.signal)).then(
+    Promise.resolve().then(() => readSourceCatalog(sessionPageClient(hostId, getPaseoClient(hostId)), controller.signal)).then(
       (entries) => { if (!controller.signal.aborted) setCatalog({ hostId, entries, error: null, busy: false }); },
       (error: unknown) => { if (!controller.signal.aborted) setCatalog({ hostId, entries: [], error: `Sessions could not be read: ${error instanceof Error ? error.message : String(error)}`, busy: false }); });
     return () => controller.abort();

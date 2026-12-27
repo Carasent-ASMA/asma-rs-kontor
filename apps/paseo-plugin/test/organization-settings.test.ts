@@ -30,10 +30,10 @@ describe("organization settings contract", () => {
   });
 
   it.each([
-    ["hierarchy", "grouped", "hierarchy"],
-    ["role", "grouped", "role"],
+    ["hierarchy", "flat", "hierarchy"],
+    ["role", "flat", "role"],
     ["flat", "flat", "hierarchy"],
-  ] as const)("resolves legacy %s without adding a persisted layout", (grouping, layout, remembered) => {
+  ] as const)("shows a plain list for %s until a layout is saved, without adding one", (grouping, layout, remembered) => {
     const parsed = organizationSettingsSchema.parse({ grouping });
     expect(parsed).not.toHaveProperty("layout");
     expect(organizationPresentation(parsed)).toEqual({ layout, grouping: remembered });

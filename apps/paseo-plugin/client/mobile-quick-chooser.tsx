@@ -1,5 +1,5 @@
 import type { SessionStateCount } from "./session-state-counts";
-import { sessionStatusInk } from "./session-status-ink";
+import { nativeFocus, outlineFrame, primaryInk, sessionStatusInk } from "./session-status-ink";
 import { useRef, type RefObject } from "react";
 import { Pressable, Text, View } from "react-native";
 import { Icon, ScrollView } from "@getpaseo/plugin/client/react-native";
@@ -33,17 +33,16 @@ export function MobileQuickChooser({ root, rootSize, anchor, colors, status, cou
         accessibilityLabel={`${quickFilterLabel(choice)}, ${counts[choice].label}. ${QUICK_FILTER_MEANINGS[choice]}`}
         accessibilityState={{ selected: choice === status }} aria-pressed={choice === status}
         onPress={() => { onStatus(choice); close(); }}
-        style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => ({ minHeight: 48, flexDirection: "row", alignItems: "center", gap: 10, padding: 8, borderRadius: 7,
-          borderWidth: 1, borderColor: choice === status || focused ? colors.accent : colors.border, backgroundColor: choice === status || pressed ? colors.surface2 : colors.surface1 })}>
-        {choice === "running" ? <ComposerPulse colors={colors} size={20} name="Play" /> : <Icon name={QUICK_FILTER_ICONS[choice]} size={20} color={sessionStatusInk(choice, colors)} />}
+        style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => ({ minHeight: 48, flexDirection: "row", alignItems: "center", gap: 10, borderRadius: 7,
+          ...outlineFrame(colors, choice === status || nativeFocus(focused), 8, 8), backgroundColor: choice === status || pressed ? colors.surface2 : colors.surface1 })}>
+        {choice === "running" && choice !== status ? <ComposerPulse colors={colors} size={20} name="Play" /> : <Icon name={QUICK_FILTER_ICONS[choice]} size={20} color={choice === status ? primaryInk(colors) : sessionStatusInk(choice, colors)} />}
         <View style={{ flex: 1, minWidth: 0 }}>
-          <Text style={{ color: colors.foreground, fontSize: 14, fontWeight: "600" }}>{quickFilterLabel(choice)} · {counts[choice].text}{choice === status ? " · Selected" : ""}</Text>
-          <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>{counts[choice].label}. {QUICK_FILTER_MEANINGS[choice]}</Text>
+          <Text style={{ color: choice === status ? primaryInk(colors) : colors.foreground, fontSize: 14, fontWeight: "600" }}>{quickFilterLabel(choice)} · {counts[choice].text}{choice === status ? " · Selected" : ""}</Text>
+          <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{counts[choice].label}. {QUICK_FILTER_MEANINGS[choice]}</Text>
         </View>
-        {choice === status ? <Icon name="Check" size={16} color={colors.foreground} /> : null}
       </Pressable>)}
       <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}><Icon name="Info" size={16} color={colors.foregroundMuted} />
-        <Text style={{ flex: 1, color: colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>Tap an icon once to apply it. More shows these meanings without applying a filter. Filters opens the separate full page for scope, grouping and more states.</Text></View>
+        <Text style={{ flex: 1, color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>Tap an icon once to apply it. More shows these meanings without applying a filter. Filters opens the separate full page for scope, grouping and more states.</Text></View>
     </ScrollView>
   </AnchoredMenu>;
 }

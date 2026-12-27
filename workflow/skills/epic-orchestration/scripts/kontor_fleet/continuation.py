@@ -14,11 +14,17 @@ import uuid
 from contextvars import ContextVar
 from pathlib import Path
 
-from . import direct, guidance
+from . import direct, guidance, verified_qa
 
 # Only the issuing watcher can observe a fresh provider for this long.
 SWITCH_WAIT = 30
 FOREGROUND_RECHECK = 10
+QUIET = 60_000
+
+
+class DestinationUnavailable(ValueError):
+    """The target provider has no ready ZeroSub account for this switch."""
+
 _inspection_until = ContextVar("inspection_until", default=None)
 _caller_listener = ContextVar("caller_listener", default=None)
 
@@ -34,9 +40,199 @@ def read_timeout(seconds):
     return min(seconds, left)
 
 
-def snapshot(place: dict) -> tuple[str, str]:
+def instruction_inventory(root: Path) -> tuple[str, frozenset[bytes]]:
+    """Fingerprint conventional, wholly untracked instruction projections.
+
+    An authorized owner must pin the result only after independently checking
+    the projections against their canonical instructions. This function grants
+    no authority to create, adopt or change a projection.
+    """
+    if any(k in os.environ for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR")):
+        raise ValueError("Inherited Git checkout override.")
+    root = Path(root)
+    if not root.is_absolute() or root.resolve(strict=True) != root:
+        raise ValueError("Expected a canonical checkout.")
+    names = ("AGENTS.md", "AGENTS.local.md", "CLAUDE.md")
+    fixed_dirs = (".agents", ".claude", ".cursor")
+    records, leaves = [], set()
+
+    def identity(info):
+        return [info.st_dev, info.st_ino, info.st_mode, info.st_uid,
+                info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+
+    def directory(parts):
+        if len(parts) == 1:
+            return parts[0] in fixed_dirs or bool(re.fullmatch(r"\.[A-Za-z][A-Za-z0-9_-]{0,63}", parts[0]))
+        if len(parts) == 2:
+            return ((parts[0] in (".agents", ".claude") and parts[1] == "skills")
+                    or (parts[0] == ".cursor" and parts[1] == "rules")
+                    or (parts[0] not in fixed_dirs and parts[1] == "workspace"))
+        return (len(parts) == 3 and parts[0] not in fixed_dirs
+                and parts[1:] == ("workspace", "rules"))
+
+    def leaf(parts, link):
+        if len(parts) == 1:
+            return parts[0] in names and link
+        if len(parts) == 3 and parts[0] in (".agents", ".claude") and parts[1] == "skills":
+            return link and bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", parts[2]))
+        if len(parts) == 3 and parts[:2] == (".cursor", "rules"):
+            return bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*\.mdc", parts[2]))
+        if len(parts) == 3 and parts[0] not in fixed_dirs and parts[1] == "workspace":
+            return ((link and parts[2] in (".github", "AGENTS.md", "CLAUDE.md",
+                                           "README.md", "UBIQUITOUS_LANGUAGE.md", "_docs", "instructions"))
+                    or (not link and parts[2] == "adapter-manifest.json"))
+        return (len(parts) == 4 and parts[0] not in fixed_dirs
+                and parts[1:3] == ("workspace", "rules")
+                and bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*\.mdc", parts[3])))
+
+    flags = os.O_RDONLY | os.O_NOFOLLOW
+    def walk(fd, parts, selected=None):
+        if selected is None:
+            with os.scandir(fd) as entries:
+                children = sorted(entry.name for entry in entries)
+        else:
+            children = selected
+        for name in children:
+            child = (*parts, name)
+            if len(records) >= 4096:
+                raise ValueError("Instruction inventory exceeds its bound.")
+            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            relative = Path(*child)
+            if stat.S_ISDIR(info.st_mode):
+                if not directory(child) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+                    raise ValueError("Unexpected instruction directory.")
+                child_fd = os.open(name, flags | os.O_DIRECTORY, dir_fd=fd)
+                try:
+                    if identity(os.fstat(child_fd)) != identity(info):
+                        raise ValueError("Instruction directory changed.")
+                    records.append([str(relative), "directory", identity(info)])
+                    walk(child_fd, child)
+                    if identity(os.fstat(child_fd)) != identity(info):
+                        raise ValueError("Instruction directory changed.")
+                finally:
+                    os.close(child_fd)
+                continue
+            link = stat.S_ISLNK(info.st_mode)
+            if not leaf(child, link) or info.st_uid != os.geteuid():
+                raise ValueError("Unexpected instruction entry.")
+            if link:
+                text = os.readlink(name, dir_fd=fd)
+                if os.path.isabs(text):
+                    raise ValueError("Expected a relative instruction link.")
+                parent = root.joinpath(*parts)
+                target = (parent / text).resolve(strict=True)
+                if (target.is_relative_to(root)
+                        or text != os.path.relpath(target, parent)):
+                    raise ValueError("Expected a direct external instruction link.")
+                target_info = target.stat()
+                directory_link = len(child) == 3 and (
+                    child[1] == "skills" or
+                    (child[1] == "workspace" and name in (".github", "_docs", "instructions"))
+                )
+                expected = stat.S_ISDIR if directory_link else stat.S_ISREG
+                if not expected(target_info.st_mode):
+                    raise ValueError("Invalid instruction destination.")
+                value = [text, str(target), identity(target_info)]
+            else:
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_mode & 0o022:
+                    raise ValueError("Expected an owned instruction file.")
+                file_fd = os.open(name, flags | os.O_NONBLOCK, dir_fd=fd)
+                with os.fdopen(file_fd, "rb") as stream:
+                    if identity(os.fstat(stream.fileno())) != identity(info) or info.st_size > 2097152:
+                        raise ValueError("Instruction file changed or exceeds its bound.")
+                    content = stream.read(2097153)
+                    if len(content) != info.st_size or identity(os.fstat(stream.fileno())) != identity(info):
+                        raise ValueError("Instruction file changed.")
+                value = hashlib.sha256(content).hexdigest()
+            if identity(os.stat(name, dir_fd=fd, follow_symlinks=False)) != identity(info):
+                raise ValueError("Instruction entry changed.")
+            records.append([str(relative), "link" if link else "file", identity(info), value])
+            leaves.add(os.fsencode(relative))
+
+    try:
+        root_fd = os.open(root, flags | os.O_DIRECTORY)
+        try:
+            selected = []
+            with os.scandir(root_fd) as entries:
+                top = sorted(entry.name for entry in entries)
+            for name in top:
+                if name in names or name in fixed_dirs:
+                    selected.append(name)
+                elif re.fullmatch(r"\.[A-Za-z][A-Za-z0-9_-]{0,63}", name) and name != ".git":
+                    info = os.stat(name, dir_fd=root_fd, follow_symlinks=False)
+                    if stat.S_ISDIR(info.st_mode):
+                        child_fd = os.open(name, flags | os.O_DIRECTORY, dir_fd=root_fd)
+                        try:
+                            try:
+                                os.stat("workspace", dir_fd=child_fd, follow_symlinks=False)
+                            except FileNotFoundError:
+                                continue
+                            selected.append(name)
+                        finally:
+                            os.close(child_fd)
+            if not selected:
+                raise ValueError("No instruction projection.")
+            index = subprocess.check_output(
+                ["git", "--no-optional-locks", "-C", str(root), "ls-files", "-v", "-z"],
+                timeout=10, stderr=subprocess.DEVNULL,
+            )
+            if any(row[:2] != b"H " for row in index.split(b"\0") if row):
+                raise ValueError("Hidden or unresolved index entries are not allowed.")
+            tracked = subprocess.check_output(
+                ["git", "--no-optional-locks", "--literal-pathspecs", "-C", str(root),
+                 "ls-files", "--cached", "-z", "--", *selected],
+                timeout=10, stderr=subprocess.DEVNULL,
+            )
+            if tracked:
+                raise ValueError("Instruction projections must be untracked.")
+            for name in selected:
+                # Scan through the already-open root without following directory links.
+                info = os.stat(name, dir_fd=root_fd, follow_symlinks=False)
+                if name in names:
+                    if not stat.S_ISLNK(info.st_mode):
+                        raise ValueError("Expected an instruction link.")
+                elif not stat.S_ISDIR(info.st_mode):
+                    raise ValueError("Expected an instruction directory.")
+            walk(root_fd, (), selected)
+        finally:
+            os.close(root_fd)
+    except (OSError, subprocess.SubprocessError, RuntimeError):
+        raise ValueError("Cannot verify instruction projections.") from None
+    if not leaves:
+        raise ValueError("Empty instruction projection.")
+    encoded = json.dumps(records, ensure_ascii=True, separators=(",", ":")).encode()
+    return hashlib.sha256(encoded).hexdigest(), frozenset(leaves)
+
+
+def instruction_paths(place: dict) -> frozenset[bytes]:
+    """Return only the exact owner-pinned instruction leaves."""
+    expected = place.get("instruction_digest")
+    if not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected):
+        raise ValueError("Invalid instruction digest.")
+    digest, leaves = instruction_inventory(Path(place["cwd"]))
+    if digest != expected:
+        raise ValueError("Instruction projections changed.")
+    return leaves
+
+
+def work_changes(place: dict, data: bytes) -> bytes:
+    """Keep tracked changes and every path outside the owner's exact instruction pin."""
+    if "instruction_digest" not in place:
+        return data
+    paths = instruction_paths(place)
+    return b"\0".join(
+        row for row in data.split(b"\0") if not (row.startswith(b"?? ") and row[3:] in paths)
+    )
+
+
+def snapshot(
+    place: dict, timeout: float = 15, *, allow_descendant: bool = False
+) -> tuple[str, str]:
     """Read a linked checkout without stashing, resetting or staging anything."""
     root = Path(place["cwd"])
+    bundle_pin = verified_qa.require_pin(place) if verified_qa.bundle_role(place) else None
+    if bundle_pin:
+        verified_qa.checkout(root, place["commit"], timeout=timeout)
     if any(
         os.environ.get(k) for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR")
     ):
@@ -46,9 +242,11 @@ def snapshot(place: dict) -> tuple[str, str]:
         try:
             return subprocess.check_output(
                 ["git", "--no-optional-locks", "-C", str(root), *args],
-                timeout=15,
+                timeout=timeout,
                 stderr=subprocess.DEVNULL,
             )
+        except subprocess.TimeoutExpired:
+            raise ValueError("Checkout read timed out.") from None
         except (OSError, subprocess.SubprocessError):
             raise ValueError("Cannot read the owned checkout.") from None
 
@@ -61,9 +259,20 @@ def snapshot(place: dict) -> tuple[str, str]:
         len(location) != 3
         or location[0] != str(root)
         or location[2] == "HEAD"
-        or git("rev-parse", "HEAD").strip().decode() != place["commit"]
     ):
         raise ValueError("Checkout or branch changed.")
+    head = git("rev-parse", "HEAD").strip().decode()
+    if head != place["commit"]:
+        if bundle_pin or not allow_descendant:
+            raise ValueError("Checkout or branch changed.")
+        try:
+            ancestor = git("merge-base", place["commit"], head).strip().decode()
+        except ValueError as error:
+            if str(error) == "Checkout read timed out.":
+                raise
+            ancestor = ""
+        if ancestor != place["commit"]:
+            raise ValueError("Checkout or branch changed.")
     if any(
         (Path(location[1]) / name).exists()
         for name in (
@@ -78,6 +287,13 @@ def snapshot(place: dict) -> tuple[str, str]:
         raise ValueError("Active Git operation.")
     anchor = guidance._hash([location, root.stat().st_dev, root.stat().st_ino])
     data = git("status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all")
+    if "instruction_digest" in place:
+        data = work_changes(place, data)
+        anchor = guidance._hash([anchor, place["instruction_digest"]])
+    if bundle_pin:
+        if data:
+            raise ValueError("Checkout is not clean.")
+        anchor = guidance._hash([anchor, bundle_pin])
     digest = hashlib.sha256(data)
     for row in data.split(b"\0"):
         if not row:
@@ -100,6 +316,8 @@ def snapshot(place: dict) -> tuple[str, str]:
             digest.update(file_hash.digest())
     if data:
         digest.update(git("diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "-z"))
+    if head != place["commit"]:
+        digest.update(head.encode())
     return anchor, digest.hexdigest()
 
 
@@ -249,8 +467,9 @@ export async function readProviderTurn({provider, sid, cwd, model, effort, block
 
 _READ = r"""
 import {createHostClient} from "@getpaseo/client/node";
-import {resolvePaseoHome, readDaemonInstance, readLocalCredentialForTarget,
-        isSameDaemonInstance} from "@getpaseo/server/daemon-files";
+import * as daemonFiles from "@getpaseo/server/daemon-files";
+import {isAbsolute} from "node:path";
+const {resolvePaseoHome, readDaemonInstance, isSameDaemonInstance}=daemonFiles;
 import {createHash} from "node:crypto";
 const id = process.argv[2], home = resolvePaseoHome();
 if (operation?.observer !== undefined) {
@@ -264,13 +483,46 @@ if (operation?.observer !== undefined) {
 const instance = await readDaemonInstance(home);
 if (!instance?.serverId || !/^(?:tcp:\/\/)?(?:127\.0\.0\.1|localhost):\d+$/.test(instance.listen))
   throw Error();
-const client = createHostClient(instance.listen, {
+// Match the local CLI. A failed owner connection must never retry over TCP.
+const owner = instance.ownerEndpoint;
+if (owner != null ? (typeof owner!=="string" || !isAbsolute(owner))
+                  : typeof daemonFiles.readLocalCredentialForTarget!=="function") throw Error();
+// A transport close can carry the same reason text as the SDK's timer.
+let observing = operation === null, timedOut = false;
+const client = createHostClient(owner ?? instance.listen, {
+  trace:{
+    isEnabled:()=>observing,
+    beginSection(name, state) {
+      if (name === "paseo.connection.state")
+        timedOut = state?.to === "disconnected" && state.event === "CONNECT_TIMEOUT" &&
+                   state.reasonCode === "connect_timeout";
+    },
+    endSection() {}
+  },
   clientId:"kontor-direct-observe", clientType:"cli", connectTimeoutMs:5000,
   reconnect:{enabled:false},
-  localCredential:()=>readLocalCredentialForTarget(home,instance.listen)??undefined
+  // A gated read waits silently in fs.readSync for the owner. The server closes a
+  // connection silent for APPLICATION_SOCKET_LEASE_MS, so disable the heartbeat only there.
+  ...(operation?.gate!==undefined ? {livenessHeartbeat:false} : {}),
+  ...(owner == null ? {
+    localCredential:()=>daemonFiles.readLocalCredentialForTarget(home,instance.listen)??undefined
+  } : {})
 });
 try {
-  await client.connect();
+  try {
+    await client.connect();
+  } catch (error) {
+    // Only a passive session read may retry a timed-out handshake. Reuse the
+    // same endpoint and the original read budget. Never repeat an operation.
+    if (!observing || !timedOut || client.helloRejection !== null ||
+        client.getConnectionState().status !== "disconnected") throw error;
+    observing = false;
+    const current = await readDaemonInstance(home);
+    if (!current || !isSameDaemonInstance(instance, current) ||
+        current.ownerEndpoint !== owner || current.listen !== instance.listen) throw error;
+    await client.connect();
+  }
+  observing = false;
   if (client.getLastServerInfoMessage()?.serverId !== instance.serverId) throw Error();
   const hash = s => createHash("sha256").update(s).digest("hex");
   // The CLI and SDK may present equivalent plugin fields in different orders.
@@ -282,6 +534,72 @@ try {
       (!["resume","reply"].includes(operation.step) || !operation.predecessor ||
        ["reviewId","reviewResult","reviewerSession","queueResponseFor","window","through",
         "following","closed","pool"].some(k=>Object.hasOwn(operation,k))))) throw Error();
+
+  const isInput=e=>e.item.type==="user_message" || e.item.type==="parent_input";
+  // Paseo can save rows that finished before a failure after its error row.
+  const cause=rows=>{
+    const at=rows.findLastIndex(e=>e.item.type==="assistant_message" &&
+      typeof e.item.text==="string" && e.item.text.startsWith("[System Error] "));
+    return at>rows.findLastIndex(isInput) && rows.slice(at+1).every(({item:i,turnId})=>turnId==null &&
+      (i.type==="reasoning" || (i.type==="compaction" && i.status==="completed") ||
+       (i.type==="tool_call" && ["completed","failed"].includes(i.status) && !i.callId?.startsWith("paseo-"))))
+      ? rows[at] : rows.at(-1);
+  };
+  const parent=operation?.parentInput;
+  function checkParent(a) {
+    if (parent && (!parent.owner || a?.labels?.["paseo.parent-agent-id"]!==parent.owner ||
+        // Paseo addresses a missing parent server label to this daemon.
+        (Object.hasOwn(a.labels,"paseo.parent-server-id") &&
+         a.labels["paseo.parent-server-id"]!==instance.serverId) ||
+        (a.parentAgentId!=null && a.parentAgentId!==parent.owner))) throw Error();
+  }
+  async function readTimeline(...args) {
+    const page=await client.fetchAgentTimeline(...args);
+    if (page.entries.some(e=>e.item.type==="parent_input")) throw Error();
+    if (!parent) return page;
+    checkParent(page.agent);
+    if (reuse || operation.step==="review" || operation.reviewId!==undefined) throw Error();
+    let raw=page.entries;
+    const seen=new Map(), kept=[];
+    const isErrorItem=i=>i.type==="assistant_message" && typeof i.text==="string" &&
+      i.text.startsWith("[System Error] ");
+    for (const e of raw) {
+      const i=e.item, call=typeof i.callId==="string"?i.callId:"";
+      if (call.startsWith("paseo-agent-message:")) {
+        const content=pluginHash([i.agentMessage??null,i.text??null,i.name??null]);
+        if (seen.has(call) && seen.get(call)===content) continue;
+        seen.set(call,content);
+      }
+      if (kept.length && isErrorItem(i) && isErrorItem(kept.at(-1).item) &&
+          i.text===kept.at(-1).item.text) continue;
+      kept.push(e);
+    }
+    raw=kept;
+    const start=raw.findIndex(e=>
+      e.item?.callId==="paseo-agent-message:"+parent.probe ||
+      (isInput(e) && e.item?.messageId===parent.probe));
+    if (start<0) throw Error();
+    if (start>0) raw=raw.slice(start);
+    // Keep native turn and source ranges. A peer has no clientMessageId and
+    // cannot establish a committed reply just by delivering a message.
+    const entries=raw.map(e=>{
+      const i=e.item, m=i.agentMessage;
+      if (m===undefined && i.name!=="agent_message" &&
+          !i.callId?.startsWith("paseo-agent-message:")) return e;
+      const match=/^paseo-agent-message:([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/.exec(i.callId);
+      if (!match || e.rejected || i.type!=="tool_call" || i.name!=="agent_message" ||
+          i.status!=="completed" || i.error!=null || m?.event!=="message" ||
+          m.sender?.id!==parent.owner || m.sender.serverId!=null ||
+          typeof m.text!=="string" || !m.text.trim()) throw Error();
+      return {...e,item:{type:"parent_input",messageId:match[1],text:m.text} };
+    });
+    const [probe,work]=entries.filter(isInput);
+    if (probe?.item.type!=="parent_input" || probe.item.messageId!==parent.probe ||
+        (work && (work.item.type!=="parent_input" || work.item.messageId!==parent.id))) throw Error();
+    return {...page,entries,hasOlder:false,
+      window:{...page.window,minSeq:entries[0].seqStart},
+      source:page.entries,sourceHasOlder:page.hasOlder};
+  }
 
   function sameSeat(a,agent,sid,settled) {
     const effort=a=>a.effectiveThinkingOptionId??a.thinkingOptionId??null;
@@ -413,14 +731,21 @@ try {
         agent.cwd!==operation.cwd || agent.title!==operation.title) throw Error();
     const boundary = proof ? page.entries.findIndex(e=>e.seqStart===page.activeSegmentStartSeq) : page.entries.length;
     const history=page.entries.slice(0,boundary);
-    const cause=history.at(operation.pool ? -2 : -1)?.item;
-    if (boundary<=0 || history.length>80 || history.at(-1).seqEnd!==operation.seq ||
-        history.findLast(e=>e.item.type==="user_message")?.item.messageId!==operation.priorInput ||
-        cause?.type!=="assistant_message" || hash(cause.text)!==operation.last ||
+    const source_=(operation.pool ? history.at(-2) : cause(history))?.item;
+    if (boundary<=0 || history.at(-1).seqEnd!==operation.seq ||
+        history.findLast(isInput)?.item.messageId!==operation.priorInput ||
+        source_?.type!=="assistant_message" || hash(source_.text)!==operation.last ||
         (operation.pool && pluginHash(history.at(-1).item)!==operation.pool)) throw Error();
-    const context=buildProviderSwitchHandoff({rows:history,hasOlder:false,
-      fromProvider:source.provider,toProvider:target.provider,agentTitle:agent.title,cwd:agent.cwd});
-    if (!context.attachment || context.summary.truncated || !context.summary.includedItems) throw Error();
+    const uncut=page.source ?? page.entries;
+    const handoff=proof
+      ? uncut.filter(e=>e.seqStart<page.activeSegmentStartSeq)
+      : uncut;
+    const context=buildProviderSwitchHandoff({
+      rows:handoff,
+      hasOlder:page.source ? page.sourceHasOlder : page.hasOlder,
+      fromProvider:source.provider,toProvider:target.provider,
+      agentTitle:agent.title,cwd:agent.cwd});
+    if (!context.attachment || !context.summary.includedItems) throw Error();
     const composed=renderProviderPromptText(prependHandoffAttachment(text,context.attachment));
     const blocks=[context.attachment.text,text];
     const intent = {history:hash(JSON.stringify(history)),composed:hash(composed),blocks:hash(JSON.stringify(blocks)),
@@ -439,7 +764,8 @@ try {
           hash(marker.fromSessionId)!==intent.sourceSession ||
           (marker.toSessionId!=null && marker.toSessionId!==sid) ||
           marker.context?.includedItems!==context.summary.includedItems ||
-          marker.context?.charCount!==context.summary.charCount || marker.context?.truncated!==false ||
+          marker.context?.charCount!==context.summary.charCount ||
+          marker.context?.truncated!==context.summary.truncated ||
           first!==accepted || accepted.rejected || input.messageId!==messageId || input.text!==text ||
           first.seqStart<=page.activeSegmentStartSeq) throw Error();
       // Compare the native provider record, not another rendering of the Paseo timeline.
@@ -456,12 +782,14 @@ try {
   if (operation?.step==="parent") {
     // Validate the parent without entering its session or reading its messages.
     const parent = (await client.fetchAgent({agentId:id,timeout:5000}))?.agent;
-    const sid = parent?.runtimeInfo?.sessionId;
+    const sid = parent?.persistence?.sessionId;
+    const runtimeSid = parent?.runtimeInfo?.sessionId;
     const now = await readDaemonInstance(home);
     if (!now || !isSameDaemonInstance(instance,now) || parent?.id!==id ||
-        parent.archivedAt || !["idle","running"].includes(parent.status) ||
-        parent.pendingPermissions?.length!==0 || parent.waitingOn!==0 ||
-        !sid || sid!==parent.persistence?.sessionId ||
+        parent.archivedAt || !["idle","running","error"].includes(parent.status) ||
+        parent.pendingPermissions?.length!==0 ||
+        typeof sid!=="string" || !sid.trim() ||
+        (runtimeSid!=null && runtimeSid!==sid) ||
         !parent.workspaceId || !parent.cwd || !parent.provider || !parent.model) throw Error();
     console.log(JSON.stringify({parent:hash(JSON.stringify(
       [instance.serverId,id,sid,parent.workspaceId,parent.cwd,parent.provider,parent.model]
@@ -491,7 +819,7 @@ try {
       let cursor, snapshot, seen=false;
       for (let n=1;n<=pageLimit;n++) {
         const direction=cursor?"before":"tail";
-        const page=await client.fetchAgentTimeline(id,{direction,cursor,limit:1000,projection:"projected",timeout:5000});
+        const page=await readTimeline(id,{direction,cursor,limit:1000,projection:"projected",timeout:5000});
         const {agent,window,epoch,activeSegmentStartSeq:segment,entries}=page;
         const key=pluginHash([epoch,window,segment,agent?.provider,agent?.updatedAt]);
         if (!owner(agent) || page.agentId!==id || !named(epoch) || !Number.isSafeInteger(segment) ||
@@ -569,6 +897,95 @@ try {
           fs.writeSync(gate,"="+pluginHash(ack));
       }
     }
+  } else if (operation?.step==="ready") {
+    const fs=await import("node:fs");
+    function gate(signal) {
+      const response=Buffer.alloc(1);
+      if (fs.writeSync(operation.gate,signal)!==1 ||
+          fs.readSync(operation.gate,response)!==1 || response.toString()!=="!") throw Error();
+    }
+    const {owner, titleHash, labels, text, messageId, source, workspace, cwd} = operation;
+    const named=s=>typeof s==="string" && !!s.trim();
+    const settled=a=>a?.status==="idle" || a?.status==="closed";
+    const matches=(a,usable=true)=>named(id) && a?.id===id && !a.archivedAt && !a.internal &&
+      settled(a) && (!usable || (!a.lastError && !a.providerUnavailable)) &&
+      !a.activeTurn && !a.nextTurnPending && a.waitingOn===0 &&
+      Array.isArray(a.pendingPermissions) && a.pendingPermissions.length===0 &&
+      (a.backgroundWork?.runningCount ?? a.backgroundWork?.count ?? 0)===0 &&
+      named(a.provider) && named(a.model) && a.provider===source.provider &&
+      a.model===source.model && a.currentModeId===source.mode &&
+      (a.effectiveThinkingOptionId??a.thinkingOptionId??null)===source.effort &&
+      a.workspaceId===workspace && a.cwd===cwd &&
+      (a.parentAgentId==null || a.parentAgentId===owner) &&
+      a.persistence?.provider===a.provider && a.persistence?.sessionId===a.runtimeInfo?.sessionId &&
+      named(a.runtimeInfo?.sessionId) && a.runtimeInfo?.provider===a.provider &&
+      a.runtimeInfo?.model===a.model &&
+      Object.entries(labels).every(([k,v])=>a.labels?.[k]===v) &&
+      process.env.PASEO_AGENT_ID===owner;
+    async function inspectReady() {
+      if (!named(id) || !named(owner) || !named(text) || !named(titleHash) ||
+          !/^[a-f0-9]{64}$/.test(titleHash) || !labels || typeof labels!=="object" ||
+          Array.isArray(labels) || !Object.values(labels).every(named) ||
+          !named(messageId) ||
+          !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(messageId) ||
+          !source || !Number.isFinite(operation.expiry) ||
+          typeof client.sendAgentMessage!=="function") return null;
+      const page=await client.fetchAgentTimeline(id,{direction:"tail",limit:1000,
+        projection:"projected",timeout:5000});
+      const seat=(await client.fetchAgent({agentId:id,timeout:5000}))?.agent;
+      const now=await readDaemonInstance(home);
+      if (!now || !isSameDaemonInstance(instance,now) || page.agentId!==id ||
+          page.projection!=="projected" || page.direction!=="tail" || page.error!==null ||
+          [page.gap,page.reset,page.staleCursor,page.hasNewer].some(v=>v!==false) ||
+          !Array.isArray(page.retirements) || page.retirements.length ||
+          !Array.isArray(page.entries)) return null;
+      if (hash(seat?.title??"")!==titleHash || hash(page.agent?.title??"")!==titleHash ||
+          seat?.updatedAt!==page.agent?.updatedAt || seat?.status!==page.agent?.status ||
+          (seat?.attentionReason??null)!==(page.agent?.attentionReason??null) ||
+          seat?.labels?.["paseo.parent-agent-id"]!==owner ||
+          (Object.hasOwn(seat?.labels??{},"paseo.parent-server-id") &&
+           seat.labels["paseo.parent-server-id"]!==instance.serverId)) return null;
+      const usable=matches(seat) && matches(page.agent);
+      const blocked=matches(seat,false) && matches(page.agent,false) &&
+        (!!seat?.lastError || !!seat?.providerUnavailable) &&
+        (!!page.agent?.lastError || !!page.agent?.providerUnavailable);
+      if (!usable && !blocked) return null;
+      if (typeof page.hasOlder!=="boolean") return null;
+      if (page.entries.length) {
+        if (!page.window || !Number.isSafeInteger(page.window.minSeq) ||
+            page.window.minSeq>page.entries[0].seqStart ||
+            (!page.hasOlder && page.window.minSeq!==page.entries[0].seqStart) ||
+            page.window.maxSeq!==page.entries.at(-1).seqEnd ||
+            page.window.nextSeq!==page.window.maxSeq+1) return null;
+      } else if (page.hasOlder || !page.window || page.window.minSeq!==0 ||
+                 page.window.maxSeq!==0 || page.window.nextSeq!==1) return null;
+      const inbox=await client.listAgentQueue(id,{timeout:5000});
+      if (!inbox || inbox.held!==false || !Array.isArray(inbox.items) || inbox.items.length)
+        return null;
+      if (blocked) return "unusable";
+      return pluginHash([instance.serverId,page.epoch,page.activeSegmentStartSeq,page.window,
+        seat,page.entries,inbox]);
+    }
+    const initial=await inspectReady().catch(()=>null);
+    if (initial==="unusable") {
+      fs.writeSync(operation.gate,"U");
+      throw Error();
+    }
+    if (!initial) throw Error();
+    gate("?");
+    let ready=false;
+    try {
+      const fresh=await inspectReady();
+      ready=fresh===initial;
+    } catch {}
+    if (ready) gate("+");
+    if (!ready || Date.now()>=operation.expiry) {
+      fs.writeSync(operation.gate,"-");
+      throw Error();
+    }
+    const sourceAgentId=process.env.PASEO_AGENT_ID?.trim() || undefined;
+    await client.sendAgentMessage(id,text,{messageId,activeTurnBehavior:"queue",sourceAgentId});
+    console.log(JSON.stringify({messageId}));
   } else if (operation?.step==="terminal") {
     // A bounded foreground wait. The stream carries the outcome. A second
     // read must find its newly saved metrics on the exact assistant row.
@@ -611,7 +1028,7 @@ try {
           deadline-start>(switching?switchWaitMs:10000))) throw Error();
       let anchor,destination,pendingTurn,prefix,readThrough=0;
       function snapshot(page,running) {
-        const a=page.agent, user=page.entries.findLast(r=>r.item.type==="user_message");
+        const a=page.agent, user=page.entries.findLast(isInput);
         const turn=user?.turnId;
         const key=JSON.stringify([page.epoch,page.activeSegmentStartSeq,turn,user?.seqStart,
           a?.workspaceId,a?.cwd,a?.title,a?.currentModeId,a?.effectiveThinkingOptionId??a?.thinkingOptionId]);
@@ -655,7 +1072,7 @@ try {
       while (!bound) {
         const ms=deadline-Date.now();
         if (invalid || ms<=0) throw Error();
-        before=await client.fetchAgentTimeline(id,{direction:"tail",limit:1000,projection:"projected",
+        before=await readTimeline(id,{direction:"tail",limit:1000,projection:"projected",
           timeout:Math.min(5000,ms)});
         bound=snapshot(before,true);
         if (prefix && (!bound ||
@@ -690,7 +1107,7 @@ try {
         result={waiting:true};
       } else {
         if (outcome.turn!==turn || outcome.provider!==a.provider) throw Error();
-        const after=await client.fetchAgentTimeline(id,{direction:"tail",limit:1000,projection:"projected",timeout:5000});
+        const after=await readTimeline(id,{direction:"tail",limit:1000,projection:"projected",timeout:5000});
         const tail=after.entries.at(-1), item=tail?.item;
         snapshot(after,false);
         const now=await readDaemonInstance(home);
@@ -729,7 +1146,8 @@ try {
       if (plugins.length!==1 || plugin.enabled!==true || plugin.status!=="running" ||
           plugin.error || install?.identity?.kind!=="npm" ||
           install.identity.packageName!=="@kapybara/zerosub" ||
-          install.currentRevision!=="1.35.0") throw Error();
+          // 1.46.0 or a later 1.x. The checks below still refuse any answer they do not know.
+          !(Number(/^1[.](\d+)[.]\d+$/.exec(install.currentRevision)?.[1])>=46)) throw Error();
       pool=await client.invokePluginRpc("zerosub","zerosub.state",{});
       if (pool?.version!==1 || pool.autoSwitch!==true ||
           !Array.isArray(pool.accounts) || !pool.accounts.length ||
@@ -748,7 +1166,7 @@ try {
       !/^[a-f0-9]{64}$/.test(operation.commit) || operation.commit!==operation.inputs[1][1])) throw Error();
   const requested=responseFor!==undefined &&
     client.getLastServerInfoMessage()?.features?.committedQueueResponse===true;
-  const fetchPage=(direction,cursor)=>client.fetchAgentTimeline(id,{
+  const fetchPage=(direction,cursor)=>readTimeline(id,{
     direction,limit:1000,projection:"projected",timeout:5000,...(cursor?{cursor}:{}),
     ...(requested?{queueResponseFor:responseFor}:{})
   });
@@ -862,14 +1280,36 @@ try {
       boundary.item.messageId!==following[0] || hash(boundary.item.text)!==following[1])) throw Error();
   const interval = boundary ? history.slice(0,history.indexOf(boundary)) : history;
   const tail = interval.at(-1);
-  const reply = inspectPool ? history.at(-2) : tail;
-  const last = reply?.item;
-  const accepted = interval.findLast(e=>e.item.type==="user_message");
+  const reply = inspectPool ? history.at(-2) : cause(interval);
+  const accepted = interval.findLast(isInput);
   const input = accepted?.item;
   const agent = (await client.fetchAgent({agentId:id,timeout:5000}))?.agent;
+  checkParent(agent);
   const queue = await client.listAgentQueue(id,{timeout:5000});
   const now = await readDaemonInstance(home);
   const sid = agent?.runtimeInfo?.sessionId;
+  // OpenCode can end one turn twice: failed, then succeeded without any work.
+  // Paseo reads the second end and shows no error. Only this exact pair counts.
+  let cut;
+  const turnId=accepted?.turnId;
+  const turnStart=typeof turnId==="string" && turnId.trim()
+    ? history.find(e=>e.turnId===turnId) : undefined;
+  const turnStartTime=turnStart ? Date.parse(turnStart.timestamp) : NaN;
+  if (operation?.step!=="reply" && agent?.provider==="opencode" && agent.status==="idle" &&
+      !agent.lastError && (tail===accepted ||
+        (tail?.item.type==="tool_call" && ["completed","failed"].includes(tail.item.status))) &&
+      /^ses_[A-Za-z0-9]{10,64}$/.test(sid)) {
+    const newest=(await openCodeRead("GET","/api/session/"+sid+"/message?limit=2&order=desc")).data;
+    const [end,failed]=Array.isArray(newest)?newest:[];
+    if (end?.type==="idle" && end.outcome==="succeeded" && !end.error &&
+        failed?.type==="idle" && failed.outcome==="failed" &&
+        failed.error?.message==="The operation timed out." &&
+        Number.isFinite(turnStartTime) &&
+        Number.isFinite(failed.time?.created) && Number.isFinite(end.time?.created) &&
+        failed.time.created>turnStartTime && end.time.created>turnStartTime)
+      cut={type:"assistant_message",text:"[System Error] The operation timed out."};
+  }
+  const last = cut ?? reply?.item;
   if (!now || !isSameDaemonInstance(instance,now) || page.error || page.reset || page.gap ||
       page.staleCursor || page.agentId!==id ||
       (operation?.step==="reply" ? page.hasNewer!==(prefix || later) : page.hasNewer) ||
@@ -888,7 +1328,11 @@ try {
     last:hash(last.text),input:input.messageId,seq:tail.seqEnd,
     started:typeof accepted.turnId==="string" && !!accepted.turnId.trim() &&
             (!tail.turnId || tail.turnId===accepted.turnId),
-    error:agent.lastError?hash(agent.lastError):null
+    error:agent.lastError?hash(agent.lastError):null,
+    // Paseo's own restart message has no client ID. A person's or peer's message has one.
+    own:interval.filter(e=>e.item.type==="user_message" && e.item.clientMessageId===undefined &&
+      !e.rejected && !e.item.images?.length).map(e=>e.item.messageId),
+    quiet:Date.now()-Math.max(...interval.map(e=>Date.parse(e.timestamp)))
   };
   if (operation?.step==="reply") {
     // The logs CLI omits native provider, turn and sequence provenance.
@@ -896,7 +1340,7 @@ try {
     const named=x=>typeof x==="string" && !!x.trim();
     const peer=i=>i.agentMessage!==undefined || i.name==="agent_message" ||
       i.callId?.startsWith("paseo-agent-message:");
-    const inputs=rows.slice(anchor).filter(e=>e.item.type==="user_message");
+    const inputs=rows.slice(anchor).filter(isInput);
     if (boundary && (!named(boundary.turnId) || boundary.seqStart!==tail.seqEnd+1 ||
         boundary.provider!==agent.provider || !Number.isSafeInteger(boundary.seqStart) ||
         history.slice(rows.length).some(e=>peer(e.item) || e.rejected ||
@@ -1033,6 +1477,8 @@ try {
     const family=agent.provider, item=tail.item, row=item.data;
     const other=family==="claude" ? "ChatGPT" : "Claude";
     const suggestion="Or continue on "+other+" in a new agent from the account button.";
+    const savedModelGone="The saved OpenCode model is no longer in this host's catalog. Pick one in ZeroSub's settings.";
+    const kontorMoves="Kontor moves this session.";
     const at=Date.parse(row.at), stamp=Date.parse(tail.timestamp), time=Date.now();
     // The plugin writes its row after the turn ends. Some Paseo versions
     // omit the turn ID on that row. Correlate both chronology and ordering.
@@ -1050,16 +1496,19 @@ try {
         row.continued!==false || row.continuedIn!==null || row.toProvider!==null ||
         row.toFamily!==null || "delivery" in row || "allowLimited" in row ||
         "sameConversation" in row || typeof row.from!=="string" || !row.from || row.from!==row.to ||
-        (row.detail!==null && row.detail!==suggestion)) throw Error();
+        (row.detail!==null && row.detail!==suggestion && row.detail!==savedModelGone &&
+         row.detail!==kontorMoves)) throw Error();
     const seats=pool.agents.filter(a=>a.agentId===id), seat=seats[0];
     const members=pool.accounts.filter(a=>a.family===family);
+    const usable=members.filter(a=>a.disabled!==true && a.status!=="disabled" && a.status!=="signed_out");
     const current=members.find(a=>a.id===seat?.accountId);
     if (seats.length!==1 || seat.family!==family || seat.allowLimited!==false ||
         seat.pendingAccountId!==null || seat.waiting!==null || !current ||
-        current.label!==row.from || current.limitedUntil!==row.resetsAt ||
-        members.some(a=>a.status!=="limited" || a.disabled!==false || a.ceilingHit!==false ||
-                     typeof a.limitedUntil!=="string" || !(Date.parse(a.limitedUntil)>time))) throw Error();
-    reset=Math.min(...members.map(a=>Date.parse(a.limitedUntil)));
+        current.label!==row.from || typeof current.limitedUntil!=="string" ||
+        !(Date.parse(current.limitedUntil)>=Date.parse(row.resetsAt)) ||
+        usable.some(a=>a.status!=="limited" || a.disabled!==false || a.ceilingHit!==false ||
+                  typeof a.limitedUntil!=="string" || !(Date.parse(a.limitedUntil)>time))) throw Error();
+    reset=Math.min(...usable.map(a=>Date.parse(a.limitedUntil)));
     if (operation.target && !destination && operation.target.provider!=="opencode") throw Error();
     // Only a digest leaves this process. A change before effect invalidates
     // the plan, even if every account is still limited.
@@ -1077,10 +1526,16 @@ try {
     // handoff. A one-time pick belongs to its owner, even if it is not ready.
     const members=pool.accounts.filter(a=>a.family===destination);
     const ready=members.filter(a=>a.status==="ready");
-    if (pool.providers?.[destination]!==destination || !ready.length ||
-        members.some(a=>a.nextAgentUntil!=null) ||
-        ready.some(a=>a.auth!=="subscription" || a.disabled!==false || a.limitedUntil!==null ||
-                    a.ceilingHit!==false || a.api!=null || a.azure!=null || a.bedrock!=null)) throw Error();
+    const otherDoubt=pool.providers?.[destination]!==destination ||
+      members.some(a=>a.nextAgentUntil!=null) ||
+      ready.some(a=>a.auth!=="subscription" || a.disabled!==false || a.limitedUntil!==null ||
+                  a.ceilingHit!==false || a.api!=null || a.azure!=null || a.bedrock!=null ||
+                  (a.family==="codex" && a.plan==="API key"));
+    if (otherDoubt) throw Error();
+    if (!ready.length) {
+      if (operation.step === "plan") return {destination_unavailable: destination};
+      throw Error();
+    }
     evidence.pool=hash(JSON.stringify([evidence.pool??null,destination,ready.map(a=>a.id).sort()]));
   }
   if (["resume","resume-proof","review"].includes(operation?.step)) {
@@ -1092,33 +1547,52 @@ try {
         evidence.model!==source.model || evidence.mode!==source.mode ||
         evidence.effort!==source.effort || !Number.isSafeInteger(seq)) throw Error();
     const entries=page.entries, prior=entries.findIndex(e=>e.seqEnd===seq);
-    const earlier=entries.slice(0,prior+1).findLast(e=>e.item.type==="user_message");
+    const earlier=entries.slice(0,prior+1).findLast(isInput),
+      ended=operation.silent ? entries[prior] : cause(entries.slice(0,prior+1));
     // A projected tool can span a concurrent tool's start. Only the
     // causal input and reply boundaries must be strictly ordered.
     const valid=e=>e && !e.rejected && Number.isSafeInteger(e.seqStart) &&
       Number.isSafeInteger(e.seqEnd) && e.seqStart<=e.seqEnd;
-    if (![earlier,entries[prior],accepted,tail].every(valid) ||
-        earlier.seqEnd>=entries[prior].seqStart || entries[prior].item.type!=="assistant_message" ||
-        hash(entries[prior].item.text)!==operation.last || typeof earlier?.turnId!=="string" ||
-        !earlier.turnId.trim() || entries[prior].provider!==agent.provider ||
-        (entries[prior].turnId!==earlier.turnId && (entries[prior].turnId!=null || operation.error===null)) ||
+    if (![earlier,entries[prior],ended,accepted,tail].every(valid) ||
+        (operation.silent ? ended!==earlier && ended.item.type!=="tool_call" :
+          earlier.seqEnd>=ended.seqStart || ended.item.type!=="assistant_message" ||
+          hash(ended.item.text)!==operation.last) || typeof earlier?.turnId!=="string" ||
+        !earlier.turnId.trim() || ended.provider!==agent.provider ||
+        (ended.turnId!==earlier.turnId && (ended.turnId!=null || operation.error===null)) ||
         tail.provider!==agent.provider ||
         earlier.item.messageId!==priorInput || earlier.provider!==agent.provider ||
         earlier.item.messageId===messageId) throw Error();
     if (step==="resume-proof") {
-      if (entries[prior+1]!==accepted || accepted.provider!==agent.provider ||
-          accepted.turnId===earlier.turnId || input.messageId!==messageId || input.text!==text ||
-          accepted.seqStart<=seq || accepted.seqEnd>=tail.seqStart ||
-          (tail.turnId!==accepted.turnId &&
-            (tail.turnId!=null || agent.status!=="error" || !last.text.startsWith("[System Error] "))) ||
-          entries.filter(e=>e.item.type==="user_message" && e.item.messageId===messageId).length!==1)
+      const resumed=entries[prior+1], later=entries.slice(prior+2).filter(isInput);
+      const peer=e=>e.item.agentMessage!==undefined || e.item.name==="agent_message" ||
+        e.item.callId?.startsWith("paseo-agent-message:") ||
+        e.item.callId?.startsWith("paseo-change-request:") ||
+        e.item.callId?.startsWith("paseo-system:");
+      if (!valid(resumed) || !isInput(resumed) || resumed.provider!==agent.provider ||
+          resumed.item.messageId!==messageId || resumed.item.text!==text ||
+          typeof resumed.turnId!=="string" || !resumed.turnId.trim() ||
+          resumed.turnId===earlier.turnId || resumed.seqStart<=seq ||
+          resumed.seqEnd>=tail.seqStart ||
+          entries.filter(e=>isInput(e) && e.item.messageId===messageId).length!==1 ||
+          later.some(e=>peer(e) || (e.item.type!=="parent_input" &&
+            !(operation.paseo && e.item.text===operation.paseo && evidence.own.includes(e.item.messageId)))) ||
+          entries.slice(prior+1).some(e=>peer(e) ||
+            (e!==resumed && e.item.messageId===messageId)) ||
+          (!later.length && tail.turnId!==resumed.turnId &&
+            (tail.turnId!=null || agent.status!=="error" || !last.text.startsWith("[System Error] "))))
         throw Error();
-      evidence.admission={first:accepted.seqStart,turn:hash(accepted.turnId),session:evidence.session};
+      evidence.admission={first:resumed.seqStart,turn:hash(resumed.turnId),session:evidence.session};
     } else {
       if (earlier!==accepted || entries[prior]!==tail || evidence.error!==operation.error ||
+          !!operation.silent!==!!cut || evidence.last!==operation.last ||
           evidence.status!==(operation.error===null?"idle":"error") ||
           !Number.isFinite(operation.expiry) || Date.now()>=operation.expiry ||
           typeof client.sendAgentMessage!=="function") throw Error();
+      if (parent && messageId===parent.id &&
+          (process.env.PASEO_AGENT_ID!==parent.owner || priorInput!==parent.probe ||
+           last.text.trim()!=="READY" || entries.filter(isInput).length!==1 ||
+           entries.some(e=>!["parent_input","reasoning","assistant_message"].includes(e.item.type))))
+        throw Error();
       if (step==="review" && (process.env.PASEO_AGENT_ID || last.text.trim()!=="READY" ||
           (operation.reviewerSession && operation.reviewerSession!==sid) ||
           entries.filter(e=>e.item.type==="user_message").length!==1 ||
@@ -1132,11 +1606,12 @@ try {
       let ready=false;
       try {
         const [fresh,seat,inbox,daemon]=await Promise.all([
-          client.fetchAgentTimeline(id,{direction:"tail",limit:1000,projection:"projected",timeout:5000}),
+          readTimeline(id,{direction:"tail",limit:1000,projection:"projected",timeout:5000}),
           client.fetchAgent({agentId:id,timeout:5000}),
           client.listAgentQueue(id,{timeout:5000}),readDaemonInstance(home)
         ]);
         const current=seat?.agent;
+        checkParent(current);
         ready=daemon && isSameDaemonInstance(instance,daemon) && fresh.agentId===id &&
           !fresh.error && !fresh.reset && !fresh.gap && !fresh.staleCursor &&
           !fresh.hasNewer && !fresh.hasOlder && fresh.epoch===page.epoch &&
@@ -1165,7 +1640,7 @@ try {
       if (step==="review" && ack?.messageId===messageId && ack.deliveryStatus==="queued" &&
           ack.activeTurnBehavior==="queue") fs.writeSync(operation.gate,"="+pluginHash(ack));
     }
-  } else if (operation && operation.step!=="pool") {
+  } else if (operation && !["pool","session"].includes(operation.step)) {
     const {step,target,text,messageId}=operation;
     if (!evidence.started || (pool && !evidence.pool)) throw Error();
     const {intent,destination}=await switchHandoff(operation,page,agent,sid,accepted,{pool:pool && evidence.pool});
@@ -1197,7 +1672,9 @@ try {
   console.log(JSON.stringify(evidence));
   }
   let invoke = await inspect();
-  if (invoke) {
+  if (invoke?.destination_unavailable !== undefined) {
+    console.log(JSON.stringify(invoke));
+  } else if (invoke) {
     if (operation.gate!==undefined) {
       gate("?");
       // Revalidate the same switch intent including queue, permissions, session,
@@ -1232,6 +1709,8 @@ def _issue(cli, command, operation, reserve):
                 signal = control.recv(1)
                 if notice and signal == b"L":
                     return {"window_exceeded": True}
+                if operation["step"] == "ready" and signal == b"U":
+                    return {"unusable": True}
                 if signal != b"?":
                     raise ValueError("Native continuation unavailable.")
                 confirm = reserve()
@@ -1301,6 +1780,13 @@ def _client(attempt):
     return cli, ["node", "--input-type=module", "-", attempt["agent_id"]]
 
 
+def _with_parent(attempt, operation):
+    if parent := attempt.get("parent_input"):
+        return {**(operation or {"step": "session"}),
+                "parentInput": dict(parent, probe=attempt["ready_id"])}
+    return operation
+
+
 def foreground(attempt, operation, recheck):
     """Keep one read-only stream through the owner's periodic assignment checks."""
     caller = _caller_listener.get()
@@ -1309,7 +1795,7 @@ def foreground(attempt, operation, recheck):
     cli, command = _client(attempt)
     owner, listener = socket.socketpair()
     with owner, listener:
-        script = _script(dict(operation, observer=listener.fileno())).encode()
+        script = _script(_with_parent(attempt, dict(operation, observer=listener.fileno()))).encode()
         until = time.monotonic() + max(0, operation["deadline"] / 1000 - time.time())
         with subprocess.Popen(
             command, cwd=cli, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -1355,6 +1841,7 @@ def foreground(attempt, operation, recheck):
 
 
 def _native(attempt, operation=None, *, reserve=None):
+    operation = _with_parent(attempt, operation)
     cli, command = _client(attempt)
     try:
         if reserve is not None:
@@ -1378,8 +1865,123 @@ def _native(attempt, operation=None, *, reserve=None):
     return direct._mapping(json.loads(raw.stdout, object_pairs_hook=direct._unique))
 
 
+def _strip_code(text: str) -> str:
+    return re.sub(r"\n\ncode: [^\n]+$", "", text)
+
+
+# The error OpenCode recorded for a cut-off turn that Paseo shows as finished.
+CUT_OFF = dict(type="assistant_message", text="[System Error] The operation timed out.")
+
+
+def closing(status: str, rows: list[dict], provider: str | None) -> dict:
+    """The last row, or the hidden timeout. Only the bridge can prove the timeout."""
+    last = rows[-1]
+    # Rows 0 to 2 are the readiness check, its answer and the order itself.
+    if provider == "opencode" and status == "idle" and len(rows) > 3 and (
+        last.get("type") in ("user_message", "parent_input")
+        or last.get("type") == "tool_call" and last.get("status") in ("completed", "failed")
+    ):
+        return CUT_OFF
+    return last
+
+
+def _is_error(row: dict) -> bool:
+    text = row.get("text")
+    return (row.get("type") == "assistant_message" and isinstance(text, str)
+            and text.startswith("[System Error] "))
+
+
+def _finished(row: dict) -> bool:
+    if row.get("type") == "reasoning":
+        return True
+    if row.get("type") == "compaction":
+        return row.get("status") == "completed"
+    if row.get("type") == "tool_call":
+        return (row.get("status") in ("completed", "failed")
+                and not str(row.get("callId", "")).startswith("paseo-"))
+    return False
+
+
+def _input(row: dict) -> bool:
+    return (row.get("type") in ("user_message", "parent_input")
+            or str(row.get("callId", "")).startswith("paseo-agent-message:"))
+
+
+def settle(rows: list[dict]) -> list[dict]:
+    """Paseo can save rows that finished before a failure after its error row."""
+    kept, seen = [], {}
+    for row in rows:
+        call = str(row.get("callId", ""))
+        if call.startswith("paseo-agent-message:"):
+            content = (row.get("agentMessage"), row.get("text"), row.get("name"))
+            if call in seen and seen[call] == content:
+                continue
+            seen[call] = content
+        if kept and _is_error(row) and _is_error(kept[-1]) and row.get("text") == kept[-1].get("text"):
+            continue
+        kept.append(row)
+    result = []
+    index = 0
+    while index < len(kept):
+        row = kept[index]
+        if _is_error(row):
+            end = index + 1
+            while end < len(kept) and not _input(kept[end]) and _finished(kept[end]):
+                end += 1
+            if end > index + 1 and (
+                end == len(kept)
+                or _input(kept[end])
+                or kept[end].get("type") == "provider_switch"
+            ):
+                result.extend(kept[index + 1:end])
+                result.append(row)
+                index = end
+                continue
+        result.append(row)
+        index += 1
+    return result
+
+
+def error_text(text: str) -> str:
+    """Paseo's stored error without the system prefix or transport code line."""
+    return _strip_code(text.removeprefix("[System Error] "))
+
+
+def transport_error(error: str, provider: str | None = None) -> bool:
+    """Known connection failures only. Never capacity, provider exit or handoff."""
+    if provider == "opencode" and re.fullmatch(r"The operation timed out\.", error):
+        return True
+    return bool(
+        re.fullmatch(
+            r"(?:Connection reset by peer|ECONNRESET|ETIMEDOUT|Request timed out|"
+            r"Service unavailable|Bad Gateway|Gateway Timeout|"
+            r"stream disconnected before completion: (?:connection reset by peer|request timed out))"
+            r"(?: \(request_id: [a-zA-Z0-9_-]+\))?",
+            error,
+            re.IGNORECASE,
+        )
+    )
+
+
+def resume_prompt() -> str | None:
+    """The exact text Paseo sends to a chat that its own restart interrupted."""
+    path = Path(os.environ.get("PASEO_HOME") or Path.home() / ".paseo") / "config.json"
+    try:
+        agents = json.loads(path.read_text(encoding="utf-8")).get("agents") or {}
+    except (OSError, ValueError, AttributeError, TypeError):
+        return None
+    if not isinstance(agents, dict):
+        return None
+    text = agents.get("resumePrompt", "Resume working.")
+    return text if isinstance(text, str) and text.strip() else None
+
+
+def own_input(row: dict) -> bool:
+    return row.get("type") == "user_message" and row.get("text") == resume_prompt()
+
+
 def session(
-    place: dict, attempt: dict, status: str, last: dict, input_id: str, pool=None
+    place: dict, attempt: dict, status: str, last: dict, input_id: str, pool=None, own=()
 ) -> tuple[str, int]:
     if pool is None:
         evidence = _native(attempt)
@@ -1387,9 +1989,11 @@ def session(
         evidence = _native(attempt, dict(step="pool", pool=pool, priorInput=input_id))
         guidance._sha(evidence.get("pool"))
     expected_error = None
+    connection_error = False
     if status == "error":
-        error = guidance._text(last.get("text")).removeprefix("[System Error] ")
+        error = error_text(guidance._text(last.get("text")))
         expected_error = hashlib.sha256(error.encode()).hexdigest()
+        connection_error = transport_error(error, attempt.get("provider"))
     if (
         evidence.get("status") != status
         or evidence.get("last")
@@ -1402,6 +2006,18 @@ def session(
         or any(evidence.get(k) != attempt[k] for k in ("provider", "model", "mode", "effort"))
     ):
         raise ValueError("Native turn evidence changed.")
+    own = tuple(own)
+    reported = evidence.get("own")
+    if own and (
+        not isinstance(reported, list)
+        or not all(isinstance(item, str) and item for item in own)
+        or not set(own) <= set(reported)
+    ):
+        raise ValueError("Native turn evidence changed.")
+    if connection_error or last is CUT_OFF:
+        quiet = evidence.get("quiet")
+        if type(quiet) not in (int, float) or quiet < QUIET:
+            raise ValueError("Late rows can still arrive.")
     return guidance._sha(evidence.get("session")), evidence["seq"]
 
 
@@ -1430,11 +2046,61 @@ def checkpoint(fields: dict, row: dict) -> bool:
     return _requested(fields, row, "KONTOR_CHECKPOINT") or _requested(fields, row, "KONTOR_HANDOFF")
 
 
+_CLAUDE_LIMIT_END = r"(?=\s*(?:·|\.|\r?\n|$))"
+_CLAUDE_LIMITS = tuple(
+    re.compile(pattern, re.I)
+    for pattern in (
+        r"^You['’]ve hit your (?:5-hour |session |weekly |Opus |Sonnet |Fable )?limit"
+        + _CLAUDE_LIMIT_END,
+        r"^You['’]ve reached your (?:Fable|Opus|Sonnet|Haiku)(?: [\w.]{1,10})? limit"
+        + _CLAUDE_LIMIT_END,
+        r"^Claude AI usage limit reached\|\d{9,}" + _CLAUDE_LIMIT_END,
+        r"^You['’]ve hit your (?:usage limit|usage credit limit|team['’]s shared budget|"
+        r"(?:monthly|individual) spend limit|individual usage limit|"
+        r"(?:org|channel)['’]s monthly (?:usage|spend) limit)" + _CLAUDE_LIMIT_END,
+        r"^You['’]re out of (?:usage credits|extra usage)" + _CLAUDE_LIMIT_END,
+        r"^Your org is out of usage\s*·",
+        r"^(?:API Error: )?Request rejected \(429\)\s*·\s*This request would exceed "
+        r"your account['’]s monthly spend limit" + _CLAUDE_LIMIT_END,
+        r"^Your seat type doesn['’]t include (?:usage credits|extra usage|usage)\b",
+        r"^Your usage allocation has been disabled by your admin",
+        r"^Your group['’]s usage limit is set to \$0",
+        r"^Fable(?: [^·\n]{1,40})? requires usage credits\.",
+    )
+)
+_CODEX_LIMITS = tuple(
+    re.compile(pattern, re.I)
+    for pattern in (
+        r"^You['’]ve hit your usage limit\b",
+        r"^The usage limit has been reached\b",
+        r"^Your workspace is out of credits\b",
+        r"^You hit your spend cap\b",
+    )
+)
+
+
+def _codex_usage_limit(text: str) -> bool:
+    stripped = text.strip()
+    if re.fullmatch(r'"type"\s*:\s*"usage_limit_reached"', stripped):
+        return True
+    try:
+        value = json.loads(stripped)
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(value, dict):
+        return False
+    if value.get("type") == "usage_limit_reached":
+        return True
+    error = value.get("error")
+    return isinstance(error, dict) and error.get("type") == "usage_limit_reached"
+
+
 def quota_notice(provider, status, row):
     """A narrow candidate signal, never sufficient authority for a switch."""
     text = row.get("text")
     if row.get("type") != "assistant_message" or not isinstance(text, str):
         return False
+    text = _strip_code(text)
     if status == "error" and text.startswith("[System Error] "):
         text = text.removeprefix("[System Error] ")
         if re.fullmatch(
@@ -1447,19 +2113,9 @@ def quota_notice(provider, status, row):
         # A tool boundary can precede Claude's final limit message. Only a
         # terminal ZeroSub decision can authorize a provider change.
         text = text.rsplit("\n\n---\n\n", 1)[-1]
-        return bool(
-            re.match(
-                r"^(?:You['’]ve hit your (?:5-hour |session |weekly |usage |Opus |Sonnet |Fable )?limit"
-                r"|You['’]ve reached your (?:Opus|Sonnet|Fable|Haiku)(?: [\w.]{1,10})? limit"
-                r"|Claude AI usage limit reached\|[0-9]{9,})(?=\s*(?:·|\.|$))",
-                text,
-                re.I,
-            )
-        )
-    return provider == "codex" and bool(
-        re.match(
-            r"^(?:You['’]ve hit your usage limit|The usage limit has been reached)\b", text, re.I
-        )
+        return any(pattern.search(text) for pattern in _CLAUDE_LIMITS)
+    return provider == "codex" and (
+        any(pattern.search(text) for pattern in _CODEX_LIMITS) or _codex_usage_limit(text)
     )
 
 
@@ -1589,24 +2245,82 @@ def _assertion_check(row: dict, cwd: str | None) -> str | None:
     return None
 
 
+_REFUSAL_TEXT = re.compile(
+    r"permission|denied|refus|reject|cancel|abort|interrupt|"
+    r"doesn'?t want to proceed|instead of approving|"
+    r"dismiss|not allowed|not permitted|approval|blocked by policy|"
+    r"removed by rewind",
+    re.IGNORECASE,
+)
+
+
+def _tool_refused(row: dict, provider: str | None = None) -> bool:
+    """A refused, cancelled or unreadable failed tool call stops recovery.
+
+    Only the error Paseo reports for the call counts, plus its explicit
+    denied marker. Tool input, command, path, diff and output never count.
+    """
+    metadata = row.get("metadata")
+    if isinstance(metadata, dict) and metadata.get("denied") is True:
+        return True
+    error = row.get("error")
+    if provider == "claude" and not (
+        isinstance(error, dict)
+        and error.get("type") == "tool_result"
+        and error.get("is_error") is True
+    ):
+        # Claude writes live failed calls only when a permission was denied.
+        return True
+    if isinstance(error, str):
+        text = error
+    elif isinstance(error, dict):
+        parts = [error.get(key) for key in ("message", "content")]
+        if any(part is not None and not isinstance(part, str) for part in parts):
+            return True
+        text = "\n".join(
+            part.strip() for part in parts if isinstance(part, str) and part.strip()
+        )
+    else:
+        return True
+    if not text or text.strip() == "Tool call failed":
+        return True
+    return bool(_REFUSAL_TEXT.search(text))
+
+
 def trigger(
-    fields: dict, status: str, rows: list[dict], *, pool=None, cwd: str | None = None
+    fields: dict,
+    status: str,
+    rows: list[dict],
+    *,
+    pool=None,
+    cwd: str | None = None,
+    provider: str | None = None,
 ) -> str | None:
     """Only a positively identified failure or an explicitly requested checkpoint."""
+    limit = False
     if pool:
         if len(rows) < 2 or not quota_notice(pool, status, rows[-2]):
             return None
         rows = rows[:-1]  # The bridge independently verifies the terminal plugin row.
+        limit = True
     if not rows or rows[-1].get("type") != "assistant_message":
         return None
+    text = rows[-1].get("text")
+    error = None
+    transport = False
+    if not pool and status == "error" and isinstance(text, str) and text.startswith("[System Error] "):
+        error = error_text(text)
+        transport = transport_error(error, provider)
     # Only a requested stop can use a later completed recheck as evidence.
     # Work backwards so a pass can resolve just one earlier failed assertion.
     repairs = not pool and status == "idle" and checkpoint(fields, rows[-1])
     passes: dict[str, int] = {}
     calls = set()
-    later_success = False
+    later_success = went_on = False
     for row in reversed(rows):
-        if row.get("type") == "assistant_message":
+        if row.get("type") == "assistant_message" or (
+            row.get("type") == "compaction" and row.get("status") == "completed"
+        ):
             continue
         call = row.get("callId")
         if (
@@ -1617,8 +2331,13 @@ def trigger(
         ):
             return None
         calls.add(call)
+        if limit:
+            if row.get("status") not in ("completed", "failed"):
+                return None
+            continue
         check = _assertion_check(row, cwd) if repairs else None
         if row.get("status") == "completed" and not row.get("error"):
+            went_on = True
             detail = row.get("detail")
             if repairs and row.get("name") == "shell" and isinstance(detail, dict):
                 if "exitCode" in detail:
@@ -1630,20 +2349,24 @@ def trigger(
                 passes[check] = passes.get(check, 0) + 1
         elif check and passes.get(check):
             passes[check] -= 1
+        elif transport and row.get("status") == "failed" and (
+            not _tool_refused(row, provider)
+            or (provider == "opencode" and went_on and isinstance(row.get("error"), dict)
+                and row["error"].get("type") == "permission.rejected")
+        ):
+            continue
         elif not _failed_read(row) and not (
             repairs and later_success and _missing_shell_read(row, cwd)
         ):
             return None
-    text = rows[-1].get("text")
     if pool:
         return "pool_exhausted"
     if status == "idle" and _requested(fields, rows[-1], "KONTOR_HANDOFF"):
         return "handoff"
     if status == "idle" and checkpoint(fields, rows[-1]):
         return "checkpoint"
-    if status != "error" or not isinstance(text, str) or not text.startswith("[System Error] "):
+    if error is None:
         return None
-    error = text.removeprefix("[System Error] ")
     if re.fullmatch(
         r"(?:Insufficient Balance|Quota exceeded|Rate limit exceeded|Model retired|Provider unavailable)"
         r"(?: \(request_id: [a-zA-Z0-9_-]+\))?",
@@ -1651,25 +2374,25 @@ def trigger(
         re.IGNORECASE,
     ):
         return "capacity"
+    if transport:
+        return "transport"
     if re.fullmatch(
         r"Codex app-server exited with code [1-9][0-9]* and signal null(?:\nprovider crashed)?",
         error,
     ):
         return "provider_exit"
-    if re.fullmatch(
-        r"(?:Connection reset by peer|ECONNRESET|ETIMEDOUT|Request timed out|"
-        r"Service unavailable|Bad Gateway|Gateway Timeout|"
-        r"stream disconnected before completion: (?:connection reset by peer|request timed out))"
-        r"(?: \(request_id: [a-zA-Z0-9_-]+\))?",
-        error,
-        re.IGNORECASE,
-    ):
-        return "transport"
     return None
 
 
-def instruction(receipt: dict, nonce: str) -> str:
-    return (
+def instruction(
+    receipt: dict,
+    nonce: str,
+    *,
+    brief: str | None = None,
+    leads: list[str] | None = None,
+    lead_follow: bool = False,
+) -> str:
+    message = (
         f"Continue unfinished work on the original task {receipt['message_id']} "
         f"in this same session. Continuation {nonce}.\n"
         "First inspect existing work and reconcile previous effects. Preserve edits. "
@@ -1677,18 +2400,35 @@ def instruction(receipt: dict, nonce: str) -> str:
         "If already complete, return the evidence only. Respect any stop, permission, "
         "or ownership hold. Otherwise finish the remaining work and verify the outcome."
     )
+    if lead_follow:
+        message += (
+            "\nThe lead's latest message counts, also when it says stop, and first "
+            "check what is already done so nothing is done twice."
+        )
+    if brief is not None:
+        message += "\n\nFull assignment:\n" + brief
+    if leads:
+        message += "\n\nLead messages:\n" + "\n\n".join(leads)
+    return message
 
 
 def native_resume(attempt, place, title, record, *, reserve=None):
     """Send once through the SDK or prove the reserved input on the same turn history."""
     resume = record["resume"]
-    message = instruction({"message_id": attempt["accepted_id"]}, record["nonce"])
+    lead_follow = record.get("lead_follow", False)
+    if type(lead_follow) is not bool:
+        raise ValueError("Changed continuation intent.")
+    message = instruction(
+        {"message_id": attempt["accepted_id"]}, record["nonce"], lead_follow=lead_follow
+    )
     message_id = resume["id"]
+    silent = resume.get("silent") is True
     if (
         not isinstance(message_id, str)
         or str(uuid.UUID(message_id, version=4)) != message_id
         or hashlib.sha256(message.encode()).hexdigest() != record["prompt_hash"]
-        or (resume["error"] is None) != (record["reason"] == "checkpoint")
+        or (silent and record["reason"] != "transport")
+        or (resume["error"] is None) != (record["reason"] == "checkpoint" or silent)
     ):
         raise ValueError("Changed continuation intent.")
     operation = dict(
@@ -1705,6 +2445,8 @@ def native_resume(attempt, place, title, record, *, reserve=None):
         error=resume["error"],
         last=guidance._sha(resume["last"]),
         expiry=resume["expiry"],
+        paseo=resume_prompt(),
+        silent=silent,
     )
     if reserve:
         return _native(attempt, operation, reserve=reserve)
@@ -1722,7 +2464,17 @@ def native_resume(attempt, place, title, record, *, reserve=None):
 def switch_request(attempt, place, title, record, step):
     """Reconstruct only the operation bound to this reservation."""
     switch = record["switch"]
-    message = instruction({"message_id": attempt["accepted_id"]}, record["nonce"])
+    leads = record.get("leads")
+    if leads is not None and (
+        not isinstance(leads, list) or not all(isinstance(item, str) for item in leads)
+    ):
+        raise ValueError("Changed continuation.")
+    message = instruction(
+        {"message_id": attempt["accepted_id"]},
+        record["nonce"],
+        brief=record.get("brief"),
+        leads=leads,
+    )
     if hashlib.sha256(message.encode()).hexdigest() != record["prompt_hash"]:
         raise ValueError("Changed continuation.")
     pool = switch.get("pool")
@@ -1762,6 +2514,16 @@ def native_switch(attempt, place, title, record, step, *, reserve=None):
             raise ValueError("Only a switch may request release.")
         return _native(attempt, operation, reserve=reserve)
     evidence = _native(attempt, operation)
+    if "destination_unavailable" in evidence:
+        provider = evidence.get("destination_unavailable")
+        if (
+            set(evidence) != {"destination_unavailable"}
+            or step != "plan"
+            or provider != switch["target"]["provider"]
+            or provider not in ("claude", "codex")
+        ):
+            raise ValueError("Invalid destination response.")
+        raise DestinationUnavailable(provider)
     if step == "proof":
         proof = direct._mapping(evidence.get("admission"))
         if (

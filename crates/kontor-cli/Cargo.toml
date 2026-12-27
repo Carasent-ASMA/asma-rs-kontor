@@ -17,12 +17,17 @@ path = "src/main.rs"
 
 [dependencies]
 clap = { workspace = true }
+clap_complete = { workspace = true }
 # Offline project settings, staged privately and published without replacing a destination.
 tempfile = { workspace = true }
 rustix = { workspace = true }
 serde_yaml_ng = { workspace = true }
 tokio = { workspace = true }
 serde_json = { workspace = true }
+# The configured commit-message service client (no redirects,
+# bounded response, same workspace reqwest as the Jira reader).
+reqwest = { workspace = true }
+url = { workspace = true }
 # KON-MVP-16: the command surface *is* the MCP tool registry. Depending on it is
 # what stops this crate growing a second route table; it also brings the one
 # loopback client and the one dispatch path, so a shell call and a tool call are
@@ -42,16 +47,26 @@ kontor-policy = { path = "../kontor-policy", version = "=0.3.0" }
 # ASMA-9240: the named chain preview reads its typed request (instants,
 # efforts and content hashes) through kontor-core's canonical serde types.
 kontor-core = { path = "../kontor-core", version = "=0.3.0" }
+# ASMA-9784: Git branch creation reads Jira as a person at a shell with a direct
+# read-only client, not a governed connector or a realm keychain entry.
+kontor-jira = { path = "../kontor-jira", version = "=0.3.0" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Image attachment OCR uses the system Vision framework in memory;
+# no temporary image files are written.
+objc2 = { workspace = true }
+objc2-foundation = { workspace = true }
+objc2-vision = { workspace = true, default-features = false, features = ["VNObservation", "VNRecognizeTextRequest", "VNRequest", "VNRequestHandler"] }
 
 [dev-dependencies]
 assert_cmd = { workspace = true }
 predicates = { workspace = true }
 serde_json = { workspace = true }
+futures = { workspace = true }
 axum = { workspace = true }
 kontor-api = { path = "../kontor-api", version = "=0.3.0" }
 kontor-daemon = { path = "../kontor-daemon", version = "=0.3.0" }
 kontor-profiles = { path = "../kontor-profiles", version = "=0.3.0" }
 kontor-runtime = { path = "../kontor-runtime", version = "=0.3.0" }
 kontor-store = { path = "../kontor-store", version = "=0.3.0" }
-reqwest = { workspace = true }
 tokio = { workspace = true }

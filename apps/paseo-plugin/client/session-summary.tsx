@@ -34,9 +34,9 @@ function SourceChip({ revision, colors }: { revision: SummaryRevision; colors: C
     style={{ gap: 2, paddingHorizontal: 10, paddingVertical: 6, borderRadius: 8, borderWidth: 1, borderColor: colors.border }}>
     <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
       <Icon name="FileText" size={16} color={colors.foreground} />
-      <Text numberOfLines={1} style={{ flex: 1, color: colors.foreground, fontSize: 12, fontWeight: "600" }}>{`${revision.sourceTitle} · r${revision.revision}`}</Text>
+      <Text numberOfLines={1} style={{ flex: 1, color: colors.foreground, fontSize: 12, lineHeight: 16, fontWeight: "600" }}>{`${revision.sourceTitle} · r${revision.revision}`}</Text>
     </View>
-    <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>{`Covers activity until ${cutoff === null ? revision.cutoff : exactTime(cutoff, clock.zone)}`}</Text>
+    <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{`Covers activity until ${cutoff === null ? revision.cutoff : exactTime(cutoff, clock.zone)}`}</Text>
   </View>;
 }
 
@@ -74,7 +74,7 @@ export function SummarySheet({ source, colors, attachUnavailable, onAttach, onCl
   const revision = state?.revision ?? null;
   useEffect(() => { if (revision) void write(revision); }, [revision?.summaryId, revision?.revision]);
   const copied = revision && copy?.summaryId === revision.summaryId && copy.revision === revision.revision ? copy : null;
-  const muted = { color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 } as const;
+  const muted = { color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 } as const;
   const banner = !state ? `Saving a summary of ${source.title}…` : !revision ? `The summary was not saved (${state.problem}). Nothing was copied.`
     : !copied ? `Saved r${revision.revision} · Copying…` : copied.problem === null ? `Copied to clipboard · Saved r${revision.revision} · Source linked`
     : `Saved r${revision.revision} · Not copied: ${copied.problem}. Use Copy again, or select the text below.`;
@@ -125,12 +125,12 @@ export function AttachSheet({ source, revision: given, colors, onClose }: {
   }, [source.id, given?.summaryId, given?.revision, available]);
   const current = available && state?.key === requestKey ? state : null;
   const revision = current?.revision ?? null;
-  const muted = { color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 } as const;
+  const muted = { color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 } as const;
   return <OperationSheet testID="attach-sheet" title="Choose attachment in destination" subtitle={source.title} colors={colors} onClose={onClose}
     footer={<SheetFooter colors={colors} note="No draft was changed here. Nothing was sent." secondary={{ testID: "attach-cancel", label: "Cancel", onPress: onClose }} />}>
     <Text role="status" style={muted}>{!available ? SUMMARY_ATTACHMENT_UNAVAILABLE : !current ? "Reading the saved revision…" : current.problem ?? "Saved revision ready to find in the native picker. Kontor has not changed a draft or verified a destination."}</Text>
     {revision ? <><SourceChip revision={revision} colors={colors} />
-      <Text selectable style={{ color: colors.foreground, fontSize: 12 }}>{revision.text}</Text></> : null}
+      <Text selectable style={{ color: colors.foreground, fontSize: 12, lineHeight: 16 }}>{revision.text}</Text></> : null}
     <Text style={muted}>{SUMMARY_ATTACHMENT_STEPS}</Text><Text style={muted}>{SUMMARY_ATTACHMENT_LIMIT}</Text>
   </OperationSheet>;
 }

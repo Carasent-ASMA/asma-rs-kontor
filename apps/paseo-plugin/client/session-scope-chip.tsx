@@ -2,7 +2,8 @@ import { Pressable, Text, View } from "react-native";
 import { Icon } from "@getpaseo/plugin/client/react-native";
 import { useControlHelp } from "./control-help";
 import { deskIcon } from "./desk-icon";
-import type { Colors } from "./page-controls";
+import { CONTROL_HEIGHT, type Colors } from "./page-controls";
+import { nativeFocus, outlineFrame, primaryInk } from "./session-status-ink";
 
 /** IDs remain the saved scope values; short captions supplement the icons on every input type.
  * Outside desks keeps "Other work" as its saved ID, distinct from the Other work association group.
@@ -20,6 +21,7 @@ export function SessionScopeChip({ choice, count, active, colors, disabled = fal
   choice: Shortcut; count: number | null; active: boolean; colors: Colors; disabled?: boolean;
   onFocus?: () => void; onBlur?: () => void; onPress(): void; testID?: string;
 }) {
+  const ink = active ? primaryInk(colors) : colors.foreground;
   const countLabel = count === null ? "desk count unavailable" : `${count} session${count === 1 ? "" : "s"}`;
   const explanation = count === null
     ? `${choice.help} The shared catalog does not carry session labels, so this desk count is unavailable. Search and other filters still apply.`
@@ -31,14 +33,14 @@ export function SessionScopeChip({ choice, count, active, colors, disabled = fal
     onFocus={() => { help.bindings.onFocus(); onFocus?.(); }} onBlur={() => { help.bindings.onBlur(); onBlur?.(); }}
     onPress={() => { help.dismiss(); onPress(); }}
     style={({ pressed, hovered, focused }: { pressed: boolean; hovered?: boolean; focused?: boolean }) => ({
-      minWidth: 58, minHeight: 44, paddingHorizontal: 7, paddingVertical: 4, alignItems: "center", justifyContent: "center", gap: 2,
-      borderRadius: 7, borderWidth: 2, borderColor: focused ? colors.foreground : active ? colors.accent : colors.border,
+      minWidth: 58, minHeight: CONTROL_HEIGHT, ...outlineFrame(colors, active || nativeFocus(focused), 8, 2), alignItems: "center", justifyContent: "center", gap: 2,
+      borderRadius: 7, ...(nativeFocus(focused) ? { borderColor: colors.foreground } : {}),
       backgroundColor: active || pressed || hovered ? colors.surface2 : colors.surface1, opacity: disabled ? 0.5 : pressed ? 0.7 : 1,
     })}>
     <View accessible={false} accessibilityElementsHidden importantForAccessibility="no-hide-descendants" style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-      <Icon name={choice.icon} size={16} color={colors.foreground} />
-      <Text style={{ color: colors.foreground, fontSize: 12, fontVariant: ["tabular-nums"] }}>{count ?? "—"}</Text>
+      <Icon name={choice.icon} size={16} color={ink} />
+      <Text style={{ color: ink, fontSize: 12, lineHeight: 16, fontVariant: ["tabular-nums"] }}>{count ?? "—"}</Text>
     </View>
-    <Text style={{ color: colors.foreground, fontSize: 10, fontWeight: active ? "600" : "400", textDecorationLine: active ? "underline" : "none" }}>{choice.caption}</Text>
+    <Text style={{ color: ink, fontSize: 12, lineHeight: 16, fontWeight: active ? "600" : "400" }}>{choice.caption}</Text>
   </Pressable>;
 }

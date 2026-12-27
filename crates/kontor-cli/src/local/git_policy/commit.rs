@@ -6,23 +6,23 @@ use serde::{Deserialize, Serialize};
 use serde_yaml_ng::Value;
 
 #[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Settings {
+    pub(crate) commit_types: Vec<String>,
+    pub(crate) subject_max_length: NonZeroU64,
+    pub(crate) ai_subject_max_length: NonZeroU64,
+    pub(crate) hook_subject_max_length: NonZeroU64,
+    pub(crate) summary_initial: Initial,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Initial {
+pub(crate) enum Initial {
     UppercaseAscii,
     Any,
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Settings {
-    commit_types: Vec<String>,
-    subject_max_length: NonZeroU64,
-    ai_subject_max_length: NonZeroU64,
-    hook_subject_max_length: NonZeroU64,
-    summary_initial: Initial,
-}
-
-pub(super) fn load(root: &Path) -> Result<Option<Settings>, &'static str> {
+pub(crate) fn load(root: &Path) -> Result<Option<Settings>, &'static str> {
     let path = root.join("orchestration/tooling.yml");
     match fs::symlink_metadata(&path) {
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
@@ -60,7 +60,7 @@ pub(super) fn load(root: &Path) -> Result<Option<Settings>, &'static str> {
 
 impl Settings {
     /// Conventional checkpoints use type, optional !, then optional (scope).
-    pub(super) fn conventional(&self, prefix: &str) -> Result<(), &'static str> {
+    pub(crate) fn conventional(&self, prefix: &str) -> Result<(), &'static str> {
         let kind = if let Some((kind, tail)) = prefix.split_once('(') {
             let scope = tail.strip_suffix(')').ok_or("invalid commit scope")?;
             if !scope.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
@@ -81,7 +81,7 @@ impl Settings {
         Ok(())
     }
 
-    pub(super) fn check(&self, subject: &str, summary: &str) -> Result<(), &'static str> {
+    pub(crate) fn check(&self, subject: &str, summary: &str) -> Result<(), &'static str> {
         if subject.ends_with('.') {
             return Err("commit subject must not end with a period");
         }

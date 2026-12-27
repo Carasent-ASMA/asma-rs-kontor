@@ -263,7 +263,7 @@ async function pass(width, height, theme, largeText, extra = {}) {
       othersChecked = true;
       const action = page.getByTestId('session-actions-agt_lsa_99101');
       await action.hover();
-      await page.waitForTimeout(200);
+      await page.waitForTimeout(1200);
       const hoverPanels = await page.getByTestId('control-help').count();
       await page.keyboard.press('Escape');
       await page.waitForTimeout(150);
@@ -359,9 +359,9 @@ async function pass(width, height, theme, largeText, extra = {}) {
       const floor = Math.min(uncapped, Math.max(0, screenRoot - (one.geometry.listTop ?? 0) - 4 - 112));
       gated('list-floor-1', listHeight >= floor - 0.5, `list ${Math.round(listHeight)}px vs floor ${Math.round(floor)}px (root ${Math.round(screenRoot)}px, uncapped ${Math.round(uncapped)}, listTop ${Math.round(one.geometry.listTop ?? 0)})`);
     }
-    // D1: the effects line is bounded to two lines (lineHeight 22; doubled at text200 — it must clip, not push).
+    // D1: the effects line is bounded to two lines (lineHeight 16; doubled at text200 — it must clip, not push).
     if (one.geometry.disclosure) {
-      const twoLineBound = largeText ? 2 * 44 + 2 : 2 * 22 + 2;
+      const twoLineBound = largeText ? 2 * 32 + 2 : 2 * 16 + 2;
       gated('effects-bounded-2-lines', one.geometry.disclosure.inlineHeight <= twoLineBound, `effects line ${Math.round(one.geometry.disclosure.inlineHeight)}px (unbounded at base renders ~25 lines)`);
       // R38 V2: the visible two-line text is what a screen reader reads — no host limit rides inline.
       gated('inline-line-text', one.geometry.disclosure.text === INLINE_LINE, `${one.geometry.disclosure.chars} chars, exactly "Take over: " + the effects sentence (limits only in the Limits popover)`);
@@ -643,7 +643,7 @@ async function activationPass() {
     // stale capture or an unscoped press exception would close it here instead.
     let s = await spot();
     await page.mouse.move(1, 1); await page.mouse.move(s.x, s.y);
-    await page.waitForTimeout(250);
+    await page.waitForTimeout(1250);
     const hoverPanels = await panels();
     await page.mouse.click(s.x, s.y);
     await page.waitForTimeout(250);
@@ -1229,7 +1229,7 @@ async function hostOfflinePass() {
     await page.getByTestId('sessions-list').waitFor({ timeout: 15000 });
     const action = page.getByTestId('session-actions-agt_lsa_99101');
     await action.hover();
-    await page.waitForTimeout(300);
+    await page.waitForTimeout(1300);
     const before = await page.getByTestId('control-help').count();
     await page.evaluate(() => window.__r38SetHostStatus('offline'));
     await page.waitForTimeout(1000);
