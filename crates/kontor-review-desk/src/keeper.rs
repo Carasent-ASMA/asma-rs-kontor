@@ -859,6 +859,12 @@ fn role_allowed(agent: &PaseoAgent) -> bool {
         .is_some_and(|role| matches!(role.as_str(), "LSA" | "TPM"))
 }
 
+// A known non-lead role ends the previous assignment. A missing role
+// leaves ownership unproven and must not trigger replacement.
+fn possible_lead(agent: &PaseoAgent) -> bool {
+    agent.archived_at.is_none() && (!agent.labels.contains_key("role") || role_allowed(agent))
+}
+
 // A ticket may have many pull requests. Neither a parent's identity nor
 // a previous delivery is evidence that a chat still owns this one.
 fn owns_pull(agent: &PaseoAgent, ticket: &str, reference: &str) -> bool {
@@ -959,7 +965,7 @@ async fn find_lead(
     let mut conflicting = false;
     if let Some(chat) = previous
         && let Some(agent) = fetch_exact(paseo, chat, folder).await?
-        && agent.archived_at.is_none()
+        && possible_lead(&agent)
     {
         if owns_pull(&agent, key, reference) {
             return Ok(Some((chat.to_owned(), "previous_handover")));
@@ -2656,13 +2662,9 @@ impl<'a> Keeper<'a> {
     }
 
     async fn verified_lead(&self, key: &str, chat: &str) -> Res<Option<PaseoAgent>> {
-        // A known non-lead role ends the previous assignment. A missing
-        // role or changed ownership is inconclusive and must not start a chat.
         let agent = fetch_exact(self.paseo, chat, &self.cfg.folder)
             .await?
-            .filter(|a| {
-                a.archived_at.is_none() && (!a.labels.contains_key("role") || role_allowed(a))
-            });
+            .filter(possible_lead);
         if let Some(a) = &agent {
             ensure(
                 self.tickets
@@ -8485,13 +8487,15 @@ mod tests {
     }
 
     fn tagged_review(pr: &mut Value, word: &str, state: &str, minute: i64) {
-        pr["body"] = json!("Description");
+        if !pr["body"].is_string() {
+            pr["body"] = json!("Description");
+        }
         pr["baseRefOid"] = json!("base");
         let scope = crate::room::PullRequest {
             repository: "example/demo".into(),
             number: 7,
             base: "base".into(),
-            body: "Description".into(),
+            body: pr["body"].as_str().unwrap().to_owned(),
             title: pr["title"].as_str().unwrap().to_owned(),
             head: pr["headRefOid"].as_str().unwrap().to_owned(),
         };
@@ -8680,6 +8684,70 @@ mod tests {
             assert_eq!(r.paseo.calls().len(), 1);
             assert!(r.state().prs["example/demo#7"].owner_ask.is_some());
         }
+    }
+
+    #[tokio::test]
+    async fn proof_trial_reports_a_confirmed_change_of_role_immediately() {
+        let mut r = rig(false);
+        r.cfg.only = vec!["example/demo#7".into()];
+        r.lead();
+        let mut pr = qa_pr(7, "KEY-1", "h");
+        add_comment(
+            &mut pr,
+            entry("c1", "alice", at(1), "Please check", "MEMBER"),
+        );
+        r.write(vec![pr.clone()]);
+        r.cyc(2).await.unwrap();
+        assert_eq!(handovers(&r.trial_logs()).len(), 1);
+        r.paseo
+            .inner
+            .lock()
+            .unwrap()
+            .agents
+            .get_mut("lead")
+            .unwrap()
+            .labels
+            .insert("role".into(), "tester".into());
+        add_comment(
+            &mut pr,
+            entry("c2", "alice", at(3), "Check again", "MEMBER"),
+        );
+        r.write(vec![pr]);
+        r.cyc(4).await.unwrap();
+        assert_eq!(handovers(&r.trial_logs()).len(), 1);
+        assert_eq!(
+            r.trial_state().prs["example/demo#7"]
+                .owner_ask
+                .as_ref()
+                .map(|a| a.reason),
+            Some(AskReason::NoLeadChat)
+        );
+        assert!(r.paseo.calls().is_empty());
+        assert!(r.paseo.run_commands().is_empty());
+    }
+
+    #[tokio::test]
+    async fn proof_an_empty_description_is_distinct_from_missing_scope() {
+        let mut r = rig(false);
+        r.cfg.only = vec!["example/demo#7".into()];
+        r.lead();
+        let mut pr = qa_pr(7, "KEY-1", "h");
+        pr["body"] = json!("");
+        tagged_review(&mut pr, "changes", "FAILURE", 1);
+        assert_eq!(pr["body"], json!(""));
+        let mut incomplete = pr.clone();
+        incomplete["body"] = Value::Null;
+        r.write(vec![incomplete.clone()]);
+        r.cyc(2).await.unwrap();
+        incomplete.as_object_mut().unwrap().remove("body");
+        r.write(vec![incomplete]);
+        r.cyc(3).await.unwrap();
+        assert!(handovers(&r.trial_logs()).is_empty());
+        r.write(vec![pr]);
+        r.cyc(4).await.unwrap();
+        r.cyc(5).await.unwrap();
+        assert_eq!(handovers(&r.trial_logs()), vec![vec!["tag"]]);
+        assert_eq!(r.trial_state().prs["example/demo#7"].desk_handed, 1);
     }
 
     fn qa_start(r: &mut Rig) {
