@@ -9,9 +9,11 @@ import { reportHours } from "../client/tokenomics-format";
 import { usageChange, usageWarning } from "../client/usage-overview";
 import { REPORT_MAX_BYTES, usageCsvExport } from "../server/tokenomics";
 import { readUsageView } from "../server/usage-ledger";
-import { tokenomicsQuerySchema, type TokenomicsQuery } from "../shared/tokenomics";
+import { tokenomicsLiveSchema, tokenomicsQuerySchema, type TokenomicsQuery } from "../shared/tokenomics";
 import { nextGroup, usageCsv, usageLedgerSchema, usageView, usageViewSchema, type UsageLedger } from "../shared/usage-ledger";
+import { formatElapsedSeconds, livePrOpenToMergeSeconds } from "../shared/tokenomics-stages";
 import { usageLedgerFixture } from "./fixtures/usage-ledger";
+import { tokenomicsLiveFixture } from "./fixtures/tokenomics";
 
 type Usage = Partial<TokenomicsQuery["usage"]>;
 const NOW = Date.parse("2026-11-30T18:00:00Z"), hour = (iso: string) => Math.floor(Date.parse(iso) / 3600000);
@@ -25,7 +27,7 @@ describe("Tokenomics usage overview", () => {
   it("shows all recorded work, including work outside every workstream, and compares equal periods", () => {
     const v = view();
     expect(v.period).toMatchObject({ from: "2026-11-01", to: "2026-11-30" });
-    expect(labels(v)).toEqual([["Build", 1500], ["No workstream", 250], ["Review desk", 250]]);
+    expect(labels(v)).toEqual([["Build", 1500], ["Review desk", 250], ["No workstream", 250]]);
     expect(v.totals).toMatchObject({ tokens: 2000, cost: 13, requests: 10, sessions: 4, unpriced: 250 });
     expect(v.series).toHaveLength(30); expect(v.series.reduce((a, s) => a + s.tokens, 0)).toBe(v.totals.tokens);
     // Daily checks began on 25 October; comparing with incomplete records before that would invent growth.
@@ -37,14 +39,14 @@ describe("Tokenomics usage overview", () => {
     expect(labels(epic)).toEqual([["DEMO-1", 1500]]); expect(epic.path[0]).toMatchObject({ label: "Build" });
     const tickets = view({ by: "ticket", path: [{ by: "ws", value: "build" }, { by: "epic", value: "DEMO-1" }] });
     expect(labels(tickets)).toEqual([["DEMO-2", 1000], ["DEMO-3", 500]]);
-    expect(tickets.rows[0]).toMatchObject({ title: "Cache the compiler", parts: [["SWE", 1000]] }); expect(tickets.totals.tokens).toBe(1500);
+    expect(tickets.rows[0]).toMatchObject({ title: "Cache the compiler", parts: [["SWE", 2]] }); expect(tickets.totals.tokens).toBe(1500);
     expect(labels(view({ by: "session", path: [{ by: "ws", value: "" }] }))).toEqual([["Quick question", 250]]);
     expect(nextGroup("ws", "build", [])).toBe("epic"); expect(nextGroup("ws", "", [])).toBe("session");
     expect(nextGroup("role", "SWE", [{ by: "ws" }, { by: "epic" }])).toBe("session");
   });
   it("splits every row by role, provider or tool without losing a token", () => {
     for (const split of ["role", "vendor", "tool"] as const) for (const by of ["ws", "epic", "ticket", "role", "model", "tool", "session"] as const)
-      for (const r of view({ by, split }).rows) expect(r.parts.reduce((a, p) => a + p[1], 0), `${by}/${split}/${r.label}`).toBe(r.totals.tokens);
+      for (const r of view({ by, split, measure: "tok" }).rows) expect(r.parts.reduce((a, p) => a + p[1], 0), `${by}/${split}/${r.label}`).toBe(r.totals.tokens);
     expect(view({ measure: "cost" }).rows[0]).toMatchObject({ label: "Build", parts: [["SWE", 4], ["QA", 6]] });
   });
   it("adds up agent hours in every total, and does without them in a ledger that has none", () => {
@@ -102,7 +104,7 @@ describe("Tokenomics usage overview", () => {
     expect([usageChange(150, 100), usageChange(50, 100), usageChange(5, 0), usageChange(5, null), usageChange(5000, 1)]).toEqual(["▲ 50%", "▼ 50%", "new", "", "▲ >10×"]);
   });
   it("limits rows on screen, states the rest, and exports all of them", () => {
-    const v = view({ rows: 1 }); expect(v.rows).toHaveLength(1); expect(v.rowCount).toBe(3); expect(v.rest).toBe(500);
+    const v = view({ rows: 1, measure: "tok" }); expect(v.rows).toHaveLength(1); expect(v.rowCount).toBe(3); expect(v.rest).toBe(500);
     const csv = usageCsv(usageLedgerFixture(), tokenomicsQuerySchema.parse({ usage: { rows: 1 } }), "rev");
     expect(csv).toContain('"build","Build","1500"'); expect(csv).toContain('"","No workstream","250"'); expect(csv).toContain("Checks missed");
     const compared = usageCsv(usageLedgerFixture(), tokenomicsQuerySchema.parse({ usage: { period: "14" } }), "rev"); expect(compared).toContain('"Checks missed in the previous period","10 Nov to 12 Nov; the comparison is approximate"');
@@ -123,5 +125,203 @@ describe("Tokenomics usage overview", () => {
       await rm(join(root, "_stats"), { recursive: true }); await symlink(outside, join(root, "_stats"));
       expect((await readUsageView(root, query)).status).toBe("unavailable");
     } finally { await rm(root, { recursive: true, force: true }); await rm(outside, { recursive: true, force: true }); }
+  });
+});
+
+function largeUsageLedger(tickets = 120, factsPerTicket = 84): UsageLedger {
+  const base = usageLedgerFixture(), roles = ["SWE", "QA", "REV", "DIRECT", "SA", "ECW", ""], workstreams: UsageLedger["workstreams"] = [["ws-0", "WS 0", "epics"], ["ws-1", "WS 1", "epics"], ["ws-2", "WS 2", "epics"]];
+  const sessions: UsageLedger["sessions"] = [], issues: UsageLedger["issues"] = {}, facts: UsageLedger["facts"] = [], active: number[] = [];
+  for (let i = 0; i < tickets; i += 1) {
+    const ticket = `SYN-${i + 1}`;
+    sessions.push([`s-${i}`, `Synthetic ticket ${i + 1}`, "Workspace", "Codex", "work", `ws-${i % 3}`, `EPIC-${(i % 7) + 1}`, ticket, roles[i % roles.length]!]);
+    issues[ticket] = [`Synthetic ticket ${i + 1}`, "In Progress"];
+    for (let j = 0; j < factsPerTicket; j += 1) {
+      const day = 2 + ((i + j) % 28), hour = 8 + ((j * 3 + i) % 12);
+      const at = Math.floor(Date.parse(`2026-11-${String(day).padStart(2, "0")}T${String(hour).padStart(2, "0")}:00:00Z`) / 3600000);
+      facts.push([at, i, (i + j) % base.models.length, 100, 200, 10, 0, 1, 0.1, 0]);
+      active.push(30 + ((i + j) % 7) * 10);
+    }
+  }
+  return { ...base, workstreams, issues, sessions, facts, active };
+}
+
+function liveDeliveryFixture() {
+  const live = tokenomicsLiveFixture(), delivery = live.delivery!;
+  delivery.asOf = "2026-11-30T15:00:00Z"; delivery.jira = true; delivery.errors = []; delivery.bots = ["demo-bot"];
+  delivery.issues = {
+    ...delivery.issues,
+    "DEMO-2": { t: "Task", s: "In Progress", cat: "indeterminate", sum: "Cache the compiler", c: "2026-11-01" },
+    "DEMO-3": { t: "Task", s: "Done", cat: "done", sum: "Measure it", c: "2026-11-01" },
+  };
+  const base = delivery.prs[0]!, pr = (over: Partial<typeof base>): typeof base => ({ ...base, a: "person-a", t: "Synthetic pull request", st: "merged", main: true, ...over });
+  delivery.prs = [
+    pr({ ref: "repo#10", t: "Cache compiler", hc: "2026-11-11T08:30:00Z", hm: "2026-11-11T12:00:00Z", keys: ["DEMO-2"] }),
+    pr({ ref: "repo#11", t: "Not the same key", hc: "2026-11-11T09:00:00Z", hm: "2026-11-11T10:00:00Z", keys: ["DEMO-2-extra"] }),
+    pr({ ref: "repo#12", t: "Bot PR", a: "demo-bot", hc: "2026-11-11T09:00:00Z", hm: "2026-11-11T10:00:00Z", keys: ["DEMO-2"] }),
+    pr({ ref: "repo#13", t: "Lowercase key", hc: "2026-11-11T09:00:00Z", hm: "2026-11-11T10:00:00Z", keys: ["demo-2"] }),
+    pr({ ref: "repo#14", t: "Open PR", st: "open", hc: "2026-11-20T09:00:00Z", hm: "2026-11-21T09:00:00Z", keys: ["DEMO-3"] }),
+    pr({ ref: "repo#15", t: "Merged with missing time", st: "merged", hc: "2026-11-20T10:00:00Z", hm: "not-a-time", keys: ["DEMO-3"] }),
+  ];
+  return live;
+}
+
+describe("live Tokenomics role timing and task timeline", () => {
+  it("reads validated live role aggregates and exact-key PR timestamps through the production reader", async () => {
+    const root = await mkdtemp(join(tmpdir(), "usage-live-"));
+    try {
+      await mkdir(join(root, "_stats"));
+      await writeFile(join(root, "_stats/usage.json"), JSON.stringify(usageLedgerFixture()));
+      await writeFile(join(root, "_stats/live.js"), `window.ASMA_LIVE=${JSON.stringify(liveDeliveryFixture())};`);
+      const query = tokenomicsQuerySchema.parse({ page: "ledger", usage: { period: "30", measure: "act", split: "role", by: "ticket" } });
+      const view = usageViewSchema.parse(await readUsageView(root, query));
+      expect(view.stages).toBeUndefined();
+      expect(view.roleTime).toBeDefined();
+      expect(view.roleTime!.scope.totalSeconds).toBe(13200);
+      expect(Math.round(view.totals.hours * 3600)).toBe(view.roleTime!.scope.totalSeconds);
+      for (const row of view.rows) expect(view.roleTime!.rows.find((entry) => entry.key === row.key)?.totalSeconds).toBe(Math.round(row.totals.hours * 3600));
+      expect(view.timelines).toBeDefined();
+      const timelines = Object.fromEntries(view.timelines!.rows.map((row) => [row.key, row]));
+      expect(Object.keys(timelines).sort()).toEqual(["DEMO-2", "DEMO-3"]);
+      expect(timelines["DEMO-2"]).toMatchObject({
+        summary: "Cache the compiler", ws: "build", wsLabel: "Build", epic: "DEMO-1", totalSeconds: 7200, roleSeconds: { SWE: 7200 },
+        days: [{ day: "2026-11-11", totalSeconds: 7200, roleSeconds: { SWE: 7200 } }], daysTruncated: false,
+        delivery: { status: "available", asOf: "2026-11-30T15:00:00Z", incomplete: false, issueFound: true, prsTruncated: false },
+      });
+      expect(timelines["DEMO-2"]!.delivery.prs.map((pr) => ({ ref: pr.ref, opened: pr.openedAt, merged: pr.mergedAt, state: pr.state }))).toEqual([
+        { ref: "repo#10", opened: "2026-11-11T08:30:00Z", merged: "2026-11-11T12:00:00Z", state: "merged" },
+      ]);
+      expect(timelines["DEMO-3"]!.delivery.prs.map((pr) => ({ ref: pr.ref, opened: pr.openedAt, merged: pr.mergedAt, state: pr.state }))).toEqual([
+        { ref: "repo#14", opened: "2026-11-20T09:00:00Z", merged: null, state: "open" },
+        { ref: "repo#15", opened: "2026-11-20T10:00:00Z", merged: null, state: "merged" },
+      ]);
+      expect(timelines["DEMO-2"]).not.toHaveProperty("release");
+      expect(JSON.stringify(timelines["DEMO-2"])).not.toContain("release");
+      const selected = usageViewSchema.parse(await readUsageView(root, tokenomicsQuerySchema.parse({
+        page: "ledger", usage: { period: "30", measure: "act", split: "role", by: "session", path: [{ by: "ws", value: "build" }, { by: "epic", value: "DEMO-1" }, { by: "ticket", value: "DEMO-2" }] },
+      })));
+      expect(selected.roleTime!.scope.totalSeconds).toBe(7200);
+      expect(selected.timelines!.rows.map((row) => row.key)).toEqual(["DEMO-2"]);
+      expect(selected.timelines!.rows[0]!.roleSeconds).toEqual({ SWE: 7200 });
+      const one = usageViewSchema.parse(await readUsageView(root, tokenomicsQuerySchema.parse({ page: "ledger", usage: { period: "30", measure: "act", split: "role", by: "ticket", rows: 1 } })));
+      expect(one.roleTime!.rows).toHaveLength(1);
+      expect(one.timelines!.rows.map((row) => row.key)).toEqual(["DEMO-2"]);
+
+      await writeFile(join(root, "_stats/live.js"), "not a valid assignment");
+      const missing = usageViewSchema.parse(await readUsageView(root, query));
+      expect(missing.roleTime!.scope.totalSeconds).toBe(13200);
+      expect(missing.timelines!.rows.find((row) => row.key === "DEMO-2")!.delivery).toMatchObject({ status: "unavailable", asOf: null, incomplete: false, issueFound: false, prs: [], prsTruncated: false });
+      const incompleteLive = liveDeliveryFixture(); incompleteLive.delivery!.jira = false;
+      await writeFile(join(root, "_stats/live.js"), `window.ASMA_LIVE=${JSON.stringify(incompleteLive)};`);
+      expect(usageViewSchema.parse(await readUsageView(root, query)).timelines!.rows.find((row) => row.key === "DEMO-2")!.delivery.incomplete).toBe(true);
+
+      await writeFile(join(root, "_stats/usage.json"), JSON.stringify({ ...usageLedgerFixture(), active: undefined }));
+      const older = usageViewSchema.parse(await readUsageView(root, query));
+      expect(older).toMatchObject({ timed: false });
+      expect(older).not.toHaveProperty("roleTime");
+      expect(older).not.toHaveProperty("timelines");
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
+  it("reads verified PR timestamps for elapsed merge duration and rejects invalid, date-only, impossible and out-of-order values", async () => {
+    const root = await mkdtemp(join(tmpdir(), "usage-live-duration-"));
+    try {
+      await mkdir(join(root, "_stats"));
+      await writeFile(join(root, "_stats/usage.json"), JSON.stringify(usageLedgerFixture()));
+      const live = liveDeliveryFixture(), delivery = live.delivery!, base = delivery.prs[0]!;
+      const pr = (over: Partial<typeof base>): typeof base => ({ ...base, a: "person-a", t: "Synthetic pull request", st: "merged", main: true, ...over });
+      delivery.prs = [
+        pr({ ref: "repo#30", hc: "2026-11-11T08:30:00Z", hm: "2026-11-11T12:00:00Z", keys: ["DEMO-2"] }),
+        pr({ ref: "repo#31", hc: "2026-11-12T09:00:00Z", hm: "2026-11-12T09:00:30Z", keys: ["DEMO-2"] }),
+        pr({ ref: "repo#32", hc: "2026-11-12T09:00:00.000Z", hm: "2026-11-12T09:00:00.400Z", keys: ["DEMO-2"] }),
+        pr({ ref: "repo#33", hc: "2026-11-12T09:00:00Z", hm: "not-a-time", keys: ["DEMO-2"] }),
+        pr({ ref: "repo#34", hc: "2026-11-12T09:00:00Z", hm: "2026-11-12T08:59:59Z", keys: ["DEMO-2"] }),
+        pr({ ref: "repo#35", hc: "2026-11-11", hm: "2026-11-12", keys: ["DEMO-2"] }),
+        pr({ ref: "repo#36", hc: "2026-11-12T09:00:00Z", hm: "2026-02-30T10:00:00Z", keys: ["DEMO-2"] }),
+        pr({ ref: "repo#37", hc: "2026-11-12T09:00:00Z", hm: null, keys: ["DEMO-2"] }),
+        pr({ ref: "repo#38", hc: "", hm: null, st: "open", keys: ["DEMO-2"] }),
+      ];
+      await writeFile(join(root, "_stats/live.js"), `window.ASMA_LIVE=${JSON.stringify(live)};`);
+      const query = tokenomicsQuerySchema.parse({ page: "ledger", usage: { period: "30", measure: "act", split: "role", by: "ticket" } });
+      const view = usageViewSchema.parse(await readUsageView(root, query));
+      const prs = Object.fromEntries(view.timelines!.rows.find((row) => row.key === "DEMO-2")!.delivery.prs.map((item) => [item.ref, item]));
+      expect(prs["repo#30"]).toMatchObject({ openedAt: "2026-11-11T08:30:00Z", mergedAt: "2026-11-11T12:00:00Z", state: "merged" });
+      expect(formatElapsedSeconds(livePrOpenToMergeSeconds(prs["repo#30"]!))).toBe("3 h 30 m");
+      expect(livePrOpenToMergeSeconds(prs["repo#31"]!)).toBe(30);
+      expect(formatElapsedSeconds(livePrOpenToMergeSeconds(prs["repo#31"]!))).toBe("30 s");
+      expect(formatElapsedSeconds(livePrOpenToMergeSeconds(prs["repo#32"]!))).toBe("1 s");
+      expect(prs["repo#33"]).toMatchObject({ openedAt: "2026-11-12T09:00:00Z", mergedAt: null });
+      expect(prs["repo#34"]).toMatchObject({ openedAt: "2026-11-12T09:00:00Z", mergedAt: null });
+      expect(prs["repo#35"]).toMatchObject({ openedAt: null, mergedAt: null });
+      expect(prs["repo#36"]).toMatchObject({ openedAt: "2026-11-12T09:00:00Z", mergedAt: null });
+      expect(prs["repo#37"]).toMatchObject({ openedAt: "2026-11-12T09:00:00Z", mergedAt: null });
+      expect(prs["repo#38"]).toMatchObject({ openedAt: null, mergedAt: null, state: "open" });
+      for (const ref of ["repo#33", "repo#34", "repo#35", "repo#36", "repo#37", "repo#38"]) expect(livePrOpenToMergeSeconds(prs[ref]!)).toBeNull();
+      for (const badAsOf of ["2026-11-30", "2026-02-30T10:00:00Z"]) {
+        const badObserved = liveDeliveryFixture(); badObserved.delivery!.asOf = badAsOf;
+        await writeFile(join(root, "_stats/live.js"), `window.ASMA_LIVE=${JSON.stringify(badObserved)};`);
+        const badView = usageViewSchema.parse(await readUsageView(root, query));
+        expect(badView.timelines!.rows.find((row) => row.key === "DEMO-2")!.delivery, badAsOf).toMatchObject({ asOf: null, incomplete: true });
+      }
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
+  it("handles a ledger above 10,000 facts with bounded aggregates and an empty period", async () => {
+    const root = await mkdtemp(join(tmpdir(), "usage-large-"));
+    try {
+      await mkdir(join(root, "_stats"));
+      const ledger = largeUsageLedger();
+      expect(ledger.facts.length).toBeGreaterThan(10_000);
+      await writeFile(join(root, "_stats/usage.json"), JSON.stringify(ledger));
+      const expectedSeconds = ledger.active!.reduce((total, seconds) => total + seconds, 0);
+      const byWs = new Map<string, number>();
+      for (const [i, fact] of ledger.facts.entries()) {
+        const ws = ledger.sessions[fact[1]]![5]!;
+        byWs.set(ws, (byWs.get(ws) ?? 0) + ledger.active![i]!);
+      }
+      const view = usageViewSchema.parse(await readUsageView(root, tokenomicsQuerySchema.parse({ page: "ledger", usage: { period: "30", measure: "act", split: "role", by: "ws" } })));
+      expect(view.stages).toBeUndefined();
+      expect(view.roleTime!.scope.totalSeconds).toBe(expectedSeconds);
+      expect(Math.round(view.totals.hours * 3600)).toBe(expectedSeconds);
+      expect(view.roleTime!.rows).toHaveLength(3);
+      for (const row of view.rows) expect(view.roleTime!.rows.find((entry) => entry.key === row.key)!.totalSeconds).toBe(byWs.get(row.key));
+      expect(JSON.stringify(view)).not.toContain('"facts"');
+      expect(JSON.stringify(view)).not.toContain('"s-0"');
+      expect(JSON.stringify(view).length).toBeLessThan(500_000);
+      const tickets = usageViewSchema.parse(await readUsageView(root, tokenomicsQuerySchema.parse({ page: "ledger", usage: { period: "30", measure: "act", split: "role", by: "ticket", rows: 100 } })));
+      expect(tickets.rows).toHaveLength(100);
+      expect(tickets.roleTime!.rows).toHaveLength(100);
+      expect(tickets.timelines!.rows).toHaveLength(50);
+      expect(tickets.timelines!.omitted).toBe(50);
+      expect(tickets.timelines!.rows.every((row) => row.delivery.status === "unavailable" && row.days.length > 0 && Math.abs(Object.values(row.roleSeconds).reduce((a, b) => a + b, 0) - row.totalSeconds) < 1e-6)).toBe(true);
+      expect(tickets.timelines!.rows.map((row) => row.key).every((key) => tickets.rows.some((row) => row.key === key))).toBe(true);
+      expect(JSON.stringify(tickets).length).toBeLessThan(1_000_000);
+      const empty = usageViewSchema.parse(await readUsageView(root, tokenomicsQuerySchema.parse({ page: "ledger", usage: { period: "1", measure: "act", split: "role", by: "ws" } })));
+      expect(empty.period).toMatchObject({ from: "2026-11-30", to: "2026-11-30" });
+      expect(empty.totals.hours).toBe(0);
+      expect(empty.rows).toEqual([]);
+      expect(empty.roleTime).toMatchObject({ hasRoleTime: true, scaleMaxSeconds: 0, scope: { totalSeconds: 0, roleSeconds: {}, epicOnlySeconds: 0, unattributedSeconds: 0 }, rows: [] });
+      expect(empty).not.toHaveProperty("timelines");
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
+  it("bounds PR evidence and active-day lists while keeping exact verified timestamps", () => {
+    const fixture = usageLedgerFixture();
+    const live = liveDeliveryFixture(), base = live.delivery!.prs[0]!;
+    live.delivery!.prs = Array.from({ length: 15 }, (_, i) => ({ ...base, ref: `repo#${20 + i}`, keys: ["DEMO-2"], hc: `2026-11-11T${String(8 + (i % 10)).padStart(2, "0")}:00:00Z`, hm: `2026-11-11T${String(18 + (i % 3)).padStart(2, "0")}:00:00Z` }));
+    const days: UsageLedger["facts"] = [], active: number[] = [];
+    for (let i = 0; i < 130; i += 1) {
+      const at = Math.floor(Date.parse(`2026-01-${String(1 + (i % 28)).padStart(2, "0")}T10:00:00Z`) / 3600000) + Math.floor(i / 28) * 28 * 24;
+      days.push([at, 0, 0, 100, 0, 0, 0, 1, 0, 0]); active.push(60);
+    }
+    const long = { ...fixture, generated: "2026-05-20T16:00:00+00:00", newest: "2026-05-20T15:00:00+00:00", facts: days, active };
+    const view = usageViewSchema.parse(usageView(usageLedgerSchema.parse(long), tokenomicsQuerySchema.parse({ page: "ledger", usage: { period: "all", measure: "act", split: "role", by: "ticket" } }), "fixture", undefined, NOW, live.delivery));
+    expect(view.timelines!.rows).toHaveLength(1);
+    const timeline = view.timelines!.rows[0]!;
+    expect(timeline.delivery.prs).toHaveLength(12);
+    expect(timeline.delivery.prsTruncated).toBe(true);
+    expect(timeline.days).toHaveLength(120);
+    expect(timeline.daysTruncated).toBe(true);
+    expect(Date.parse(timeline.days[0]!.day)).toBeLessThan(Date.parse(timeline.days.at(-1)!.day));
+    for (const pr of timeline.delivery.prs) { expect(pr.openedAt).not.toBeNull(); expect(pr.mergedAt).not.toBeNull(); }
   });
 });

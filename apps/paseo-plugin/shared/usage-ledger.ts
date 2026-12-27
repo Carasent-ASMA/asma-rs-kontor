@@ -1,7 +1,23 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
-import { tokenomicsQuerySchema, type TokenomicsQuery } from "./tokenomics";
+import { tokenomicsQuerySchema, type TokenomicsLive, type TokenomicsQuery } from "./tokenomics";
 import { addDays, dayOf, osloMidnight, periodDays, tokenomicsCsv } from "./tokenomics-model";
+import {
+  LIVE_TIMELINE_DAYS,
+  LIVE_TIMELINE_LIMIT,
+  LIVE_TIMELINE_PRS,
+  ROLE_TIME_SCOPES,
+  liveRoleTimingSchema,
+  liveTimelinesSchema,
+  parseTimestamp,
+  roleTimeOrder,
+  stageTimingSchema,
+  type LiveRoleTiming,
+  type LiveTicketTimeline,
+  type LiveTimelines,
+  type LiveTimelinePr,
+  type RoleTimeBreakdown,
+} from "./tokenomics-stages";
 
 /** Every recorded request counted once (pipeline/usage_ledger.py). Values are positional; see its docstring. */
 const text = z.string().max(8192), count = z.number().finite().nonnegative(), index = count.int();
@@ -53,6 +69,12 @@ export const usageViewSchema = z.object({
   path: z.array(z.object({ by: text, value: text, label: text, title: text })),
   coverage: z.object({ epic: count, workstream: count, unpricedModels: z.array(text), gaps: z.array(z.tuple([text, text])), priorGaps: z.array(z.tuple([text, text])), since: text, partialBefore: z.boolean(), tools: z.array(z.object({ name: text, tokens: count, last: text })) }),
   options: z.object({ period: z.array(z.object({ value: text, label: text })) }),
+  /** Compact live aggregates from the ledger's recorded active seconds; absent when the ledger is untimed. */
+  roleTime: liveRoleTimingSchema.optional(),
+  /** Compact live task timelines for visible task rows or a selected task; no raw delivery or stage records. */
+  timelines: liveTimelinesSchema.optional(),
+  /** Synthetic rich demo data, supplied only by the tokenomics-stages scenario; live reads leave it absent. */
+  stages: stageTimingSchema.optional(),
 });
 export type UsageView = z.infer<typeof usageViewSchema>;
 export const readUsage = defineRpc({ name: "tokenomics.usage", input: tokenomicsQuerySchema, output: usageViewSchema });
@@ -72,9 +94,40 @@ export const emptyUsage = (message: string): UsageView => ({ status: "unavailabl
 
 /** A ledger without working time cannot rank by it. */
 const measureOf = (d: UsageLedger, q: TokenomicsQuery) => q.usage.measure === "act" && !d.active ? "tok" : q.usage.measure;
+const ROLE_SCOPE_SET = new Set<string>(ROLE_TIME_SCOPES);
+type RoleAccumulator = { totalSeconds: number; roleSeconds: Map<string, number>; epicOnlySeconds: number; epicOnlyRoles: Map<string, number>; unattributedSeconds: number; unattributedRoles: Map<string, number> };
+const emptyRoleAccumulator = (): RoleAccumulator => ({ totalSeconds: 0, roleSeconds: new Map(), epicOnlySeconds: 0, epicOnlyRoles: new Map(), unattributedSeconds: 0, unattributedRoles: new Map() });
+const emptyRoleBreakdown = (): RoleTimeBreakdown => ({ totalSeconds: 0, roleSeconds: {}, epicOnlySeconds: 0, epicOnlyRoles: {}, unattributedSeconds: 0, unattributedRoles: {} });
+const addSeconds = (map: Map<string, number>, key: string, seconds: number): void => { map.set(key, (map.get(key) ?? 0) + seconds); };
+const roleKeyOf = (s: Session): string => (s[8] || "OTHER").slice(0, 120);
+function addRoleFact(target: RoleAccumulator, role: string, seconds: number, s: Session): void {
+  if (!(seconds > 0)) return;
+  target.totalSeconds += seconds;
+  addSeconds(target.roleSeconds, role, seconds);
+  const epic = s[6] ?? "", ticket = s[7] ?? "";
+  if (!ticket && epic) { target.epicOnlySeconds += seconds; addSeconds(target.epicOnlyRoles, role, seconds); }
+  if (!(s[5] ?? "")) { target.unattributedSeconds += seconds; addSeconds(target.unattributedRoles, role, seconds); }
+}
+function orderedRoleSeconds(map: Map<string, number>, order: readonly string[]): Record<string, number> {
+  const out: Record<string, number> = {}, seen = new Set(order);
+  for (const role of order) { const seconds = map.get(role); if (seconds !== undefined) out[role] = seconds; }
+  for (const [role, seconds] of map) if (!seen.has(role)) out[role] = seconds;
+  return out;
+}
+function breakdownOf(acc: RoleAccumulator, order: readonly string[]): RoleTimeBreakdown {
+  return {
+    totalSeconds: acc.totalSeconds,
+    roleSeconds: orderedRoleSeconds(acc.roleSeconds, order),
+    epicOnlySeconds: acc.epicOnlySeconds,
+    epicOnlyRoles: orderedRoleSeconds(acc.epicOnlyRoles, order),
+    unattributedSeconds: acc.unattributedSeconds,
+    unattributedRoles: orderedRoleSeconds(acc.unattributedRoles, order),
+  };
+}
+const validTimestamp = (value: string | null | undefined): string | null => typeof value === "string" && parseTimestamp(value) !== null ? value : null;
 /** Checks run once a day; after a day and a half one was missed, as in the collector's own list of gaps. */
 const CHECK_LATE_MS = 36 * 3600_000;
-export function usageView(d: UsageLedger, q: TokenomicsQuery, revision: string, limit = q.usage.rows, now = Date.now()): UsageView {
+export function usageView(d: UsageLedger, q: TokenomicsQuery, revision: string, limit = q.usage.rows, now = Date.now(), delivery?: TokenomicsLive["delivery"] | null): UsageView {
   const { by, split, path } = q.usage, measure = measureOf(d, q), generated = Date.parse(d.generated), today = dayOf(generated);
   const first = d.facts.length ? dayOf(d.facts[0]![0] * 3600000) : today;
   const chosen = periodDays({ period: q.usage.period }, today), from = chosen?.[0] ?? first, to = chosen && chosen[1] < today ? chosen[1] : today;
@@ -109,17 +162,22 @@ export function usageView(d: UsageLedger, q: TokenomicsQuery, revision: string, 
   const missed = gaps.filter(([a, b]) => b > lo && a < hi), days = (list: typeof gaps) => list.map(([a, b]): [string, string] => [day(dayOf(a * 3600000)), day(dayOf(b * 3600000))]);
   const series = starts.map((s) => ({ ...s, tokens: 0, cost: 0, hours: 0, requests: 0, parts: new Map<string, number>() }));
 
-  const total = blank(), prior = blank(), rows = new Map<string, { sum: Sum; prior: number; parts: Map<string, number>; session: Session; last: number }>();
+  const total = blank(), prior = blank(), rows = new Map<string, { sum: Sum; prior: number; parts: Map<string, number>; session: Session; last: number; role?: RoleAccumulator }>();
   const tools = new Map<string, { tokens: number; last: number }>(), unpriced = new Map<string, number>();
-  let epic = 0, workstream = 0;
+  const roleSupportedByPath = !path.some((step) => !ROLE_SCOPE_SET.has(step.by)), unsupportedRoleStep = path.find((step) => !ROLE_SCOPE_SET.has(step.by));
+  const roleRowsSupported = roleSupportedByPath && ROLE_SCOPE_SET.has(by);
+  const roleScope = emptyRoleAccumulator(), ledgerRoles = new Set<string>();
+  let hasActiveTime = false, epic = 0, workstream = 0;
   for (const [i, f] of d.facts.entries()) {
-    const s = d.sessions[f[1]]!, hours = (d.active?.[i] ?? 0) / 3600;
+    const s = d.sessions[f[1]]!, activeSeconds = d.active?.[i] ?? 0, hours = activeSeconds / 3600, role = roleKeyOf(s);
+    if (activeSeconds > 0) { hasActiveTime = true; ledgerRoles.add(role); }
     if (f[0] >= hi || f[0] < (priorLo ?? lo) || (f[0] < lo && f[0] >= lo - ahead) || !inPath(s, f)) continue;
     const key = valueOf(by, s, f);
-    let r = rows.get(key); if (!r) rows.set(key, r = { sum: blank(), prior: 0, parts: new Map(), session: s, last: 0 });
+    let r = rows.get(key); if (!r) rows.set(key, r = { sum: blank(), prior: 0, parts: new Map(), session: s, last: 0, ...(roleRowsSupported ? { role: emptyRoleAccumulator() } : {}) });
     if (f[0] < lo) { add(prior, f, hours); r.prior += size(f, hours); continue; }
     const part = partOf(s, f), value = size(f, hours), tokens = tokensOf(f);
     add(total, f, hours); add(r.sum, f, hours); r.last = Math.max(r.last, f[0]); r.parts.set(part, (r.parts.get(part) ?? 0) + value);
+    if (roleSupportedByPath) { addRoleFact(roleScope, role, activeSeconds, s); if (r.role) addRoleFact(r.role, role, activeSeconds, s); }
     const b = series[bucketOf(f[0])]!;
     b.tokens += tokens; b.cost += f[8]; b.hours += hours; b.requests += f[7]; b.parts.set(part, (b.parts.get(part) ?? 0) + value);
     if (s[6]) epic += tokens; if (s[5]) workstream += tokens;
@@ -131,6 +189,94 @@ export function usageView(d: UsageLedger, q: TokenomicsQuery, revision: string, 
   const noteOf = (key: string, r: (typeof ranked)[number][1]) => by === "session" ? [splitName("role", r.session[8]), r.session[3], `last ${day(dayOf(r.last * 3600000))}`].join(" · ")
     : [key && (by === "epic" || by === "ticket") ? d.issues[key]?.[1] ?? "" : "", `${r.sum.ids.size.toLocaleString("en-US")} ${r.sum.ids.size === 1 ? "session" : "sessions"}`].filter(Boolean).join(" · ");
   const months: string[] = []; for (let m = today.slice(0, 7); m >= first.slice(0, 7); m = addDays(`${m}-01`, -1).slice(0, 7)) months.push(m);
+  const roleOrder = roleTimeOrder(ledgerRoles), visibleRows = ranked.slice(0, limit);
+  let roleTime: LiveRoleTiming | undefined;
+  if (d.active !== undefined) {
+    const roleRows = roleRowsSupported ? visibleRows.map(([key, r]) => ({ key, ...breakdownOf(r.role ?? emptyRoleAccumulator(), roleOrder) })) : [];
+    const scope = roleSupportedByPath ? breakdownOf(roleScope, roleOrder) : emptyRoleBreakdown();
+    roleTime = {
+      supported: roleSupportedByPath, unsupportedBy: unsupportedRoleStep?.by ?? null, rowsSupported: roleRowsSupported,
+      hasRoleTime: hasActiveTime, roleOrder, scaleMaxSeconds: roleRows.reduce((max, row) => Math.max(max, row.totalSeconds), scope.totalSeconds),
+      scope, rows: roleRows,
+    };
+  }
+  const selectedTicketKey = path.find((step) => step.by === "ticket" && step.value)?.value ?? null;
+  let timelines: LiveTimelines | undefined;
+  if (roleTime && roleSupportedByPath && (by === "ticket" || selectedTicketKey !== null)) {
+    const visibleTicketKeys = by === "ticket" && roleRowsSupported ? visibleRows.map(([key]) => key).filter((key) => key !== "") : [];
+    const orderedKeys: string[] = [];
+    if (selectedTicketKey !== null && roleTime.supported) orderedKeys.push(selectedTicketKey);
+    for (const key of visibleTicketKeys) if (!orderedKeys.includes(key)) orderedKeys.push(key);
+    const includedKeys = orderedKeys.slice(0, LIVE_TIMELINE_LIMIT), includedSet = new Set(includedKeys);
+    const omitted = visibleTicketKeys.filter((key) => !includedSet.has(key)).length;
+    if (includedKeys.length) {
+      const deliverySource = delivery ?? null, available = deliverySource !== null;
+      const deliveryAsOf = available ? validTimestamp(deliverySource.asOf) : null;
+      const deliveryIncomplete = Boolean(deliverySource && (!deliverySource.jira || deliverySource.errors.length > 0 || deliveryAsOf === null));
+      const bots = new Set(deliverySource?.bots ?? []), prsByKey = new Map<string, { items: LiveTimelinePr[]; shipped: Set<string>; total: number }>();
+      if (deliverySource) for (const p of deliverySource.prs) {
+        if (bots.has(p.a)) continue;
+        const matchingKeys = [...new Set(p.keys)].filter((key) => includedSet.has(key));
+        if (!matchingKeys.length) continue;
+        const ref = p.ref.trim().slice(0, 120); if (!ref) continue;
+        const openedAt = validTimestamp(p.hc);
+        let mergedAt = p.st === "merged" ? validTimestamp(p.hm) : null;
+        if (openedAt && mergedAt && Date.parse(mergedAt) < Date.parse(openedAt)) mergedAt = null;
+        const item: LiveTimelinePr = { ref, title: p.t.slice(0, 200), state: p.st.slice(0, 40), openedAt, mergedAt };
+        for (const key of matchingKeys) {
+          let acc = prsByKey.get(key);
+          if (!acc) { acc = { items: [], shipped: new Set<string>(), total: 0 }; prsByKey.set(key, acc); }
+          if (acc.shipped.has(ref)) continue;
+          acc.shipped.add(ref); acc.total += 1; if (acc.items.length < LIVE_TIMELINE_PRS) acc.items.push(item);
+        }
+      }
+      const pathWs = path.find((step) => step.by === "ws")?.value ?? "", pathEpic = path.find((step) => step.by === "epic")?.value ?? null;
+      const meta = new Map<string, { ws: string; epic: string | null }>();
+      if (by === "ticket" && roleRowsSupported) for (const [key, row] of visibleRows) if (includedSet.has(key)) meta.set(key, { ws: row.session[5] ?? "", epic: row.session[6] ?? null });
+      if (selectedTicketKey !== null && !meta.has(selectedTicketKey) && (pathWs || pathEpic)) meta.set(selectedTicketKey, { ws: pathWs, epic: pathEpic });
+      const dayMaps = new Map<string, Map<string, { totalSeconds: number; roleSeconds: Map<string, number> }>>();
+      for (const [i, f] of d.facts.entries()) {
+        const s = d.sessions[f[1]]!;
+        if (f[0] < lo || f[0] >= hi || !inPath(s, f)) continue;
+        const ticketKey = s[7] ?? ""; if (!includedSet.has(ticketKey)) continue;
+        if (!meta.has(ticketKey)) meta.set(ticketKey, { ws: s[5] ?? "", epic: s[6] ?? null });
+        const activeSeconds = d.active?.[i] ?? 0; if (!(activeSeconds > 0)) continue;
+        const day = dayOf(f[0] * 3600000);
+        let byDay = dayMaps.get(ticketKey); if (!byDay) dayMaps.set(ticketKey, byDay = new Map());
+        let acc = byDay.get(day); if (!acc) byDay.set(day, acc = { totalSeconds: 0, roleSeconds: new Map() });
+        acc.totalSeconds += activeSeconds; addSeconds(acc.roleSeconds, roleKeyOf(s), activeSeconds);
+      }
+      if ([...includedSet].some((key) => !meta.has(key))) {
+        for (const s of d.sessions) {
+          const key = s[7] ?? "";
+          if (key && includedSet.has(key) && !meta.has(key)) meta.set(key, { ws: s[5] ?? "", epic: s[6] ?? null });
+          if ([...includedSet].every((candidate) => meta.has(candidate))) break;
+        }
+      }
+      const workstreams = new Map(d.workstreams.map(([key, name]) => [key, name]));
+      const rowBreakdowns = new Map(roleTime.rows.map(({ key, ...breakdown }) => [key, breakdown] as const));
+      const rowsOut: LiveTicketTimeline[] = includedKeys.map((key) => {
+        const breakdown = selectedTicketKey !== null ? roleTime!.scope : rowBreakdowns.get(key) ?? emptyRoleBreakdown();
+        const info = meta.get(key) ?? { ws: pathWs, epic: pathEpic }, ws = info.ws ?? "", epic = info.epic ?? null;
+        const allDays = [...(dayMaps.get(key) ?? new Map())].sort(([a], [b]) => a.localeCompare(b));
+        const keptDays = allDays.length > LIVE_TIMELINE_DAYS ? allDays.slice(-LIVE_TIMELINE_DAYS) : allDays;
+        const prs = [...(prsByKey.get(key)?.items ?? [])].sort((a, b) => (a.openedAt === null ? Infinity : Date.parse(a.openedAt)) - (b.openedAt === null ? Infinity : Date.parse(b.openedAt)) || a.ref.localeCompare(b.ref));
+        return {
+          key, summary: (d.issues[key]?.[0] ?? deliverySource?.issues[key]?.sum ?? "").slice(0, 240),
+          ws: ws.slice(0, 64), wsLabel: (workstreams.get(ws) ?? ws).slice(0, 120), epic: epic ? epic.slice(0, 64) : null,
+          totalSeconds: breakdown.totalSeconds, roleSeconds: { ...breakdown.roleSeconds },
+          days: keptDays.map(([day, acc]) => ({ day, totalSeconds: acc.totalSeconds, roleSeconds: orderedRoleSeconds(acc.roleSeconds, roleOrder) })),
+          daysTruncated: allDays.length > LIVE_TIMELINE_DAYS,
+          delivery: {
+            status: available ? "available" : "unavailable", asOf: deliveryAsOf, incomplete: deliveryIncomplete,
+            issueFound: Boolean(deliverySource && Object.hasOwn(deliverySource.issues, key)),
+            prs, prsTruncated: (prsByKey.get(key)?.total ?? 0) > prs.length,
+          },
+        };
+      });
+      timelines = { rows: rowsOut, omitted };
+    }
+  }
   return {
     status: "ready", message: "", revision, generated: d.generated, newest: d.newest, jiraBase: d.jiraBase.startsWith("https://") ? d.jiraBase : "",
     period: { from, to, label: from === to ? day(from) : `${day(from)} – ${day(to)}`, prior: priorLo === null ? null : length > 1 ? `the ${length} days before` : ahead > 0 ? "the day before, up to the same hour" : "the day before" },
@@ -143,6 +289,8 @@ export function usageView(d: UsageLedger, q: TokenomicsQuery, revision: string, 
     coverage: { epic, workstream, unpricedModels: [...unpriced].sort((a, b) => b[1] - a[1]).map(([m]) => m), gaps: days(missed), priorGaps: priorLo === null ? [] : days(gaps.filter(([a, b]) => b > priorLo && a < lo && !(b > lo && a < hi))), since: day(since), partialBefore: from < since,
       tools: [...tools].sort((a, b) => b[1].tokens - a[1].tokens).map(([name, t]) => ({ name, tokens: t.tokens, last: day(dayOf(t.last * 3600000)) })) },
     options: { period: periods(today === dayOf(now) ? "Today" : `Last day (${day(today)})`, months) },
+    ...(roleTime ? { roleTime } : {}),
+    ...(timelines ? { timelines } : {}),
   };
 }
 
