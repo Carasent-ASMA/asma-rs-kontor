@@ -522,9 +522,35 @@ describe("Tokenomics Overview page", () => {
     tapId("ticket-scope-timeline-toggle-DEMO-2"); await until(() => document.querySelector('[data-testid="live-ticket-timeline-DEMO-2"]'));
     const detail = panelText("live-ticket-timeline-DEMO-2");
     expect(detail).toContain("11 Nov 2026"); expect(detail).toContain("Implementation 2 h");
-    expect(detail).toContain("Delivery metadata unavailable; PR timestamps are missing.");
+    expect(panelText("live-timeline-prs-DEMO-2")).toContain("Delivery metadata unavailable; PR timestamps are missing.");
+    expect(detail.split("Delivery metadata unavailable").length - 1).toBe(1);
+    expect(detail).toContain("Issue coverage is unknown; issue evidence is missing.");
+    expect(detail.split("Issue coverage is unknown; issue evidence is missing.").length - 1).toBe(1);
+    expect(detail).not.toContain("PR opened and merged timestamps and issue evidence are missing.");
     expect(detail).toContain("No verified release timestamp is collected for live timelines");
+    expect(detail.split("No verified release timestamp is collected for live timelines; release time is not inferred.").length - 1).toBe(1);
     expect(document.querySelector('[data-testid="stage-timeline-chart"]')).toBeNull();
+  });
+
+  it("keeps the no-PR fact once in Pull requests and retains issue coverage in Missing evidence", async () => {
+    const delivery = liveDelivery();
+    delivery.prs = [];
+    delete delivery.issues["DEMO-2"];
+    open({ answer: (query) => usageView(usageLedgerFixture(), query, "fixture", undefined, now, delivery), initial: { usage: { by: "ticket" } } });
+    await until(() => panelText("role-row-duration-DEMO-2") === "2 h");
+    tapId("ticket-timeline-toggle-DEMO-2"); await until(() => document.querySelector('[data-testid="live-ticket-timeline-DEMO-2"]'));
+    const detail = panelText("live-ticket-timeline-DEMO-2");
+    const prsText = panelText("live-timeline-prs-DEMO-2"), missingText = panelText("live-timeline-missing-DEMO-2");
+    const noPr = "No PR evidence for DEMO-2 in the delivery snapshot.";
+    const issueCoverage = "No delivery issue record found for DEMO-2; PRs match its exact issue key only.";
+    expect(prsText).toContain(noPr);
+    expect(missingText).not.toContain(noPr);
+    expect(prsText).not.toContain(issueCoverage);
+    expect(missingText).toContain(issueCoverage);
+    expect(detail.split(noPr).length - 1).toBe(1);
+    expect(detail.split(issueCoverage).length - 1).toBe(1);
+    expect(detail).not.toContain("Delivery metadata unavailable");
+    expect(detail.split("No verified release timestamp is collected for live timelines; release time is not inferred.").length - 1).toBe(1);
   });
 
   it("keeps only bounded live timelines and tells a visible task how to inspect an omitted one", async () => {

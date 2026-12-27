@@ -398,11 +398,10 @@ export function LiveTicketTimeline({ timeline, colors, compact, onClose }: { tim
   const roles = liveRoleText(timeline.roleSeconds);
   const missing: string[] = [];
   const addMissing = (text: string): void => { if (!missing.includes(text)) missing.push(text); };
-  if (timeline.delivery.status === "unavailable") addMissing("Delivery metadata unavailable; PR opened and merged timestamps and issue evidence are missing.");
+  if (timeline.delivery.status === "unavailable") addMissing("Issue coverage is unknown; issue evidence is missing.");
   else {
     if (timeline.delivery.incomplete) addMissing("Delivery collection is incomplete or its observation time is unknown; PR evidence may be missing.");
     if (!timeline.delivery.issueFound) addMissing(`No delivery issue record found for ${timeline.key}; PRs match its exact issue key only.`);
-    if (!timeline.delivery.prs.length) addMissing(`No PR evidence for ${timeline.key} in the delivery snapshot.`);
     if (timeline.delivery.prsTruncated) addMissing(`Only the first ${timeline.delivery.prs.length} PRs for ${timeline.key} are shown; more exist in the delivery snapshot.`);
     if (timeline.delivery.prs.some((pr) => pr.openedAt === null || (pr.state === "merged" && pr.mergedAt === null))) addMissing("Some shown PRs lack a verified opened or merged timestamp; missing times are marked not verified.");
   }
