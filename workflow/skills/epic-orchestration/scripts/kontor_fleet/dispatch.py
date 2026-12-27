@@ -3422,6 +3422,9 @@ def _dispatch(
             if bundle_role and "reuse" not in attempt:
                 _check_verified_qa(place)
             check_handoff(path, host, route)
+            if bundle_role and "reuse" not in attempt:
+                # The handoff read can outlive an instruction or checkout change.
+                _require_clean_checkout(place)
             if require_watch:
                 guard()
             if bundle_role and watch and not require_watch:
@@ -3440,9 +3443,13 @@ def _dispatch(
                 with guidance._history(project, wait=False) as db:
                     _check_pending(db, goal, slot, state)
                 _release_guarded(project, goal, state, authorize)
+            if initiator is not None or bundle_role:
                 _deadline(place)
                 route_window = route["receipt"]["body"]["selected_validity"]
-                _deadline({"expires_at": route_window["valid_until"]})
+                _deadline(
+                    {"expires_at": route_window["valid_until"]},
+                    _CHECKS_EXPIRED if bundle_role else "Placement window expired.",
+                )
             if "reuse" not in attempt:
                 if "correction" in attempt:
                     if correction_ready(
@@ -3591,6 +3598,9 @@ def _dispatch(
             ):
                 require(route[key] == fresh[key], "Placement changed before delivery.")
             check_handoff(path, host, fresh)
+            if bundle_role:
+                # Recheck after native readiness and route reads, before final authorization.
+                _require_clean_checkout(place)
             if enrolled:
                 guard()
                 if not require_watch:

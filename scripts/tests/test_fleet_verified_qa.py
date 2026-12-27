@@ -1128,7 +1128,64 @@ class WatchedReviewFixture(unittest.TestCase):
             return dict(fired=fired, ready=ready, outcome=outcome, sends=len(self.sends))
 
 
-class WatchedQARecovery(WatchedReviewFixture):
+class BundleDriftChecks:
+    """Inject changes after the first instruction read, before the native effect."""
+
+    def test_route_expiring_before_placement_prevents_start(self):
+        clock, advance = self.advancing_clock()
+        self.placement["expires_at"] = "2101-01-01T00:00:00Z"
+        self.place.write_text(json.dumps(self.placement))
+        original = dispatch.direct.resolve_direct
+
+        def shorter_route(*args, **kwargs):
+            route = original(*args, **kwargs)
+            route["receipt"]["body"]["selected_validity"]["valid_until"] = "2099-01-01T00:00:00Z"
+            return route
+
+        with (
+            patch.object(dispatch, "datetime", clock),
+            patch.object(dispatch.direct, "resolve_direct", shorter_route),
+            self.assertRaisesRegex(ValueError, "checks took longer"),
+        ):
+            self.deliver_during("placing", advance)
+        self.assertEqual(self.fired, ["placing"])
+        self.assertEqual(self.agents, [])
+        self.assertEqual(self.sends, [])
+
+    def test_placing_rechecks_instruction_identity_before_start(self):
+        def rewrite(_place):
+            source = (self.bundle / "links" / "0001").resolve(strict=True)
+            source.write_bytes(source.read_bytes())
+
+        with self.assertRaisesRegex(ValueError, "owner pin"):
+            self.deliver_during("placing", rewrite)
+        self.assertEqual(self.fired, ["placing"])
+        self.assertEqual(self.agents, [])
+        self.assertEqual(self.sends, [])
+
+    def test_release_rechecks_instruction_identity_before_work(self):
+        def relink(_place):
+            link = self.bundle / "links" / "0001"
+            target = os.readlink(link)
+            link.unlink()
+            link.symlink_to(target)
+
+        with self.assertRaisesRegex(ValueError, "owner pin"):
+            self.deliver_during("release", relink)
+        self.assertEqual(self.fired, ["release"])
+        self.assertEqual(self.sends, [])
+
+    def test_release_rechecks_checkout_before_work(self):
+        def edit(_place):
+            (self.cwd / "module.txt").write_text("changed during readiness")
+
+        with self.assertRaisesRegex(ValueError, "Checkout changed"):
+            self.deliver_during("release", edit)
+        self.assertEqual(self.fired, ["release"])
+        self.assertEqual(self.sends, [])
+
+
+class WatchedQARecovery(BundleDriftChecks, WatchedReviewFixture):
     def test_confirm_grant_withdrawal_during_both_reads_blocks_transport(self):
         def withdraw(case, _extra):
             case.grant = None
@@ -1388,7 +1445,7 @@ class WatchedQARecovery(WatchedReviewFixture):
         self.assertEqual(state["recovery"]["attempts"], [])
 
 
-class WatchedAuditRecovery(WatchedReviewFixture):
+class WatchedAuditRecovery(BundleDriftChecks, WatchedReviewFixture):
     ROLE = "AUD"
     BINDING = "team/example/audit"
     TITLE = "AUD • TEST-1 • Independent audit"
