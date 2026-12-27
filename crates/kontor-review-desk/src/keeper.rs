@@ -1552,6 +1552,37 @@ fn author(c: &Comment, cfg: &Settings) -> String {
     name
 }
 
+/// A new finding on a later commit is not an unanswered correction loop.
+/// Require the prior requests to be visible and compare the actual findings,
+/// ignoring the receipt, commit banner and whitespace.
+fn new_desk_finding(pr: &Pull, cfg: &Settings, state: &PrState, next: &Comment) -> bool {
+    let content = |c: &Comment| {
+        desk_text(&c.post.body)
+            .lines()
+            .filter(|line| !line.starts_with("An automatic review of the whole pull request at "))
+            .flat_map(str::split_whitespace)
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let candidate = content(next);
+    if candidate.is_empty() || marker(&next.post.body) != Some((pr.head.as_str(), "changes")) {
+        return false;
+    }
+    let mut prior = 0;
+    for old in &pr.comments {
+        if is_desk(old, cfg) && state.decisions.get(&old.id).is_some_and(|v| v == "handed") {
+            let Some((head, _)) = marker(&old.post.body) else {
+                return false;
+            };
+            if head == pr.head || content(old) == candidate {
+                return false;
+            }
+            prior += 1;
+        }
+    }
+    prior >= usize::from(state.desk_handed)
+}
+
 fn desk_text(body: &str) -> String {
     let lines: Vec<&str> = body.lines().collect();
     let at = lines
@@ -4395,7 +4426,13 @@ impl<'a> Keeper<'a> {
             .iter()
             .filter(|(_, k)| matches!(*k, "desk_changes" | "desk"))
             .count() as u8;
-        if new_desk > 0 && ps.desk_handed.saturating_add(new_desk) > 2 {
+        if new_desk > 0
+            && ps.desk_handed.saturating_add(new_desk) > 2
+            && !(new_desk == 1
+                && kinds.iter().any(|(c, kind)| {
+                    *kind == "desk_changes" && new_desk_finding(pr, self.cfg, &ps, c)
+                }))
+        {
             self.mark(&key, &kinds, "endless_talk_owner_asked")?;
             let why = "the PR desk sent three requests since a person wrote";
             let mut covered: Vec<String> = kinds.iter().map(|(c, _)| c.id.clone()).collect();
@@ -15556,6 +15593,31 @@ mod tests {
             "a teammate's comment never reaches any lead although slots are free: {delivered:#?} ask={:?}",
             r.state().prs["example/demo#1"].owner_ask
         );
+    }
+
+    #[tokio::test]
+    async fn new_findings_on_new_commits_continue_without_an_owner_round_trip() {
+        let r = rig(true);
+        r.lead();
+        let mut pr = qa_pr(7, "KEY-1", "h1");
+        r.write(vec![pr.clone()]);
+        r.cyc(0).await.unwrap();
+        for i in 1..=3 {
+            let head = format!("h{i}");
+            pr["headRefOid"] = json!(head);
+            let mut item = desk(&format!("d{i}"), VIEWER, at(2 * i - 1), &head, "changes");
+            item["body"] = json!(
+                item["body"]
+                    .as_str()
+                    .unwrap()
+                    .replace("Review findings.", &format!("Missing check in file{i}."))
+            );
+            add_review(&mut pr, item);
+            r.write(vec![pr.clone()]);
+            r.cyc(2 * i).await.unwrap();
+        }
+        assert_eq!(handovers(&r.logs()).len(), 3);
+        assert!(r.state().prs["example/demo#7"].owner_ask.is_none());
     }
 
     #[tokio::test]

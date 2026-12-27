@@ -49,7 +49,7 @@ static OWNED_FOLDERS: OnceLock<StdMutex<BTreeSet<PathBuf>>> = OnceLock::new();
 /// this process. It is dropped when the last job holding it ends.
 #[derive(Debug)]
 struct FolderLock {
-    _file: File,
+    file: File,
     key: PathBuf,
 }
 
@@ -95,7 +95,7 @@ impl FolderLock {
             Ok(file)
         })();
         match result {
-            Ok(file) => Ok(Self { _file: file, key }),
+            Ok(file) => Ok(Self { file, key }),
             Err(error) => {
                 if let Ok(mut set) = owned.lock() {
                     set.remove(&key);
@@ -121,6 +121,9 @@ impl FolderLock {
 
 impl Drop for FolderLock {
     fn drop(&mut self) {
+        // A concurrent fork can temporarily inherit the open file description.
+        // Relinquish the OS lease before making the in-process slot available.
+        let _ = self.file.unlock();
         if let Some(owned) = OWNED_FOLDERS.get()
             && let Ok(mut set) = owned.lock()
         {
@@ -1519,7 +1522,7 @@ impl Job {
             complete = false;
         }
         // After the merge only a blocking problem is worth a comment. A yellow
-        // result always posts, and a review tried again posts when complete.
+        // result always posts. Share actionable feedback once during a gap.
         let person = matches!(outcome.mark, Mark::NeedsPerson(_));
         let missed = not_checked(&self.config, &review, &files);
         // A partial review still has an error status and the same receipt word.
@@ -1547,7 +1550,13 @@ impl Job {
             progress.as_deref(),
         )
         .filter(|_| {
-            retry == Retry::Never && (person || after.open || !outcome.blocking.is_empty())
+            (retry == Retry::Never && (person || after.open || !outcome.blocking.is_empty()))
+                || (progress.is_some()
+                    && !daily
+                    && !stopped
+                    && after.open
+                    && (!outcome.suggestions.is_empty() || !outcome.open_questions.is_empty())
+                    && !after.has_own_post(&pr.head))
         });
         let (state, text) =
             progress.map_or_else(|| verdict(outcome, retry), |text| ("error", text));
@@ -2115,8 +2124,11 @@ mod tests {
             FolderLock::claimed(folder),
             "a refused claim removed the owner"
         );
+        let inherited = first.file.try_clone().unwrap();
         drop(first);
         assert!(!FolderLock::claimed(folder));
+        drop(FolderLock::acquire(folder).unwrap());
+        drop(inherited);
 
         let external = OpenOptions::new()
             .read(true)
