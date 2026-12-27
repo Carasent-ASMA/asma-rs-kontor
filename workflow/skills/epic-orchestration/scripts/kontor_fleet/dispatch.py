@@ -2754,6 +2754,14 @@ def _release_guarded(project, goal, state, authorize):
         _check_pending(db, goal, state["slot"], state)
         if "initiator" in state:
             check_owner()
+    if "initiator" in state:
+        # The cancellation read can overlap a source edit. Recheck the full
+        # original inputs, then confirm the reservation still stands before
+        # permitting any effect.
+        check_owner = authorize()
+        with guidance._history(project, wait=False) as db:
+            _check_pending(db, goal, state["slot"], state)
+            check_owner()
 
 
 def _check_watch(db, goal, watch):
@@ -3406,6 +3414,7 @@ def _dispatch(
     def reconcile(
         prior, ready, reused, *, upgrade=False, destination=None,
         retained=False, allow_correction=False, project=None,
+        check_checkout=True,
     ):
         """A late effect on any refused seat cancels the entire new proposal."""
         ids = {a["agent_id"] for a in prior}
@@ -3449,7 +3458,8 @@ def _dispatch(
                 # Persist with the next guarded reservation, before its effect.
                 # No reconstructed capacity pin or retroactive retry authority.
                 old.setdefault("refusal_hash", guidance._hash(events))
-        _checkout(place)
+        if check_checkout:
+            _checkout(place)
         _vacant(
             place, role, ids, ready=ready,
             allow_correction=allow_correction, project=project,
@@ -3485,7 +3495,7 @@ def _dispatch(
             prior, ready, reused, destination=route["provider"],
             retained="correction" in current,
             allow_correction="correction" in current,
-            project=project,
+            project=project, check_checkout=False,
         )
         if reused:
             _same_checkout(place, reused)
@@ -4199,6 +4209,42 @@ def _dispatch(
                 allow_correction="correction" in attempt,
                 project=project,
             )
+            confirm_hold = check_release(route)
+            proof = None
+            if attempt.get("restored"):
+                proof = balance(route)
+                require(
+                    _reserved_capacity(attempt["capacity_pin"], proof),
+                    "Capacity evidence changed.",
+                )
+            if any("pool_proof" in item for item in prior):
+                require(
+                    route["provider"] in _POOL_PROVIDERS or (
+                        route["provider"] == "opencode"
+                        and settings.get("recovery_scope") == "fleet"
+                    ),
+                    "No eligible ZeroSub successor.",
+                )
+            reconcile(
+                prior, info["Id"], attempt.get("reuse"),
+                destination=route["provider"],
+                retained="correction" in attempt,
+                allow_correction="correction" in attempt,
+                project=project, check_checkout=False,
+            )
+            latest, events = _inspect(place, attempt, labels, title, owner)
+            require(
+                latest["placement_unchanged"]
+                and (_reuse_ready(latest, events, attempt) if "reuse" in attempt
+                     else _probe(latest, events, check, attempt.get("provider"))) == "ready"
+                and events[0]["messageId"] == readiness["ready_id"]
+                and guidance._hash(events) == readiness["history"],
+                "Readiness or placement changed before work input.",
+            )
+            # Catch a route-hold or source change from the final inspection
+            # before selecting the route again. The repeat selection is the
+            # last catalog read before authorization and effect.
+            confirm_hold()
             fresh = direct.resolve_direct(
                 path,
                 host,
@@ -4216,38 +4262,6 @@ def _dispatch(
                 "host_hash",
             ):
                 require(route[key] == fresh[key], "Placement changed before delivery.")
-            confirm_hold = check_release(fresh)
-            proof = None
-            if attempt.get("restored"):
-                proof = balance(fresh)
-                require(
-                    _reserved_capacity(attempt["capacity_pin"], proof),
-                    "Capacity evidence changed.",
-                )
-            if any("pool_proof" in item for item in prior):
-                require(
-                    fresh["provider"] in _POOL_PROVIDERS or (
-                        fresh["provider"] == "opencode"
-                        and settings.get("recovery_scope") == "fleet"
-                    ),
-                    "No eligible ZeroSub successor.",
-                )
-            reconcile(
-                prior, info["Id"], attempt.get("reuse"),
-                destination=fresh["provider"],
-                retained="correction" in attempt,
-                allow_correction="correction" in attempt,
-                project=project,
-            )
-            latest, events = _inspect(place, attempt, labels, title, owner)
-            require(
-                latest["placement_unchanged"]
-                and (_reuse_ready(latest, events, attempt) if "reuse" in attempt
-                     else _probe(latest, events, check, attempt.get("provider"))) == "ready"
-                and events[0]["messageId"] == readiness["ready_id"]
-                and guidance._hash(events) == readiness["history"],
-                "Readiness or placement changed before work input.",
-            )
             if bundle_role:
                 # Recheck after native readiness and route reads, before final authorization.
                 _require_clean_checkout(place)

@@ -277,7 +277,7 @@ def dispatch_args(local, *extra):
 
 @pytest.mark.parametrize("phase", ["placing", "sending", "resuming"])
 def test_source_change_during_final_reservation_check_blocks_effect(local, phase):
-    args = dispatch_args(local)
+    args = dispatch_args(local, "--supervise")
     if phase == "resuming":
         with patch.object(local, "deliver", lambda **_: cli.run(args)):
             local.start()
@@ -310,6 +310,36 @@ def test_source_change_during_final_reservation_check_blocks_effect(local, phase
     assert len(local.agents) == 1 and local.sends == [delivery.PROMPT]
     if phase == "resuming":
         assert len(local.sent) == 1
+
+
+@pytest.mark.parametrize("phase", ["placing", "sending", "resuming"])
+def test_source_change_during_final_guarded_check_blocks_effect(local, phase):
+    policy = local.project.config / "orchestration/tooling.yml"
+    original = policy.read_bytes()
+    changed = original.replace(b"team/example/make: DEV", b"team/example/make: OTHER")
+    assert changed != original
+    pending = dispatch._check_pending
+
+    def revoke(db, goal, slot, state):
+        pending(db, goal, slot, state)
+        if state["phase"] == phase:
+            policy.write_bytes(changed)
+
+    with owner(local) as request:
+        if phase == "resuming":
+            interrupt(local, request)
+        with (
+            patch.object(dispatch, "_check_pending", revoke),
+            patch.object(dispatch.continuation, "enroll", return_value=None),
+            pytest.raises(ValueError, match="Local selection changed|Original inputs changed"),
+        ):
+            (foreground._deliver if phase == "resuming" else initial)(*request)
+    assert policy.read_bytes() == changed
+    assert len(local.agents) == int(phase != "placing")
+    assert local.sends == ([delivery.PROMPT] if phase == "resuming" else [])
+    assert not getattr(local, "sent", [])
+    if phase == "resuming":
+        assert not dispatch._read_state(*local.lease)["recovery"]["attempts"]
 
 
 def test_standalone_cli_guards_new_local_dispatch_only_once(local):
