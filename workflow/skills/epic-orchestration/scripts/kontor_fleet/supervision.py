@@ -345,21 +345,6 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, revie
                 if not acquired:
                     continue
 
-                # Rotate before any potentially slow project or grant lookup.
-                # This changes only queue order, never the grant or its request.
-                if len(jobs) > 1:
-                    with guidance._history(project, wait=False) as db:
-                        db.execute(
-                            "UPDATE supervised SET rowid=(SELECT MAX(rowid)+1 FROM supervised) "
-                            "WHERE goal=? AND request=?", (goal, raw),
-                        )
-                # The live supervisor checks its delegation on every call.
-                # Adapters without a digest must validate the retained binding.
-                grant = check_authority()
-                if grant is None:
-                    grant = (watch_grant or registration)(pin, request["binding"])
-                if not grant or request["grant"] != grant:
-                    raise ValueError("Watch enrollment changed.")
                 # Defer a busy ledger to the next scan instead of using a stale check.
                 with guidance._history(project, wait=False) as db:
                     if not db.execute(
@@ -379,6 +364,29 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, revie
                         or recovery.get("watch") != guidance._hash(request)
                     ):
                         raise ValueError("Changed direct watch.")
+                    # Rotate only verified reservations. A slow grant check
+                    # must not starve a later job, even when the grant fails.
+                    if len(jobs) > 1:
+                        db.execute(
+                            "UPDATE supervised SET rowid=(SELECT MAX(rowid)+1 FROM supervised) "
+                            "WHERE goal=? AND request=?", (goal, raw),
+                        )
+                # The live supervisor checks its delegation on every call.
+                # Adapters without a digest must validate the retained binding.
+                grant = check_authority()
+                if grant is None:
+                    grant = (watch_grant or registration)(pin, request["binding"])
+                if not grant or request["grant"] != grant:
+                    raise ValueError("Watch enrollment changed.")
+                with guidance._history(project, wait=False) as db:
+                    # The grant check ran outside the transaction. Reconfirm
+                    # both stored inputs before retiring or following work.
+                    if not db.execute(
+                        "SELECT 1 FROM supervised JOIN dispatch USING(goal) "
+                        "WHERE goal=? AND request=? AND revision=? AND body=?",
+                        (goal, raw, row[0], row[1]),
+                    ).fetchone():
+                        continue
                     # A missing listing on a later scan cannot make the old
                     # worker current again. A fresh placement has its own ID.
                     if "parent" in request and "review_binding" not in state and db.execute(
