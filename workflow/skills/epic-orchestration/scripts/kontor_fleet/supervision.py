@@ -7,9 +7,10 @@ import os
 import stat
 import time
 from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import guidance
+from . import follow, guidance
 
 
 def parent_identity(parent: str) -> str:
@@ -145,6 +146,173 @@ def retire(project, goal, *, interrupted=None):
             withdraw(db, goal)
 
 
+class _VerifyRaised(Exception):
+    def __init__(self, error: Exception):
+        self.error = error
+
+
+def _verified(verify):
+    try:
+        verify()
+    except Exception as error:
+        raise _VerifyRaised(error) from error
+
+
+def _follow_job(project, goal, request, state, expired, verify, until, *, moved):
+    """Keep the lead pair current, notify stuck background work, allow withdrawal."""
+    from . import dispatch
+
+    if "parent" not in request or "review_binding" in state:
+        return False
+    try:
+        deadline = datetime.strptime(
+            state["attempts"][-1]["send_expiry"], "%Y-%m-%dT%H:%M:%SZ"
+        ).replace(tzinfo=timezone.utc)
+        stale = datetime.now(timezone.utc) - deadline > timedelta(hours=24)
+    except (KeyError, IndexError, TypeError, ValueError):
+        stale = False
+    if stale:
+        _verified(verify)
+        return True
+    if until is not None and time.monotonic() >= until:
+        return False
+    if not follow.valid_agent_id(request["parent"]):
+        return False
+    raw_worker = dispatch._effective(state)["agent_id"]
+    if not follow.valid_agent_id(raw_worker):
+        return False
+    if until is not None and time.monotonic() >= until:
+        return False
+    worker = follow.current(moved.get(goal, raw_worker), until)
+    if worker is None:
+        return False
+    if worker != moved.get(goal, raw_worker):
+        # The provider already moved this operation. Follow its lead and
+        # status, but never resume or switch the old worker as well.
+        if worker == raw_worker or not follow.valid_agent_id(worker):
+            return False
+        moved[goal] = worker
+        with guidance._history(project, wait=False) as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS provider_moves (
+                goal TEXT PRIMARY KEY, original TEXT NOT NULL, worker TEXT NOT NULL)""")
+            db.execute("INSERT OR REPLACE INTO provider_moves VALUES (?,?,?)",
+                       (goal, raw_worker, worker))
+    if until is not None and time.monotonic() >= until:
+        return False
+    lead = follow.current(request["parent"], until)
+    if lead is None:
+        return False
+    if until is not None and time.monotonic() >= until:
+        return False
+    with guidance._history(project, wait=False) as db:
+        saved = None
+        if db.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='lead_follow' AND type='table'"
+        ).fetchone():
+            pair = db.execute(
+                "SELECT lead, worker FROM lead_follow WHERE goal=?", (goal,)
+            ).fetchone()
+            saved = tuple(pair) if pair else None
+    if saved == (lead, worker):
+        confirmed = True
+    elif follow.subscribe(lead, worker, until):
+        confirmed = True
+        with guidance._history(project, wait=False) as db:
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS lead_follow (
+                    goal TEXT PRIMARY KEY, lead TEXT NOT NULL, worker TEXT NOT NULL)"""
+            )
+            db.execute(
+                "INSERT OR REPLACE INTO lead_follow VALUES (?,?,?)",
+                (goal, lead, worker),
+            )
+    else:
+        confirmed = False
+    if not confirmed:
+        return False
+    snapshot = follow.worker_status(lead, worker, until)
+    if not isinstance(snapshot, dict) or snapshot.get("id") != worker:
+        return False
+    now = datetime.now(timezone.utc)
+    updated = snapshot.get("updated_at")
+    if not isinstance(updated, datetime) or updated.tzinfo is None:
+        return False
+    count = snapshot.get("background_count")
+    if type(count) is not int or count < 0:
+        return False
+    def notice(table, kind, activity=None):
+        query = "goal=? AND lead=? AND worker=?"
+        key = (goal, lead, worker)
+        if activity is not None:
+            query += " AND updated_at=?"
+            key += (activity,)
+        with guidance._history(project, wait=False) as db:
+            already = False
+            if db.execute(
+                "SELECT 1 FROM sqlite_master WHERE name=? AND type='table'", (table,)
+            ).fetchone():
+                already = bool(
+                    db.execute(f"SELECT 1 FROM {table} WHERE {query}", key).fetchone()
+                )
+        if already:
+            return True
+        _verified(verify)
+        if kind == "background":
+            sent = follow.notify(lead, worker, until)
+        else:
+            sent = follow.notify(lead, worker, until, kind=kind)
+        if not sent:
+            return False
+        with guidance._history(project, wait=True) as db:
+            if activity is None:
+                db.execute(
+                    f"""CREATE TABLE IF NOT EXISTS {table} (
+                        goal TEXT NOT NULL, lead TEXT NOT NULL,
+                        worker TEXT NOT NULL,
+                        PRIMARY KEY (goal, lead, worker))"""
+                )
+                db.execute(
+                    f"INSERT OR IGNORE INTO {table} VALUES (?,?,?)",
+                    (goal, lead, worker),
+                )
+            else:
+                db.execute(
+                    f"""CREATE TABLE IF NOT EXISTS {table} (
+                        goal TEXT NOT NULL, lead TEXT NOT NULL,
+                        worker TEXT NOT NULL, updated_at TEXT NOT NULL,
+                        PRIMARY KEY (goal, lead, worker, updated_at))"""
+                )
+                db.execute(
+                    f"INSERT OR IGNORE INTO {table} VALUES (?,?,?,?)",
+                    (goal, lead, worker, activity),
+                )
+        return True
+
+    if (
+        snapshot.get("status") == "idle"
+        and count > 0
+        and now - updated >= timedelta(minutes=15)
+    ):
+        notice("lead_follow_notice", "background")
+    if (
+        snapshot.get("status") == "closed"
+        and snapshot.get("pending_permissions") == []
+        and count == 0
+        and now - updated >= timedelta(minutes=5)
+    ):
+        if not notice("lead_follow_closed_notice", "closed", updated.isoformat()):
+            return False
+    if expired and (
+        snapshot.get("status") in ("idle", "closed", "error")
+        and snapshot.get("pending_permissions") == []
+        and count == 0
+        and now - updated >= timedelta(minutes=10)
+    ):
+        _verified(verify)
+        return True
+    return False
+
+
 def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, review_target=None):
     """At most one observation or recovery decision per orphan per scan. Never launch."""
     from . import dispatch, notice
@@ -153,7 +321,9 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, revie
         raise ValueError("A watcher cannot impersonate another placement owner.")
     # Leave headroom for admission, checkout and proof within the host tick.
     # Never extend a listener when other enrolled jobs are sharing the scan.
-    scan_until = time.monotonic() + 60
+    started = time.monotonic()
+    scan_until = started + 60
+    follow_left = 10.0
     check_authority()
     project = guidance._config(path)[0]
     with guidance._history(project) as db:
@@ -163,7 +333,11 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, revie
             return []
         jobs = db.execute("SELECT goal, request FROM supervised ORDER BY rowid").fetchall()
     results = []
+    listing = {}
+    moved = {}
     for goal, raw in jobs:
+        if time.monotonic() >= scan_until:
+            break
         try:
             request = json.loads(raw)
             pin = Path(request["config"])
@@ -171,13 +345,6 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, revie
                 if not acquired:
                     continue
 
-                # The live supervisor checks its delegation on every call.
-                # Adapters without a digest must validate the retained binding.
-                grant = check_authority()
-                if grant is None:
-                    grant = (watch_grant or registration)(pin, request["binding"])
-                if not grant or request["grant"] != grant:
-                    raise ValueError("Watch enrollment changed.")
                 # Defer a busy ledger to the next scan instead of using a stale check.
                 with guidance._history(project, wait=False) as db:
                     if not db.execute(
@@ -197,12 +364,40 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, revie
                         or recovery.get("watch") != guidance._hash(request)
                     ):
                         raise ValueError("Changed direct watch.")
-                    # Keep later work reachable when a slow native read consumes a scan.
+                    # Rotate only verified reservations. A slow grant check
+                    # must not starve a later job, even when the grant fails.
                     if len(jobs) > 1:
                         db.execute(
-                            "UPDATE supervised SET rowid=(SELECT MAX(rowid)+1 FROM supervised) WHERE goal=?",
-                            (goal,),
+                            "UPDATE supervised SET rowid=(SELECT MAX(rowid)+1 FROM supervised) "
+                            "WHERE goal=? AND request=?", (goal, raw),
                         )
+                # The live supervisor checks its delegation on every call.
+                # Adapters without a digest must validate the retained binding.
+                grant = check_authority()
+                if grant is None:
+                    grant = (watch_grant or registration)(pin, request["binding"])
+                if not grant or request["grant"] != grant:
+                    raise ValueError("Watch enrollment changed.")
+                with guidance._history(project, wait=False) as db:
+                    # The grant check ran outside the transaction. Reconfirm
+                    # both stored inputs before retiring or following work.
+                    if not db.execute(
+                        "SELECT 1 FROM supervised JOIN dispatch USING(goal) "
+                        "WHERE goal=? AND request=? AND revision=? AND body=?",
+                        (goal, raw, row[0], row[1]),
+                    ).fetchone():
+                        continue
+                    # A missing listing on a later scan cannot make the old
+                    # worker current again. A fresh placement has its own ID.
+                    if "parent" in request and "review_binding" not in state and db.execute(
+                        "SELECT 1 FROM sqlite_master WHERE name='provider_moves' AND type='table'"
+                    ).fetchone():
+                        prior = db.execute(
+                            "SELECT worker FROM provider_moves WHERE goal=? AND original=?",
+                            (goal, dispatch._effective(state).get("agent_id")),
+                        ).fetchone()
+                        if prior:
+                            moved[goal] = prior[0]
                     done = db.execute(
                         "SELECT 1 FROM pins JOIN results USING (assignment_id) WHERE goal_id=?",
                         (goal,),
@@ -251,31 +446,64 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, revie
                 # A send deadline never authorizes another attempt. A bound
                 # review can still yield a committed original reply afterward.
                 receipt_only = bool(state.get("review_paused"))
+                expired = False
                 try:
                     dispatch._deadline({"expires_at": state["attempts"][-1]["send_expiry"]})
                 except dispatch.DispatchError:
                     if not state.get("review_binding"):
-                        results.append({"goal_id": goal, "status": "expired"})
-                        continue
-                    receipt_only = True
+                        expired = True
+                    else:
+                        receipt_only = True
+                follow_started = time.monotonic()
+                try:
+                    withdrawable = _follow_job(
+                        project,
+                        goal,
+                        request,
+                        state,
+                        expired,
+                        verify,
+                        follow_started + min(follow_left, 4.0),
+                        moved=moved,
+                    )
+                except _VerifyRaised as failure:
+                    raise failure.error
+                except Exception:
+                    withdrawable = False
+                finally:
+                    follow_left -= time.monotonic() - follow_started
+                if expired:
+                    if withdrawable:
+                        with guidance._history(project, wait=False) as db:
+                            withdraw(db, goal)
+                    results.append({"goal_id": goal, "status": "expired"})
+                    continue
                 verify()
 
-                receipt = dispatch._dispatch(
-                    pin,
-                    Path(request["host"]),
-                    request["binding"],
-                    Path(request["assignment"]),
-                    Path(request["placement"]),
-                    tuple(request["unavailable"]),
-                    tuple(request["excluded"]),
-                    guard,
-                    lease=(project, goal),
-                    supervise=not receipt_only,
-                    watch=request,
-                    orphan=goal,
-                    scan_until=scan_until if len(jobs) == 1 else None,
-                    authorize=verify,
-                )
+                if goal in moved:
+                    results.append({"goal_id": goal, "status": "provider_continuation"})
+                    continue
+                shared = dispatch._listing.set(listing)
+                try:
+                    receipt = dispatch._dispatch(
+                        pin,
+                        Path(request["host"]),
+                        request["binding"],
+                        Path(request["assignment"]),
+                        Path(request["placement"]),
+                        tuple(request["unavailable"]),
+                        tuple(request["excluded"]),
+                        guard,
+                        lease=(project, goal),
+                        supervise=not receipt_only,
+                        watch=request,
+                        orphan=goal,
+                        scan_until=scan_until if len(jobs) == 1 else None,
+                        authorize=verify,
+                        side_work=bool(request.get("side_work")),
+                    )
+                finally:
+                    dispatch._listing.reset(shared)
                 status = receipt["status"]
         except (ValueError, OSError, TypeError, KeyError, IndexError, AttributeError):
             status = "held"

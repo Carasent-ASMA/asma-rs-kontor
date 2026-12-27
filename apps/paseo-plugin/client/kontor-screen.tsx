@@ -2,7 +2,7 @@ import { ProjectSettings } from "./project-panel";
 import { Capacity } from "./ai-capacity";
 import { useCallback, useEffect, useMemo, useRef, useState, type Ref } from "react";
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
-import { useHosts } from "@getpaseo/plugin/client";
+import { useAgents, useHosts } from "@getpaseo/plugin/client";
 import { copyText, Icon, TextInput, useToast } from "@getpaseo/plugin/client/react-native";
 import { KeyboardAvoidingView, Linking, Platform, Pressable, SafeAreaView, ScrollView, Settings, Text, View } from "react-native";
 import { DEFAULT_ORGANIZATION_SETTINGS } from "../shared/organization";
@@ -17,6 +17,10 @@ import { useBackShortcut } from "./keyboard-shortcuts";
 import { KeyboardSettingsCard } from "./keyboard-settings-card";
 import { useHostMonitorSettings } from "./use-host-monitor-settings";
 import { HostMonitorSettingsCard } from "./host-monitor-settings-card";
+import { LimitSwitchSettingsCard } from "./limit-switch";
+import { TopicOfferSettingsCard } from "./topic-offer-settings";
+import { FleetPage } from "./fleet-page";
+import { HideChatTabsCard } from "./hide-chat-tabs";
 import { useReadSources } from "./use-read-sources";
 import { useResponsibility } from "./use-responsibility";
 import { useKontorStatus } from "./use-kontor-status";
@@ -30,7 +34,8 @@ import { clearSessionFilterPatch, patchSessionView, readSessionView, sessionView
 import { DeskPanel, initialDeskView } from "./pr-desk-panel";
 import { DESTINATIONS, INITIAL_ROUTE, contextHeading, goBack, hostNavigation, navigate, NO_SCOPE, readPageView, readRouteView, refreshSourceRevision, routeViewKey, sessionScopeKey, tabScope, writePageView, writeRouteView, type Destination, type KontorRoute } from "./navigation-state";
 import { AnchoredMenu, MenuItem } from "./anchored-menu";
-import { Action, DisclosureChevron, IconButton, type Colors } from "./page-controls";
+import { Action, CONTROL_HEIGHT, DisclosureChevron, IconButton, type Colors } from "./page-controls";
+import { outlineFrame } from "./session-status-ink";
 import { ReadOnlyPage } from "./read-only-pages";
 import { DEFAULT_PLAN_VIEW } from "./plan-reader";
 import { DEFAULT_TEAMS_VIEW } from "./teams-source-page";
@@ -42,7 +47,10 @@ import { linkedPlans } from "./navigation-state";
 import { GraphPage } from "./graph-page";
 import { contextPlanSources, resolveContextPlan, refreshContextSource } from "./navigation-state";
 import { NativeFreshnessPill } from "./native-freshness";
-import { StartSwitchSheet, SWITCH_SHEET } from "./start-switch-sheet";
+import { useSessionDirectory } from "./use-session-directory";
+import { useInstallations } from "./installations";
+import { openSessionServer, selectSessionServer, serverName, ServerChoices, useSessionServer } from "./session-server";
+import { StartSwitchSheet, SWITCH_SHEET, useStartSwitch } from "./start-switch-sheet";
 import type { LeadSource } from "./new-lead-source";
 import { switchViewPatch, type SwitchView } from "./session-state-shortcuts";
 import { configureRecentStorage } from "./recent-sessions";
@@ -78,14 +86,19 @@ const NO_SESSION_DIRECTORY = emptyDirectoryState();
 function HostScreen(props: PluginScreenProps) {
   const { host, layout } = props;
   const hosts = useHosts();
+  const selectedServer = useSessionServer();
+  const remote = selectedServer && selectedServer !== host.id ? selectedServer : null;
+  const remoteKontor = useInstallations().has(remote ?? "");
+  const multiple = hosts.length > 1;
   const hostStatus = hosts.find((candidate) => candidate.serverId === host.id)?.status ?? "offline";
   const organization = useOrganizationSettings();
   const saved = organization.state.status === "ready" ? organization.state.values : DEFAULT_ORGANIZATION_SETTINGS;
   const colors = appearanceColors(props.theme.colors, saved.appearance);
   const keyboard = useKeyboardSettings();
   const hostMonitor = useHostMonitorSettings();
-  const [route, setRoute] = useState(() => hostNavigation(host.id).route);
-  const folder = useSessionFolder(host.id, saved.projectLibrary, route.folderId);
+  // A normal entry asks for Overview: draw it at once instead of a remembered Sessions
+  // route whose archive-inclusive scope would start a walk that Overview then narrows.
+  const [route, setRoute] = useState(() => props.params.tab === "Overview" ? { ...INITIAL_ROUTE } : hostNavigation(host.id).route);
   const [sessionsRevision, setSessionsRevision] = useState(0);
   const [menu, setMenu] = useState<"more" | "context" | "switch" | null>(null);
   // Attach summary's New lead opens the switcher's New lead with that source pinned; any other open starts clean.
@@ -117,6 +130,7 @@ function HostScreen(props: PluginScreenProps) {
   const linked = useMemo(() => new WeakMap<DirectoryEntry, DirectoryEntry>(), [jira]);
   const directory = useMemo(() => ({ refresh: native.refresh, retry: native.retry, state: { ...native.state, entries: withJiraCapture(native.state.entries, jira, linked) } }),
     [native.refresh, native.retry, native.state, jira, linked]);
+  const folder = useSessionFolder(host.id, saved.projectLibrary, route.folderId, directory.state);
   const projectEpics = useMemo(() => projectEpicKeys(route.projectId, directory.state.entries), [route.projectId, directory.state.entries]);
   const taskTeams = useMemo(() => taskTeamReader(sourceState.sources, sourceState.teamsSnapshots), [sourceState.sources, sourceState.teamsSnapshots]);
   const workspaces = inventory.workspaces;
@@ -145,6 +159,13 @@ function HostScreen(props: PluginScreenProps) {
   useEffect(() => {
     if (bareEntry || props.params.tab === "Overview") showOverview();
   }, [host.id, bareEntry, props.params.tab, props.params.at]);
+  // Paseo opens Kontor with tab=Overview. Keep the sidebar selection on that normal entry.
+  // A plan, switch sheet or accepted handoff explicitly requests this installation.
+  useEffect(() => {
+    if (remote && (props.params.tab === "Plan" || props.params.sheet === SWITCH_SHEET)) {
+      selectSessionServer(host.id);
+    }
+  }, [host.id, props.params.tab, props.params.sourceId, props.params.agentId, props.params.sheet, props.params.at]);
   // Only an explicit list request replaces the Sessions filters.
   const showView = (view: SwitchView, projectId: string | null = null) => visit({ tab: "Sessions", ...NO_SCOPE, projectId, folderId: view.folderId }, undefined, (next) => {
     const scope = sessionScopeKey(host.id, next);
@@ -162,16 +183,16 @@ function HostScreen(props: PluginScreenProps) {
   }, [props.params.sheet, props.params.at]);
   // A composer popover hands its open to this screen by a one-shot key. A used, replaced or foreign key opens
   // nothing and says nothing: this screen is already where to choose again. A sidebar tile also names the host it
-  // showed, so a screen opened on another host explains the mismatch instead of swallowing the tile as stale.
+  // showed, so a screen opened on another host browses that host's sessions instead of swallowing the tile as stale.
   useEffect(() => {
     const shownHostId = props.params.handoffHost;
     if (props.params.target && shownHostId && shownHostId !== host.id && pendingHandOffHost(props.params.target) === shownHostId) {
       withdrawHandOff(props.params.target);
-      const shown = hosts.find((candidate) => candidate.serverId === shownHostId)?.label ?? shownHostId;
-      toast.error(`This Kontor sidebar shows ${shown}; the full Kontor screen opens on ${host.label} only. Use the sidebar rows for ${shown}, or open Kontor on ${host.label}.`);
+      selectSessionServer(shownHostId);
       return;
     }
     const result = openHandOff({ hostId: host.id, key: props.params.target, entries: directory.state.entries, navigation: props.navigation, onOverview: showOverview, onView: showView });
+    if (result?.ok && remote) selectSessionServer(host.id);
     if (result && !result.ok && result.reason !== "stale") toast.error(result.message);
   }, [props.params.target, props.params.handoffHost]);
   useEffect(() => {
@@ -248,8 +269,17 @@ function HostScreen(props: PluginScreenProps) {
     visitContext({ tab, ...tabScope(host.id, tab) });
   };
   const toggle = (kind: "more" | "context" | "switch") => { setPickerQuery(""); setMenu(menu === kind ? null : kind); };
-  const back = () => { const next = goBack(host.id); setRoute({ ...next }); setQuery(readRouteView(host.id, next).query); setMenu(null); };
-  useBackShortcut(keyboard.state.status === "ready" ? keyboard.state.values.backShortcut : "off", layout.platform === "web", rootRef, () => hostNavigation(host.id).back.length > 0, back);
+  const chooseServer = (id: string) => {
+    setMenu(null);
+    setPickerQuery("");
+    openSessionServer(id, host.id);
+  };
+  const back = () => {
+    if (remote) { chooseServer(host.id); return; }
+    const next = goBack(host.id);
+    setRoute({ ...next }); setQuery(readRouteView(host.id, next).query); setMenu(null);
+  };
+  useBackShortcut(keyboard.state.status === "ready" ? keyboard.state.values.backShortcut : "off", layout.platform === "web", rootRef, () => !!remote || hostNavigation(host.id).back.length > 0, back);
   const setSearch = (value: string) => { writeRouteView(host.id, route, { query: value, offset: 0 }); setQuery(value); };
   const open = (entry: (typeof entries)[number]) => {
     const result = openSessionById({ entries: directory.state.entries, id: entry.id, serverId: host.id, navigation: props.navigation });
@@ -282,7 +312,7 @@ function HostScreen(props: PluginScreenProps) {
   if (route.epicKey) contextKind = "Epic";
   if (route.sourceId || heading.plan) contextKind = "Plan";
   const sessionScopeLabel = route.tab === "Sessions" && contextKind === "Plan" ? route.epicKey ? "Epic sessions" : route.projectId ? "Project sessions" : "All sessions" : null;
-  const contextPicker = <ContextPicker ref={contextRef} label={heading.title} epicKey={heading.key} projectLabel={!folder && route.projectId === null ? "All projects" : `Project: ${projectName ?? "unavailable"}`} kind={contextKind} sessionScopeLabel={sessionScopeLabel} compact={layout.compact} expanded={menu === "context"} colors={colors} onPress={() => toggle("context")} />;
+  const contextPicker = <ContextPicker server={multiple ? serverName(hosts, host.id, host.label) : undefined} ref={contextRef} label={heading.title} epicKey={heading.key} projectLabel={!folder && route.projectId === null ? "All projects" : `Project: ${projectName ?? "unavailable"}`} kind={contextKind} sessionScopeLabel={sessionScopeLabel} compact={layout.compact} expanded={menu === "context"} colors={colors} onPress={() => toggle("context")} />;
   const switchTrigger = layout.compact
     ? <IconButton ref={switchRef} label="Start or switch session" icon="History" colors={colors} expanded={menu === "switch"} onPress={() => toggle("switch")} />
     : <Action ref={switchRef} small colors={colors} icon="History" label="Start or switch" accessibilityLabel="Start or switch session" expanded={menu === "switch"} onPress={() => toggle("switch")} />;
@@ -309,7 +339,7 @@ function HostScreen(props: PluginScreenProps) {
   const planChoices = pickerPlans.filter((source) => matches(source.title, sourceEpic(source, sourceState.reads[source.id]), declaredPlanWorkstream(source, sourceState.reads[source.id])));
   const epicChoices = linkedContext ? [] : epics.filter((epicKey) => !boundEpics.has(epicKey) && matches(epicKey));
   const projectChoices = linkedContext ? [] : projects.filter(([id, name]) => matches(name, id));
-  const group = (label: string) => <Text key={`group:${label}`} style={{ color: colors.foregroundMuted, fontSize: 10, fontWeight: "600", letterSpacing: 0.4, paddingHorizontal: 10, paddingTop: 8, paddingBottom: 3 }}>{label.toLocaleUpperCase()}</Text>;
+  const group = (label: string) => <Text key={`group:${label}`} style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16, fontWeight: "600", letterSpacing: 0.4, paddingHorizontal: 10, paddingTop: 8, paddingBottom: 3 }}>{label.toLocaleUpperCase()}</Text>;
   const overview = () => readPageView(host.id, route, initialOverview);
   const updateOverview = (patch: Partial<typeof initialOverview>) => writePageView(host.id, route, { ...overview(), ...patch });
   const unscoped = !folder && route.projectId === null && route.epicKey === null && route.sourceId === null;
@@ -322,13 +352,15 @@ function HostScreen(props: PluginScreenProps) {
     <ScrollView testID="kontor-more-choices" keyboardShouldPersistTaps="handled" style={{ flexGrow: 0, flexShrink: 1 }}>
       {DESTINATIONS.filter((tab) => !primary.includes(tab)).map((tab) => <MenuItem key={tab} label={tab} tall={layout.compact} selected={route.tab === tab} colors={colors} onPress={() => tabPress(tab)} />)}
     </ScrollView>
-  </AnchoredMenu> : menu === "context" ? <AnchoredMenu testID="kontor-context-menu" dialog anchor={contextRef} root={rootRef} rootSize={rootSize} colors={colors} label="Choose plan or project" onClose={() => setMenu(null)}
+  </AnchoredMenu> : menu === "context" ? <AnchoredMenu testID="kontor-context-menu" dialog anchor={contextRef} root={rootRef} rootSize={rootSize} colors={colors} label={multiple ? "Choose server, plan or project" : "Choose plan or project"} onClose={() => setMenu(null)}
     placement={layout.compact ? { align: "stretch", width: 0, maxHeight: Math.min(rootSize.height * 0.7, 480) } : { align: "start", width: 380, maxHeight: 460 }}
-    header={<TextInput accessibilityLabel="Search plans, epics and projects" placeholder="Search plans, epics, projects…" autoFocus={!layout.compact} value={pickerQuery} onChangeText={setPickerQuery}
-      placeholderTextColor={colors.foregroundMuted} style={{ color: colors.foreground, fontSize: 12, minHeight: layout.compact ? 44 : 34, paddingHorizontal: 9, borderWidth: 1, borderColor: colors.border, borderRadius: 6, marginBottom: 4 }} />}>
+    header={<TextInput accessibilityLabel={multiple ? "Search servers, plans, epics and projects" : "Search plans, epics and projects"} placeholder={multiple ? "Search servers, plans, projects…" : "Search plans, epics, projects…"} autoFocus={!layout.compact} value={pickerQuery} onChangeText={setPickerQuery}
+      placeholderTextColor={colors.foregroundMuted} style={{ color: colors.foreground, fontSize: 12, minHeight: CONTROL_HEIGHT, paddingHorizontal: 9, borderWidth: 1, borderColor: colors.border, borderRadius: 6, marginBottom: 4 }} />}>
     <ScrollView role="menu" accessibilityLabel="Plan and project choices" keyboardShouldPersistTaps="handled" style={{ flexGrow: 0, flexShrink: 1 }}>
-      <Text style={{ color: colors.foregroundMuted, fontSize: 11, paddingHorizontal: 10, paddingVertical: 6 }}>Native projects group workspaces and sessions. Epic / plan selects the work within a project or across projects.</Text>
-      {route.tab === "Sessions" ? <Text style={{ color: colors.foregroundMuted, fontSize: 11, paddingHorizontal: 10, paddingVertical: 6 }}>Sessions use project and epic scope. Plans in the same epic share sessions, counts and filters; the selected plan stays available in the other views.</Text> : null}
+      {multiple ? <ServerChoices hosts={hosts} colors={colors} selected={host.id} query={pickerQuery} onSelect={chooseServer} /> : null}
+      {multiple ? group("Projects and plans") : null}
+      <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16, paddingHorizontal: 10, paddingVertical: 6 }}>Native projects group workspaces and sessions. Epic / plan selects the work within a project or across projects.</Text>
+      {route.tab === "Sessions" ? <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16, paddingHorizontal: 10, paddingVertical: 6 }}>Sessions use project and epic scope. Plans in the same epic share sessions, counts and filters; the selected plan stays available in the other views.</Text> : null}
       <MenuItem label="All projects" accessibilityLabel="All projects, clear selection" tall={layout.compact} selected={unscoped} colors={colors} onPress={() => visit({ ...NO_SCOPE })} />
       {planChoices.length ? group(linkedContext ? "Plans linked to this conversation" : "Configured plans") : null}
       {planChoices.map((source) => { const key = sourceEpic(source, sourceState.reads[source.id]); return <MenuItem key={`source:${source.id}`} label={source.title} detail={[key && jiraIssueUrl(key) ? key : null, declaredPlanWorkstream(source, sourceState.reads[source.id])].filter(Boolean).join(" · ") || null} accessibilityLabel={`Plan: ${source.title}${key ? `, ${key}` : ""}`} tall={layout.compact} selected={route.sourceId === source.id} colors={colors} onPress={() => selectSource(source.id)} />; })}
@@ -336,8 +368,8 @@ function HostScreen(props: PluginScreenProps) {
       {epicChoices.map((epicKey) => { const count = directory.state.entries.filter((entry) => confirmedEpic(entry) === epicKey).length; const detail = directory.state.labelsComplete === true ? `${count} session${count === 1 ? "" : "s"}` : "session count unknown: shared catalog rows carry no labels"; return <MenuItem key={`epic:${epicKey}`} label={epicKey} detail={detail} tall={layout.compact} selected={route.sourceId === null && route.epicKey === epicKey} colors={colors} onPress={() => visitContext({ projectId: null, epicKey, sourceId: null, sourceRevision: null, originAgentId: null })} />; })}
       {projectChoices.length ? group("Native projects") : null}
       {projectChoices.map(([id, name]) => <MenuItem key={`project:${id}`} label={name} tall={layout.compact} selected={route.projectId === id && route.epicKey === null && route.sourceId === null} colors={colors} onPress={() => visit({ projectId: id, epicKey: null, sourceId: null, originAgentId: null })} />)}
-      {!sourceState.sources.length ? <Text style={{ color: colors.foregroundMuted, fontSize: 12, padding: 10 }}>{sourceChoiceNote}</Text> : null}
-      {!planChoices.length && !epicChoices.length && !projectChoices.length && needle ? <Text style={{ color: colors.foregroundMuted, fontSize: 12, padding: 10 }}>No plan, epic or project matches “{pickerQuery.trim()}”.</Text> : null}
+      {!sourceState.sources.length ? <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16, padding: 10 }}>{sourceChoiceNote}</Text> : null}
+      {!planChoices.length && !epicChoices.length && !projectChoices.length && needle && !(multiple && hosts.some(h => matches(serverName(hosts, h.serverId, h.label)))) ? <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16, padding: 10 }}>No plan, epic or project matches “{pickerQuery.trim()}”.</Text> : null}
     </ScrollView>
   </AnchoredMenu> : menu === "switch" ? <StartSwitchSheet anchor={switchRef} root={rootRef} rootSize={rootSize} compact={layout.compact} colors={colors} hostId={host.id} hostStatus={hostStatus} directory={directory.state} initialScope={switchScope} initialSource={leadSource}
     canOpen={!!props.navigation} onClose={() => setMenu(null)} onOpen={(entry) => { setMenu(null); open(entry); }}
@@ -348,7 +380,7 @@ function HostScreen(props: PluginScreenProps) {
     onOpen={props.navigation && directory.state.live ? open : undefined} initialOpen={route.tab === "Overview"} hostId={host.id} online={hostStatus === "online"} colors={colors} />;
   let page;
   if (route.tab === "Tokenomics") page = <TokenomicsPage key={routeViewKey(route)} hostId={host.id} online={hostStatus === "online"} colors={colors} compact={layout.compact}
-    initialQuery={readPageView(host.id, route, tokenomicsQuerySchema.parse({}))} onQuery={(value) => writePageView(host.id, route, value)} onCopy={copyText}
+    initialQuery={readPageView(host.id, route, tokenomicsQuerySchema.parse({ page: "ledger" }))} onQuery={(value) => writePageView(host.id, route, value)} onCopy={copyText}
     initialOffset={readRouteView(host.id, route).offset} onScroll={(offset) => writeRouteView(host.id, route, { offset })} />;
   else if (folder && !folder.project) page = <View testID="sessions-folder-unavailable" style={{ gap: 8, padding: 12 }}>
     <Text style={{ color: colors.foreground }}>{organization.state.status === "loading" ? "Reading saved project…" : "Saved project unavailable on this host."}</Text>
@@ -378,7 +410,11 @@ function HostScreen(props: PluginScreenProps) {
     onOpenTeams={() => visit({ tab: "AI teams & sessions", ...tabScope(host.id, "AI teams & sessions") }, undefined, (next) => writePageView(host.id, next, { ...readPageView(host.id, next, DEFAULT_TEAMS_VIEW), configured: true }))}
     projects={<ProjectSettings hostId={host.id} hostLabel={host.label} online={hostStatus === "online"} colors={colors} state={presentation.state} />}
     keyboard={<KeyboardSettingsCard state={keyboard.state} save={keyboard.save} colors={colors} web={layout.platform === "web"} root={rootRef} copy={copy} />}
+    hideChatTabs={<HideChatTabsCard colors={colors} />}
+    limitSwitch={<LimitSwitchSettingsCard colors={colors} compact={layout.compact} />}
+    topicOffer={<TopicOfferSettingsCard colors={colors} />}
     hostMonitor={<HostMonitorSettingsCard state={hostMonitor.state} save={hostMonitor.save} colors={colors} />} />;
+  else if (route.tab === "Fleet") page = <FleetPage key={host.id} colors={colors} compact={layout.compact} hostId={host.id} />;
   else if (route.tab === "Board" || route.tab === "Graph") page = <GraphPage key={routeViewKey(route)} mode={route.tab} hostId={host.id} theme={{ ...props.theme, colors }} compact={layout.compact} sources={sources} selectedId={route.sourceId} reads={reads} available={sourceState.available} error={sourceState.error} epicKey={scopedEpic} onBoard={() => visit({ tab: "Board" })}
     initialOffset={readRouteView(host.id, route).offset} onScroll={(offset) => writeRouteView(host.id, route, { offset })}
     onChooseSource={() => toggle("context")} onCopy={copy}
@@ -408,21 +444,27 @@ function HostScreen(props: PluginScreenProps) {
     planView={readPageView(host.id, route, DEFAULT_PLAN_VIEW)} onPlanView={(view) => writePageView(host.id, route, view)}
     teamsView={readPageView(host.id, route, DEFAULT_TEAMS_VIEW)} onTeamsView={(view) => { writePageView(host.id, route, view); setTeamsViewRevision((revision) => revision + 1); }}
     initialOffset={readRouteView(host.id, route).offset} onScroll={(offset) => { writeRouteView(host.id, route, { offset }); }} />;
+  // Paseo does not tell a page whether it is in front, so this one never opens the other by itself. It only stops
+  // offering its own server's controls while another one is chosen.
+  if (remoteKontor) return <ChosenServerPage root={rootRef} name={serverName(hosts, remote!, hosts.find(item => item.serverId === remote)?.label ?? remote!)} here={serverName(hosts, host.id, host.label)}
+    colors={colors} onOpen={() => chooseServer(remote!)} onBack={back} />;
+  if (remote) return <RemoteServerPage key={remote} root={rootRef} serverId={remote} colors={colors} layout={layout}
+    navigation={props.navigation} onSelect={chooseServer} onBack={back} />;
   return <ControlHelpProvider colors={colors}><SafeAreaView style={{ flex: 1, backgroundColor: colors.surface0 }}><KeyboardAvoidingView behavior={layout.platform === "ios" ? "padding" : undefined} style={{ flex: 1 }}>
     <View ref={rootRef} style={{ flex: 1 }} onLayout={(event) => { const { width, height } = event.nativeEvent.layout; if (width !== rootSize.width || height !== rootSize.height) setRootSize({ width, height }); }}>
-    {/* Paseo's own header above already names Kontor and, when there is a choice, the host; this row adds only what it cannot show. */}
-    {layout.compact ? <View testID="kontor-context-row" style={{ flexDirection: "row", alignItems: "center", gap: 5, paddingHorizontal: 6, paddingVertical: 3, minHeight: 51, borderBottomWidth: 1, borderColor: colors.border, backgroundColor: colors.surface0 }}>
+    {/* The project control also reaches app-connected servers without a plugin screen. */}
+    {layout.compact ? <View testID="kontor-context-row" style={{ flexDirection: "row", alignItems: "center", gap: 5, paddingHorizontal: 6, paddingVertical: 3, minHeight: CONTROL_HEIGHT + 7, borderBottomWidth: 1, borderColor: colors.border, backgroundColor: colors.surface0 }}>
       {canGoBack ? backButton : null}
       {contextPicker}
       {switchTrigger}
       {freshness}
-    </View> : <View testID="kontor-context-row" style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", columnGap: 12, paddingHorizontal: 10, paddingVertical: 3, minHeight: 51, borderBottomWidth: 1, borderColor: colors.border, backgroundColor: colors.surface0 }}>
+    </View> : <View testID="kontor-context-row" style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", columnGap: 12, rowGap: 4, paddingHorizontal: 10, paddingVertical: 3, minHeight: CONTROL_HEIGHT + 7, borderBottomWidth: 1, borderColor: colors.border, backgroundColor: colors.surface0 }}>
       {/* One row when it fits; on a narrow screen the context, status and return wrap below the views instead of hiding. */}
-      <View testID="kontor-views-group" style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 1, minWidth: 0, maxWidth: "100%", minHeight: 44 }}>
+      <View testID="kontor-views-group" style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 1, minWidth: 0, maxWidth: "100%", minHeight: CONTROL_HEIGHT }}>
         {backButton}
         {navigation}
       </View>
-      <View testID="kontor-context-group" style={{ flexDirection: "row", alignItems: "center", gap: 8, flexGrow: 1, flexShrink: 1, minWidth: 0, minHeight: 44 }}>
+      <View testID="kontor-context-group" style={{ flexDirection: "row", alignItems: "center", gap: 8, flexGrow: 1, flexShrink: 1, minWidth: 0, minHeight: CONTROL_HEIGHT }}>
         {contextPicker}
         <View style={{ flexGrow: 1 }} />
         {switchTrigger}
@@ -430,7 +472,7 @@ function HostScreen(props: PluginScreenProps) {
         {conversationReturn}
       </View>
     </View>}
-    {layout.compact && conversationReturn ? <View testID="kontor-conversation-return-row" style={{ minHeight: 44, flexDirection: "row", justifyContent: "flex-end" }}>{conversationReturn}</View> : null}
+    {layout.compact && conversationReturn ? <View testID="kontor-conversation-return-row" style={{ minHeight: CONTROL_HEIGHT, flexDirection: "row", justifyContent: "flex-end" }}>{conversationReturn}</View> : null}
     {route.tab === "Sessions" ? null : <KontordBanner status={kontorStatus} compact={layout.compact} colors={colors} />}
     <View style={{ flex: 1 }}>{page}</View>
     {layout.compact ? navigation : null}
@@ -438,14 +480,72 @@ function HostScreen(props: PluginScreenProps) {
     </View>
   </KeyboardAvoidingView></SafeAreaView></ControlHelpProvider>;
 }
+/** Another server is chosen and has its own Kontor in this app: that one shows it, with that server's controls. */
+function ChosenServerPage({ root, name, here, colors, onOpen, onBack }: { root: React.RefObject<View | null>; name: string; here: string; colors: Colors; onOpen(): void; onBack(): void }) {
+  return <SafeAreaView style={{ flex: 1, backgroundColor: colors.surface0 }}>
+    <View ref={root} testID="kontor-chosen-server" style={{ flex: 1, alignItems: "center", justifyContent: "center", gap: 10, padding: 16 }}>
+      <Text accessibilityRole="header" style={{ color: colors.foreground, fontSize: 15, fontWeight: "600", textAlign: "center" }}>You chose {name}</Text>
+      <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16, textAlign: "center" }}>This page belongs to {here}. {name} has its own Kontor page.</Text>
+      <Action small colors={colors} label={`Open ${name}`} onPress={onOpen} />
+      <Action small colors={colors} label={`Back to ${here}`} onPress={onBack} />
+    </View>
+  </SafeAreaView>;
+}
+
+/** Only native Paseo navigation crosses servers. The original project's route and settings stay on its installation. */
+function RemoteServerPage({ root, serverId, colors, layout, navigation, onSelect, onBack }: Pick<PluginScreenProps, "layout" | "navigation"> & {
+  root: React.RefObject<View | null>; serverId: string; colors: Colors; onSelect(id: string): void; onBack(): void;
+}) {
+  const hosts = useHosts();
+  const host = hosts.find(item => item.serverId === serverId);
+  const hostStatus = host?.status ?? "offline";
+  const directory = useSessionDirectory({ hostId: serverId, hostStatus, claimOwner: false });
+  const agents = useAgents({ hosts: [serverId] });
+  const listed = useMemo(() => new Set(agents.filter(ref => ref.hostId === serverId).map(ref => ref.id)), [agents, serverId]);
+  const toast = useToast();
+  const trigger = useRef<View | null>(null);
+  const [size, setSize] = useState({ width: 0, height: 0 });
+  const [expanded, setExpanded] = useState(false);
+  const { header, body, overlay } = useStartSwitch({ sidebar: true, otherServer: true, root, rootSize: size, compact: layout.compact, colors, hostId: serverId, hostStatus,
+    directory: directory.state, canOpen: !!navigation, isListed: id => listed.has(id), frameHeight: size.height, onOverview: onBack, onClose: onBack,
+    onOpen: entry => {
+      const result = openSessionById({ entries: directory.state.entries, id: entry.id, serverId, navigation });
+      if (!result.ok) toast.error(result.message);
+    },
+    // Another server offers neither creation nor Kontor's own Sessions page.
+    onOpenCreated: outcome => openCreatedSession({ outcome, serverId, navigation }), onShowView: () => undefined });
+  return <ControlHelpProvider colors={colors}><SafeAreaView style={{ flex: 1, backgroundColor: colors.surface0 }}>
+    <KeyboardAvoidingView behavior={layout.platform === "ios" ? "padding" : undefined} style={{ flex: 1 }}>
+      <View ref={root} collapsable={false} style={{ flex: 1, paddingHorizontal: 8, paddingTop: 4, gap: 8 }}
+        onLayout={({ nativeEvent: { layout: { width, height } } }) => setSize({ width, height })}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+          <IconButton colors={colors} icon="ChevronLeft" label="Back to Kontor" onPress={onBack} />
+          <ContextPicker ref={trigger} serversOnly label="Sessions" server={serverName(hosts, serverId, host?.label ?? serverId)}
+            epicKey={null} projectLabel="" kind={null} sessionScopeLabel={null} compact={layout.compact}
+            colors={colors} expanded={expanded} onPress={() => setExpanded(open => !open)} />
+          <NativeFreshnessPill state={directory.state} hostStatus={hostStatus} hostLabel={host?.label ?? serverId} colors={colors} />
+        </View>
+        {header}{body}{overlay}
+        {expanded ? <AnchoredMenu testID="kontor-context-menu" anchor={trigger} root={root} rootSize={size} colors={colors}
+          label="Switch server" placement={{ align: layout.compact ? "stretch" : "start", width: 380, maxHeight: 380 }} onClose={() => setExpanded(false)}>
+          <ScrollView keyboardShouldPersistTaps="handled">
+            <ServerChoices hosts={hosts} colors={colors} selected={serverId} onSelect={id => { setExpanded(false); onSelect(id); }} />
+          </ScrollView>
+        </AnchoredMenu> : null}
+      </View>
+    </KeyboardAvoidingView>
+  </SafeAreaView></ControlHelpProvider>;
+}
+
 /** A single toolbar control; the project boundary stays distinct from epic/plan identity. */
-function ContextPicker({ label, epicKey, projectLabel, kind, sessionScopeLabel, compact, expanded, colors, onPress, ref }: { label: string; epicKey: string | null; projectLabel: string; kind: "Project" | "Epic" | "Plan" | null; sessionScopeLabel: string | null; compact: boolean; expanded: boolean; colors: Colors; onPress: () => void; ref?: Ref<View> }) {
-  const detail = kind === "Plan" || kind === "Epic" ? [sessionScopeLabel, epicKey, projectLabel].filter(Boolean).join(" · ") : null;
-  return <Pressable ref={ref} testID="kontor-context-picker" accessibilityRole="button" accessibilityLabel={`${kind ? `${kind}: ` : ""}${label}${detail ? `. ${detail}` : ""}`} accessibilityHint="Choose a native project, epic or plan. Selection stays when changing views." accessibilityState={{ expanded }} aria-expanded={expanded} onPress={onPress}
-    style={{ flexGrow: 1, flexShrink: 1, flexBasis: compact ? 180 : 220, minWidth: compact ? 44 : 100, maxWidth: 420, minHeight: 44, flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 9, paddingVertical: 5, borderWidth: 1, borderColor: expanded ? colors.accent : colors.border, borderRadius: 6, backgroundColor: colors.surface1 }}>
+function ContextPicker({ label, server, serversOnly, epicKey, projectLabel, kind, sessionScopeLabel, compact, expanded, colors, onPress, ref }: { label: string; server?: string; serversOnly?: boolean; epicKey: string | null; projectLabel: string; kind: "Project" | "Epic" | "Plan" | null; sessionScopeLabel: string | null; compact: boolean; expanded: boolean; colors: Colors; onPress: () => void; ref?: Ref<View> }) {
+  const scope = kind === "Plan" || kind === "Epic" ? [sessionScopeLabel, epicKey, projectLabel].filter(Boolean).join(" · ") : null;
+  const detail = [server && `Server · ${server}`, scope].filter(Boolean).join(" · ");
+  return <Pressable ref={ref} testID="kontor-context-picker" accessibilityRole="button" accessibilityLabel={`${kind ? `${kind}: ` : ""}${label}${detail ? `. ${detail}` : ""}`} accessibilityHint={serversOnly ? "Choose a server" : server ? "Choose a server or project" : "Choose a native project, epic or plan. Selection stays when changing views."} accessibilityState={{ expanded }} aria-expanded={expanded} onPress={onPress}
+    style={{ flexGrow: 1, flexShrink: 1, flexBasis: compact ? 180 : 220, minWidth: compact ? CONTROL_HEIGHT : 100, maxWidth: 420, minHeight: CONTROL_HEIGHT, flexDirection: "row", alignItems: "center", gap: 6, ...outlineFrame(colors, false, 9, 3), borderRadius: 6, backgroundColor: colors.surface1 }}>
     <View style={{ flex: 1, minWidth: 0 }}>
-      <Text numberOfLines={1} ellipsizeMode="tail" style={{ color: colors.foreground, fontSize: 12, fontWeight: "600" }}>{kind ? `${kind}: ` : ""}{label}</Text>
-      {detail ? <Text testID="kontor-context-epic" accessible={false} pointerEvents="none" numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 11, marginTop: 2 }}>{detail}</Text> : null}
+      <Text numberOfLines={1} ellipsizeMode="tail" style={{ color: colors.foreground, fontSize: 12, lineHeight: 16, fontWeight: "600" }}>{kind ? `${kind}: ` : ""}{label}</Text>
+      {detail ? <Text testID="kontor-context-epic" accessible={false} pointerEvents="none" numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{detail}</Text> : null}
     </View>
     <View pointerEvents="none"><Icon name="ChevronDown" size={14} color={colors.foregroundMuted} /></View>
   </Pressable>;

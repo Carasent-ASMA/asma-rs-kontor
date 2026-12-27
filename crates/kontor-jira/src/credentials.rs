@@ -56,7 +56,7 @@ pub enum CredentialInstallError {
 }
 const MAX_DOCUMENT_BYTES: u64 = 8192;
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct JiraCredentials {
     #[serde(deserialize_with = "secret_field")]
@@ -89,8 +89,28 @@ pub(crate) fn parse_credentials(secret: &SecretString) -> Result<JiraCredentials
     }
     let credentials: JiraCredentials =
         serde_json::from_str(secret.expose_secret()).map_err(|_| invalid())?;
-    let email = credentials.email.expose_secret();
-    let token = credentials.api_token.expose_secret();
+    validate_credential_fields(
+        credentials.email.expose_secret(),
+        credentials.api_token.expose_secret(),
+    )
+    .map_err(|_| invalid())?;
+    Ok(credentials)
+}
+
+/// Validate and wrap a directly supplied e-mail and API token without a keychain.
+pub(crate) fn direct_credentials(
+    email: String,
+    api_token: String,
+) -> Result<JiraCredentials, JiraError> {
+    validate_credential_fields(&email, &api_token)
+        .map_err(|_| refused("the supplied credential is not supported"))?;
+    Ok(JiraCredentials {
+        email: SecretString::from(email),
+        api_token: SecretString::from(api_token),
+    })
+}
+
+fn validate_credential_fields(email: &str, token: &str) -> Result<(), ()> {
     if email.trim().is_empty()
         || email.len() > 320
         || email.chars().any(char::is_control)
@@ -98,9 +118,9 @@ pub(crate) fn parse_credentials(secret: &SecretString) -> Result<JiraCredentials
         || token.len() > 4096
         || token.chars().any(char::is_control)
     {
-        return Err(invalid());
+        return Err(());
     }
-    Ok(credentials)
+    Ok(())
 }
 
 /// Read at most 8193 stdin bytes; refuse an oversized or malformed document.

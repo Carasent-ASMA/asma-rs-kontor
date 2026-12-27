@@ -2,8 +2,7 @@ import { useState, type Ref } from "react";
 import { Platform, Pressable, Text, View } from "react-native";
 import { copyText, Icon, Modal } from "@getpaseo/plugin/client/react-native";
 import { useActionHelp } from "./control-help";
-import { cancelDelayedOpen } from "./dense-session-row";
-import type { Colors } from "./page-controls";
+import { CONTROL_HEIGHT, type Colors } from "./page-controls";
 import type { DirectoryEntry } from "./session-directory";
 import { readableInk } from "./session-status-ink";
 
@@ -33,7 +32,7 @@ function ActionRow({ action, colors, onDone }: { action: SessionAction; colors: 
     <Icon name={action.icon} size={18} color={blocked ? colors.foregroundMuted : option ? readableInk(colors.accent, colors) : colors.foreground} />
     <View style={{ flex: 1, minWidth: 0 }}>
       <Text style={{ color: blocked ? colors.foregroundMuted : option ? readableInk(colors.accent, colors, 4.5) : colors.foreground, fontSize: 14, fontWeight: option ? "600" : "400" }}>{action.label}</Text>
-      {blocked || action.detail ? <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>{blocked ? action.unavailable : action.detail}</Text> : null}
+      {blocked || action.detail ? <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{blocked ? action.unavailable : action.detail}</Text> : null}
     </View>
     {action.opens ? <Icon name="ChevronRight" size={16} color={colors.foregroundMuted} /> : null}
   </Pressable>;
@@ -43,14 +42,14 @@ function ActionRow({ action, colors, onDone }: { action: SessionAction; colors: 
       {row}
       {option ? <Pressable testID={`session-action-${action.key}-option`} role="menuitem" accessibilityLabel={optionBlocked ? `${option.accessibilityLabel}. ${action.unavailable ?? option.unavailable}` : option.accessibilityLabel}
         aria-haspopup="dialog" aria-disabled={optionBlocked || undefined} disabled={optionBlocked} {...(Platform.OS === "web" ? { tabIndex: 0 } : {})} accessibilityState={{ disabled: optionBlocked }} onPress={() => { if (optionBlocked) return; onDone(); void option.perform(); }}
-        style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => ({ minHeight: 44, minWidth: 64, paddingHorizontal: 10, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 2,
+        style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => ({ minHeight: CONTROL_HEIGHT, minWidth: 64, paddingHorizontal: 10, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 2,
           borderRadius: 8, borderWidth: 1, borderColor: focused ? colors.foreground : colors.border, backgroundColor: pressed ? colors.surface2 : colors.surface1, opacity: optionBlocked ? 0.5 : 1, ...focusRing(colors, focused) })}>
-        <Text style={{ color: colors.foreground, fontSize: 12, fontWeight: "600" }}>{option.label}</Text>
+        <Text style={{ color: colors.foreground, fontSize: 12, lineHeight: 16, fontWeight: "600" }}>{option.label}</Text>
         <Icon name="ChevronDown" size={14} color={colors.foreground} />
       </Pressable> : null}
     </View>
-    {action.footer ? <Text testID={`session-action-${action.key}-disclosure`} style={{ color: colors.foregroundMuted, fontSize: 11, paddingHorizontal: 10 }}>{action.footer}</Text> : null}
-    {action.caption ? <Text style={{ color: colors.foregroundMuted, fontSize: 11, paddingHorizontal: 38 }}>{action.caption}</Text> : null}
+    {action.footer ? <Text testID={`session-action-${action.key}-disclosure`} style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16, paddingHorizontal: 10 }}>{action.footer}</Text> : null}
+    {action.caption ? <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16, paddingHorizontal: 38 }}>{action.caption}</Text> : null}
   </View>;
 }
 
@@ -77,13 +76,13 @@ export function SessionActionsMenu({ entry, colors, actions, ref }: { entry: Pic
   const ordered = [...actions].sort((a, b) => ACTION_ORDER.indexOf(a.key) - ACTION_ORDER.indexOf(b.key));
   return <>
     <Pressable {...help.bindings} testID={`session-actions-${entry.id}`} accessibilityRole="button" accessibilityLabel={`Actions for ${entry.title}`}
-      aria-haspopup="menu" aria-expanded={open} accessibilityState={{ expanded: open }} onPress={() => { help.dismiss(); cancelDelayedOpen(); setOpen(true); }}
-      style={({ pressed }: { pressed: boolean }) => ({ width: 44, minHeight: 44, alignItems: "center", justifyContent: "center", borderRadius: 6, backgroundColor: pressed ? colors.surface2 : undefined })}>
+      aria-haspopup="menu" aria-expanded={open} accessibilityState={{ expanded: open }} onPress={() => { help.dismiss(); setOpen(true); }}
+      style={({ pressed }: { pressed: boolean }) => ({ width: CONTROL_HEIGHT, minHeight: CONTROL_HEIGHT, alignItems: "center", justifyContent: "center", borderRadius: 6, backgroundColor: pressed ? colors.surface2 : undefined })}>
       <Icon name="Ellipsis" size={18} color={colors.foreground} />
     </Pressable>
     {open ? <Modal title="Session actions" open onOpenChange={setOpen}>
       <Modal.Content contentContainerStyle={{ padding: 8, gap: 2 }}>
-        <Text numberOfLines={2} style={{ color: colors.foregroundMuted, fontSize: 12, paddingHorizontal: 10, paddingBottom: 4 }}>{entry.title}</Text>
+        <Text numberOfLines={2} style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16, paddingHorizontal: 10, paddingBottom: 4 }}>{entry.title}</Text>
         <View role="menu" accessibilityLabel={`Actions for ${entry.title}`} {...(Platform.OS === "web" ? { onKeyDown: moveMenuFocus } : {})} style={{ gap: 2 }}>
           {ordered.map((action) => <ActionRow key={action.key} action={action} colors={colors} onDone={() => setOpen(false)} />)}
         </View>

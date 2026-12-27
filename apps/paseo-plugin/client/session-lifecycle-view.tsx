@@ -32,14 +32,14 @@ export function SessionRetirementDetails({ projection, colors }: { readonly proj
   ];
   return <SessionDetailSection title="Retirement evidence" values={values} colors={colors}>
     <View style={{ paddingHorizontal: 6, paddingVertical: 3, gap: 3 }}>
-      <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>Missing evidence</Text>
+      <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>Missing evidence</Text>
       <Text selectable style={{ color: colors.foreground, fontSize: 13, lineHeight: 18 }}>{projection.retirement.missing.length ? projection.retirement.missing.join(" ") : "No missing evidence recorded."}</Text>
     </View>
     <View style={{ paddingHorizontal: 6, paddingVertical: 3, gap: 3 }}>
-      <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>Evidence sources</Text>
-      {projection.sources.length ? projection.sources.map((source) => <Text key={source.id} selectable style={{ color: colors.foreground, fontSize: 12, lineHeight: 17 }}>
+      <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>Evidence sources</Text>
+      {projection.sources.length ? projection.sources.map((source) => <Text key={source.id} selectable style={{ color: colors.foreground, fontSize: 12, lineHeight: 16 }}>
         {`${source.kind} · ${source.detail} · ${source.observedAt ?? "time unknown"} · revision ${source.revision ?? "unknown"} · ${source.fresh}`}
-      </Text>) : <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>No source evidence was read.</Text>}
+      </Text>) : <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>No source evidence was read.</Text>}
     </View>
     <SessionRetirementConflict conflicts={projection.conflicts} colors={colors} />
   </SessionDetailSection>;
@@ -50,7 +50,7 @@ export function SessionRetirementConflict({ conflicts, colors }: { readonly conf
   if (!conflicts.length) return null;
   const archived = conflicts.some((conflict) => conflict.kind.startsWith("archived-with-"));
   return <View testID="session-retirement-conflicts" style={{ gap: 2 }}>
-    <Text accessibilityRole="header" style={{ color: colors.statusWarning, fontSize: 12, fontWeight: "600" }}>{archived ? "Archived conflict" : "Evidence conflict"}</Text>
-    {conflicts.map((conflict) => <Text key={`${conflict.kind}:${conflict.detail}`} selectable style={{ color: colors.foreground, fontSize: 12, lineHeight: 17 }}>{`${conflict.kind}: ${conflict.detail}`}</Text>)}
+    <Text accessibilityRole="header" style={{ color: colors.statusWarning, fontSize: 12, lineHeight: 16, fontWeight: "600" }}>{archived ? "Archived conflict" : "Evidence conflict"}</Text>
+    {conflicts.map((conflict) => <Text key={`${conflict.kind}:${conflict.detail}`} selectable style={{ color: colors.foreground, fontSize: 12, lineHeight: 16 }}>{`${conflict.kind}: ${conflict.detail}`}</Text>)}
   </View>;
 }

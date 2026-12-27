@@ -37,7 +37,7 @@ describe("searchable scope choice", () => {
     expect(rows[1]!.props.accessibilityLabel).toBe("Unavailable selection. desk-project:missing");
     expect(rows[1]!.props.accessibilityState.selected).toBe(true);
     expect(rows[2]!.props.accessibilityLabel).toBe("Duplicate desk name. prj_99");
-    expect(byId(result.tree, "sessions-scope-search").props.style.minHeight).toBeGreaterThanOrEqual(width < 600 ? 44 : 32);
+    expect(byId(result.tree, "sessions-scope-search").props.style.minHeight).toBe(40);
     rows[2]!.props.onPress();
     expect(result.onChange).toHaveBeenCalledWith("desk-project:prj_99");
     rows[0]!.props.onPress();

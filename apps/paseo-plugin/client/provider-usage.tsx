@@ -76,7 +76,7 @@ export function OpenCode({ colors, hostId, now, revision, providers, detail, day
   const numeric: TextStyle = { ...labelStyle, fontWeight: "400", textAlign: "right", fontVariant: ["tabular-nums"] };
   const column = { flex: 1.3, minWidth: 0 };
   const brand = { flex: 1.55, minWidth: 0 };
-  const right = { ...numeric, fontSize: 12, color: colors.foregroundMuted };
+  const right = { ...numeric, fontSize: 12, lineHeight: 16, color: colors.foregroundMuted };
   const values = (c: Counters | null) => [c && measure(c, "Input") !== null ? compactCount(measure(c, "Input")!) : "—", c ? compactCount(c.output) : "—", c ? cached(c) : "—"];
   return <View testID="opencode-usage" style={{ ...panel, flexBasis: detail ? "100%" : 330 }}>
     <View style={wrap}>
@@ -133,7 +133,7 @@ export function OpenCode({ colors, hostId, now, revision, providers, detail, day
               style={({ pressed }) => ({ ...(narrow ? wrap : rowStyle), ...pressFeedback(colors, pressed), minHeight: 46, paddingVertical: 5 })}>
               <View style={brand}>
                 <Text style={labelStyle}>{label}</Text>
-                <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>{state}</Text>
+                <Text style={{ fontSize: 12, lineHeight: 16, color: colors.foregroundMuted }}>{state}</Text>
               </View>
               {wide ? values(total).map((value, i) => <Text key={i} style={[numeric, cell]}>{value}</Text>) : null}
               <View style={cell}>

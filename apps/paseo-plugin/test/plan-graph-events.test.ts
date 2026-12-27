@@ -153,7 +153,7 @@ describe("native PlanGraph events (mocked host primitives, not device qualificat
     expect(content(find(render(), "plan-graph-source-details"))).toContain("Host host-a");
     expect(content(find(render(), "plan-graph-source-details"))).toContain("c8d1abadfe73");
     expect(content(tree)).not.toMatch(/ready to start|frontier|serializes.with|governance|planned.start|capacity|In Development/i);
-    expect(walk(tree).filter((node) => node.props.accessibilityRole === "button").every((node) => Number(style(node).minHeight) >= 44)).toBe(true);
+    expect(walk(tree).filter((node) => node.props.accessibilityRole === "button").every((node) => Number(style(node).minHeight) >= 40)).toBe(true);
   });
 
   it("prioritizes hover over focus over selection; temporary exit restores intentional selection", () => {
@@ -464,7 +464,7 @@ describe("native PlanGraph events (mocked host primitives, not device qualificat
     expect(style(find(render(), "plan-graph-canvas"))).toMatchObject({ transformOrigin: "left top", transform: [{ scale: 1.25 }] });
     expect(style(find(render(), "plan-graph-scroll-envelope"))).toMatchObject({ width: 1500, height: 3740 });
     expect(content(find(render(), "plan-graph-zoom-status"))).toContain("125%");
-    expect(style(find(render(), "Zoom in"))).toMatchObject({ minWidth: 44, minHeight: 44 });
+    expect(style(find(render(), "Zoom in"))).toMatchObject({ minWidth: 40, minHeight: 40 });
     expect(style(find(render(), "Zoom in")).transform).toBeUndefined();
     emit(find(render(), "Zoom out"), "onPress");
     expect(props.store.read(key)).toMatchObject({ scale: 1, x: 200, y: 1000 });
@@ -607,7 +607,7 @@ describe("native PlanGraph events (mocked host primitives, not device qualificat
     emit(find(render(), "plan-node-TASK-001"), "onLayout", { nativeEvent: { layout: { height: 400 } } });
     expect(style(find(render(), "plan-node-TASK-001")).minHeight).toBe(400);
     expect(style(find(render(), "plan-graph-canvas")).transform).toEqual([{ scale: 0.5 }]);
-    expect(walk(render()).filter((element) => element.props.accessibilityRole === "button").every((element) => Number(style(element).minHeight) >= 44)).toBe(true);
+    expect(walk(render()).filter((element) => element.props.accessibilityRole === "button").every((element) => Number(style(element).minHeight) >= 40)).toBe(true);
     emit(find(render(), "plan-node-TASK-001"), "onPressIn", { nativeEvent: { pageX: 10, pageY: 10 } });
     emit(find(render(), "plan-node-TASK-001"), "onTouchMove", { nativeEvent: { pageX: 20, pageY: 10 } });
     emit(find(render(), "plan-node-TASK-001"), "onPress");

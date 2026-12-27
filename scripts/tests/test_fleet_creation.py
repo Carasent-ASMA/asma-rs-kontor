@@ -480,7 +480,7 @@ def prepare(client):
     rows = client.a["rows"]
     rows[3:] = calls(client.cwd)
 
-    def snapshot(place, *, created=None):
+    def snapshot(place, *args, created=None, **kwargs):
         if created:
             assert created == (client.cwd / "sample.py", SOURCE)
             return "checkout", "partial"
@@ -590,7 +590,7 @@ def test_creation_still_requires_a_single_link_at_release(witnessed, boundary):
     other = witnessed.cwd.parent / "outside"
     original = d.continuation.snapshot
 
-    def snapshot(place, *, created=None):
+    def snapshot(place, *args, created=None, **kwargs):
         if created and module.stat().st_nlink != 1:
             raise ValueError("Created file changed.")
         return original(place, created=created)

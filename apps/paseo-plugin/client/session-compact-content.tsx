@@ -23,5 +23,5 @@ export function compactRetirementNotice(projection: SessionProjection): string |
 
 export function CompactRetirementNotice({ projection, colors }: { projection: SessionProjection; colors: Colors }) {
   const notice = compactRetirementNotice(projection);
-  return notice ? <Text testID={`sessions-compact-warning-${projection.sessionId}`} style={{ color: colors.statusWarning, fontSize: 12, lineHeight: 17 }}>{notice}</Text> : null;
+  return notice ? <Text testID={`sessions-compact-warning-${projection.sessionId}`} style={{ color: colors.statusWarning, fontSize: 12, lineHeight: 16 }}>{notice}</Text> : null;
 }

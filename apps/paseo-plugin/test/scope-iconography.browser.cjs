@@ -52,7 +52,7 @@ async function checkContextual(page, touch, theme, name, filter) {
   await activate(page.getByRole('button', { name: 'Legend', exact: true }), touch);
   assert.ok((await page.getByTestId('sessions-legend').innerText()).includes('matching the current search and filters'));
   if (touch) await page.getByRole('button', { name: 'Show sessions with the current filters', exact: true }).tap();
-  await activate(page.getByTestId('sessions-layout-flat'), touch);
+  assert.equal(await page.getByTestId('sessions-tree-view').getAttribute('aria-pressed'), 'false', 'the plain list is the default');
   assert.equal(await page.getByTestId('sessions-result-context-quiet').count(), 1);
   assert.equal(await page.getByTestId('sessions-result-context-busy').count(), 0);
   const before = await state(page);

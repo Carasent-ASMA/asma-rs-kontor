@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 vi.mock("react", async (original) => ({
   ...await original<typeof import("react")>(),
   useCallback: (fn: unknown) => fn,
+  useContext: () => null,
   useSyncExternalStore: (_subscribe: unknown, snapshot: () => unknown) => snapshot(),
 }));
 
@@ -28,6 +29,16 @@ describe("prototype host monitor settings document", () => {
     const saved = useHostMonitorSettings();
     if (saved.state.status !== "ready") throw new Error("Expected ready saved host monitor settings");
     expect(saved.state.values.enabled).toBe(true);
+  });
+
+  it("opens the separate-work wait setting with its default and saves zero", async () => {
+    vi.stubGlobal("window", { location: { search: "?scenario=base" } });
+    const { topicOfferSettings } = await import("../../paseo-plugin/shared/session-create");
+    const { useSettings } = await import("../src/host/sdk-client");
+    const first = useSettings(topicOfferSettings);
+    expect(first.values).toEqual({ waitMinutes: 10 });
+    await expect(first.save({ waitMinutes: 0 }, first.revision)).resolves.toBe(true);
+    expect(useSettings(topicOfferSettings).values).toEqual({ waitMinutes: 0 });
   });
 
   it("preserves strict rejection for unknown settings documents", async () => {

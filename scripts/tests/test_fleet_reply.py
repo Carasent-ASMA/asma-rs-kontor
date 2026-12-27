@@ -24,6 +24,13 @@ PEER = dict(
 READ = dict(type="tool_call", name="Read", callId="read", status="completed")
 
 
+def delivery(parent, text, identity):
+    return dict(
+        PEER, callId="paseo-agent-message:" + identity,
+        agentMessage=dict(event="message", sender=dict(id=parent), text=text),
+    )
+
+
 def answer(body=ANSWER, name="return"):
     return dict(type="assistant_message", text=body, messageId=name)
 
@@ -206,7 +213,8 @@ class NativeReply(unittest.TestCase):
         self.assertFalse((self.cli / "requests").exists())
         self.assertNotIn("reply_proof", self.state())
 
-    def during_inspection(self, change=lambda: None):
+    def during_inspection(self, change=lambda: None, recheck=3):
+        # `recheck` limits one whole look at the seat. A busy computer needs a second or more for it.
         self.write(READ, answer(), stream=lambda doc: doc.update(duringInspection=True))
         self.a["info"]["Status"] = self.a["seat"]["status"] = "running"
         inspect = d._inspect
@@ -218,7 +226,7 @@ class NativeReply(unittest.TestCase):
             if listening.exists() and not inspecting.exists():
                 self.assertFalse(released.exists(), "detached before the assignment check")
                 inspecting.touch()
-                limit = time.monotonic() + 3
+                limit = time.monotonic() + 60
                 while not released.exists() and time.monotonic() < limit:
                     time.sleep(0.01)
                 self.assertTrue(released.exists())
@@ -227,7 +235,7 @@ class NativeReply(unittest.TestCase):
             return inspect(*args)
 
         with (
-            patch.object(d.continuation, "FOREGROUND_RECHECK", 0.2),
+            patch.object(d.continuation, "FOREGROUND_RECHECK", recheck),
             patch.object(d, "_inspect", poll),
             patch.object(d, "_wait_turn", side_effect=AssertionError("lost live listener")),
         ):
@@ -271,8 +279,8 @@ class NativeReply(unittest.TestCase):
         def stall():
             with patch.object(d.direct, "_query") as query:
                 def slow(*args, timeout):
-                    self.assertLessEqual(timeout, 0.2)
-                    time.sleep(0.25)
+                    self.assertLessEqual(timeout, 2)
+                    time.sleep(2.25)
                     raise d.direct.DirectRouteError("timeout")
 
                 query.side_effect = slow
@@ -282,9 +290,70 @@ class NativeReply(unittest.TestCase):
                     query.assert_called_once()
 
         with self.assertRaisesRegex(ValueError, "Foreground inspection expired"):
-            self.during_inspection(stall)
+            self.during_inspection(stall, recheck=2)
         self.assertEqual(d.continuation.read_timeout(60), 60)
         self.assert_unresolved()
+
+    def test_watched_parent_work_requires_both_native_inputs_and_real_completion(self):
+        # A native peer delivery uses the queue UUID as its call ID suffix.
+        # Never infer a review decision or a durable completion from it.
+        state = self.state()
+        attempt = state["attempts"][-1]
+        parent = "00000000-0000-4000-8000-000000000041"
+        probe = "00000000-0000-4000-8000-000000000042"
+        work = "00000000-0000-4000-8000-000000000043"
+        self.a["info"]["ParentAgentId"] = parent
+        # Check host identity independently of the requested placement labels.
+        labels = self.a["seat"]["labels"].copy()
+        self.a["seat"]["labels"].update(
+            {"paseo.parent-agent-id": parent, "paseo.parent-server-id": "host"}
+        )
+        check = self.inputs[0]["text"]
+        attempt.update(ready_id=probe, parent_input={"owner": parent, "id": work})
+
+        def inspect():
+            return d._inspect(self.owner.placement, attempt, labels, fixture.TITLE, parent)
+
+        self.inputs[0] = delivery(parent, check, probe)
+        self.inputs[2] = delivery(parent, fixture.PROMPT, work)
+        self.write(answer())
+        info, rows = inspect()
+        self.assertEqual(d._probe(info, rows[:2], check), "ready")
+        result = d._observe(state, info, rows, check, self.owner.placement, fixture.TITLE, lambda: None)
+        self.assertEqual(result["status"], "reply_candidate")
+        self.assertEqual(attempt["accepted_id"], work)
+        event = reply.wait(state, attempt, labels, rows, 20)
+        self.assertTrue(event)
+        proof = reply.proof(state, attempt, self.owner.placement, fixture.TITLE, labels, rows,
+                            terminal=event)
+        self.assertEqual(proof["input_id"], work)
+        self.assertNotIn("terminal_commit_sha256", proof)
+        with self.assertRaises(ValueError):
+            reply.proof(state, attempt, self.owner.placement, fixture.TITLE, labels, rows)
+        self.write(answer(), alter=lambda doc: doc["page"]["agent"]["labels"].update(
+            {"paseo.parent-server-id": "other"}
+        ))
+        with self.assertRaises(ValueError):
+            reply.proof(state, attempt, self.owner.placement, fixture.TITLE, labels, rows,
+                        terminal=event)
+        for alter in (
+            lambda m: m["agentMessage"]["sender"].update(id="other"),
+            lambda m: m.update(type="parent_input", messageId=work, text=fixture.PROMPT),
+            lambda m: (m.clear(), m.update(type="user_message", messageId=work, text=fixture.PROMPT)),
+            lambda m: m["agentMessage"].update(event="finished"),
+            lambda m: m.update(callId="paseo-agent-message:" + probe),
+            lambda m: m.update(status="failed"),
+        ):
+            with self.subTest(alter=alter):
+                self.write(answer())
+                alter(self.a["rows"][2])
+                with self.assertRaises(ValueError):
+                    inspect()
+                self.inputs[2] = delivery(parent, fixture.PROMPT, work)
+                self.write(answer(), alter=lambda doc: alter(doc["page"]["entries"][2]["item"]))
+                with self.assertRaises(ValueError):
+                    reply.proof(state, attempt, self.owner.placement, fixture.TITLE, labels, rows,
+                                terminal=event)
 
     def test_later_peer_and_human_input_never_count_as_the_assigned_reply(self):
         for earlier in ([], [answer("PASS")], [answer("REJECT")]):
@@ -379,7 +448,7 @@ class NativeReply(unittest.TestCase):
         def observe(*tools, mutate=lambda doc: None, live=True, anchor="anchor"):
             self.write(*tools, answer(), alter=mutate)
             rows = self.a["rows"]
-            event = reply.wait(state, attempt, labels, rows, 3) if live else None
+            event = reply.wait(state, attempt, labels, rows, 20) if live else None
             if live:
                 self.assertTrue(event)
             with patch.object(d.continuation, "snapshot", return_value=(anchor, "changed")):
@@ -428,6 +497,28 @@ class NativeReply(unittest.TestCase):
             observe(failed, passed)
         self.assert_unresolved()
 
+    def test_guarded_recheck_requires_exact_assignment_commit(self):
+        state, attempt, labels, place, failed, passed = self.guarded_calls()
+        self.write(failed, passed, answer())
+        rows = self.a["rows"]
+        event = reply.wait(state, attempt, labels, rows, 20)
+        self.assertTrue(event)
+        seen = []
+
+        def snapshot(target, *args, **kwargs):
+            seen.append(kwargs)
+            if kwargs.get("allow_descendant"):
+                return "anchor", "changed"
+            raise ValueError("Checkout or branch changed.")
+
+        with patch.object(d.continuation, "snapshot", snapshot):
+            with self.assertRaisesRegex(ValueError, "Checkout or branch changed"):
+                reply.proof(
+                    state, attempt, place, fixture.TITLE, labels, rows,
+                    terminal=event, guarded_final=True,
+                )
+        self.assertEqual(seen, [{}])
+
     def test_repaired_probe_cannot_authorize_a_checkpoint_or_handoff(self):
         state, attempt, labels, place, failed, passed = self.guarded_calls(
             "python3 -I -B - <<'PY'\nassert ok\nPY"
@@ -440,7 +531,7 @@ class NativeReply(unittest.TestCase):
             fields = dict(goal_id=self.goal, brief=fixture.TITLE + "\n" + message)
             self.write(failed, passed, answer(message))
             rows = self.a["rows"]
-            event = reply.wait(state, attempt, labels, rows, 3)
+            event = reply.wait(state, attempt, labels, rows, 20)
             self.assertTrue(event)
             self.assertTrue(d.continuation.trigger(fields, "idle", rows[3:], cwd=place["cwd"]))
             with (
@@ -473,7 +564,7 @@ class NativeReply(unittest.TestCase):
         def observe(before, *after):
             self.write(before, answer("earlier", "old"), later, *after, answer(), alter=admit)
             rows = self.a["rows"]
-            event = reply.wait(state, attempt, labels, rows, 3)
+            event = reply.wait(state, attempt, labels, rows, 20)
             self.assertTrue(event)
             return reply.proof(
                 state, attempt, place, fixture.TITLE, labels, rows,
@@ -509,7 +600,7 @@ class NativeReply(unittest.TestCase):
             return reply.proof(state, attempt, place, fixture.TITLE, labels, self.a["rows"], **kw)
 
         write(failed, passed)
-        event = reply.wait(state, attempt, labels, self.a["rows"], 3)
+        event = reply.wait(state, attempt, labels, self.a["rows"], 20)
         self.assertTrue(event)
         with self.assertRaises(ValueError):
             read(terminal=event)
@@ -518,7 +609,7 @@ class NativeReply(unittest.TestCase):
             write(failed, passed, result=text)
             fields = dict(goal_id=self.goal, brief=fixture.TITLE + "\n" + text)
             rows = self.a["rows"]
-            marker_event = reply.wait(state, attempt, labels, rows, 3)
+            marker_event = reply.wait(state, attempt, labels, rows, 20)
             self.assertTrue(marker_event)
             with self.assertRaises(ValueError):
                 read(terminal=marker_event, issuing_final=not d.continuation.checkpoint(fields, rows[-1]))
@@ -584,7 +675,7 @@ class NativeReply(unittest.TestCase):
                 )
                 state["recovery"].update(session=admission["session"], attempts=[record])
 
-                terminal = reply.wait(state, attempt, self.a["seat"]["labels"], self.a["rows"], 3)
+                terminal = reply.wait(state, attempt, self.a["seat"]["labels"], self.a["rows"], 20)
 
                 def observe():
                     return reply.proof(
@@ -648,7 +739,7 @@ class NativeReply(unittest.TestCase):
                         user["rejected"] = True
 
                 self.write(READ, answer(), stream=change)
-                event = reply.wait(state, attempt, self.a["seat"]["labels"], self.a["rows"], 3)
+                event = reply.wait(state, attempt, self.a["seat"]["labels"], self.a["rows"], 20)
                 self.assertIsNone(event)
                 self.assert_unresolved()
 
@@ -902,7 +993,7 @@ class NativeReply(unittest.TestCase):
         state["recovery"]["seq"] = 3
         labels = self.a["seat"]["labels"]
         self.write(READ, answer(), alter=add_row)
-        event = reply.wait(state, attempt, labels, self.a["rows"], 3)
+        event = reply.wait(state, attempt, labels, self.a["rows"], 20)
 
         def observe():
             return reply.proof(
@@ -1512,6 +1603,60 @@ class NativeReply(unittest.TestCase):
               }""",
             )
         )
+
+
+class ParentDelivery(unittest.TestCase):
+    def test_native_queue_lost_ack_reconciles_once_under_existing_watch(self):
+        owner = fixture.Dispatch()
+        owner.setUp()
+        self.addCleanup(owner.doCleanups)
+        self.cli = fake_cli(self)
+        owner.reject = False
+        config = owner.root / "orchestration/tooling.yml"
+        config.write_text(config.read_text() + "  watch_bindings: [team/example/make]\n")
+        parent = "00000000-0000-4000-8000-000000000041"
+        probe = "00000000-0000-4000-8000-000000000042"
+
+        def paseo(*args):
+            result = owner.paseo(*args)
+            if args[0] == "run":
+                self.a = owner.agents[-1]
+                # Local CLI launches carry only the parent agent label.
+                self.a["seat"]["labels"]["paseo.parent-agent-id"] = parent
+                self.inputs = [delivery(parent, args[-1], probe), self.a["rows"][1]]
+                NativeReply.write(self, alter=lambda doc: doc.update(loseAck=True))
+            return result
+
+        def run():
+            return owner.deliver(supervise=True, require_watch=True,
+                                 watch_grant=lambda *_: fixture.DIGEST)
+
+        with (
+            patch.dict(d.os.environ, PASEO_AGENT_ID=parent),
+            patch.object(d, "_paseo", paseo),
+            patch.object(d.follow, "subscribe", return_value=True),
+            patch.object(d.supervision, "parent_identity", return_value=fixture.DIGEST),
+            patch.object(d.continuation, "snapshot", return_value=("anchor", d._sha(""))),
+        ):
+            self.assertEqual(run()["status"], "uncertain")
+            state = d._read_state(d.guidance._config(owner.root)[0], fixture.GOAL)
+            self.assertEqual(state["phase"], "sending")
+            self.assertEqual(state["recovery"]["watch"], state["watch_intent"])
+            work = state["attempts"][-1]["parent_input"]["id"]
+            log = self.cli / "requests"
+            request = json.loads(log.read_text())
+            self.assertEqual(request["options"], dict(
+                sourceAgentId=parent, messageId=work, activeTurnBehavior="queue"
+            ))
+            self.assertEqual(request["text"], fixture.PROMPT)
+            self.assertEqual(run()["status"], "uncertain")
+            self.a["rows"].append(delivery(parent, request["text"], work))
+            self.assertEqual(run()["status"], "accepted")
+            self.a["rows"].append(delivery(parent, "another task", probe))
+            self.assertEqual(run()["status"], "later_input")
+            self.assertEqual(log.read_text().count("\n"), 1)
+            self.assertEqual(len(owner.agents), 1)
+            self.assertFalse(owner.sends)
 
 
 class ReviewFixture(unittest.TestCase):

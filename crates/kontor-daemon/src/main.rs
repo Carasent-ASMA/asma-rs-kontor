@@ -53,6 +53,8 @@ struct Arguments {
 /// The operator commands that act on a state root.
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Check the draft desk with the live parser, without opening a realm or starting sessions.
+    CheckReviewDesk,
     /// Prepare the local Bash hook before starting a Claude delivery seat.
     PrepareClaudeDelivery {
         /// Root of the selected, dedicated delivery checkout.
@@ -112,6 +114,8 @@ enum Command {
 
 #[derive(Debug, thiserror::Error)]
 enum OperatorError {
+    #[error("invalid review desk settings")]
+    Desk,
     #[error("--state-root is required")]
     StateRootRequired,
     #[error("Claude delivery guard preparation failed: {0}")]
@@ -138,7 +142,7 @@ impl OperatorError {
             Self::StateRootRequired => "usage",
             Self::DeliveryGuard(_) => "delivery_guard",
             Self::Recovery(error) => error.category(),
-            Self::Config(_) => "configuration",
+            Self::Config(_) | Self::Desk => "configuration",
             Self::CredentialLock => "state_root_locked",
             Self::Jira(_) | Self::CredentialScope | Self::CredentialInstall(_) => "jira_credential",
         }
@@ -197,6 +201,19 @@ fn run(
     let now = Timestamp::now();
     let state_root = state_root.ok_or(OperatorError::StateRootRequired);
     match command {
+        Command::CheckReviewDesk => {
+            let folder = config_dir.ok_or_else(|| "--config-dir is required".to_owned());
+            match folder.and_then(kontor_review_desk::plan::check_folder) {
+                Ok(warnings) => {
+                    println!("{}", serde_json::json!({"warnings": warnings}));
+                    Ok(())
+                }
+                Err(reason) => {
+                    println!("{}", serde_json::json!({"error": reason}));
+                    Err(OperatorError::Desk)
+                }
+            }
+        }
         Command::PrepareClaudeDelivery { cwd } => {
             use kontor_runtime_paseo::seat_mcp;
             let command = seat_mcp::kontor_mcp_command();
@@ -458,6 +475,19 @@ async fn serve(
             gateway,
             daemon.jira_reconciler(),
             daemon.state(),
+        ));
+    }
+    // The review desk gives advice on GitHub and touches no Realm state. Without
+    // its settings file it does nothing.
+    if let Some(folder) = &daemon.config().config_dir {
+        tokio::spawn(kontor_review_desk::live::run(
+            folder.clone(),
+            Some(daemon.config().state_root.clone()),
+            daemon.state().signals().stops(),
+        ));
+        tokio::spawn(kontor_review_desk::keeper::run(
+            folder.join("orchestration/pr-keeper.yml"),
+            daemon.state().signals().stops(),
         ));
     }
     let _succession_supervisor = daemon.spawn_succession_supervisor(daemon.jira_reconciler());

@@ -210,7 +210,6 @@ function loadingDirectory(fake: ReturnType<typeof scriptedDirectory>) {
   const directory = new SessionDirectory({
     client: () => fake.client,
     includeArchived: false,
-    bootstrapLimit: 25,
     onChange: (state) => {
       latest = state;
       states.push(state);
@@ -309,7 +308,6 @@ async function sdkBufferedUpdate(beforeActivation: boolean): Promise<DirectorySt
   const directory = new SessionDirectory({
     client: () => client,
     includeArchived: false,
-    bootstrapLimit: 25,
     onChange: (state) => {
       latest = state;
     },

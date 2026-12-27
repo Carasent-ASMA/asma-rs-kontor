@@ -125,6 +125,18 @@ NESTED_REQUIRED = {
     "merge_authority": ("role", "policy"),
     "capacity": ("max_delivery_seats", "max_parallel_tasks", "start_admission"),
 }
+CLI_ALIAS_RE = re.compile(r"^[a-z][a-z0-9-]{0,31}\Z")
+
+
+def _valid_cli_env_file(value: object) -> bool:
+    """One relative path with normal components only, no backslash/control."""
+    if not isinstance(value, str) or not value:
+        return False
+    if value.startswith("/") or "\\" in value:
+        return False
+    if any(ord(character) < 32 or ord(character) == 127 for character in value):
+        return False
+    return all(part not in ("", ".", "..") for part in value.split("/"))
 
 
 def _file_refusals(path: str, content: bytes):
@@ -560,10 +572,10 @@ def _required_keys(
     folder: Path,
     data: dict[str, object],
     documents: dict[Path, object],
-) -> tuple[tuple[str, ...], tuple[str, ...], dict[str, tuple[str, ...]]]:
+) -> tuple[tuple[str, ...], tuple[str, ...], dict[str, tuple[str, ...]], set[str]]:
     schema_path = folder / "orchestration" / "orchestration.schema.yml"
     if not schema_path.is_file():
-        return ROOT_REQUIRED, PROJECT_REQUIRED, NESTED_REQUIRED
+        return ROOT_REQUIRED, PROJECT_REQUIRED, NESTED_REQUIRED, set()
     schema = documents.get(schema_path.resolve())
     if not isinstance(schema, dict):
         raise PackError(f"{schema_path}: schema must be a mapping")
@@ -575,16 +587,25 @@ def _required_keys(
     project_required = project.get("required")
     if not isinstance(project_required, list):
         raise PackError(f"{schema_path}: project.required is missing")
+    optional = project.get("optional")
+    project_optional = (
+        {str(value) for value in optional} if isinstance(optional, list) else set()
+    )
     nested_required: dict[str, tuple[str, ...]] = {}
+    nested_optional: set[str] = set()
     if isinstance(nested, dict):
         for name, spec in nested.items():
             values = spec.get("required") if isinstance(spec, dict) else None
             if isinstance(values, list):
-                nested_required[str(name)] = tuple(str(value) for value in values)
+                key = str(name)
+                nested_required[key] = tuple(str(value) for value in values)
+                if key in project_optional:
+                    nested_optional.add(key)
     return (
         tuple(str(value) for value in root),
         tuple(str(value) for value in project_required),
         nested_required,
+        nested_optional,
     )
 
 
@@ -610,7 +631,7 @@ def load_config(folder: Path) -> Config:
     if not isinstance(data, dict):
         raise PackError(f"{orchestration}: expected a mapping")
 
-    root_required, project_required, nested_required = _required_keys(
+    root_required, project_required, nested_required, nested_optional = _required_keys(
         folder, data, documents
     )
     missing = [key for key in root_required if key not in data]
@@ -625,6 +646,8 @@ def load_config(folder: Path) -> Config:
             f"{orchestration}: project is missing {', '.join(missing)}"
         )
     for name, required in nested_required.items():
+        if name not in project and name in nested_optional:
+            continue
         value = project.get(name)
         if not isinstance(value, dict):
             raise PackError(f"{orchestration}: project.{name} must be a mapping")
@@ -632,6 +655,26 @@ def load_config(folder: Path) -> Config:
         if missing:
             raise PackError(
                 f"{orchestration}: project.{name} is missing {', '.join(missing)}"
+            )
+
+    cli = project.get("cli")
+    if isinstance(cli, dict) and "alias" in cli:
+        alias = cli["alias"]
+        if (
+            not isinstance(alias, str)
+            or alias == "kontor"
+            or not CLI_ALIAS_RE.fullmatch(alias)
+        ):
+            raise PackError(
+                f"{orchestration}: project.cli.alias must match "
+                "^[a-z][a-z0-9-]{0,31}$ and must not be kontor"
+            )
+    if isinstance(cli, dict) and "env_file" in cli:
+        if not _valid_cli_env_file(cli["env_file"]):
+            raise PackError(
+                f"{orchestration}: project.cli.env_file must be one relative "
+                "path with normal components only and no backslash or control "
+                "characters"
             )
 
     key = project.get("key")
@@ -2433,7 +2476,15 @@ def _plan_graph_errors(
             child_env = os.environ.copy()
             child_env["KONTOR_CONFIG_DIR"] = str(config.folder)
             result = subprocess.run(
-                [sys.executable, str(validator), "validate", str(path)],
+                [
+                    sys.executable,
+                    "-B",
+                    str(validator),
+                    "--project-key",
+                    str(config.project["key"]),
+                    "validate",
+                    str(path),
+                ],
                 env=child_env,
                 capture_output=True,
                 text=True,
