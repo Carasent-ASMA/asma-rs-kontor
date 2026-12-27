@@ -2244,11 +2244,14 @@ kontor --state-root "$ROOT" --tier admin msteams-disconnect \
 ```
 
 The local Keychain entry is scoped to the realm ID and canonical state root.
-It is read and written through the bounded `/usr/bin/security` path, so an
+It holds only the Entra tenant ID, public client ID and renewal credential. It
+is read and written through the bounded `/usr/bin/security` path, so an
 Apple-signed helper's grant survives daemon rebuilds and the caller waits at
 most 20 seconds for a keychain read. A pending system prompt can still block
-further access until resolved. Disconnect removes the local renewal credential
-and all selections. To withdraw
+further access until resolved. Selected chats and captured labels are kept in
+`msteams-selections-<realm-id>.json` under the realm root, created owner-only
+and replaced atomically. Disconnect removes the local renewal credential and
+that selection file. To withdraw
 Microsoft consent as well, revoke the app's access in Microsoft Entra.
 Previously delivered content can remain in provider transcripts. Status reports
 local configuration only. If sign-in expires, disconnect and reconnect with

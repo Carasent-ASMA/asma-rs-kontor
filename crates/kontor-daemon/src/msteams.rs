@@ -17,12 +17,14 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
+    fs::OpenOptions,
+    io::Write as _,
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
 };
 use tokio::io::AsyncWriteExt;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 type Failure = (ApiErrorCode, &'static str);
 type Result<T> = std::result::Result<T, Failure>;
@@ -43,6 +45,10 @@ const UNCERTAIN: Failure = (
     ApiErrorCode::Unavailable,
     "Unconfirmed Teams operation. Check Teams or local connection and selected chats before any new request",
 );
+const STORE: Failure = (
+    ApiErrorCode::Unavailable,
+    "Teams selection storage unavailable or inconsistent",
+);
 
 fn digest(data: &[u8]) -> String {
     hex::encode(Sha256::digest(data))
@@ -54,7 +60,57 @@ struct Selection {
     label: String,
 }
 
-#[derive(Serialize, Deserialize)]
+// The Keychain secret carries only the small credential fields so it stays
+// well below the bounded macOS security input ceiling. Selection state lives
+// in its own owner-only file under the realm root.
+#[derive(Serialize)]
+struct CredentialView<'a> {
+    tenant: &'a str,
+    client: &'a str,
+    refresh: &'a str,
+}
+
+#[derive(Deserialize)]
+struct Credentials {
+    tenant: String,
+    client: String,
+    #[serde(deserialize_with = "zeroizing_secret")]
+    refresh: String,
+}
+impl Drop for Credentials {
+    fn drop(&mut self) {
+        self.refresh.zeroize()
+    }
+}
+
+fn zeroizing_secret<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let mut value = Zeroizing::new(String::deserialize(deserializer)?);
+    Ok(std::mem::take(&mut *value))
+}
+
+fn save_failure(failure: KeychainFailure) -> Failure {
+    match failure {
+        KeychainFailure::Denied => DENIED,
+        _ => UNCERTAIN,
+    }
+}
+
+fn private_permissions(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o777 == 0o600
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        true
+    }
+}
+
 struct Account {
     tenant: String,
     client: String,
@@ -183,47 +239,140 @@ impl Teams {
             .map_err(|_| failure)?
     }
 
+    fn selections_path(&self) -> PathBuf {
+        self.root
+            .join(format!("msteams-selections-{}.json", self.realm))
+    }
+
+    fn load_selections(&self) -> Result<BTreeMap<String, Selection>> {
+        let path = self.selections_path();
+        let metadata = match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(BTreeMap::new());
+            }
+            Err(_) => return Err(STORE),
+        };
+        if !metadata.file_type().is_file() || !private_permissions(&metadata) {
+            return Err(STORE);
+        }
+        let bytes = std::fs::read(&path).map_err(|_| STORE)?;
+        serde_json::from_slice(&bytes).map_err(|_| STORE)
+    }
+
+    fn write_selections(&self, selected: &BTreeMap<String, Selection>) -> Result<()> {
+        let path = self.selections_path();
+        match std::fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_file() && private_permissions(&metadata) => {}
+            Ok(_) => return Err(STORE),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(STORE),
+        }
+        let bytes = serde_json::to_vec(selected).map_err(|_| STORE)?;
+        let directory = path.parent().unwrap_or_else(|| Path::new("."));
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or(STORE)?;
+        let temporary = directory.join(format!(
+            ".{name}.{}.{}.partial",
+            std::process::id(),
+            uuid::Uuid::now_v7().simple()
+        ));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temporary).map_err(|_| STORE)?;
+        let prepared = (|| -> std::io::Result<()> {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            }
+            file.write_all(&bytes)?;
+            file.sync_all()
+        })();
+        drop(file);
+        if prepared.is_err() || std::fs::rename(&temporary, &path).is_err() {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(STORE);
+        }
+        Ok(())
+    }
+
+    fn delete_selections(&self) -> Result<()> {
+        let path = self.selections_path();
+        match std::fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_file() || metadata.file_type().is_symlink() => {
+                std::fs::remove_file(&path).map_err(|_| STORE)?;
+            }
+            Ok(_) => return Err(STORE),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(_) => return Err(STORE),
+        }
+        match std::fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            _ => Err(STORE),
+        }
+    }
+
     async fn load(&self) -> Result<Option<Account>> {
-        self.with_keychain(KEYCHAIN, |keychain, target| match keychain.secret(target) {
-            Ok(raw) => serde_json::from_str(raw.expose_secret())
-                .map(Some)
-                .map_err(|_| KEYCHAIN),
-            Err(KeychainFailure::NotFound) => Ok(None),
-            Err(KeychainFailure::Denied) => Err(DENIED),
-            Err(KeychainFailure::Unavailable) => Err(KEYCHAIN),
-            Err(_) => Err(KEYCHAIN),
-        })
-        .await
+        let stored = self
+            .with_keychain(KEYCHAIN, |keychain, target| match keychain.secret(target) {
+                Ok(raw) => serde_json::from_str::<Credentials>(raw.expose_secret())
+                    .map(Some)
+                    .map_err(|_| KEYCHAIN),
+                Err(KeychainFailure::NotFound) => Ok(None),
+                Err(KeychainFailure::Denied) => Err(DENIED),
+                Err(KeychainFailure::Unavailable) => Err(KEYCHAIN),
+                Err(_) => Err(KEYCHAIN),
+            })
+            .await?;
+        let Some(mut stored) = stored else {
+            return Ok(None);
+        };
+        let selected = self.load_selections()?;
+        Ok(Some(Account {
+            tenant: std::mem::take(&mut stored.tenant),
+            client: std::mem::take(&mut stored.client),
+            refresh: std::mem::take(&mut stored.refresh),
+            selected,
+        }))
     }
 
     async fn save(&self, account: Option<&Account>) -> Result<()> {
-        let data = account
-            .map(serde_json::to_string)
-            .transpose()
-            .map_err(|_| KEYCHAIN)?
-            .map(SecretString::from);
-        self.with_keychain(UNCERTAIN, move |keychain, target| {
-            match &data {
-                Some(bytes) => {
-                    keychain
-                        .set_secret(target, bytes)
-                        .map_err(|failure| match failure {
-                            KeychainFailure::Denied => DENIED,
-                            KeychainFailure::NotFound => UNCERTAIN,
-                            KeychainFailure::Unavailable => UNCERTAIN,
-                            _ => UNCERTAIN,
-                        })?;
-                    let check = keychain.secret(target).map_err(|failure| match failure {
-                        KeychainFailure::Denied => DENIED,
-                        KeychainFailure::NotFound => UNCERTAIN,
-                        KeychainFailure::Unavailable => UNCERTAIN,
-                        _ => UNCERTAIN,
-                    })?;
-                    if check.expose_secret() != bytes.expose_secret() {
+        match account {
+            Some(account) => {
+                let view = CredentialView {
+                    tenant: &account.tenant,
+                    client: &account.client,
+                    refresh: &account.refresh,
+                };
+                let serialized =
+                    Zeroizing::new(serde_json::to_string(&view).map_err(|_| KEYCHAIN)?);
+                let data = SecretString::from(serialized.as_str());
+                self.with_keychain(UNCERTAIN, move |keychain, target| {
+                    keychain.set_secret(target, &data).map_err(save_failure)?;
+                    let check = keychain.secret(target).map_err(save_failure)?;
+                    if check.expose_secret() != data.expose_secret() {
                         return Err(UNCERTAIN);
                     }
-                }
-                None => {
+                    Ok(())
+                })
+                .await?;
+                self.write_selections(&account.selected)
+                    .map_err(|_| UNCERTAIN)
+            }
+            None => {
+                // Remove selections first: a failed Keychain deletion must not
+                // leave old handles usable, and a failed selection purge must
+                // not make the connection look disconnected.
+                self.delete_selections().map_err(|_| UNCERTAIN)?;
+                self.with_keychain(UNCERTAIN, |keychain, target| {
                     match keychain.delete_secret(target) {
                         Ok(()) | Err(KeychainFailure::NotFound) => (),
                         Err(KeychainFailure::Denied) => return Err(DENIED),
@@ -235,11 +384,11 @@ impl Teams {
                         Err(_) => return Err(UNCERTAIN),
                         Ok(_) => return Err(UNCERTAIN),
                     }
-                }
+                    Ok(())
+                })
+                .await
             }
-            Ok(())
-        })
-        .await
+        }
     }
 
     async fn run(&self, op: Operation) -> Result<Value> {
@@ -628,6 +777,190 @@ mod tests {
         });
         let teams = Teams::with_backend(dir.path(), realm, denied);
         assert_eq!(teams.save(Some(&account)).await, Err(DENIED));
+    }
+
+    fn security_input_len(target: &KeychainTarget, secret: &str) -> usize {
+        let mut input = String::from("add-generic-password -U -T /usr/bin/security -s ");
+        for (index, value) in [target.service(), target.account(), secret]
+            .into_iter()
+            .enumerate()
+        {
+            input.push('"');
+            for ch in value.chars() {
+                if ch == '\\' || ch == '"' {
+                    input.push('\\');
+                }
+                input.push(ch);
+            }
+            input.push('"');
+            match index {
+                0 => input.push_str(" -a "),
+                1 => input.push_str(" -w "),
+                _ => input.push('\n'),
+            }
+        }
+        input.len()
+    }
+
+    #[tokio::test]
+    async fn msteams_keychain_stays_bounded_and_selection_file_carries_32_chats() {
+        let dir = tempfile::tempdir().unwrap();
+        let realm = RealmId::generate();
+        let fake = std::sync::Arc::new(FakeKeychain::default());
+        let teams = Teams::with_backend(dir.path(), realm, fake.clone());
+        let mut account = empty();
+        account.tenant = "01920000-0000-7000-8000-000000000001".into();
+        account.client = "01920000-0000-7000-8000-000000000002".into();
+        account.refresh = "r".repeat(1500);
+        for index in 0..32 {
+            let id = format!("19:chat{index:02}-{}", "a".repeat(500));
+            let label = format!("Chat {index:02} {}", "x".repeat(480));
+            account.grant(id, label).unwrap();
+        }
+        teams.save(Some(&account)).await.unwrap();
+
+        let path = teams.selections_path();
+        let target = teams.target().unwrap();
+        let stored = fake
+            .stored
+            .lock()
+            .unwrap()
+            .get(target.service())
+            .cloned()
+            .expect("stored credentials");
+        let credential: Value = serde_json::from_str(stored.expose_secret()).unwrap();
+        assert!(credential.get("selected").is_none());
+        assert_eq!(credential["tenant"], account.tenant);
+        assert_eq!(credential["client"], account.client);
+        assert_eq!(credential["refresh"], account.refresh);
+        assert!(!stored.expose_secret().contains("chat00"));
+        assert!(!stored.expose_secret().contains("Chat 00"));
+        let input_len = security_input_len(&target, stored.expose_secret());
+        assert!(
+            input_len < 2048,
+            "keychain input of {input_len} bytes must stay well below the 4096-byte security ceiling"
+        );
+        let metadata = std::fs::symlink_metadata(&path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        }
+        assert!(!metadata.file_type().is_symlink());
+        let on_disk: BTreeMap<String, Value> =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(on_disk.len(), 32);
+
+        let loaded = teams.load().await.unwrap().unwrap();
+        assert_eq!(loaded.selected.len(), 32);
+        assert_eq!(loaded.refresh, account.refresh);
+        assert_eq!(
+            teams.run(Operation::Status).await.unwrap(),
+            json!({"configured": true, "selected": 32})
+        );
+        let chats = teams.run(Operation::Chats).await.unwrap();
+        assert_eq!(chats["chats"].as_array().unwrap().len(), 32);
+
+        let handle = account.selected.keys().next().unwrap().clone();
+        assert_eq!(
+            teams
+                .run(Operation::Remove(kontor_api::msteams::Remove {
+                    chat: handle.clone(),
+                }))
+                .await
+                .unwrap(),
+            json!({"status": "removed"})
+        );
+        let reloaded = teams.load().await.unwrap().unwrap();
+        assert_eq!(reloaded.selected.len(), 31);
+        assert_eq!(reloaded.resolve(&handle), Err(DENIED));
+
+        assert!(matches!(
+            teams
+                .run(Operation::Connect(kontor_api::msteams::Connect {
+                    tenant: "01920000-0000-7000-8000-000000000003".into(),
+                    client: "01920000-0000-7000-8000-000000000004".into(),
+                }))
+                .await,
+            Err((ApiErrorCode::RevisionConflict, _))
+        ));
+        assert_eq!(
+            teams.run(Operation::Disconnect).await.unwrap(),
+            json!({"status": "disconnected"})
+        );
+        assert!(fake.stored.lock().unwrap().is_empty());
+        assert!(!path.exists());
+        assert!(teams.load().await.unwrap().is_none());
+        assert_eq!(
+            teams.run(Operation::Status).await.unwrap(),
+            json!({"configured": false, "selected": 0})
+        );
+
+        // A fresh connection must not revive selections left beside it.
+        teams.write_selections(&account.selected).unwrap();
+        let mut fresh = empty();
+        fresh.tenant = "01920000-0000-7000-8000-000000000003".into();
+        fresh.client = "01920000-0000-7000-8000-000000000004".into();
+        fresh.refresh = "synthetic-refresh".into();
+        teams.save(Some(&fresh)).await.unwrap();
+        let fresh_loaded = teams.load().await.unwrap().unwrap();
+        assert!(fresh_loaded.selected.is_empty());
+        assert_eq!(
+            teams.run(Operation::Status).await.unwrap(),
+            json!({"configured": true, "selected": 0})
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn msteams_selection_storage_refuses_unsafe_paths_and_keeps_uncertain_semantics() {
+        let dir = tempfile::tempdir().unwrap();
+        let realm = RealmId::generate();
+        let fake = std::sync::Arc::new(FakeKeychain::default());
+        let teams = Teams::with_backend(dir.path(), realm, fake.clone());
+        let mut account = empty();
+        account.tenant = "01920000-0000-7000-8000-000000000001".into();
+        account.client = "01920000-0000-7000-8000-000000000002".into();
+        account.refresh = "synthetic-refresh".into();
+        account.grant("19:chat".into(), "Chat".into()).unwrap();
+        teams.save(Some(&account)).await.unwrap();
+
+        use std::os::unix::fs::PermissionsExt;
+        let path = teams.selections_path();
+        assert_eq!(
+            std::fs::symlink_metadata(&path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(teams.load().await.err(), Some(STORE));
+        assert_eq!(teams.save(Some(&account)).await, Err(UNCERTAIN));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(teams.load().await.unwrap().unwrap().selected.len(), 1);
+
+        let target_file = dir.path().join("other.json");
+        std::fs::write(&target_file, "{}").unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&target_file, &path).unwrap();
+        assert_eq!(teams.load().await.err(), Some(STORE));
+        assert_eq!(teams.save(Some(&account)).await, Err(UNCERTAIN));
+        assert_eq!(std::fs::read_to_string(&target_file).unwrap(), "{}");
+        teams.save(None).await.unwrap();
+        assert!(fake.stored.lock().unwrap().is_empty());
+        assert!(!path.exists());
+        assert_eq!(std::fs::read_to_string(&target_file).unwrap(), "{}");
+
+        std::fs::create_dir(&path).unwrap();
+        assert_eq!(teams.save(Some(&account)).await, Err(UNCERTAIN));
+        assert_eq!(teams.load().await.err(), Some(STORE));
+        assert_eq!(teams.save(None).await, Err(UNCERTAIN));
+        assert!(!fake.stored.lock().unwrap().is_empty());
+        std::fs::remove_dir(&path).unwrap();
+        teams.save(None).await.unwrap();
+        assert!(fake.stored.lock().unwrap().is_empty());
     }
 
     #[test]
