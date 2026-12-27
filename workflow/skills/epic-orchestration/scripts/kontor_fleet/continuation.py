@@ -14,7 +14,7 @@ import uuid
 from contextvars import ContextVar
 from pathlib import Path
 
-from . import direct, guidance
+from . import direct, guidance, verified_qa
 
 # Only the issuing watcher can observe a fresh provider for this long.
 SWITCH_WAIT = 30
@@ -230,6 +230,12 @@ def snapshot(
 ) -> tuple[str, str]:
     """Read a linked checkout without stashing, resetting or staging anything."""
     root = Path(place["cwd"])
+    qa = "qa_bundle" in place or "qa_digest" in place
+    if qa:
+        if "instruction_digest" in place:
+            raise ValueError("Verified QA cannot combine instruction pins.")
+        verified_qa.require_pin(place)
+        verified_qa.checkout(root, place["commit"], timeout=timeout)
     if any(
         os.environ.get(k) for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR")
     ):
@@ -260,7 +266,7 @@ def snapshot(
         raise ValueError("Checkout or branch changed.")
     head = git("rev-parse", "HEAD").strip().decode()
     if head != place["commit"]:
-        if not allow_descendant:
+        if qa or not allow_descendant:
             raise ValueError("Checkout or branch changed.")
         try:
             ancestor = git("merge-base", place["commit"], head).strip().decode()
@@ -287,6 +293,10 @@ def snapshot(
     if "instruction_digest" in place:
         data = work_changes(place, data)
         anchor = guidance._hash([anchor, place["instruction_digest"]])
+    if qa:
+        if data:
+            raise ValueError("Checkout is not clean.")
+        anchor = guidance._hash([anchor, place["qa_digest"]])
     digest = hashlib.sha256(data)
     for row in data.split(b"\0"):
         if not row:
