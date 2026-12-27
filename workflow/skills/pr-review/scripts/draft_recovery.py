@@ -11,6 +11,7 @@ from contextlib import closing
 from copy import deepcopy
 import hashlib
 import json
+from pathlib import Path
 import re
 import sqlite3
 from subprocess import SubprocessError
@@ -83,6 +84,12 @@ def _candidate(project, repo, number, snapshot):
                 source=facts["source_digest"], dependencies=snapshot["dependencies"]), None
 
 
+def _vendors(receipt):
+    vendors = receipt.get("writer_vendors")
+    return (isinstance(vendors, list) and bool(vendors)
+            and all(_text(vendor) for vendor in vendors))
+
+
 def _settled(claim, receipt):
     """Only a fully bound terminal receipt can release a recorded writer."""
     if (not isinstance(receipt, dict) or receipt.get("operation") != claim["operation"]
@@ -91,7 +98,7 @@ def _settled(claim, receipt):
     if receipt.get("status") == "fenced_absent":
         return receipt.get("head") is None
     return (receipt.get("status") == "verified" and _id(receipt.get("head"), 40)
-            and receipt["head"] != claim["candidate"]["head_sha"])
+            and receipt["head"] != claim["candidate"]["head_sha"] and _vendors(receipt))
 
 
 def outstanding(state):
@@ -155,10 +162,8 @@ def _reconcile(state, record, readback, save):
         result = "recheck eligible route"
     record["receipt"] = dict(operation=claim["operation"], status=status, writer_closed=True,
                              evidence=receipt["evidence"], head=receipt.get("head"))
-    vendors = receipt.get("writer_vendors")
-    if (status == "verified" and isinstance(vendors, list) and vendors
-            and all(_text(vendor) for vendor in vendors)):
-        record["receipt"]["writer_vendors"] = sorted(set(vendors))
+    if status == "verified":
+        record["receipt"]["writer_vendors"] = sorted(set(receipt["writer_vendors"]))
     save(state)
     return result
 
@@ -199,8 +204,8 @@ Separate recording an open question from deciding it. If scope is unclear,
 say so. Identify independent work that can proceed. Never extend a hold
 by inference or grant approval. No promotion, takeover or merge.
 Return one JSON object with subject "{request['subject']}", verdict
-("useful", "waiting", "not useful" or "unsure"), findings (an array of
-evidence statements) and limits (a string). No additional text.
+("useful", "waiting", "not useful" or "unsure"), findings (a non-empty array
+of evidence statements) and limits (a non-empty string). No additional text.
 Packet
 {json.dumps(material, sort_keys=True, allow_nan=False)}"""
 
@@ -329,7 +334,8 @@ def direct_assessment(config_dir, evidence_dir, reader):
     Read the selected project's existing ledger without creating or upgrading
     it. The private evidence file alone is untrusted. It must match the
     settled assignment, its native turn and the reservation. Keep ambiguous
-    or reassessed replies pending for reconciliation.
+    or reassessed replies pending for reconciliation. A settled non-verified
+    outcome releases the reader as rejected with no verdict.
     """
     operation = reader["operation"]
     if not _id(operation):
@@ -338,29 +344,39 @@ def direct_assessment(config_dir, evidence_dir, reader):
     try:
         from kontor_fleet import guidance
         project, _ = guidance._config(config_dir)
+        try:
+            entry = guidance.direct._reference(
+                Path(config_dir).resolve(strict=True), "orchestration/orchestration.yml")
+            selector = guidance.direct._mapping(
+                guidance.direct.yaml.load(entry.read_bytes(), Loader=guidance.direct._UniqueKeyLoader))
+            config_key = guidance.direct._mapping(selector.get("project")).get("key")
+        except (OSError, TypeError, ValueError, guidance.direct.yaml.YAMLError):
+            return None
+        if config_key != reader["candidate"]["project"]:
+            return None
         path = guidance._state_file(project, create=False)
         packet, checksum = guidance._json(evidence_dir / f"{operation}.json",
                                           guidance._MAX_EVIDENCE_BYTES)
         data = packet["evidence"]
-        answer = json.loads(data["result"], object_pairs_hook=guidance.direct._unique)
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
             rows = db.execute("""
-                SELECT p.assignment_id, p.prompt_hash, r.evidence_hash, r.payload_hash,
-                       d.revision, d.body
+                SELECT p.assignment_id, p.prompt_hash, r.outcome, r.evidence_hash,
+                       r.payload_hash, d.revision, d.body
                 FROM pins p JOIN results r USING (assignment_id)
                 JOIN dispatch d ON d.goal=p.goal_id
-                WHERE p.goal_id=? AND r.outcome='verified'
+                WHERE p.goal_id=? AND r.outcome IN
+                      ('verified', 'failed', 'intervention', 'inconclusive')
                 AND NOT EXISTS (SELECT 1 FROM reassessments a WHERE a.assignment_id=p.assignment_id)
                 LIMIT 2""", (goal,)).fetchall()
         if len(rows) != 1:
             return None
-        assignment, prompt, evidence, payload, revision, body = rows[0]
+        assignment, prompt, outcome, evidence, payload, revision, body = rows[0]
         job = json.loads(body, object_pairs_hook=guidance.direct._unique)
         proof = job["reply_proof"]
         if (job["revision"] != revision or job["phase"] != "accepted"
                 or job["scope"] != proof["scope"] or proof["goal_id"] != goal
                 or proof["assignment_id"] != assignment or packet["assignment_id"] != assignment
-                or packet["outcome"] != "verified" or checksum != evidence or digest(data) != payload
+                or packet["outcome"] != outcome or checksum != evidence or digest(data) != payload
                 or guidance._text(packet["executor"]).strip().casefold()
                 == guidance._text(packet["verifier"]).strip().casefold()
                 or digest({k: v for k, v in proof.items() if k != "return_readback_sha256"})
@@ -369,8 +385,13 @@ def direct_assessment(config_dir, evidence_dir, reader):
                 or proof["input_sha256"] != prompt or proof["input_id"] != data["input_id"]
                 or proof["turn_id"] != data["turn_id"]
                 or proof["result_sha256"] != hashlib.sha256(data["result"].encode()).hexdigest()
-                or any(data[k] != reader[k] for k in ("operation", "route", "subject"))
-                or answer["subject"] != reader["subject"] or answer["verdict"] not in _VERDICTS
+                or any(data[k] != reader[k] for k in ("operation", "route", "subject"))):
+            return None
+        if outcome != "verified":
+            return dict(operation=operation, subject=reader["subject"], route=reader["route"],
+                        status="rejected", evidence=evidence, verdict=None)
+        answer = json.loads(data["result"], object_pairs_hook=guidance.direct._unique)
+        if (answer["subject"] != reader["subject"] or answer["verdict"] not in _VERDICTS
                 or not isinstance(answer["findings"], list) or not answer["findings"]
                 or not all(_text(item) for item in answer["findings"]) or not _text(answer["limits"])):
             return None
@@ -458,7 +479,15 @@ def advance(host, state, project, repo, number):
         claim = pending[key]["claim"]
         if claim["candidate"]["project"] != project["key"] or claim["candidate"]["repo"] != repo:
             return "reconcile competing ownership"
-        return _reconcile(state, pending[key], host.readback, host.save)
+
+        def observe(reserved):
+            try:
+                return host.readback(reserved)
+            except (OSError, SubprocessError):
+                # Missing readback is not proof of absence. Keep this claim.
+                return None
+
+        return _reconcile(state, pending[key], observe, host.save)
 
     if _reader(journal, project, repo, number):
         return "reconcile read-only assessment"

@@ -153,6 +153,9 @@ class DraftTests(unittest.TestCase):
         claim = h.submit.call_args.args[0]
         h.current = snapshot(head="d" * 40)
         h.current["controls"]["controls"]["human"] = True
+        h.readback.side_effect = OSError("transient readback failure")
+        self.assertEqual(h.poll(), "reconcile prior effect")
+        h.readback.side_effect = None
         receipt = dict(operation=claim["operation"], evidence=digest("witness"),
                        status="fenced_absent", writer_closed=True)
         for result in (None, dict(receipt, status="missing"), dict(receipt, writer_closed=False),
@@ -200,6 +203,32 @@ class DraftTests(unittest.TestCase):
         work["claim"]["candidate"]["branch"] = "other"
         with self.assertRaises(ValueError):
             h.poll()
+        self.assertEqual(h.submit.call_count, 1)
+
+    def test_verified_writer_receipt_requires_writer_attribution(self):
+        h = self.host
+        h.poll()
+        claim = h.submit.call_args.args[0]
+        key = f"{REPO}#7"
+        base = dict(operation=claim["operation"], status="verified", writer_closed=True,
+                    head="e" * 40, evidence=digest("independent proof"))
+        recover = rules["reconcile_writers"]
+        for vendors in (None, [], "", "writer", ["first", ""], [" "], ["first", None], [3]):
+            with self.subTest(vendors=vendors):
+                receipt = dict(base) if vendors is None else dict(base, writer_vendors=vendors)
+                h.readback.return_value = receipt
+                self.assertEqual(recover(h.saved, PROJECT, h.readback, h.save),
+                                 {key: "verify resulting work"})
+                self.assertIn(key, rules["outstanding"](h.saved))
+                self.assertFalse(rules["review_handoffs"](h.saved))
+                self.assertEqual(h.poll(), "verify resulting work")
+                self.assertIn(key, rules["outstanding"](h.saved))
+        receipt = dict(base, writer_vendors=["writer"])
+        h.readback.return_value = receipt
+        self.assertEqual(recover(h.saved, PROJECT, h.readback, h.save),
+                         {key: "continue independent review"})
+        handoff = rules["review_handoffs"](h.saved)[claim["operation"]]
+        self.assertEqual(handoff["writer_vendors"], ["writer"])
         self.assertEqual(h.submit.call_count, 1)
 
     def test_canonical_pr_identity_and_invalid_cached_verdict(self):
@@ -291,7 +320,8 @@ class DraftTests(unittest.TestCase):
         claim = h.submit.call_args.args[0]
         self.assertFalse(rules["review_handoffs"](h.saved))
         h.readback.return_value = dict(operation=claim["operation"], writer_closed=True,
-                                       status="verified", head="d" * 40, evidence=digest("verified"))
+                                       status="verified", head="d" * 40, evidence=digest("verified"),
+                                       writer_vendors=["writer"])
         save = h.save
 
         def interrupted(state):
@@ -311,6 +341,7 @@ class DraftTests(unittest.TestCase):
             handoffs = rules["review_handoffs"](restarted.saved)
             self.assertEqual(list(handoffs), [claim["operation"]])
             self.assertEqual(handoffs[claim["operation"]]["head"], "d" * 40)
+            self.assertEqual(handoffs[claim["operation"]]["writer_vendors"], ["writer"])
         restarted.submit.assert_not_called()
 
     def test_fresh_process_after_lost_reply_keeps_original_work(self):
@@ -371,7 +402,8 @@ class DraftTests(unittest.TestCase):
             self.assertEqual(git("--git-dir=origin.git", "rev-parse", tip + "^"), base)
             self.assertEqual(git("--git-dir=origin.git", "show", tip + ":work"), "original\nresumed")
             proof = dict(operation=operation, status="verified", head=tip,
-                         writer_closed=True, evidence=digest([base, tip]))
+                         writer_closed=True, evidence=digest([base, tip]),
+                         writer_vendors=["writer"])
             h = self.host
             h.readback.return_value = dict(proof, head=base)
             self.assertEqual(run(h), "verify resulting work")
@@ -454,6 +486,59 @@ class AssessmentTests(unittest.TestCase):
                            (assignment, receipt["evidence"]))
             self.assertIsNone(read(root, root, reader))
             self.assertEqual(self.poll(self.route), dict(request, action="reconcile"))
+
+    def test_failed_direct_result_becomes_rejected_receipt_and_releases_reader(self):
+        self.poll(self.route)
+        journal = self.state["draft_recovery"][f"{REPO}#7"]
+        reader = journal["reader"]
+        operation = reader["operation"]
+        goal, assignment, prompt = f"draft-{operation}", digest("assignment"), digest("prompt")
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"XDG_STATE_HOME": tmp}):
+            root = Path(tmp).resolve()
+            (root / "orchestration").mkdir()
+            config_path = root / "orchestration/orchestration.yml"
+            original_config = "schema_version: 1\nproject:\n  key: sample\n  resource_roots: {a: example/library}\n"
+            config_path.write_text(original_config)
+            project, _ = guidance._config(root)
+            read = rules["direct_assessment"]
+            answer = "independent check failed: missing limits"
+            data = dict(subject=reader["subject"], operation=operation, route=self.route,
+                        agent_id="native", input_id="input", turn_id="turn", result=answer)
+            packet = dict(assignment_id=assignment, outcome="failed", executor="reader", verifier="qa")
+            evidence = root / f"{operation}.json"
+            evidence.write_text(json.dumps(dict(packet, evidence=data)))
+            result = root / "result.json"
+            result.write_text(json.dumps(dict(packet, evidence_path=str(evidence))))
+            proof = dict(goal_id=goal, scope="scope", assignment_id=assignment,
+                         input_sha256=prompt, input_id="input", turn_id="turn",
+                         reviewer=dict(native_id="native"),
+                         result_sha256=hashlib.sha256(answer.encode()).hexdigest())
+            proof["return_readback_sha256"] = digest(proof)
+            job = dict(scope="scope", phase="accepted", revision=1, reply_proof=proof)
+            with guidance._history(project) as db:
+                db.execute("INSERT INTO pins(assignment_id,goal_id,prompt_hash) VALUES (?,?,?)",
+                           (assignment, goal, prompt))
+                db.execute("CREATE TABLE dispatch (goal TEXT PRIMARY KEY, revision INTEGER, body TEXT)")
+                db.execute("INSERT INTO dispatch VALUES (?,1,?)", (goal, json.dumps(job)))
+            self.assertIsNone(read(root, root, reader))
+            recorded = guidance.record(root, result)
+            receipt = read(root, root, reader)
+            self.assertEqual(receipt, dict(
+                operation=operation, subject=reader["subject"], route=self.route,
+                status="rejected", evidence=recorded["evidence_hash"], verdict=None))
+            for field in ("operation", "route", "subject"):
+                with self.subTest(field=field):
+                    self.assertIsNone(read(root, root, dict(reader, **{field: digest("other")})))
+            config_path.write_text(original_config.replace("key: sample", "key: other"))
+            self.assertIsNone(read(root, root, reader))
+            config_path.write_text(original_config)
+            self.assertEqual(read(root, root, reader), receipt)
+            self.assertEqual(
+                rules["record_assessment"](self.state, PROJECT, REPO, 7, lambda r: receipt),
+                "refresh assessment evidence")
+            self.assertNotIn("reader", journal)
+            self.assertIn(reader["subject"], journal["rejected_readers"])
+            self.assertEqual(self.poll(self.route)["action"], "refresh assessment evidence")
 
     def test_sweep_recovers_omitted_draft_once_and_keeps_unknown_send(self):
         first = self.poll(self.route)

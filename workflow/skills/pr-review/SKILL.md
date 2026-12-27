@@ -349,8 +349,9 @@ Its evidence object binds `operation`, `route` and `subject` to the original
 `agent_id`, `input_id`, `turn_id` and exact native reply text in `result`.
 The verifier checks the evidence, findings and limits before recording
 the result. The host can then use `direct_assessment` for readback.
-It joins the selected project's recorded outcome and sealed turn.
-A file alone cannot settle a reader. A reader cannot release a writer.
+It joins the selected project's recorded outcome and sealed turn. A settled
+failed outcome is returned as rejected with no verdict. A file alone cannot
+settle a reader. A reader cannot release a writer.
 
 The host verifies the current grant, writer vacancy and isolated workspace.
 Save the reservation before handing off work. Recheck the same authority,
