@@ -292,9 +292,12 @@ def snapshot(
         raise ValueError("Active Git operation.")
     anchor = guidance._hash([location, root.stat().st_dev, root.stat().st_ino])
     data = git("status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all")
+    allowed_ignored = frozenset()
     if "instruction_digest" in place:
         data = work_changes(place, data)
         anchor = guidance._hash([anchor, place["instruction_digest"]])
+        if created:
+            allowed_ignored = instruction_paths(place)
     if created and data != b"?? " + os.fsencode(created[0].relative_to(root)) + b"\0":
         raise ValueError("Expected only the newly created file.")
     if created:
@@ -313,6 +316,13 @@ def snapshot(
             and p.name.casefold().endswith(".pyc") for p in cache.iterdir()
         ):
             raise ValueError("Ambiguous cached module.")
+        # -S disables site startup hooks, but an ignored file in the checkout
+        # could still shadow the module or its bytecode cache.
+        for ignored in git(
+            "ls-files", "--others", "--ignored", "--exclude-standard", "-z"
+        ).split(b"\0"):
+            if ignored and ignored not in allowed_ignored:
+                raise ValueError("Unexpected ignored checkout entry.")
     if bundle_pin:
         if data:
             raise ValueError("Checkout is not clean.")
@@ -2272,8 +2282,8 @@ def _module_check(command, module, output):
         return False
     if lines[-1] != "PY" or "PY" in lines[:-1]:
         return False
-    # The observer cannot attest to the worker's PYTHONOPTIMIZE setting.
-    if lines[0] != "python3 -B -E - <<'PY'":
+    # Never inherit PYTHON* settings or load site/user-site startup hooks.
+    if lines[0] != "python3 -B -E -S - <<'PY'":
         return False
     names = set()
 
@@ -2395,11 +2405,14 @@ def created_checkpoint(state, fields, place, rows) -> Creation:
         or len({row["callId"] for row in calls}) != 3
     ):
         raise ValueError("Expected distinct native calls.")
+    attempts = state.get("attempts") or []
+    attempt = attempts[-1] if attempts else None
     if calls[0].get("name") == "shell":
         path, content = _codex_creation(state, fields, rows[2], calls, place["cwd"])
     else:
-        attempts = state.get("attempts") or []
-        provider = attempts[-1]["provider"] if attempts else None
+        if attempt is not None and "reuse" in attempt:
+            raise ValueError("Reused seat cannot prove creation.")
+        provider = attempt["provider"] if attempt else None
         path, content = _read_creation(fields, calls, place["cwd"], provider=provider)
     if not _data_module(content):
         raise ValueError("Incomplete creation evidence.")

@@ -4452,6 +4452,21 @@ class InstructionCheckoutTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             d.continuation.instruction_paths(dict(self.place, instruction_digest="bad"))
 
+    def test_created_snapshot_accepts_pinned_ignored_leaf_and_rejects_other_ignored(self):
+        anchor, clean = d.continuation.snapshot(self.place)
+        module = self.root / "sample.py"
+        content = "def run():\n    return 1\n"
+        module.write_text(content)
+        after, work = d.continuation.snapshot(self.place, created=(module, content))
+        self.assertEqual(anchor, after)
+        self.assertNotEqual(clean, work)
+        exclude = self.root / ".git/info/exclude"
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        exclude.write_text("ignored-root.py\n")
+        (self.root / "ignored-root.py").write_text("untrusted\n")
+        with self.assertRaisesRegex(ValueError, "ignored checkout entry"):
+            d.continuation.snapshot(self.place, created=(module, content))
+
 
 class SessionKeyTransport(unittest.TestCase):
     def script(self, body: str) -> Path:

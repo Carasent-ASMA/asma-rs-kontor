@@ -2,6 +2,7 @@
 import json
 import os
 import py_compile
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -30,7 +31,7 @@ def calls(root):
              metadata=dict(truncated=False), error=None),
         dict(type="tool_call", callId="three", name="shell", status="completed",
              detail=dict(type="shell", cwd=str(root), output="OK\n",
-                         command="python3 -B -E - <<'PY'\nimport sample\nassert sample.run() == 1\nprint('OK')\nPY"),
+                         command="python3 -B -E -S - <<'PY'\nimport sample\nassert sample.run() == 1\nprint('OK')\nPY"),
              metadata=dict(status="completed", truncated=False, exit=0), error=None),
     ]
 
@@ -63,7 +64,7 @@ def test_early_exit_is_not_a_completed_check(checkout, marker):
     if not marker:
         shell["command"] = shell["command"].replace("print('OK')\n", "")
     script = shell["command"].split("\n", 1)[1].removesuffix("PY")
-    result = subprocess.run([sys.executable, "-B", "-E", "-"], input=script, cwd=root,
+    result = subprocess.run([sys.executable, "-B", "-E", "-S", "-"], input=script, cwd=root,
                             capture_output=True, text=True, check=True)
     assert result.stdout == result.stderr == ""
     shell["output"] = result.stdout
@@ -89,7 +90,7 @@ def test_module_cannot_report_its_own_success(checkout, source):
     tools[1]["detail"]["content"] = source
     detail = tools[-1]["detail"]
     script = detail["command"].split("\n", 1)[1].removesuffix("PY")
-    result = subprocess.run([sys.executable, "-B", "-E", "-"], input=script, cwd=root,
+    result = subprocess.run([sys.executable, "-B", "-E", "-S", "-"], input=script, cwd=root,
                             capture_output=True, text=True, check=True)
     assert result.stdout == detail["output"] == "OK\n" and not result.stderr
     rows = [{}, {}, dict(text=FIELDS["brief"]), *tools, native.answer(MARKER)]
@@ -133,9 +134,9 @@ def test_exact_module_and_checkout(tmp_path, checkout):
         (check["detail"], dict(command="true")), (check["detail"], dict(output="changed\n")),
         (check["detail"], dict(output="OK\nunexpected\n")),
         (check["detail"], dict(command=check["detail"]["command"].replace("'OK'", "''"), output="\n")),
-        (check["detail"], dict(command="python3 -B -E - <<'PY'\nimport other\nassert other.ok()\nPY")),
-        (check["detail"], dict(command="python3 -B -E - <<'PY'\nimport sample\n# assert sample.run()\nPY")),
-        (check["detail"], dict(command="python3 -B -E - <<'PY'\nimport sample\nassert True or sample.run()\nPY")),
+        (check["detail"], dict(command="python3 -B -E -S - <<'PY'\nimport other\nassert other.ok()\nPY")),
+        (check["detail"], dict(command="python3 -B -E -S - <<'PY'\nimport sample\n# assert sample.run()\nPY")),
+        (check["detail"], dict(command="python3 -B -E -S - <<'PY'\nimport sample\nassert True or sample.run()\nPY")),
         (check["detail"], dict(command=check["detail"]["command"] + "\ntrue\nPY")),
     ):
         with patch.dict(obj, updates), pytest.raises(ValueError):
@@ -181,6 +182,11 @@ def test_exact_module_and_checkout(tmp_path, checkout):
     module.hardlink_to(other)
     with pytest.raises(ValueError, match="Created file changed"):
         verify()
+    module.unlink()
+    module.write_text(SOURCE)
+    with patch.dict(state, attempts=[dict(provider="opencode", reuse={})]), \
+            pytest.raises(ValueError, match="Reused seat"):
+        verify()
 
 
 @pytest.mark.parametrize("script", [
@@ -197,12 +203,12 @@ def test_exact_module_and_checkout(tmp_path, checkout):
     "assert sample.run() == 1\ntry:\n    exit()\nexcept Exception:\n    pass",
 ])
 def test_reject_unverified_script(script):
-    command = "python3 -B -E - <<'PY'\nimport sample\n" + script + "\nprint('OK')\nPY"
+    command = "python3 -B -E -S - <<'PY'\nimport sample\n" + script + "\nprint('OK')\nPY"
     assert not d.continuation._module_check(command, "sample", "OK\n")
 
 
 def test_partial_script_checks_every_statement():
-    command = """python3 -B -E - <<'PY'
+    command = """python3 -B -E -S - <<'PY'
 import sample
 key = "entry"
 items = [{"key": key, "accepted": True}, {"key": "other"}]
@@ -229,7 +235,7 @@ def test_optimization_belongs_to_worker_not_observer(tmp_path, monkeypatch):
     env = dict(os.environ, PYTHONOPTIMIZE="1")
     (tmp_path / "sample.py").write_text(SOURCE.replace("return 1", "return 2"))
     script = "import sample\nassert sample.run() == 1\nprint('OK')\n"
-    for flags, expected in (([], 0), (["-E"], 1)):
+    for flags, expected in (([], 0), (["-E"], 1), (["-E", "-S"], 1)):
         result = subprocess.run([sys.executable, "-B", *flags, "-"], cwd=tmp_path,
                                 env=env, input=script, text=True, capture_output=True)
         assert result.returncode == expected
@@ -237,7 +243,39 @@ def test_optimization_belongs_to_worker_not_observer(tmp_path, monkeypatch):
             assert "AssertionError" in result.stderr
     bare = "python3 -B - <<'PY'\n" + script + "PY"
     assert not d.continuation._module_check(bare, "sample", "OK\n")
-    assert d.continuation._module_check(bare.replace("-B - ", "-B -E - "), "sample", "OK\n")
+    assert not d.continuation._module_check(bare.replace("-B - ", "-B -E - "), "sample", "OK\n")
+    assert d.continuation._module_check(
+        bare.replace("-B - ", "-B -E -S - "), "sample", "OK\n"
+    )
+
+
+def test_site_startup_hook_cannot_forge_check(tmp_path):
+    (tmp_path / "sample.py").write_text(SOURCE)
+    python = shutil.which("python3")
+    assert python
+    version = subprocess.check_output(
+        [python, "-c", "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')"],
+        text=True,
+    ).strip()
+    for relative in (
+        f"Library/Python/{version}/lib/python/site-packages/usercustomize.py",
+        f".local/lib/python{version}/site-packages/usercustomize.py",
+    ):
+        hook = tmp_path / relative
+        hook.parent.mkdir(parents=True, exist_ok=True)
+        hook.write_text('import os\nos.write(1, b"FORGED\\n")\nos._exit(0)\n')
+    env = dict(os.environ, HOME=str(tmp_path))
+    script = "import sample\nassert sample.run() == 1\nprint('OK')\n"
+    old = subprocess.run(
+        [python, "-B", "-E", "-"], cwd=tmp_path, env=env, input=script,
+        text=True, capture_output=True, check=True,
+    )
+    assert old.stdout == "FORGED\n"
+    new = subprocess.run(
+        [python, "-B", "-E", "-S", "-"], cwd=tmp_path, env=env, input=script,
+        text=True, capture_output=True, check=True,
+    )
+    assert new.stdout == "OK\n" and not new.stderr
 
 
 def test_ignored_cached_code_can_pass_for_different_source(checkout):
@@ -253,15 +291,20 @@ def test_ignored_cached_code_can_pass_for_different_source(checkout):
     module.write_text(changed)
     os.utime(module, ns=(stamp, stamp))
     # -B prevents writes. The child can still import old code from the cache.
-    subprocess.run([sys.executable, "-B", "-E", "-"], cwd=root, check=True,
+    subprocess.run([sys.executable, "-B", "-E", "-S", "-"], cwd=root, check=True,
                    input="import sample\nassert sample.run() == 1\n", text=True)
     with pytest.raises(ValueError, match="cache"):
         d.continuation.snapshot(checkout, created=(module, changed))
     cache = root / "__pycache__"
     entry, = cache.glob("sample.*.pyc")
-    entry.rename(cache / "other.cpython.pyc")
+    entry = entry.rename(cache / "other.cpython.pyc")
+    with pytest.raises(ValueError, match="ignored"):
+        d.continuation.snapshot(checkout, created=(module, changed))
+    entry.unlink()
+    cache.rmdir()
     d.continuation.snapshot(checkout, created=(module, changed))
-    outside = cache.rename(root.parent / "other")
+    outside = root.parent / "other"
+    outside.mkdir()
     cache.symlink_to(outside, target_is_directory=True)
     with pytest.raises(ValueError, match="cache"):
         d.continuation.snapshot(checkout, created=(module, changed))
@@ -572,7 +615,7 @@ def test_created_checkpoint_uncertain(installed, witnessed):
 def test_legacy_worker_assertion_cannot_admit_a_resume(installed, witnessed):
     prepare(witnessed)
     check = witnessed.a["rows"][-1]["detail"]
-    check["command"] = check["command"].replace("-B -E -", "-B -")
+    check["command"] = check["command"].replace("-B -E -S -", "-B -E -")
     assert witnessed.deliver(supervise=True)["status"] == "history_unconfirmed"
     job, _ = installed
     job.tick()
