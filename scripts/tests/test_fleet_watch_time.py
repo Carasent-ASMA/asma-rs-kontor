@@ -2,6 +2,7 @@
 import json
 import sqlite3
 import time
+from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 import pytest
@@ -13,7 +14,7 @@ world, installed, enrolled, witnessed = watch.world, watch.installed, watch.enro
 
 
 @pytest.mark.parametrize("witnessed", ["CHECKPOINT"], indirect=True)
-@pytest.mark.parametrize("other", ["expired", "slow", "active", "review", "invalid"])
+@pytest.mark.parametrize("other", ["expired", "slow", "parent", "active", "review", "invalid"])
 def test_reserved_window_is_only_shared_with_potential_work(installed, witnessed, other):
     job, _ = installed
     client = witnessed
@@ -21,10 +22,17 @@ def test_reserved_window_is_only_shared_with_potential_work(installed, witnessed
     with guidance._history(client.project) as db:
         original = json.loads(db.execute("SELECT request FROM supervised").fetchone()[0])
         second = dict(original, goal_id="another")
+        if other == "parent":
+            second["parent"] = "00000000-0000-4000-8000-000000000040"
         supervision.register(db, "another", second)
         attempt = dict(send_expiry={
             "invalid": "unknown", "active": "2099-01-01T00:00:00Z",
+            "parent": (datetime.now(timezone.utc) - timedelta(hours=1)).strftime(
+                "%Y-%m-%dT%H:%M:%SZ"
+            ),
         }.get(other, "2001-01-01T00:00:00Z"))
+        if other == "parent":
+            attempt["agent_id"] = "00000000-0000-4000-8000-000000000030"
         state = dict(phase="accepted", revision=3, recovery=dict(watch=guidance._hash(second)),
                      attempts=[attempt])
         if other == "review":
@@ -32,7 +40,7 @@ def test_reserved_window_is_only_shared_with_potential_work(installed, witnessed
         body = json.dumps(state)
         db.execute("INSERT INTO dispatch VALUES (?,3,?)", ("another", body))
 
-        if other == "slow":
+        if other in ("slow", "parent"):
             db.execute("UPDATE supervised SET rowid=0 WHERE goal='another'")
 
     class Clock:
@@ -51,6 +59,14 @@ def test_reserved_window_is_only_shared_with_potential_work(installed, witnessed
             clock.elapsed += 58
         return original_owner(project, goal)
 
+    follow_reads = []
+
+    def slow_status(lead, worker, until=None):
+        follow_reads.append((lead, worker))
+        clock.elapsed += 58
+        return dict(id=worker, status="running", updated_at=datetime.now(timezone.utc),
+                    pending_permissions=[], background_count=0)
+
     rows = client.a["rows"]
     send = dispatch.continuation.native_resume
 
@@ -64,7 +80,7 @@ def test_reserved_window_is_only_shared_with_potential_work(installed, witnessed
         return result
 
     def finish(state, attempt, labels, history, seconds, *, place, title, recheck=None):
-        if other not in ("expired", "slow"):
+        if other not in ("expired", "slow", "parent"):
             assert 0 < seconds <= 10 and recheck is None
             return {}
         assert 10 < seconds <= 60 and recheck() == "running"
@@ -81,13 +97,20 @@ def test_reserved_window_is_only_shared_with_potential_work(installed, witnessed
         patch.object(supervision, "owner", delayed_owner),
         patch.object(supervision, "time", clock),
         patch.object(dispatch, "time", clock),
+        patch.object(supervision.follow, "current", lambda value, until=None: value),
+        patch.object(supervision.follow, "subscribe", lambda lead, worker, until=None: True),
+        patch.object(supervision.follow, "worker_status", slow_status),
         patch.object(dispatch.reply, "wait", side_effect=finish) as wait,
     ):
         status = {r["goal_id"]: r["status"] for r in job.tick()}
         repeated = {r["goal_id"]: r["status"] for r in job.tick()}
     assert wait.call_count == len(client.sent) == 1
-    assert status[watch.delivery.GOAL] == ("reply_observed" if other in ("expired", "slow") else "accepted")
-    if other in ("expired", "slow"):
+    assert status[watch.delivery.GOAL] == (
+        "reply_observed" if other in ("expired", "slow", "parent") else "accepted"
+    )
+    if other == "parent":
+        assert len(follow_reads) == 2
+    if other in ("expired", "slow", "parent"):
         assert status["another"] == repeated["another"] == "expired"
     with guidance._history(client.project) as db:
         assert db.execute("SELECT request,body FROM supervised JOIN dispatch USING(goal) "
