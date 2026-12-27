@@ -541,6 +541,15 @@ describe("limit switch wait", () => {
     expect(f.switchSession.mock.calls[0]![0]).toMatchObject({ provider: "claude", model: "opus" });
   });
 
+  it("a wait still moves after a host sleep passes the 45-minute recovery cap", async () => {
+    const f = fixture({ atLimit: "wait", ready: new Set(["codex"]) });
+    f.onWait.push(() => {}, () => { f.entries.push(zerosubRow()); }, () => f.advance(20 * 60_000));
+    await f.end();
+    expect(f.appended.filter((item) => item.kind === limitWaitKind)).toHaveLength(1);
+    expect(f.switchSession).toHaveBeenCalledOnce();
+    expect(f.switchSession.mock.calls[0]![0]).toMatchObject({ provider: "codex" });
+  });
+
   it("seeded defect: a reload after a move does not move the same chat twice", async () => {
     const first = fixture({ atLimit: "wait", ready: new Set(["codex"]) });
     first.onWait.push(() => {}, () => { first.entries.push(zerosubRow()); });

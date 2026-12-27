@@ -267,13 +267,14 @@ export function contributeLimitSwitch(server: PluginServerContext, switchSession
     if (problem && !stopping.signal.aborted) await append(paseo, agentId, limitNoteKind, { message: problem.slice(0, 1000) });
   }
 
-  async function applyLimit(paseo: PaseoApi, plan: Facts, row: Row, current: LimitSwitchSettings, ask: boolean) {
+  async function applyLimit(paseo: PaseoApi, plan: Facts, row: Row, current: LimitSwitchSettings, ask: boolean,
+    maxAge = limitRecoverMaxAgeMs) {
     const asked = (entries: readonly Entry[]) => entries.some(({ item }) => item.type === "plugin"
       && item.kind === limitAskKind && (item.data as { rowId?: unknown } | undefined)?.rowId === row.id);
     if (ask && asked(plan.entries)) return null;
     const { target, skipped } = pickTarget(plan, current), agent = plan.agent; if (!target) return noteMessage(skipped);
     if (ask) {
-      const still = await checkChat(paseo, agent.id, agent.provider, row.id, limitRecoverMaxAgeMs);
+      const still = await checkChat(paseo, agent.id, agent.provider, row.id, maxAge);
       if (!still || asked(still.entries)) return null;
       const id = randomUUID();
       await append(paseo, agent.id, limitAskKind, { id, rowId: row.id, fromProvider: agent.provider, fromLabel: plan.fromLabel,
@@ -282,10 +283,10 @@ export function contributeLimitSwitch(server: PluginServerContext, switchSession
       return null;
     }
     const outcome = await trySwitch(paseo, agent, target, handoff(agent.id, plan.fromLabel, target.label), async () =>
-      rowOpen(await tail(paseo, agent.id), agent.provider, row.id, limitRecoverMaxAgeMs) ? null : "The chat changed.");
+      rowOpen(await tail(paseo, agent.id), agent.provider, row.id, maxAge) ? null : "The chat changed.");
     if (outcome.state === "switched") { await setMoveKey(paseo, agent.id, { from: agent.provider, to: target.provider }); return null; }
     if (outcome.state === "queued") return queued(`to ${target.label}`);
-    return rowOpen(await tail(paseo, agent.id), agent.provider, row.id, limitRecoverMaxAgeMs)
+    return rowOpen(await tail(paseo, agent.id), agent.provider, row.id, maxAge)
       ? couldNotMove(`to ${target.label}`, outcome.message) : null;
   }
 
@@ -301,15 +302,17 @@ export function contributeLimitSwitch(server: PluginServerContext, switchSession
         await append(paseo, agent.id, limitWaitKind, { rowId: row.id, provider: agent.provider, until: new Date(untilMs).toISOString(),
           message: waitNote(label, clockTime(untilMs), target.label) }, randomUUID());
       if (untilMs > now()) await wait(untilMs - now(), wake.signal); if (stopping.signal.aborted || wake.signal.aborted) return null;
-      const still = await checkChat(paseo, agent.id, agent.provider, row.id, limitRecoverMaxAgeMs); if (!still) return null;
+      // This wait owns the row: a host sleep or clock jump past the wait must not make it stale.
+      const still = await checkChat(paseo, agent.id, agent.provider, row.id, Infinity); if (!still) return null;
       const after = await readPlan(paseo, still.agent, true, true, still.entries); if (!after.ok) return after.message;
       const ready = after.plan.ready; if (!ready) return unseenRoom(after.plan.fromLabel);
       if (ready.has(agent.provider)) {
-        const again = await checkChat(paseo, agent.id, agent.provider, row.id, limitRecoverMaxAgeMs);
+        const again = await checkChat(paseo, agent.id, agent.provider, row.id, Infinity);
         const guarded = again && sourceProblem(again.agent, true); if (!again || guarded) return guarded;
         await paseo.agents.ref(agent.id).send(`${after.plan.fromLabel} has room again.${RESUME}`); return null;
       }
-      const active = (await readSettings()) ?? current; return await applyLimit(paseo, after.plan, row, active, active.atLimit === "ask");
+      const active = (await readSettings()) ?? current;
+      return await applyLimit(paseo, after.plan, row, active, active.atLimit === "ask", Infinity);
     } finally { wake.end(); }
   }
 
