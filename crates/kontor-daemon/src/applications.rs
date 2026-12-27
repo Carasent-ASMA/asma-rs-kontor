@@ -511,6 +511,44 @@ fn consultation_route_provenance(
     }
 }
 
+/// Prefix shared by every frozen Completion wake body.
+const COMPLETION_WAKE_PREFIX: &str = "Kontor Completion wake. Continue only the bounded coordination authorized by this projection.\n";
+
+/// Build one frozen Completion wake projection. The verified historical packet
+/// body is referenced by its recorded hash and Git locator, never repeated in
+/// the wake text: the packet is arbitrary committed source and may be at the
+/// 64 KiB admission ceiling, while the TPM message is bounded persisted text.
+fn completion_wake_projection(
+    project_id: ProjectId,
+    epic_id: MiniProjectId,
+    completion_revision: AggregateRevision,
+    reason: &ExternalName,
+    definition_hash: &ContentHash,
+    state: &serde_json::Value,
+) -> Result<String, serde_json::Error> {
+    let mut projected = state.clone();
+    if let Some(records) = projected
+        .get_mut("historical_evidence")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for record in records {
+            if let Some(object) = record.as_object_mut() {
+                object.remove("packet");
+            }
+        }
+    }
+    serde_json::to_string(&serde_json::json!({
+        "schema_version": 1,
+        "kind": "kontor_completion_wake",
+        "project_id": project_id,
+        "epic_id": epic_id,
+        "completion_revision": completion_revision,
+        "reason": reason,
+        "definition_hash": definition_hash,
+        "state": projected,
+    }))
+}
+
 /// Project one persisted historical disposition to the typed read contract.
 fn historical_evidence_record_dto(
     record: &kontor_scheduler::HistoricalCompletionEvidence,
@@ -23108,7 +23146,7 @@ impl Services {
     ) -> Result<CompletionStateDto, ApiError> {
         let state = self.completion_state(stored)?;
         let judged =
-            self.validated_history_state(stored.project_id, stored.mini_project_id, &state);
+            self.validated_history_state(stored.project_id, stored.mini_project_id, &state)?;
         let wakes = self
             .state()?
             .with_store(|store| {
@@ -23829,7 +23867,7 @@ impl Services {
         }
         let evidence = self.epic_ticket_evidence(stored.project_id, &requirements)?;
         let mut probe =
-            self.validated_history_state(stored.project_id, stored.mini_project_id, &current);
+            self.validated_history_state(stored.project_id, stored.mini_project_id, &current)?;
         probe.ticket_requirements.clone_from(&requirements);
         probe.ticket_evidence = evidence;
         let outstanding =
@@ -24054,26 +24092,22 @@ impl Services {
         // be unable to read. Exclude cursor and delivery status: both move when
         // this very message is acknowledged, while the completion state and
         // wake identity are immutable at this revision.
-        let projection = serde_json::to_string(&serde_json::json!({
-            "schema_version": 1,
-            "kind": "kontor_completion_wake",
-            "project_id": project_id,
-            "epic_id": epic_id,
-            "completion_revision": wake.completion_revision,
-            "reason": wake.reason,
-            "definition_hash": stored.definition_hash,
-            "state": stored.state,
-        }))
+        let projection = completion_wake_projection(
+            project_id,
+            epic_id,
+            wake.completion_revision,
+            &wake.reason,
+            &stored.definition_hash,
+            &stored.state,
+        )
         .map_err(|_| {
             self.deny(
                 ApiErrorCode::Unavailable,
                 "the completion wake does not serialize",
             )
         })?;
-        let body = BoundedText::parse(&format!(
-            "Kontor Completion wake. Continue only the bounded coordination authorized by this projection.\n{projection}"
-        ))
-        .map_err(|error| self.refuse_domain(&error))?;
+        let body = BoundedText::parse(&format!("{COMPLETION_WAKE_PREFIX}{projection}"))
+            .map_err(|error| self.refuse_domain(&error))?;
         let candidate = StoredCompletionWakeDelivery {
             wake,
             occupancy_generation,

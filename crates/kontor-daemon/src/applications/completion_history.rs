@@ -3,6 +3,24 @@ use super::*;
 use kontor_api::applications::{HistoricalEvidencePacketDto, HistoricalTaskEvidenceDto};
 use kontor_scheduler::{HistoricalCompletionEvidence, HistoricalTaskEvidence};
 
+/// Maximum explicit provenance reason accepted with one disposition.
+const MAX_HISTORICAL_REASON_BYTES: usize = 2048;
+/// Maximum UTF-8 packet bytes accepted per disposition, matching the contract.
+const MAX_HISTORICAL_PACKET_BYTES: usize = 64 * 1024;
+/// Bound on retained historical dispositions across generations in one run.
+const MAX_HISTORICAL_RECORDS: usize = 32;
+/// Bound on aggregate raw packet bytes retained across those records.
+const MAX_HISTORICAL_PACKET_TOTAL_BYTES: usize = 256 * 1024;
+
+/// Check the persisted-string rules on raw admitted text without normalizing
+/// line endings, so the committed packet bytes and SHA-256 remain exact.
+fn valid_persisted_text(text: &str) -> bool {
+    !text
+        .chars()
+        .any(|character| character.is_control() && !matches!(character, '\n' | '\t'))
+        && kontor_core::id::reject_sensitive_text("historical evidence", text).is_ok()
+}
+
 impl Services {
     fn validate_historical_task(
         &self,
@@ -50,21 +68,43 @@ impl Services {
     }
 
     /// Keep every record for history, but only unchanged current-era pins may be consumed.
+    ///
+    /// Pin drift drops a record from the judged view; a repository or other
+    /// infrastructure failure is returned rather than reported as a valid
+    /// non-applicability verdict.
     pub(super) fn validated_history_state(
         &self,
         project_id: ProjectId,
         epic_id: MiniProjectId,
         current: &CompletionState,
-    ) -> CompletionState {
+    ) -> Result<CompletionState, ApiError> {
         let mut judged = current.clone();
-        judged.historical_evidence.retain(|record| {
-            record.generation == current.generation
-                && record.tasks.iter().all(|pin| {
-                    self.validate_historical_task(project_id, epic_id, pin)
-                        .is_ok()
-                })
-        });
-        judged
+        let mut retained = Vec::with_capacity(current.historical_evidence.len());
+        for record in &current.historical_evidence {
+            let mut applicable = record.generation == current.generation;
+            if applicable {
+                for pin in &record.tasks {
+                    match self.validate_historical_task(project_id, epic_id, pin) {
+                        Ok(()) => {}
+                        Err(error)
+                            if matches!(
+                                error.code,
+                                ApiErrorCode::RevisionConflict | ApiErrorCode::NotFound
+                            ) =>
+                        {
+                            applicable = false;
+                            break;
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
+            if applicable {
+                retained.push(record.clone());
+            }
+        }
+        judged.historical_evidence = retained;
+        Ok(judged)
     }
 
     pub(super) fn require_current_historical_evidence(
@@ -96,11 +136,12 @@ impl Services {
     ) -> Result<CompletionObservation, ApiError> {
         if current.phase != CompletionPhase::Tickets
             || reason.trim().is_empty()
-            || reason.len() > 2048
+            || reason.len() > MAX_HISTORICAL_REASON_BYTES
+            || !valid_persisted_text(reason)
             || tasks.is_empty()
             || tasks.len() > 128
         {
-            return Err(self.deny(ApiErrorCode::InvalidRequest, "historical evidence requires the ticket gate, a bounded explicit provenance reason and exact tasks"));
+            return Err(self.deny(ApiErrorCode::InvalidRequest, "historical evidence requires the ticket gate, a bounded sensitive-free provenance reason and exact tasks"));
         }
         self.require_current_historical_evidence(
             stored.project_id,
@@ -173,7 +214,7 @@ impl Services {
         let bytes = committee_evidence::read_registered_git_blob(&locator)
             .await
             .map_err(|rule| self.deny(ApiErrorCode::RevisionConflict, rule))?;
-        if bytes.is_empty() || bytes.len() > 64 * 1024 {
+        if bytes.is_empty() || bytes.len() > MAX_HISTORICAL_PACKET_BYTES {
             return Err(self.deny(
                 ApiErrorCode::InvalidRequest,
                 "historical verification packet must contain at most 64 KiB of UTF-8 text",
@@ -191,24 +232,76 @@ impl Services {
                 "historical verification packet is blank",
             ));
         }
+        if !valid_persisted_text(&body) {
+            return Err(self.deny(
+                ApiErrorCode::InvalidRequest,
+                "historical verification packet contains control characters or sensitive material",
+            ));
+        }
+        let retained_packets: usize = current
+            .historical_evidence
+            .iter()
+            .map(|record| record.packet.len())
+            .sum();
+        if current.historical_evidence.len() >= MAX_HISTORICAL_RECORDS
+            || retained_packets.saturating_add(body.len()) > MAX_HISTORICAL_PACKET_TOTAL_BYTES
+        {
+            return Err(self.deny(
+                ApiErrorCode::InvalidRequest,
+                "historical evidence exceeds its bounded aggregate size",
+            ));
+        }
         // The filesystem read awaited external work. Recheck all mutable pins before commit.
         for pin in &pins {
             self.validate_historical_task(stored.project_id, stored.mini_project_id, pin)?;
         }
+        let record = HistoricalCompletionEvidence {
+            disposition: kontor_scheduler::HistoricalEvidenceDisposition::ProvenanceUnavailable,
+            evidence_hash: evidence_hash.clone(),
+            generation: current.generation,
+            reason: reason.to_owned(),
+            recorded_by: kontor_scheduler::HistoricalEvidenceAuthority::Admin,
+            git_dir,
+            commit: packet.commit.clone(),
+            path: packet.path.clone(),
+            sha256: packet.sha256.clone(),
+            packet: body,
+            tasks: pins,
+        };
+        // Admit only if the resulting completion state still fits the bounded
+        // TPM wake projection with the raw packet referenced by hash/locator.
+        let mut probe = current.clone();
+        probe.historical_evidence.push(record.clone());
+        let probe_state = serde_json::to_value(&probe).map_err(|_| {
+            self.deny(
+                ApiErrorCode::Unavailable,
+                "the completion state does not serialize",
+            )
+        })?;
+        let wake_reason = ExternalName::parse("completion_advanced")
+            .map_err(|error| self.refuse_domain(&error))?;
+        let projection = completion_wake_projection(
+            stored.project_id,
+            stored.mini_project_id,
+            probe.revision,
+            &wake_reason,
+            &stored.definition_hash,
+            &probe_state,
+        )
+        .map_err(|_| {
+            self.deny(
+                ApiErrorCode::Unavailable,
+                "the completion wake does not serialize",
+            )
+        })?;
+        BoundedText::parse(&format!("{COMPLETION_WAKE_PREFIX}{projection}")).map_err(|_| {
+            self.deny(
+                ApiErrorCode::InvalidRequest,
+                "historical evidence exceeds the bounded completion wake projection",
+            )
+        })?;
         Ok(CompletionObservation::HistoricalEvidenceRecorded {
-            record: HistoricalCompletionEvidence {
-                disposition: kontor_scheduler::HistoricalEvidenceDisposition::ProvenanceUnavailable,
-                evidence_hash: evidence_hash.clone(),
-                generation: current.generation,
-                reason: reason.to_owned(),
-                recorded_by: kontor_scheduler::HistoricalEvidenceAuthority::Admin,
-                git_dir,
-                commit: packet.commit.clone(),
-                path: packet.path.clone(),
-                sha256: packet.sha256.clone(),
-                packet: body,
-                tasks: pins,
-            },
+            record,
             evidence: actual,
         })
     }

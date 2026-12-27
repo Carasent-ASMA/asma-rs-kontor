@@ -99,7 +99,20 @@ impl HistoricalFixture {
 }
 
 async fn historical_fixture(slug: &'static str) -> HistoricalFixture {
-    let (world, seed, tpm) = reopened_completion_fixture(slug).await;
+    historical_fixture_with(slug, false).await
+}
+
+/// Native-consultation variant for tests that invoke the final Committee.
+async fn native_historical_fixture(slug: &'static str) -> HistoricalFixture {
+    historical_fixture_with(slug, true).await
+}
+
+async fn historical_fixture_with(slug: &'static str, native: bool) -> HistoricalFixture {
+    let (world, seed, tpm) = if native {
+        reopened_native_completion_fixture(slug).await
+    } else {
+        reopened_completion_fixture(slug).await
+    };
     let workflow = active_workflow(&world, &seed);
     assert!(!workflow.snapshot.definition.gates.is_empty());
     let project = ProjectId::parse(&seed.project).unwrap();
@@ -215,6 +228,60 @@ async fn historical_fixture(slug: &'static str) -> HistoricalFixture {
         seed,
         request,
     }
+}
+
+/// Commit one exact packet fixture into the project's registered Git root.
+fn commit_historical_packet(
+    fixture: &HistoricalFixture,
+    path: &str,
+    contents: &[u8],
+) -> (String, String) {
+    let project = fixture
+        .world
+        .daemon
+        .state()
+        .with_store(|store| {
+            store.get_project(ProjectId::parse(&fixture.seed.project).expect("project id"))
+        })
+        .expect("the project reads")
+        .expect("the project exists");
+    let root = std::path::Path::new(project.root_path.as_str());
+    std::fs::create_dir_all(root).expect("fixture repository directory");
+    std::fs::write(root.join(path), contents).expect("fixture packet bytes");
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .output()
+            .expect("git fixture command");
+        assert!(
+            out.status.success(),
+            "git fixture: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout)
+            .expect("git output")
+            .trim()
+            .to_owned()
+    };
+    git(&["add", path]);
+    git(&[
+        "-c",
+        "user.name=Kontor test",
+        "-c",
+        "user.email=kontor-test@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "--quiet",
+        "-m",
+        "Committed historical packet fixture",
+    ]);
+    (
+        git(&["rev-parse", "HEAD"]),
+        ContentHash::of(contents).as_str().to_owned(),
+    )
 }
 
 #[tokio::test]
@@ -530,7 +597,7 @@ async fn historical_completion_is_atomic_append_only_and_invalidated_by_task_or_
 
 #[tokio::test]
 async fn historical_completion_packet_is_visible_to_the_existing_independent_committee() {
-    let fixture = historical_fixture("historical-completion-committee").await;
+    let fixture = native_historical_fixture("historical-completion-committee").await;
     let accepted = fixture
         .offer(&fixture.request, "admin", "historical-committee-accept")
         .await;
@@ -545,7 +612,12 @@ async fn historical_completion_packet_is_visible_to_the_existing_independent_com
     confirm_test_epic_identity(&fixture.world, project, epic);
     prepare_fake_provider_headroom(&fixture.world, project).await;
     // The formal template seats only through a compliant selected fleet.
-    write_fleet(&fixture.world, &formal_review_fleet_yaml());
+    activate_through_the_registry(
+        &fixture.world,
+        &formal_review_fleet_yaml(),
+        "historical-final-review-policy",
+    )
+    .await;
     let invoked=Call::post(format!("/v1/projects/{project}/epics/{epic}/committee-runs:invoke"),&serde_json::json!({
         "profile":{"id":COMMITTEE_PRESET,"version":4},"topic":"Current-source verification",
         "question":"Independently assess actual obligations and disclosed unavailable historical provenance; the operator disposition is not an acceptance pass.",
@@ -697,4 +769,231 @@ async fn historical_completion_partial_drift_reopens_the_era_without_stranding_t
         accepted.json()["state"]["historical_evidence"][1]["currently_applicable"],
         true
     );
+}
+
+#[tokio::test]
+async fn historical_completion_refuses_sensitive_and_control_text_without_poisoning_wake() {
+    let fixture = historical_fixture("historical-sensitive-packets").await;
+    let before = fixture.completion();
+    let project = ProjectId::parse(&fixture.seed.project).unwrap();
+    let epic = MiniProjectId::parse(&fixture.seed.epic).unwrap();
+    assert!(
+        fixture
+            .world
+            .daemon
+            .state()
+            .with_store(|store| store.list_completion_wakes(project, epic))
+            .unwrap()
+            .is_empty()
+    );
+    for (index, (case, contents)) in [
+        (
+            "private-key",
+            b"Review notes mention a private key rotation procedure.\n".as_slice(),
+        ),
+        (
+            "password-assignment",
+            b"Configuration example password=hunter2 in prose.\n".as_slice(),
+        ),
+        (
+            "token-assignment",
+            b"Configuration example token=abc123 in prose.\n".as_slice(),
+        ),
+        (
+            "url-userinfo",
+            b"Reference https://user:pass@example.invalid/repo.\n".as_slice(),
+        ),
+        ("control-character", b"line one\x07line two\n".as_slice()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (commit, sha256) = commit_historical_packet(&fixture, "sensitive.md", contents);
+        let mut request = fixture.request.clone();
+        request["evidence"]["packet"] = serde_json::json!({
+            "commit": commit,
+            "path": "sensitive.md",
+            "sha256": sha256,
+        });
+        let key = format!("historical-sensitive-packet-case-{index}");
+        let refused = fixture.offer(&request, "admin", &key).await;
+        assert_eq!(refused.status, 400, "{case}: {}", refused.body);
+        fixture.no_receipt(&key);
+        assert_eq!(fixture.completion(), before, "{case} must write nothing");
+        assert!(
+            fixture
+                .world
+                .daemon
+                .state()
+                .with_store(|store| store.list_completion_wakes(project, epic))
+                .unwrap()
+                .is_empty(),
+            "{case} must not create a wake"
+        );
+    }
+    for (index, (case, reason)) in [
+        (
+            "reason-private-key",
+            "Historical private key material is unavailable; use current source",
+        ),
+        (
+            "reason-token-assignment",
+            "Historical token=abc is unavailable",
+        ),
+        ("reason-control", "Historical reason with \u{0007} control"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut request = fixture.request.clone();
+        request["evidence"]["reason"] = serde_json::json!(reason);
+        let key = format!("historical-sensitive-reason-case-{index}");
+        let refused = fixture.offer(&request, "admin", &key).await;
+        assert_eq!(refused.status, 400, "{case}: {}", refused.body);
+        fixture.no_receipt(&key);
+        assert_eq!(fixture.completion(), before, "{case} must write nothing");
+    }
+    let accepted = fixture
+        .offer(&fixture.request, "admin", "historical-sensitive-clean")
+        .await;
+    assert_eq!(accepted.status, 200, "{}", accepted.body);
+    assert_eq!(
+        fixture
+            .world
+            .daemon
+            .state()
+            .with_store(|store| store.list_completion_wakes(project, epic))
+            .unwrap()
+            .len(),
+        1,
+        "a clean disposition still creates its completion wake"
+    );
+}
+
+#[tokio::test]
+async fn historical_completion_near_limit_packet_allows_wake_and_committee_subject_evidence() {
+    let fixture = native_historical_fixture("historical-near-limit-packet").await;
+    let line =
+        b"Evidence line with \"quotes\", \\backslashes\\ and ordinary current-source prose.\n";
+    let mut contents = Vec::with_capacity(64 * 1024);
+    while contents.len() < 64 * 1024 {
+        contents.extend_from_slice(line);
+    }
+    contents.truncate(64 * 1024);
+    let (commit, sha256) = commit_historical_packet(&fixture, "near-limit.md", &contents);
+    let mut request = fixture.request.clone();
+    request["evidence"]["packet"] = serde_json::json!({
+        "commit": commit,
+        "path": "near-limit.md",
+        "sha256": sha256,
+    });
+    let accepted = fixture
+        .offer(&request, "admin", "historical-near-limit-accept")
+        .await;
+    assert_eq!(accepted.status, 200, "{}", accepted.body);
+    let project = &fixture.seed.project;
+    let epic = &fixture.seed.epic;
+    let project_id = ProjectId::parse(project).unwrap();
+    let epic_id = MiniProjectId::parse(epic).unwrap();
+    let stored = fixture.completion();
+    assert_eq!(
+        stored.state["historical_evidence"][0]["packet"]
+            .as_str()
+            .unwrap()
+            .len(),
+        64 * 1024
+    );
+    assert_eq!(
+        fixture
+            .world
+            .daemon
+            .state()
+            .with_store(|store| store.list_completion_wakes(project_id, epic_id))
+            .unwrap()
+            .len(),
+        1,
+        "the near-limit packet creates its bounded completion wake"
+    );
+    let integrated = fixture
+        .offer(
+            &serde_json::json!({
+                "expected_revision": accepted.json()["state"]["revision"],
+                "evidence": {
+                    "phase": "integration",
+                    "repositories": [{
+                        "repository": "fixture",
+                        "pull_request": "PR-near-limit",
+                        "module_revision": commit,
+                    }],
+                },
+            }),
+            "operator",
+            "historical-near-limit-integration",
+        )
+        .await;
+    assert_eq!(integrated.status, 200, "{}", integrated.body);
+    assert_eq!(integrated.json()["state"]["phase"]["phase"], "verdict");
+    confirm_test_epic_identity(&fixture.world, project, epic);
+    prepare_fake_provider_headroom(&fixture.world, project).await;
+    activate_through_the_registry(
+        &fixture.world,
+        &formal_review_fleet_yaml(),
+        "historical-final-review-policy",
+    )
+    .await;
+    let invoked = Call::post(
+        format!("/v1/projects/{project}/epics/{epic}/committee-runs:invoke"),
+        &serde_json::json!({
+            "profile": {"id": COMMITTEE_PRESET, "version": 4},
+            "topic": "Current-source verification",
+            "question": "Independently assess actual obligations and disclosed unavailable historical provenance.",
+            "caller_seat_binding_id": stored.state["tpm_seat_id"],
+            "expected_revision": 1,
+        }),
+    )
+    .signed_as(&fixture.world, "operator")
+    .with_key("historical-near-limit-final-review")
+    .send(&fixture.world)
+    .await;
+    assert_eq!(invoked.status, 200, "{}", invoked.body);
+    let committee = invoked.json()["committee_run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let reviewer = invoked.json()["seats"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|seat| {
+            seat["role_slot_id"]
+                .as_str()
+                .unwrap()
+                .starts_with("reviewer")
+        })
+        .unwrap()["seat_binding_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let evidence = Call::get(format!("/v1/projects/{project}/committee-runs/{committee}"))
+        .with_token(
+            fixture
+                .world
+                .daemon
+                .state()
+                .credentials()
+                .consultation_seat_credential(SeatBindingId::parse(&reviewer).unwrap()),
+        )
+        .send(&fixture.world)
+        .await;
+    assert_eq!(evidence.status, 200, "{}", evidence.body);
+    let body = evidence.json();
+    let history = &body["subject_evidence"]["body"]["completion"]["historical_evidence"][0];
+    assert_eq!(history["disposition"], "provenance_unavailable");
+    assert_eq!(history["currently_applicable"], true);
+    assert_eq!(
+        history["packet"].as_str().unwrap().len(),
+        64 * 1024,
+        "the exact near-limit packet remains visible to the final Committee"
+    );
+    assert_eq!(history["sha256"], sha256);
 }
