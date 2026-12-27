@@ -74,15 +74,17 @@ For an epic, [completion](_docs/WORKFLOW.md#36-completion) requires integration 
 | **L4 · Continuous ownership** | “Keep forecasts reliable after release.” | Ongoing monitoring, triage and authorized maintenance. |
 | **L5 · Self-improving organization** | “Learn from incidents and prevent repeats.” | Measuring results, testing improvements and proposing changes to shared practices. |
 
-**Where we are today.** Start with L0–L2. L3 is a target to qualify for your project. Working parts already exist for it. The team can send a correction to the same worker, keep review independent of the builder’s vendor, recover an interrupted assignment and keep completed checks while an advisor is offline. On a governed epic, `kontord` adds checked admission, recorded intent and completion rules. L4 and L5 describe longer-term goals. You retain decisions about purpose, risk, spending and release authority. [See the human decisions at each level](_docs/GLOSSARY.md#delegation-levels).
+**Where we are today.** Start with L0–L2. Several parts of **L3 · Autonomous delivery** already work under supervision. The Kontor AI team can resume interrupted work, return a defect to its builder and arrange an independent check of the fix. Before relying on unattended delivery, qualify those steps in your project. L4 and L5 describe longer-term goals. You retain decisions about purpose, risk, spending and release authority. [See the human decisions at each level](_docs/GLOSSARY.md#delegation-levels).
 
 ### What happens if work stops?
 
-A check on older phones finishes and the connection drops before the reply arrives. The team checks what actually happened before anyone retries, so the same step is not done twice.
+An older phone passes the forecast check, but the connection drops before the result reaches you. Should Kontor run the check again?
 
-- When supervised recovery is eligible, the team resumes the same assignment or hands it to one verified successor.
+**First, look for the result.** The Kontor AI team checks the record of the original run. If the result is there, work can continue from that point. If the outcome is unclear, the affected step waits.
+
+- When recovery is authorized, the supervisor can resume the assignment or verify a handoff to a single successor.
 - A defect goes back to the builder and the corrected revision gets fresh independent review.
-- A required specialist who is offline leaves completed checks in place. The decision waits for the missing advice.
+- If a required specialist goes offline, the review desk keeps completed checks. Approval waits for the missing advice.
 
 The [overnight rehearsal](_docs/operations/2026-12-16-21-29-runbook-adopt-kontor.md#rehearse-an-interruption) shows what to test. The [delivery workflow](_docs/WORKFLOW.md#35-review-and-gates) sets the review rules, and the [v0.4.1 changelog](CHANGELOG.md) records recent recovery and review fixes.
 
@@ -258,7 +260,7 @@ The CLI defaults to [observer](crates/kontor-mcp/seats/README.md). If startup fa
 - **Runtime.** The [daemon](crates/kontor-daemon/src/runtimes.rs) supports Paseo and refuses standalone `ao` and `codex` runtimes. Codex can be a provider inside Paseo. The [Paseo adapter](crates/kontor-runtime-paseo/src/adapter.rs) refuses planning pairs because it cannot confirm their required tool restrictions.
 - **Scheduling.** [Quota signals](_docs/CONFIGURATION.md#provider-quota-signals) can block launches. The [daemon](crates/kontor-daemon/src/applications.rs) currently allows scheduling outside working hours.
 - **Local access.** One daemon serves one local realm over loopback. [Remote access and federation](ARCHITECTURE.md#explicit-non-goals-for-the-mvp) are outside the current design.
-- **Recovery.** In a `kontord` realm, automatic succession is optional. An enabled [supervision policy](_docs/CONFIGURATION.md#seat-supervision) in `paseo-supervision.yml` starts it. An absent file starts none, and the shipped example enables it. Use the [recovery runbook](RECOVERY.md) for snapshots, restore, migration and credential rotation.
+- **Recovery.** In a `kontord` realm, automatic succession is optional. An enabled [supervision policy](_docs/CONFIGURATION.md#seat-supervision) in `paseo-supervision.yml` starts it. Without the file, the daemon starts no supervisor. The shipped example enables it. Use the [recovery runbook](RECOVERY.md) for snapshots, restore, migration and credential rotation.
 
 <details>
 <summary>What’s left to deliver</summary>

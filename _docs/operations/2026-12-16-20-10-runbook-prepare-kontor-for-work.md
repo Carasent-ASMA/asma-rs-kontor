@@ -276,7 +276,7 @@ Agree on what the Kontor AI team can do without asking again. It can try a quali
 
 The [six levels](../../_docs/GLOSSARY.md#delegation-levels) describe what you delegate. You can keep using Paseo-direct with launch checks, fleet rules and independent review. For a governed epic, [`kontord` adds enforcement](../../ARCHITECTURE.md#delegation-and-enforcement) for supported actions. Check actual capabilities before relying on automatic recovery.
 
-On Paseo-direct, the coordinator provides supervision. A `kontord` realm can add optional daemon supervision from `paseo-supervision.yml`. The [configuration reference](../../_docs/CONFIGURATION.md#seat-supervision) describes it. The [shipped example](../../config/examples/paseo-supervision.yml) enables it, and an absent file starts no supervisor.
+On Paseo-direct, the coordinator checks which assignments have [authorized supervision](../../workflow/skills/epic-orchestration/references/fleet-selection.md#recovery-after-a-supervisor-or-provider-stops). A `kontord` realm can add optional daemon supervision from `paseo-supervision.yml`. The [configuration reference](../../_docs/CONFIGURATION.md#seat-supervision) describes it. The [shipped example](../../config/examples/paseo-supervision.yml) enables it, and an absent file starts no supervisor.
 
 Record the project default in your setup record. Choose explicitly for each new or amended epic plan. Keep `workflow: kontor` for the common method. Add one YAML field, the matching marker near the start and a short italic explanation.
 
