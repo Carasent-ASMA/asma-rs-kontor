@@ -2656,9 +2656,13 @@ impl<'a> Keeper<'a> {
     }
 
     async fn verified_lead(&self, key: &str, chat: &str) -> Res<Option<PaseoAgent>> {
+        // A known non-lead role ends the previous assignment. A missing
+        // role or changed ownership is inconclusive and must not start a chat.
         let agent = fetch_exact(self.paseo, chat, &self.cfg.folder)
             .await?
-            .filter(|a| a.archived_at.is_none());
+            .filter(|a| {
+                a.archived_at.is_none() && (!a.labels.contains_key("role") || role_allowed(a))
+            });
         if let Some(a) = &agent {
             ensure(
                 self.tickets
