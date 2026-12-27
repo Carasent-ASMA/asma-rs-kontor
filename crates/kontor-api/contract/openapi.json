@@ -17144,7 +17144,9 @@
           },
           "historical_evidence": {
             "type": "array",
-            "items": {},
+            "items": {
+              "$ref": "#/components/schemas/HistoricalEvidenceRecordDto"
+            },
             "description": "Explicit historical gaps and committed current-source packets; never producer artifacts."
           },
           "integrations": {
@@ -18472,7 +18474,9 @@
           },
           "historical_evidence": {
             "type": "array",
-            "items": {},
+            "items": {
+              "$ref": "#/components/schemas/HistoricalEvidenceRecordDto"
+            },
             "description": "Append-only operator dispositions, including exact packet bodies and historical gaps."
           },
           "integrations": {
@@ -23665,6 +23669,13 @@
           }
         }
       },
+      "HistoricalEvidenceAuthorityDto": {
+        "type": "string",
+        "description": "The closed authority that may record a historical disposition.",
+        "enum": [
+          "admin"
+        ]
+      },
       "HistoricalEvidenceDispositionDto": {
         "type": "string",
         "description": "Explicit historical provenance disposition; cannot assert an acceptance pass.",
@@ -23695,6 +23706,84 @@
           }
         },
         "additionalProperties": false
+      },
+      "HistoricalEvidenceRecordDto": {
+        "type": "object",
+        "description": "One persisted historical disposition projected for reads and final Committee review.",
+        "required": [
+          "disposition",
+          "evidence_hash",
+          "generation",
+          "reason",
+          "recorded_by",
+          "git_dir",
+          "commit",
+          "path",
+          "sha256",
+          "packet",
+          "tasks",
+          "currently_applicable",
+          "review_instruction"
+        ],
+        "properties": {
+          "commit": {
+            "type": "string",
+            "description": "Full commit containing the packet."
+          },
+          "currently_applicable": {
+            "type": "boolean",
+            "description": "Whether all exact task/workflow pins still match this era's live state."
+          },
+          "disposition": {
+            "$ref": "#/components/schemas/HistoricalEvidenceDispositionDto",
+            "description": "Explicitly unavailable provenance, never an acceptance verdict."
+          },
+          "evidence_hash": {
+            "type": "string",
+            "description": "Canonical advance-command digest identifying this disposition."
+          },
+          "generation": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Completion generation the pins were recorded under.",
+            "minimum": 0
+          },
+          "git_dir": {
+            "type": "string",
+            "description": "Registered Git directory resolving the immutable packet blob."
+          },
+          "packet": {
+            "type": "string",
+            "description": "Verified UTF-8 packet body discussed by the final independent Committee."
+          },
+          "path": {
+            "type": "string",
+            "description": "Repository-relative packet path."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Explicit account of why historical producer provenance is unavailable."
+          },
+          "recorded_by": {
+            "$ref": "#/components/schemas/HistoricalEvidenceAuthorityDto",
+            "description": "Server-authenticated authority that recorded the disposition."
+          },
+          "review_instruction": {
+            "type": "string",
+            "description": "Fixed review guidance for the final Committee; never an acceptance claim."
+          },
+          "sha256": {
+            "type": "string",
+            "description": "Verified SHA-256 of the exact committed packet bytes."
+          },
+          "tasks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HistoricalTaskEvidenceDto"
+            },
+            "description": "Exact obligations whose historical producer provenance remains unavailable."
+          }
+        }
       },
       "HistoricalTaskEvidenceDto": {
         "type": "object",

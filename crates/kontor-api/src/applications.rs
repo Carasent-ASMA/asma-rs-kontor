@@ -2683,7 +2683,7 @@ pub struct CompletionStateDto {
     /// Closeouts archived from eras that later reopened.
     pub closeout_history: Vec<RecordedCloseoutDto>,
     /// Append-only operator dispositions, including exact packet bodies and historical gaps.
-    pub historical_evidence: Vec<serde_json::Value>,
+    pub historical_evidence: Vec<HistoricalEvidenceRecordDto>,
     /// Current reopening era.
     pub generation: u32,
     /// The revision a write must present.
@@ -2756,6 +2756,47 @@ pub struct HistoricalEvidencePacketDto {
 pub enum HistoricalEvidenceDispositionDto {
     /// The original producer provenance is unavailable and remains visibly absent.
     ProvenanceUnavailable,
+}
+
+/// The closed authority that may record a historical disposition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoricalEvidenceAuthorityDto {
+    /// The server-authenticated admin tier.
+    Admin,
+}
+
+/// One persisted historical disposition projected for reads and final Committee review.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct HistoricalEvidenceRecordDto {
+    /// Explicitly unavailable provenance, never an acceptance verdict.
+    pub disposition: HistoricalEvidenceDispositionDto,
+    /// Canonical advance-command digest identifying this disposition.
+    #[schema(value_type = String)]
+    pub evidence_hash: ContentHash,
+    /// Completion generation the pins were recorded under.
+    pub generation: u32,
+    /// Explicit account of why historical producer provenance is unavailable.
+    pub reason: String,
+    /// Server-authenticated authority that recorded the disposition.
+    pub recorded_by: HistoricalEvidenceAuthorityDto,
+    /// Registered Git directory resolving the immutable packet blob.
+    pub git_dir: String,
+    /// Full commit containing the packet.
+    pub commit: String,
+    /// Repository-relative packet path.
+    pub path: String,
+    /// Verified SHA-256 of the exact committed packet bytes.
+    #[schema(value_type = String)]
+    pub sha256: ContentHash,
+    /// Verified UTF-8 packet body discussed by the final independent Committee.
+    pub packet: String,
+    /// Exact obligations whose historical producer provenance remains unavailable.
+    pub tasks: Vec<HistoricalTaskEvidenceDto>,
+    /// Whether all exact task/workflow pins still match this era's live state.
+    pub currently_applicable: bool,
+    /// Fixed review guidance for the final Committee; never an acceptance claim.
+    pub review_instruction: String,
 }
 
 /// One operator-asserted completion fact, tagged by the phase it answers.

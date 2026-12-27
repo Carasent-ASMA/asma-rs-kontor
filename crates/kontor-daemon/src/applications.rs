@@ -98,15 +98,16 @@ use kontor_api::applications::{
     CoreTeamSeatClaimPreviewDto, CoreTeamSeatClaimPreviewRequest, CoreTeamSeatDto,
     CoreTeamSeatPersonaDto, CoreTeamSeatRouteRequest, CoreTeamSeatSelectionDto,
     CoreTeamSeatTitleConflictDto, DeliberationStepDto, EnsureQuickSessionRequest,
-    HostedSeatMessageDto, HostedSeatMessageRequestDto, HostedSeatOccupancyChainDto,
-    HostedSeatOccupancyDto, IntegrationRecordDto, InvokeAdvisorRequest, InvokeConsultationRequest,
-    NeedsHumanDto, PartialAdmissionSeatDto, ProfileApplyRequest, ProfileCatalogDto,
-    ProfilePreviewDto, ProfilePreviewRequest, ProfileRevisionDto, PromotedSessionDto,
-    PromotionApplyRequest, PromotionPreviewDto, QuickRolesDto, QuickSessionDto,
-    RecordFindingsRequest, RecordedCloseoutDto, RecoverConsultationSeatRequest,
-    RemediateCompletionRequest, RemediationActionDto, RemediationAuthorityDto,
-    RemediationAuthorizationDto, RemediationRecordDto, RepositoryOutcomeDto,
-    RepositoryOutcomeInputDto, RerouteUnmaterializedConsultationSeatRequest,
+    HistoricalEvidenceAuthorityDto, HistoricalEvidenceDispositionDto, HistoricalEvidenceRecordDto,
+    HistoricalTaskEvidenceDto, HostedSeatMessageDto, HostedSeatMessageRequestDto,
+    HostedSeatOccupancyChainDto, HostedSeatOccupancyDto, IntegrationRecordDto,
+    InvokeAdvisorRequest, InvokeConsultationRequest, NeedsHumanDto, PartialAdmissionSeatDto,
+    ProfileApplyRequest, ProfileCatalogDto, ProfilePreviewDto, ProfilePreviewRequest,
+    ProfileRevisionDto, PromotedSessionDto, PromotionApplyRequest, PromotionPreviewDto,
+    QuickRolesDto, QuickSessionDto, RecordFindingsRequest, RecordedCloseoutDto,
+    RecoverConsultationSeatRequest, RemediateCompletionRequest, RemediationActionDto,
+    RemediationAuthorityDto, RemediationAuthorizationDto, RemediationRecordDto,
+    RepositoryOutcomeDto, RepositoryOutcomeInputDto, RerouteUnmaterializedConsultationSeatRequest,
     RosterUpgradePreviewDto, RosterUpgradePreviewRequest, SettleConsultationRequest,
     UnmaterializedConsultationSeatRerouteDto,
 };
@@ -507,6 +508,51 @@ fn consultation_route_provenance(
             "consultation route provenance",
             "the frozen route source is not recognized by this build",
         )),
+    }
+}
+
+/// Project one persisted historical disposition to the typed read contract.
+fn historical_evidence_record_dto(
+    record: &kontor_scheduler::HistoricalCompletionEvidence,
+    currently_applicable: bool,
+) -> HistoricalEvidenceRecordDto {
+    HistoricalEvidenceRecordDto {
+        disposition: match record.disposition {
+            kontor_scheduler::HistoricalEvidenceDisposition::ProvenanceUnavailable => {
+                HistoricalEvidenceDispositionDto::ProvenanceUnavailable
+            }
+        },
+        evidence_hash: record.evidence_hash.clone(),
+        generation: record.generation,
+        reason: record.reason.clone(),
+        recorded_by: match record.recorded_by {
+            kontor_scheduler::HistoricalEvidenceAuthority::Admin => {
+                HistoricalEvidenceAuthorityDto::Admin
+            }
+        },
+        git_dir: record.git_dir.clone(),
+        commit: record.commit.clone(),
+        path: record.path.clone(),
+        sha256: record.sha256.clone(),
+        packet: record.packet.clone(),
+        tasks: record
+            .tasks
+            .iter()
+            .map(|task| HistoricalTaskEvidenceDto {
+                task_id: task.task_id,
+                expected_task_revision: task.expected_task_revision,
+                workflow_id: task.workflow_id,
+                expected_workflow_revision: task.expected_workflow_revision,
+                workflow_hash: task.workflow_hash.clone(),
+                artifact_keys: task
+                    .artifact_keys
+                    .iter()
+                    .map(|key| key.as_str().to_owned())
+                    .collect(),
+            })
+            .collect(),
+        currently_applicable,
+        review_instruction: "Historical producer evidence remains missing. Independently verify the actual current-source obligations; use the existing subject evidence references and discuss the explicit unavailable-provenance disposition. The disposition does not attest acceptance.".to_owned(),
     }
 }
 
@@ -23132,12 +23178,17 @@ impl Services {
                     evidence: closeout_dto(&record.evidence),
                 })
                 .collect(),
-            historical_evidence: state.historical_evidence.iter().map(|record| {
-                let mut projected = serde_json::json!(record);
-                projected["currently_applicable"] = serde_json::json!(judged.historical_evidence.iter().any(|valid| valid.evidence_hash == record.evidence_hash));
-                projected["review_instruction"] = serde_json::json!("Historical producer evidence remains missing. Independently verify the actual current-source obligations; use the existing subject evidence references and discuss the explicit unavailable-provenance disposition. The disposition does not attest acceptance.");
-                projected
-            }).collect(),
+            historical_evidence: state
+                .historical_evidence
+                .iter()
+                .map(|record| {
+                    let currently_applicable = judged
+                        .historical_evidence
+                        .iter()
+                        .any(|valid| valid.evidence_hash == record.evidence_hash);
+                    historical_evidence_record_dto(record, currently_applicable)
+                })
+                .collect(),
             generation: state.generation,
             revision: state.revision,
             snapshot_cursor: self.cursor()?,

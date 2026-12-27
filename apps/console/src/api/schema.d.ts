@@ -5734,7 +5734,7 @@ export interface components {
              */
             generation: number;
             /** @description Explicit historical gaps and committed current-source packets; never producer artifacts. */
-            historical_evidence: unknown[];
+            historical_evidence: components["schemas"]["HistoricalEvidenceRecordDto"][];
             /** @description Initial and remediation integration bodies, including repository/module/root/PR outcomes. */
             integrations: components["schemas"]["IntegrationRecordDto"][];
             /** @description Current phase, without round verdicts or deliberation. */
@@ -6266,7 +6266,7 @@ export interface components {
              */
             generation: number;
             /** @description Append-only operator dispositions, including exact packet bodies and historical gaps. */
-            historical_evidence: unknown[];
+            historical_evidence: components["schemas"]["HistoricalEvidenceRecordDto"][];
             /** @description Initial and remediation integration results, oldest first. */
             integrations: components["schemas"]["IntegrationRecordDto"][];
             needs_human?: null | components["schemas"]["NeedsHumanDto"];
@@ -8695,6 +8695,11 @@ export interface components {
             schema_version: number;
         };
         /**
+         * @description The closed authority that may record a historical disposition.
+         * @enum {string}
+         */
+        HistoricalEvidenceAuthorityDto: "admin";
+        /**
          * @description Explicit historical provenance disposition; cannot assert an acceptance pass.
          * @enum {string}
          */
@@ -8707,6 +8712,38 @@ export interface components {
             path: string;
             /** @description SHA-256 of the committed packet, at most 64 KiB. */
             sha256: string;
+        };
+        /** @description One persisted historical disposition projected for reads and final Committee review. */
+        HistoricalEvidenceRecordDto: {
+            /** @description Full commit containing the packet. */
+            commit: string;
+            /** @description Whether all exact task/workflow pins still match this era's live state. */
+            currently_applicable: boolean;
+            /** @description Explicitly unavailable provenance, never an acceptance verdict. */
+            disposition: components["schemas"]["HistoricalEvidenceDispositionDto"];
+            /** @description Canonical advance-command digest identifying this disposition. */
+            evidence_hash: string;
+            /**
+             * Format: int32
+             * @description Completion generation the pins were recorded under.
+             */
+            generation: number;
+            /** @description Registered Git directory resolving the immutable packet blob. */
+            git_dir: string;
+            /** @description Verified UTF-8 packet body discussed by the final independent Committee. */
+            packet: string;
+            /** @description Repository-relative packet path. */
+            path: string;
+            /** @description Explicit account of why historical producer provenance is unavailable. */
+            reason: string;
+            /** @description Server-authenticated authority that recorded the disposition. */
+            recorded_by: components["schemas"]["HistoricalEvidenceAuthorityDto"];
+            /** @description Fixed review guidance for the final Committee; never an acceptance claim. */
+            review_instruction: string;
+            /** @description Verified SHA-256 of the exact committed packet bytes. */
+            sha256: string;
+            /** @description Exact obligations whose historical producer provenance remains unavailable. */
+            tasks: components["schemas"]["HistoricalTaskEvidenceDto"][];
         };
         /** @description Exact task/workflow fence for unavailable historical producer provenance. */
         HistoricalTaskEvidenceDto: {
@@ -8728,6 +8765,7 @@ export interface components {
             workflow_hash: string;
             /** @description Exact active workflow identity. */
             workflow_id: string;
+        };
         /** @description One typed attention raised by a hold. */
         HoldAttentionDto: {
             /** @description What the owner is being asked to look at. */
