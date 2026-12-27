@@ -62,6 +62,8 @@ struct Ask<'a> {
     prompt: &'a str,
     asked: Option<usize>,
     unreadable: &'a [&'a str],
+    // Only the checker can make an editorial suggestion on a prose-only change.
+    prose: &'a [ChangedFile],
 }
 
 /// Why a model session could not spend a slot.
@@ -311,7 +313,7 @@ async fn first_report(
         launched = true;
         match desk
             .ask(model, ask.title, ask.labels, ask.prompt, |text| {
-                Report::read(text, ask.asked, ask.unreadable, &config.rules)
+                Report::read_in_room(text, ask.asked, ask.unreadable, &config.rules, ask.prose)
             })
             .await
         {
@@ -537,6 +539,7 @@ pub(crate) async fn check_with(
                 prompt: &checker_prompt,
                 asked: None,
                 unreadable: &unreadable,
+                prose: prose_files(files, config),
             },
             config,
             &daily,
@@ -870,6 +873,7 @@ pub(crate) async fn check_with(
                                 labels: &labels,
                                 prompt: &prompt,
                                 asked: Some(asked),
+                                prose: &[],
                                 unreadable: &unreadable,
                             },
                             config,
@@ -1144,6 +1148,29 @@ fn ask_list(config: &DeskConfig, settles: bool) -> String {
     join_or(items)
 }
 
+/// A skipped test or lockfile is not documentation. Use the actual diff, never
+/// the PR title or a path invented by a reviewer. Even in a guide, a migration
+/// path or a command matching the project's stored-data rules needs scrutiny.
+fn prose_files<'a>(files: &'a [ChangedFile], config: &DeskConfig) -> &'a [ChangedFile] {
+    let data = config.rules.owner(report::Harm::Data);
+    let prose = files.iter().all(|file| {
+        let path = &file.path;
+        let extension = Path::new(path).extension().and_then(|ext| ext.to_str());
+        file.readable
+            && extension.is_some_and(|ext| {
+                ["md", "markdown", "rst", "adoc"]
+                    .iter()
+                    .any(|e| ext.eq_ignore_ascii_case(e))
+            })
+            && !config
+                .settings
+                .rules
+                .iter()
+                .any(|rule| Some(rule.advisor.as_str()) == data && rule.matches(file))
+    });
+    if prose { files } else { &[] }
+}
+
 /// The reviewer's complete prompt.
 #[must_use]
 pub fn reviewer_prompt(config: &DeskConfig) -> String {
@@ -1206,6 +1233,60 @@ mod tests {
     use crate::report::Harm;
 
     use crate::test_support::{ROLES, SETTINGS, config};
+
+    #[test]
+    fn only_readable_prose_with_no_persistence_signal_is_editorial() {
+        let settings =
+            format!("{SETTINGS}  - {{advisor: database, reason: change, code: 'DROP TABLE'}}\n");
+        let config = DeskConfig::parse(&settings, ROLES).unwrap();
+        let file = |path: &str, line: &str| ChangedFile {
+            path: path.to_owned(),
+            lines: vec![line.to_owned()],
+            readable: true,
+        };
+        let guide = file("guide.MD", "Save your work");
+        for path in ["other.markdown", "manual.rst", "index.adoc"] {
+            let docs = [guide.clone(), file(path, "Read the guide")];
+            assert_eq!(prose_files(&docs, &config), docs);
+        }
+        for other in [
+            file("change.rs", "save()"),
+            file("tests/skip.ts", "test()"),
+            file("migrations/README.md", "Review the migration"),
+            file("setup.md", "Run DROP TABLE sample;"),
+            ChangedFile {
+                readable: false,
+                ..guide.clone()
+            },
+        ] {
+            assert!(prose_files(&[guide.clone(), other], &config).is_empty());
+        }
+    }
+
+    #[test]
+    fn editorial_advice_never_cancels_an_explicit_risk() {
+        let config = config();
+        let docs = [ChangedFile {
+            path: "guide.md".to_owned(),
+            lines: vec!["Save changes".to_owned()],
+            readable: true,
+        }];
+        let read = |file: &str, harm: &str, claimed: bool| {
+            let raw = json!({
+                "blocking":[], "unread":[],
+                "questions":[{"file":"guide.md","line":2,"question":"Does the restore step overwrite newer rows?","harm":"data","ask":"database"}],
+                "suggestions":[{"file":file,"line":1,"text":"Check warning","harm":harm,"claimed_solved":claimed}]
+            });
+            Report::read_in_room(&raw.to_string(), None, &[], &config.rules, &docs).unwrap()
+        };
+        let result = read("guide.md", "data", false);
+        assert_eq!(result.suggestions.len(), 1);
+        assert_eq!(result.questions.len(), 1);
+        assert_eq!(result.questions[0].line, 2);
+        assert_eq!(read("guide.md", "leak", false).questions[1].ask, "security");
+        assert_eq!(read("guide.md", "data", true).questions[1].ask, "database");
+        assert_eq!(read("other.md", "data", false).questions.len(), 2);
+    }
 
     #[test]
     fn lowering_the_allowance_caps_the_live_budget_without_raising_it() {

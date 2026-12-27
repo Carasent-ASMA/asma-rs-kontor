@@ -1178,6 +1178,21 @@ file alone.
 | `rules_skip`, `no_text` | Paths the rules skip, and files that need no reader. |
 | `live` | Where the desk works by itself. Without it the desk starts nothing. |
 
+For a change entirely in readable Markdown (`.md`, `.markdown`), reStructuredText
+or AsciiDoc files, the checker still reviews the full change. An unclaimed
+suggestion about improving a warning stays in Suggestions even when the
+checker labels it `data`. This applies only to a changed document and only
+when no path or changed line matches the configured stored-data rules. A
+concrete risk in instructions belongs in a finding or an explicit question.
+Those, leak concerns, contradicted claims, fixed rules and changes mixed with
+code retain their usual checks. Existing consultation records are preserved.
+
+If the checker finishes but a required advisor is unavailable, the status
+reports the completed general review and outstanding check. The eventual
+review post keeps the findings and names the gap. The status remains an
+error and the receipt stays `none` unless a proven blocker takes precedence.
+The usual retry schedule still applies.
+
 The working method, answer format and limits on reading are fixed in the
 prompts. A role's personality, subject and skill text are inserted before a
 fixed sentence that says they change none of those, and the reader's material

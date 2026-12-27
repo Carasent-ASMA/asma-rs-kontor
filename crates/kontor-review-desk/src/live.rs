@@ -37,6 +37,7 @@ const EVERY: Duration = Duration::from_secs(60);
 const MOST_TRIES: usize = 3;
 /// One line for every start and every end of a review.
 const LOG: &str = "reviews.jsonl";
+const PARTIAL_REVIEW: &str = "General review complete. Checks pending";
 /// Overview failure text while a publication awaits confirmation.
 const UNCONFIRMED_ERROR: &str = "Not reviewed: Waiting for confirmation";
 /// Overview failure text while a definitively refused status waits one hour.
@@ -657,9 +658,16 @@ fn overview(
                 "waiting for author"
             }
             Some(mark) if mark.state == "ERROR" => {
+                // Paseo strips this prefix from desk errors. Without it the
+                // panel treats the status as a workspace setup failure.
+                let error = if mark.text.starts_with(PARTIAL_REVIEW) {
+                    format!("Not reviewed: {}", mark.text)
+                } else {
+                    mark.text.clone()
+                };
                 failed.insert(
                     reference,
-                    json!({"key": key, "failed_at": mark.at, "error": mark.text}),
+                    json!({"key": key, "failed_at": mark.at, "error": error}),
                 );
                 continue;
             }
@@ -1043,17 +1051,19 @@ fn spent(log: &str, head: &str, now: Timestamp) -> (usize, usize) {
 }
 
 fn not_reviewed(reason: &str, retry: Retry) -> String {
+    incomplete_text("Not reviewed", reason, retry)
+}
+
+fn incomplete_text(prefix: &str, reason: &str, retry: Retry) -> String {
     let end = match retry {
         Retry::Never => "",
         Retry::Hour => AGAIN,
         Retry::Soon => SOON,
     };
     // GitHub refuses a longer text, and the end must stay readable.
-    let room = 124 - end.chars().count();
+    let room = 140usize.saturating_sub(prefix.chars().count() + 4 + end.chars().count());
     let reason: String = reason.chars().take(room).collect();
-    format!("Not reviewed: {reason}. {end}")
-        .trim_end()
-        .to_owned()
+    format!("{prefix}: {reason}. {end}").trim_end().to_owned()
 }
 
 fn person_text(reason: &str) -> String {
@@ -1456,10 +1466,31 @@ impl Job {
         // result always posts, and a review tried again posts when complete.
         let person = matches!(outcome.mark, Mark::NeedsPerson(_));
         let missed = not_checked(&self.config, &review, &files);
-        let post_text = forge::post(outcome, &pr.head, &missed, &self.config.book).filter(|_| {
+        // A partial review still has an error status and the same receipt word.
+        // Keep the retry suffix intact and never infer coverage from error text.
+        let progress = match &outcome.mark {
+            Mark::NotReviewed(reason) if check::missing_work(&review) => {
+                let detail = if daily || stopped {
+                    format!("{}. {reason}", missed.join(", "))
+                } else {
+                    reason.clone()
+                };
+                Some(incomplete_text(PARTIAL_REVIEW, &detail, retry))
+            }
+            _ => None,
+        };
+        let post_text = forge::post_with_progress(
+            outcome,
+            &pr.head,
+            &missed,
+            &self.config.book,
+            progress.as_deref(),
+        )
+        .filter(|_| {
             retry == Retry::Never && (person || after.open || !outcome.blocking.is_empty())
         });
-        let (state, text) = verdict(outcome, retry);
+        let (state, text) =
+            progress.map_or_else(|| verdict(outcome, retry), |text| ("error", text));
         let text: String = text.chars().take(140).collect();
         let token = forge::publication_token(pr);
         let publication = attempt::Publication {
@@ -1831,6 +1862,9 @@ mod tests {
             at: now(),
             token: None,
         });
+        let mut partial = open(7, Some("ERROR"));
+        partial.mark.as_mut().unwrap().text =
+            "General review complete. Checks pending: REV DB.".to_owned();
         let all = [
             open(1, None),
             open(2, Some("SUCCESS")),
@@ -1838,6 +1872,7 @@ mod tests {
             open(4, Some("ERROR")),
             open(5, Some("PENDING")),
             yellow,
+            partial,
         ];
         let mut held = BTreeMap::new();
         held.insert(
@@ -1868,6 +1903,10 @@ mod tests {
         assert_eq!(shown["active"]["name#2"]["stage"], "done");
         assert_eq!(shown["active"]["name#3"]["stage"], "waiting for author");
         assert_eq!(shown["failed"]["name#4"]["error"], "Not reviewed: why");
+        assert_eq!(
+            shown["failed"]["name#7"]["error"],
+            "Not reviewed: General review complete. Checks pending: REV DB."
+        );
         assert_eq!(shown["active"]["name#5"]["stage"], "reviewing");
         assert_eq!(shown["active"]["name#5"]["key"], "KEY-1");
         assert_eq!(shown["active"]["name#6"]["stage"], "waiting for author");
@@ -3039,6 +3078,81 @@ mod rounds {
         assert_eq!(h.mark(1).0, "PENDING");
         h.round(&mut restarted).await.unwrap();
         assert_eq!(h.reviews().len(), sessions * 2);
+    }
+
+    fn manual_report() -> String {
+        json!({
+            "blocking": [], "unread": [], "questions": [],
+            "suggestions": [{"file":"guide.md", "line":1, "text":"Warn before switching modes too.",
+                "harm":"data", "claimed_solved":false}]
+        })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn a_manual_warning_is_reviewed_without_a_database_session() {
+        let h = Harness::new(&PLAN);
+        h.says("chk-a", "REV A", Says::Report(manual_report()));
+        h.pr(
+            1,
+            &[
+                ("guide.md", b"Save before switching users.\n"),
+                ("index.md", b"See guide.\n"),
+            ],
+        );
+        h.round(&mut h.shift()).await.unwrap();
+        assert_eq!(h.reviews(), [("REV A".to_owned(), "chk-a".to_owned())]);
+        assert_eq!(h.mark(1).0, "SUCCESS");
+        let posts = h.posts(1);
+        assert_eq!(posts.len(), 1);
+        assert!(posts[0].contains("Suggestions (1)"));
+        assert!(posts[0].contains("Warn before switching modes too."));
+        assert!(!posts[0].contains("lost data"));
+    }
+
+    #[tokio::test]
+    async fn a_missing_independent_advisor_keeps_the_general_review_visible() {
+        let h = Harness::new(&PLAN);
+        h.says("spec-b", "REV DB", Says::Refuse);
+        h.says("chk-a", "REV A", Says::Report(manual_report()));
+        let head = h.pr(
+            1,
+            &[
+                ("guide.md", b"Save before switching.\n"),
+                ("save.sql", b"select 1;\n"),
+            ],
+        );
+        h.round(&mut h.shift()).await.unwrap();
+        assert_eq!(h.mark(1).0, "ERROR");
+        assert!(h.mark(1).1.ends_with(SOON));
+        assert!(h.mark(1).1.contains("General review complete"));
+        assert!(h.mark(1).1.contains("REV DB"));
+        let first = h.reviews();
+        assert_eq!(
+            first,
+            [
+                ("REV A".to_owned(), "chk-a".to_owned()),
+                ("REV DB".to_owned(), "spec-b".to_owned())
+            ]
+        );
+        h.world().probe_fail.push("spec-b".to_owned());
+        h.round(&mut h.shift()).await.unwrap();
+        let (state, text) = h.mark(1);
+        assert_eq!(state, "ERROR");
+        assert_eq!(h.reviews(), first);
+        assert!(
+            text.contains("General review complete") && text.contains("REV DB"),
+            "{text}"
+        );
+        let posts = h.posts(1);
+        assert_eq!(posts.len(), 1);
+        let post = &posts[0];
+        assert!(
+            post.starts_with("### PR desk: General review complete"),
+            "{post}"
+        );
+        assert!(post.contains("REV DB") && post.contains("Warn before switching modes too."));
+        assert_eq!(forge::desk_marker(post), Some((head.as_str(), "none")));
     }
 
     #[tokio::test]

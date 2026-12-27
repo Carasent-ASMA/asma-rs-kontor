@@ -433,19 +433,24 @@ fn changed_lines(patch: &str) -> Vec<ChangedFile> {
     files
 }
 
+impl crate::settings::Rule {
+    pub(crate) fn matches(&self, file: &ChangedFile) -> bool {
+        self.path.as_ref().is_some_and(|p| p.0.is_match(&file.path))
+            || self
+                .code
+                .as_ref()
+                .is_some_and(|p| file.lines.iter().any(|line| p.0.is_match(line)))
+    }
+}
+
 /// Every specialist the fixed rules ask for, each with its first reason.
 #[must_use]
 pub fn risks(files: &[ChangedFile], settings: &Settings) -> Vec<Risk> {
     let mut found: Vec<Risk> = Vec::new();
     for rule in &settings.rules {
-        let hit = files.iter().find(|file| {
-            !settings.rules_skip.0.is_match(&file.path)
-                && (rule.path.as_ref().is_some_and(|p| p.0.is_match(&file.path))
-                    || rule
-                        .code
-                        .as_ref()
-                        .is_some_and(|p| file.lines.iter().any(|l| p.0.is_match(l))))
-        });
+        let hit = files
+            .iter()
+            .find(|file| !settings.rules_skip.0.is_match(&file.path) && rule.matches(file));
         if let Some(file) = hit {
             found.push(Risk {
                 advisor: rule.advisor.clone(),
