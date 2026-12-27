@@ -353,6 +353,7 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, revie
     # Never extend a listener when other enrolled jobs are sharing the scan.
     started = time.monotonic()
     scan_until = started + 60
+    listener_until = scan_until
     follow_left = 10.0
     check_authority()
     project = guidance._config(path)[0]
@@ -365,7 +366,7 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, revie
         if len(jobs) > 1:
             jobs, shared = _scan_order(db, jobs)
             if shared:
-                scan_until = None
+                listener_until = None
     results = []
     listing = {}
     moved = {}
@@ -532,7 +533,7 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, revie
                         supervise=not receipt_only,
                         watch=request,
                         orphan=goal,
-                        scan_until=scan_until,
+                        scan_until=listener_until,
                         authorize=verify,
                         side_work=bool(request.get("side_work")),
                     )
