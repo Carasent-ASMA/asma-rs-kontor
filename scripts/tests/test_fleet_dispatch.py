@@ -3469,6 +3469,76 @@ class NativeRecovery(unittest.TestCase):
         self.assertEqual(self.calls.count("switch"), 1)
         self.assertEqual(self.sends, [PROMPT])
 
+    def test_foreground_rechecks_an_optional_watch_before_switch(self):
+        self.start()
+        native = d.continuation.native_switch
+
+        def revoke(*args, reserve=None):
+            if reserve is None:
+                return native(*args)
+            confirm = reserve()
+            self.grant = None
+            with self.assertRaisesRegex(ValueError, "Watch authorization changed"):
+                confirm()
+            return {"withheld": True}
+
+        with patch.object(d.continuation, "native_switch", revoke):
+            self.assertEqual(self.deliver(supervise=True)["status"], "held")
+        self.assertNotIn("switch", self.calls)
+        self.assertEqual(d._read_state(self.project, GOAL)["recovery"]["attempts"], [])
+        self.grant = DIGEST
+        self.assertEqual(self.deliver(supervise=True)["status"], "reply_observed")
+        self.assertEqual(self.calls.count("switch"), 1)
+        self.assertEqual(self.sends, [PROMPT])
+
+    def test_foreground_resume_refuses_a_retired_optional_watch(self):
+        self.start()
+        self.a["rows"][-1]["text"] = "[System Error] Codex app-server exited with code 1 and signal null"
+        save = d._save
+
+        def retire(*args, **kwargs):
+            save(*args, **kwargs)
+            if args[3] == "resuming":
+                d.supervision.retire(self.project, GOAL)
+
+        with patch.object(d, "_save", retire), self.assertRaisesRegex(ValueError, "Watch registration changed"):
+            self.deliver(supervise=True)
+        self.assertEqual(self.sent, [])
+        self.assertEqual(self.sends, [PROMPT])
+        self.assertEqual(d._read_state(self.project, GOAL)["recovery"]["attempts"], [])
+
+    def test_last_checkout_read_cannot_overrun_switch_budget(self):
+        self.start()
+        snapshot = d.continuation.snapshot
+        clock = d.time.monotonic
+        reads = 0
+
+        def delayed(*args, **kwargs):
+            nonlocal reads
+            value = snapshot(*args, **kwargs)
+            if d._read_state(self.project, GOAL)["phase"] == "resuming":
+                reads += 1
+            return value
+
+        def now():
+            return clock() + (d._SLOW_READS_LIMIT + 1 if reads >= 2 else 0)
+
+        with patch.object(d.continuation, "snapshot", delayed), patch.object(d.time, "monotonic", now):
+            self.assertEqual(self.scan()[0]["status"], "held")
+        self.assertEqual(reads, 2)
+        self.assertNotIn("switch", self.calls)
+        self.assertEqual(d._read_state(self.project, GOAL)["recovery"]["attempts"], [])
+        self.assertEqual(self.scan()[0]["status"], "reply_observed")
+        self.assertEqual(self.calls.count("switch"), 1)
+
+    def test_foreground_without_a_watch_still_recovers_once(self):
+        self.grant = None
+        self.start()
+        self.assertNotIn("watch_intent", d._read_state(self.project, GOAL))
+        self.assertEqual(self.deliver(supervise=True)["status"], "reply_observed")
+        self.assertEqual(self.deliver(supervise=True)["status"], "reply_observed")
+        self.assertEqual(self.calls.count("switch"), 1)
+
     def test_proven_unsent_continuation_waits_to_withdraw_after_busy_confirmation(self):
         self.start()
         history = d.guidance._history

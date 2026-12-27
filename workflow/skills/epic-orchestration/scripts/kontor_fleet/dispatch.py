@@ -2121,6 +2121,11 @@ def _supervise(
                     "Work changed.",
                 )
                 _release_guarded(project, goal, state, authorize)
+                # The last checkout and authorization reads can exhaust the budget.
+                require(
+                    time.monotonic() - slow_started <= _SLOW_READS_LIMIT,
+                    _SLOW_CHECKS_EXPIRED,
+                )
                 require(datetime.now(timezone.utc) < deadline, "Continuation expired.")
 
             try:
@@ -2604,6 +2609,9 @@ def _dispatch(
             # The initiating caller owns its lease directly, without a watch grant.
             check_inputs()
             return _release_guarded(project, goal, state, authorize)
+        recovering = state.get("phase") in ("checking", "resuming")
+        if observing or recovering:
+            check_inputs()
         if watch and owner:
             require(
                 owner == watch.get("parent")
@@ -2611,7 +2619,9 @@ def _dispatch(
                 "Original parent changed.",
             )
         check_owner = authorize()
-        if require_watch or orphan is not None or checkpoint_watch or observing:
+        # Enrollment stays binding even when the foreground caller did not require it.
+        enrolled_recovery = recovering and "watch_intent" in state
+        if require_watch or orphan is not None or checkpoint_watch or observing or enrolled_recovery:
             if orphan is None:
                 require(eligible(), "Watch authorization changed.")
                 require(
@@ -2623,8 +2633,6 @@ def _dispatch(
                     _check_watch(db, goal, watch)
                     if observing:
                         _check_pending(db, goal, slot, state)
-        if observing or state.get("phase") in ("checking", "resuming"):
-            check_inputs()
         return check_owner
 
     def watched_by_parent():
