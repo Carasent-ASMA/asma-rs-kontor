@@ -52,6 +52,12 @@ export function isKontorSeat(labels: AgentLabels): boolean {
   return labels["orchestration"] === PASEO_DIRECT_ORCHESTRATION;
 }
 
+/** A managed assignment must move through its own resolver with its exclusions intact. */
+export function hasRouteOwner(labels: AgentLabels): boolean {
+  return Boolean(labels?.fleet?.trim() || hasKontorLabels(labels) || claimsWorkflow(labels)
+    || (labels?.pr?.trim() && labels.head?.trim()) || labels?.["review-desk"] === "probe");
+}
+
 /** Orchestration values that mark workflow work: the plan's current `paseo|kontor` and the retained spellings. */
 const WORKFLOW_ORCHESTRATIONS = new Set(["paseo", PASEO_DIRECT_ORCHESTRATION, "kontor", "kontor-governed"]);
 

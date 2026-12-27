@@ -4,7 +4,7 @@ import { z } from "zod";
 import { limitNoteKind, limitSwitchSettings, permissionLevel, VENDORS, type NextVendor } from "../shared/limit-switch";
 import { createChoiceProblem, createProviders } from "../shared/session-create";
 import { connected, openLocal } from "./capacity-host";
-import { hasKontorLabels } from "./labels";
+import { hasRouteOwner } from "./labels";
 import type { SwitchSession } from "./session-switch";
 
 export { VENDORS };
@@ -129,7 +129,7 @@ export function contributeLimitSwitch(server: PluginServerContext, switchSession
     for (const until = now() + POLL_FOR_MS; now() < until && !stopping.signal.aborted;) {
       await wait(POLL_MS, stopping.signal);
       const agent = (await paseo.agents.ref(agentId).refresh())?.agent;
-      if (stopping.signal.aborted || !agent || agent.archivedAt || agent.provider !== provider || agent.activeTurn || agent.labels?.fleet?.trim() || hasKontorLabels(agent.labels)) return;
+      if (stopping.signal.aborted || !agent || agent.archivedAt || agent.provider !== provider || agent.activeTurn || hasRouteOwner(agent.labels)) return;
       const row = openRow(await tail(paseo, agentId), provider, now());
       if (row === "none") continue;
       const problem = row === "unknown" ? "Kontor does not recognise ZeroSub's answer, so it did not move this chat."
@@ -170,6 +170,9 @@ export function contributeLimitSwitch(server: PluginServerContext, switchSession
         provider: choice.provider, model: choice.model, thinkingOptionId: choice.effort, modeId: choice.mode,
         text: handoff(agent.id, VENDORS[agent.provider] ?? agent.provider, name),
       }, paseo, { allowBackground: true, recheck: async () => {
+        const allowed = (await next()).some((candidate) => candidate.provider === choice.provider
+          && candidate.model === choice.model && candidate.effort === choice.effort && candidate.mode === choice.mode);
+        if (!allowed) return "The selected fallback changed.";
         const row = openRow(await tail(paseo, agent.id), agent.provider, now());
         return typeof row === "object" && row.id === rowId ? null : "The chat changed.";
       } });
