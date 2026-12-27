@@ -1407,7 +1407,7 @@ impl Job {
         });
         let (state, text) = verdict(outcome, retry);
         let text: String = text.chars().take(140).collect();
-        let token = uuid::Uuid::now_v7().to_string();
+        let token = forge::publication_token(pr);
         let publication = attempt::Publication {
             attempt: journal.snapshot().attempt,
             token: token.clone(),
