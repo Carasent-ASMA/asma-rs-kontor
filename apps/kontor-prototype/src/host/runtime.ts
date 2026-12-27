@@ -236,7 +236,7 @@ export async function invokeRpc(method: string, input: unknown): Promise<unknown
     case "tokenomics.read":
     case "tokenomics.export":
     case "tokenomics.usage": {
-      if (scenario.tokenomicsSource !== "local") return tokenomicsRpc(method, input, scenario.id === "tokenomics-scroll");
+      if (scenario.tokenomicsSource !== "local") return tokenomicsRpc(method, input, scenario.id === "tokenomics-scroll", scenario.id === "tokenomics-stages");
       const response = await fetch("/__kontor_tokenomics", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ method, input }), cache: "no-store" });
       if (!response.ok) throw new Error("Local Tokenomics report read failed");
       return response.json();

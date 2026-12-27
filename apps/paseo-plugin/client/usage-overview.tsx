@@ -5,12 +5,21 @@ import { outlineFrame, primaryInk } from "./session-status-ink";
 import { CONTROL_HEIGHT, type Colors } from "./page-controls";
 import { TokenomicsChoice } from "./tokenomics-choice";
 import { chartColors } from "./tokenomics-charts";
-import { reportHours, reportMoney, reportNumber } from "./tokenomics-format";
+import { reportMoney, reportNumber } from "./tokenomics-format";
+import { LiveTicketTimelineDisclosure, RoleTimeLine, RoleTimeScope, TicketTimelineDisclosure, roleTimeDuration } from "./tokenomics-stages";
 import type { TokenomicsQuery } from "../shared/tokenomics";
+import { deriveRoleTiming, deriveStageTiming, formatRoleSeconds, formatRoleShare, liveRoleSummary, roleSecondsOf, roleTimeLabel, roleTimeOrder, type RoleTimeBreakdown } from "../shared/tokenomics-stages";
 import { nextGroup, splitName, SPLIT_ORDER, USAGE_GROUPS, USAGE_MEASURES, USAGE_SPLITS, type UsageGroup, type UsageTotals, type UsageView } from "../shared/usage-ledger";
 
 type Usage = TokenomicsQuery["usage"];
-const MEASURES = [{ id: "tok", label: "Tokens", show: reportNumber }, { id: "cost", label: "Cost", show: reportMoney }, { id: "act", label: "Hours", show: reportHours }] as const;
+const formatHours = (hours: number): string => formatRoleSeconds(hours * 3600);
+/** Compact axis duration; positive sub-minute values keep their precision instead of rounding to zero hours. */
+const formatHoursTick = (hours: number): string => {
+  const seconds = hours * 3600, compact = (value: number, unit: string) => `${+value.toPrecision(3)} ${unit}`;
+  if (!Number.isFinite(seconds) || seconds <= 0) return "0 h";
+  return seconds < 60 ? compact(seconds, "s") : compact(hours, "h");
+};
+const MEASURES = [{ id: "tok", label: "Tokens", show: reportNumber }, { id: "cost", label: "Cost", show: reportMoney }, { id: "act", label: "Hours", show: formatHours }] as const;
 /** Requests without any measured time are unknown, not zero hours. */
 const amount = (m: (typeof MEASURES)[number], t: Pick<UsageTotals, "tokens" | "cost" | "hours" | "requests">) => m.id === "act" && t.requests && !t.hours ? "—" : m.show(t[USAGE_MEASURES[m.id]]);
 const percent = (part: number, whole: number) => !whole ? "0%" : part / whole > 0 && part / whole < 0.01 ? "<1%" : `${Math.round((100 * part) / whole)}%`;
@@ -59,6 +68,17 @@ export function UsageOverview({ view, usage, colors, compact, busy, onUsage }: {
     <Text style={{ color: selected ? primaryInk(colors) : colors.foreground, fontSize: 14, lineHeight: 20, fontWeight: selected ? "600" : "400" }}>{label}</Text></Pressable>;
 
   const where = view.path.at(-1);
+  const roleSummary = view.stages
+    ? deriveRoleTiming(view.stages, { path, period: { from: view.period.from, to: view.period.to }, group: by })
+    : view.roleTime ? liveRoleSummary(view.roleTime, { from: view.period.from, to: view.period.to }) : null;
+  const roleActive = Boolean(roleSummary?.supported && roleSummary.hasRoleTime);
+  const stageSummary = roleActive && view.stages ? deriveStageTiming(view.stages, { path, period: { from: view.period.from, to: view.period.to } }) : null;
+  const scopeName = where ? `${where.label}${where.title ? ` · ${where.title}` : ""}` : "All work";
+  const selectedTicketKey = path.find((step) => step.by === "ticket")?.value || null;
+  const selectedLiveTimeline = roleActive && !view.stages && selectedTicketKey ? view.timelines?.rows.find((timeline) => timeline.key === selectedTicketKey) ?? null : null;
+  const roleRowActive = roleActive && roleSummary?.rowsSupported === true;
+  const unsupportedStep = roleSummary?.unsupportedBy ? view.path.find((step) => step.by === roleSummary.unsupportedBy) : undefined;
+  const unsupportedName = unsupportedStep?.label || roleSummary?.unsupportedBy || "this drilldown";
 
   const change = (key: keyof UsageTotals) => usageChange(totals[key], view.prior?.[key]);
   const input = (t: UsageTotals) => t.read / Math.max(1, t.fresh + t.read + t.write);
@@ -66,21 +86,25 @@ export function UsageOverview({ view, usage, colors, compact, busy, onUsage }: {
   const stats: { label: string; value: string; change: string }[] = [
     { label: "Tokens", value: reportNumber(totals.tokens), change: change("tokens") },
     { label: "API-equivalent cost", value: `${reportMoney(totals.cost)}${totals.unpriced ? "+" : ""}`, change: change("cost") },
-    ...(view.timed ? [{ label: "Agent hours", value: amount(MEASURES[2], totals), change: totals.hours ? change("hours") : "" }] : []),
+    ...(view.timed ? [{ label: "Agent hours", value: roleActive && roleSummary ? roleTimeDuration(roleSummary.scope.totalSeconds) : amount(MEASURES[2], totals), change: totals.hours ? change("hours") : "" }] : []),
     { label: "Requests", value: reportNumber(totals.requests), change: change("requests") },
     { label: "Cache hit", value: `${(100 * input(totals)).toFixed(1)}%`, change: points === null ? "" : Math.abs(points) < 0.05 ? "±0 pp" : `${points > 0 ? "▲" : "▼"} ${Math.abs(points).toFixed(1)} pp` },
   ];
   /** Three totals share the phone's second line; larger text keeps two, so no number breaks. */
   const thirds = view.timed && fontScale < 1.3;
-  const pulse = <View testID="usage-totals" style={{ flexDirection: "row", flexWrap: "wrap", ...(compact ? { rowGap: 6 } : { rowGap: 12, columnGap: 16, justifyContent: "space-between" }) }}>{stats.map((s, i) => <View key={s.label} testID={`usage-total-${s.label}`} style={{ ...(compact ? { width: i < 2 || !thirds ? "50%" : `${100 / 3}%`, paddingRight: 8 } : {}), justifyContent: "space-between" }}>
-    {txt([s.label, s.change.replace(" ", "\u00a0")].filter(Boolean).join(compact && thirds && i > 1 ? "\n" : "  "), { muted: true, size: 12 })}{txt(s.value, { size: compact ? 22 : 28, bold: true })}</View>)}</View>;
+  const roleStatSplit = roleActive && compact && view.timed && fontScale < 1.3;
+  const statWidth = (label: string, i: number) => compact ? (i < 2 ? "50%" : roleStatSplit ? (label === "Agent hours" ? "45%" : label === "Requests" ? "24%" : "31%") : !thirds ? "50%" : `${100 / 3}%`) : undefined;
+  const pulse = <View testID="usage-totals" style={{ flexDirection: "row", flexWrap: "wrap", ...(compact ? { rowGap: 6 } : { rowGap: 12, columnGap: 16, justifyContent: "space-between" }) }}>{stats.map((s, i) => <View key={s.label} testID={`usage-total-${s.label}`} style={{ ...(compact ? { width: statWidth(s.label, i), paddingRight: 8 } : {}), justifyContent: "space-between" }}>
+    {txt([s.label, s.change.replace(" ", "\u00a0")].filter(Boolean).join(compact && thirds && !roleStatSplit && i > 1 ? "\n" : "  "), { muted: true, size: 12 })}{txt(s.value, { size: compact ? 22 : 28, bold: true })}</View>)}</View>;
 
   // Trend: one stacked column per hour, day or week. A tap names the column; the steppers reach every column with a thumb.
   const peak = Math.max(...view.series.map(size), 0), power = 10 ** Math.floor(Math.log10(peak || 1)), axis = ([1, 1.5, 2, 3, 4, 6, 8, 10].find((m) => m * power >= peak) ?? 10) * power;
-  const at = view.series.findIndex((s) => s.at === picked), column = view.series[at], plot = compact ? 96 : 180, axisWidth = (measure.id === "tok" ? 34 : 42) * Math.max(1, fontScale), tick = (n: number) => measure.id === "cost" ? `$${n >= 1000 ? `${+(n / 1000).toFixed(1)}K` : +n.toFixed(2)}` : measure.id === "act" ? `${+n.toFixed(2)} h` : reportNumber(n).replace(/\.0+(?=\D|$)/, "").replace(/(\.\d*?)0+(?=\D|$)/, "$1");
+  const at = view.series.findIndex((s) => s.at === picked), column = view.series[at], plot = compact ? 96 : 180, axisWidth = (measure.id === "tok" ? 34 : 42) * Math.max(1, fontScale), tick = (n: number) => measure.id === "cost" ? `$${n >= 1000 ? `${+(n / 1000).toFixed(1)}K` : +n.toFixed(2)}` : measure.id === "act" ? formatHoursTick(n) : reportNumber(n).replace(/\.0+(?=\D|$)/, "").replace(/(\.\d*?)0+(?=\D|$)/, "$1");
   const step = (delta: number, icon: string, label: string) => <Pressable accessibilityRole="button" accessibilityLabel={label} disabled={!view.series[at + delta]} onPress={() => setPicked(view.series[at + delta]!.at)} style={{ minWidth: CONTROL_HEIGHT, minHeight: CONTROL_HEIGHT, alignItems: "center", justifyContent: "center", opacity: view.series[at + delta] ? 1 : 0.35 }}><Icon name={icon} size={18} color={colors.foreground} /></Pressable>;
   const shownParts = (SPLIT_ORDER[split] as readonly string[]).concat("Other").flatMap((key) => { const sum = (column ? [column] : view.series).reduce((a, s) => a + (s.parts.find((p) => p[0] === key)?.[1] ?? 0), 0); return view.series.some((s) => s.parts.some((p) => p[0] === key)) ? [{ key, sum }] : []; });
   const incomplete = view.series.some((s) => s.incomplete);
+  const roleLegend = roleActive && measure.id === "act" && split === "role";
+  const legendItems = shownParts.map(({ key, sum }) => ({ key, value: show(sum) }));
   const trend = <View testID="usage-trend" style={{ gap: 8 }}>
     <View style={{ minHeight: CONTROL_HEIGHT, flexDirection: "row", alignItems: "center" }}>
       {column ? <>{step(-1, "ChevronLeft", "Previous column")}<Pressable accessibilityRole="button" accessibilityLabel="Show the whole period" onPress={() => setPicked(null)} style={{ flex: 1, minHeight: CONTROL_HEIGHT, justifyContent: "center", alignItems: "center" }}>{txt(<><Text style={{ fontWeight: "600" }}>{column.label}</Text>{` · ${measures.map((m) => amount(m, column).replace(" ", "\u00a0")).join(" · ")}`}</>, { lines: 2, center: true })}</Pressable>{step(1, "ChevronRight", "Next column")}</>
@@ -98,7 +122,8 @@ export function UsageOverview({ view, usage, colors, compact, busy, onUsage }: {
     </View>
     {view.series.length > 1 ? <View style={{ flexDirection: "row", justifyContent: "space-between", paddingRight: axisWidth + 6 }}>{[0, Math.floor((view.series.length - 1) / 2), view.series.length - 1].filter((v, i, a) => a.indexOf(v) === i).map((i) => <View key={i}>{txt(view.series[i]!.label, { muted: true, size: 12 })}</View>)}</View> : null}
     <View testID="usage-legend" style={{ flexDirection: "row", flexWrap: "wrap", columnGap: 12, rowGap: 4 }}>
-      {shownParts.map(({ key, sum }) => <View key={key} style={{ flexDirection: "row", alignItems: "center", gap: 5, width: compact && fontScale < 1.3 ? "47%" : undefined }}><View style={{ width: 10, height: 10, borderRadius: 3, backgroundColor: colorOf(key) }} />{txt(splitName(split, key), { size: 12, muted: true, grow: compact, lines: 1 })}{txt(show(sum), { size: 12 })}</View>)}
+      {legendItems.map(({ key, value }) => <View key={key} style={{ flexDirection: "row", alignItems: "center", gap: 5, width: compact && fontScale < 1.3 ? "47%" : undefined }}><View style={{ width: 10, height: 10, borderRadius: 3, backgroundColor: colorOf(key) }} />{txt(splitName(split, key), { size: 12, muted: true, grow: compact, lines: 1 })}{txt(value, { size: 12 })}</View>)}
+      {roleLegend && !legendItems.length ? txt("No recorded role time in this period.", { size: 12, muted: true }) : null}
       {incomplete ? <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}><View style={{ width: 10, height: 3, backgroundColor: colors.statusWarning }} />{txt("Check missed", { size: 12, muted: true })}</View> : null}
     </View>
   </View>;
@@ -107,8 +132,44 @@ export function UsageOverview({ view, usage, colors, compact, busy, onUsage }: {
   const open = (r: UsageView["rows"][number]) => onUsage({ path: [...path, { by, value: r.key }], by: nextGroup(by, r.key, path), rows: 10 });
   const bar = (r: UsageView["rows"][number]) => <View style={{ height: 10, flexDirection: "row" }}><View style={{ width: `${(100 * size(r.totals)) / top}%`, minWidth: 4, flexDirection: "row", gap: size(r.totals) > 0.08 * top ? 1 : 0, borderTopRightRadius: 4, borderBottomRightRadius: 4, overflow: "hidden" }}>{r.parts.map(([key, value]) => <View key={key} style={{ flex: value, backgroundColor: colorOf(key) }} />)}</View></View>;
   const chips = groups.map((g) => chip(USAGE_GROUPS[g], g === by, () => onUsage({ by: g, rows: 10 })));
-  const rows = <>{compact ? <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 6 }} testID="usage-groups">{chips}</ScrollView> : <View testID="usage-groups" style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>{chips}</View>}
+  const emptyBreakdown: RoleTimeBreakdown = { totalSeconds: 0, roleSeconds: {}, epicOnlySeconds: 0, epicOnlyRoles: {}, unattributedSeconds: 0, unattributedRoles: {} };
+  const roleNotice = roleSummary && !roleSummary.supported && (view.stages || roleSummary.hasRoleTime)
+    ? <Text testID="role-time-unsupported" style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>{`Role time follows Workstream, Epic and Task scope; not available in the ${unsupportedName} drilldown.`}</Text>
+    : null;
+  const roleScope = roleActive && roleSummary ? <RoleTimeScope summary={roleSummary} stageSummary={stageSummary} liveTimeline={selectedLiveTimeline} scopeName={scopeName} ticketKey={selectedTicketKey} colors={colors} compact={compact} /> : null;
+  const rows = <>{roleNotice}{roleScope}{compact ? <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 6 }} testID="usage-groups">{chips}</ScrollView> : <View testID="usage-groups" style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>{chips}</View>}
     <View testID="usage-rows">{view.rows.map((r) => { const cell = (m: (typeof MEASURES)[number]) => `${amount(m, r.totals)}${m.id === "cost" && r.totals.unpriced ? "+" : ""}`, value = cell(measure), change = by === "session" || value === "—" ? "" : usageChange(size(r.totals), r.prior), end = (by === "model" || by === "session") && path.some((p) => p.by === "session");
+      if (roleRowActive && roleSummary) {
+        const breakdown = roleSummary.rows[r.key] ?? emptyBreakdown;
+        const duration = roleTimeDuration(breakdown.totalSeconds);
+        const roleShare = breakdown.totalSeconds > 0 ? formatRoleShare(breakdown.totalSeconds, roleSummary.scope.totalSeconds) : "—";
+        const roleShareText = `${roleShare} of time`;
+        const roleLineText = roleTimeOrder([...roleSummary.roleOrder, ...Object.keys(breakdown.roleSeconds)]).filter((role) => (roleSecondsOf(breakdown.roleSeconds, role) ?? 0) > 0).map((role) => `${roleTimeLabel(role, roleSummary.roleLabels)} ${formatRoleSeconds(roleSecondsOf(breakdown.roleSeconds, role))}`).join(", ");
+        const rowName = `${r.label}${r.title ? ` ${r.title}` : ""}`;
+        const metaLeft = [r.note, breakdown.epicOnlySeconds > 0 ? `Epic-only ${formatRoleSeconds(breakdown.epicOnlySeconds)}` : "", breakdown.unattributedSeconds > 0 ? `Unattributed ${formatRoleSeconds(breakdown.unattributedSeconds)}` : ""].filter(Boolean).join(" · ");
+        const metaChange = change ? (measure.id === "act" ? change : `${measure.label} ${change}`) : "";
+        const metaRight = [...measures.filter((m) => m.id !== "act").map(cell), roleShareText, metaChange].filter(Boolean).join(" · ");
+        const ticket = by === "ticket" && r.key && stageSummary ? stageSummary.tickets.find((candidate) => candidate.key === r.key) : undefined;
+        const liveTimeline = by === "ticket" && r.key && !view.stages ? view.timelines?.rows.find((candidate) => candidate.key === r.key) : undefined;
+        return <View key={r.key || "none"} testID={`role-row-${r.key || "none"}`} style={{ borderTopWidth: 1, borderColor: colors.border, paddingVertical: 8, gap: 4 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+            <Pressable testID="usage-row" accessibilityRole="button" accessibilityLabel={`${rowName}: ${duration} role time, ${roleShareText}. ${roleLineText || "No recorded role time in this period"}`} accessibilityHint={`Shows its ${USAGE_GROUPS[nextGroup(by, r.key, path)].toLowerCase()}`} onPress={() => open(r)}
+              style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => ({ flex: 1, minWidth: 0, minHeight: CONTROL_HEIGHT + (compact ? 4 : 0), flexDirection: "row", alignItems: "center", gap: 4, paddingVertical: 4, borderRadius: 6, borderWidth: 1, borderColor: focused ? colors.accent : "transparent", backgroundColor: pressed ? colors.surface2 : "transparent" })}>
+              <Text selectable style={{ color: colors.foreground, fontSize: 14, lineHeight: 20, flex: 1, minWidth: 0 }}><Text style={{ fontWeight: "600" }}>{r.label}</Text>{r.title ? <Text style={{ color: colors.foregroundMuted }}>{`  ${r.title}`}</Text> : null}</Text>
+              <View style={{ height: 20, justifyContent: "center" }}><Icon name="ChevronRight" size={14} color={colors.foregroundMuted} /></View>
+            </Pressable>
+            <Text selectable testID={`role-row-duration-${r.key || "none"}`} style={{ color: breakdown.totalSeconds > 0 ? colors.foreground : colors.foregroundMuted, fontSize: 14, lineHeight: 20, fontWeight: "600", textAlign: "right", minWidth: 70, fontVariant: ["tabular-nums"] }}>{duration}</Text>
+          </View>
+          <RoleTimeLine testID={`role-line-${r.key || "none"}`} label={rowName} breakdown={breakdown} roleOrder={roleSummary.roleOrder} roleLabels={roleSummary.roleLabels} scaleMaxSeconds={roleSummary.scaleMaxSeconds} colors={colors} compact={compact} />
+          <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "space-between", columnGap: 8 }}>
+            {txt(metaLeft, { muted: true, size: 12, lines: 2 })}
+            {txt(metaRight, { muted: true, size: 12, right: true })}
+          </View>
+          {ticket && stageSummary ? <TicketTimelineDisclosure ticket={ticket} colors={colors} compact={compact} asOfMs={stageSummary.asOfMs} testID={`ticket-timeline-toggle-${ticket.key}`} /> : null}
+          {liveTimeline ? <LiveTicketTimelineDisclosure timeline={liveTimeline} colors={colors} compact={compact} testID={`ticket-timeline-toggle-${liveTimeline.key}`} roleLabels={roleSummary.roleLabels} /> : null}
+          {by === "ticket" && r.key && !view.stages && !liveTimeline && view.timelines && view.timelines.omitted > 0 ? <Text testID={`ticket-timeline-omitted-${r.key}`} style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>{`Ticket timeline is not included for ${r.key}; narrow the list to inspect it.`}</Text> : null}
+        </View>;
+      }
       return <Pressable key={r.key || "none"} testID="usage-row" accessibilityRole="button" disabled={end} accessibilityLabel={`${r.label}${r.title ? ` ${r.title}` : ""}: ${value}, ${percent(size(r.totals), whole)}. ${r.parts.map(([k, v]) => `${splitName(split, k)} ${show(v)}`).join(", ")}`} accessibilityHint={end ? undefined : `Shows its ${USAGE_GROUPS[nextGroup(by, r.key, path)].toLowerCase()}`} onPress={() => open(r)}
         style={({ pressed }) => ({ paddingVertical: 10, borderTopWidth: 1, borderColor: colors.border, gap: 6, backgroundColor: pressed ? colors.surface2 : "transparent" })}>
         <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>{txt(<><Text style={{ fontWeight: "600" }}>{r.label}</Text>{r.title ? <Text style={{ color: colors.foregroundMuted }}>{`  ${r.title}`}</Text> : null}</>, { grow: true, lines: 2 })}{txt(value, { bold: true, right: true })}{end ? null : <View style={{ height: 20, justifyContent: "center" }}><Icon name="ChevronRight" size={14} color={colors.foregroundMuted} /></View>}</View>

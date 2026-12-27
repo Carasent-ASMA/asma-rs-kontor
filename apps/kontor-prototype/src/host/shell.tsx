@@ -4,8 +4,9 @@ import { PaseoApiProvider, PluginRpcProvider } from "paseo-sdk/host";
 import type { PluginPaseoApi } from "paseo-sdk/client";
 import type { PluginSubscribe } from "paseo-sdk/host";
 import { Pressable, ScrollView, Text, View, useWindowDimensions } from "react-native-web";
-import { hostNavigation, navigate, sessionScopeKey } from "../../../paseo-plugin/client/navigation-state";
+import { hostNavigation, navigate, sessionScopeKey, writePageView } from "../../../paseo-plugin/client/navigation-state";
 import { patchSessionView } from "../../../paseo-plugin/client/session-view-store";
+import { tokenomicsQuerySchema } from "../../../paseo-plugin/shared/tokenomics";
 import { simulatedTextScale } from "./react-native";
 import { hostEvents, subscribeHostEvents, logHostEvent } from "./event-log";
 import type { PluginButtonContentProps, PluginButtonIconProps } from "paseo-sdk/client";
@@ -47,8 +48,9 @@ const PASEO_HEADER_ROWS = [{ icon: "Plus", label: "New workspace", keys: "⌘N" 
 const start = scenario.start;
 if (start?.tab && start.tab !== "Sessions") {
   const read = [PLAN_99101, PLAN_99102].find((value) => value.source.id === start.sourceId);
-  navigate(HOST_ID, { tab: start.tab, sourceId: read?.source.id ?? null, sourceRevision: read?.revision ?? null, epicKey: read?.graph?.epic.jira ?? null, projectId: read?.source.projectId ?? null });
+  const route = navigate(HOST_ID, { tab: start.tab, sourceId: read?.source.id ?? null, sourceRevision: read?.revision ?? null, epicKey: read?.graph?.epic.jira ?? null, projectId: read?.source.projectId ?? null });
   hostNavigation(HOST_ID).back = [];
+  if (start.tokenomicsUsage) writePageView(HOST_ID, route, tokenomicsQuerySchema.parse({ page: "ledger", usage: start.tokenomicsUsage }));
 }
 if (start?.query || start?.status || start?.grouping) {
   patchSessionView(sessionScopeKey(HOST_ID, hostNavigation(HOST_ID).route), { query: start.query ?? "", status: start.status ?? "all", ...(start.grouping ? { grouping: start.grouping } : {}) });
