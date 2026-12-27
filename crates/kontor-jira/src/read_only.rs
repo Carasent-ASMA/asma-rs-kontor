@@ -1439,11 +1439,12 @@ impl JiraReadOnly {
                 ..
             } => return Ok(credentials.clone()),
             ReadSource::Http {
-                credentials: CredentialSource::Keychain {
-                    alias,
-                    scope,
-                    keychain,
-                },
+                credentials:
+                    CredentialSource::Keychain {
+                        alias,
+                        scope,
+                        keychain,
+                    },
                 ..
             } => (alias, scope, keychain),
             ReadSource::Relay(_) => {
@@ -1687,11 +1688,7 @@ impl JiraReadOnly {
                     } else {
                         JiraReadFailure::Transport
                     };
-                    JiraReadError::new(
-                        failure,
-                        JiraReadStats::default(),
-                        "the Jira relay failed",
-                    )
+                    JiraReadError::new(failure, JiraReadStats::default(), "the Jira relay failed")
                 });
         }
         let credentials = self.credentials().await?;
