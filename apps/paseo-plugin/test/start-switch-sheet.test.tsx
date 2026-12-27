@@ -1043,6 +1043,17 @@ describe("Start or switch sheet", () => {
     expect(byTestId(reported.tree, "kontor-switch-count")?.props.children).toBe("0 of 0");
   });
 
+  it.each(["flat", "grouped"] as const)("keeps Waiting reading on an incomplete or reconnected direct read (%s)", layout => {
+    model.settings.values = { ...DEFAULT_ORGANIZATION_SETTINGS, layout };
+    const entries = [sessionEntry("running", { status: "running" })];
+    for (const directory of [firstPage(entries), reconnected(entries)]) {
+      const s = sheet({ directory });
+      choose(s, "kontor-switch-state-waiting");
+      expect(byTestId(s.tree, "kontor-switch-empty")?.props.children).toBe("No match yet. The session list is not complete.");
+      expect(byTestId(s.tree, "kontor-switch-count")?.props.children).toBe("0 shown · total unavailable");
+    }
+  });
+
   it("narrows the chosen state by the search and refines its count", () => {
     const s = sheet({ directory: complete(RUNNING) });
     choose(s, "kontor-switch-state-running");
