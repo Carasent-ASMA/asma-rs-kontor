@@ -12,6 +12,7 @@ import hashlib
 import os
 import re
 import stat
+import sys
 import tempfile
 import unicodedata
 from collections.abc import Callable
@@ -43,6 +44,48 @@ def _folder(path: Path) -> Path:
     if not path.is_absolute() or path.resolve(strict=True) != path or not path.is_dir():
         raise SelectionError("Expected an existing absolute directory without links.")
     return path
+
+
+def physical_folder(path: Path) -> Path:
+    """Keep link checks strict and store the spelling used by the filesystem."""
+    _folder(path)
+    if sys.platform != "darwin":
+        return path
+    import fcntl
+
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        raw = fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024))
+        actual = _folder(Path(os.fsdecode(raw.split(bytes(1), 1)[0])))
+        if not os.path.samestat(os.fstat(fd), actual.stat()):
+            raise SelectionError("Configuration directory changed during selection.")
+        return actual
+    finally:
+        os.close(fd)
+
+
+def _record_folder(path: Path) -> Path:
+    try:
+        return physical_folder(path)
+    except FileNotFoundError:
+        return path
+
+
+def _same_folder(left: Path, right: Path) -> bool:
+    try:
+        return left == right or left.samefile(right)
+    except FileNotFoundError:
+        return False
+
+
+def _recovery(records: list[Path]) -> str:
+    return (
+        " Verify the previous owner before changing anything. With all consumers stopped, "
+        "move only the confirmed stale source.json to a new private backup outside projects. "
+        "Keep the selector and history. Verify the intended binding or followed release "
+        "in its workspace before restarting. If verification fails, restore the record "
+        "without overwriting another file. Candidate records: " + ", ".join(map(str, records))
+    )
 
 
 def _regular(path: Path) -> bytes:
@@ -165,6 +208,13 @@ def _entry_identity(folder: Path) -> str:
         ) from None
 
 
+def verified_config_folder(folder: Path) -> Path:
+    """Resolve an explicit consumer override without reading machine state."""
+    folder = physical_folder(folder)
+    _entry_identity(folder)
+    return folder
+
+
 def _workspace_root(folder: Path) -> Path | None:
     try:
         entry = direct.load_entry(_regular(folder / ENTRY))
@@ -191,6 +241,7 @@ def enrolled(*, published: tuple[Path, Path] | None = None, task: bool = False) 
     missing: set[Path] = set()
     tracked: dict[Path, set[str]] = {}
     changed: set[Path] = set()
+    records: dict[Path, list[Path]] = {}
     projects = _state_root() / "kontor/projects"
     try:
         entries = sorted(projects.iterdir())
@@ -205,6 +256,8 @@ def enrolled(*, published: tuple[Path, Path] | None = None, task: bool = False) 
         value = registration.read(record)
         folder = Path(value["config_dir"])
         if value["source"] != "local":
+            folder = _record_folder(folder)
+            records.setdefault(folder, []).append(record)
             tracked.setdefault(folder, set()).add(value["project"])
             continue
         try:
@@ -232,6 +285,8 @@ def enrolled(*, published: tuple[Path, Path] | None = None, task: bool = False) 
             raise SelectionError(
                 f"Registered project config folder does not match its recorded path: {folder}"
             )
+        folder = physical_folder(folder)
+        records.setdefault(folder, []).append(record)
         if _entry_identity(folder) != value["project"]:
             changed.add(folder)
             continue
@@ -239,16 +294,18 @@ def enrolled(*, published: tuple[Path, Path] | None = None, task: bool = False) 
     # Keep conflicting records intact. None of their owners can establish
     # an automatic default, even if one agrees with the current file.
     found.difference_update(changed, tracked)
+    conflicts_at = changed | {path for path, owners in records.items() if len(owners) > 1}
+    advice = _recovery([r for path in sorted(conflicts_at) for r in records[path]]) if conflicts_at else ""
     if not found and published is None:
         if changed:
             raise SelectionError(
-                f"Project record does not match the selected project: {min(changed)}"
+                f"Project record does not match the selected project: {min(changed)}" + advice
             )
         if missing:
             paths = ", ".join(str(path) for path in sorted(missing))
             raise SelectionError(f"Registered project config folder is missing: {paths}")
         if tracked:
-            raise TrackedOnly("Tracked project present. Choose the folder with --config-dir.")
+            raise TrackedOnly("Tracked project present. Choose the folder with --config-dir." + advice)
         raise Unregistered(
             "This computer has no registered private folders. Choose one with --config-dir."
         )
@@ -269,7 +326,7 @@ def enrolled(*, published: tuple[Path, Path] | None = None, task: bool = False) 
         return release or next(iter(found))
     detail = ""
     if unavailable:
-        detail = ". Unavailable or tracked: " + ", ".join(map(str, sorted(unavailable)))
+        detail = ". Unavailable or tracked: " + ", ".join(map(str, sorted(unavailable))) + advice
     cwd = Path.cwd().resolve()
     matches: list[tuple[int, Path]] = []
     if published is not None and release is not None and cwd.is_relative_to(repo):
@@ -297,6 +354,10 @@ def enrolled(*, published: tuple[Path, Path] | None = None, task: bool = False) 
                     if path in missing or path in changed or tracked.get(path) != {identity}
                 }
             if conflicts:
+                if not advice and published is not None:
+                    blocked = [r for path in sorted(conflicts) for r in records.get(path, [])]
+                    if blocked:
+                        detail += _recovery(blocked)
                 raise SelectionError("Matching project unavailable. Choose one with --config-dir" + detail)
             return best[0]
     if published is not None:
@@ -314,7 +375,7 @@ class Project:
     """One private selector per established identity. Never infer from cwd."""
 
     def __init__(self, config_dir: Path, *, create_state: bool = True):
-        self.config = _folder(config_dir)
+        self.config = physical_folder(config_dir)
         self.identity = _identity(self.config)
         root = _state_root()
         # A machine may mount its existing XDG state via a home-directory alias.
@@ -372,7 +433,11 @@ class Project:
 
     def _raw_profile(self) -> dict:
         _private(self.state)
-        return registration.read(self.record)
+        value = registration.read(self.record)
+        value["config_dir"] = str(_record_folder(Path(value["config_dir"])))
+        if value["source"] == "tracked" and "repo" in value:
+            value["repo"] = str(_record_folder(Path(value["repo"])))
+        return value
 
     def _profile(self) -> dict:
         value = self._raw_profile()
@@ -421,7 +486,7 @@ class Project:
             source="tracked" if repo else "local",
         )
         if repo:
-            _folder(repo)
+            repo = physical_folder(repo)
             if Path(tracking._git(repo, "rev-parse", "--show-toplevel").decode().strip()) != repo:
                 raise SelectionError("Expected the repository root.")
             name = self.config.relative_to(repo).as_posix()
@@ -446,10 +511,10 @@ class Project:
                 other = directory / "source.json"
                 if directory == self.state or not os.path.lexists(other):
                     continue
-                if registration.read(other)["config_dir"] == str(self.config):
+                if _same_folder(Path(registration.read(other)["config_dir"]), self.config):
                     raise OtherConfiguration(
-                        "This folder belongs to another project. Restore its original "
-                        "key and resource roots or bind the new project in a separate folder."
+                        "This folder belongs to another project. Keep both projects in "
+                        "separate workspaces or recover the previous registration." + _recovery([other])
                     )
             created = not os.path.lexists(self.record)
             if not repo:

@@ -700,3 +700,52 @@ def test_identity_change_never_reclaims_a_bound_folder(tmp_path, monkeypatch, tr
     monkeypatch.chdir(other.parent)
     assert enrolled() == other
     assert saved == original.record.read_bytes()
+
+@pytest.mark.parametrize("tracked", [False, True])
+@pytest.mark.parametrize("variant", ["leaf", "parent", "volume", "unicode"])
+def test_physical_owner_and_reversible_recovery(tmp_path, monkeypatch, tracked, variant):
+    root = tmp_path.resolve()
+    monkeypatch.setenv("XDG_STATE_HOME", str(root))
+    normal = configure(root / "Work/config", "ONE")
+    if variant == "unicode":
+        import unicodedata
+        normal = normal.rename(normal.with_name("café"))
+        alias = normal.with_name(unicodedata.normalize("NFD", normal.name))
+    elif variant == "volume":
+        alias = Path("/System/Volumes/Data") / normal.relative_to("/")
+    elif variant == "parent":
+        alias = normal.parent.with_name("work") / normal.name
+    else:
+        alias = normal.with_name("CONFIG")
+    if not alias.exists() or not alias.samefile(normal):
+        pytest.skip("filesystem does not expose this alias")
+    original = Project(alias)
+    original.bind()
+    assert original.config == Project(normal).config
+    record = binding_record(original)
+    if tracked:
+        record["source"] = "tracked"
+    # A previous release could persist either spelling.
+    record["config_dir"] = str(alias)
+    write_record(original, record)
+    saved = original.record.read_bytes()
+    entry = normal / "orchestration/orchestration.yml"
+    doc = yaml.safe_load(entry.read_text())
+    doc["project"]["resource_roots"]["project"] = "org/CHANGED"
+    entry.write_text(yaml.safe_dump(doc))
+    changed = Project(normal)
+    for folder in (normal, alias):
+        with pytest.raises(SelectionError, match="private backup") as caught:
+            Project(folder).bind(rebind=True)
+        assert str(original.record) in str(caught.value)
+    assert original.record.read_bytes() == saved and not changed.record.exists()
+    changed.state.mkdir(exist_ok=True)
+    write_record(changed, binding_record(changed))
+    with pytest.raises(SelectionError, match="private backup"):
+        enrolled()
+    backup = root / "backup"
+    original.record.rename(backup)
+    assert enrolled() == changed.config and backup.read_bytes() == saved
+    backup.rename(original.record)
+    with pytest.raises(SelectionError):
+        enrolled()

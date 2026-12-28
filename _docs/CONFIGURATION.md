@@ -86,8 +86,25 @@ Kontor YAML; a harness-owned file is a generated projection instead.
   selected snapshot together. Repeating the bind completes an interrupted
   selector update. Rebinding moves an existing project. It never transfers
   ownership of a folder to a different project. After a change to the key
-  or resource roots, restore the original identity or bind the new project
-  in a separate folder. Keep the previous registration and history.
+  or resource roots, keep separate projects in separate workspaces.
+  A second folder inside a conflicted workspace does not remove the conflict.
+  Case, Unicode and volume aliases of the same directory have one owner.
+
+  For a single mistaken change, restore the original key and roots. For a
+  deliberate change or duplicate local or tracked registrations, first
+  confirm the intended identity with `kontor config resolve --config-dir <path>`.
+  Compare its digest and path with the candidate records in the error.
+  Never retire an active registration or guess when ownership is uncertain.
+  With the affected consumers stopped and the owner's approval, move only
+  the confirmed stale `source.json` into a new private backup directory
+  outside `kontor/projects` on the same volume. Preserve its original path,
+  permissions, selectors, snapshots and history. Never overwrite a backup.
+  For a local project, check the surviving binding or repeat the intended
+  bind. For a followed release, keep the existing release pin and verify
+  `fleet selection` and the task dry-run inside its repository.
+  Verify every registered workspace before resuming. If the results
+  differ, put the saved file back at its original path without overwriting
+  anything and keep consumers stopped until ownership is reconciled.
   A tracked repository or branch change is unsupported.
 - `kontor config resolve` is the read-only JSON interface for non-Rust
   consumers. The ASMA Python CLI uses the matching workflow pack resolver. It reports schema version 1, origin (`flag`, `environment`

@@ -595,3 +595,30 @@ fn stale_identity_only_blocks_the_affected_workspace() {
         assert_eq!(world.resolve(None, Some(&b.root)).unwrap().root, b.config);
     }
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn physical_alias_of_an_existing_registration_keeps_its_owner() {
+    let world = World::new();
+    let a = world.project("one", "ONE", &[("project", "org/one")], true);
+    let b = world.project("two", "TWO", &[("project", "org/two")], true);
+    let alias = a.config.with_file_name("CONFIG");
+    if alias.canonicalize().ok().as_ref() != Some(&a.config) {
+        return;
+    }
+    world.record(
+        "one",
+        json!({
+            "schema_version": REGISTRATION_SCHEMA_VERSION,
+            "config_dir": alias,
+            "project": a.identity,
+            "source": "local",
+        }),
+    );
+    world.register("two", &b);
+    assert_eq!(world.resolve(None, Some(&a.root)).unwrap().root, a.config);
+    let changed = world.project("one", "ONE", &[("project", "org/new")], true);
+    world.register("changed", &changed);
+    assert!(world.resolve(None, Some(&a.root)).is_err());
+    assert_eq!(world.resolve(None, Some(&b.root)).unwrap().root, b.config);
+}

@@ -237,7 +237,12 @@ fn registered_config(
     for record in records {
         let registration = read_registration(&record)?;
         if registration.source != "local" {
-            tracked.push(registration.config_dir);
+            let path = registration.config_dir;
+            if path.is_dir() {
+                tracked.push(registered_root(&path)?);
+            } else {
+                tracked.push(path);
+            }
             continue;
         }
         match verified_folder(registration)? {
@@ -324,6 +329,29 @@ enum VerifiedFolder {
     Good(Candidate),
 }
 
+fn registered_root(folder: &Path) -> Result<PathBuf, String> {
+    let root = folder.canonicalize().map_err(|_| {
+        format!(
+            "registered project config folder cannot be read: {}",
+            folder.display()
+        )
+    })?;
+    // macOS resolves case, normalization and volume aliases even when
+    // there are no links. Never accept an alias through a symlink.
+    if root != folder
+        && (!cfg!(target_os = "macos")
+            || folder
+                .ancestors()
+                .any(|part| fs::symlink_metadata(part).map_or(true, |info| info.is_symlink())))
+    {
+        return Err(format!(
+            "registered project config folder does not match its recorded path: {}",
+            folder.display()
+        ));
+    }
+    Ok(root)
+}
+
 fn verified_folder(registration: Registration) -> Result<VerifiedFolder, String> {
     let folder = registration.config_dir.clone();
     let metadata = match fs::symlink_metadata(&folder) {
@@ -350,18 +378,7 @@ fn verified_folder(registration: Registration) -> Result<VerifiedFolder, String>
             folder.display()
         ));
     }
-    let root = folder.canonicalize().map_err(|_| {
-        format!(
-            "registered project config folder cannot be read: {}",
-            folder.display()
-        )
-    })?;
-    if root != folder {
-        return Err(format!(
-            "registered project config folder does not match its recorded path: {}",
-            folder.display()
-        ));
-    }
+    let root = registered_root(&folder)?;
     let identity = project_identity(&root).map_err(|problem| {
         format!(
             "registered project config folder cannot be verified: {}: {problem}",
