@@ -933,13 +933,27 @@ def _ledger_correction_intent_used(
             if not isinstance(state, dict):
                 raise DispatchError("Cannot verify correction idempotency.")
             proof = state.get("correction_proof")
-            if (
-                state.get("correction_intent_id") == intent_id
-                or (isinstance(proof, dict) and (
-                    proof.get("intent_id") == intent_id or proof.get("failed_assignment_id") == assignment
-                ))
+            if state.get("correction_intent_id") == intent_id or (
+                isinstance(proof, dict) and proof.get("intent_id") == intent_id
             ):
                 return str(other)
+            if not isinstance(proof, dict) or proof.get("failed_assignment_id") != assignment:
+                continue
+            # Never reuse the intent. Release its predecessor only after a
+            # terminal failure for the exact reservation, before order issue.
+            attempts = state.get("attempts")
+            if (_never_sent(state) and isinstance(attempts, list) and attempts
+                    and all(isinstance(item, dict) for item in attempts)):
+                last = attempts[-1]
+                settled = db.execute(
+                    """SELECT 1 FROM pins p JOIN results r USING(assignment_id)
+                       WHERE p.assignment_id=? AND p.goal_id=? AND p.prompt_hash=?
+                       AND r.outcome='failed'""",
+                    (last.get("assignment_id"), other, last.get("prompt_hash")),
+                ).fetchone()
+                if settled:
+                    continue
+            return str(other)
         return None
 
     return _ledger_read(project, read)
@@ -1288,9 +1302,13 @@ def _native_predecessor(
     before_prompt = []
     require(validated["round"] == 1, "Native predecessor has no earlier correction proof.")
     def known_order(text):
-        return _ledger_read(project, lambda db: bool(db.execute(
-            "SELECT 1 FROM pins WHERE prompt_hash=?", (_sha(text),)
-        ).fetchone()))
+        results = _ledger_read(project, lambda db: db.execute(
+            """SELECT r.outcome FROM pins p LEFT JOIN results r USING(assignment_id)
+               WHERE p.prompt_hash=?""", (_sha(text),)
+        ).fetchall())
+        require(not any(row[0] == "failed" for row in results),
+                "Native history contains an earlier failed order.")
+        return bool(results)
 
     for index, row in enumerate(rows):
         peer = _structured_parent_text(row)
@@ -1419,7 +1437,8 @@ def _dispatch_predecessor(
     if not prior:
         require(attempt.get("placement_commit") == validated["original_commit"]
                 and attempt.get("placement_expiry") == validated["original_expires_at"],
-                "Original placement limits are absent or changed.")
+                "Original placement limits are absent or changed. Hold this correction "
+                "and hand the original evidence to the placement owner for reconciliation.")
     if (
         attempt.get("agent_id") != validated["agent_id"]
         or attempt.get("assignment_id") != validated["failed_assignment_id"]

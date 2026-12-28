@@ -567,7 +567,7 @@ def checkout(cwd: Path, commit: str, timeout: float = 15) -> None:
         ".cursor",
         ".github",
     )
-    if any(_ignored_override(raw.decode()) for raw in ignored.split(b"\0") if raw):
+    if ignored:
         raise ValueError("Ignored native instruction entries are not allowed.")
     status = git(
         "status",
@@ -670,9 +670,25 @@ def _swe_instruction_path(relative: str) -> bool:
     return False
 
 
+def _instruction_sibling(relative: str, raw: bytes) -> str:
+    """Only a direct Markdown file in the same directory can be an alias."""
+    name = raw.decode("utf-8")
+    if (not relative.endswith(".md") or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*[.]md", name)
+            or name.casefold() in _WRITER_NAMES):
+        raise ValueError(f"Unsupported instruction symlink: {relative}")
+    return relative.rpartition("/")[0] + "/" + name if "/" in relative else name
+
+
 def _ignored_override(relative: str) -> bool:
     # Private evidence is inert, but an instruction file inside it is not.
-    return _swe_instruction_path(relative.removeprefix(".asma/local/"))
+    # Only ignored dependency content outside project instruction folders is inert.
+    path = relative.removeprefix(".asma/local/")
+    parts = path.split("/")
+    if "node_modules" in parts[:-1]:
+        prefix = parts[:parts.index("node_modules")]
+        if not prefix or not _swe_instruction_path("/".join(prefix)):
+            return False
+    return _swe_instruction_path(path)
 
 
 def _swe_metadata_lines(text: str) -> tuple[dict[str, str], int]:
@@ -1163,21 +1179,41 @@ def writer_checkout(
                     if target == ".github":
                         result[path] = (mode, kind, oid)
                         continue
-                raise ValueError(f"Instruction symlinks are not allowed: {path}")
+                raw_link = git("cat-file", "blob", oid)
+                sibling = _instruction_sibling(path, raw_link)
+                target = git("ls-tree", "-z", rev, "--", ":(literal)" + sibling)
+                if not target.startswith(b"100644 blob ") or target.count(b"\0") != 1:
+                    raise ValueError(f"Unpinned instruction symlink: {path}")
+                entry, exact = target[:-1].split(b"\t", 1)
+                if exact != sibling.encode():
+                    raise ValueError(f"Ambiguous instruction symlink: {path}")
+                result[path] = (mode, kind, oid)
+                result[sibling] = ("100644", "blob", entry.decode().split()[2])
+                if rev == head:
+                    link = root / path
+                    if not link.is_symlink() or os.readlink(link).encode() != raw_link:
+                        raise ValueError(f"Instruction symlink changed: {path}")
+                    if link.resolve(strict=True) != root / sibling:
+                        raise ValueError(f"Instruction symlink escaped target: {path}")
+                continue
             if mode != "100644":
                 raise ValueError(f"Unexpected executable instruction: {path}")
             result[path] = (mode, kind, oid)
         return result
 
     # Validate the pinned target tree even when no history range is checked.
-    guarded_tree(head)
+    current_tree = guarded_tree(head)
+    if allow_work_changes:
+        for row in filter(None, status.split(b"\0")):
+            if row[3:].decode() in current_tree:
+                raise ValueError("Instruction drift in target checkout.")
     if base != commit and not _swe_git_ok(
         root, "merge-base", "--is-ancestor", base, commit, timeout=timeout
     ):
         raise ValueError("Checkout or branch changed.")
     if base != head:
         base_tree = guarded_tree(base)
-        head_tree = guarded_tree(head)
+        head_tree = current_tree
         if head_tree != base_tree:
             changed = sorted(
                 path

@@ -182,6 +182,37 @@ class SweBundleGuardTests(unittest.TestCase):
             "swe_digest": self.digest,
         }
 
+    def test_dependency_instructions_and_pinned_alias(self):
+        folder = self.cwd / ".github/instructions"
+        folder.mkdir(parents=True)
+        rule = folder / "base.md"
+        rule.write_text("guidance")
+        alias = folder / "other.md"
+        alias.symlink_to("base.md")
+        guide = (self.cwd / "CLAUDE.md").rename(self.cwd / "GUIDE.md")
+        (self.cwd / "CLAUDE.md").symlink_to(guide.name)
+        git(self.cwd, "add", "GUIDE.md", "CLAUDE.md")
+        (self.cwd / ".gitignore").write_text("node_modules/\nlocal/\n")
+        git(self.cwd, "add", ".gitignore", ".github/instructions")
+        git(self.cwd, "commit", "-qm", "pinned alias")
+        head = git(self.cwd, "rev-parse", "HEAD")
+        package = self.cwd / "node_modules/pkg"
+        package.mkdir(parents=True)
+        (package / "CLAUDE.md").write_text("dependency")
+        verified_qa.writer_checkout(self.cwd, head)
+        local = self.cwd / "local"
+        local.mkdir()
+        (local / "CLAUDE.md").write_text("override")
+        with self.assertRaisesRegex(ValueError, "Ignored native"):
+            verified_qa.writer_checkout(self.cwd, head)
+        (local / "CLAUDE.md").unlink()
+        for pinned in (rule, guide):
+            saved = pinned.read_bytes()
+            pinned.write_text("changed")
+            with self.assertRaises(ValueError):
+                verified_qa.writer_checkout(self.cwd, head, allow_work_changes=True)
+            pinned.write_bytes(saved)
+
     def test_runtime_overrides_and_ordinary_files_are_distinct(self):
         for name in ("opencode.jsonc", "pkg/.mcp.json", "sub/.codex/config.toml"):
             self.assertTrue(verified_qa._swe_instruction_path(name), name)
@@ -1109,6 +1140,115 @@ class SupervisedCorrectionTests(unittest.TestCase):
         result = self.deliver(case["assignment"], case["placement"])
         self.assertEqual(result["status"], "accepted")
         self.assertEqual(set(self.world.agents), {case["worker"]})
+
+        self.assert_final_reply(case)
+
+    def assert_final_reply(self, case):
+        """A passive page is insufficient. Supply a correlated live SDK completion."""
+        worker = case["worker"]
+        self.finish(worker, "Corrected and ready for independent verification.")
+        sdk = self.cli / "node_modules/@getpaseo/client/fixture.js"
+        start = "  fetchAgentTimeline:async(id,options)=>{"
+        original = sdk.read_text()
+        self.assertIn(start, original)
+        sdk.write_text(original.replace(start, """  subscribeAgentTimeline(id, callback) {
+    this.callback = callback;
+    return {subscriptionId:"sub", ready:Promise.resolve(), release:async()=>{}};
+  },
+  async fetchAgentTimeline(id,options) {
+    if (this.callback && !this.requested) {
+      this.requested = true;
+      const stream = JSON.parse(fs.readFileSync("event.json","utf8"));
+      setTimeout(()=>this.callback(stream.event),30);
+      return stream.before;
+    }
+"""))
+        seat = self.world.agents[worker]
+        before = deepcopy(self.world.page(seat))
+        tail = before["entries"].pop()
+        turn = tail["turnId"]
+        before["window"].update(maxSeq=tail["seqStart"]-1, nextSeq=tail["seqStart"])
+        before["agent"].update(status="running", activeTurn=dict(turnId=turn))
+        signal = dict(type="agent_stream", payload=dict(
+            agentId=worker, subscriptionId="sub", timestamp="2030-01-01T00:00:00.000Z",
+            event=dict(type="turn_completed", provider=seat["provider"], turnId=turn,
+                       metrics=tail["turnMetrics"])))
+        (self.cli / "event.json").write_text(json.dumps(dict(before=before, event=signal)))
+        place = d._placement(case["placement"])
+        fields = d.guidance._fields(case["assignment"], d.guidance._ASSIGNMENT)
+        state = self.state(case["correction_goal"])
+        attempt = state["attempts"][-1]
+        labels = dict(task=place["task"], role="SWE", orchestration="paseo-direct",
+                      operation=case["correction_goal"], fleet=case["route"]["policy_hash"],
+                      epic=place["epic"])
+        info, rows = d._inspect(place, attempt, labels, case["title"], LEAD)
+        live = d.reply.wait(state, attempt, labels, rows[:-1], 8)
+        self.assertTrue(live)
+        self.assertEqual(live["input"], attempt["accepted_id"])
+        proofs = []
+        observed = d._supervise(
+            self.project, fields, place, state, labels, rows[0]["text"], info, rows, False,
+            lambda *_: None, lambda proof, **kw: proofs.append(proof), owner=LEAD,
+            terminal=live, observe=True, parent_watched=True,
+        )
+        self.assertEqual(observed["status"], "reply_observed")
+        self.assertEqual([proof["input_id"] for proof in proofs], [attempt["accepted_id"]])
+        self.assertEqual([m["kind"] for m in seat["messages"]], ["ready", "order"])
+
+    def test_legacy_reservation_without_baseline_is_held_for_its_owner(self):
+        deadline = utc_after(600)
+        with self.assertRaisesRegex(ValueError, "placement owner"):
+            d._dispatch_predecessor(
+                self.project, {"expires_at": deadline},
+                {"intent": {}, "history": [{}], "slot": "original",
+                 "original_commit": self.original_commit, "original_expires_at": deadline},
+                fields={}, owner=LEAD, pin={}, row={"slot": "original",
+                    "attempts": [{"placement_expiry": deadline}]}, retry=False, watch=None,
+            )
+        self.assertFalse(self.world.requests())
+
+    def test_unsent_failed_reservation_releases_only_the_failed_assignment(self):
+        case = self.make_native_case(hints=())
+        worker = case["worker"]
+        before = len(self.world.requests())
+        with patch.object(d, "_send_ready", side_effect=RuntimeError("interrupted")):
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                self.deliver(case["assignment"], case["placement"])
+        self.assertEqual(len(self.world.requests()), before)
+        self.assertFalse(self.world.agents[worker]["messages"])
+        self.record(case["correction_goal"], executor=worker,
+                    evidence={"revision": case["rejected"], "check": "never delivered"})
+        assignment, placement, _ = self.native_bundle_and_intent(
+            goal="retry-after-unsent", original_goal=case["original_goal"],
+            original_route=case["route"], worker=worker, rejected_commit=case["rejected"],
+            original_commit=self.original_commit, findings=case["findings"],
+            title="SWE • SYN-2 • Correct findings", history=case["history"],
+            message_id=str(uuid.uuid4()), expires_seconds=1600)
+        self.assertEqual(self.deliver(assignment, placement)["status"], "accepted")
+        self.assertEqual(set(self.world.agents), {worker})
+
+    def test_prior_failed_native_order_cannot_be_omitted(self):
+        case = self.make_native_case()
+        worker = case["worker"]
+        prior = self.record_failed_guidance(
+            "prior-rejection", role="SWE", operation="implementation", risk="consequential",
+            brief="SWE • SYN-2 • Earlier failure", route=case["route"], executor=worker,
+            verifier=str(uuid.uuid4()), evidence={"revision": self.original_commit})
+        seat = self.world.agents[worker]
+        entries, seat["entries"] = seat["entries"], []
+        self.world.add_entry(seat, self.world.peer(
+            LEAD, prior["prepared"]["prompt"], str(uuid.uuid4())), "earlier")
+        for entry in entries:
+            self.world.add_entry(seat, entry["item"], "original-turn")
+        self.world.close_worker(worker)
+        with self.assertRaisesRegex(ValueError, "earlier failed"):
+            self.deliver(case["assignment"], case["placement"])
+        self.assertFalse(self.world.requests())
+
+    def test_same_checkout_confirms_terminal_reply(self):
+        case = self.make_native_case()
+        self.assertEqual(self.deliver(case["assignment"], case["placement"])["status"], "accepted")
+        self.assert_final_reply(case)
 
     def test_unattested_module_placement_refused(self):
         case = self.make_native_case()

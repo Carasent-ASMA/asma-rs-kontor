@@ -181,7 +181,13 @@ commit. Every rejection-history entry must match its recorded failure.
 The dispatcher consumes each failure once. A retry uses the same goal and
 fixed deadline. A native assignment without a reservation must already
 have separate `Baseline: <commit>` and `Expires: <UTC deadline>` lines in
-the pinned original order. Hold if that evidence is unavailable.
+the pinned original order. For earlier placements missing the exact baseline
+or deadline, retain the worker, original order, ledger and failed result.
+Hand the evidence to the original placement owner to reconcile against the
+immutable record. Keep the correction on hold if either limit cannot be
+verified. Never infer those limits from the current checkout or extend them.
+An earlier failed native order requires reconciliation of the complete
+rejection history before a new correction can proceed.
 The new brief must contain the confirmed findings and rejected
 revision, and its placement must pin the rejected commit. Its original expiry
 and remaining budget cannot exceed the original assignment, and the
@@ -215,7 +221,9 @@ this worker, archive it and run the same command again to start a fresh
 worker. If the worker was deleted, record the job as failed and dispatch a new
 goal instead. If the worker's newest job was never sent, run that job's
 command again or record it as failed; that recorded failure does not block a
-later correction.
+later correction. Keep the failed reservation in the ledger and use a new
+intent ID. Only a proven unsent, settled failure releases the predecessor.
+An uncertain or issued order still consumes it.
 
 ```sh
 {{ project.cli.command }} fleet dispatch --binding-key KEY --host-file HOST \
@@ -330,7 +338,11 @@ writer changes only outside instruction surfaces, and refuses detached HEAD,
 active Git operations, hidden/unresolved index entries, ignored instruction
 overrides, staged/worktree/descendant-history instruction drift (including
 transient changes later reverted and changes introduced by merges or side
-branches), symlinked or executable instruction entries, and unrelated changes.
+branches), unverified links, executable instructions and unrelated changes.
+A tracked Markdown alias may point to a regular committed Markdown sibling
+outside the reserved entry point names. Pin the link and its target. External,
+absolute, chained and directory links remain held. Ignore only dependency
+content under ignored `node_modules` outside instruction folders.
 QA and AUD keep their existing strict clean exact-commit checks and never
 route through the SWE writer rule. Ordinary untracked instruction adapters
 keep their separate `instruction_digest` option, and formal review remains

@@ -2011,6 +2011,17 @@ def own_input(row: dict) -> bool:
     return row.get("type") == "user_message" and row.get("text") == resume_prompt()
 
 
+def session_cwd(place: dict) -> str:
+    """Native evidence binds the session folder, while snapshots bind the writer."""
+    correction = json.loads(place["correction"]) if place.get("correction") else {}
+    placement = correction.get("module_placement")
+    if placement is None:
+        return place["cwd"]
+    if placement["module"] != place["cwd"] or verified_qa.bundle_role(place) != "SWE":
+        raise ValueError("Invalid module placement.")
+    return placement["catalog"]
+
+
 def session(
     place: dict, attempt: dict, status: str, last: dict, input_id: str, pool=None, own=()
 ) -> tuple[str, int]:

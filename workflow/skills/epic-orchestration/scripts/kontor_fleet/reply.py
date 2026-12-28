@@ -381,7 +381,8 @@ def proof(
         or (closed and data.get("attentionReason") != "finished")
         or data["error"] is not None
         or data["title"] != _digest(title)
-        or any(data[key] != place[key] for key in ("workspace_id", "cwd"))
+        or data["workspace_id"] != place["workspace_id"]
+        or data["cwd"] != continuation.session_cwd(place)
         or any(data[key] != attempt[key] for key in ("provider", "model", "effort", "mode"))
         or data["input"] != active["accepted_id"]
         or data["input"] != inputs[-1][0]
