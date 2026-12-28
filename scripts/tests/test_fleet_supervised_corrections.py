@@ -1500,6 +1500,42 @@ class SupervisedCorrectionTests(unittest.TestCase):
     def test_archived_direct_other_workspace(self):
         self.ordinary_reuse("prior-workspace")
 
+    def test_continuity_missing_role(self):
+        self.ordinary_reuse("missing-role")
+
+    def test_continuity_reader_label(self):
+        self.ordinary_reuse("reader-label")
+
+    def test_continuity_moved_anonymous(self):
+        self.ordinary_reuse("moved-anonymous")
+
+    def test_continuity_moved_verified(self):
+        self.ordinary_reuse("moved-verified")
+
+    def test_continuity_moved_reassessed(self):
+        self.ordinary_reuse("moved-reassessed")
+
+    def test_continuity_changed_role_verified(self):
+        self.ordinary_reuse("changed-role-verified")
+
+    def test_continuity_other_hint(self):
+        self.ordinary_reuse("other-hint")
+
+    def test_continuity_other_restart(self):
+        self.ordinary_reuse("other-restart")
+
+    def test_continuity_other_lead(self):
+        self.ordinary_reuse("other-lead")
+
+    def test_continuity_other_unknown(self):
+        self.ordinary_reuse("other-unknown")
+
+    def test_continuity_other_failed(self):
+        self.ordinary_reuse("other-failed")
+
+    def test_continuity_legacy_moved(self):
+        self.ordinary_reuse("legacy-moved")
+
     def test_archived_direct_success(self):
         self.ordinary_reuse("archived-success")
 
@@ -1571,16 +1607,25 @@ class SupervisedCorrectionTests(unittest.TestCase):
         revision = self.original_commit
         findings = "Expected 42"
         historical = outcome in ("archived", "archived-success", "prior-role", "prior-label", "prior-workspace")
+        historical = historical or outcome in (
+            "missing-role", "reader-label", "moved-anonymous", "moved-verified", "moved-reassessed",
+            "changed-role-verified", "other-hint", "other-restart", "other-lead", "other-unknown",
+            "other-failed", "legacy-moved",
+        )
         if historical:
             previous = str(uuid.uuid4())
-            prior_role = "SWE" if outcome == "prior-role" else "DEV"
-            brief = f"{prior_role} • SYN-2 • Previous job\nBaseline: {revision}\nExpires: {utc_after(299)}"
+            prior_role = "SWE" if outcome in ("prior-role", "changed-role-verified") else "DEV"
+            ticket = "SYN-9" if outcome.startswith("other-") else "SYN-2"
+            verified = outcome in ("archived-success", "changed-role-verified", "moved-verified",
+                                   "moved-reassessed", "other-hint", "other-restart", "other-lead",
+                                   "other-unknown")
+            brief = f"{prior_role} • {ticket} • Previous job\nBaseline: {revision}\nExpires: {utc_after(299)}"
             prior = self.write_assignment("prior-direct", prior_role, "implementation", "routine", brief)
             prepared = d.guidance.prepare(self.root, route, prior)
             self.record("prior-direct", executor=previous, assignment_id=prepared["assignment_id"],
-                        outcome="verified" if outcome == "archived-success" else "failed",
+                        outcome="verified" if verified else "failed",
                         evidence={"revision": revision})
-            self.native_worker(title=f"{prior_role} • SYN-2 • Previous job", identity=previous,
+            self.native_worker(title=f"{prior_role} • {ticket} • Previous job", identity=previous, task=ticket,
                                prompt=prepared["prompt"], terminal="Submitted")
             prior_seat = self.world.agents[previous]
             prior_seat["labels"]["role"] = prior_role
@@ -1588,6 +1633,36 @@ class SupervisedCorrectionTests(unittest.TestCase):
                 prior_seat["workspaceId"] = "old-workspace"
             if outcome == "prior-label":
                 del prior_seat["labels"]["task"]
+            if outcome == "missing-role":
+                del prior_seat["labels"]["role"]
+            if outcome == "reader-label":
+                prior_seat["labels"]["role"] = "QA"
+            if outcome.startswith("moved-") or outcome == "legacy-moved":
+                prior_seat["workspaceId"] = "other-workspace"
+                if outcome != "moved-verified":
+                    del prior_seat["labels"]["task"]
+                if outcome == "moved-reassessed":
+                    self.reassess("prior-direct")
+                if outcome == "legacy-moved":
+                    with d.guidance._history(d.guidance._config(self.root)[0]) as db:
+                        if db.execute("SELECT 1 FROM sqlite_master WHERE name='pin_work'").fetchone():
+                            db.execute("DELETE FROM pin_work WHERE assignment_id=?", (prepared["assignment_id"],))
+            if outcome.startswith("other-"):
+                original, prior_seat["entries"] = prior_seat["entries"], []
+                sender = str(uuid.uuid4()) if outcome == "other-lead" else LEAD
+                def add(item):
+                    self.world.add_entry(prior_seat, item, "original-turn")
+                if outcome == "other-lead":
+                    add(self.world.peer(sender, "DEV • SYN-9 • Previous job\nPlacement check only. Reply READY and stop.", str(uuid.uuid4())))
+                add(self.world.peer(sender, prepared["prompt"], str(uuid.uuid4())))
+                if outcome in ("other-hint", "other-lead"):
+                    add(self.world.peer(sender, "Also check the empty case.", str(uuid.uuid4())))
+                if outcome in ("other-restart", "other-unknown"):
+                    self.enterContext(patch.object(d.continuation, "resume_prompt", return_value="Resume working."))
+                    text = "Resume working." if outcome == "other-restart" else "Unverified order"
+                    add(dict(type="user_message", messageId=str(uuid.uuid4()), text=text))
+                for entry in original[1:]:
+                    add(entry["item"])
             self.world.archive_worker(previous)
         second = lead.BUILD_BRIEF if outcome == "repeat" else lead.FIX_BRIEF
         for goal, brief in (("build-01", lead.BUILD_BRIEF), ("ordinary-02", second)):
@@ -1715,7 +1790,9 @@ class SupervisedCorrectionTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "history proof"):
                     self.deliver(assignment, placement, binding=binding)
             self.assertEqual(len(self.world.requests()), before + 1)
-        elif outcome in ("verified", "late", "control", "repeat", "hint", "archived-success", "restart", "zero", "zero-before"):
+        elif outcome in ("verified", "late", "control", "repeat", "hint", "archived-success", "restart", "zero", "zero-before",
+                         "other-restart", "other-hint", "other-lead", "other-failed", "moved-verified",
+                         "changed-role-verified"):
             expected_workers = set(self.world.agents)
             self.assertEqual(self.deliver(assignment, placement, binding=binding)["status"], "accepted")
             self.assertEqual(self.state("explicit-03")["attempts"][-1]["agent_id"], worker)

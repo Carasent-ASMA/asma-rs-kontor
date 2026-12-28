@@ -169,6 +169,11 @@ def _history(project: str, *, wait: bool = True) -> Iterator[sqlite3.Connection]
                 payload_hash TEXT UNIQUE NOT NULL, request_hash TEXT NOT NULL)""")
             db.execute("""CREATE TABLE IF NOT EXISTS pin_reassessments (
                 assignment_id TEXT PRIMARY KEY, cutoff INTEGER NOT NULL)""")
+            # Preserve the original work scope without storing the prompt, ticket
+            # or worker labels. Old pins remain valid and are never rewritten.
+            db.execute("""CREATE TABLE IF NOT EXISTS pin_work (
+                assignment_id TEXT PRIMARY KEY, prompt_hash TEXT NOT NULL,
+                work_hash TEXT NOT NULL)""")
             yield db
     except (OSError, sqlite3.Error):
         raise GuidanceError("Could not safely access the local guidance history.") from None
@@ -193,6 +198,11 @@ def _evaluate(request: dict) -> dict:
     ):
         raise GuidanceError("Kontor returned inconsistent guidance.")
     return body
+
+
+def work_hash(role: str, ticket: str) -> str:
+    family = "writer" if role in ("DEV", "SWE") else "role:" + role
+    return _hash(["work-v1", family, ticket])
 
 
 def prepare(config_dir: Path, route: dict, assignment: Path) -> dict:
@@ -301,6 +311,19 @@ def prepare(config_dir: Path, route: dict, assignment: Path) -> dict:
             )
             if reviewed:
                 db.execute("INSERT INTO pin_reassessments VALUES (?,?)", (identity, reviewed))
+        # Only index an exact, typed order. A legacy pin can acquire this
+        # evidence on an exact replay after both hashes have been checked.
+        header = brief.splitlines()[0].split(" • ", 2)
+        if (len(header) == 3 and header[0] == fields["role"]
+                and re.fullmatch(r"[A-Z][A-Z0-9_]*-[0-9]+", header[1]) and header[2].strip()
+                and body["prompt"].splitlines()[0] == brief.splitlines()[0]):
+            work = (body["prompt_hash"], work_hash(header[0], header[1]))
+            prior = db.execute("SELECT prompt_hash,work_hash FROM pin_work WHERE assignment_id=?",
+                               (identity,)).fetchone()
+            if prior is None:
+                db.execute("INSERT INTO pin_work VALUES (?,?,?)", (identity, *work))
+            elif prior != work:
+                raise GuidanceError("Assignment work scope changed.")
         return {**body, "assignment_id": identity}
 
 

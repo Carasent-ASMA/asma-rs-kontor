@@ -305,6 +305,24 @@ class GuidanceTests(unittest.TestCase):
         self.prepare("unrelated", operation="other")
         self.assertEqual(self.requests[-1]["history"], [])
 
+    def test_work_digest_survives_exact_replay_without_persisting_the_brief(self):
+        brief = "DEV • SYN-7821 • Private job"
+        pin = self.prepare("scope", role="DEV", brief=brief)
+        project = guidance._config(self.root)[0]
+        expected = (pin["assignment_id"], pin["prompt_hash"], guidance.work_hash("SWE", "SYN-7821"))
+        with guidance._history(project) as db:
+            self.assertEqual(db.execute("SELECT * FROM pin_work").fetchall(), [expected])
+            self.assertNotIn("SYN-7821", str(list(db.iterdump())))
+            db.execute("DROP TABLE pin_work")
+        with self.assertRaises(ValueError):
+            self.prepare("scope", role="DEV", brief=brief.replace("7821", "7822"))
+        self.assertEqual(self.prepare("scope", role="DEV", brief=brief), pin)
+        with guidance._history(project) as db:
+            self.assertEqual(db.execute("SELECT * FROM pin_work").fetchall(), [expected])
+            db.execute("UPDATE pin_work SET work_hash=?", ("a"*64,))
+        with self.assertRaisesRegex(ValueError, "scope changed"):
+            self.prepare("scope", role="DEV", brief=brief)
+
     def test_pin_reuses_original_history_and_stores_no_prose(self):
         first = self.prepare("first", {**ROUTE, "receipt": {"ignored": "do not send"}})
         self.assertEqual(

@@ -196,8 +196,17 @@ Before readiness and again before sending work, Fleet compares the
 reservations in the checkout slot with the workers’ complete timelines.
 It checks the latest order for the task and role across worker changes,
 including direct orders and later adverse reviews. A different ticket
-identified by a pinned order is separate. If a previous worker still has
-an unresolved failure, preserve that assignment and its original deadline.
+identified by a pinned order is separate. Fleet records a digest of the
+original ticket and role family beside the prompt hash, without storing
+the brief. It reconciles adverse results and reassessments even if the
+original worker moved or its labels changed. It never follows a moved
+worker into another workspace. A missing legacy digest requires a matching
+order in authorized history or exact replay of the original guidance
+request by its owner. A replay does not send a new order or settle a job.
+A verified independent result can establish completion of a separate job.
+It cannot close an earlier failure without the supervised correction chain.
+If a previous worker still has an unresolved failure, preserve that
+assignment and its original deadline.
 Return the evidence to its owner. Starting another worker cannot grant
 additional time.
 
