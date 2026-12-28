@@ -2338,12 +2338,18 @@ def _inspect(
     if "ready_id" not in attempt:
         require(ready, "Seat changed or permission pending.")
     info["placement_unchanged"] = ready
-    timeline = _worker_timeline(identity) if correction else direct._mapping(_paseo("logs", identity, "--tail", "1000"))
+    # Only an explicit correction can prove the original order across pages.
+    # Legacy readiness must remain visible on the current page.
+    explicit = bool(correction and correction.get("explicit"))
+    timeline = (
+        _worker_timeline(identity) if explicit
+        else direct._mapping(_paseo("logs", identity, "--tail", "1000"))
+    )
     require(
         timeline.get("agentId") == identity and isinstance(timeline.get("items"), list),
         "Missing correlated timeline.",
     )
-    info["full_log_page"] = not correction and len(timeline["items"]) == 1000
+    info["full_log_page"] = not explicit and len(timeline["items"]) == 1000
     rows = [direct._mapping(row) for row in timeline["items"]]
     rows = continuation.settle([row for row in rows if row.get("type") != "reasoning"])
     require(all(r.get("type") != "parent_input" for r in rows), "Unexpected input type.")
