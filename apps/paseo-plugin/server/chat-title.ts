@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import type { PaseoApi } from "@getpaseo/client";
 import { defineAgentTool, type AgentToolContext, type AgentToolResult, type PluginHookAgent, type PluginServerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
-import { CREATE_REQUEST_LABEL, JIRA_KEY_PATTERN, TITLE_AUTO_LABEL, leadKeyFromTitle, leadTitle, normalizeTopic, topicProblem, topicChoice, topicKind, topicOffer, topicOfferSettings } from "../shared/session-create";
+import { CREATE_REQUEST_LABEL, JIRA_KEY_PATTERN, TITLE_AUTO_LABEL, TOPIC_MAX, leadKeyFromTitle, leadTitle, normalizeTopic, topicProblem, topicChoice, topicKind, topicOffer, topicOfferSettings } from "../shared/session-create";
 import type { CreateOutcome } from "../shared/session-create";
 import { titleProblem } from "../shared/session-rename";
 import { asmaEnvironment, resolveAsmaCommand } from "./asma-cli";
@@ -30,7 +30,7 @@ const KONTOR_NOTICE_PREFIX = "Automatic Kontor notice, not from a person.";
 
 const naming = [
   "For this conversation only, propose_chat_topic renames this chat through Kontor. Never rename the session directly.",
-  "The title names the goal. Call propose_chat_topic as soon as the goal is clear, before lengthy work, and again in the same turn only when the person changes the goal. Never rename for a new task, step, check or blocker. Use 3–6 specific words, no prefix or sensitive details. Improve an operator's initial topic only if shorter, clearer and more informative. Respect a request to keep a name. A title that differs from title.auto only in the Jira key was not renamed by the operator. A verified proposal names the chat immediately.",
+  `The title names the goal. Call propose_chat_topic as soon as the goal is clear, before lengthy work, and again in the same turn only when the person changes the goal. Never rename for a new task, step, check or blocker. Use 3–6 specific words and at most ${TOPIC_MAX} characters including spaces. Omit prefixes and sensitive details. Improve an operator's initial topic only if shorter, clearer and more informative. Respect a request to keep a name. A title that differs from title.auto only in the Jira key was not renamed by the operator. A verified proposal names the chat immediately.`,
   "Search Jira as soon as the topic is clear and before creating a ticket.",
   "Use set_chat_key (not a shell command) when the person names a ticket or the discussion shows a ticket already exists, and after creating a ticket for this chat's own work. Tell the person which key is set. Jira may resolve the ticket to its epic, so the key that is set can be the ticket's epic. If several tickets fit, ask before setting one. If the ticket is closed, report that instead of using it. If set_chat_key refuses, tell the person the refusal and do not repeat the attempt. When the tool says that Paseo or Jira did not answer in time or that the command timed out, continue the work and call it once more after the next step. A ticket that is only mentioned, related, or for side work does not set this chat's key. One chat keeps one key. Pass correct only when the person says the existing key is wrong and should be replaced.",
 ].join("\n");
@@ -1056,7 +1056,7 @@ export function contributeChatTitles(server: PluginServerContext, root: string, 
       const agentId = agent.id, topic = cleanTopic(input.topic);
       const secret = /\b(?:password|bearer|api[- ]?key|secret)\s*[:= ]\s*\S+|\btoken\s*[:=]\s*\S+/i;
       if (!topic || agentId !== request.agentId || secret.test(topic + " " + (input.handoff ?? ""))) {
-        return { isError: true, text: "Use a short, safe topic of 3–6 words and a handoff without secrets." };
+        return { isError: true, text: `Use a safe topic of 3–6 words and at most ${TOPIC_MAX} characters including spaces. Keep secrets out of the handoff.` };
       }
       let offerKey: string | undefined;
       if (input.key !== undefined) {
@@ -1104,12 +1104,12 @@ export function contributeChatTitles(server: PluginServerContext, root: string, 
       runSetChatKey(input, agent.id, signal, sessionKey.execute, sessionKey.command);
     const tools = [
       ...(namingChat ? [
-        defineAgentTool({ name: "propose_chat_topic", description: "Name this chat after its goal through Kontor. Call it again only when the person changes the goal. No direct rename.",
+        defineAgentTool({ name: "propose_chat_topic", description: `Name this chat after its goal through Kontor. Use 3–6 words and at most ${TOPIC_MAX} characters including spaces. Call it again only when the person changes the goal. No direct rename.`,
           input: topicInput, execute: propose }),
         defineAgentTool({ name: "set_chat_key", description: "Set this chat's visible Jira key through Kontor. Call with the person's ticket key; pass correct only when the person says the existing key is wrong. No direct rename.",
           input: keyInput, execute: setChatKey }),
       ] : []),
-      defineAgentTool({ name: "offer_new_lsa", description: "Offer a side discussion that goes deeper or turns into a plan, or other distinct unowned work, with a short handoff for the operator to review. A timer can open a new chat after the host wait time unless the operator chooses Keep it here; pass now: true only when the person told this chat to work on its own so it opens at once.",
+      defineAgentTool({ name: "offer_new_lsa", description: `Offer a side discussion that goes deeper or turns into a plan, or other distinct unowned work, with a short handoff for the operator to review. Use 3–6 words and at most ${TOPIC_MAX} characters including spaces for the topic. A timer can open a new chat after the host wait time unless the operator chooses Keep it here; pass now: true only when the person told this chat to work on its own so it opens at once.`,
         input: offerInput, execute: propose }),
     ];
     return { ...request, tools, appendSystemPrompt: [...(request.appendSystemPrompt ?? []), ...(namingChat ? [naming] : []), goal, splitting, ...context] };
