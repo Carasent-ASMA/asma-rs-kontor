@@ -13,10 +13,11 @@ import os
 import re
 import stat
 import tempfile
+import unicodedata
 from collections.abc import Callable
 from pathlib import Path
 
-from . import direct, guidance, tracking
+from . import direct, guidance, registration, tracking
 from .tracking import SelectionError
 
 ENTRY = Path("orchestration/orchestration.yml")
@@ -28,6 +29,10 @@ _SNAPSHOT_OWNER_REASON = (
 
 class OtherConfiguration(SelectionError):
     """The project identity is registered to another configuration directory."""
+
+
+class Unregistered(SelectionError):
+    """No verified local project registration is available."""
 
 
 def _folder(path: Path) -> Path:
@@ -102,25 +107,144 @@ def _state_root() -> Path:
     return root
 
 
-def enrolled() -> Path:
-    """The one private folder registered on this computer, for a person who names none."""
-    found = set()
-    for record in (_state_root() / "kontor/projects").glob("*/source.json"):
-        try:
-            value, _ = guidance._json(record)
-            folder = Path(guidance._text(value.get("config_dir")))
-        except ValueError:
-            raise SelectionError(
-                "A project record on this computer is unreadable. Choose the folder with --config-dir."
-            ) from None
-        if value.get("source") == "local" and folder.is_dir():
-            found.add(folder)
-    if len(found) != 1:
-        raise SelectionError(
-            f"This computer has {len(found) or 'no'} registered private folders. "
-            "Choose one with --config-dir."
+def _catalog_name(project: dict) -> str | None:
+    catalog = project.get("repository_catalog")
+    if not isinstance(catalog, str):
+        return None
+    if (
+        not catalog.strip()
+        or catalog.startswith("/")
+        or catalog.endswith("/")
+        or "\\" in catalog
+        or any(
+            ord(character) < 32
+            or ord(character) == 127
+            or unicodedata.category(character) == "Cc"
+            for character in catalog
         )
-    return found.pop()
+    ):
+        return None
+    parts = catalog.split("/")
+    if not parts or any(part in ("", ".", "..") for part in parts):
+        return None
+    return catalog.strip()
+
+
+def _entry_identity(folder: Path) -> str:
+    """The project identity from the entry alone, matching the Rust resolver."""
+    try:
+        entry = _yaml(_regular(folder / ENTRY))
+        version = entry.get("schema_version")
+        if type(version) is not int or version != 1:
+            raise ValueError("unsupported orchestration schema_version")
+        project = direct._mapping(entry.get("project"))
+        key = project.get("key")
+        roots = direct._mapping(project.get("resource_roots"))
+        if (
+            not isinstance(key, str)
+            or not key.strip()
+            or not roots
+            or not all(
+                isinstance(name, str)
+                and name.strip()
+                and isinstance(value, str)
+                and value.strip()
+                for name, value in roots.items()
+            )
+        ):
+            raise ValueError("missing project identity")
+        return guidance._hash({"key": key, "resource_roots": dict(roots)})
+    except (OSError, ValueError) as problem:
+        reason = str(problem) or "invalid project entry"
+        raise SelectionError(
+            f"Registered project config folder cannot be verified: {folder}: {reason}"
+        ) from None
+
+
+def _workspace_root(folder: Path) -> Path | None:
+    try:
+        entry = _yaml(_regular(folder / ENTRY))
+        project = direct._mapping(entry.get("project"))
+    except (OSError, ValueError):
+        return None
+    catalog = _catalog_name(project)
+    if catalog is None:
+        return None
+    for ancestor in (folder, *folder.parents):
+        if (ancestor / catalog).is_file():
+            return ancestor
+    return None
+
+
+def enrolled() -> Path:
+    """The verified local project folder registered on this computer.
+
+    A record whose folder is missing or whose source is tracked is skipped when
+    another verified local folder exists; otherwise missing folders are named.
+    Malformed, mismatched or linked records and folders refuse the selection.
+    """
+    found: set[Path] = set()
+    missing: set[Path] = set()
+    for record in sorted((_state_root() / "kontor/projects").glob("*/source.json")):
+        value = registration.read(record)
+        if value["source"] != "local":
+            continue
+        folder = Path(value["config_dir"])
+        try:
+            info = folder.lstat()
+        except FileNotFoundError:
+            missing.add(folder)
+            continue
+        except OSError:
+            raise SelectionError(
+                f"Registered project config folder cannot be read: {folder}"
+            ) from None
+        if stat.S_ISLNK(info.st_mode):
+            raise SelectionError(f"Registered project config folder is a link: {folder}")
+        if not stat.S_ISDIR(info.st_mode):
+            raise SelectionError(
+                f"Registered project config folder is not a directory: {folder}"
+            )
+        try:
+            resolved = folder.resolve(strict=True)
+        except (OSError, ValueError):
+            raise SelectionError(
+                f"Registered project config folder cannot be read: {folder}"
+            ) from None
+        if resolved != folder:
+            raise SelectionError(
+                f"Registered project config folder does not match its recorded path: {folder}"
+            )
+        if _entry_identity(folder) != value["project"]:
+            raise SelectionError(
+                f"Project record does not match the selected project: {record}"
+            )
+        found.add(folder)
+    if not found:
+        if missing:
+            paths = ", ".join(str(path) for path in sorted(missing))
+            raise SelectionError(f"Registered project config folder is missing: {paths}")
+        raise Unregistered(
+            "This computer has no registered private folders. Choose one with --config-dir."
+        )
+    if len(found) == 1:
+        return next(iter(found))
+    cwd = Path.cwd().resolve()
+    matches: list[tuple[int, Path]] = []
+    for folder in sorted(found):
+        root = _workspace_root(folder)
+        if root is not None and cwd.is_relative_to(root):
+            matches.append((len(root.parts), folder))
+    if matches:
+        deepest = max(depth for depth, _ in matches)
+        best = [folder for depth, folder in matches if depth == deepest]
+        if len(best) == 1:
+            return best[0]
+    choices = ", ".join(str(folder) for folder in sorted(found))
+    raise SelectionError(
+        f"This computer has {len(found)} registered private folders. "
+        f"Choose one with --config-dir: {choices}"
+    )
 
 
 class Project:
@@ -183,9 +307,12 @@ class Project:
             raise SelectionError("This folder is not a retained snapshot.")
         return owner
 
-    def _profile(self) -> dict:
+    def _raw_profile(self) -> dict:
         _private(self.state)
-        value, _ = guidance._json(self.record)
+        return registration.read(self.record)
+
+    def _profile(self) -> dict:
+        value = self._raw_profile()
         if value.get("config_dir") != str(self.config) or value.get("project") != self.identity:
             raise OtherConfiguration("This identity belongs to another configuration directory.")
         return value
@@ -211,8 +338,9 @@ class Project:
         repo: Path | None = None,
         branch: str = "master",
         shared: Path | None = None,
+        rebind: bool = False,
     ) -> Path:
-        """Enroll once. Changing ownership requires a separate migration."""
+        """Enroll once. A changed binding requires an explicit ``rebind``."""
         if shared is not None:
             if (
                 repo is not None
@@ -224,6 +352,7 @@ class Project:
         self.state.mkdir(mode=0o700, parents=True, exist_ok=True)
         _private(self.state)
         source = dict(
+            schema_version=registration.SCHEMA_VERSION,
             config_dir=str(self.config),
             project=self.identity,
             source="tracked" if repo else "local",
@@ -241,21 +370,37 @@ class Project:
             )
         if shared:
             source["shared_fleet"] = str(shared)
+        registration.validate(source)
         # Serialize enrollment separately from the selector lock taken by follow.
         lock = self.state / "enrollment"
         lock.mkdir(mode=0o700, exist_ok=True)
         _private(lock)
         with tracking.selection_lock(lock / "lock"):
             created = not os.path.lexists(self.record)
+            previous_bytes = None
             if not created:
-                if self._profile() != source:
-                    raise SelectionError("An existing project binding cannot be silently replaced.")
+                existing = self._raw_profile()
+                if existing.get("project") != self.identity:
+                    raise OtherConfiguration(
+                        "This identity belongs to another configuration directory."
+                    )
+                if not registration.same_binding(existing, source):
+                    if not rebind:
+                        raise SelectionError(
+                            "An existing project binding cannot be silently replaced. "
+                            "Pass --rebind to replace it explicitly."
+                        )
+                    previous_bytes = self.record.read_bytes()
+                    registration.write(self.record, source)
+                elif registration.is_legacy(existing):
+                    previous_bytes = self.record.read_bytes()
+                    registration.write(self.record, registration.with_version(existing))
             else:
                 if os.path.lexists(self.selector) or os.path.lexists(
                     self.state / "releases/follow.json"
                 ):
                     raise SelectionError("Unidentified selector state.")
-                tracking._save(self.record, source)
+                registration.write(self.record, source)
             try:
                 if repo:
                     tracker = self.tracker()
@@ -263,13 +408,18 @@ class Project:
                         return tracker.follow(repo, self.config)
                 return self.current(force=True)
             except (OSError, ValueError):
-                if (
-                    created
-                    and not os.path.lexists(self.selector)
-                    and not os.path.lexists(self.state / "releases/follow.json")
-                    and self._profile() == source
-                ):
-                    self.record.unlink()
+                try:
+                    if previous_bytes is not None and os.path.lexists(self.record):
+                        registration.write_bytes(self.record, previous_bytes)
+                    elif (
+                        created
+                        and not os.path.lexists(self.selector)
+                        and not os.path.lexists(self.state / "releases/follow.json")
+                        and self._raw_profile() == source
+                    ):
+                        self.record.unlink()
+                except (OSError, ValueError):
+                    pass
                 raise
 
     def current(

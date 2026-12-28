@@ -4,9 +4,77 @@
 mod support;
 
 use std::fs;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
+use serde_json::json;
 use support::*;
+
+const PTY_DRIVER: &str = r#"
+import json, os, pty, select, signal, sys, time
+spec = json.loads(os.environ["KONTOR_PTY_SPEC"])
+pid, fd = pty.fork()
+if pid == 0:
+    os.chdir(spec["cwd"])
+    os.execv(spec["program"], [spec["program"], *spec["args"]])
+start = time.time()
+buf = bytearray()
+def drain():
+    while True:
+        try:
+            ready, _, _ = select.select([fd], [], [], 0)
+        except Exception:
+            return
+        if not ready:
+            return
+        try:
+            chunk = os.read(fd, 4096)
+        except OSError:
+            return
+        if not chunk:
+            return
+        buf.extend(chunk)
+error = None
+timed_out = False
+status = None
+deadline = time.time() + spec.get("timeout", 10)
+while time.time() < deadline:
+    drain()
+    try:
+        wpid, wstatus = os.waitpid(pid, os.WNOHANG)
+    except ChildProcessError:
+        wpid, wstatus = pid, None
+    if wpid == pid:
+        status = wstatus
+        break
+    time.sleep(0.01)
+if status is None:
+    timed_out = True
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
+    try:
+        _, status = os.waitpid(pid, 0)
+    except OSError:
+        status = None
+end = time.time() + 0.3
+while time.time() < end:
+    drain()
+    time.sleep(0.01)
+try:
+    os.close(fd)
+except OSError:
+    pass
+if status is not None and os.WIFEXITED(status):
+    code = os.WEXITSTATUS(status)
+elif status is not None and os.WIFSIGNALED(status):
+    code = -os.WTERMSIG(status)
+else:
+    code = None
+result = {"code": code, "output": buf.decode("utf-8", "replace"), "timed_out": timed_out}
+with open(spec["result"], "w") as handle:
+    json.dump(result, handle)
+"#;
 
 #[test]
 fn shell_init_and_completion_use_the_registered_folder_in_real_zsh_and_fish() {
@@ -105,10 +173,24 @@ fn shell_init_skips_a_missing_drive_silently_and_keeps_wrong_flag_an_error() {
     let (ws, config, _module) = workspace(&ctx, "one", "shared/one", Some("demo"));
     ctx.register("one", &config);
     let missing = Ctx::new();
-    let (missing_cwd, _missing_config, _missing_module) =
+    let (missing_cwd, missing_config, _missing_module) =
         workspace(&missing, "one", "shared/one", None);
     let gone = missing.base.join("missing-drive");
-    missing.register("gone", &gone);
+    let record_dir = missing.state.join("kontor/projects/gone");
+    fs::create_dir_all(&record_dir).unwrap();
+    let record = record_dir.join("source.json");
+    fs::write(
+        &record,
+        serde_json::json!({
+            "schema_version": 1,
+            "config_dir": gone,
+            "project": kontor_config::verify_project(&missing_config).unwrap().identity,
+            "source": "local",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    set_mode(&record, 0o600);
     for shell in ["zsh", "fish"] {
         let output = missing.run(&missing_cwd, &["shell-init", "--shell", shell]);
         assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
@@ -187,6 +269,7 @@ fn fleet_bind_starts_the_workflow_program_with_the_explicit_folder() {
                 module.parent().unwrap().to_str().unwrap(),
                 "--branch",
                 "master",
+                "--rebind",
             ],
         )
         .env("PATH", path)
@@ -198,6 +281,7 @@ fn fleet_bind_starts_the_workflow_program_with_the_explicit_folder() {
     assert!(stdout.contains("[--config-dir="), "{stdout}");
     assert!(stdout.contains("[--repository="), "{stdout}");
     assert!(stdout.contains("[--branch=master]"), "{stdout}");
+    assert!(stdout.contains("[--rebind]"), "{stdout}");
     let _ = &ctx.temp;
 }
 
@@ -214,4 +298,63 @@ fn fleet_bind_without_a_selected_folder_names_bind_config_dir() {
         "{error}"
     );
     assert!(!error.contains("register one with"), "{error}");
+}
+
+#[test]
+fn fleet_bind_in_a_terminal_hands_the_initial_prompt_to_the_workflow_program() {
+    let ctx = Ctx::new();
+    let bin = ctx.base.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let program = bin.join("kontor-fleet");
+    fs::write(
+        &program,
+        "#!/bin/sh\nfor part in \"$@\"; do echo \"[$part]\"; done\nexit 7\n",
+    )
+    .unwrap();
+    set_mode(&program, 0o700);
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let driver = ctx.base.join("pty-driver.py");
+    fs::write(&driver, PTY_DRIVER).unwrap();
+    let result = ctx.base.join("pty-result.json");
+    let spec = json!({
+        "program": binary(),
+        "cwd": ctx.base.to_string_lossy(),
+        "args": ["fleet", "bind"],
+        "result": result.to_string_lossy(),
+        "timeout": 10,
+    });
+    let python = shell_path("python3").expect("python3 is needed for the pty driver");
+    let output = Command::new(python)
+        .current_dir(&ctx.base)
+        .env_remove("KONTOR_CONFIG_DIR")
+        .env_remove("KONTOR_COMPLETE")
+        .env_remove("COMPLETE")
+        .env("HOME", &ctx.home)
+        .env("XDG_CONFIG_HOME", &ctx.xdg)
+        .env("XDG_STATE_HOME", &ctx.state)
+        .env("PATH", path)
+        .env("KONTOR_PTY_SPEC", spec.to_string())
+        .arg(&driver)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "pty driver failed: {}",
+        text(&output.stderr)
+    );
+    let data: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&result).unwrap()).unwrap();
+    assert!(!data["timed_out"].as_bool().unwrap_or(false), "{data}");
+    assert_eq!(data["code"], 7, "{data}");
+    let stdout = data["output"].as_str().unwrap_or_default();
+    assert!(stdout.contains("[bind]"), "{stdout}");
+    assert!(
+        !stdout.contains("--config-dir"),
+        "terminal bind must let the workflow program prompt without an injected folder: {stdout}"
+    );
 }

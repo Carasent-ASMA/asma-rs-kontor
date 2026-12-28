@@ -153,13 +153,21 @@ fn record_integrity_problems_are_refused_without_leaking_settings() {
             }
             "no-folder" => fs::write(
                 &record,
-                serde_json::json!({"config_dir": "relative/path", "source": "local"}).to_string(),
+                serde_json::json!({
+                    "schema_version": 1,
+                    "config_dir": "relative/path",
+                    "project": kontor_config::verify_project(&config).unwrap().identity,
+                    "source": "local",
+                })
+                .to_string(),
             )
             .unwrap(),
             "missing-folder" => fs::write(
                 &record,
                 serde_json::json!({
+                    "schema_version": 1,
                     "config_dir": ctx.base.join("gone").to_str().unwrap(),
+                    "project": kontor_config::verify_project(&config).unwrap().identity,
                     "source": "local",
                 })
                 .to_string(),
@@ -168,7 +176,9 @@ fn record_integrity_problems_are_refused_without_leaking_settings() {
             "tracked" => fs::write(
                 &record,
                 serde_json::json!({
-                    "config_dir": config.to_str().unwrap(),
+                    "schema_version": 1,
+                    "config_dir": config.canonicalize().unwrap().to_str().unwrap(),
+                    "project": kontor_config::verify_project(&config).unwrap().identity,
                     "source": "tracked",
                 })
                 .to_string(),
@@ -195,7 +205,11 @@ fn record_integrity_problems_are_refused_without_leaking_settings() {
             }
             "broken" => assert!(error.contains("unreadable"), "{error}"),
             "no-folder" => assert!(error.contains("absolute"), "{error}"),
-            "missing-folder" | "tracked" => assert!(error.contains("kontor fleet bind"), "{error}"),
+            "missing-folder" => assert!(
+                error.contains("registered project config folder is missing"),
+                "{error}"
+            ),
+            "tracked" => assert!(error.contains("kontor fleet bind"), "{error}"),
             _ => unreachable!(),
         }
         if case == "unreadable" || case == "writable" {

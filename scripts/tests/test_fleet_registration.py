@@ -1,0 +1,414 @@
+"""The versioned registration record and one local project selection contract."""
+
+from __future__ import annotations
+
+import io
+import json
+import shutil
+import stat
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import yaml
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "workflow/skills/epic-orchestration/scripts"))
+from kontor_fleet import registration  # noqa: E402
+from kontor_fleet.__main__ import main  # noqa: E402
+from kontor_fleet.project import (  # noqa: E402
+    OtherConfiguration,
+    Project,
+    SelectionError,
+    Unregistered,
+    enrolled,
+)
+from test_fleet_project import configure  # noqa: E402
+
+
+def write_record(project: Project, value: dict) -> None:
+    project.record.write_text(json.dumps(value))
+    project.record.chmod(0o600)
+
+
+def binding_record(project: Project) -> dict:
+    return {
+        "schema_version": 1,
+        "config_dir": str(project.config),
+        "project": project.identity,
+        "source": "local",
+    }
+
+
+def test_bind_writes_versioned_record_and_upgrades_legacy_on_same_binding(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path.resolve()))
+    config = configure(tmp_path / "one/configs", "ONE").resolve()
+    project = Project(config)
+    project.bind()
+
+    record = json.loads(project.record.read_text())
+    assert record["schema_version"] == 1
+    assert record["config_dir"] == str(config)
+    assert record["project"] == project.identity
+    assert len(record["project"]) == 64
+    assert record["source"] == "local"
+    assert stat.S_IMODE(project.record.stat().st_mode) == 0o600
+
+    legacy = {key: value for key, value in record.items() if key != "schema_version"}
+    project.record.write_text(json.dumps(legacy))
+    project.record.chmod(0o600)
+    assert project._profile()["config_dir"] == str(config)
+    project.bind()
+    upgraded = json.loads(project.record.read_text())
+    assert upgraded["schema_version"] == 1
+    assert upgraded["config_dir"] == str(config)
+    assert stat.S_IMODE(project.record.stat().st_mode) == 0o600
+
+
+def test_changed_binding_needs_explicit_rebind_and_failure_restores_record(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path.resolve()))
+    config = configure(tmp_path / "one/configs", "ONE").resolve()
+    project = Project(config)
+    project.bind()
+    original = project.record.read_bytes()
+    shared = (tmp_path / "shared.yml").resolve()
+    shared.write_text("invalid: true\n")
+
+    valid_shared = (tmp_path / "valid-shared.yml").resolve()
+    shutil.copyfile(config / "orchestration/fleet.yml", valid_shared)
+    with pytest.raises(SelectionError, match="cannot be silently replaced"):
+        project.bind(shared=valid_shared)
+    assert project.record.read_bytes() == original
+    with pytest.raises(SelectionError, match="cannot be silently replaced"):
+        project.bind(shared=shared)
+    assert project.record.read_bytes() == original
+    with pytest.raises(SelectionError):
+        project.bind(shared=shared, rebind=True)
+    assert project.record.read_bytes() == original
+
+    project.bind(shared=valid_shared, rebind=True)
+    record = json.loads(project.record.read_text())
+    assert record["schema_version"] == 1
+    assert record["shared_fleet"] == str(valid_shared)
+    assert project.current().is_dir()
+    assert enrolled() == config
+
+
+def test_rebind_moves_one_project_without_changing_identity(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path.resolve()))
+    config = configure(tmp_path / "one/configs", "ONE").resolve()
+    project = Project(config)
+    pin = project.bind()
+    moved = (tmp_path / "moved/configs").resolve()
+    moved.parent.mkdir()
+    config.rename(moved)
+    assert not config.exists()
+
+    other = Project(moved)
+    assert other.identity == project.identity
+    with pytest.raises(SelectionError, match="cannot be silently replaced"):
+        other.bind()
+    assert json.loads(other.record.read_text())["config_dir"] == str(config)
+    other.bind(rebind=True)
+    assert json.loads(other.record.read_text())["config_dir"] == str(moved)
+    assert Project(moved).current() == pin
+    assert enrolled() == moved
+
+
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        ({"schema_version": 99}, "Unsupported project registration schema_version."),
+        ({"schema_version": "1"}, "Unsupported project registration schema_version."),
+        ({"schema_version": True}, "Unsupported project registration schema_version."),
+        ({"project": "not-a-digest"}, "has no valid project identity"),
+        ({"config_dir": "relative/path"}, "absolute folder"),
+        ({"source": "elsewhere"}, "unknown source"),
+    ],
+)
+def test_registration_rejects_malformed_or_future_records(tmp_path, monkeypatch, body, message):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path.resolve()))
+    config = configure(tmp_path / "one/configs", "ONE").resolve()
+    project = Project(config)
+    project.bind()
+    invalid = dict(binding_record(project), **body)
+    write_record(project, invalid)
+    with pytest.raises(SelectionError) as raised:
+        registration.read(project.record)
+    assert message in str(raised.value)
+    with pytest.raises(SelectionError):
+        enrolled()
+
+
+def test_registration_rejects_unreadable_linked_or_writable_records(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path.resolve()))
+    config = configure(tmp_path / "one/configs", "ONE").resolve()
+    project = Project(config)
+    project.bind()
+    original = project.record.read_bytes()
+
+    project.record.write_text("SECRET_BODY {")
+    project.record.chmod(0o600)
+    with pytest.raises(SelectionError, match="unreadable") as raised:
+        registration.read(project.record)
+    assert "SECRET_BODY" not in str(raised.value)
+
+    project.record.write_bytes(original)
+    project.record.chmod(0o666)
+    with pytest.raises(SelectionError, match="writable"):
+        registration.read(project.record)
+
+    project.record.unlink()
+    target = tmp_path / "outside-record.json"
+    target.write_bytes(original)
+    target.chmod(0o600)
+    project.record.symlink_to(target)
+    with pytest.raises(SelectionError, match="not a regular file"):
+        registration.read(project.record)
+
+
+def test_enrolled_verifies_identity_path_and_names_missing_folders(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path.resolve()))
+    config = configure(tmp_path / "one/configs", "ONE").resolve()
+    project = Project(config)
+    project.bind()
+    valid = binding_record(project)
+
+    write_record(project, dict(valid, project="0" * 64))
+    with pytest.raises(SelectionError, match="does not match the selected project"):
+        enrolled()
+    with pytest.raises(OtherConfiguration):
+        project._profile()
+
+    write_record(project, dict(valid, schema_version=99))
+    with pytest.raises(SelectionError, match="Unsupported project registration"):
+        project._profile()
+
+    alias = (tmp_path / "alias").resolve()
+    alias.symlink_to(config, target_is_directory=True)
+    write_record(project, dict(valid, config_dir=str(alias)))
+    with pytest.raises(SelectionError, match="is a link"):
+        enrolled()
+
+    parent_alias = tmp_path / "parent"
+    parent_alias.mkdir()
+    (parent_alias / "alias").symlink_to(config.parent, target_is_directory=True)
+    write_record(
+        project,
+        dict(valid, config_dir=str(parent_alias / "alias" / config.name)),
+    )
+    with pytest.raises(SelectionError, match="does not match its recorded path"):
+        enrolled()
+
+    gone = tmp_path / "missing-volume/config"
+    write_record(project, dict(valid, config_dir=str(gone)))
+    with pytest.raises(SelectionError) as raised:
+        enrolled()
+    assert "Registered project config folder is missing" in str(raised.value)
+    assert str(gone) in str(raised.value)
+
+
+def test_enrolled_chooses_the_deepest_workspace_and_refuses_ambiguous_choices(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path.resolve()))
+    folders = []
+    for name, key in (("one", "ONE"), ("two", "TWO")):
+        workspace = (tmp_path / f"workspace-{name}").resolve()
+        workspace.mkdir()
+        (workspace / "modules.yml").write_text("version: 1\nmodules: []\n")
+        folder = workspace / "config"
+        configure(folder, key)
+        entry = folder / "orchestration/orchestration.yml"
+        document = yaml.safe_load(entry.read_text())
+        document["project"]["repository_catalog"] = "modules.yml"
+        entry.write_text(yaml.safe_dump(document))
+        Project(folder).bind()
+        folders.append(folder)
+
+    inside = folders[1].parent / "nested"
+    inside.mkdir()
+    monkeypatch.chdir(inside)
+    assert enrolled() == folders[1]
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(SelectionError) as raised:
+        enrolled()
+    message = str(raised.value)
+    assert "2 registered private folders" in message
+    assert str(folders[0]) in message and str(folders[1]) in message
+
+
+def test_registered_folder_without_identity_or_with_changed_identity_refuses(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path.resolve()))
+    config = configure(tmp_path / "one/configs", "ONE").resolve()
+    project = Project(config)
+    project.bind()
+    entry = config / "orchestration/orchestration.yml"
+    original = entry.read_bytes()
+    document = yaml.safe_load(original)
+    del document["project"]["resource_roots"]
+    entry.write_text(yaml.safe_dump(document))
+    with pytest.raises(SelectionError, match="cannot be verified"):
+        enrolled()
+    entry.write_bytes(original)
+    changed = yaml.safe_load(original)
+    changed["project"]["resource_roots"]["project"] = "org/OTHER"
+    entry.write_text(yaml.safe_dump(changed))
+    with pytest.raises(SelectionError, match="does not match the selected project"):
+        enrolled()
+
+
+class _Terminal(io.StringIO):
+    def isatty(self) -> bool:
+        return True
+
+
+def test_python_cli_uses_relative_bind_registered_show_and_interactive_prompt(tmp_path, monkeypatch, capsys):
+    state = (tmp_path / "state").resolve()
+    state.mkdir()
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    root = tmp_path.resolve()
+    monkeypatch.chdir(root)
+    configure(root / "settings", "ONE")
+    monkeypatch.setattr(sys, "argv", ["kontor_fleet", "--config-dir", "settings", "bind"])
+    assert main() == 0
+    bound = json.loads(capsys.readouterr().out)
+    record = json.loads((state / "kontor/projects" / bound["project"] / "source.json").read_text())
+    assert record["schema_version"] == 1
+    assert record["config_dir"] == str((root / "settings").resolve())
+
+    monkeypatch.setattr(sys, "argv", ["kontor_fleet", "show"])
+    assert main() == 0
+    shown = json.loads(capsys.readouterr().out)
+    assert shown["config_dir"] == bound["config_dir"]
+    assert shown["snapshot"] == bound["snapshot"]
+
+    fresh = (tmp_path / "fresh").resolve()
+    fresh.mkdir()
+    monkeypatch.setenv("XDG_STATE_HOME", str(fresh))
+    monkeypatch.chdir(fresh)
+    configure(fresh / "settings", "TWO")
+    error = _Terminal()
+    monkeypatch.setattr(sys, "stderr", error)
+    monkeypatch.setattr(
+        sys,
+        "stdin",
+        SimpleNamespace(isatty=lambda: True, readline=lambda: "settings\n"),
+    )
+    monkeypatch.setattr(sys, "argv", ["kontor_fleet", "bind"])
+    assert main() == 0
+    assert "Project configuration folder:" in error.getvalue()
+    prompted = json.loads(capsys.readouterr().out)
+    assert prompted["project"] == Project((fresh / "settings").resolve()).identity
+
+    monkeypatch.setattr(
+        sys,
+        "stdin",
+        SimpleNamespace(isatty=lambda: True, readline=lambda: "not-a-folder\n"),
+    )
+    error = _Terminal()
+    monkeypatch.setattr(sys, "stderr", error)
+    assert main() == 0
+    assert "Project configuration folder:" not in error.getvalue()
+    again = json.loads(capsys.readouterr().out)
+    assert again["snapshot"] == prompted["snapshot"]
+
+
+def test_python_plan_uses_registered_project_without_a_config_flag(tmp_path, monkeypatch, capsys):
+    from test_plan_commands import plan_text
+
+    state = (tmp_path / "state").resolve()
+    state.mkdir()
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    config = configure(tmp_path / "settings", "ONE").resolve()
+    entry = config / "orchestration/orchestration.yml"
+    document = yaml.safe_load(entry.read_text())
+    document["project"]["tracker"] = {"project_key": "ONE"}
+    entry.write_text(yaml.safe_dump(document))
+    Project(config).bind()
+    plan = tmp_path / "plan.md"
+    plan.write_text(plan_text().replace("DEMO", "ONE"))
+    monkeypatch.setattr(sys, "argv", ["kontor_fleet", "plan", "sync", str(plan)])
+    assert main() == 0
+    capsys.readouterr()
+    monkeypatch.setattr(sys, "argv", ["kontor_fleet", "plan", "validate", str(plan)])
+    assert main() == 0
+    assert "PASS" in capsys.readouterr().out
+
+
+def test_python_cli_without_any_selection_is_held_by_name(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path.resolve()))
+    monkeypatch.setattr(sys, "argv", ["kontor_fleet", "bind"])
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: False, readline=lambda: ""))
+    assert main() == 1
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == {"status": "held", "operation": "bind"}
+    assert "no project config folder to bind: run `kontor fleet bind --config-dir <path>`" in captured.err
+
+    with pytest.raises(Unregistered):
+        enrolled()
+
+def test_python_cli_ignores_old_asma_pointer_and_resolves_relative_override(tmp_path, monkeypatch, capsys):
+    state = (tmp_path / "state").resolve()
+    state.mkdir()
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    root = tmp_path.resolve()
+    monkeypatch.chdir(root)
+    first = configure(root / "first", "ONE").resolve()
+    second = configure(root / "second", "TWO").resolve()
+    pointer = tmp_path / "xdg/asma/kontor-config-dir"
+    pointer.parent.mkdir(parents=True)
+    pointer.write_text(f"{first}\n")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+
+    monkeypatch.setattr(sys, "argv", ["kontor_fleet", "show"])
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: False, readline=lambda: ""))
+    assert main() == 1
+    captured = capsys.readouterr()
+    assert "no registered private folders" in captured.err
+
+    Project(first).bind()
+    record_before = Project(first).record.read_bytes()
+    monkeypatch.setattr(sys, "argv", ["kontor_fleet", "--config-dir", "second", "show"])
+    monkeypatch.setenv("KONTOR_CONFIG_DIR", "first")
+    assert main() == 0
+    chosen = json.loads(capsys.readouterr().out)
+    assert chosen["config_dir"] == str(second)
+    assert Project(first).record.read_bytes() == record_before
+
+    monkeypatch.setattr(sys, "argv", ["kontor_fleet", "show"])
+    monkeypatch.setenv("KONTOR_CONFIG_DIR", "second")
+    assert main() == 0
+    environment = json.loads(capsys.readouterr().out)
+    assert environment["config_dir"] == str(second)
+    assert Project(first).record.read_bytes() == record_before
+
+
+def test_python_cli_bind_requires_explicit_rebind_for_a_changed_binding(tmp_path, monkeypatch, capsys):
+    state = (tmp_path / "state").resolve()
+    state.mkdir()
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    root = tmp_path.resolve()
+    monkeypatch.chdir(root)
+    first = configure(root / "first", "ONE").resolve()
+    moved = (root / "moved").resolve()
+    moved.parent.mkdir(exist_ok=True)
+    Project(first).bind()
+    original = Project(first).record.read_bytes()
+    first.rename(moved)
+
+    monkeypatch.setattr(sys, "argv", ["kontor_fleet", "--config-dir", "moved", "bind"])
+    assert main() == 1
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == {"status": "held", "operation": "bind"}
+    assert "--rebind" in captured.err
+    assert Project(moved).record.read_bytes() == original
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["kontor_fleet", "--config-dir", "moved", "bind", "--rebind"],
+    )
+    assert main() == 0
+    capsys.readouterr()
+    assert json.loads(Project(moved).record.read_text())["config_dir"] == str(moved)
+    assert enrolled() == moved

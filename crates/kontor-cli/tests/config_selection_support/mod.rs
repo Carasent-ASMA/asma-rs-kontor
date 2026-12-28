@@ -64,9 +64,11 @@ impl Ctx {
         let dir = self.state.join("kontor/projects").join(id);
         fs::create_dir_all(&dir).unwrap();
         let record = dir.join("source.json");
+        let identity = kontor_config::verify_project(folder).unwrap().identity;
         let document = serde_json::json!({
-            "config_dir": folder.to_str().unwrap(),
-            "project": id,
+            "schema_version": 1,
+            "config_dir": folder.canonicalize().unwrap().to_str().unwrap(),
+            "project": identity,
             "source": "local",
         });
         fs::write(&record, serde_json::to_string(&document).unwrap()).unwrap();

@@ -102,7 +102,7 @@ For a new folder, use [project-init](../SETUP-A-PROJECT.md#71-select-the-folder-
 
 Follow the [replacement checklist](../../config/examples/README.md#replace-before-use). If the folder is in Git, confirm that `git -C "$CONFIG" check-ignore -v host.yml` names the ignore rule before adding any local values.
 
-Pass `--config-dir "$CONFIG"` to the pack commands below. The flag takes precedence over `KONTOR_CONFIG_DIR`. [Record the resolved path locally](../../_docs/SETUP-A-PROJECT.md#72-record-the-resolved-path) and keep credentials in your secret store. YAML contains references only.
+Pass `--config-dir "$CONFIG"` to the pack commands below. The flag takes precedence over `KONTOR_CONFIG_DIR`. After completing the replacement checklist, register the folder once for local `kontor` and workflow-program commands with `kontor fleet bind --config-dir "$CONFIG"` (or run `kontor fleet bind` in a terminal and answer the folder prompt). Repeating the same bind is safe; use `--rebind` only to replace an explicit changed binding. `kontor config resolve` reports the same verified selection as versioned JSON. [Record the resolved path locally](../../_docs/SETUP-A-PROJECT.md#72-record-the-resolved-path) and keep credentials in your secret store. YAML contains references only.
 
 ## 2. Connect the project, repositories and tracker
 

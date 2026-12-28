@@ -1,0 +1,221 @@
+# One project configuration registration and resolver contract (v1)
+
+> **Date:** 2026-12-28 11:44
+> **Status:** implemented on `chore/ASMA-9860-register-one-configuration-directory-per-project`; not merged
+> **Category:** architecture
+> **Scope:** the versioned private project registration, local selection precedence, shared resolver interfaces and existing consumer inventory
+> **Summary:** ASMA-9860 makes one verified registration per project the third selection step after `--config-dir` and `KONTOR_CONFIG_DIR`. The Rust resolver, offline JSON interface and workflow-pack registration reader/writer implement the same schema and refusal rules without a second registry, fallback pointer or snapshot change.
+
+## When to Load
+
+Load when changing the private registration record `source.json`, project
+selection precedence, registered-folder verification, the JSON resolver
+interface, or a consumer that resolves a project configuration folder. Do not
+load for workflow policy content, immutable snapshot formats, daemon activation
+records or session-prompt activation; those remain with their owning tasks.
+
+## Contract
+
+### Precedence
+
+1. Explicit `--config-dir <path>`. A relative path resolves once against the
+   invocation working directory.
+2. `KONTOR_CONFIG_DIR`. A relative value resolves once against the invocation
+   working directory.
+3. The verified private project registration for the current machine.
+
+There is no fourth step. The current working directory, another project, a
+saved snapshot, a realm, a legacy state-root file and the old ASMA pointer
+`$XDG_CONFIG_HOME/asma/kontor-config-dir` never select a folder. A missing,
+ambiguous, changed, malformed, linked or unverified input is refused by the
+path or field that explains it, without printing settings content.
+
+When several local projects are registered, a command selects the registered
+folder whose `project.repository_catalog` workspace is the deepest ancestor of
+the current folder. Otherwise it refuses and names all candidate folders.
+Existing behavior for a missing folder or a `tracked` record is preserved: such
+a record is skipped when another verified local folder exists; when none
+remains, a missing local folder is named rather than reported as unregistered.
+
+### Registration record
+
+Each project has one private record at:
+
+```text
+<state-root>/kontor/projects/<project-identity>/source.json
+```
+
+`<state-root>` is `XDG_STATE_HOME` or `$HOME/.local/state`, matching the
+existing project state root. Schema version 1 carries:
+
+| Field | Meaning |
+| --- | --- |
+| `schema_version` | Integer `1`. Legacy unversioned records are accepted as schema `0` for migration only; bool, string and future numbers are refused. |
+| `config_dir` | Absolute configuration folder recorded by the owner. The live folder must still canonicalize to this exact path. |
+| `project` | 64-character lowercase SHA-256 digest of compact, sorted JSON `{"key": project.key, "resource_roots": project.resource_roots}` from `orchestration/orchestration.yml`. The identity deliberately excludes the folder path so an explicit rebind can move a project while keeping its state and retained snapshots. |
+| `source` | `local` or `tracked`. |
+
+Tracked bindings keep their existing `repo`, `branch`, `config_path`, `origin`
+and `shared_fleet` fields. A record is a regular file owned by the effective
+user, at most 64 KiB, mode `0600`, and not writable by group or others. New
+writes and legacy upgrades are atomic in the same directory with mode `0600`.
+An unchanged legacy binding is upgraded by adding `schema_version: 1`; a changed
+binding requires an explicit rebind and replaces the record.
+
+`orchestration/orchestration.yml` must have `schema_version: 1`, a nonempty
+`project.key` and nonempty `project.resource_roots`. Changing either key or
+roots changes the project identity and is refused for an existing registration.
+Symlinked records or folders and paths that resolve somewhere else are refused.
+
+### Binding and rebind
+
+`Project.bind()` / `python -m kontor_fleet bind` / `kontor fleet bind` writes
+schema version 1. Repeating the same binding is idempotent and upgrades a legacy
+unversioned record to version 1. Changing `config_dir`, `source`,
+`shared_fleet`, repository or branch requires explicit `--rebind`
+(`bind(rebind=True)`); without it the existing record is left byte-for-byte
+unchanged. A failed rebind restores the previous record bytes atomically so a
+failed selection never leaves a new binding in place. Installation leaves the
+folder unselected until this explicit bind; `project-init` writes only the
+starter files.
+
+`kontor fleet bind` accepts `--rebind`. In a terminal with no selected or
+registered folder, the workflow program prompts once for the configuration
+folder before binding; non-interactive invocation still refuses in one line
+naming `kontor fleet bind --config-dir <path>`. The workflow program's own CLI
+resolves `--config-dir`, `KONTOR_CONFIG_DIR`, the verified registration and the
+interactive bind prompt the same way as `kontor`.
+
+## Interfaces
+
+### Rust library `kontor-config`
+
+`crates/kontor-config` owns the reusable contract:
+
+- `read_registration` validates a private record and returns `Registration`;
+- `project_identity` / `project_identity_digest` verify and compute the shared
+  identity;
+- `resolve_with` / `resolve_process` apply precedence and return `Selection`
+  with origin, canonical root, optional registration and optional identity;
+- `verify_project` validates an explicit selected folder for JSON/protocol
+  callers;
+- `REGISTRATION_SCHEMA_VERSION = 1` and `RESOLVER_INTERFACE_VERSION = 1`.
+
+`crates/kontor-cli/src/selection.rs` delegates its selection rule to this
+crate. Other Rust consumers adopt it in their assigned tasks; there is no
+second Rust resolver or registration store.
+
+### Offline JSON interface
+
+`kontor config resolve` is the read-only interface for non-Rust consumers. It
+writes one JSON document to standard output and nothing to standard error on
+success; a refused selection exits 2 with one diagnostic line and no stdout.
+
+```json
+{
+  "schema_version": 1,
+  "origin": "flag | environment | registered",
+  "config_dir": "/canonical/absolute/path",
+  "project": {
+    "key": "EXA",
+    "name": "Example Project",
+    "identity": "64-lowercase-hex"
+  },
+  "registration": {
+    "record": "/state/kontor/projects/<identity>/source.json",
+    "schema_version": 1,
+    "source": "local"
+  }
+}
+```
+
+`origin` is exactly `flag`, `environment` or `registered`;
+`registration` is `null` for explicit flag or environment selections. The
+command reads only the selected entry's identity fields, writes nothing, loads
+no `project.cli.env_file`, calls no daemon and uses no network.
+
+### Workflow pack Python module
+
+`workflow/skills/epic-orchestration/scripts/kontor_fleet/registration.py` owns
+record validation and atomic writes for the installable workflow program.
+`project.py` uses it in `Project.bind`, `Project._profile` and `enrolled()`;
+`__main__.py` uses it for relative input resolution, interactive bind and the
+registered fallback for every local action (`show`, `resolve`, `dispatch`,
+`result`, `recover`, `tick`, `authorize-recovery`, `defaults`, `edit`, `apply`,
+`bind`, `plan`, `checkpoint`). The Python resolver validates the same record
+schema, path identity, symlink refusal and workspace selection as
+`kontor-config`.
+
+## Consumer inventory
+
+| Component / files | Role in this contract | Owner / status |
+| --- | --- | --- |
+| `crates/kontor-config` | Versioned record reader, identity, resolver and workspace selection | ASMA-9860; shared contract, tested in `crates/kontor-config/tests/resolution.rs` |
+| `crates/kontor-cli/src/selection.rs` and local command groups | All local `kontor` commands, completion and `shell-init` selection; `fleet bind` handoff | ASMA-9860 / ASMA-9820; tests `config_selection.rs`, `config_shell.rs`, `cli_env.rs`, `workspace_cli.rs`, `fleet_apply.rs`, `plan.rs` |
+| `crates/kontor-cli/src/config.rs` | `kontor config resolve` offline JSON consumer interface | ASMA-9860; tests `config_command.rs`, `help.rs` |
+| `workflow/skills/epic-orchestration/scripts/kontor_fleet/registration.py`, `project.py`, `__main__.py` | Install-time `bind`, schema v1 writes/legacy migration, explicit rebind, verified `enrolled()` selection, Python CLI registered resolution and interactive bind | ASMA-9860; tests `test_fleet_registration.py`, `test_fleet_project.py`, `test_fleet_apply.py`, `test_fleet_commands.py`, `test_fleet_project_checkpoint.py` |
+| `workflow/skills/epic-orchestration/scripts/kontor_fleet/tracking.py`, `apply.py`, `defaults.py` | Tracked-branch refresh, service activation/apply and compatible default updates; selected folder and existing pins/grants stay with their owners | ASMA-9563 / ASMA-9782; behavior unchanged; tests `test_fleet_tracking.py`, `test_fleet_apply.py`, `test_fleet_defaults.py` |
+| `workflow/skills/epic-orchestration/scripts/kontor_fleet/dispatch.py` | Launches a worker with an explicit `--env KONTOR_CONFIG_DIR=<pin>` for its own snapshot; never changes the operator registration | Existing dispatch behavior; tests `test_fleet_dispatch.py`, `test_fleet_commands.py` |
+| Immutable project state: `selected`, `history/<digest>`, tracked `releases/`, `follow.json`, `selected` | Pins, snapshots and selector persistence; never rewritten by an override or registration validation | ASMA-9563 / ASMA-9797 / ASMA-9782; behavior unchanged; exercised by `test_fleet_project.py`, `test_fleet_commands.py`, `test_fleet_project_checkpoint.py` |
+| `crates/kontor-cli/src/local/project_init*`, `config/examples/` | Starter files and optional walkthrough; creates no registration, credentials, services or activation | ASMA-9692; unchanged |
+| `scripts/kontor_project.py` | Publication/branch config reader; explicit `--config-dir`, `--config-file` and environment only | Existing public script; no registered fallback; unchanged |
+| `scripts/pack.py` | Workflow pack render/check reader; explicit folder selection only | Existing public pack; no registered fallback; unchanged |
+| `crates/kontor-daemon/src/config_folder.rs` / service bootstrap | Daemon/service startup and `host.yml`; explicit `--config-dir` or environment, refuses legacy state-root files | TASK-002 / ASMA-9861; not changed here |
+| `apps/paseo-plugin/server/project-identity.ts`, `session-prompts.ts`, `fleet.ts`; `apps/paseo-plugin/scripts/install.mjs`, `session-prompts.mjs` | Paseo identity, prompt/desk consumers and installation scripts; currently read explicit flag or `KONTOR_CONFIG_DIR`, and the Fleet page calls `kontor-fleet edit`, which uses verified Python `enrolled()` | TASK-003 / ASMA-9862; plugin migration and removal of implicit ASMA identity fallback are not changed here |
+| `_tools/asma-cli` (ASMA compatibility checkout, outside this repository worktree) | Entry-point configuration selection and one-way handoff to `kontor` | ASMA-9860 follow-on compatibility task in its own catalog checkout; integration contract below |
+| Legacy `$XDG_CONFIG_HOME/asma/kontor-config-dir` | Old ASMA `--bind-config` pointer | Migration evidence only; never read by `kontor` or `kontor_fleet`; new binding uses the versioned registration |
+
+Generated activation and projection files keep their existing owners and paths:
+daemon fleet activation/history under the realm state root, Paseo session-prompt
+activation under the Paseo home, and host-local `host.yml`/credentials in the
+selected folder or secret store. Registration validation never writes or
+rewrites them.
+
+## ASMA compatibility entry-point contract
+
+The ASMA CLI compatibility worker lives in its own catalog task checkout and
+must consume this interface without creating a second registry or pointer:
+
+1. Keep explicit `--config-dir` and `KONTOR_CONFIG_DIR` precedence, resolving a
+   relative input once.
+2. When neither is present, invoke the installed `kontor config resolve` with
+   the inherited environment and working directory and consume its JSON
+   `config_dir`, `project.key` and `project.identity`. Do not read
+   `$XDG_CONFIG_HOME/asma/kontor-config-dir` as a fallback; treat it only as
+   migration evidence when offering an operator an explicit move to `kontor
+   fleet bind --config-dir <path>`.
+3. On a handoff to `kontor`, pass the already resolved absolute
+   `--config-dir` (and `--project-key` where the command accepts it). The
+   handoff is one-way `asma -> kontor`; `kontor` and `kontor-fleet` never call
+   the ASMA program back, so resolution is non-recursive and a missing/broken
+   `kontor` refuses the handoff rather than writing a new pointer or guessing
+   another folder.
+
+## Tests and evidence
+
+The contract is exercised without live host state by synthetic isolated
+directories:
+
+- `cargo drive … test -p kontor-config` covers schema 1, legacy read, future and
+  malformed refusal, identity vectors matching Python, precedence, relative
+  input, symlink/path changes, missing folders, multiple workspaces and old
+  ASMA pointer exclusion.
+- `kontor-cli` tests `config_command.rs`, `config_selection.rs`,
+  `config_shell.rs`, `cli_env.rs`, `workspace_cli.rs`, `fleet_apply.rs` and
+  `plan.rs` cover the same selection through real CLI boundaries and the JSON
+  resolver, including broken `project.cli.env_file` being skipped and
+  `--rebind` forwarding.
+- `scripts/tests/test_fleet_registration.py` covers versioned writes, legacy
+  upgrade, atomic failed rebind, folder move rebind, malformed/foreign/linked
+  records and folders, missing-folder naming, workspace choice, relative Python
+  bind, registered `show`/`plan`, and interactive/non-interactive bind.
+- Existing Python workflow suites (`test_fleet_project.py`,
+  `test_fleet_apply.py`, `test_fleet_commands.py`,
+  `test_fleet_project_checkpoint.py`, `test_plan_commands.py`) cover unchanged
+  snapshots, application, selection and checkpoint behavior.
+
+Not tested here: live host installation/restart, daemon/service adoption
+(TASK-002), Paseo plugin identity/activation migration (TASK-003) and the ASMA
+CLI compatibility checkout change (separate repository task checkout). The
+verification receipt records the exact branch revision and only the impacted
+checks run for this task.

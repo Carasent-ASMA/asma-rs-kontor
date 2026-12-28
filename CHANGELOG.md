@@ -7,6 +7,22 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Local `kontor`, `kontor-fleet` and `python -m kontor_fleet` commands resolve
+  project configuration from `--config-dir`, then `KONTOR_CONFIG_DIR`, then one
+  verified private project registration in `<state-root>/kontor/projects/<identity>/source.json`
+  (ASMA-9860). Registration records are schema version 1 with the canonical
+  `config_dir`, project identity and source; legacy unversioned records remain
+  readable and upgrade on a repeated identical bind. Changed bindings require
+  explicit `--rebind`, failed rebinds restore the previous record atomically,
+  and interactive initial `kontor fleet bind` prompts once for the folder.
+  Malformed, future-version, symlinked, moved, wrong-project, missing-volume
+  and ambiguous inputs refuse by name; the working directory, another project
+  and the old ASMA pointer never select a folder. `kontor config resolve`
+  exposes the verified selection as read-only versioned JSON for non-Rust
+  consumers.
+
 ## [0.4.1] - 2026-12-27
 
 ### Fixed

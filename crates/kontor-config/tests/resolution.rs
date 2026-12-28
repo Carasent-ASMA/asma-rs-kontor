@@ -1,0 +1,464 @@
+//! Contract tests for registration schema, identity and resolution precedence.
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::fs;
+use std::os::unix::fs::{PermissionsExt as _, symlink};
+use std::path::{Path, PathBuf};
+
+use kontor_config::{
+    Origin, REGISTRATION_SCHEMA_VERSION, UNREGISTERED, project_identity, project_identity_digest,
+    read_registration, resolve_with,
+};
+use serde_json::json;
+use tempfile::TempDir;
+
+struct World {
+    _temp: TempDir,
+    base: PathBuf,
+    state: PathBuf,
+    home: PathBuf,
+}
+
+struct Project {
+    root: PathBuf,
+    config: PathBuf,
+    identity: String,
+}
+
+impl World {
+    fn new() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let state = base.join("state");
+        let home = base.join("home");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        Self {
+            _temp: temp,
+            base,
+            state,
+            home,
+        }
+    }
+
+    fn lookup(&self) -> impl Fn(&str) -> Option<OsString> {
+        let state = self.state.clone();
+        let home = self.home.clone();
+        move |name| match name {
+            "XDG_STATE_HOME" => Some(state.as_os_str().to_os_string()),
+            "HOME" => Some(home.as_os_str().to_os_string()),
+            _ => None,
+        }
+    }
+
+    fn project(&self, name: &str, key: &str, roots: &[(&str, &str)], workspace: bool) -> Project {
+        let base = if workspace {
+            self.base.join(format!("workspace-{name}"))
+        } else {
+            self.base.join(format!("folder-{name}"))
+        };
+        fs::create_dir_all(&base).unwrap();
+        if workspace {
+            fs::write(base.join("modules.yml"), "version: 1\nmodules: []\n").unwrap();
+        }
+        let config = if workspace {
+            base.join("config")
+        } else {
+            base.join("config")
+        };
+        fs::create_dir_all(config.join("orchestration")).unwrap();
+        let roots_yaml = roots
+            .iter()
+            .map(|(name, value)| format!("    {name}: '{value}'\n"))
+            .collect::<String>();
+        let catalog = if workspace {
+            "  repository_catalog: modules.yml\n"
+        } else {
+            ""
+        };
+        fs::write(
+            config.join("orchestration/orchestration.yml"),
+            format!(
+                "schema_version: 1\nproject:\n  key: {key}\n  name: '{name}'\n{catalog}  resource_roots:\n{roots_yaml}  tracker:\n    kind: jira\n    project_key: {key}\n"
+            ),
+        )
+        .unwrap();
+        let roots_map: BTreeMap<String, String> = roots
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect();
+        let identity = project_identity_digest(key, &roots_map);
+        Project {
+            root: base,
+            config: config.canonicalize().unwrap(),
+            identity,
+        }
+    }
+
+    fn record(&self, id: &str, value: serde_json::Value) -> PathBuf {
+        let directory = self.state.join("kontor/projects").join(id);
+        fs::create_dir_all(&directory).unwrap();
+        let record = directory.join("source.json");
+        fs::write(&record, serde_json::to_string(&value).unwrap()).unwrap();
+        fs::set_permissions(&record, fs::Permissions::from_mode(0o600)).unwrap();
+        record
+    }
+
+    fn register(&self, id: &str, project: &Project) -> PathBuf {
+        self.record(
+            id,
+            json!({
+                "schema_version": REGISTRATION_SCHEMA_VERSION,
+                "config_dir": project.config,
+                "project": project.identity,
+                "source": "local",
+            }),
+        )
+    }
+
+    fn resolve(
+        &self,
+        flag: Option<&Path>,
+        cwd: Option<&Path>,
+    ) -> Result<kontor_config::Selection, String> {
+        resolve_with(self.lookup(), flag, cwd)
+    }
+}
+
+#[test]
+fn project_identity_matches_the_python_contract_vectors() {
+    let roots = BTreeMap::from([(
+        "project".to_owned(),
+        "example-org/example-project".to_owned(),
+    )]);
+    assert_eq!(
+        project_identity_digest("EXM", &roots),
+        "348714e6db19c2f1e8338099cce5544b6b15728dee9a33f2e01023cd558a5f25"
+    );
+    let roots = BTreeMap::from([
+        (
+            "modules".to_owned(),
+            "Carasent-ASMA/asma-modules".to_owned(),
+        ),
+        (
+            "kontor".to_owned(),
+            "Carasent-ASMA/asma-rs-kontor".to_owned(),
+        ),
+    ]);
+    assert_eq!(
+        project_identity_digest("ASMA", &roots),
+        "15e9f8bc07e7009a1281e47238d844539815895d7bd1edba555817f501b11f4e"
+    );
+    let roots = BTreeMap::from([("project".to_owned(), "org/ONE".to_owned())]);
+    assert_eq!(
+        project_identity_digest("ONE", &roots),
+        "e70c7a70554f037b407ffd11c74d0335d9da06ec18414ce7a9125830ed0a5af5"
+    );
+}
+
+#[test]
+fn flag_beats_environment_and_both_leave_registration_untouched() {
+    let world = World::new();
+    let one = world.project("one", "ONE", &[("project", "org/one")], false);
+    let two = world.project("two", "TWO", &[("project", "org/two")], false);
+    let _record = world.register("one", &one);
+    let record_before = fs::read(&_record).unwrap();
+    let state_before = fs::read_dir(world.state.join("kontor/projects"))
+        .unwrap()
+        .count();
+
+    let flag = world
+        .resolve(Some(&two.config), Some(&world.base))
+        .expect("flag selection");
+    assert_eq!(flag.root, two.config);
+    assert_eq!(flag.origin, Origin::Flag);
+    assert!(flag.registration.is_none());
+
+    let env = resolve_with(
+        |name| match name {
+            "KONTOR_CONFIG_DIR" => Some(two.config.as_os_str().to_os_string()),
+            "XDG_STATE_HOME" => Some(world.state.as_os_str().to_os_string()),
+            "HOME" => Some(world.home.as_os_str().to_os_string()),
+            _ => None,
+        },
+        Some(&one.config),
+        Some(&world.base),
+    )
+    .expect("flag wins over environment");
+    assert_eq!(env.root, one.config);
+    assert_eq!(env.origin, Origin::Flag);
+
+    let registered = world
+        .resolve(None, Some(&world.base))
+        .expect("registered selection");
+    assert_eq!(registered.root, one.config);
+    assert_eq!(registered.origin, Origin::Registered);
+    assert_eq!(registered.registration.as_ref().unwrap().schema_version, 1);
+    assert_eq!(registered.project.as_ref().unwrap().identity, one.identity);
+    assert_eq!(fs::read(&_record).unwrap(), record_before);
+    assert_eq!(
+        fs::read_dir(world.state.join("kontor/projects"))
+            .unwrap()
+            .count(),
+        state_before
+    );
+}
+
+#[test]
+fn relative_explicit_selection_resolves_once_from_the_invocation_folder() {
+    let world = World::new();
+    let one = world.project("one", "ONE", &[("project", "org/one")], false);
+    let cwd = world.base.join("invocation");
+    fs::create_dir_all(&cwd).unwrap();
+    let relative = Path::new("../folder-one/config");
+    let selection = world
+        .resolve(Some(relative), Some(&cwd))
+        .expect("relative flag");
+    assert_eq!(selection.root, one.config);
+    assert_eq!(selection.origin, Origin::Flag);
+
+    let env = resolve_with(
+        |name| match name {
+            "KONTOR_CONFIG_DIR" => Some(OsString::from("../folder-one/config")),
+            "XDG_STATE_HOME" => Some(world.state.as_os_str().to_os_string()),
+            "HOME" => Some(world.home.as_os_str().to_os_string()),
+            _ => None,
+        },
+        None,
+        Some(&cwd),
+    )
+    .expect("relative environment");
+    assert_eq!(env.root, one.config);
+    assert_eq!(env.origin, Origin::Environment);
+}
+
+#[test]
+fn legacy_unversioned_records_remain_readable_and_unsupported_versions_refuse() {
+    let world = World::new();
+    let one = world.project("one", "ONE", &[("project", "org/one")], false);
+    let legacy = world.record(
+        "legacy",
+        json!({
+            "config_dir": one.config,
+            "project": one.identity,
+            "source": "local",
+        }),
+    );
+    let registration = read_registration(&legacy).expect("legacy record");
+    assert_eq!(registration.schema_version, 0);
+    assert!(registration.is_legacy());
+    let selection = world
+        .resolve(None, Some(&world.base))
+        .expect("legacy resolve");
+    assert_eq!(selection.root, one.config);
+
+    let frozen = world.record(
+        "future",
+        json!({
+            "schema_version": 2,
+            "config_dir": one.config,
+            "project": one.identity,
+            "source": "local",
+        }),
+    );
+    let error = read_registration(&frozen).unwrap_err();
+    assert!(error.contains("unsupported schema_version"), "{error}");
+    assert!(!error.contains("org/one"), "{error}");
+
+    for (name, body) in [
+        (
+            "bool-version",
+            json!({"schema_version": true, "config_dir": one.config, "project": one.identity, "source": "local"}),
+        ),
+        (
+            "string-version",
+            json!({"schema_version": "1", "config_dir": one.config, "project": one.identity, "source": "local"}),
+        ),
+        (
+            "bad-project",
+            json!({"schema_version": 1, "config_dir": one.config, "project": "not-a-digest", "source": "local"}),
+        ),
+        (
+            "relative",
+            json!({"schema_version": 1, "config_dir": "relative/path", "project": one.identity, "source": "local"}),
+        ),
+    ] {
+        let record = world.record(name, body);
+        let error = read_registration(&record).unwrap_err();
+        assert!(!error.contains("org/one"), "{name}: {error}");
+    }
+}
+
+#[test]
+fn project_mismatch_and_symlink_path_changes_refuse_by_name() {
+    let world = World::new();
+    let one = world.project("one", "ONE", &[("project", "org/one")], false);
+    let two = world.project("two", "TWO", &[("project", "org/two")], false);
+    let record = world.record(
+        "mismatch",
+        json!({
+            "schema_version": 1,
+            "config_dir": one.config,
+            "project": two.identity,
+            "source": "local",
+        }),
+    );
+    let error = world.resolve(None, Some(&world.base)).unwrap_err();
+    assert!(error.contains("does not match"), "{error}");
+    assert!(!error.contains("org/two"), "{error}");
+    fs::remove_file(record).unwrap();
+
+    let alias = world.base.join("volume-alias");
+    symlink(world.base.as_path(), &alias).unwrap();
+    let alias_config = alias.join("folder-one/config");
+    world.record(
+        "alias",
+        json!({
+            "schema_version": 1,
+            "config_dir": alias_config,
+            "project": one.identity,
+            "source": "local",
+        }),
+    );
+    let error = world.resolve(None, Some(&world.base)).unwrap_err();
+    assert!(
+        error.contains("does not match its recorded path") || error.contains("is a link"),
+        "{error}"
+    );
+}
+
+#[test]
+fn record_integrity_and_missing_folders_are_refused() {
+    let world = World::new();
+    let one = world.project("one", "ONE", &[("project", "org/one")], false);
+    let record = world.register("one", &one);
+    fs::set_permissions(&record, fs::Permissions::from_mode(0o666)).unwrap();
+    let error = world.resolve(None, Some(&world.base)).unwrap_err();
+    assert!(error.contains("writable"), "{error}");
+    fs::set_permissions(&record, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let target = world.base.join("outside.json");
+    fs::rename(&record, &target).unwrap();
+    symlink(&target, &record).unwrap();
+    let error = world.resolve(None, Some(&world.base)).unwrap_err();
+    assert!(error.contains("not a regular file"), "{error}");
+    fs::remove_file(&record).unwrap();
+    fs::rename(&target, &record).unwrap();
+
+    let gone = world.base.join("missing-volume/config");
+    let missing_record = world.record(
+        "missing",
+        json!({
+            "schema_version": 1,
+            "config_dir": gone,
+            "project": one.identity,
+            "source": "local",
+        }),
+    );
+    // A readable good record still wins while the other volume is absent.
+    let selected = world.resolve(None, Some(&world.base)).expect("good record");
+    assert_eq!(selected.root, one.config);
+    fs::remove_file(&record).unwrap();
+    let error = world.resolve(None, Some(&world.base)).unwrap_err();
+    assert!(
+        error.contains("registered project config folder is missing"),
+        "{error}"
+    );
+    assert!(error.contains(gone.to_str().unwrap()), "{error}");
+    assert!(!error.contains("kontor fleet bind"), "{error}");
+    fs::remove_file(missing_record).unwrap();
+
+    let only_tracked = world.record(
+        "tracked",
+        json!({
+            "schema_version": 1,
+            "config_dir": one.config,
+            "project": one.identity,
+            "source": "tracked",
+        }),
+    );
+    assert_eq!(
+        world.resolve(None, Some(&world.base)).unwrap_err(),
+        UNREGISTERED
+    );
+    fs::remove_file(only_tracked).unwrap();
+    let record = world.register("one", &one);
+    fs::write(&record, "SECRET_BODY {").unwrap();
+    let error = world.resolve(None, Some(&world.base)).unwrap_err();
+    assert!(error.contains("unreadable"), "{error}");
+    assert!(!error.contains("SECRET_BODY"), "{error}");
+}
+
+#[test]
+fn several_projects_choose_the_deepest_workspace_or_refuse_with_choices() {
+    let world = World::new();
+    let one = world.project("one", "ONE", &[("project", "org/one")], true);
+    let two = world.project("two", "TWO", &[("project", "org/two")], true);
+    world.register("one", &one);
+    world.register("two", &two);
+    let outside = world.base.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    let error = world.resolve(None, Some(&outside)).unwrap_err();
+    assert!(
+        error.contains("no registered project config folder contains"),
+        "{error}"
+    );
+    assert!(error.contains(one.config.to_str().unwrap()), "{error}");
+    assert!(error.contains(two.config.to_str().unwrap()), "{error}");
+
+    let first = world.resolve(None, Some(&one.root)).expect("inside one");
+    assert_eq!(first.root, one.config);
+    let second = world.resolve(None, Some(&two.root)).expect("inside two");
+    assert_eq!(second.root, two.config);
+
+    let nested = one.root.join("nested");
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(nested.join("other.yml"), "version: 1\nmodules: []\n").unwrap();
+    let deeply = nested.join("config");
+    fs::create_dir_all(deeply.join("orchestration")).unwrap();
+    fs::write(
+        deeply.join("orchestration/orchestration.yml"),
+        "schema_version: 1\nproject:\n  key: THREE\n  repository_catalog: other.yml\n  resource_roots:\n    project: org/three\n",
+    )
+    .unwrap();
+    let roots = BTreeMap::from([("project".to_owned(), "org/three".to_owned())]);
+    let identity = project_identity_digest("THREE", &roots);
+    world.record(
+        "three",
+        json!({
+            "schema_version": 1,
+            "config_dir": deeply.canonicalize().unwrap(),
+            "project": identity,
+            "source": "local",
+        }),
+    );
+    let deep = world
+        .resolve(None, Some(&nested))
+        .expect("deepest workspace");
+    assert_eq!(deep.root, deeply.canonicalize().unwrap());
+    assert_eq!(deep.project.unwrap().key, "THREE");
+}
+
+#[test]
+fn old_asma_pointer_is_never_read_as_a_selection() {
+    let world = World::new();
+    let one = world.project("one", "ONE", &[("project", "org/one")], false);
+    let legacy = world.base.join("legacy-config");
+    fs::create_dir_all(legacy.join("orchestration")).unwrap();
+    let pointer = world.home.join(".config/asma/kontor-config-dir");
+    fs::create_dir_all(pointer.parent().unwrap()).unwrap();
+    fs::write(&pointer, format!("{}\n", legacy.display())).unwrap();
+
+    let error = world.resolve(None, Some(&world.base)).unwrap_err();
+    assert_eq!(error, UNREGISTERED);
+
+    world.register("one", &one);
+    let selected = world.resolve(None, Some(&world.base)).expect("registered");
+    assert_eq!(selected.root, one.config);
+    let identity = project_identity(&selected.root).unwrap();
+    assert_eq!(identity.identity, one.identity);
+    assert_eq!(identity.key, "ONE");
+    assert_eq!(identity.name.as_deref(), Some("one"));
+    assert_eq!(selected.project.unwrap().identity, one.identity);
+}

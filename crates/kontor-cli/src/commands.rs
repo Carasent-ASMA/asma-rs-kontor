@@ -26,6 +26,7 @@ use kontor_mcp::{ArgType, CallerTier, REGISTRY, ToolSpec};
 
 /// Command groups declared directly in the CLI beside the registry commands.
 pub(crate) const EXPLICIT_GROUPS: &[&str] = &[
+    "config",
     "confluence",
     "fleet",
     "git",
@@ -214,6 +215,7 @@ fn build_tree(short: bool) -> Command {
 /// match are the one list the collision test checks against the registry.
 fn explicit_command(name: &str) -> Command {
     match name {
+        "config" => crate::config::group(),
         "confluence" => confluence_group(),
         "fleet" => fleet_group(),
         "git" => git_group(),

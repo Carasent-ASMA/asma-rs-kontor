@@ -154,7 +154,9 @@ impl Trial {
         fs::write(
             &record,
             serde_json::json!({
-                "config_dir": self.config.to_str().unwrap(),
+                "schema_version": 1,
+                "config_dir": self.config.canonicalize().unwrap().to_str().unwrap(),
+                "project": kontor_config::verify_project(&self.config).unwrap().identity,
                 "source": "local",
             })
             .to_string(),

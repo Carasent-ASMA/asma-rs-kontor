@@ -56,24 +56,42 @@ Kontor YAML; a harness-owned file is a generated projection instead.
 
 - Select the folder explicitly with `--config-dir <path>`. When both are set,
   `--config-dir` wins over `KONTOR_CONFIG_DIR`.
-- Local `kontor` commands, completion and `kontor shell-init` use a third step
-  when neither names a folder: the private project folders registered on this
-  computer under `<state>/kontor/projects/*/source.json` (state root
-  `XDG_STATE_HOME` or `~/.local/state`). A record whose folder is missing or
-  whose `source` is not `local` (for example `tracked`) is skipped when another
-  good record exists; if none remains, the command behaves as if no folder were
-  registered. A relative-path, malformed, unreadable, symlinked, foreign-owned
-  or group/other-writable record refuses the selection by name, even when
-  another good record exists. One registered folder is taken. With several, the
+- Local `kontor` commands, completion, `kontor shell-init` and the workflow
+  program (`kontor-fleet` / `python -m kontor_fleet`) use a third step when
+  neither names a folder: the private project folders registered on this
+  computer under `<state>/kontor/projects/<project-identity>/source.json`
+  (state root `XDG_STATE_HOME` or `~/.local/state`). Schema version 1 records
+  carry `schema_version`, the absolute canonical `config_dir`, the project
+  identity digest and `source`; legacy unversioned records remain readable and
+  upgrade atomically on a repeated same binding or an explicit rebind. A record
+  whose folder is missing or whose `source` is not `local` (for example
+  `tracked`) is skipped when another good record exists; if none remains, a
+  missing local folder is named by path instead of reported as unregistered.
+  A relative-path, malformed, unsupported-version, unreadable, symlinked,
+  foreign-owned or group/other-writable record refuses the selection by name,
+  even when another good record exists. A folder whose path changed, is a link,
+  or whose entry `project.key`/`resource_roots` identity differs from the
+  record refuses by name. One registered folder is taken. With several, the
   command takes the registered folder whose workspace contains the current
   folder (longest match), and otherwise refuses and names the choices. With
   none it says so in one line and names `kontor fleet bind`, which starts the
-  workflow program's existing `bind`; no other command registers a folder.
+  workflow program's `bind`; no other command registers a folder.
+  `kontor fleet bind` accepts `--rebind` for an explicit changed binding and
+  prompts once for the folder in a terminal when none is selected or
+  registered; a failed rebind restores the previous record.
+- `kontor config resolve` is the read-only JSON interface for non-Rust
+  consumers such as the ASMA compatibility entry point and future service or
+  plugin bootstrap. It reports schema version 1, origin (`flag`, `environment`
+  or `registered`), canonical `config_dir`, `project` key/name/identity and the
+  optional registration record; it writes nothing, loads no login environment
+  file and calls no daemon. See [the registration contract](architecture/2026-12-28-11-44-architecture-project-configuration-registration.md)
+  for the schema, consumer inventory and one-way ASMA handoff contract.
 - Never take a settings folder from the current folder or from a repository
-  that is not registered. `kontord`, realm commands, `git-policy` and
-  `git-task-integrate` keep their own explicit selection rules, and a saved
-  snapshot as settings folder lies outside every workspace and keeps its
-  existing behavior.
+  that is not registered, and never read the old ASMA pointer
+  `$XDG_CONFIG_HOME/asma/kontor-config-dir` as a selection; it is migration evidence only. `kontord`, realm
+  commands, `git-policy` and `git-task-integrate` keep their own explicit
+  selection rules, and a saved snapshot as settings folder lies outside every
+  workspace and keeps its existing behavior.
 - Local `kontor` command groups, local operations and `kontor-NAME` helper
   dispatch load the optional `project.cli.env_file` login environment file
   before the multi-threaded runtime starts, so local commands inherit those
@@ -1909,7 +1927,7 @@ Startup reads `<state-root>/.env` only when the selected folder contains
 
 | Location | Holds | Schema; when absent |
 | --- | --- | --- |
-| Selected config folder (§1.1) | Authored settings that vary by project, user or machine: orchestration, tracker, packs, fleet, quota signals and `host.yml` | YAML only; selected with `--config-dir`, `KONTOR_CONFIG_DIR`, or the registered private folder for local `kontor` commands; a missing or invalid folder is refused by name |
+| Selected config folder (§1.1) | Authored settings that vary by project, user or machine: orchestration, tracker, packs, fleet, quota signals and `host.yml` | YAML only; selected with `--config-dir`, `KONTOR_CONFIG_DIR`, or the registered private folder for local `kontor` and workflow-program commands; a missing or invalid folder is refused by name |
 | `<state-root>/kontor.db` | Every versioned specification published through `/v1`: Team Definitions, topology specs, role catalogs, work profiles, team templates, advisor profiles, committee templates, completion profiles, Core Team revisions, connector field/workflow specs; also Team Definition defaults, epic pins and migration evidence, desk, durable-seat, desk-Adam and PR-review records, and the durable capacity ceilings, which are read once at startup | Store migrations through v136; created and migrated at first start |
 | `<state-root>/catalog.db` | The observational work catalog's own database: logical plans, occurrences, content revisions, aliases, explicit/declared associations, sweep pages, generations, diagnostics and conflicts; the separate read-only Jira observation generation, pages, aliases, coverage and tombstones; and the native Paseo projects, workspaces, sessions, census pages and native generation. Separate from `kontor.db`; it never gates scheduling | Catalog schema version 3 (v1 plan tables, `0002_jira_evidence.sql`, `0003_native_census.sql`); created and migrated when `kontord` starts. A failure opens no catalog and leaves governed service untouched |
 | `<state-root>/catalog.json` | Operator-owned effective catalog scope: repositories/worktrees, permitted `.github/plans`, imported operator sources with their IDs and pins, registry path, cadence, scan budget, and an optional read-only `jira` section (project, scope JQL, declared keys, endpoint/credential reference, cadence and bounds). Migrated once from the effective plugin configuration because `launchd` does not inherit its environment | `schemaVersion: 1`, camelCase; absent: the catalog migrates the plugin configuration when one exists, otherwise zero repositories is a valid catalog; absent `jira`: no Jira collector |
@@ -3527,6 +3545,10 @@ A tracked binding uses the approved `master` branch by default. Set
 `--branch` at enrollment for another branch. The configuration can be a
 nested directory in that repository. The tracker reads committed Git
 objects without switching a checkout. Unpublished edits stay local.
+Without `--config-dir` or `KONTOR_CONFIG_DIR`, `bind` uses the verified
+registration or asks once for the folder in a terminal. A repeated identical
+bind is safe and upgrades a legacy unversioned record; a changed binding
+requires `--rebind` and leaves the previous record in place if it fails.
 
 For an independent local folder use `bind` alone. To consume a common
 fleet, pass `--shared-fleet "$FLEET_FILE"` when binding that local project.
@@ -3646,7 +3668,7 @@ reconciliation and verify the outcome independently.
 and returning its exit code:
 
 ```sh
-kontor fleet bind --config-dir PATH [--repository REPO] [--shared-fleet FILE] [--branch BRANCH]
+kontor fleet bind [--config-dir PATH] [--repository REPO] [--shared-fleet FILE] [--branch BRANCH] [--rebind]
 kontor fleet show [--sync]
 kontor fleet resolve --binding-key KEY --host-file HOST [--assignment FILE]
 kontor fleet dispatch --binding-key KEY --host-file HOST --assignment FILE --placement FILE [--observe] [--pin DIGEST] [--supervise | --no-supervise] [--label LABEL]
@@ -3657,7 +3679,10 @@ kontor fleet authorize-recovery --standing-sha256 SHA256 --binding-key KEY
 
 Each takes `--config-dir PATH` or `KONTOR_CONFIG_DIR`, or uses the registered
 private folder with the same flag-variable-registered rule as other local
-commands; `kontor fleet bind` enrolls one folder. A registered project
+commands; `kontor fleet bind` enrolls one folder. Repeating the same bind is
+idempotent, a changed binding requires `--rebind`, and in a terminal with no
+selected or registered folder the bind asks once for the folder. The workflow
+program's direct CLI resolves the same registration for its local actions. A registered project
 folder uses that project's machine selection; any other chosen folder is read
 directly for that call and never changes the machine's saved selection. Naming
 the registered project folder explicitly with `--config-dir` still counts as

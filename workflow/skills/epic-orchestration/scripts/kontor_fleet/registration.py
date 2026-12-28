@@ -1,0 +1,102 @@
+"""Versioned private project registration records (`source.json`).
+
+Schema version 1 carries ``schema_version``, an absolute canonical
+``config_dir``, the project identity digest and ``source`` (``local`` or
+``tracked``). Legacy unversioned records stay readable; every new write uses
+version 1. The Rust resolver in ``crates/kontor-config`` implements the same
+contract for the CLI and service consumers.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import stat
+import tempfile
+from pathlib import Path
+
+from . import guidance
+from .tracking import SelectionError
+
+SCHEMA_VERSION = 1
+MAX_RECORD_BYTES = 64 * 1024
+UNREADABLE_RECORD = (
+    "A project record on this computer is unreadable. Choose the folder with --config-dir."
+)
+_PROJECT_ID = re.compile(r"[0-9a-f]{64}\Z")
+
+
+def validate(value: object) -> dict:
+    """Validate one registration mapping and return it unchanged."""
+    if not isinstance(value, dict) or not all(isinstance(key, str) for key in value):
+        raise SelectionError("Invalid project registration record.")
+    if "schema_version" in value:
+        version = value["schema_version"]
+        if type(version) is not int or version != SCHEMA_VERSION:
+            raise SelectionError("Unsupported project registration schema_version.")
+    folder = value.get("config_dir")
+    if not isinstance(folder, str) or not folder.strip():
+        raise SelectionError("Project registration has no usable config folder.")
+    if not Path(folder).is_absolute():
+        raise SelectionError("Project registration does not name an absolute folder.")
+    project = value.get("project")
+    if not isinstance(project, str) or not _PROJECT_ID.fullmatch(project):
+        raise SelectionError("Project registration has no valid project identity.")
+    source = value.get("source")
+    if source not in {"local", "tracked"}:
+        raise SelectionError("Project registration has an unknown source.")
+    return value
+
+
+def is_legacy(value: dict) -> bool:
+    """Whether a validated mapping predates the versioned record schema."""
+    return "schema_version" not in value
+
+
+def with_version(value: dict) -> dict:
+    """Return a copy carrying schema version 1."""
+    return {**value, "schema_version": SCHEMA_VERSION}
+
+
+def same_binding(left: dict, right: dict) -> bool:
+    """Compare two registrations ignoring only a legacy missing version."""
+    return with_version(validate(left)) == with_version(validate(right))
+
+
+def read(path: Path) -> dict:
+    """Read and validate one private registration record without following links."""
+    try:
+        info = path.lstat()
+    except OSError:
+        raise SelectionError(UNREADABLE_RECORD) from None
+    if not stat.S_ISREG(info.st_mode):
+        raise SelectionError(f"Project record is not a regular file: {path}")
+    if info.st_uid != os.getuid():
+        raise SelectionError(f"Project record is not owned by you: {path}")
+    if info.st_mode & 0o022:
+        raise SelectionError(f"Project record is writable by group or others: {path}")
+    try:
+        value, _ = guidance._json(path, limit=MAX_RECORD_BYTES)
+    except (OSError, ValueError, guidance.GuidanceError):
+        raise SelectionError(UNREADABLE_RECORD) from None
+    return validate(value)
+
+
+def write(path: Path, value: dict) -> None:
+    """Atomically write one private registration record with mode 0600."""
+    validated = with_version(validate(value))
+    write_bytes(
+        path,
+        (json.dumps(validated, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+    )
+
+
+def write_bytes(path: Path, raw: bytes) -> None:
+    """Atomically replace one private record with the exact bytes."""
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with tempfile.TemporaryDirectory(dir=path.parent) as staging:
+        temporary = Path(staging) / path.name
+        temporary.write_bytes(raw)
+        temporary.chmod(0o600)
+        os.replace(temporary, path)

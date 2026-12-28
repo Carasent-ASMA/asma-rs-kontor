@@ -26,6 +26,8 @@ from .apply import _reason, command, watcher_setting  # noqa: E402
 from .project import (  # noqa: E402
     OtherConfiguration,
     Project,
+    SelectionError,
+    Unregistered,
     _digest,
     _fleet,
     _folder,
@@ -57,6 +59,11 @@ def _commands() -> argparse.ArgumentParser:
     sources.add_argument("--repository", type=Path, help="Follow the approved Git branch.")
     sources.add_argument("--shared-fleet", type=Path, help="Use a shared local fleet file.")
     bind.add_argument("--branch", default="master")
+    bind.add_argument(
+        "--rebind",
+        action="store_true",
+        help="Explicitly replace an existing binding for the same project.",
+    )
     show = commands.add_parser("show", help="Report the effective pin without exposing settings.")
     choice = show.add_mutually_exclusive_group()
     choice.add_argument("--sync", action="store_true")
@@ -190,7 +197,7 @@ def _plan_arguments(args: argparse.Namespace) -> tuple[list[str], str | None]:
             if selected and selected.strip():
                 config_dir = Path(selected)
         if config_dir is None:
-            raise ValueError("plan needs --config-dir, KONTOR_CONFIG_DIR or --project-key")
+            config_dir = enrolled()
         project_key = _plan_config_key(config_dir)
     return forwarded, project_key
 
@@ -326,7 +333,21 @@ def _apply_owner(project: Project, label: str | None, folder: Path):
     return _watch_owner(project, label, schema)
 
 
+def _resolved_input(path: Path | None) -> Path | None:
+    """Resolve a relative CLI path once against this invocation's folder.
+
+    The result is absolute without resolving links: ``Project`` still refuses
+    a linked folder by name rather than silently following it.
+    """
+    if path is None:
+        return None
+    return Path(os.path.abspath(path.expanduser()))
+
+
 def run(args: argparse.Namespace):
+    args.config_dir = _resolved_input(args.config_dir)
+    args.repository = _resolved_input(getattr(args, "repository", None))
+    args.shared_fleet = _resolved_input(getattr(args, "shared_fleet", None))
     observe = getattr(args, "observe", False)
     guarded = getattr(args, "guard_dispatch", False)
     if guarded and (observe or args.label is not None or args.pin is not None):
@@ -339,7 +360,14 @@ def run(args: argparse.Namespace):
             )
     guessed = args.config_dir is None
     if guessed:
-        args.config_dir = enrolled()
+        try:
+            args.config_dir = enrolled()
+        except Unregistered:
+            if args.action == "bind":
+                raise SelectionError(
+                    "no project config folder to bind: run `kontor fleet bind --config-dir <path>`"
+                ) from None
+            raise
     if args.action == "edit":
         if args.yes is not None and args.draft is None:
             raise ValueError("A draft is required with --yes.")
@@ -377,7 +405,12 @@ def run(args: argparse.Namespace):
         if args.branch != "master" and not args.repository:
             raise ValueError("Branch requires a repository.")
         project = Project(args.config_dir, create_state=True)
-        pin = project.bind(repo=args.repository, branch=args.branch, shared=args.shared_fleet)
+        pin = project.bind(
+            repo=args.repository,
+            branch=args.branch,
+            shared=args.shared_fleet,
+            rebind=getattr(args, "rebind", False),
+        )
         return project.report(pin)
     if args.action == "defaults":
         from .defaults import update
@@ -628,8 +661,7 @@ def main() -> int:
         selected = os.environ.get("KONTOR_CONFIG_DIR", "").strip()
         if selected:
             args.config_dir = Path(selected)
-    if args.config_dir is None and args.action not in ("apply", "edit", "plan"):
-        parser.error("the following arguments are required: --config-dir")
+    args.config_dir = _resolved_input(args.config_dir)
     if args.action == "plan":
         try:
             return _run_plan(args)
@@ -637,10 +669,26 @@ def main() -> int:
             print(_reason(error), file=sys.stderr)
             return 1
     try:
+        if (
+            args.config_dir is None
+            and args.action == "bind"
+            and sys.stdin.isatty()
+            and sys.stderr.isatty()
+        ):
+            try:
+                args.config_dir = enrolled()
+            except Unregistered:
+                sys.stderr.write("Project configuration folder: ")
+                sys.stderr.flush()
+                answer = sys.stdin.readline().strip()
+                if answer:
+                    args.config_dir = _resolved_input(Path(answer))
         if args.action == "checkpoint":
             from . import tpm_supervision
             from .project_checkpoint import Scope
 
+            if args.config_dir is None:
+                args.config_dir = enrolled()
             return tpm_supervision.main(args.options, scope=Scope(args.config_dir, args.epic))
         result = run(args)
     except (ValueError, KeyError, OSError, sqlite3.Error, direct.yaml.YAMLError) as error:

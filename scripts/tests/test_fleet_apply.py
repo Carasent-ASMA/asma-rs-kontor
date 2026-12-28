@@ -603,7 +603,9 @@ def test_folder_is_only_guessed_when_one_is_registered(kontor, monkeypatch, caps
     record = json.loads(kontor.project.record.read_text())
     kontor.project.record.write_text(json.dumps(dict(record, source="tracked")))
     code, out, _ = standalone(monkeypatch, capsys, "apply")
-    assert code == 1 and "no registered private folders" in json.loads(out)["reason"]
+    missing = json.loads(out)["reason"]
+    assert code == 1 and "registered project config folder is missing" in missing.lower()
+    assert str(other.config.relative_to(kontor.state)) in missing
     kontor.project.record.write_text(json.dumps(record))
     other.record.write_text("broken")
     code, out, err = standalone(monkeypatch, capsys, "apply")
@@ -611,9 +613,9 @@ def test_folder_is_only_guessed_when_one_is_registered(kontor, monkeypatch, caps
     assert "Folder:" not in err
     code, out, _ = standalone(monkeypatch, capsys, "--config-dir", str(kontor.config), "apply")
     assert (code, json.loads(out)) == (0, dict(status="unchanged"))
-    with pytest.raises(SystemExit):
-        standalone(monkeypatch, capsys, "show")
-    assert "required: --config-dir" in capsys.readouterr().err
+    other.record.unlink()
+    code, out, _ = standalone(monkeypatch, capsys, "show")
+    assert code == 0 and json.loads(out)["config_dir"] == str(kontor.project.selected())
 
 
 def test_project_names_the_watcher_that_is_counted(kontor, monkeypatch, capsys):

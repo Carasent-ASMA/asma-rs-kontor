@@ -1,0 +1,367 @@
+//! One resolution rule: explicit flag, then `KONTOR_CONFIG_DIR`, then the
+//! verified private project registration.
+//!
+//! There is no fallback to the working directory, another project, a legacy
+//! ASMA pointer or a saved snapshot. Relative explicit inputs resolve once
+//! against the invocation directory.
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::identity::{ProjectIdentity, project_identity};
+use crate::registration::{Registration, read_registration};
+
+/// No explicit selection and no usable registered folder.
+pub const UNREGISTERED: &str = "no registered project config folder: pass --config-dir, set KONTOR_CONFIG_DIR, or register one with `kontor fleet bind`";
+
+/// How the selected folder was chosen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    /// The explicit `--config-dir` flag.
+    Flag,
+    /// The `KONTOR_CONFIG_DIR` environment variable.
+    Environment,
+    /// One verified private project registration record.
+    Registered,
+}
+
+impl Origin {
+    /// The stable machine spelling used by the read-only JSON interface.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Flag => "flag",
+            Self::Environment => "environment",
+            Self::Registered => "registered",
+        }
+    }
+}
+
+/// One resolved configuration folder and its verified provenance.
+#[derive(Debug, Clone)]
+pub struct Selection {
+    /// The canonical absolute configuration folder.
+    pub root: PathBuf,
+    /// Which precedence step selected it.
+    pub origin: Origin,
+    /// The verified private registration, when selected through the registry.
+    pub registration: Option<Registration>,
+    /// The project identity for a registered folder; explicit selections
+    /// leave entry validation to their consumer or to `verify_project`.
+    pub project: Option<ProjectIdentity>,
+}
+
+/// Resolve with process environment and the current working directory.
+///
+/// # Errors
+/// Returns one short diagnostic naming the problem and only the path that helps.
+pub fn resolve_process(flag: Option<&Path>) -> Result<Selection, String> {
+    let cwd = std::env::current_dir()
+        .ok()
+        .map(|path| path.canonicalize().unwrap_or(path));
+    resolve_with(|name| std::env::var_os(name), flag, cwd.as_deref())
+}
+
+/// Resolve against an injected environment lookup and invocation directory.
+///
+/// `lookup` is called only for `KONTOR_CONFIG_DIR`, `XDG_STATE_HOME` and
+/// `HOME`, and only when the earlier precedence step did not select a folder.
+/// The legacy ASMA pointer is never read.
+///
+/// # Errors
+/// Returns one short diagnostic naming the problem and only the path that helps.
+pub fn resolve_with(
+    lookup: impl Fn(&str) -> Option<OsString>,
+    flag: Option<&Path>,
+    cwd: Option<&Path>,
+) -> Result<Selection, String> {
+    let flag = flag.filter(|path| !path.as_os_str().is_empty());
+    let environment = lookup("KONTOR_CONFIG_DIR")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    if let Some(path) = flag {
+        return Ok(Selection {
+            root: explicit_root(path, cwd)?,
+            origin: Origin::Flag,
+            registration: None,
+            project: None,
+        });
+    }
+    if let Some(path) = environment {
+        return Ok(Selection {
+            root: explicit_root(&path, cwd)?,
+            origin: Origin::Environment,
+            registration: None,
+            project: None,
+        });
+    }
+    registered_config(&lookup, cwd)
+}
+
+/// Resolve a selected folder's project identity for JSON/protocol consumers.
+///
+/// # Errors
+/// Returns the selected entry's validation diagnostic.
+pub fn verify_project(root: &Path) -> Result<ProjectIdentity, String> {
+    project_identity(root)
+}
+
+fn explicit_root(selected: &Path, cwd: Option<&Path>) -> Result<PathBuf, String> {
+    let candidate = if selected.is_absolute() {
+        selected.to_path_buf()
+    } else if let Some(cwd) = cwd {
+        cwd.join(selected)
+    } else {
+        return Err("selected config folder does not exist or cannot be read".to_owned());
+    };
+    let root = candidate
+        .canonicalize()
+        .map_err(|_| "selected config folder does not exist or cannot be read".to_owned())?;
+    if !root.is_dir() {
+        return Err("selected config folder is not a directory".to_owned());
+    }
+    Ok(root)
+}
+
+/// The default state root from the current process environment.
+///
+/// # Errors
+/// Refuses a relative `XDG_STATE_HOME` by name.
+pub fn default_state_root() -> Result<Option<PathBuf>, String> {
+    state_root_from(&|name| std::env::var_os(name))
+}
+
+fn state_root_from(lookup: &impl Fn(&str) -> Option<OsString>) -> Result<Option<PathBuf>, String> {
+    if let Some(value) = lookup("XDG_STATE_HOME").filter(|value| !value.is_empty()) {
+        let root = PathBuf::from(value);
+        if !root.is_absolute() {
+            return Err("XDG_STATE_HOME must be an absolute path".to_owned());
+        }
+        return Ok(Some(root));
+    }
+    Ok(lookup("HOME")
+        .filter(|value| !value.is_empty())
+        .map(|home| PathBuf::from(home).join(".local/state")))
+}
+
+struct Candidate {
+    root: PathBuf,
+    registration: Registration,
+    identity: ProjectIdentity,
+}
+
+fn registered_config(
+    lookup: &impl Fn(&str) -> Option<OsString>,
+    cwd: Option<&Path>,
+) -> Result<Selection, String> {
+    let Some(state) = state_root_from(lookup)? else {
+        return Err(UNREGISTERED.to_owned());
+    };
+    let projects = state.join("kontor").join("projects");
+    let entries = match fs::read_dir(&projects) {
+        Ok(entries) => entries,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Err(UNREGISTERED.to_owned());
+        }
+        Err(_) => {
+            return Err(format!(
+                "registered project records cannot be read: {}",
+                projects.display()
+            ));
+        }
+    };
+    let mut records = Vec::new();
+    for entry in entries {
+        let Ok(entry) = entry else { continue };
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() {
+            continue;
+        }
+        let record = entry.path().join("source.json");
+        match fs::symlink_metadata(&record) {
+            Ok(_) => records.push(record),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => {
+                return Err(format!(
+                    "project record cannot be read: {}",
+                    record.display()
+                ));
+            }
+        }
+    }
+    records.sort();
+    let mut candidates = BTreeMap::new();
+    let mut missing = Vec::new();
+    for record in records {
+        let registration = read_registration(&record)?;
+        if registration.source != "local" {
+            continue;
+        }
+        match verified_folder(registration)? {
+            VerifiedFolder::Missing(folder) => missing.push(folder),
+            VerifiedFolder::Good(candidate) => {
+                candidates
+                    .entry(candidate.root.clone())
+                    .or_insert(candidate);
+            }
+        }
+    }
+    if candidates.is_empty() {
+        if !missing.is_empty() {
+            let list = missing
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(format!(
+                "registered project config folder is missing: {list}"
+            ));
+        }
+        return Err(UNREGISTERED.to_owned());
+    }
+    let choices: Vec<&Candidate> = candidates.values().collect();
+    if choices.len() == 1 {
+        let candidate = choices[0];
+        return Ok(Selection {
+            root: candidate.root.clone(),
+            origin: Origin::Registered,
+            registration: Some(candidate.registration.clone()),
+            project: Some(candidate.identity.clone()),
+        });
+    }
+    let chosen = choose_registered(cwd, &choices)?;
+    Ok(Selection {
+        root: chosen.root.clone(),
+        origin: Origin::Registered,
+        registration: Some(chosen.registration.clone()),
+        project: Some(chosen.identity.clone()),
+    })
+}
+
+enum VerifiedFolder {
+    Missing(PathBuf),
+    Good(Candidate),
+}
+
+fn verified_folder(registration: Registration) -> Result<VerifiedFolder, String> {
+    let folder = registration.config_dir.clone();
+    let metadata = match fs::symlink_metadata(&folder) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(VerifiedFolder::Missing(folder));
+        }
+        Err(_) => {
+            return Err(format!(
+                "registered project config folder cannot be read: {}",
+                folder.display()
+            ));
+        }
+    };
+    if metadata.file_type().is_symlink() {
+        return Err(format!(
+            "registered project config folder is a link: {}",
+            folder.display()
+        ));
+    }
+    if !metadata.is_dir() {
+        return Err(format!(
+            "registered project config folder is not a directory: {}",
+            folder.display()
+        ));
+    }
+    let root = folder.canonicalize().map_err(|_| {
+        format!(
+            "registered project config folder cannot be read: {}",
+            folder.display()
+        )
+    })?;
+    if root != folder {
+        return Err(format!(
+            "registered project config folder does not match its recorded path: {}",
+            folder.display()
+        ));
+    }
+    let identity = project_identity(&root).map_err(|problem| {
+        format!(
+            "registered project config folder cannot be verified: {}: {problem}",
+            root.display()
+        )
+    })?;
+    if identity.identity != registration.project {
+        return Err(format!(
+            "project record does not match the selected project: {}",
+            registration.record_path.display()
+        ));
+    }
+    Ok(VerifiedFolder::Good(Candidate {
+        root,
+        registration,
+        identity,
+    }))
+}
+
+fn project_root(candidate: &Candidate) -> Option<PathBuf> {
+    let catalog = candidate.identity.repository_catalog.as_deref()?;
+    crate::identity::workspace_root_upward(&candidate.root, catalog)
+}
+
+fn choice_list(choices: &[&Candidate]) -> String {
+    choices
+        .iter()
+        .map(|choice| choice.root.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn choose_registered<'a>(
+    cwd: Option<&Path>,
+    choices: &[&'a Candidate],
+) -> Result<&'a Candidate, String> {
+    let list = choice_list(choices);
+    let Some(cwd) = cwd.and_then(|path| path.canonicalize().ok()) else {
+        return Err(format!(
+            "several project config folders are registered; choose one with --config-dir: {list}"
+        ));
+    };
+    let mut matches = Vec::new();
+    for candidate in choices {
+        let Some(root) = project_root(candidate) else {
+            continue;
+        };
+        if cwd.starts_with(&root) {
+            matches.push((root.components().count(), *candidate));
+        }
+    }
+    if matches.is_empty() {
+        return Err(format!(
+            "no registered project config folder contains {}; choose one with --config-dir: {list}",
+            cwd.display()
+        ));
+    }
+    let deepest = matches
+        .iter()
+        .map(|(depth, _)| *depth)
+        .max()
+        .unwrap_or_default();
+    let best: Vec<&Candidate> = matches
+        .into_iter()
+        .filter(|(depth, _)| *depth == deepest)
+        .map(|(_, candidate)| candidate)
+        .collect();
+    match best.as_slice() {
+        [only] => Ok(*only),
+        _ => Err(format!(
+            "several registered project config folders contain {}; choose one with --config-dir: {list}",
+            cwd.display()
+        )),
+    }
+}

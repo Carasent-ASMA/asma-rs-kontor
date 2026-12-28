@@ -223,12 +223,18 @@ fn list_and_open_completion_use_a_registered_config_folder_without_flag() {
     let record_dir = state.path().join("kontor/projects/asma-9807");
     fs::create_dir_all(&record_dir).unwrap();
     let record = record_dir.join("source.json");
+    let identity = kontor_config::verify_project(&fixture.config)
+        .unwrap()
+        .identity;
     fs::write(
         &record,
-        format!(
-            "{{\"config_dir\":\"{}\",\"project\":\"asma-9807\",\"source\":\"local\"}}",
-            fixture.config.display()
-        ),
+        serde_json::json!({
+            "schema_version": 1,
+            "config_dir": fixture.config.canonicalize().unwrap(),
+            "project": identity,
+            "source": "local",
+        })
+        .to_string(),
     )
     .unwrap();
     let mut permissions = fs::metadata(&record).unwrap().permissions();

@@ -17,10 +17,21 @@ fn kontor(path: &Path) -> Command {
     std::fs::create_dir_all(&project).expect("project state");
     let record = project.join("source.json");
     let folder = path.canonicalize().expect("a folder");
+    std::fs::create_dir_all(folder.join("orchestration")).expect("config folder");
+    std::fs::write(
+        folder.join("orchestration/orchestration.yml"),
+        "schema_version: 1\nproject:\n  key: EXM\n  resource_roots:\n    project: example-org/example-project\n",
+    )
+    .expect("project entry");
+    let identity = kontor_config::verify_project(&folder)
+        .expect("project identity")
+        .identity;
     std::fs::write(
         &record,
         serde_json::json!({
+            "schema_version": 1,
             "config_dir": folder.to_str().expect("utf-8 path"),
+            "project": identity,
             "source": "local",
         })
         .to_string(),
