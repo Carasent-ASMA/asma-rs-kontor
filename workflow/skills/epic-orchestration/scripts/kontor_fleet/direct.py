@@ -14,7 +14,7 @@ import re
 import subprocess
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path, PureWindowsPath
 from typing import cast
 
@@ -119,6 +119,10 @@ def _index(value: object, key: str) -> dict[str, Document]:
 class _UniqueKeyLoader(getattr(yaml, "CSafeLoader", yaml.SafeLoader)):
     """Reject conflicting mapping entries before selecting any route."""
 
+    def __init__(self, stream, *, entry=False):
+        super().__init__(stream)
+        self.entry = entry
+
     def construct_mapping(
         self, node: yaml.nodes.MappingNode, deep: bool = False
     ) -> dict[object, object]:
@@ -136,13 +140,16 @@ class _UniqueKeyLoader(getattr(yaml, "CSafeLoader", yaml.SafeLoader)):
             keys.add(key)
         return super().construct_mapping(node, deep=deep)
 
-
-class _EntryLoader(_UniqueKeyLoader):
-    """Match Rust YAML scalar types for the project entry only."""
-
     def resolve(self, kind, value, implicit):
+        """Apply YAML core scalar typing only to the project entry."""
         tag = super().resolve(kind, value, implicit)
-        if kind is yaml.ScalarNode and implicit[0]:
+        if self.entry and kind is yaml.ScalarNode and implicit[0]:
+            if re.fullmatch(r"[+-]?0[0-9]+", value):
+                return "tag:yaml.org,2002:str"
+            if re.fullmatch(r"[+-]?0o[0-7]+", value):
+                return "tag:yaml.org,2002:int"
+            if re.fullmatch(r"[+-]?[0-9]+(?:[.][0-9]*)?[eE][+-]?[0-9]+", value):
+                return "tag:yaml.org,2002:float"
             if (tag == "tag:yaml.org,2002:timestamp"
                     or (tag == "tag:yaml.org,2002:bool" and value.lower() not in {"true", "false"})
                     or (tag in {"tag:yaml.org,2002:int", "tag:yaml.org,2002:float"}
@@ -154,14 +161,14 @@ class _EntryLoader(_UniqueKeyLoader):
 def load_entry(data: bytes) -> dict:
     """Keep policy and tooling YAML on their existing loaders."""
     try:
-        return _mapping(yaml.load(data, Loader=_EntryLoader))
+        return _mapping(copy.deepcopy(_parsed(data, entry=True)))
     except yaml.YAMLError:
         raise DirectRouteError("Invalid YAML configuration.") from None
 
 
 @lru_cache(maxsize=32)
-def _parsed(data: bytes) -> object:
-    return yaml.load(data, Loader=_UniqueKeyLoader)
+def _parsed(data: bytes, *, entry: bool = False) -> object:
+    return yaml.load(data, Loader=partial(_UniqueKeyLoader, entry=entry))
 
 
 def load_settings(data: bytes) -> object:

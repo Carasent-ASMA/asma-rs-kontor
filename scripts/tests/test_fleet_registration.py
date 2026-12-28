@@ -548,7 +548,7 @@ def test_invalid_source_and_linked_project_are_refused(tmp_path, monkeypatch):
         enrolled()
 
 
-@pytest.mark.parametrize("key", ["ON", "NO", "2026-12-28", "1_000"])
+@pytest.mark.parametrize("key", ["ON", "NO", "2026-12-28", "1_000", "010"])
 def test_identity_uses_yaml_core_strings(tmp_path, monkeypatch, key):
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path.resolve()))
     config = configure(tmp_path / "one", "ONE").resolve()
@@ -566,6 +566,7 @@ def test_explicit_input_preserves_parent_traversal_and_refuses_empty(tmp_path, m
     config = configure(tmp_path / "inner/config", "ONE").resolve()
     (tmp_path / "link").symlink_to(config)
     assert _resolved_input(tmp_path / "link/../config") == config
+    assert _resolved_input(config / "orchestration/..") == config
     monkeypatch.setattr(sys, "argv", ["kontor_fleet", "--config-dir", "", "show"])
     with pytest.raises(SystemExit) as refused:
         main()
@@ -591,3 +592,37 @@ def test_missing_selector_names_recovery_without_writing(tmp_path, monkeypatch):
     with pytest.raises(SelectionError, match="show --sync"):
         project.selected()
     assert not project.selector.exists()
+
+
+def test_entry_cache_isolated_from_settings_and_mutable_callers():
+    from kontor_fleet import direct
+    direct._parsed.cache_clear()
+    raw = b"key: ON"
+    first = direct.load_entry(raw)
+    assert first["key"] == "ON"
+    first["key"] = "changed"
+    assert direct.load_entry(raw)["key"] == "ON"
+    assert direct.load_settings(raw)["key"] is True
+    assert direct._parsed.cache_info().hits == 1
+    assert direct._parsed.cache_info().misses == 2
+
+
+@pytest.mark.parametrize("key", ["0o17", "1e3"])
+def test_identity_rejects_yaml_core_number(key):
+    from kontor_fleet import direct
+    assert not isinstance(direct.load_entry(f"key: {key}".encode())["key"], str)
+    assert direct.load_entry(f"key: '{key}'".encode())["key"] == key
+
+
+def test_published_mirror_failure_reports_active_binding(tmp_path, monkeypatch):
+    from kontor_fleet import tracking
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path.resolve()))
+    project = Project(configure(tmp_path / "project", "ONE").resolve())
+    def fail(*args):
+        raise OSError("mirror unavailable")
+    with monkeypatch.context() as local:
+        local.setattr(tracking, "write_selection", fail)
+        with pytest.raises(SelectionError, match="active.*bind"):
+            project.bind()
+    assert enrolled() == project.config
+    assert project.bind() == project.selected()

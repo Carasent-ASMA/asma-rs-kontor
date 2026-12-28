@@ -62,11 +62,7 @@ impl World {
         if workspace {
             fs::write(base.join("modules.yml"), "version: 1\nmodules: []\n").unwrap();
         }
-        let config = if workspace {
-            base.join("config")
-        } else {
-            base.join("config")
-        };
+        let config = base.join("config");
         fs::create_dir_all(config.join("orchestration")).unwrap();
         let roots_yaml = roots
             .iter()

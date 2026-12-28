@@ -348,6 +348,8 @@ def _resolved_input(path: Path | None) -> Path | None:
     if path is None:
         return None
     absolute = path.expanduser().absolute()
+    if absolute.name == "..":
+        return absolute.resolve()
     return absolute.parent.resolve() / absolute.name
 
 

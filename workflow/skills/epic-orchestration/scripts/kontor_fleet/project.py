@@ -180,7 +180,7 @@ def _workspace_root(folder: Path) -> Path | None:
     return None
 
 
-def enrolled() -> Path:
+def enrolled(*, published: tuple[Path, Path] | None = None, task: bool = False) -> Path:
     """The verified local project folder registered on this computer.
 
     Missing registrations still count toward ambiguity. Only a positive
@@ -246,20 +246,37 @@ def enrolled() -> Path:
             "This computer has no registered private folders. Choose one with --config-dir."
         )
     unavailable = missing | tracked
+    # A verified release belongs to its source repository, never the
+    # snapshot cache. Count it before applying the single-folder shortcut.
+    release = None
+    if published is not None:
+        repo, pin = published
+        identity = _entry_identity(pin)
+        same = [folder for folder in found if _entry_identity(folder) == identity]
+        if len(same) > 1:
+            raise SelectionError("Ambiguous registrations for the published project.")
+        release = pin if task or not same else same[0]
+        if not same:
+            found.add(pin)
     if len(found) == 1 and not unavailable:
-        return next(iter(found))
+        return release or next(iter(found))
     detail = ""
     if unavailable:
         detail = ". Unavailable or tracked: " + ", ".join(map(str, sorted(unavailable)))
     cwd = Path.cwd().resolve()
     matches: list[tuple[int, Path]] = []
+    if published is not None and release is not None and cwd.is_relative_to(repo):
+        matches.append((len(repo.parts), release))
     for folder in sorted(found):
+        if published is not None and folder == pin:
+            continue
         root = _workspace_root(folder)
         if root is not None and cwd.is_relative_to(root):
-            matches.append((len(root.parts), folder))
+            target = release if published is not None and folder in same else folder
+            matches.append((len(root.parts), target or folder))
     if matches:
         deepest = max(depth for depth, _ in matches)
-        best = [folder for depth, folder in matches if depth == deepest]
+        best = sorted({folder for depth, folder in matches if depth == deepest})
         if len(best) == 1:
             # An offline folder may be several levels below its catalog.
             # Never infer the scope from just the immediate parent.
@@ -267,6 +284,10 @@ def enrolled() -> Path:
             if any(path.is_relative_to(root) and path != best[0] for path in unavailable):
                 raise SelectionError("Matching project unavailable. Choose one with --config-dir" + detail)
             return best[0]
+    if published is not None:
+        raise SelectionError(
+            "Conflicting published and local projects. Run inside the matching workspace." + detail
+        )
     choices = ", ".join(str(folder) for folder in sorted(found))
     raise SelectionError(
         f"This computer has {len(found)} registered private folders. "
@@ -476,7 +497,12 @@ class Project:
             # source.json is the commit point. Until its compatibility mirror
             # is durable, every reader can recover the selected pin here.
             registration.write(self.record, dict(source, pending_snapshot=pin.name))
-            self._finish_publication(source, pin)
+            try:
+                self._finish_publication(source, pin)
+            except (OSError, SelectionError) as exc:
+                raise SelectionError(
+                    "The new configuration is active. Repeat fleet bind to finish the selector update."
+                ) from exc
             return pin
 
     def _finish_publication(self, source: dict, pin: Path) -> None:
