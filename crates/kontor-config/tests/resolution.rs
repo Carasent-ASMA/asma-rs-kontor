@@ -477,7 +477,10 @@ fn missing_workspace_does_not_redirect_to_another_project() {
     world.register("one", &a);
     world.register("two", &b);
     fs::rename(&a.config, a.root.join("offline")).unwrap();
-    assert!(world.resolve(None, Some(&a.root)).is_err());
+    for cwd in [&a.root, &world.base] {
+        let error = world.resolve(None, Some(cwd)).unwrap_err();
+        assert!(error.contains(&a.config.display().to_string()), "{error}");
+    }
     assert_eq!(world.resolve(None, Some(&b.root)).unwrap().root, b.config);
 }
 

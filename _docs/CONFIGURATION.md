@@ -63,10 +63,11 @@ Kontor YAML; a harness-owned file is a generated projection instead.
   (state root `XDG_STATE_HOME` or `~/.local/state`). Schema version 1 records
   carry `schema_version`, the absolute canonical `config_dir`, the project
   identity digest and `source`; legacy unversioned records remain readable and
-  upgrade atomically on a repeated same binding or an explicit rebind. A record
-  whose folder is missing or whose `source` is not `local` (for example
-  `tracked`) is skipped when another good record exists; if none remains, a
-  missing local folder is named by path instead of reported as unregistered.
+  upgrade atomically on a repeated bind. Missing and tracked folders still
+  count when determining project scope. A surviving local folder requires a
+  matching workspace when there are other registrations. If an unavailable
+  or tracked project could also own that workspace, specify the folder
+  explicitly. Diagnostics list the unavailable and tracked paths.
   A relative-path, malformed, unsupported-version, unreadable, symlinked,
   foreign-owned or group/other-writable record refuses the selection by name,
   even when another good record exists. A folder whose path changed, is a link,
@@ -78,10 +79,11 @@ Kontor YAML; a harness-owned file is a generated projection instead.
   workflow program's `bind`; no other command registers a folder.
   `kontor fleet bind` accepts `--rebind` for an explicit changed binding and
   prompts once for the folder in a terminal when none is selected or
-  registered; a failed rebind restores the previous record.
+  registered. Local rebind validates first, then publishes the new folder and
+  selected snapshot together. Repeating the bind completes an interrupted
+  selector update. A tracked repository or branch change is unsupported.
 - `kontor config resolve` is the read-only JSON interface for non-Rust
-  consumers such as the ASMA compatibility entry point and future service or
-  plugin bootstrap. It reports schema version 1, origin (`flag`, `environment`
+  consumers. The ASMA Python CLI uses the matching workflow pack resolver. It reports schema version 1, origin (`flag`, `environment`
   or `registered`), canonical `config_dir`, `project` key/name/identity and the
   optional registration record; it writes nothing, loads no login environment
   file and calls no daemon. See [the registration contract](architecture/2026-12-28-11-44-architecture-project-configuration-registration.md)

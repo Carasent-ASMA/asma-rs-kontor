@@ -274,14 +274,27 @@ fn registered_config(
             project: Some(candidate.identity.clone()),
         });
     }
-    let chosen = choose_registered(cwd, &choices)?;
+    let unavailable = |message: String| {
+        if missing.is_empty() {
+            return message;
+        }
+        let paths = missing
+            .iter()
+            .map(|folder| folder.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("{message}. Unavailable or tracked: {paths}")
+    };
+    let chosen = choose_registered(cwd, &choices).map_err(unavailable)?;
     // An unavailable config can sit several levels below its catalog.
     if let Some(root) = project_root(chosen)
         && missing
             .iter()
             .any(|path| path != &chosen.root && path.starts_with(&root))
     {
-        return Err("a matching project is unavailable; choose one with --config-dir".into());
+        return Err(unavailable(
+            "a matching project is unavailable; choose one with --config-dir".into(),
+        ));
     }
     Ok(Selection {
         root: chosen.root.clone(),

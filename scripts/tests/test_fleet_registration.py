@@ -426,9 +426,10 @@ def test_missing_workspace_never_selects_a_foreign_default(tmp_path, monkeypatch
         file.write_text(yaml.safe_dump(doc))
         Project(config).bind()
     (tmp_path / "ONE/config").rename(tmp_path / "ONE/offline")
-    monkeypatch.chdir(tmp_path / "ONE")
-    with pytest.raises(SelectionError):
-        enrolled()
+    for cwd in (tmp_path / "ONE", tmp_path):
+        monkeypatch.chdir(cwd)
+        with pytest.raises(SelectionError, match="ONE/config"):
+            enrolled()
     monkeypatch.chdir(tmp_path / "TWO")
     assert enrolled() == (tmp_path / "TWO/config").resolve()
 
@@ -580,3 +581,13 @@ def test_invalid_extra_fields_fail_closed(tmp_path, monkeypatch, extension):
     project.record.write_text("{" + extension + "," + project.record.read_text()[1:])
     with pytest.raises(SelectionError):
         enrolled()
+
+
+def test_missing_selector_names_recovery_without_writing(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path.resolve()))
+    project = Project(configure(tmp_path / "one", "ONE").resolve())
+    project.bind()
+    project.selector.unlink()
+    with pytest.raises(SelectionError, match="show --sync"):
+        project.selected()
+    assert not project.selector.exists()

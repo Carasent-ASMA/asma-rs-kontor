@@ -75,10 +75,11 @@ Symlinked records or folders and paths that resolve somewhere else are refused.
 
 `Project.bind()` / `python -m kontor_fleet bind` / `kontor fleet bind` writes
 schema version 1. Repeating the same binding is idempotent and upgrades a legacy
-unversioned record to version 1. Changing `config_dir`, `source`,
-`shared_fleet`, repository or branch requires explicit `--rebind`
-(`bind(rebind=True)`); without it the existing record is left byte-for-byte
-unchanged. Local binding validates a retained snapshot before replacing
+unversioned record to version 1. Older binaries can inspect the upgraded
+record but may reject a repeat bind. Preserve the original record and
+matching selector for rollback. A changed local folder or shared fleet
+requires explicit `--rebind` (`bind(rebind=True)`). Source type, tracked
+repository and branch changes are refused. Preserve the existing enrollment. Local binding validates a retained snapshot before replacing
 `source.json` with the new folder and its snapshot in one operation. An
 interruption before replacement leaves the old selection intact. After
 replacement, readers use `pending_snapshot` until the writer updates the
@@ -187,9 +188,10 @@ must consume this interface without creating a second registry or pointer:
 
 1. Keep explicit `--config-dir` and `KONTOR_CONFIG_DIR` precedence, resolving a
    relative input once.
-2. When neither is present, invoke the installed `kontor config resolve` with
-   the inherited environment and working directory and consume its JSON
-   `config_dir`, `project.key` and `project.identity`. Do not read
+2. When neither is present, use `kontor_fleet.project.enrolled()` from the
+   matching workflow pack for local projects. Verify a pre-existing published
+   release separately against its enrollment and immutable Git tree. Refuse
+   conflicting projects. Do not read
    `$XDG_CONFIG_HOME/asma/kontor-config-dir` as a fallback; treat it only as
    migration evidence when offering an operator an explicit move to `kontor
    fleet bind --config-dir <path>`.

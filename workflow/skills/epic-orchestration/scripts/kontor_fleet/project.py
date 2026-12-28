@@ -248,6 +248,9 @@ def enrolled() -> Path:
     unavailable = missing | tracked
     if len(found) == 1 and not unavailable:
         return next(iter(found))
+    detail = ""
+    if unavailable:
+        detail = ". Unavailable or tracked: " + ", ".join(map(str, sorted(unavailable)))
     cwd = Path.cwd().resolve()
     matches: list[tuple[int, Path]] = []
     for folder in sorted(found):
@@ -262,12 +265,12 @@ def enrolled() -> Path:
             # Never infer the scope from just the immediate parent.
             root = Path(*cwd.parts[:deepest])
             if any(path.is_relative_to(root) and path != best[0] for path in unavailable):
-                raise SelectionError("Matching project unavailable. Choose one with --config-dir.")
+                raise SelectionError("Matching project unavailable. Choose one with --config-dir" + detail)
             return best[0]
     choices = ", ".join(str(folder) for folder in sorted(found))
     raise SelectionError(
         f"This computer has {len(found)} registered private folders. "
-        f"Choose one with --config-dir: {choices}"
+        f"Choose one with --config-dir: {choices}{detail}"
     )
 
 
@@ -544,7 +547,13 @@ class Project:
         source = self._profile()
         if "pending_snapshot" in source:
             return self._retained(source["pending_snapshot"], source)
-        info = self.selector.lstat()
+        try:
+            info = self.selector.lstat()
+        except FileNotFoundError:
+            raise SelectionError(
+                f"Missing saved selection at {self.selector}. "
+                "Check the registered folder before running kontor fleet show --sync."
+            ) from None
         if info.st_uid != os.getuid() or info.st_nlink != 1 or info.st_mode & 0o077:
             raise SelectionError("Unsafe project selector.")
         raw = _regular(self.selector).decode("utf-8").removesuffix("\n")
