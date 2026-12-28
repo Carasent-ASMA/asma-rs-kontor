@@ -233,6 +233,7 @@ fn registered_config(
     let mut candidates = BTreeMap::new();
     let mut missing = Vec::new();
     let mut tracked = Vec::new();
+    let mut changed = Vec::new();
     for record in records {
         let registration = read_registration(&record)?;
         if registration.source != "local" {
@@ -241,6 +242,7 @@ fn registered_config(
         }
         match verified_folder(registration)? {
             VerifiedFolder::Missing(folder) => missing.push(folder),
+            VerifiedFolder::Changed(folder) => changed.push(folder),
             VerifiedFolder::Good(candidate) => {
                 candidates
                     .entry(candidate.root.clone())
@@ -248,7 +250,18 @@ fn registered_config(
             }
         }
     }
+    // A folder with contradictory owners cannot be chosen even when
+    // one of the records still matches its current entry.
+    for folder in changed.iter().chain(&tracked) {
+        candidates.remove(folder);
+    }
     if candidates.is_empty() {
+        if let Some(folder) = changed.first() {
+            return Err(format!(
+                "project record does not match the selected project: {}",
+                folder.display()
+            ));
+        }
         if !missing.is_empty() {
             let list = missing
                 .iter()
@@ -262,6 +275,7 @@ fn registered_config(
         return Err(UNREGISTERED.to_owned());
     }
     missing.extend(tracked);
+    missing.extend(changed);
     let choices: Vec<&Candidate> = candidates.values().collect();
     // An offline registration still owns its scope. With more than one
     // registration, demand positive workspace evidence even for the last survivor.
@@ -306,6 +320,7 @@ fn registered_config(
 
 enum VerifiedFolder {
     Missing(PathBuf),
+    Changed(PathBuf),
     Good(Candidate),
 }
 
@@ -354,10 +369,7 @@ fn verified_folder(registration: Registration) -> Result<VerifiedFolder, String>
         )
     })?;
     if identity.identity != registration.project {
-        return Err(format!(
-            "project record does not match the selected project: {}",
-            registration.record_path.display()
-        ));
+        return Ok(VerifiedFolder::Changed(root));
     }
     Ok(VerifiedFolder::Good(Candidate {
         root,

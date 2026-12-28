@@ -72,7 +72,10 @@ Kontor YAML; a harness-owned file is a generated projection instead.
   foreign-owned or group/other-writable record refuses the selection by name,
   even when another good record exists. A folder whose path changed, is a link,
   or whose entry `project.key`/`resource_roots` identity differs from the
-  record refuses by name. One registered folder is taken. With several, the
+  record cannot select that project. A changed identity or conflicting
+  ownership keeps the affected folder unavailable. An unrelated project
+  can still resolve inside its own unambiguous workspace.
+  One registered folder is taken. With several, the
   command takes the registered folder whose workspace contains the current
   folder (longest match), and otherwise refuses and names the choices. With
   none it says so in one line and names `kontor fleet bind`, which starts the
@@ -81,7 +84,11 @@ Kontor YAML; a harness-owned file is a generated projection instead.
   prompts once for the folder in a terminal when none is selected or
   registered. Local rebind validates first, then publishes the new folder and
   selected snapshot together. Repeating the bind completes an interrupted
-  selector update. A tracked repository or branch change is unsupported.
+  selector update. Rebinding moves an existing project. It never transfers
+  ownership of a folder to a different project. After a change to the key
+  or resource roots, restore the original identity or bind the new project
+  in a separate folder. Keep the previous registration and history.
+  A tracked repository or branch change is unsupported.
 - `kontor config resolve` is the read-only JSON interface for non-Rust
   consumers. The ASMA Python CLI uses the matching workflow pack resolver. It reports schema version 1, origin (`flag`, `environment`
   or `registered`), canonical `config_dir`, `project` key/name/identity and the

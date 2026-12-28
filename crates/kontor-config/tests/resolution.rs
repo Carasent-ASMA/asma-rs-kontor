@@ -577,3 +577,21 @@ fn explicit_inputs_share_physical_path_and_home_semantics() {
     .unwrap();
     assert_eq!(selected.root, world.home.join("config"));
 }
+
+#[test]
+fn stale_identity_only_blocks_the_affected_workspace() {
+    let world = World::new();
+    let a = world.project("one", "ONE", &[("project", "org/one")], true);
+    let b = world.project("two", "TWO", &[("project", "org/two")], true);
+    world.register("one", &a);
+    world.register("two", &b);
+    let changed = world.project("one", "ONE", &[("project", "org/moved")], true);
+    for duplicate in [false, true] {
+        if duplicate {
+            world.register("changed", &changed);
+        }
+        assert!(world.resolve(None, Some(&a.root)).is_err());
+        assert!(world.resolve(None, Some(&world.base)).is_err());
+        assert_eq!(world.resolve(None, Some(&b.root)).unwrap().root, b.config);
+    }
+}

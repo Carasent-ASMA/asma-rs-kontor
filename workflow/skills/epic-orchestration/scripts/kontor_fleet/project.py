@@ -189,7 +189,8 @@ def enrolled(*, published: tuple[Path, Path] | None = None, task: bool = False) 
     """
     found: set[Path] = set()
     missing: set[Path] = set()
-    tracked: dict[Path, str] = {}
+    tracked: dict[Path, set[str]] = {}
+    changed: set[Path] = set()
     projects = _state_root() / "kontor/projects"
     try:
         entries = sorted(projects.iterdir())
@@ -204,9 +205,7 @@ def enrolled(*, published: tuple[Path, Path] | None = None, task: bool = False) 
         value = registration.read(record)
         folder = Path(value["config_dir"])
         if value["source"] != "local":
-            if folder in tracked and tracked[folder] != value["project"]:
-                raise SelectionError("Conflicting tracked registrations.")
-            tracked[folder] = value["project"]
+            tracked.setdefault(folder, set()).add(value["project"])
             continue
         try:
             info = folder.lstat()
@@ -234,11 +233,17 @@ def enrolled(*, published: tuple[Path, Path] | None = None, task: bool = False) 
                 f"Registered project config folder does not match its recorded path: {folder}"
             )
         if _entry_identity(folder) != value["project"]:
-            raise SelectionError(
-                f"Project record does not match the selected project: {record}"
-            )
+            changed.add(folder)
+            continue
         found.add(folder)
+    # Keep conflicting records intact. None of their owners can establish
+    # an automatic default, even if one agrees with the current file.
+    found.difference_update(changed, tracked)
     if not found and published is None:
+        if changed:
+            raise SelectionError(
+                f"Project record does not match the selected project: {min(changed)}"
+            )
         if missing:
             paths = ", ".join(str(path) for path in sorted(missing))
             raise SelectionError(f"Registered project config folder is missing: {paths}")
@@ -247,7 +252,7 @@ def enrolled(*, published: tuple[Path, Path] | None = None, task: bool = False) 
         raise Unregistered(
             "This computer has no registered private folders. Choose one with --config-dir."
         )
-    unavailable = missing | tracked.keys()
+    unavailable = missing | changed | tracked.keys()
     # A verified release belongs to its source repository, never the
     # snapshot cache. Count it before applying the single-folder shortcut.
     release = None
@@ -287,13 +292,14 @@ def enrolled(*, published: tuple[Path, Path] | None = None, task: bool = False) 
             # project. A missing or unrelated nested project still blocks.
             conflicts = {path for path in unavailable if path.is_relative_to(root) and path != best[0]}
             if published is not None and best[0] == pin and root == repo:
-                conflicts = {path for path in conflicts if path in missing or tracked.get(path) != identity}
+                conflicts = {path for path in conflicts
+                             if path in missing or path in changed or tracked.get(path) != {identity}}
             if conflicts:
                 raise SelectionError("Matching project unavailable. Choose one with --config-dir" + detail)
             return best[0]
     if published is not None:
         raise SelectionError(
-            "Conflicting published and local projects. Run inside the matching workspace." + detail
+            "Conflicting published and local projects. Run inside the matching workspace" + (detail or ".")
         )
     choices = ", ".join(str(folder) for folder in sorted(found))
     raise SelectionError(
@@ -430,7 +436,19 @@ class Project:
         lock = self.state / "enrollment"
         lock.mkdir(mode=0o700, exist_ok=True)
         _private(lock)
-        with tracking.selection_lock(lock / "lock"):
+        # Serialize the ownership check across identities as well as
+        # across writers for this project. Rebinding can move a project,
+        # but never transfers another project's folder or its history.
+        with tracking.selection_lock(self.state), tracking.selection_lock(lock / "lock"):
+            for directory in self.state.parent.iterdir():
+                other = directory / "source.json"
+                if directory == self.state or not os.path.lexists(other):
+                    continue
+                if registration.read(other)["config_dir"] == str(self.config):
+                    raise OtherConfiguration(
+                        "This folder belongs to another project. Restore its original "
+                        "key and resource roots or bind the new project in a separate folder."
+                    )
             created = not os.path.lexists(self.record)
             if not repo:
                 return self._bind_local(source, created, rebind)

@@ -610,7 +610,7 @@ def test_entry_cache_isolated_from_settings_and_mutable_callers():
     assert direct._parsed.cache_info().misses == 2
 
 
-@pytest.mark.parametrize("key", ["0o17", "1e3", ".5e1", "-.5e1", "+.5E1"])
+@pytest.mark.parametrize("key", ["0o17", "1e3", ".5e1", "-.5e1", "+.5E1", "+.5", "-.5"])
 def test_identity_rejects_yaml_core_number(key):
     from kontor_fleet import direct
     assert not isinstance(direct.load_entry(f"key: {key}".encode())["key"], str)
@@ -659,3 +659,44 @@ def test_published_and_unavailable_registrations(tmp_path, monkeypatch, kind):
         else:
             assert enrolled(published=(repo, pin), task=task) == pin
     assert project.record.read_bytes() == before
+
+
+@pytest.mark.parametrize("tracked", [False, True])
+def test_identity_change_never_reclaims_a_bound_folder(tmp_path, monkeypatch, tracked):
+    root = tmp_path.resolve()
+    monkeypatch.setenv("XDG_STATE_HOME", str(root))
+    original = Project(configure(root / "one/config", "ONE"))
+    original.bind()
+    if tracked:
+        write_record(original, dict(binding_record(original), source="tracked"))
+    saved = original.record.read_bytes()
+    other = configure(root / "two/config", "TWO")
+    (other.parent / "modules.yml").write_text("version: 1\nmodules: []\n")
+    entry = other / "orchestration/orchestration.yml"
+    doc = yaml.safe_load(entry.read_text())
+    doc["project"]["repository_catalog"] = "modules.yml"
+    entry.write_text(yaml.safe_dump(doc))
+    Project(other).bind()
+    entry = original.config / "orchestration/orchestration.yml"
+    doc = yaml.safe_load(entry.read_text())
+    doc["project"]["resource_roots"]["project"] = "org/CHANGED"
+    entry.write_text(yaml.safe_dump(doc))
+    changed = Project(original.config)
+    for flag in (False, True):
+        with pytest.raises(SelectionError, match="another project"):
+            changed.bind(rebind=flag)
+    assert not changed.record.exists()
+    assert saved == original.record.read_bytes()
+    monkeypatch.chdir(other.parent)
+    assert enrolled() == other
+    monkeypatch.chdir(original.config.parent)
+    with pytest.raises(SelectionError):
+        enrolled()
+    # Preserve and isolate an existing pair of contradictory legacy records.
+    changed.state.mkdir(exist_ok=True)
+    write_record(changed, dict(binding_record(changed), source="tracked" if tracked else "local"))
+    with pytest.raises(SelectionError):
+        enrolled()
+    monkeypatch.chdir(other.parent)
+    assert enrolled() == other
+    assert saved == original.record.read_bytes()
