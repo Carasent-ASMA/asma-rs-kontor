@@ -236,7 +236,7 @@ def snapshot(
     if bundle_pin:
         if bundle_role == "SWE":
             metadata = verified_qa.swe_metadata(
-                Path(place["swe_bundle"]), root, place["commit"], bundle_pin
+                Path(place["swe_bundle"]), root, place["commit"], bundle_pin, resume=allow_descendant
             )
             baseline = metadata.get("Instruction-Baseline-Commit") or place["commit"]
             identity = verified_qa.writer_checkout(
@@ -2033,7 +2033,8 @@ def session(
         or evidence.get("started") is not True
         or type(evidence.get("seq")) is not int
         or evidence.get("error") != expected_error
-        or any(evidence.get(k) != place[k] for k in ("workspace_id", "cwd"))
+        or evidence.get("workspace_id") != place["workspace_id"]
+        or evidence.get("cwd") != place.get("session_cwd", place["cwd"])
         or any(evidence.get(k) != attempt[k] for k in ("provider", "model", "mode", "effort"))
     ):
         raise ValueError("Native turn evidence changed.")

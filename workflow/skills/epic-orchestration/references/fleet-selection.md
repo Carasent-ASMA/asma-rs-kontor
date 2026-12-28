@@ -167,9 +167,22 @@ same correction reuses that goal, intent ID and reserved readiness/order
 message IDs. Reconcile the existing reservation and timeline before repeating;
 a changed intent, placement, route or message ID is refused without an effect.
 
-The failed assignment must have a recorded failed result and matching
-evidence, and every rejection-history entry must match its recorded failed
-result. The new brief must contain the confirmed findings and rejected
+If the worker session lives in a separate catalog worktree, include the same
+`module_placement` object in the failed review evidence and correction intent.
+Its `catalog` and `catalog_commit` must match the verified workspace and
+`module` must equal the pinned checkout. Verify both worktrees, the original
+worker and the native workspace before sending. The writer snapshot always
+uses the module. A missing or changed binding stops the correction.
+
+Include the absolute `evidence_path` of the independent failure receipt.
+The dispatcher checks its digest against the failed result, its executor
+against the original worker, and `evidence.revision` against the rejected
+commit. Every rejection-history entry must match its recorded failure.
+The dispatcher consumes each failure once. A retry uses the same goal and
+fixed deadline. A native assignment without a reservation must already
+have separate `Baseline: <commit>` and `Expires: <UTC deadline>` lines in
+the pinned original order. Hold if that evidence is unavailable.
+The new brief must contain the confirmed findings and rejected
 revision, and its placement must pin the rejected commit. Its original expiry
 and remaining budget cannot exceed the original assignment, and the
 placement window cannot exceed that budget. A SWE correction additionally
@@ -178,7 +191,7 @@ original qualified commit as its instruction baseline and matching original
 workspace/module guidance digests. The predecessor is either the recorded
 dispatch reservation for that failed goal or, for a native SWE incident with
 no dispatch row, the exact closed, unarchived original SWE seat carrying
-role/task/epic/orchestration labels and no operation/attempt labels. The
+role/task/orchestration labels and the epic label only for an epic and no operation/attempt labels. The
 native route also requires the unique completed structured parent prompt
 matching the immutable pinned prompt digest, any later parent hint ordering,
 independently proven terminal native work, live parent and watcher grant, and

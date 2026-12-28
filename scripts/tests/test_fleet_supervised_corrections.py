@@ -182,6 +182,11 @@ class SweBundleGuardTests(unittest.TestCase):
             "swe_digest": self.digest,
         }
 
+    def test_runtime_overrides_and_ordinary_files_are_distinct(self):
+        for name in ("opencode.jsonc", "pkg/.mcp.json", "sub/.codex/config.toml"):
+            self.assertTrue(verified_qa._swe_instruction_path(name), name)
+        self.assertFalse(verified_qa._swe_instruction_path(".github/workflows/test.yml"))
+
     def test_pin_metadata_and_strict_checkout_bind_the_exact_identity(self):
         metadata = verified_qa.swe_metadata(
             self.bundle, self.cwd, self.commit, self.digest
@@ -215,6 +220,9 @@ class SweBundleGuardTests(unittest.TestCase):
             self.cwd, self.commit, allow_work_changes=True, baseline=self.original
         )
         self.assertEqual(resumed["head"], head)
+        verified_qa.swe_metadata(self.bundle, self.cwd, self.commit, self.digest, resume=True)
+        with self.assertRaises(ValueError):
+            verified_qa.swe_metadata(self.bundle, self.cwd, self.commit, self.digest)
         # Detached HEAD and unrelated checked-out branches are refused.
         git(self.cwd, "checkout", "-q", "--detach", head)
         with self.assertRaisesRegex(ValueError, "Checkout or branch changed"):
@@ -606,6 +614,9 @@ class SupervisedCorrectionTests(unittest.TestCase):
         verifier: str,
         evidence: dict,
     ) -> dict:
+        self.original_deadline = utc_after(7200)
+        baseline = evidence.pop("baseline", self.original_commit)
+        brief += f"\nBaseline: {baseline}\nExpires: {self.original_deadline}\n"
         assignment = self.write_assignment(goal, role, operation, risk, brief)
         prepared = d.guidance.prepare(self.root, route, assignment)
         evidence_path = self.root / f"{goal}.failed-evidence.json"
@@ -744,12 +755,14 @@ class SupervisedCorrectionTests(unittest.TestCase):
                 else history[-1].get("_failed_goal_id", original_goal)
             ),
             "evidence": history[-1]["evidence"],
+            "evidence_path": str(next(path for path in self.root.glob("*evidence.json")
+                                      if sha_file(path) == history[-1]["evidence"])),
             "rejected_commit": rejected_commit,
             "findings": findings,
             "prior_owner": LEAD,
             "slot": d.guidance._hash(["p", "w"]),
             "risk": "consequential",
-            "original_expires_at": original_expires_at or utc_after(original_expires_seconds),
+            "original_expires_at": original_expires_at or self.original_deadline,
             "remaining_budget": (
                 remaining_budget
                 if remaining_budget is not None
@@ -789,6 +802,7 @@ class SupervisedCorrectionTests(unittest.TestCase):
     def make_native_case(
         self,
         *,
+        separate_catalog: bool = False,
         original_goal: str = "asma-9866-writer-instructions-01",
         correction_goal: str = "asma-9866-writer-instructions-02",
         findings: str = "B1 staged workspace entries",
@@ -801,6 +815,14 @@ class SupervisedCorrectionTests(unittest.TestCase):
         worker = str(uuid.uuid4())
         route = self.route()
         title = "SWE • SYN-2 • Supervised corrections"
+        rejected = self.commit_file(rejected_name, rejected_text)
+        placement_proof = {}
+        if separate_catalog:
+            self.world.cwd = self.workspace
+            placement_proof = {"module_placement": {
+                "catalog": str(self.workspace), "catalog_commit": self.workspace_commit,
+                "module": str(self.cwd),
+            }}
         failed = self.record_failed_guidance(
             original_goal,
             role="SWE",
@@ -810,7 +832,7 @@ class SupervisedCorrectionTests(unittest.TestCase):
             route=route,
             executor=worker,
             verifier=str(uuid.uuid4()),
-            evidence={"check": "initial"},
+            evidence={"check": "initial", "revision": rejected, **placement_proof},
         )
         self.native_worker(
             title=title,
@@ -823,7 +845,6 @@ class SupervisedCorrectionTests(unittest.TestCase):
             effort=route["effort"],
             identity=worker,
         )
-        rejected = self.commit_file(rejected_name, rejected_text)
         history = [
             {
                 "assignment_id": failed["assignment_id"],
@@ -847,6 +868,10 @@ class SupervisedCorrectionTests(unittest.TestCase):
             history=history,
             message_id=message_id,
         )
+        if separate_catalog:
+            placement_data = json.loads(placement.read_text())
+            placement_data["correction"].update(placement_proof)
+            placement.write_text(json.dumps(placement_data))
         return dict(
             worker=worker,
             route=route,
@@ -870,6 +895,7 @@ class SupervisedCorrectionTests(unittest.TestCase):
         route = self.route()
         title = "SWE • SYN-2 • Supervised corrections"
         original_brief = f"{title}\nOriginal implementation."
+        rejected = self.commit_file("rejected.txt", "rejected work\n")
         failed = self.record_failed_guidance(
             original_goal,
             role="SWE",
@@ -879,7 +905,7 @@ class SupervisedCorrectionTests(unittest.TestCase):
             route=route,
             executor=worker,
             verifier=str(uuid.uuid4()),
-            evidence={"check": "initial", "revision": self.original_commit},
+            evidence={"check": "initial", "revision": rejected},
         )
         self.native_worker(
             title=title,
@@ -892,7 +918,6 @@ class SupervisedCorrectionTests(unittest.TestCase):
             effort=route["effort"],
             identity=worker,
         )
-        rejected = self.commit_file("rejected.txt", "rejected work\n")
         findings = "B1 staged workspace entries; B2 nested aliased instruction paths"
         history = [
             {
@@ -955,6 +980,7 @@ class SupervisedCorrectionTests(unittest.TestCase):
         worker = str(uuid.uuid4())
         route = self.route()
         title = "SWE • SYN-2 • Supervised corrections"
+        rejected1 = self.commit_file("rejected1.txt", "first rejected\n")
         failed = self.record_failed_guidance(
             original_goal,
             role="SWE",
@@ -964,7 +990,7 @@ class SupervisedCorrectionTests(unittest.TestCase):
             route=route,
             executor=worker,
             verifier=str(uuid.uuid4()),
-            evidence={"check": "initial"},
+            evidence={"check": "initial", "revision": rejected1},
         )
         self.native_worker(
             title=title,
@@ -976,7 +1002,6 @@ class SupervisedCorrectionTests(unittest.TestCase):
             effort=route["effort"],
             identity=worker,
         )
-        rejected1 = self.commit_file("rejected1.txt", "first rejected\n")
         findings1 = "B1 staged workspace entries"
         history1 = [
             {
@@ -1004,15 +1029,15 @@ class SupervisedCorrectionTests(unittest.TestCase):
         # Round one correction fails independent review and is recorded failed.
         self.finish(worker, "Fixed B1, ready for re-verification.")
         self.world.write()
+        rejected2 = self.commit_file("rejected2.txt", "second rejected\n")
         recorded, evidence_hash = self.record(
             first,
             outcome="failed",
             executor=worker,
             verifier=str(uuid.uuid4()),
-            evidence={"revision": rejected1, "findings": "B1 still fails"},
+            evidence={"revision": rejected2, "findings": "B1 still fails"},
         )
         self.assertTrue(recorded["recorded"])
-        rejected2 = self.commit_file("rejected2.txt", "second rejected\n")
         findings2 = "B1 still fails when staged instructions are nested"
         first_state = self.state(first)
         history2 = [
@@ -1073,9 +1098,49 @@ class SupervisedCorrectionTests(unittest.TestCase):
             failed_goal_id=first,
             original_expires_at=intent1["original_expires_at"],
         )
-        with self.assertRaisesRegex(ValueError, "budget|expiry"):
+        with self.assertRaisesRegex(ValueError, "already belongs to another goal"):
             self.deliver(third_assignment, third_placement)
         self.assertEqual(len(self.world.agents), 1)
+
+    def test_verified_module_from_separate_catalog(self):
+        repo = self.workspace.rename(self.root / "catalog-source")
+        self.git_at(repo, "worktree", "add", "-qb", "catalog", str(self.workspace))
+        case = self.make_native_case(separate_catalog=True)
+        result = self.deliver(case["assignment"], case["placement"])
+        self.assertEqual(result["status"], "accepted")
+        self.assertEqual(set(self.world.agents), {case["worker"]})
+
+    def test_unattested_module_placement_refused(self):
+        case = self.make_native_case()
+        place = json.loads(case["placement"].read_text())
+        place["correction"]["module_placement"] = {
+            "catalog": str(self.workspace), "module": str(self.cwd),
+            "catalog_commit": self.workspace_commit,
+        }
+        case["placement"].write_text(json.dumps(place))
+        with self.assertRaises(ValueError):
+            self.deliver(case["assignment"], case["placement"])
+        self.assertFalse(self.world.requests())
+
+    def test_long_history_with_readiness_reaches_only_original_worker(self):
+        case = self.make_native_case()
+        worker = case["worker"]
+        seat = self.world.agents[worker]
+        entries = [entry["item"] for entry in seat["entries"]]
+        seat["entries"] = []
+        ready = self.world.peer(LEAD, "Placement check only. Reply READY and stop.", str(uuid.uuid4()))
+        self.world.add_entry(seat, ready, "ready")
+        self.world.add_entry(seat, dict(type="assistant_message", text="READY"), "ready")
+        for row in entries[:2]:
+            self.world.add_entry(seat, row, "original-turn")
+        for i in range(1100):
+            self.world.add_entry(seat, dict(entries[1], callId=f"work-{i}"), "original-turn")
+        for row in entries[2:]:
+            self.world.add_entry(seat, row, "original-turn")
+        self.world.close_worker(worker)
+        result = self.deliver(case["assignment"], case["placement"])
+        self.assertEqual(result["status"], "accepted")
+        self.assertEqual(set(self.world.agents), {worker})
 
     def test_unavailable_original_engineer_refuses_then_same_worker_recovers(self):
         case = self.make_native_case(message_id=str(uuid.uuid4()))
@@ -1268,6 +1333,8 @@ class SupervisedCorrectionTests(unittest.TestCase):
                 lambda i, c: i.update(original_expires_at="2020-01-01T00:00:00Z"),
             ),
             ("over-budget", lambda i, c: i.update(remaining_budget=999999)),
+            ("unsupported-extension", lambda i, c: i.update(original_expires_at=utc_after(86400))),
+            ("wrong-proof", lambda i, c: i.update(evidence_path=str(c["assignment"]))),
         ]
         for name, mutate in mutations:
             with self.subTest(case=name):
@@ -1521,6 +1588,7 @@ class SupervisedCorrectionTests(unittest.TestCase):
         route = self.route()
         title = "SWE • SYN-2 • Supervised corrections"
         original_brief = f"{title}\nMaterialized original implementation."
+        rejected = self.commit_file("materialized-rejected.txt", "rejected\n")
         failed = self.record_failed_guidance(
             "materialized-01",
             role="SWE",
@@ -1530,7 +1598,7 @@ class SupervisedCorrectionTests(unittest.TestCase):
             route=route,
             executor=worker,
             verifier=str(uuid.uuid4()),
-            evidence={"check": "initial"},
+            evidence={"check": "initial", "revision": rejected, "baseline": materialized_base},
         )
         self.native_worker(
             title=title,
@@ -1542,7 +1610,6 @@ class SupervisedCorrectionTests(unittest.TestCase):
             effort=route["effort"],
             identity=worker,
         )
-        rejected = self.commit_file("materialized-rejected.txt", "rejected\n")
         findings = "Generated/materialized guidance drift"
         history = [
             {
@@ -1587,7 +1654,8 @@ class SupervisedCorrectionTests(unittest.TestCase):
             "prior_owner": LEAD,
             "slot": d.guidance._hash(["p", "w"]),
             "risk": "consequential",
-            "original_expires_at": utc_after(7200),
+            "original_expires_at": self.original_deadline,
+            "evidence_path": str(self.root / "materialized-01.failed-evidence.json"),
             "remaining_budget": 3600,
             "rejection_history": history,
             "agent_id": worker,
@@ -1781,6 +1849,7 @@ class SupervisedCorrectionTests(unittest.TestCase):
             bundle=original_bundle,
             digest=digest,
         )
+        self.original_deadline = json.loads(original_placement.read_text())["expires_at"]
         receipt = self.deliver(original_assignment, original_placement)
         self.assertEqual(receipt["status"], "accepted", receipt)
         self.assertEqual(len(self.world.agents), 1)

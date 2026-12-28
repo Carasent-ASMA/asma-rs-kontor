@@ -567,7 +567,7 @@ def checkout(cwd: Path, commit: str, timeout: float = 15) -> None:
         ".cursor",
         ".github",
     )
-    if ignored:
+    if any(_ignored_override(raw.decode()) for raw in ignored.split(b"\0") if raw):
         raise ValueError("Ignored native instruction entries are not allowed.")
     status = git(
         "status",
@@ -603,6 +603,8 @@ _SWE_GUARDED_NAMES = frozenset(
         "claude.md",
         "claude.local.md",
         "opencode.json",
+        "opencode.jsonc",
+        ".mcp.json",
     }
 )
 _SWE_IGNORED_SPECS = tuple(
@@ -613,23 +615,6 @@ _SWE_IGNORED_SPECS = tuple(
             *[f":(glob,icase)**/{name}" for name in sorted(_SWE_GUARDED_NAMES)],
             *[f":(glob,icase)**/{name}" for name in sorted(_SWE_GUARDED_DIRS)],
             *[f":(glob,icase)**/{name}/**" for name in sorted(_SWE_GUARDED_DIRS)],
-        ]
-    )
-)
-# The catalog workspace keeps ignored private evidence under .asma/local.
-# Target checkouts still guard .asma and every other runtime instruction path.
-_SWE_WORKSPACE_IGNORED_DIRS = _SWE_GUARDED_DIRS - {".asma"}
-_SWE_WORKSPACE_IGNORED_SPECS = tuple(
-    dict.fromkeys(
-        [
-            *sorted(_SWE_GUARDED_NAMES),
-            *sorted(_SWE_WORKSPACE_IGNORED_DIRS),
-            *[f":(glob,icase)**/{name}" for name in sorted(_SWE_GUARDED_NAMES)],
-            *[f":(glob,icase)**/{name}" for name in sorted(_SWE_WORKSPACE_IGNORED_DIRS)],
-            *[
-                f":(glob,icase)**/{name}/**"
-                for name in sorted(_SWE_WORKSPACE_IGNORED_DIRS)
-            ],
         ]
     )
 )
@@ -660,19 +645,34 @@ _SWE_LINK_LINE = re.compile(
 _SWE_SCOPE_LINE = re.compile(r"^## (Workspace|Project) instruction sources \((.*)\)$")
 
 
+_WRITER_DIRS = {".agents", ".claude", ".cursor", ".asma", ".dsh", ".codex", ".opencode"}
+_WRITER_NAMES = {
+    "agents.md", "agents.override.md", "agents.local.md", "claude.md",
+    "claude.local.md", "opencode.json", "opencode.jsonc", ".mcp.json",
+}
+_GITHUB_INPUTS = {
+    "instructions", "rules", "agents", "prompts", "skills", "copilot-instructions.md",
+    "agent-policy-routing.md", "agentic-config.lock.json", "scripts/check-agentic-config.py",
+}
+
+
 def _swe_instruction_path(relative: str) -> bool:
-    """Protect every instruction surface at any depth, without case assumptions."""
-    if not relative:
-        return False
-    normalized = relative.replace("\\", "/")
-    if normalized.startswith("/"):
+    parts = relative.replace("\\", "/").casefold().split("/")
+    if any(part in {"", ".", ".."} for part in parts):
         return True
-    parts = normalized.split("/")
-    if any(part == "" or part in (".", "..") for part in parts):
+    if parts[-1] in _WRITER_NAMES or any(part in _WRITER_DIRS for part in parts):
         return True
-    if any(part.casefold() in _SWE_GUARDED_DIRS for part in parts):
-        return True
-    return parts[-1].casefold() in _SWE_GUARDED_NAMES
+    for index, part in enumerate(parts):
+        if part == ".github":
+            tail = parts[index + 1:]
+            if not tail or tail[0] in _GITHUB_INPUTS or "/".join(tail) in _GITHUB_INPUTS:
+                return True
+    return False
+
+
+def _ignored_override(relative: str) -> bool:
+    # Private evidence is inert, but an instruction file inside it is not.
+    return _swe_instruction_path(relative.removeprefix(".asma/local/"))
 
 
 def _swe_metadata_lines(text: str) -> tuple[dict[str, str], int]:
@@ -705,7 +705,9 @@ def _swe_git(root: Path, *args: str, timeout: float = 15) -> bytes:
         raise ValueError("Inherited Git checkout override.")
     try:
         return subprocess.check_output(
-            ["git", "--no-optional-locks", "-C", str(root), *args],
+            ["git", "--no-optional-locks", "--no-replace-objects", "-c", "core.fsmonitor=false",
+             "-c", "core.untrackedCache=false", "-c", "core.hooksPath=/dev/null", "-C", str(root), *args],
+            env={**os.environ, "GIT_GRAFT_FILE": os.devnull},
             timeout=timeout,
             stderr=subprocess.DEVNULL,
         )
@@ -720,7 +722,9 @@ def _swe_git_ok(root: Path, *args: str, timeout: float = 15) -> bool:
         raise ValueError("Inherited Git checkout override.")
     try:
         result = subprocess.run(
-            ["git", "--no-optional-locks", "-C", str(root), *args],
+            ["git", "--no-optional-locks", "--no-replace-objects", "-c", "core.fsmonitor=false",
+             "-c", "core.untrackedCache=false", "-c", "core.hooksPath=/dev/null", "-C", str(root), *args],
+            env={**os.environ, "GIT_GRAFT_FILE": os.devnull},
             timeout=timeout,
             capture_output=True,
             check=False,
@@ -746,6 +750,7 @@ def _swe_workspace_clean(workspace: Path, timeout: float) -> None:
             "CHERRY_PICK_HEAD",
             "REVERT_HEAD",
             "BISECT_LOG",
+            "sequencer",
             "rebase-merge",
             "rebase-apply",
             "index.lock",
@@ -776,10 +781,10 @@ def _swe_workspace_clean(workspace: Path, timeout: float) -> None:
         "--exclude-standard",
         "-z",
         "--",
-        *_SWE_WORKSPACE_IGNORED_SPECS,
+        *_SWE_IGNORED_SPECS,
         timeout=timeout,
     )
-    if ignored:
+    if any(_ignored_override(raw.decode()) for raw in ignored.split(b"\0") if raw):
         raise ValueError("Verified SWE workspace has ignored instruction overrides.")
 
 
@@ -809,7 +814,7 @@ def _swe_workspace(
         if not isinstance(source_commit, str) or not _COMMIT.fullmatch(source_commit):
             raise ValueError("Verified SWE materialized workspace needs source provenance.")
         resolved = _swe_git(
-            workspace, "rev-parse", "--verify", f"{source_commit}^{{commit}}", timeout=timeout
+            workspace, "rev-parse", "--verify", source_commit + "^{commit}", timeout=timeout
         ).decode().strip()
         if resolved != source_commit:
             raise ValueError("Verified SWE workspace source provenance changed.")
@@ -827,7 +832,7 @@ def _swe_workspace(
     return workspace
 
 
-def swe_metadata(bundle: Path, cwd: Path, commit: str, digest: str | None = None) -> dict[str, str]:
+def swe_metadata(bundle: Path, cwd: Path, commit: str, digest: str | None = None, *, resume: bool = False) -> dict[str, str]:
     """Read and pin the role-specific SWE.md layout metadata without executing it."""
     actual = pin(Path(bundle), Path(cwd), commit, role="SWE")
     if digest is not None and actual != digest:
@@ -907,8 +912,12 @@ def swe_metadata(bundle: Path, cwd: Path, commit: str, digest: str | None = None
     checkout_path, _ = _checkout_root(Path(cwd))
     if workspace == checkout_path:
         raise ValueError("Verified SWE workspace and target must differ.")
-    if _swe_git(checkout_path, "rev-parse", "HEAD").decode().strip() != commit:
-        raise ValueError("Verified SWE target checkout is not at the pinned commit.")
+    head = _swe_git(checkout_path, "rev-parse", "HEAD").decode().strip()
+    if head != commit:
+        if not resume:
+            raise ValueError("Verified SWE target checkout is not at the pinned commit.")
+        writer_checkout(checkout_path, commit, allow_work_changes=True,
+                        baseline=metadata.get("Instruction-Baseline-Commit") or commit)
     has_manifest = _swe_git_ok(
         checkout_path, "cat-file", "-e", f"{commit}:.github/agentic-config.lock.json"
     )
@@ -1079,6 +1088,7 @@ def writer_checkout(
             "CHERRY_PICK_HEAD",
             "REVERT_HEAD",
             "BISECT_LOG",
+            "sequencer",
             "rebase-merge",
             "rebase-apply",
             "index.lock",
@@ -1133,7 +1143,7 @@ def writer_checkout(
         "--",
         *_SWE_IGNORED_SPECS,
     )
-    if ignored:
+    if any(_ignored_override(raw.decode()) for raw in ignored.split(b"\0") if raw):
         raise ValueError("Ignored native instruction entries are not allowed.")
 
     def guarded_tree(rev: str) -> dict[str, tuple[str, str, str]]:

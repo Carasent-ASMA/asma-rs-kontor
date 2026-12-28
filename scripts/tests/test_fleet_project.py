@@ -403,6 +403,8 @@ def labeled(monkeypatch, tmp_path):
         client.run_cli = run
         yield client
     finally:
+        # Undo the fixture and test patches before restoring the outer unittest mocks.
+        monkeypatch.undo()
         client.doCleanups()
 
 
