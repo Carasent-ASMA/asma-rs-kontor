@@ -33,9 +33,11 @@ path or field that explains it, without printing settings content.
 When several local projects are registered, a command selects the registered
 folder whose `project.repository_catalog` workspace is the deepest ancestor of
 the current folder. Otherwise it refuses and names all candidate folders.
-Existing behavior for a missing folder or a `tracked` record is preserved: such
-a record is skipped when another verified local folder exists; when none
-remains, a missing local folder is named rather than reported as unregistered.
+A missing local registration still counts when checking ambiguity. Selecting
+a surviving project requires a positive workspace match. Tracked registrations
+remain separate from local defaults. A plain fleet show reads the selected pin.
+Use show --sync to refresh it. An explicit path may traverse a machine alias in
+an ancestor directory. The named configuration folder itself must be real.
 
 ### Registration record
 

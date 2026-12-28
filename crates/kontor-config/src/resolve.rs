@@ -116,6 +116,12 @@ fn explicit_root(selected: &Path, cwd: Option<&Path>) -> Result<PathBuf, String>
     } else {
         return Err("selected config folder does not exist or cannot be read".to_owned());
     };
+    if candidate.is_symlink() {
+        return Err(format!(
+            "selected config folder is a link: {}",
+            candidate.display()
+        ));
+    }
     let root = candidate
         .canonicalize()
         .map_err(|_| "selected config folder does not exist or cannot be read".to_owned())?;
@@ -179,10 +185,16 @@ fn registered_config(
     };
     let mut records = Vec::new();
     for entry in entries {
-        let Ok(entry) = entry else { continue };
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
+        let entry = entry.map_err(|_| "cannot enumerate project registrations".to_owned())?;
+        let file_type = entry
+            .file_type()
+            .map_err(|_| "cannot inspect project registration".to_owned())?;
+        if file_type.is_symlink() {
+            return Err(format!(
+                "linked project registration: {}",
+                entry.path().display()
+            ));
+        }
         if !file_type.is_dir() {
             continue;
         }
@@ -229,7 +241,9 @@ fn registered_config(
         return Err(UNREGISTERED.to_owned());
     }
     let choices: Vec<&Candidate> = candidates.values().collect();
-    if choices.len() == 1 {
+    // An offline registration still owns its scope. With more than one
+    // registration, demand positive workspace evidence even for the last survivor.
+    if choices.len() == 1 && missing.is_empty() {
         let candidate = choices[0];
         return Ok(Selection {
             root: candidate.root.clone(),
@@ -239,6 +253,15 @@ fn registered_config(
         });
     }
     let chosen = choose_registered(cwd, &choices)?;
+    if let (Some(here), Some(root)) = (cwd, project_root(chosen)) {
+        if missing
+            .iter()
+            .filter_map(|folder| folder.parent())
+            .any(|parent| parent.starts_with(&root) && here.starts_with(parent))
+        {
+            return Err("a matching project is unavailable; choose one with --config-dir".into());
+        }
+    }
     Ok(Selection {
         root: chosen.root.clone(),
         origin: Origin::Registered,

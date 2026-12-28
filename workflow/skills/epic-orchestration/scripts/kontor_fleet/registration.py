@@ -44,7 +44,7 @@ def validate(value: object) -> dict:
     if not isinstance(project, str) or not _PROJECT_ID.fullmatch(project):
         raise SelectionError("Project registration has no valid project identity.")
     source = value.get("source")
-    if source not in {"local", "tracked"}:
+    if not isinstance(source, str) or source not in {"local", "tracked"}:
         raise SelectionError("Project registration has an unknown source.")
     return value
 
@@ -67,6 +67,8 @@ def same_binding(left: dict, right: dict) -> bool:
 def read(path: Path) -> dict:
     """Read and validate one private registration record without following links."""
     try:
+        if path.parent.is_symlink():
+            raise SelectionError(f"Linked project registration: {path.parent}")
         info = path.lstat()
     except OSError:
         raise SelectionError(UNREADABLE_RECORD) from None

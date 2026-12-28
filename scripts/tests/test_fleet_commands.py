@@ -721,7 +721,7 @@ def test_override_show_and_dispatch_never_move_the_machine_selection(world, monk
     assert machine.selected() == pin and sorted(machine.history.iterdir()) == history
 
 
-def test_machine_show_promotes_an_edit_like_the_thin_layer(world, monkeypatch, capsys):
+def test_machine_show_only_promotes_an_edit_with_sync(world, monkeypatch, capsys):
     _, folder, machine, old = world
     fleet = folder / "orchestration/fleet.yml"
     fleet.write_bytes(fleet.read_bytes() + b"# machine edit\n")
@@ -729,6 +729,10 @@ def test_machine_show_promotes_an_edit_like_the_thin_layer(world, monkeypatch, c
     assert code == 0
     shown = json.loads(out)
     assert shown["source"] == "local" and shown["config_dir"] == str(machine.selected())
+    assert shown["config_dir"] == str(old)
+    code, out, _ = invoke(monkeypatch, capsys, "--config-dir", str(folder), "show", "--sync")
+    assert code == 0
+    shown = json.loads(out)
     assert shown["config_dir"] != str(old)
     assert shown["policy_hash"] == sha((machine.selected() / "orchestration/fleet.yml").read_bytes())
 

@@ -412,3 +412,71 @@ def test_python_cli_bind_requires_explicit_rebind_for_a_changed_binding(tmp_path
     capsys.readouterr()
     assert json.loads(Project(moved).record.read_text())["config_dir"] == str(moved)
     assert enrolled() == moved
+
+
+def test_missing_workspace_never_selects_a_foreign_default(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path.resolve()))
+    for key in ("ONE", "TWO"):
+        root = tmp_path / key
+        config = configure(root / "config", key).resolve()
+        (root / "modules.yml").write_text("modules: []\n")
+        file = config / "orchestration/orchestration.yml"
+        doc = yaml.safe_load(file.read_text())
+        doc["project"]["repository_catalog"] = "modules.yml"
+        file.write_text(yaml.safe_dump(doc))
+        Project(config).bind()
+    (tmp_path / "ONE/config").rename(tmp_path / "ONE/offline")
+    monkeypatch.chdir(tmp_path / "ONE")
+    with pytest.raises(SelectionError):
+        enrolled()
+    monkeypatch.chdir(tmp_path / "TWO")
+    assert enrolled() == (tmp_path / "TWO/config").resolve()
+
+
+def test_rebind_readers_never_see_failed_proposal(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path.resolve()))
+    old = Project(configure(tmp_path / "old", "ONE").resolve())
+    old.bind()
+    proposed = Project(configure(tmp_path / "new", "ONE").resolve())
+    seen = []
+    from kontor_fleet import project as module
+
+    original = module._read_local
+
+    def fail(folder, shared):
+        if folder == proposed.config:
+            seen.append(enrolled())
+            raise SelectionError("injected")
+        return original(folder, shared)
+
+    monkeypatch.setattr(module, "_read_local", fail)
+    with pytest.raises(SelectionError, match="injected"):
+        proposed.bind(rebind=True)
+    assert seen == [old.config]
+    assert enrolled() == old.config
+
+
+def test_plain_show_preserves_selection_and_history(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path.resolve()))
+    project = Project(configure(tmp_path / "test", "ONE").resolve())
+    saved = project.bind()
+    (project.config / "pending.yml").write_text("pending: true\n")
+    monkeypatch.setattr(sys, "argv", ["kontor_fleet", "--config-dir", str(project.config), "show"])
+    assert main() == 0
+    assert project.selected() == saved
+    assert list(project.history.iterdir()) == [saved]
+
+
+def test_invalid_source_and_linked_project_are_refused(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path.resolve()))
+    project = Project(configure(tmp_path / "test", "ONE").resolve())
+    project.bind()
+    write_record(project, dict(binding_record(project), source=[]))
+    with pytest.raises(SelectionError):
+        enrolled()
+    write_record(project, binding_record(project))
+    outside = tmp_path / "outside"
+    project.state.rename(outside)
+    project.state.symlink_to(outside)
+    with pytest.raises(SelectionError):
+        enrolled()

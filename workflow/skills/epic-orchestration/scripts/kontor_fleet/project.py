@@ -179,13 +179,23 @@ def _workspace_root(folder: Path) -> Path | None:
 def enrolled() -> Path:
     """The verified local project folder registered on this computer.
 
-    A record whose folder is missing or whose source is tracked is skipped when
-    another verified local folder exists; otherwise missing folders are named.
+    Missing registrations still count toward ambiguity. Only a positive
+    workspace match can select another project while a folder is absent.
     Malformed, mismatched or linked records and folders refuse the selection.
     """
     found: set[Path] = set()
     missing: set[Path] = set()
-    for record in sorted((_state_root() / "kontor/projects").glob("*/source.json")):
+    projects = _state_root() / "kontor/projects"
+    try:
+        entries = sorted(projects.iterdir())
+    except FileNotFoundError:
+        entries = []
+    for directory in entries:
+        if directory.is_symlink():
+            raise SelectionError(f"Linked project registration: {directory}")
+        record = directory / "source.json"
+        if not directory.is_dir() or not os.path.lexists(record):
+            continue
         value = registration.read(record)
         if value["source"] != "local":
             continue
@@ -227,7 +237,7 @@ def enrolled() -> Path:
         raise Unregistered(
             "This computer has no registered private folders. Choose one with --config-dir."
         )
-    if len(found) == 1:
+    if len(found) == 1 and not missing:
         return next(iter(found))
     cwd = Path.cwd().resolve()
     matches: list[tuple[int, Path]] = []
@@ -239,6 +249,9 @@ def enrolled() -> Path:
         deepest = max(depth for depth, _ in matches)
         best = [folder for depth, folder in matches if depth == deepest]
         if len(best) == 1:
+            if any(cwd.is_relative_to(path.parent) and len(path.parent.parts) >= deepest
+                   for path in missing):
+                raise SelectionError("Matching project unavailable. Choose one with --config-dir.")
             return best[0]
     choices = ", ".join(str(folder) for folder in sorted(found))
     raise SelectionError(
@@ -377,6 +390,8 @@ class Project:
         _private(lock)
         with tracking.selection_lock(lock / "lock"):
             created = not os.path.lexists(self.record)
+            if not repo:
+                return self._bind_local(source, created, rebind)
             previous_bytes = None
             if not created:
                 existing = self._raw_profile()
@@ -390,8 +405,7 @@ class Project:
                             "An existing project binding cannot be silently replaced. "
                             "Pass --rebind to replace it explicitly."
                         )
-                    previous_bytes = self.record.read_bytes()
-                    registration.write(self.record, source)
+                    raise SelectionError("A tracked source change requires a separate verified enrollment.")
                 elif registration.is_legacy(existing):
                     previous_bytes = self.record.read_bytes()
                     registration.write(self.record, registration.with_version(existing))
@@ -422,6 +436,42 @@ class Project:
                     pass
                 raise
 
+    def _bind_local(self, source: dict, created: bool, rebind: bool) -> Path:
+        """Validate with the proposed profile privately. Publish source.json last."""
+        with tracking.selection_lock(self.selector):
+            if created:
+                if os.path.lexists(self.selector) or os.path.lexists(self.state / "releases/follow.json"):
+                    raise SelectionError("Unidentified selector state.")
+            else:
+                existing = self._raw_profile()
+                if existing["project"] != self.identity:
+                    raise OtherConfiguration("This identity belongs to another configuration directory.")
+                if not registration.same_binding(existing, source):
+                    if not rebind:
+                        raise SelectionError(
+                            "An existing project binding cannot be silently replaced. "
+                            "Pass --rebind to replace it explicitly."
+                        )
+                    if existing["source"] != "local":
+                        raise SelectionError("A tracked source requires a separate verified enrollment.")
+                elif not registration.is_legacy(existing):
+                    return self.current(force=True, _locked=True)
+            previous = _regular(self.selector) if os.path.lexists(self.selector) else None
+            pin = self._local_pin(source)
+            changed = previous != f"{pin}\n".encode()
+            if changed:
+                tracking.write_selection(self.selector, pin)
+            try:
+                registration.write(self.record, source)
+            except (OSError, ValueError):
+                if changed:
+                    if previous is None:
+                        self.selector.unlink()
+                    else:
+                        registration.write_bytes(self.selector, previous)
+                raise
+            return pin
+
     def current(
         self, *, force: bool = False, before_select: Callable[[Path], None] | None = None,
         _locked: bool = False,
@@ -440,34 +490,40 @@ class Project:
             return tracker.refresh(saved, force=force)
         if source["source"] != "local":
             raise SelectionError("Unknown configuration source.")
-        shared = Path(source["shared_fleet"]) if "shared_fleet" in source else None
         lock = contextlib.nullcontext() if _locked else tracking.selection_lock(self.selector)
         with lock:
-            files = _read_local(self.config, shared)
-            digest = _digest(files)
-            self.history.mkdir(mode=0o700, exist_ok=True)
-            _private(self.history)
-            pin = self.history / digest
-            if not os.path.lexists(pin):
-                with tempfile.TemporaryDirectory(dir=self.history) as tmp:
-                    stage = Path(tmp) / "config"
-                    for rel, raw in files.items():
-                        dest = stage / rel
-                        dest.parent.mkdir(parents=True, exist_ok=True)
-                        dest.write_bytes(raw)
-                        dest.chmod(0o400)
-                    if _identity(stage) != self.identity:
-                        raise SelectionError("Changed project identity.")
-                    stage.rename(pin)
-            if self.retained(digest) != pin or files != _read_local(self.config, shared):
-                raise SelectionError("Selection changed during snapshot.")
-            if self.selector.is_symlink():
-                raise SelectionError("Linked selection.")
+            if self._profile() != source:
+                raise SelectionError("Binding changed during selection.")
+            pin = self._local_pin(source)
             if before_select is not None:
                 before_select(pin)
             if not self.selector.exists() or self.selector.read_text().strip() != str(pin):
                 tracking.write_selection(self.selector, pin)
             return pin
+
+    def _local_pin(self, source: dict) -> Path:
+        shared = Path(source["shared_fleet"]) if "shared_fleet" in source else None
+        files = _read_local(self.config, shared)
+        digest = _digest(files)
+        self.history.mkdir(mode=0o700, exist_ok=True)
+        _private(self.history)
+        pin = self.history / digest
+        if not os.path.lexists(pin):
+            with tempfile.TemporaryDirectory(dir=self.history) as tmp:
+                stage = Path(tmp) / "config"
+                for rel, raw in files.items():
+                    dest = stage / rel
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_bytes(raw)
+                    dest.chmod(0o400)
+                if _identity(stage) != self.identity:
+                    raise SelectionError("Changed project identity.")
+                stage.rename(pin)
+        if self._retained(digest, source) != pin or files != _read_local(self.config, shared):
+            raise SelectionError("Selection changed during snapshot.")
+        if self.selector.is_symlink():
+            raise SelectionError("Linked selection.")
+        return pin
 
     def selected(self) -> Path:
         """Read the recorded selector without refreshing the source or writing a pin."""
@@ -483,7 +539,9 @@ class Project:
 
     def retained(self, digest: str) -> Path:
         """Verify a historical snapshot without moving the default selector."""
-        profile = self._profile()
+        return self._retained(digest, self._profile())
+
+    def _retained(self, digest: str, profile: dict) -> Path:
         if not re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", digest):
             raise SelectionError("Invalid snapshot identity.")
         if profile["source"] == "tracked":

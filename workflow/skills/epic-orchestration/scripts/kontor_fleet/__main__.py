@@ -336,12 +336,13 @@ def _apply_owner(project: Project, label: str | None, folder: Path):
 def _resolved_input(path: Path | None) -> Path | None:
     """Resolve a relative CLI path once against this invocation's folder.
 
-    The result is absolute without resolving links: ``Project`` still refuses
-    a linked folder by name rather than silently following it.
+    Normalize machine aliases in ancestor directories, preserving the final
+    component so an explicit link is rejected just as in the Rust CLI.
     """
     if path is None:
         return None
-    return Path(os.path.abspath(path.expanduser()))
+    absolute = Path(os.path.abspath(path.expanduser()))
+    return absolute.parent.resolve() / absolute.name
 
 
 def run(args: argparse.Namespace):
@@ -442,7 +443,12 @@ def run(args: argparse.Namespace):
             if args.pin:
                 raise ValueError("A chosen folder has no retained snapshots.")
             return _override_report(folder)
-        pin = target.retained(args.pin) if args.pin else target.current(force=args.sync)
+        if args.pin:
+            pin = target.retained(args.pin)
+        elif args.sync:
+            pin = target.current(force=True)
+        else:
+            pin = target.selected()
         result = dict(target.report(pin))
         if not args.pin and target._profile().get("source") == "tracked":
             report = _selection(target, pin, require_sync=False, with_replicas=args.sync)

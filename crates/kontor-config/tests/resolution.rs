@@ -356,9 +356,15 @@ fn record_integrity_and_missing_folders_are_refused() {
             "source": "local",
         }),
     );
-    // A readable good record still wins while the other volume is absent.
-    let selected = world.resolve(None, Some(&world.base)).expect("good record");
-    assert_eq!(selected.root, one.config);
+    // Without workspace evidence a missing registration makes implicit selection unsafe.
+    assert!(world.resolve(None, Some(&world.base)).is_err());
+    assert_eq!(
+        world
+            .resolve(Some(&one.config), Some(&world.base))
+            .unwrap()
+            .root,
+        one.config
+    );
     fs::remove_file(&record).unwrap();
     let error = world.resolve(None, Some(&world.base)).unwrap_err();
     assert!(
@@ -461,4 +467,35 @@ fn old_asma_pointer_is_never_read_as_a_selection() {
     assert_eq!(identity.key, "ONE");
     assert_eq!(identity.name.as_deref(), Some("one"));
     assert_eq!(selected.project.unwrap().identity, one.identity);
+}
+
+#[test]
+fn missing_workspace_does_not_redirect_to_another_project() {
+    let world = World::new();
+    let a = world.project("one", "ONE", &[("project", "org/one")], true);
+    let b = world.project("two", "TWO", &[("project", "org/two")], true);
+    world.register("one", &a);
+    world.register("two", &b);
+    fs::rename(&a.config, a.root.join("offline")).unwrap();
+    assert!(world.resolve(None, Some(&a.root)).is_err());
+    assert_eq!(world.resolve(None, Some(&b.root)).unwrap().root, b.config);
+}
+
+#[test]
+fn ambiguous_record_or_linked_registration_is_rejected() {
+    let world = World::new();
+    let a = world.project("one", "ONE", &[("project", "org/one")], true);
+    let record = world.register("one", &a);
+    let raw = fs::read_to_string(&record).unwrap();
+    fs::write(&record, raw.replacen('{', r#"{"source":"tracked","#, 1)).unwrap();
+    assert!(read_registration(&record).is_err());
+    fs::write(&record, raw).unwrap();
+    let alias = world.base.join("alias");
+    symlink(&a.config, &alias).unwrap();
+    assert!(world.resolve(Some(&alias), Some(&a.root)).is_err());
+    let outside = world.base.join("outside");
+    let dir = record.parent().unwrap();
+    fs::rename(dir, &outside).unwrap();
+    std::os::unix::fs::symlink(outside, dir).unwrap();
+    assert!(read_registration(&record).is_err());
 }

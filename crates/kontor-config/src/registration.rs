@@ -9,7 +9,29 @@ use std::fs::{self, File};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
+use serde::de::{Error as _, MapAccess, Visitor};
 use serde_json::Value as Json;
+
+/// Registration keys must be unambiguous, including in legacy records.
+struct Fields;
+
+impl<'de> Visitor<'de> for Fields {
+    type Value = serde_json::Map<String, Json>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a project registration object")
+    }
+
+    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+        let mut fields = Self::Value::new();
+        while let Some((key, value)) = map.next_entry::<String, Json>()? {
+            if fields.insert(key, value).is_some() {
+                return Err(M::Error::custom("duplicate registration field"));
+            }
+        }
+        Ok(fields)
+    }
+}
 
 use crate::REGISTRATION_SCHEMA_VERSION;
 
@@ -44,6 +66,9 @@ impl Registration {
 /// Returns one short diagnostic naming the record path or invalid field,
 /// never its contents.
 pub fn read_registration(record: &Path) -> Result<Registration, String> {
+    if record.parent().is_some_and(Path::is_symlink) {
+        return Err(format!("linked project registration: {}", record.display()));
+    }
     let metadata = fs::symlink_metadata(record)
         .map_err(|_| format!("project record cannot be read: {}", record.display()))?;
     if !metadata.file_type().is_file() {
@@ -82,12 +107,10 @@ pub fn read_registration(record: &Path) -> Result<Registration, String> {
     }
     let text = String::from_utf8(bytes)
         .map_err(|_| format!("project record is unreadable: {}", record.display()))?;
-    let value: Json = serde_json::from_str(&text)
+    let mut parser = serde_json::Deserializer::from_str(&text);
+    let object = serde::Deserializer::deserialize_map(&mut parser, Fields)
+        .and_then(|fields| parser.end().map(|()| fields))
         .map_err(|_| format!("project record is unreadable: {}", record.display()))?;
-    let object = value
-        .as_object()
-        .ok_or_else(|| format!("project record is unreadable: {}", record.display()))?;
-
     let schema_version = match object.get("schema_version") {
         None => 0,
         Some(Json::Number(number))
