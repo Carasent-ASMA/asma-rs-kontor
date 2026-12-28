@@ -225,10 +225,8 @@ def work_changes(place: dict, data: bytes) -> bytes:
     )
 
 
-def snapshot(
-    place: dict, timeout: float = 15, *, allow_descendant: bool = False
-) -> tuple[str, str]:
-    """Read a linked checkout without stashing, resetting or staging anything."""
+def _checkout(place: dict, timeout: float = 15, *, allow_descendant: bool = False):
+    """Read checkout identity before any inspection of file changes."""
     root = Path(place["cwd"])
     bundle_pin = verified_qa.require_pin(place) if verified_qa.bundle_role(place) else None
     if bundle_pin:
@@ -286,14 +284,24 @@ def snapshot(
     ):
         raise ValueError("Active Git operation.")
     anchor = guidance._hash([location, root.stat().st_dev, root.stat().st_ino])
+    if "instruction_digest" in place:
+        anchor = guidance._hash([anchor, place["instruction_digest"]])
+    if bundle_pin:
+        anchor = guidance._hash([anchor, bundle_pin])
+    return root, anchor, git
+
+
+def snapshot(
+    place: dict, timeout: float = 15, *, allow_descendant: bool = False
+) -> tuple[str, str]:
+    """Read a linked checkout without stashing, resetting or staging anything."""
+    root, anchor, git = _checkout(place, timeout, allow_descendant=allow_descendant)
+    bundle_pin = verified_qa.require_pin(place) if verified_qa.bundle_role(place) else None
     data = git("status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all")
     if "instruction_digest" in place:
         data = work_changes(place, data)
-        anchor = guidance._hash([anchor, place["instruction_digest"]])
-    if bundle_pin:
-        if data:
-            raise ValueError("Checkout is not clean.")
-        anchor = guidance._hash([anchor, bundle_pin])
+    if bundle_pin and data:
+        raise ValueError("Checkout is not clean.")
     digest = hashlib.sha256(data)
     for row in data.split(b"\0"):
         if not row:
@@ -316,8 +324,10 @@ def snapshot(
             digest.update(file_hash.digest())
     if data:
         digest.update(git("diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "-z"))
-    if head != place["commit"]:
-        digest.update(head.encode())
+    if allow_descendant:
+        head = git("rev-parse", "HEAD").strip().decode()
+        if head != place["commit"]:
+            digest.update(head.encode())
     return anchor, digest.hexdigest()
 
 
@@ -1136,7 +1146,8 @@ try {
   // ZeroSub owns account changes. A terminal refusal and the live family must
   // agree. Read public metadata only, without triggering a usage refresh.
   const inspectPool = operation?.pool && operation.step!=="proof";
-  const destination = ["plan","switch"].includes(operation?.step) &&
+  const probing = operation?.step==="pool" && operation.readiness!==undefined;
+  const destination = (probing || ["plan","switch"].includes(operation?.step)) &&
       ["claude","codex"].includes(operation?.target?.provider) ? operation.target.provider : null;
   let pool, reset;
   if (inspectPool || destination) {
@@ -1498,6 +1509,17 @@ try {
         "sameConversation" in row || typeof row.from!=="string" || !row.from || row.from!==row.to ||
         (row.detail!==null && row.detail!==suggestion && row.detail!==savedModelGone &&
          row.detail!==kontorMoves)) throw Error();
+    if (probing) {
+      // Only a new work-free seat can move before admission. The native
+      // ledger must contain exactly this exchange and the terminal plugin
+      // receipt, without an earlier input, peer instruction or tool effect.
+      if (page.hasOlder!==false || page.hasNewer!==false || page.retirements?.length ||
+          history.length!==3 || history[0]!==accepted || hash(input.text)!==operation.readiness ||
+          input.images?.length || input.files?.length || history.some((e,i)=>
+            e.rejected || e.item.agentMessage!==undefined || e.item.name==="agent_message" ||
+            !Number.isSafeInteger(e.seqStart) || !Number.isSafeInteger(e.seqEnd) ||
+            e.seqStart>e.seqEnd || (i && e.seqStart!==history[i-1].seqEnd+1))) throw Error();
+    }
     const seats=pool.agents.filter(a=>a.agentId===id), seat=seats[0];
     const members=pool.accounts.filter(a=>a.family===family);
     const usable=members.filter(a=>a.disabled!==true && a.status!=="disabled" && a.status!=="signed_out");
@@ -1510,10 +1532,15 @@ try {
                   typeof a.limitedUntil!=="string" || !(Date.parse(a.limitedUntil)>time))) throw Error();
     reset=Math.min(...usable.map(a=>Date.parse(a.limitedUntil)));
     if (operation.target && !destination && operation.target.provider!=="opencode") throw Error();
+    if (probing && destination===family) throw Error();
     // Only a digest leaves this process. A change before effect invalidates
     // the plan, even if every account is still limited.
     evidence.pool=hash(JSON.stringify([id,family,seat.accountId,operation.pool,
       members.map(a=>[a.id,a.limitedUntil]).sort()]));
+  }
+  if (probing) {
+    evidence.sourcePool=evidence.pool;
+    evidence.poolReset=reset;
   }
   if (["plan","switch"].includes(operation?.step) && operation.target?.provider==="opencode") {
     // ZeroSub owns the source pool only. OpenCode v2 has a separate
@@ -1999,6 +2026,26 @@ def session(
     else:
         evidence = _native(attempt, dict(step="pool", pool=pool, priorInput=input_id))
         guidance._sha(evidence.get("pool"))
+    return _checked_session(place, attempt, status, last, input_id, evidence, own)
+
+
+def readiness_pool(place, attempt, status, rows, target):
+    """Read a terminal ZeroSub decision for an exact work-free probe."""
+    first, last, terminal = rows
+    request = dict(step="pool", priorInput=first["messageId"], pool=pool_hash(terminal),
+                   readiness=hashlib.sha256(first["text"].encode()).hexdigest())
+    if target is not None:
+        request["target"] = {"provider": target}
+    evidence = _native(attempt, request)
+    identity = _checked_session(place, attempt, status, last, first["messageId"], evidence)
+    reset = evidence.get("poolReset")
+    if type(reset) is not int or reset <= time.time() * 1000:
+        raise ValueError("Account pool decision expired.")
+    return dict(proof=guidance._hash([identity, guidance._sha(evidence.get("sourcePool"))]),
+                reset=reset)
+
+
+def _checked_session(place, attempt, status, last, input_id, evidence, own=()):
     expected_error = None
     connection_error = False
     if status == "error":
@@ -2515,10 +2562,34 @@ def switch_request(attempt, place, title, record, step):
     )
 
 
+def switch_admission(record, admission):
+    """Validate recorded destination evidence without calling the provider."""
+    switch = record["switch"]
+    proof = direct._mapping(admission)
+    if (
+        type(proof.get("marker")) is not int
+        or type(proof.get("first")) is not int
+        or not record["seq"] < proof["marker"] < proof["first"]
+        or proof.get("composed") != switch["intent"]["composed"]
+    ):
+        raise ValueError("Missing first turn.")
+    destination = direct._mapping(proof.get("destination"))
+    if (
+        destination.get("blocks") != guidance._sha(switch["intent"]["blocks"])
+        or destination.get("model") != switch["target"]["model"]
+        or destination.get("provider") != switch["target"]["provider"]
+        or guidance._sha(destination.get("session")) == switch["intent"]["sourceSession"]
+    ):
+        raise ValueError("Destination provider input mismatch.")
+    guidance._sha(destination.get("turn"))
+    guidance._sha(proof.get("session"))
+    guidance._sha(proof.get("turn"))
+    return proof
+
+
 def native_switch(attempt, place, title, record, step, *, reserve=None):
     """Plan and prove the native handoff from the same pinned source history."""
     operation = switch_request(attempt, place, title, record, step)
-    switch = record["switch"]
     pool = operation["pool"]
     if reserve is not None:
         if step != "switch":
@@ -2536,26 +2607,7 @@ def native_switch(attempt, place, title, record, step, *, reserve=None):
             raise ValueError("Invalid destination response.")
         raise DestinationUnavailable(provider)
     if step == "proof":
-        proof = direct._mapping(evidence.get("admission"))
-        if (
-            type(proof.get("marker")) is not int
-            or type(proof.get("first")) is not int
-            or not record["seq"] < proof["marker"] < proof["first"]
-            or proof.get("composed") != switch["intent"]["composed"]
-        ):
-            raise ValueError("Missing first turn.")
-        destination = direct._mapping(proof.get("destination"))
-        if (
-            destination.get("blocks") != guidance._sha(switch["intent"]["blocks"])
-            or destination.get("model") != switch["target"]["model"]
-            or destination.get("provider") != switch["target"]["provider"]
-            or guidance._sha(destination.get("session")) == switch["intent"]["sourceSession"]
-        ):
-            raise ValueError("Destination provider input mismatch.")
-        guidance._sha(destination.get("turn"))
-        guidance._sha(proof.get("session"))
-        guidance._sha(proof.get("turn"))
-        return proof
+        return switch_admission(record, evidence.get("admission"))
     keys = ("history", "composed", "blocks", "sourceSession", "server", "summary")
     if pool or "pool" in evidence["intent"]:
         keys += ("pool",)

@@ -48,7 +48,7 @@ def test_chosen_folder_has_no_project_watcher(
     )
     assert code == 0 and not seen[-1]["supervise"] and seen[-1]["watch_grant"] is None
     machine_recover = []
-    monkeypatch.setattr(watcher.Watcher, "recover", lambda *args: machine_recover.append(args) or [])
+    monkeypatch.setattr(watcher.Watcher, "recover", lambda *args, **kwargs: machine_recover.append(args) or [])
     code, out, err = invoke(
         monkeypatch, capsys, "--config-dir", str(folder), "recover", "--digest", "a" * 64,
     )

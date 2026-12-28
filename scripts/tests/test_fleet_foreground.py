@@ -6,6 +6,8 @@ import multiprocessing
 import os
 import signal
 import socket
+import sqlite3
+import sys
 import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -254,8 +256,21 @@ def test_historical_dispatch_keeps_its_original_non_delegated_retry(local):
     assert local.sends == [delivery.PROMPT] and len(local.sent) == 1
 
 
-def test_standalone_cli_guards_new_local_dispatch_only_once(local):
-    args = cli._commands().parse_args(
+def install_observers(monkeypatch, route_held, latest_capacity):
+    import types
+
+    package = types.ModuleType("asma_cli")
+    package.__path__ = []
+    reserves = types.ModuleType("asma_cli.fleet_reserves")
+    reserves.route_held = route_held
+    reserves.latest_capacity = latest_capacity
+    package.fleet_reserves = reserves
+    monkeypatch.setitem(sys.modules, "asma_cli", package)
+    monkeypatch.setitem(sys.modules, "asma_cli.fleet_reserves", reserves)
+
+
+def dispatch_args(local, *extra):
+    return cli._commands().parse_args(
         [
             "--config-dir",
             str(local.project.config),
@@ -270,9 +285,80 @@ def test_standalone_cli_guards_new_local_dispatch_only_once(local):
             str(local.host),
             "--excluded-vendor",
             "excluded",
-            "--guard-dispatch",
+            *extra,
         ]
     )
+
+
+@pytest.mark.parametrize("phase", ["placing", "sending", "resuming"])
+def test_source_change_during_final_reservation_check_blocks_effect(local, phase):
+    args = dispatch_args(local, "--supervise")
+    if phase == "resuming":
+        with patch.object(local, "deliver", lambda **_: cli.run(args)):
+            local.start()
+
+    policy = local.project.config / "orchestration/tooling.yml"
+    original = policy.read_bytes()
+    changed = original.replace(b"team/example/make: DEV", b"team/example/make: OTHER")
+    assert changed != original
+    pending = dispatch._check_pending
+
+    def revoke(db, goal, slot, state):
+        pending(db, goal, slot, state)
+        if state["phase"] == phase:
+            policy.write_bytes(changed)
+
+    with (
+        patch.object(dispatch, "_check_pending", revoke),
+        pytest.raises(ValueError, match="Selection moved"),
+    ):
+        cli.run(args)
+    assert policy.read_bytes() == changed
+    assert len(local.agents) == int(phase != "placing")
+    assert local.sends == ([delivery.PROMPT] if phase == "resuming" else [])
+    if phase == "resuming":
+        assert not local.sent and not dispatch._read_state(*local.lease)["recovery"]["attempts"]
+
+    policy.write_bytes(original)
+    expected = "reply_observed" if phase == "resuming" else "accepted"
+    assert cli.run(args)["status"] == expected
+    assert len(local.agents) == 1 and local.sends == [delivery.PROMPT]
+    if phase == "resuming":
+        assert len(local.sent) == 1
+
+
+@pytest.mark.parametrize("phase", ["placing", "sending", "resuming"])
+def test_source_change_during_final_guarded_check_blocks_effect(local, phase):
+    policy = local.project.config / "orchestration/tooling.yml"
+    original = policy.read_bytes()
+    changed = original.replace(b"team/example/make: DEV", b"team/example/make: OTHER")
+    assert changed != original
+    pending = dispatch._check_pending
+
+    def revoke(db, goal, slot, state):
+        pending(db, goal, slot, state)
+        if state["phase"] == phase:
+            policy.write_bytes(changed)
+
+    with owner(local) as request:
+        if phase == "resuming":
+            interrupt(local, request)
+        with (
+            patch.object(dispatch, "_check_pending", revoke),
+            patch.object(dispatch.continuation, "enroll", return_value=None),
+            pytest.raises(ValueError, match="Local selection changed|Original inputs changed"),
+        ):
+            (foreground._deliver if phase == "resuming" else initial)(*request)
+    assert policy.read_bytes() == changed
+    assert len(local.agents) == int(phase != "placing")
+    assert local.sends == ([delivery.PROMPT] if phase == "resuming" else [])
+    assert not getattr(local, "sent", [])
+    if phase == "resuming":
+        assert not dispatch._read_state(*local.lease)["recovery"]["attempts"]
+
+
+def test_standalone_cli_guards_new_local_dispatch_only_once(local):
+    args = dispatch_args(local, "--guard-dispatch")
     with (
         patch.object(foreground, "_protect", initial),
         patch.object(dispatch.continuation, "enroll", return_value=None),
@@ -282,6 +368,78 @@ def test_standalone_cli_guards_new_local_dispatch_only_once(local):
         with pytest.raises(ValueError, match="new assignment"):
             cli.run(args)
     assert len(local.agents) == 1 and local.sends == [delivery.PROMPT]
+
+
+def test_standalone_cli_guarded_dispatch_uses_fleet_observers(local, monkeypatch):
+    hold = True
+    holds = []
+
+    def route_held(**fields):
+        holds.append(fields)
+        return hold
+
+    def latest_capacity(**_):
+        return None
+
+    install_observers(monkeypatch, route_held, latest_capacity)
+    seen = []
+    dispatch_call = dispatch._dispatch
+
+    def capture(*args, **kwargs):
+        seen.append((kwargs.get("route_held"), kwargs.get("latest_capacity")))
+        return dispatch_call(*args, **kwargs)
+
+    monkeypatch.setattr(dispatch, "_dispatch", capture)
+    local.host.write_text(
+        "provider_accounts: {one: {provider: local, native_alias: local}}\n"
+    )
+    fixture_resolve = dispatch.direct.resolve_direct
+
+    def resolve(path, host, binding, *, unavailable_accounts, excluded_vendors, route_held=None):
+        route = fixture_resolve(
+            path, host, binding,
+            unavailable_accounts=unavailable_accounts,
+            excluded_vendors=excluded_vendors,
+        )
+        route["host_hash"] = hashlib.sha256(local.host.read_bytes()).hexdigest()
+        if route_held is not None and route_held(
+            config_dir=path,
+            account=route["account"],
+            provider=route["provider"],
+            model_id=route["model"],
+        ) is not False:
+            raise dispatch.direct.DirectRouteError("Selected route is on hold.")
+        return route
+
+    monkeypatch.setattr(dispatch.direct, "resolve_direct", resolve)
+
+    def guarded(fd, project, arguments, lease, inputs, key, **options):
+        parent = SimpleNamespace(pid=os.getppid(), is_alive=lambda: True)
+        try:
+            return foreground._deliver(
+                fd, project, arguments, lease, inputs, key, parent=parent, **options
+            )
+        except (
+            ValueError, KeyError, OSError, sqlite3.Error, dispatch.direct.yaml.YAMLError
+        ):
+            return {"status": "held", "operation": "dispatch"}
+
+    monkeypatch.setattr(foreground, "_protect", guarded)
+    monkeypatch.setattr(dispatch.continuation, "enroll", lambda *_: None)
+    args = dispatch_args(local, "--guard-dispatch")
+
+    held = cli.run(args)
+    assert held["status"] == "held"
+    assert not local.agents and not local.sends and not getattr(local, "sent", [])
+    assert seen and all(a is route_held and b is latest_capacity for a, b in seen)
+
+    hold = False
+    accepted = cli.run(args)
+    assert accepted["status"] == "accepted" and accepted["snapshot"] == local.root.name
+    assert dispatch._read_state(*local.lease)["route_hold_required"] is True
+    assert len(local.agents) == 1 and local.sends == [delivery.PROMPT]
+    assert seen and all(a is route_held and b is latest_capacity for a, b in seen)
+    assert holds
 
 
 def test_standalone_cli_guarded_side_work_keeps_the_callers_key(local):
@@ -338,6 +496,29 @@ def forwarding_worker(channel, *args, marker, **options):
     }))
 
 
+def observer_worker(channel, *args, marker, **options):
+    seen = {}
+
+    def record(*_args, **kwargs):
+        seen.update(kwargs)
+        return {"status": "accepted"}
+
+    with patch.object(dispatch, "_dispatch", record):
+        foreground._worker(channel, *args, **options)
+    route_held = seen.get("route_held")
+    latest_capacity = seen.get("latest_capacity")
+    hold = None
+    if callable(route_held):
+        hold = route_held(
+            config_dir=str(args[1][0]), account="one", provider="local", model_id="a/b"
+        )
+    Path(marker).write_text(json.dumps({
+        "route_held": getattr(route_held, "__module__", None),
+        "latest_capacity": getattr(latest_capacity, "__module__", None),
+        "hold": hold,
+    }))
+
+
 def crashing_worker(channel, *args, marker, side_work=False):
     with channel:
         socket.recv_fds(channel, 1, 1)
@@ -379,6 +560,30 @@ def test_guard_dispatch_spawns_side_work_to_delivery(local, flag, expected):
     assert seen["side_work"] is expected
 
 
+def test_guard_dispatch_spawned_worker_resolves_fleet_observers(local, monkeypatch, tmp_path):
+    package = tmp_path / "asma_cli"
+    package.mkdir()
+    (package / "__init__.py").write_text("")
+    (package / "fleet_reserves.py").write_text(
+        "def route_held(**_):\n    return True\n\n"
+        "def latest_capacity(**_):\n    return None\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    marker = local.cwd / "observers.json"
+    args = dispatch_args(local, "--guard-dispatch")
+    with (
+        patch.object(foreground, "_worker", partial(observer_worker, marker=str(marker))),
+        patch.object(dispatch.continuation, "enroll", return_value=None),
+    ):
+        result = cli.run(args)
+    assert result["status"] == "accepted" and result["snapshot"] == local.root.name
+    assert json.loads(marker.read_text()) == {
+        "route_held": "asma_cli.fleet_reserves",
+        "latest_capacity": "asma_cli.fleet_reserves",
+        "hold": True,
+    }
+
+
 @pytest.mark.parametrize("side_work", [True, False])
 def test_crash_reconcile_keeps_side_work(local, side_work):
     marker = local.cwd / "crash.json"
@@ -400,6 +605,33 @@ def test_crash_reconcile_keeps_side_work(local, side_work):
     assert json.loads(marker.read_text())["side_work"] is side_work
     assert seen.get("side_work", False) is side_work
     assert ("side_work" in seen) is side_work
+
+
+def test_crash_reconcile_resolves_fleet_observers(local, monkeypatch):
+    marker = local.cwd / "crash.json"
+    seen = {}
+
+    def route_held(**_):
+        return False
+
+    def latest_capacity(**_):
+        return None
+
+    def reconcile(*_args, **kwargs):
+        seen.update(kwargs)
+        return {"status": "reconciled"}
+
+    install_observers(monkeypatch, route_held, latest_capacity)
+    with (
+        owner(local) as request,
+        patch.object(foreground, "_worker", partial(crashing_worker, marker=str(marker))),
+        patch.object(dispatch, "_dispatch", reconcile),
+    ):
+        result = foreground._protect(*request)
+    assert result == {"status": "reconciled", "dispatcher_exit": -signal.SIGKILL}
+    assert json.loads(marker.read_text())["side_work"] is False
+    assert seen.get("route_held") is route_held
+    assert seen.get("latest_capacity") is latest_capacity
 
 
 @pytest.mark.parametrize(

@@ -128,6 +128,19 @@ turn, an independent result and a retired watch. A failed independent
 check can lead to a correction. The selected account, model, effort,
 permission mode, role, checkout and placement must still match.
 
+A host refresh can preserve an idle session when only the model list
+or native alias of an unrelated provider changed. The current host
+still selects the route. Changes to the same provider, a shared alias,
+a credential binding, a permission or any other host setting require
+reconciliation. A running assignment keeps its original pin.
+
+For a settled assignment from an older release, the placement owner can
+supply the absolute path of the original private host snapshot in the
+optional placement field `previous_host_file`. This evidence can prove
+the old placement only if its exact bytes match the previous commitment.
+Keep the file private. Its presence requires the original idle seat.
+Never select a prior snapshot as the host of a new assignment.
+
 Keep the physical session and its original labels. Reserve the next
 goal with fresh guidance, supervision and a unique message ID. Verify
 the previous turn again at release and check that the new input starts
@@ -235,14 +248,49 @@ route for writers, advisory assignments, committees or formal review.
 
 The command checks the binding, records intent, asks for readiness and
 verifies the native session before sending the original guided task.
-Only an exact capacity refusal on the readiness exchange with no work or
-tool activity can advance to another eligible account. Even with all recovery
-lists empty, a readiness refusal on Claude or an account in a multi-account
+Only an exact native readiness refusal with no work or tool activity
+can advance to another eligible route. An explicit provider outage excludes
+every account on its unavailable alias. A model retirement excludes that
+model and the failed account. Reconcile each refusal before any effect.
+Even with all recovery lists empty, a quota, rate or balance refusal
+on Claude or an account in a multi-account
 domain holds the placement. A refusal from one login cannot prove that
 its pool is exhausted. This also applies to single aliases explicitly
 managed by ZeroSub. Wait for the pool owner and reconcile the existing
-seat. The terminal pool check below applies only after task admission.
-Exclude failed accounts for this goal when advancing. A retry uses the
+seat. For an originally supervised probe with the ZeroSub switch
+binding, wait briefly on the same seat. A terminal owner decision must
+prove that every account in that family is exhausted and no work was
+accepted. Verify the original probe, queue, session, plugin receipt and
+live pool before placing a successor and again before sending work.
+A changed owner decision, late activity or reset blocks the effect.
+Exclude the whole exhausted family. Never switch a reused seat on a
+new probe or retrofit authority to an earlier assignment.
+
+Exclude failed accounts for this goal when advancing. For a work-free
+insufficient-balance refusal, a trusted project collector can restore
+one singleton route to the ordinary fleet order. The original observation
+must identify the same project, policy, host, account, provider, model,
+pool, source, currency and reserve. Require a verified increase first
+observed after the refusal, linked to its original generation, and a
+current reading no older than 60 seconds. Each increase permits at most
+one new readiness attempt. Across several observed increases, the collector
+can retain an earlier proven generation while the original goal still owns
+a pending slot. The ledger may only prune this history. A failed probe
+withdraws positive authority. Keep the last reading for comparison only
+until the same trusted collector verifies a new increase. A different
+scope or a manual or reactive change cannot inherit previous authority.
+Recheck every refused seat, the original
+checkout, permissions and active holds before placement and delivery.
+Preserve explicit exclusions and all previous attempts. A catalog change,
+elapsed time or a fresh reading of the same balance cannot release a
+refusal. This never relaunches work after an uncertain or accepted send.
+
+A project hold check stays mandatory across restarts of a reservation made
+with that check. The read-only observer can inspect it without dispatching.
+Drain older writers before upgrading. Keep a compatible reader for pending
+reservations and preserve hold provenance if a rollout must be reversed.
+
+A retry uses the
 original files and arguments with the pinned `--config-dir` before `fleet`.
 Every dispatch that can start, send or resume work holds the same
 project and goal lock as a watcher, including an asynchronous handoff
@@ -587,7 +635,11 @@ assignment. Keep required independent review and lifecycle holds.
   an existing project adapter under its own standing authorization.
   Bind new standalone work to the approved job, project configuration
   directory and installed runtime. Keep the original grant for earlier
-  assignments. Invoke the sweep only on authorized ticks. The
+  assignments. After upgrading the installed standalone worker package,
+  existing grants fail with `Project worker changed.` until
+  `authorize-recovery` is re-run for each enrolled project; keep pending
+  work held and do not create a second watcher. Invoke the sweep only on
+  authorized ticks. The
   registration hook must return only a non-secret digest or reference.
   Its value is stored in the private ledger. Never supply a credential.
   With no hook the foreground caller retains supervision.

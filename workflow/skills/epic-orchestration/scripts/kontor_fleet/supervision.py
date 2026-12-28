@@ -313,7 +313,7 @@ def _follow_job(project, goal, request, state, expired, verify, until, *, moved)
     return False
 
 
-def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, review_target=None):
+def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, review_target=None, route_held=None, latest_capacity=None):
     """At most one observation or recovery decision per orphan per scan. Never launch."""
     from . import dispatch, notice
 
@@ -501,6 +501,8 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, revie
                         scan_until=scan_until if len(jobs) == 1 else None,
                         authorize=verify,
                         side_work=bool(request.get("side_work")),
+                        route_held=route_held,
+                        latest_capacity=latest_capacity,
                     )
                 finally:
                     dispatch._listing.reset(shared)
