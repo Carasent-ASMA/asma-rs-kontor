@@ -968,6 +968,14 @@ def _ledger_correction_intent_used(
     return _ledger_read(project, read)
 
 
+def _effective_result(outcome, evidence, original, revised):
+    if revised is not None:
+        require(outcome == "verified" and original == evidence,
+                "Invalid earlier reassessment.")
+        return "failed", revised
+    return outcome, evidence
+
+
 def _ledger_pin_result(project: str, assignment_id: str) -> dict:
     def read(db):
         if not db.execute(
@@ -976,13 +984,15 @@ def _ledger_pin_result(project: str, assignment_id: str) -> dict:
             raise DispatchError("Unknown correction assignment.")
         row = db.execute(
             """SELECT p.scope,p.goal_id,p.brief_hash,p.prompt_hash,p.profile,p.level,
-                      r.outcome,r.evidence_hash
+                      r.outcome,r.evidence_hash,a.original_evidence_hash,a.evidence_hash
                FROM pins p LEFT JOIN results r USING(assignment_id)
+               LEFT JOIN reassessments a USING(assignment_id)
                WHERE p.assignment_id=?""",
             (assignment_id,),
         ).fetchone()
         if row is None:
             raise DispatchError("Unknown correction assignment.")
+        outcome, evidence = _effective_result(*row[6:])
         return {
             "scope": row[0],
             "goal_id": row[1],
@@ -990,8 +1000,8 @@ def _ledger_pin_result(project: str, assignment_id: str) -> dict:
             "prompt_hash": row[3],
             "profile": row[4],
             "level": row[5],
-            "outcome": row[6],
-            "evidence_hash": row[7],
+            "outcome": outcome,
+            "evidence_hash": evidence,
         }
 
     return _ledger_read(project, read)
@@ -1080,6 +1090,7 @@ def _correction_guidance(
         and receipt.get("outcome") == "failed"
         and receipt.get("executor") == validated["agent_id"]
         and isinstance(receipt.get("verifier"), str)
+        and receipt["verifier"].strip()
         and receipt["verifier"].strip().casefold() != validated["agent_id"].casefold()
         and isinstance(review, dict)
         and review.get("module_placement") == intent.get("module_placement")
@@ -1306,7 +1317,7 @@ def _released_readiness(project: str, validated: dict, owner: str) -> dict[str, 
     return _ledger_read(project, read)
 
 
-def _prior_native_order(project, text, scope):
+def _prior_native_order(project, text):
     """Look up a unique immutable order and its effective settlement."""
     rows = _ledger_read(project, lambda db: db.execute(
         """SELECT p.assignment_id,p.scope,p.goal_id,r.outcome,r.evidence_hash,
@@ -1321,13 +1332,60 @@ def _prior_native_order(project, text, scope):
     identity, prior_scope, goal, outcome, evidence, original, revised = rows[0]
     require(isinstance(prior_scope, str) and _CORRECTION_DIGEST.fullmatch(prior_scope)
             and guidance._hash([prior_scope, goal]) == identity, "Unproven earlier scope.")
-    if prior_scope != scope:
-        return ()
-    if revised is not None:
-        require(outcome == "verified" and original == evidence, "Invalid earlier reassessment.")
-        outcome, evidence = "failed", revised
+    outcome, evidence = _effective_result(outcome, evidence, original, revised)
     require(outcome in ("verified", "failed"), "Native history contains an earlier unsettled order.")
-    return (identity, goal, evidence) if outcome == "failed" else ()
+    return identity, goal, evidence, outcome
+
+
+def _history_digest(history):
+    # The locator is optional and machine-local. The evidence digest is immutable.
+    return guidance._hash([{k: v for k, v in entry.items() if k != "evidence_path"}
+                           for entry in history])
+
+
+def _lineage(history):
+    return [[item["assignment_id"], item["goal_id"], item["evidence"]] for item in history]
+
+
+def _linked_success(row, failures, identity, agent, slot, owner):
+    """Only an accepted correction of this entire outstanding chain can close it."""
+    if not row or row.get("phase") != "accepted" or row.get("slot") != slot:
+        return False
+    proof = row.get("correction_proof") or {}
+    attempts = row.get("attempts") or []
+    attempt = attempts[-1] if attempts else {}
+    return bool(failures and proof.get("lineage") == failures
+                and proof.get("failed_assignment_id") == failures[-1][0]
+                and proof.get("prior_owner") == owner and proof.get("agent_id") == agent
+                and attempt.get("assignment_id") == identity and attempt.get("agent_id") == agent
+                and (attempt.get("correction") or {}).get("explicit") is True)
+
+
+def _native_limits(place, validated, prompts):
+    """Reconstruct the original instruction baseline and tightest deadline."""
+    previous = validated["original_commit"]
+    deadline = None
+    for entry, prompt in zip(validated["history"], prompts, strict=True):
+        lines = prompt.splitlines()
+        baselines = [line[10:] for line in lines if line.startswith("Baseline: ")]
+        limits = [line[9:] for line in lines if line.startswith("Expires: ")]
+        require(len(baselines) == len(limits) == 1,
+                "Missing or changed original assignment limits.")
+        require(baselines[0] in (previous, validated["original_commit"]),
+                "Earlier assignment baseline changed without a proven predecessor.")
+        current = entry["rejected_commit"]
+        if previous != current:
+            try:
+                subprocess.run(["git", "--no-replace-objects", "--no-optional-locks",
+                                "-C", place["cwd"], "merge-base", "--is-ancestor", previous, current],
+                               check=True, timeout=_CHECKOUT_SECONDS, stderr=subprocess.DEVNULL)
+            except (OSError, subprocess.SubprocessError):
+                raise DispatchError("Cannot prove rejected revision baseline continuity.") from None
+        previous = current
+        expiry = _utc_deadline(limits[0], "Missing earlier deadline.")
+        deadline = expiry if deadline is None else min(deadline, expiry)
+    require(deadline == _utc_deadline(validated["original_expires_at"], "Invalid original deadline."),
+            "Missing or changed original assignment limits. Correction extends an earlier deadline.")
 
 
 def _native_predecessor(
@@ -1390,15 +1448,25 @@ def _native_predecessor(
                     matches.append((index, row))
                     continue
                 if matches:
-                    require(_prior_native_order(project, text, pin["scope"]) is None
+                    require(_prior_native_order(project, text) is None
                             and not text.startswith(fields["role"] + " • "),
                             "A later order supersedes the failed assignment.")
                     hints.append(_sha(text))
                 else:
-                    prior = _prior_native_order(project, text, pin["scope"])
+                    prior = _prior_native_order(project, text)
                     if prior:
-                        prior_failures.append(prior)
-                        prior_prompts.append(text)
+                        identity, goal, evidence, outcome = prior
+                        require(text.startswith(f"{fields['role']} • {place['task']} • "),
+                                "Unproven earlier task relationship.")
+                        if outcome == "failed":
+                            prior_failures.append([identity, goal, evidence])
+                            prior_prompts.append(text)
+                        elif prior_failures and _linked_success(
+                            _ledger_dispatch_row(project, goal), prior_failures, identity,
+                            validated["agent_id"], validated["slot"], owner,
+                        ):
+                            prior_failures.clear()
+                            prior_prompts.clear()
                     require(prior is not None or text.endswith((
                         "Placement check only. Reply READY and stop.",
                         "Placement check only. No tools or task effects. Reply READY and end this turn.",
@@ -1418,8 +1486,7 @@ def _native_predecessor(
         raise DispatchError("Original pinned parent prompt is missing or ambiguous.")
     require(retry or status == "closed" or len(rows) - 2 in ready,
             "Original engineer is not terminally settled.")
-    expected = [(item["assignment_id"], item["goal_id"], item["evidence"])
-                for item in validated["history"][:-1]]
+    expected = _lineage(validated["history"][:-1])
     require(prior_failures == expected,
             "Native history contains an earlier failed order or unproven rejection.")
     for earlier, prompt in zip(validated["history"][:-1], prior_prompts, strict=True):
@@ -1436,12 +1503,6 @@ def _native_predecessor(
                 and isinstance(review, dict) and review.get("revision") == earlier["rejected_commit"]
                 and review.get("module_placement") == validated["intent"].get("module_placement"),
                 "Earlier rejection has no matching independent evidence.")
-        baselines = [line[10:] for line in prompt.splitlines() if line.startswith("Baseline: ")]
-        require(baselines == [validated["original_commit"]], "Earlier assignment baseline changed.")
-        limits = [line[9:] for line in prompt.splitlines() if line.startswith("Expires: ")]
-        require(len(limits) == 1 and _utc_deadline(limits[0], "Missing earlier deadline.")
-                >= _utc_deadline(validated["original_expires_at"], "Invalid original deadline."),
-                "Correction extends an earlier deadline.")
     if not terminal:
         raise DispatchError("Original engineer has no terminal native work.")
     last_text = terminal[-1].get("text")
@@ -1452,10 +1513,7 @@ def _native_predecessor(
     prompt_row = matches[0][1]
     # Earlier direct assignments have no dispatcher row. Require the original
     # immutable order itself to prove baseline and deadline.
-    original = _structured_parent_text(prompt_row)[1].splitlines()
-    for key, field in (("Baseline", "original_commit"), ("Expires", "original_expires_at")):
-        limits = [line for line in original if line.startswith(key + ": ")]
-        require(limits == [key + ": " + validated[field]], "Missing or changed original assignment limits.")
+    _native_limits(place, validated, [*prior_prompts, _structured_parent_text(prompt_row)[1]])
     call_id = guidance._text(prompt_row.get("callId"))
     prompt_message_id = call_id.removeprefix("paseo-agent-message:")
     proof = {
@@ -1467,7 +1525,8 @@ def _native_predecessor(
         "rejected_commit": validated["rejected_commit"],
         "original_commit": validated["original_commit"],
         "round": validated["round"],
-        "history": guidance._hash(validated["history"]),
+        "history": _history_digest(validated["history"]),
+        "lineage": _lineage(validated["history"]),
         "prompt_hash": pin["prompt_hash"],
         "prompt_message_id": prompt_message_id,
         "hints": guidance._hash(hints),
@@ -1494,6 +1553,43 @@ def _native_predecessor(
     return proof, seat
 
 
+def _verified_reuse(project, validated, owner):
+    """Replay the same worker's earlier reservations in dispatch order."""
+    def read(db):
+        return db.execute(
+            """SELECT goal,body FROM dispatch WHERE rowid < (
+                   SELECT rowid FROM dispatch WHERE goal=?)
+               AND json_extract(body,'$.slot')=?
+               AND json_extract(body,'$.attempts[#-1].agent_id')=?
+               ORDER BY rowid""",
+            (validated["failed_goal_id"], validated["slot"], validated["agent_id"]),
+        ).fetchall()
+
+    outstanding = []
+    seen = False
+    for goal, body in _ledger_read(project, read):
+        row = direct._mapping(json.loads(body, object_pairs_hook=direct._unique))
+        if _never_sent(row) and _ledger_read(project, lambda db: _settled_unsent(db, goal, row)):
+            continue
+        attempt = _effective(row)
+        identity = attempt.get("assignment_id")
+        pin = _ledger_pin_result(project, identity)
+        if (row.get("phase") != "accepted" or not row.get("parent_delivery")
+                or (attempt.get("parent_input") or {}).get("owner") != owner
+                or attempt.get("agent_id") != validated["agent_id"]
+                or pin["goal_id"] != goal or pin["prompt_hash"] != attempt.get("prompt_hash")
+                or pin["outcome"] not in ("failed", "verified")):
+            return False
+        if not seen and attempt.get("correction"):
+            return False
+        seen = True
+        if pin["outcome"] == "failed":
+            outstanding.append([identity, goal, pin["evidence_hash"]])
+        elif _linked_success(row, outstanding, identity, validated["agent_id"], validated["slot"], owner):
+            outstanding.clear()
+    return seen and not outstanding
+
+
 def _dispatch_predecessor(
     project: str,
     place: dict,
@@ -1512,7 +1608,8 @@ def _dispatch_predecessor(
     prior = row.get("correction_proof")
     prefix = validated["history"][:-1]
     if prior:
-        require(prior.get("round") == len(prefix) and prior.get("history") == guidance._hash(prefix)
+        require(prior.get("round") == len(prefix)
+                and prior.get("history") in (_history_digest(prefix), guidance._hash(prefix))
                 and prior.get("original_commit") == validated["original_commit"]
                 and prior.get("original_expires_at") == validated["original_expires_at"],
                 "Correction history or original limits changed.")
@@ -1533,7 +1630,7 @@ def _dispatch_predecessor(
         raise DispatchError("Correction failed assignment has no native attempt.")
     attempt = attempts[-1]
     if not prior:
-        require(not attempt.get("correction"),
+        require(not attempt.get("correction") or _verified_reuse(project, validated, owner),
                 "Ordinary correction lacks an earlier history proof. Hold for the original owner.")
         require(attempt.get("placement_commit") == validated["original_commit"]
                 and attempt.get("placement_expiry") == validated["original_expires_at"],
@@ -1589,7 +1686,8 @@ def _dispatch_predecessor(
         "rejected_commit": validated["rejected_commit"],
         "original_commit": validated["original_commit"],
         "round": validated["round"],
-        "history": guidance._hash(validated["history"]),
+        "history": _history_digest(validated["history"]),
+        "lineage": _lineage(validated["history"]),
         "prompt_hash": pin["prompt_hash"],
         "labels": labels,
         "title": title_hash,

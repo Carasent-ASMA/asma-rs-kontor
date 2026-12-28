@@ -186,14 +186,21 @@ or deadline, retain the worker, original order, ledger and failed result.
 Hand the evidence to the original placement owner to reconcile against the
 immutable record. Keep the correction on hold if either limit cannot be
 verified. Never infer those limits from the current checkout or extend them.
-For earlier native orders on the same worker, Fleet checks the pinned scope
-and the effective result, including reassessments. A different verified scope
-does not contribute a rejection. Missing or unresolved results in the same
-scope hold the order. Include each earlier failure in order with its absolute
-`evidence_path`, recorded digest, assignment, goal and rejected revision.
-The original baseline and earlier deadline still apply. If an ordinary correction lacks the
-history proof needed to switch to explicit correction, keep it with the
-original owner for reconciliation. Never restart its count at round one.
+Fleet checks the original task, worker, pinned orders and effective results.
+A different risk, route or policy cannot erase a rejection. A later adverse
+review supersedes a verified result, including for the current job. Keep an
+unknown relationship or unsettled result on hold. A verified correction
+closes only the failures linked to it by the accepted dispatch record.
+Unrelated successes do not clear failures.
+
+Include each outstanding failure in order with its recorded digest,
+assignment, goal and rejected revision. Supply an absolute `evidence_path`
+for earlier native receipts. A locator can be added in a later round.
+Keep the original instruction baseline and the earliest deadline. A later
+native order may start at the immediately preceding rejected commit when
+Git confirms revision continuity. Reuse after verified work is allowed.
+An ordinary correction with an unresolved earlier failure stays with its
+owner for reconciliation. Never restart its count at round one.
 The new brief must contain the confirmed findings and rejected
 revision, and its placement must pin the rejected commit. Its original expiry
 and remaining budget cannot exceed the original assignment, and the
