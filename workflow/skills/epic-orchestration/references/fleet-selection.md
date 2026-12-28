@@ -201,6 +201,16 @@ an unresolved failure, preserve that assignment and its original deadline.
 Return the evidence to its owner. Starting another worker cannot grant
 additional time.
 
+Fleet includes closed and archived workers for the same workspace, task
+and role. It matches each dispatched order by delivery ID and assignment
+before checking its text. Identical wording does not merge two orders.
+A direct order still needs a unique pin. Fleet checks a recovery message
+against the accepted recovery ID and text digest for that job. It records
+the original lead’s hints and exact configured restart inputs against
+the preceding order and checks them
+again before sending. Unknown user input, missing recovery evidence and
+ambiguous assignments stop the correction.
+
 Include each outstanding failure in order with its recorded digest,
 assignment, goal and rejected revision. Supply an absolute `evidence_path`
 for earlier native receipts. A locator can be added in a later round.

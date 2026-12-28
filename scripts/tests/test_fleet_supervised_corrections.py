@@ -611,8 +611,9 @@ class SupervisedCorrectionTests(unittest.TestCase):
         executor: str | None = None,
         verifier: str | None = None,
         evidence: dict | None = None,
+        assignment_id: str | None = None,
     ) -> tuple[dict, str]:
-        assignment_id = self.state(goal)["attempts"][-1]["assignment_id"]
+        assignment_id = assignment_id or self.state(goal)["attempts"][-1]["assignment_id"]
         executor = executor or str(uuid.uuid4())
         verifier = verifier or str(uuid.uuid4())
         while verifier == executor:
@@ -1020,7 +1021,51 @@ class SupervisedCorrectionTests(unittest.TestCase):
         self.assertNotIn("attempt", state["attempts"][-1]["correction"]["labels"])
         self.assertEqual(state["swe_identity"]["branch"], "task")
 
+    def transport_recovery(self, worker, goal):
+        self.world.fail_turn(
+            worker, "[System Error] Connection reset by peer\n\ncode: unknown"
+        )
+        before_agents = set(self.world.agents)
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("PASEO_AGENT_ID", None)
+            results = d.supervision.sweep(
+                self.root,
+                lambda *_: None,
+                lambda *_: GRANT,
+                watch_grant=lambda *_: GRANT,
+            )
+        state = self.state(goal)
+        self.assertEqual(set(self.world.agents), before_agents)
+        self.assertEqual(len(self.world.agents), 1)
+        self.assertEqual(self.world.agents[worker]["provider"], "codex")
+        self.assertEqual(state["attempts"][-1]["agent_id"], worker)
+        self.assertEqual(state["swe_identity"]["branch"], "task")
+        steps = state["recovery"]["attempts"]
+        self.assertEqual(len(steps), 1)
+        step = steps[0]
+        self.assertEqual(step["reason"], "transport")
+        self.assertIs(step["allow_descendant"], True)
+        self.assertIn("resume", step)
+        self.assertIn("accepted_id", step)
+        self.assertIn(
+            results[0]["status"] if results else "accepted",
+            ("accepted", "history_unconfirmed"),
+        )
+        return step
+
     def test_consecutive_rejections_keep_original_engineer_and_history(self):
+        self.consecutive_rejections()
+
+    def test_correction_after_transport_recovery(self):
+        self.consecutive_rejections("resume")
+
+    def test_changed_recovery_message_refused(self):
+        self.consecutive_rejections("tampered")
+
+    def test_retry_after_unsent_can_itself_be_corrected(self):
+        self.consecutive_rejections(unsent=True)
+
+    def consecutive_rejections(self, recovery=None, *, unsent=False):
         original_goal = "asma-9866-writer-instructions-01"
         first = "asma-9866-writer-instructions-02"
         second = "asma-9866-writer-instructions-03"
@@ -1071,8 +1116,38 @@ class SupervisedCorrectionTests(unittest.TestCase):
             title="SWE • SYN-2 • Correct findings",
             history=history1,
         )
+        if unsent:
+            before = len(self.world.requests())
+            with patch.object(d, "_send_ready", side_effect=RuntimeError("interrupted")):
+                with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                    self.deliver(assignment1, placement1)
+            self.assertEqual(len(self.world.requests()), before)
+            self.record(first, executor=worker, evidence={"revision": rejected1, "check": "not sent"})
+            prior_goal = first
+            first = "retry-not-sent"
+            assignment1, placement1, intent1 = self.native_bundle_and_intent(
+                goal=first, original_goal=original_goal, original_route=route, worker=worker,
+                rejected_commit=rejected1, original_commit=self.original_commit,
+                findings=findings1, title="SWE • SYN-2 • Correct findings", history=history1,
+                message_id=str(uuid.uuid4()), expires_seconds=1600)
         self.assertEqual(self.deliver(assignment1, placement1)["status"], "accepted")
+        if unsent:
+            prior_attempt = self.state(prior_goal)["attempts"][-1]
+            retry = self.state(first)["attempts"][-1]
+            self.assertNotEqual(prior_attempt["assignment_id"], retry["assignment_id"])
+            self.assertFalse(prior_attempt.get("accepted_id"))
+            self.assertTrue(retry["accepted_id"])
+            self.assertEqual(self.state(first)["correction_proof"]["failed_assignment_id"],
+                             failed["assignment_id"])
         self.assertIn("order", [m["kind"] for m in self.world.agents[worker]["messages"]])
+        if recovery:
+            step = self.transport_recovery(worker, first)
+            inputs = [row["item"] for row in self.world.agents[worker]["entries"]
+                      if row["item"].get("messageId") == step["accepted_id"]]
+            self.assertEqual(len(inputs), 1)
+            self.assertEqual(inputs[0]["type"], "user_message")
+            if recovery == "tampered":
+                inputs[0]["text"] += " Changed."
         # Round one correction fails independent review and is recorded failed.
         self.finish(worker, "Fixed B1, ready for re-verification.")
         self.world.write()
@@ -1115,6 +1190,12 @@ class SupervisedCorrectionTests(unittest.TestCase):
             original_expires_at=intent1["original_expires_at"],
         )
         before = set(self.world.agents)
+        if recovery == "tampered":
+            sent = len(self.world.requests())
+            with self.assertRaisesRegex(ValueError, "Unconfirmed worker history proof"):
+                self.deliver(assignment2, placement2)
+            self.assertEqual(len(self.world.requests()), sent)
+            return
         receipt = self.deliver(assignment2, placement2)
         self.assertEqual(receipt["status"], "accepted", receipt)
         self.assertEqual(set(self.world.agents), before)
@@ -1124,7 +1205,7 @@ class SupervisedCorrectionTests(unittest.TestCase):
         self.assertEqual(second_state["correction_intent_id"], intent2["id"])
         self.assertEqual(
             [m["kind"] for m in self.world.agents[worker]["messages"]],
-            ["ready", "order", "ready", "order"],
+            ["ready", "order"] + (["resume"] if recovery else []) + ["ready", "order"],
         )
         self.assertIn("B1 still fails when staged", self.world.agents[worker]["messages"][-1]["text"])
         self.assertEqual(len(self.world.agents), 1)
@@ -1367,6 +1448,33 @@ class SupervisedCorrectionTests(unittest.TestCase):
     def test_ordinary_history_cannot_restart_as_round_one(self):
         self.ordinary_reuse("failed")
 
+    def test_repeated_dispatched_brief(self):
+        self.ordinary_reuse("repeat")
+
+    def test_owner_hint_before_result(self):
+        self.ordinary_reuse("hint")
+
+    def test_archived_direct_failure(self):
+        self.ordinary_reuse("archived")
+
+    def test_archived_direct_success(self):
+        self.ordinary_reuse("archived-success")
+
+    def test_unknown_hint_sender(self):
+        self.ordinary_reuse("foreign")
+
+    def test_duplicate_delivery_refused(self):
+        self.ordinary_reuse("duplicate")
+
+    def test_configured_restart_during_work(self):
+        self.ordinary_reuse("restart")
+
+    def test_unknown_input_refused(self):
+        self.ordinary_reuse("unknown")
+
+    def test_changed_order_refused(self):
+        self.ordinary_reuse("changed")
+
     def test_ordinary_reuse_after_verified_work(self):
         self.ordinary_reuse("verified")
 
@@ -1419,7 +1527,20 @@ class SupervisedCorrectionTests(unittest.TestCase):
         first_expiry = datetime.fromisoformat(deadline)
         revision = self.original_commit
         findings = "Expected 42"
-        for goal, brief in (("build-01", lead.BUILD_BRIEF), ("ordinary-02", lead.FIX_BRIEF)):
+        if outcome in ("archived", "archived-success"):
+            previous = str(uuid.uuid4())
+            brief = f"DEV • SYN-2 • Previous job\nBaseline: {revision}\nExpires: {utc_after(299)}"
+            prior = self.write_assignment("prior-direct", "DEV", "implementation", "routine", brief)
+            prepared = d.guidance.prepare(self.root, route, prior)
+            self.record("prior-direct", executor=previous, assignment_id=prepared["assignment_id"],
+                        outcome="verified" if outcome == "archived-success" else "failed",
+                        evidence={"revision": revision})
+            self.native_worker(title="DEV • SYN-2 • Previous job", identity=previous,
+                               prompt=prepared["prompt"], terminal="Submitted")
+            self.world.agents[previous]["labels"]["role"] = "DEV"
+            self.world.archive_worker(previous)
+        second = lead.BUILD_BRIEF if outcome == "repeat" else lead.FIX_BRIEF
+        for goal, brief in (("build-01", lead.BUILD_BRIEF), ("ordinary-02", second)):
             if goal == "ordinary-02" and outcome == "replacement":
                 self.world.close_worker(worker)
                 self.world.account_override = "acct-red2"
@@ -1432,6 +1553,25 @@ class SupervisedCorrectionTests(unittest.TestCase):
             self.assertEqual(self.deliver(assignment, placement, binding=binding)["status"], "accepted")
             attempt = self.state(goal)["attempts"][-1]
             worker = attempt["agent_id"]
+            if goal == "ordinary-02":
+                seat = self.world.agents[worker]
+                if outcome in ("hint", "foreign"):
+                    sender = LEAD if outcome == "hint" else str(uuid.uuid4())
+                    self.world.add_entry(seat, self.world.peer(
+                        sender, "Check the boundary case too.", str(uuid.uuid4())), seat["current_turn"])
+                if outcome == "duplicate":
+                    self.world.add_entry(seat, deepcopy(seat["entries"][-1]["item"]), seat["current_turn"])
+                if outcome == "restart":
+                    self.enterContext(patch.object(d.continuation, "resume_prompt", return_value="Resume working."))
+                    self.world.add_entry(seat, dict(type="user_message", messageId=str(uuid.uuid4()),
+                                                   text="Resume working."), seat["current_turn"])
+                if outcome == "unknown":
+                    self.world.add_entry(seat, dict(type="user_message", messageId=str(uuid.uuid4()),
+                                                   text="Unproven instruction"), seat["current_turn"])
+                if outcome == "changed":
+                    item = seat["entries"][-1]["item"]
+                    self.assertEqual(item["callId"], "paseo-agent-message:" + attempt["accepted_id"])
+                    item["agentMessage"]["text"] = "Check the boundary case too."
             if goal != "ordinary-02" or outcome != "superseded":
                 revision = self.commit_file(goal + ".txt", goal)
             self.finish(worker, "Committed " + goal)
@@ -1452,7 +1592,7 @@ class SupervisedCorrectionTests(unittest.TestCase):
                         LEAD, direct["prepared"]["prompt"], str(uuid.uuid4())), "direct")
                     self.world.add_entry(seat, dict(type="assistant_message", text="Done"), "direct")
                     self.world.write()
-        if outcome == "replacement":
+        if outcome in ("replacement", "archived", "archived-success"):
             self.assertEqual(len(self.world.agents), 2)
         else:
             self.assertTrue(attempt["correction"])
@@ -1514,10 +1654,12 @@ class SupervisedCorrectionTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "history proof"):
                     self.deliver(assignment, placement, binding=binding)
             self.assertEqual(len(self.world.requests()), before + 1)
-        elif outcome in ("verified", "late", "control"):
+        elif outcome in ("verified", "late", "control", "repeat", "hint", "archived-success", "restart"):
+            expected_workers = set(self.world.agents)
             self.assertEqual(self.deliver(assignment, placement, binding=binding)["status"], "accepted")
-            self.assertEqual(set(self.world.agents), {worker})
-            if outcome == "verified":
+            self.assertEqual(self.state("explicit-03")["attempts"][-1]["agent_id"], worker)
+            self.assertEqual(set(self.world.agents), expected_workers)
+            if outcome not in ("late", "control"):
                 return
             self.finish(worker, "Submitted revision")
             self.world.write()
@@ -1542,7 +1684,7 @@ class SupervisedCorrectionTests(unittest.TestCase):
             else:
                 self.assertEqual(self.deliver(assignment, placement, binding=binding)["status"], "accepted")
         else:
-            with self.assertRaisesRegex(ValueError, "Ordinary correction|superseded|history proof"):
+            with self.assertRaisesRegex(ValueError, "Ordinary correction|superseded|history proof|accepted dispatch"):
                 self.deliver(assignment, placement, binding=binding)
             self.assertEqual(len(self.world.requests()), before)
 
@@ -2562,35 +2704,7 @@ class SupervisedCorrectionTests(unittest.TestCase):
         state = self.state(case["correction_goal"])
         self.assertEqual(state["swe_identity"]["branch"], "task")
         (self.cwd / "writer-progress.txt").write_text("progress\n")
-        self.world.fail_turn(
-            worker, "[System Error] Connection reset by peer\n\ncode: unknown"
-        )
-        before_agents = set(self.world.agents)
-        with patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("PASEO_AGENT_ID", None)
-            results = d.supervision.sweep(
-                self.root,
-                lambda *_: None,
-                lambda *_: GRANT,
-                watch_grant=lambda *_: GRANT,
-            )
-        state = self.state(case["correction_goal"])
-        self.assertEqual(set(self.world.agents), before_agents)
-        self.assertEqual(len(self.world.agents), 1)
-        self.assertEqual(self.world.agents[worker]["provider"], "codex")
-        self.assertEqual(state["attempts"][-1]["agent_id"], worker)
-        self.assertEqual(state["swe_identity"]["branch"], "task")
-        steps = state["recovery"]["attempts"]
-        self.assertEqual(len(steps), 1)
-        step = steps[0]
-        self.assertEqual(step["reason"], "transport")
-        self.assertIs(step["allow_descendant"], True)
-        self.assertIn("resume", step)
-        self.assertIn("accepted_id", step)
-        self.assertIn(
-            results[0]["status"] if results else "accepted",
-            ("accepted", "history_unconfirmed"),
-        )
+        self.transport_recovery(worker, case["correction_goal"])
         self.assertEqual((self.cwd / "writer-progress.txt").read_text(), "progress\n")
         recorded, _ = self.record(
             case["correction_goal"],

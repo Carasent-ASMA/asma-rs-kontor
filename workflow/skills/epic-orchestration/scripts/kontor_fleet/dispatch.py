@@ -1322,13 +1322,14 @@ def _prior_native_order(project, text):
     return _ledger_read(project, lambda db: _pinned_order(db, text))
 
 
-def _pinned_order(db, text):
+def _pinned_order(db, text, assignment=None):
     rows = db.execute(
         """SELECT p.assignment_id,p.scope,p.goal_id,r.outcome,r.evidence_hash,
                   a.original_evidence_hash,a.evidence_hash
            FROM pins p LEFT JOIN results r USING(assignment_id)
            LEFT JOIN reassessments a USING(assignment_id)
-           WHERE p.prompt_hash=?""", (_sha(text),)
+           WHERE p.prompt_hash=? AND (? IS NULL OR p.assignment_id=?)""",
+        (_sha(text), assignment, assignment),
     ).fetchall()
     if not rows:
         return None
@@ -1589,54 +1590,117 @@ def _slot_orders(db, slot, current):
     return orders
 
 
-def _reconcile_orders(project, place, validated, owner, current, reserved, *, final=False):
+def _matching_workers(place, role):
+    """Include closed and archived direct workers even without a dispatch row."""
+    workers = set()
+    for seat in _rows("ls", "-a", "-g", "--background"):
+        if seat.get("workspaceId") != place["workspace_id"]:
+            continue
+        labels = direct._mapping(seat.get("labels"))
+        if labels.get("role") != role or labels.get("task") != place["task"]:
+            continue
+        identity = _nonempty(seat.get("id"), "Missing worker identity for history proof.")
+        require(identity not in workers, "Ambiguous worker history proof.")
+        workers.add(identity)
+    return workers
+
+
+def _recovery_inputs(row):
+    inputs = {}
+    for step in (row.get("recovery") or {}).get("attempts", []):
+        message = step.get("accepted_id")
+        expected = step.get("resume") or step.get("switch")
+        require(message and message not in inputs and step.get("prompt_hash")
+                and (expected is None or expected.get("id") == message),
+                "Unconfirmed recovery history proof.")
+        inputs[message] = step["prompt_hash"]
+    return inputs
+
+
+def _reconcile_orders(project, place, validated, owner, current, reserved, *,
+                      final=False, expected_hints=None):
     """Match dispatch order to complete timelines. Re-read results after native I/O."""
     slot, worker = validated["slot"], validated["agent_id"]
     role, task = validated["role"], place["task"]
     orders = _ledger_read(project, lambda db: _slot_orders(db, slot, current))
-    agents = {worker}
+    agents = _matching_workers(place, role)
+    require(worker in agents, "Missing current worker history proof.")
+    deliveries = {}
     for row in orders.values():
         attempt = row["attempts"][-1]
+        message = attempt["accepted_id"]
+        require(message not in deliveries, "Duplicate accepted dispatch identity.")
+        deliveries[message] = attempt["assignment_id"]
         if attempt.get("work_key", [role, task]) == [role, task]:
             agents.add(attempt["agent_id"])
     timelines = {}
     for agent in sorted(agents):
         rows = _worker_timeline(agent)["items"]
-        timelines[agent] = continuation.settle(
-            [direct._mapping(row) for row in rows if row.get("type") != "reasoning"]
-        )
+        # settle() coalesces identical tool events, which would conceal
+        # a duplicate accepted delivery. Inspect every raw input instead.
+        timelines[agent] = [direct._mapping(row) for row in rows if row.get("type") != "reasoning"]
 
     def read(db):
         if not db.in_transaction:
             db.execute("BEGIN")
         require(orders == _slot_orders(db, slot, current), "Dispatch history changed during readback.")
         relevant = set()
+        hints = []
         latest = None
         for agent, rows in timelines.items():
             outstanding = []
             seen = []
             seen_ids = set()
+            messages = set()
+            recoveries = {}
+            active = None
             for item in rows:
                 peer = _structured_parent_text(item)
                 if peer is None:
-                    require(item.get("type") != "user_message", "Unconfirmed worker history proof.")
+                    if item.get("type") == "user_message":
+                        message = item.get("messageId")
+                        require(message and message not in messages and message not in deliveries,
+                                "Duplicate or missing input in worker history proof.")
+                        if message in recoveries:
+                            require(message == next(iter(recoveries))
+                                    and recoveries.pop(message) == _sha(guidance._text(item.get("text"))),
+                                    "Unconfirmed worker history proof.")
+                        else:
+                            require(active and continuation.own_input(item)
+                                    and not _pinned_order(db, item["text"]),
+                                    "Unconfirmed worker history proof.")
+                            hints.append([agent, active, message, _sha(item["text"])])
+                        messages.add(message)
                     continue
                 sender, text, message = peer
+                require(message not in messages, "Duplicate message in worker history proof.")
+                messages.add(message)
+                if message in recoveries:
+                    require(sender == owner and message not in deliveries
+                            and message == next(iter(recoveries)) and recoveries.pop(message) == _sha(text),
+                            "Changed recovery history proof.")
+                    continue
                 if agent == worker and message in reserved:
                     require(sender == owner, "Correction reservation has another owner.")
                     continue
-                order = _pinned_order(db, text)
+                assignment = deliveries.get(message)
+                order = _pinned_order(db, text, assignment)
+                if assignment:
+                    require(order is not None, "Timeline does not match the accepted dispatch.")
                 if order is None:
                     # A placement probe is not work. Never ignore an unknown order.
-                    require(sender == owner and (
-                        text.endswith(("Placement check only. Reply READY and stop.",
-                                       "Placement check only. No tools or task effects. Reply READY and end this turn."))
-                        or (agent == worker and validated["failed_goal_id"] not in orders
-                            and not text.startswith(role + " • "))),
-                        "Unknown parent input in dispatched history proof.")
+                    require(sender == owner, "Unknown parent input in dispatched history proof.")
+                    if text.endswith(("Placement check only. Reply READY and stop.",
+                                      "Placement check only. No tools or task effects. Reply READY and end this turn.")):
+                        continue
+                    require(active and not re.match(r"[^\n]+ • [^\n]+ • ", text),
+                            "Unknown parent input in dispatched history proof.")
+                    hints.append([agent, active, message, _sha(text)])
                     continue
+                require(not recoveries, "Missing recovery history proof.")
                 identity, goal, evidence, outcome = order
                 row = orders.get(goal)
+                active = None
                 if row:
                     attempt = row["attempts"][-1]
                     require(attempt["agent_id"] == agent and attempt["assignment_id"] == identity
@@ -1644,11 +1708,13 @@ def _reconcile_orders(project, place, validated, owner, current, reserved, *, fi
                             and (attempt.get("parent_input") or {}).get("owner") == sender,
                             "Timeline does not match the accepted dispatch.")
                     seen.append(goal)
+                    recoveries = _recovery_inputs(row)
                 if not _same_work(text, role, task):
                     continue
                 require(sender == owner and identity not in seen_ids,
                         "Ambiguous order ownership or repeated history proof.")
                 seen_ids.add(identity)
+                active = identity
                 if agent == worker:
                     latest = identity
                 if row:
@@ -1659,6 +1725,7 @@ def _reconcile_orders(project, place, validated, owner, current, reserved, *, fi
                     outstanding.clear()
             expected = [goal for goal, row in orders.items()
                         if row["attempts"][-1]["agent_id"] == agent]
+            require(not recoveries, "Missing recovery history proof.")
             require(seen == expected, "Incomplete or reordered dispatched history proof.")
             if agent == worker:
                 require(latest == validated["failed_assignment_id"],
@@ -1672,12 +1739,15 @@ def _reconcile_orders(project, place, validated, owner, current, reserved, *, fi
         elif sequence:
             require(orders[sequence[-1]]["attempts"][-1]["agent_id"] == worker,
                     "Unproven relationship between dispatched and direct orders.")
+        digest = guidance._hash(hints)
+        require(expected_hints is None or digest == expected_hints, "Changed lead hint history proof.")
+        return digest
 
     if final:
         # The caller holds the final admission transaction while checking
         # settlements. Never perform native I/O while holding that transaction.
         return read
-    _ledger_read(project, read)
+    return _ledger_read(project, read)
 
 
 def _dispatch_predecessor(
@@ -1833,8 +1903,8 @@ def _explicit_predecessor(
             retry=retry,
             reserved_ids=reserved_ids,
         )
-    _reconcile_orders(project, place, validated, owner, fields["goal_id"], reserved_ids or set())
-    return _dispatch_predecessor(
+    hints = _reconcile_orders(project, place, validated, owner, fields["goal_id"], reserved_ids or set())
+    proof, seat = _dispatch_predecessor(
         project,
         place,
         validated,
@@ -1845,6 +1915,8 @@ def _explicit_predecessor(
         retry=retry,
         watch=watch,
     )
+    proof["dispatch_hints"] = hints
+    return proof, seat
 
 
 def _probe_text(title):
@@ -4915,7 +4987,10 @@ def _dispatch(
         if explicit_correction:
             require(explicit_validated is not None, "Missing correction history proof.")
             reserved = {state.get("correction_message_id"), state.get("correction_order_message_id")}
-            return _reconcile_orders(project, place, explicit_validated, owner, goal, reserved, final=final)
+            return _reconcile_orders(
+                project, place, explicit_validated, owner, goal, reserved, final=final,
+                expected_hints=state["correction_proof"].get("dispatch_hints"),
+            )
 
     def correction_ready(attempt_value, route_value, closed=False):
         release_error = None
