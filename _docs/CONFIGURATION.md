@@ -1208,7 +1208,10 @@ read-only settings and the prompt. Both paths require Paseo 0.22.4 or later
 with request receipts. Paseo 0.22.4 inherits the original chat's tool policy
 on a native switch. The desk checks the target restrictions again, including
 the tool policy if the server reports it. Interim ZeroSub text is ignored until
-the chat rests. A new refusal waits for a new account decision. An incompatible
+the chat rests. The desk reads back to the original refusal, checking page
+continuity and the same chat. Only the exact ZeroSub continuation instruction
+with a matching event is accepted. A valid report takes precedence over quota
+words in its text. A new refusal waits for a new account decision. An incompatible
 same-provider effort is skipped before spending a slot. A failed continuation
 never grants permission to launch a replacement. A timeout can request a stop
 only after confirming the running chat still belongs to this review.

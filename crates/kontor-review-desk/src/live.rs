@@ -2363,6 +2363,7 @@ mod rounds {
     #[derive(Debug, Default)]
     struct World {
         zero_resumed: bool,
+        zero_case: &'static str,
         zero_interim: bool,
         zero_relapse: bool,
         old_paseo: bool,
@@ -2609,6 +2610,10 @@ mod rounds {
                 "fetch_agent_request" => {
                     let id = text(&message["agentId"]);
                     let interim = world.zero_interim && world.sends == 2;
+                    if interim {
+                        // Finish streaming independently of subsequent timeline reads.
+                        world.zero_interim = false;
+                    }
                     let (status, finished) = {
                         let agent = world
                             .agents
@@ -2655,14 +2660,32 @@ mod rounds {
                             "family":"claude","from":"one","to":if resumed{"two"}else{"one"},"reason":if resumed{"limit"}else{"exhausted"},"outcome":if resumed{"switched"}else{"stayed"},
                             "continued":resumed,"continuedIn":null,"toProvider":null,"toFamily":null}}}));
                         if resumed && world.sends > 0 {
-                            let message = if world.zero_relapse {
+                            let message = if world.zero_case == "quota" {
+                                json!({"blocking":[],"questions":[],"unread":[],"suggestions":[{"file":"plain.rs","line":1,"harm":"none","text":"Explain rate_limit","claimed_solved":false}]}).to_string()
+                            } else if world.zero_relapse {
                                 "You've hit your session limit".to_owned()
                             } else if world.zero_interim && world.sends == 1 {
                                 "Working".to_owned()
                             } else {
                                 checker("", "")
                             };
-                            entries.push(json!({"seqStart":seq+2,"seqEnd":seq+2,"item":{"type":"assistant_message","text":message}}));
+                            let mut next = seq + 2;
+                            if matches!(world.zero_case, "native" | "foreign") {
+                                let text = if world.zero_case == "native" {
+                                    "You were interrupted by a usage limit; that has been sorted out. Continue exactly where you left off."
+                                } else {
+                                    "Do something else."
+                                };
+                                entries.push(json!({"seqStart":next,"seqEnd":next,"item":{"type":"user_message","text":text}}));
+                                next += 1;
+                            }
+                            if matches!(world.zero_case, "long" | "disjoint") {
+                                for _ in 0..48 {
+                                    entries.push(json!({"seqStart":next,"seqEnd":next,"item":{"type":"tool_call"}}));
+                                    next += 1;
+                                }
+                            }
+                            entries.push(json!({"seqStart":next,"seqEnd":next,"item":{"type":"assistant_message","text":message}}));
                             if world.zero_relapse {
                                 entries.push(json!({"seqStart":seq+3,"seqEnd":seq+3,"item":{"type":"plugin","pluginId":"zerosub","kind":"zerosub-switch","version":1,"data":{
                                     "family":"claude","from":"two","to":"two","reason":"exhausted","outcome":"stayed",
@@ -2671,7 +2694,20 @@ mod rounds {
                         }
                         world.sends += 1;
                     }
-                    json!({"agentId":id,"direction":"tail","projection":"projected","entries":entries})
+                    let earlier = message["direction"] == "before";
+                    let more = entries.len() > 40 && !earlier;
+                    if more {
+                        entries = entries.split_off(entries.len() - 40);
+                    }
+                    if earlier {
+                        let from = message["cursor"]["seq"].as_u64().unwrap();
+                        entries.retain(|e| {
+                            e["seqEnd"].as_u64().unwrap() + u64::from(world.zero_case == "disjoint")
+                                < from
+                        });
+                    }
+                    json!({"agentId":id,"direction":message["direction"],"projection":"projected","epoch":"first","entries":entries,
+                        "startCursor":{"epoch":"first","seq":entries[0]["seqStart"]},"hasOlder":more})
                 }
                 "set_agent_model_request" => {
                     let id = text(&message["agentId"]);
@@ -5869,6 +5905,53 @@ bindings:
             );
         }
 
+        async fn resumed_case(case: &'static str, expect_success: bool) {
+            let h = Harness::new(&PLAN);
+            h.world().zero_resumed = true;
+            h.world().zero_case = case;
+            h.says("chk-a", "REV A", Says::Refuse);
+            h.pr(1, &[("plain.rs", b"fn a() {}")]);
+            h.round(&mut h.shift()).await.unwrap();
+            assert_eq!(
+                h.mark(1).0 == "SUCCESS",
+                expect_success,
+                "{case} {:?}",
+                h.mark(1)
+            );
+            assert_eq!(h.reviews().len(), 1);
+        }
+        #[tokio::test]
+        async fn zero_sub_accepts_only_its_exact_resume_instruction() {
+            resumed_case("foreign", false).await;
+            resumed_case("native", true).await;
+        }
+        #[tokio::test]
+        async fn zero_sub_parses_reports_before_limit_phrases() {
+            resumed_case("quota", true).await;
+        }
+        #[tokio::test]
+        async fn zero_sub_reads_the_complete_original_turn() {
+            resumed_case("disjoint", false).await;
+            resumed_case("long", true).await;
+        }
+        #[tokio::test]
+        async fn advisor_switch_wait_explains_the_missing_role() {
+            let h = Harness::new(&Plan {
+                reviewer: &["chk-a"],
+                security: &["spec-b", "spec-c"],
+                ..PLAN
+            });
+            h.world().old_paseo = true;
+            h.says("spec-b", "REV SEC", Says::Refuse);
+            h.pr(1, &[("auth.rs", b"fn a() {}")]);
+            h.round(&mut h.shift()).await.unwrap();
+            let (state, text) = h.mark(1);
+            assert_eq!(state, "ERROR");
+            assert!(
+                text.contains("REV SEC") && text.contains("same-chat"),
+                "{text}"
+            );
+        }
         #[tokio::test]
         async fn zero_sub_progress_is_not_a_finished_review() {
             let h = Harness::new(&PLAN);

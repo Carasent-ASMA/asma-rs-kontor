@@ -679,6 +679,7 @@ fn refuses(text: &str) -> bool {
     [
         "hit your limit",
         "weekly limit reached",
+        "5-hour limit reached",
         "session limit reached",
         "monthly limit reached",
         "out of usage",
@@ -747,6 +748,7 @@ mod tests {
         for line in [
             "You've hit your session limit",
             "Weekly limit reached",
+            "5-hour limit reached",
             "You have reached your current weekly limit",
             "You're out of usage credits",
         ] {

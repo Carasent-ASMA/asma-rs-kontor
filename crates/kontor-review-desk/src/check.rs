@@ -1107,6 +1107,23 @@ pub(crate) async fn check_with(
         &config.rules,
         &config.book,
     );
+    if let Mark::NotReviewed(reason) = &mut outcome.mark {
+        for consultation in &consultations {
+            if let Err(detail) = &consultation.report
+                && let Some(wait) = detail.rsplit("; ").find(|s| {
+                    matches!(
+                        *s,
+                        "no compatible in-place change for this model"
+                            | "Paseo cannot confirm a restricted same-chat switch"
+                    )
+                })
+            {
+                reason.push_str("; ");
+                reason.push_str(wait);
+                break;
+            }
+        }
+    }
     let snapshot = journal.map(Journal::snapshot);
     if let Some(record) = &snapshot
         && record.has_started()

@@ -72,28 +72,78 @@ fn verify_target(value: &Value, id: &str, workspace: &str) -> Result<(), String>
 }
 
 impl Desk<'_> {
-    async fn latest(&self, chat: &str) -> Result<Value, String> {
-        let page: Value = self
-            .read(
-                || {
-                    PaseoRpc::timeline_fetch(
-                        id(),
-                        chat,
-                        PaseoProjection::Projected,
-                        PaseoDirection::Tail,
-                        None,
-                        40,
-                    )
-                },
-                "PaseoTimelinePage",
-            )
-            .await?;
-        let parsed: PaseoTimelinePage =
-            serde_json::from_value(page.clone()).map_err(|e| e.to_string())?;
-        if parsed.agent_id != chat || parsed.reset || parsed.gap || parsed.stale_cursor {
-            return Err("the review history cannot be verified".into());
+    /// Read back to the saved refusal. A tail by itself cannot identify a
+    /// long resumed turn. Never splice different agents or timeline epochs.
+    async fn latest(&self, chat: &str, seen: u64) -> Result<Value, String> {
+        let mut before: Option<kontor_runtime_paseo::wire::PaseoTimelineCursor> = None;
+        let mut pages = Vec::new();
+        for _ in 0..64 {
+            let direction = if before.is_some() {
+                PaseoDirection::Before
+            } else {
+                PaseoDirection::Tail
+            };
+            let mut page: Value = self
+                .read(
+                    || {
+                        PaseoRpc::timeline_fetch(
+                            id(),
+                            chat,
+                            PaseoProjection::Projected,
+                            direction,
+                            before.as_ref(),
+                            40,
+                        )
+                    },
+                    "PaseoTimelinePage",
+                )
+                .await?;
+            let parsed: PaseoTimelinePage =
+                serde_json::from_value(page.clone()).map_err(|e| e.to_string())?;
+            let first = parsed
+                .entries
+                .first()
+                .ok_or("the refusal is missing")?
+                .seq_start;
+            let last = parsed.entries.last().unwrap().seq_end;
+            if parsed.agent_id != chat
+                || parsed.direction != direction
+                || parsed.projection != PaseoProjection::Projected
+                || parsed.error.is_some()
+                || parsed.declared_break().is_some()
+                || (before.is_none() && parsed.has_newer)
+                || parsed.entries.iter().any(|e| e.seq_start > e.seq_end)
+                || parsed
+                    .entries
+                    .windows(2)
+                    .any(|w| w[0].seq_end.checked_add(1) != Some(w[1].seq_start))
+                || before
+                    .as_ref()
+                    .is_some_and(|c| parsed.epoch != c.epoch || last.checked_add(1) != Some(c.seq))
+            {
+                return Err("the review history cannot be verified".into());
+            }
+            if first <= seen {
+                let entries = page["entries"].as_array_mut().ok_or("missing history")?;
+                for newer in pages.into_iter().rev() {
+                    entries.extend(newer);
+                }
+                return Ok(page);
+            }
+            before = parsed.start_cursor.filter(|c| {
+                parsed.has_older && !c.epoch.is_empty() && c.epoch == parsed.epoch && c.seq == first
+            });
+            if before.is_none() {
+                return Err("the saved review boundary is unavailable".into());
+            }
+            pages.push(
+                page["entries"]
+                    .as_array_mut()
+                    .ok_or("missing history")?
+                    .split_off(0),
+            );
         }
-        Ok(page)
+        Err("the review history exceeded the read limit".into())
     }
 
     // ZeroSub alone decides whether another account can run this Claude turn.
@@ -113,7 +163,11 @@ impl Desk<'_> {
                 self.stop_running_turn(chat, model, limits, labels).await;
                 return Err("waiting for ZeroSub to settle this account".into());
             }
-            let page = self.latest(chat).await?;
+            if !self.resting(chat, model, limits, labels).await? {
+                tokio::time::sleep(POLL).await;
+                continue;
+            }
+            let page = self.latest(chat, *seen).await?;
             let parsed: PaseoTimelinePage =
                 serde_json::from_value(page.clone()).map_err(|e| e.to_string())?;
             // Account continuations can stream progress and then hit a second
@@ -121,13 +175,18 @@ impl Desk<'_> {
             if self.resting(chat, model, limits, labels).await? {
                 let mut boundary = *seen;
                 let mut continued = false;
+                let mut instruction = None;
+                const RESUME: &str = "You were interrupted by a usage limit; that has been sorted out. Continue exactly where you left off.";
                 for row in page["entries"].as_array().ok_or("missing history")? {
                     let seq = row["seqEnd"].as_u64().ok_or("missing history position")?;
                     if seq <= *seen {
                         continue;
                     }
                     let item = &row["item"];
-                    if item["type"] == "user_message" {
+                    if item["type"] == "user_message"
+                        && (instruction.replace(seq).is_some()
+                            || item["text"].as_str().map(str::trim) != Some(RESUME))
+                    {
                         return Err("the account outcome conflicts with a later turn".into());
                     }
                     if item["type"] == "plugin"
@@ -142,16 +201,26 @@ impl Desk<'_> {
                         continued = true;
                     }
                 }
+                // The native resume instruction is valid only with ZeroSub's
+                // matching same-chat event. Never admit a later human request.
+                if let Some(seq) = instruction {
+                    if !continued {
+                        return Err("the ZeroSub instruction is unconfirmed".into());
+                    }
+                    boundary = boundary.max(seq);
+                }
                 if let Some((words, seq)) = last_words(&parsed, boundary) {
                     if !continued {
                         return Err("the resumed turn was not confirmed by ZeroSub".into());
                     }
-                    if !refuses(&words) {
-                        *seen = seq;
-                        return read(&words).map(Some);
+                    match read(&words) {
+                        Ok(report) => {
+                            *seen = seq;
+                            return Ok(Some(report));
+                        }
+                        Err(_) if refuses(&words) => *seen = seq,
+                        Err(error) => return Err(error),
                     }
-                    // Wait for ZeroSub's decision about this new refusal.
-                    *seen = seq;
                 }
                 if exhausted(&page, *seen, "claude") && *seen >= boundary {
                     return Ok(None);
@@ -410,7 +479,7 @@ impl Desk<'_> {
             &from.labels,
         )
         .await?;
-        let page = self.latest(chat).await?;
+        let page = self.latest(chat, from.seen).await?;
         let parsed: PaseoTimelinePage =
             serde_json::from_value(page.clone()).map_err(|e| e.to_string())?;
         if !last_words(&parsed, from.seen.saturating_sub(1))
