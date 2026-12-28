@@ -57,6 +57,7 @@ pub(crate) fn missing_work(review: &Review) -> bool {
 
 /// The text of one session request, before the models are tried in order.
 struct Ask<'a> {
+    journal: Option<&'a Journal>,
     title: &'a str,
     labels: &'a BTreeMap<String, String>,
     prompt: &'a str,
@@ -270,6 +271,11 @@ async fn first_report(
 ) -> Search {
     let mut failures = Vec::new();
     let mut launched = false;
+    let mut continuation = ask
+        .journal
+        .and_then(|journal| journal.snapshot().limited.remove(ask.title))
+        .map(|t| crate::session::Continuation::restore(t, ask.labels))
+        .map(Box::new);
     for model in models {
         if desk.stopped() {
             return Search {
@@ -311,12 +317,20 @@ async fn first_report(
             };
         }
         launched = true;
-        match desk
-            .ask(model, ask.title, ask.labels, ask.prompt, |text| {
-                Report::read_in_room(text, ask.asked, ask.unreadable, &config.rules, ask.prose)
-            })
-            .await
-        {
+        let read = |text: &str| {
+            Report::read_in_room(text, ask.asked, ask.unreadable, &config.rules, ask.prose)
+        };
+        let result = match continuation.take() {
+            Some(from) => {
+                desk.resume(*from, model, ask.prompt, read, || hold.held())
+                    .await
+            }
+            None => {
+                desk.review(model, ask.title, ask.labels, ask.prompt, read)
+                    .await
+            }
+        };
+        match result {
             Ok((report, seat)) => {
                 return Search {
                     found: Some((seat, report)),
@@ -326,6 +340,19 @@ async fn first_report(
                 };
             }
             Err(failure) => {
+                continuation = failure.continuation;
+                if let (Some(turn), Some(journal)) = (&continuation, ask.journal)
+                    && let Err(reason) = journal.remember_limit(turn.saved(desk, ask.title))
+                {
+                    hold.set();
+                    failures.push(format!("the limited turn could not be saved: {reason}"));
+                    return Search {
+                        found: None,
+                        failures,
+                        finish: Finish::Uncertain,
+                        launched,
+                    };
+                }
                 let disposition = failure.disposition;
                 failures.push(format!(
                     "{} on {}: {}",
@@ -534,6 +561,7 @@ pub(crate) async fn check_with(
             desk,
             models.reviewer.iter(),
             Ask {
+                journal,
                 title: CHECKER,
                 labels,
                 prompt: &checker_prompt,
@@ -716,7 +744,7 @@ pub(crate) async fn check_with(
             .get(who)
             .into_iter()
             .flatten()
-            .filter(|model| model.company != seat.model.company)
+            .filter(|model| model.independent_of(&seat.model))
             .cloned()
             .collect();
         planned.push((who.clone(), questions, advisor_models));
@@ -869,6 +897,7 @@ pub(crate) async fn check_with(
                             desk,
                             advisor_models.iter(),
                             Ask {
+                                journal,
                                 title: &title,
                                 labels: &labels,
                                 prompt: &prompt,

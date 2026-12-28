@@ -134,6 +134,22 @@ pub struct Model {
     pub effort: Option<String>,
 }
 
+impl Model {
+    /// Neither the maker nor a named serving company can advise its own review.
+    pub(crate) fn independent_of(&self, other: &Self) -> bool {
+        let service = |m: &Self| m.model.split_once('/').map(|(s, _)| s.to_ascii_lowercase());
+        let (a, b) = (service(self), service(other));
+        !self.company.eq_ignore_ascii_case(&other.company)
+            && !a
+                .as_ref()
+                .is_some_and(|s| s.eq_ignore_ascii_case(&other.company))
+            && !b
+                .as_ref()
+                .is_some_and(|s| s.eq_ignore_ascii_case(&self.company))
+            && (a.is_none() || a != b)
+    }
+}
+
 /// One fixed risk rule. It fires on a path, on a changed line, or on either.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]

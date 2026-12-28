@@ -387,9 +387,9 @@ pub fn missing_advisors(
         .iter()
         .filter(|name| {
             !reviewers.iter().any(|reviewer| {
-                passed_advisors.get(*name).is_some_and(|models| {
-                    models.iter().any(|model| model.company != reviewer.company)
-                })
+                passed_advisors
+                    .get(*name)
+                    .is_some_and(|models| models.iter().any(|model| model.independent_of(reviewer)))
             })
         })
         .cloned()
@@ -1036,6 +1036,16 @@ routes:
     }
 
     #[test]
+    fn fallback_cannot_return_to_the_reviewers_maker_or_serving_company() {
+        let checker = model("a", "opencode", "gateway/first");
+        assert!(!model("a", "other", "new").independent_of(&checker));
+        assert!(!model("b", "other", "a/new").independent_of(&checker));
+        assert!(!model("b", "other", "gateway/new").independent_of(&checker));
+        assert!(!model("gateway", "other", "new").independent_of(&checker));
+        assert!(model("b", "opencode", "b/new").independent_of(&checker));
+    }
+
+    #[test]
     fn general_reviewers_are_used_only_without_a_fully_covered_reviewer() {
         let settings = Settings::parse(SETTINGS).unwrap();
         let first = model("a", "p", "first");
@@ -1049,7 +1059,7 @@ routes:
         let (selected, covered) =
             select_reviewers(&settings, &[first.clone(), second.clone()], &all_foreign);
         assert!(covered);
-        assert_eq!(selected, [first.clone()]);
+        assert_eq!(selected, std::slice::from_ref(&first));
 
         let mut split = BTreeMap::new();
         split.insert("security".to_owned(), vec![foreign_for_second.clone()]);
@@ -1065,9 +1075,10 @@ routes:
         same_company.insert("security".to_owned(), vec![first.clone()]);
         same_company.insert("database".to_owned(), vec![foreign_for_first.clone()]);
         same_company.insert("contracts".to_owned(), vec![foreign_for_first]);
-        let (selected, covered) = select_reviewers(&settings, &[first.clone()], &same_company);
+        let (selected, covered) =
+            select_reviewers(&settings, std::slice::from_ref(&first), &same_company);
         assert!(!covered);
-        assert_eq!(selected, [first.clone()]);
+        assert_eq!(selected, std::slice::from_ref(&first));
         assert_eq!(
             missing_advisors(&settings, &selected, &same_company),
             ["security"]

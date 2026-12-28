@@ -5,7 +5,7 @@
 //! inputs, so a retry resumes only missing work and never repeats a request
 //! whose outcome is unknown.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -252,6 +252,20 @@ impl Publication {
     }
 }
 
+/// The exact conversation whose last turn reached the account limit.
+/// No user text, account details or conversation transcript are copied here.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Limited {
+    pub(crate) attempt: String,
+    pub(crate) workspace: String,
+    pub(crate) room: String,
+    pub(crate) agent: String,
+    pub(crate) model: crate::settings::Model,
+    pub(crate) seen: u64,
+    pub(crate) role: String,
+}
+
 /// The authoritative record of one pull request's review attempt.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -292,6 +306,8 @@ pub struct Record {
     /// Required advice for which no independent session could even start.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub waiting_for: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) limited: BTreeMap<String, Limited>,
 }
 
 impl Record {
@@ -345,6 +361,24 @@ impl Record {
             }
             if !requests.insert(advisor.request.as_str()) {
                 return Err("two requests share one id".to_owned());
+            }
+        }
+        let mut agents = BTreeSet::new();
+        let original = self.limited.values().next();
+        for (role, turn) in &self.limited {
+            if turn.attempt != self.attempt
+                || role.is_empty()
+                || role != &turn.role
+                || turn.agent.is_empty()
+                || turn.seen == 0
+                || turn.workspace.is_empty()
+                || turn.room.is_empty()
+                || !agents.insert(&turn.agent)
+                || original.is_some_and(|first| {
+                    first.room != turn.room || first.workspace != turn.workspace
+                })
+            {
+                return Err("the saved limited chat belongs to a different review".into());
             }
         }
         if self.finished && self.has_started() {
@@ -558,6 +592,7 @@ impl Journal {
             publication: None,
             finished: false,
             waiting_for: vec![],
+            limited: BTreeMap::new(),
         };
         record.check()?;
         let bytes = serde_json::to_vec(&record)
@@ -600,6 +635,7 @@ impl Journal {
             publication: None,
             finished: false,
             waiting_for: vec![],
+            limited: BTreeMap::new(),
         };
         record.check()?;
         let bytes = serde_json::to_vec(&record)
@@ -671,6 +707,24 @@ impl Journal {
         save_to(&self.file, record)
     }
 
+    pub(crate) fn remember_limit(&self, mut turn: Limited) -> Result<(), String> {
+        let mut record = self.lock();
+        turn.attempt = record.attempt.clone();
+        if record
+            .limited
+            .get(&turn.role)
+            .is_some_and(|prev| prev.agent != turn.agent || prev.seen >= turn.seen)
+        {
+            return Err("the limited turn is not newer in its original chat".into());
+        }
+        let mut next = record.clone();
+        next.limited.insert(turn.role.clone(), turn);
+        next.check()?;
+        self.save(&next)?;
+        *record = next;
+        Ok(())
+    }
+
     /// Record the checker request before its session starts.
     ///
     /// # Errors
@@ -735,6 +789,9 @@ impl Journal {
         } else {
             checker.status = Status::Failed;
             checker.failures = failures.to_vec();
+        }
+        if let Some((seat, _)) = found {
+            record.limited.retain(|_, t| t.agent != seat.agent);
         }
         if let Err(error) = self.save(&record) {
             *record = before;
@@ -830,6 +887,9 @@ impl Journal {
                 failures.join("; ")
             });
             advisor.failures = failures.to_vec();
+        }
+        if let Some((seat, _)) = found {
+            record.limited.retain(|_, t| t.agent != seat.agent);
         }
         if let Err(error) = self.save(&record) {
             *record = before;

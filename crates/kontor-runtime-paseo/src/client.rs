@@ -1359,6 +1359,43 @@ impl PaseoRpc {
         ))
     }
 
+    /// Move an existing review chat. The target gets exactly the same containment
+    /// as a fresh review on that provider. A busy chat must refuse, never queue.
+    ///
+    /// # Errors
+    /// Refuses an unqualified provider before constructing a request.
+    pub fn review_provider_switch(
+        request_id: String,
+        agent: &str,
+        message_id: &str,
+        provider: &str,
+        model: &str,
+        effort: Option<&str>,
+        text: &str,
+    ) -> RuntimeResult<Self> {
+        let (mode, options) = review_containment(provider)?;
+        Ok(Self::mutate(
+            "agent.provider.switch.request",
+            "agent.provider.switch.response",
+            request_id,
+            serde_json::json!({
+                "agentId":agent,"messageId":message_id,"provider":provider,"model":model,
+                "modeId":mode,"providerOptions":options,"thinkingOptionId":effort,"text":text,
+            }),
+        ))
+    }
+
+    /// Change only the model on the expected account, without creating a new turn.
+    #[must_use]
+    pub fn review_model(request_id: String, agent: &str, provider: &str, model: &str) -> Self {
+        Self::mutate(
+            "set_agent_model_request",
+            "set_agent_model_response",
+            request_id,
+            serde_json::json!({"agentId":agent,"expectedProvider":provider,"modelId":model}),
+        )
+    }
+
     /// `creation.subscribe.request` — the durable snapshot for one launch key.
     ///
     /// Available only on a daemon that advertises the creation lifecycle. The
@@ -2212,6 +2249,7 @@ pub struct PaseoLiveTransport {
     timeout_seconds: u64,
     connection: Mutex<Option<LiveConnection>>,
     connection_epoch: AtomicU64,
+    review_history: bool,
 }
 
 /// The default loopback endpoint Kontor 1.0 qualifies.
@@ -2265,10 +2303,27 @@ impl PaseoLiveTransport {
             timeout_seconds,
             connection: Mutex::new(None),
             connection_epoch: AtomicU64::new(0),
+            review_history: false,
         })
     }
 
-    /// The hello this transport opens every connection with.
+    /// Include ZeroSub decisions and native provider changes in review history.
+    #[must_use]
+    pub fn with_review_history(mut self) -> Self {
+        self.review_history = true;
+        self
+    }
+
+    fn connection_hello(&self) -> serde_json::Value {
+        let mut message = Self::hello(&self.client_id);
+        if self.review_history {
+            message["capabilities"]["plugin_timeline_items"] = true.into();
+            message["capabilities"]["timeline_provider_switches"] = true.into();
+        }
+        message
+    }
+
+    /// The default hello, without review-specific timeline items.
     ///
     /// Announce the protocol and capabilities only. The supported server floor
     /// is checked against server readback, independently of this hello.
@@ -2324,9 +2379,7 @@ impl PaseoLiveTransport {
 
         let (mut writer, mut readable) = socket.split();
         writer
-            .send(Message::Text(
-                Self::hello(&self.client_id).to_string().into(),
-            ))
+            .send(Message::Text(self.connection_hello().to_string().into()))
             .await
             .map_err(|_| RuntimeError::Transport {
                 rule: "channel failed before the runtime answered",
@@ -2638,6 +2691,29 @@ mod tests {
     }
 
     #[test]
+    fn review_history_is_opt_in_and_model_changes_pin_the_current_provider() {
+        let transport = PaseoLiveTransport::new(
+            "paseo",
+            SecretString::from("localhost".to_owned()),
+            PASEO_DEFAULT_ENDPOINT,
+            "review",
+            60,
+        )
+        .unwrap();
+        let default = transport.connection_hello();
+        let review = transport.with_review_history().connection_hello();
+        for key in ["plugin_timeline_items", "timeline_provider_switches"] {
+            assert!(default["capabilities"].get(key).is_none());
+            assert_eq!(review["capabilities"][key], true);
+        }
+        let request = PaseoRpc::review_model("r".into(), "native", "opencode", "next");
+        assert_eq!(request.message["agentId"], "native");
+        assert_eq!(request.message["expectedProvider"], "opencode");
+        assert_eq!(request.message["modelId"], "next");
+        assert!(request.message.get("text").is_none());
+    }
+
+    #[test]
     fn a_review_session_can_only_read_and_an_unproved_provider_gets_none() {
         let labels = BTreeMap::new();
         let create = |provider: &'static str| {
@@ -2653,9 +2729,35 @@ mod tests {
                 prompt: "Review.",
             })
         };
+        let change = |provider: &str| {
+            PaseoRpc::review_provider_switch(
+                "r".into(),
+                "native",
+                "message",
+                provider,
+                "model",
+                Some("max"),
+                "Review.",
+            )
+        };
+        assert!(change("unknown").is_err());
         for provider in ["claude", "opencode"] {
             let frame = create(provider).unwrap();
             let config = &frame.message["config"];
+            let switch = change(provider).unwrap().message;
+            for key in [
+                "provider",
+                "model",
+                "modeId",
+                "providerOptions",
+                "thinkingOptionId",
+            ] {
+                assert_eq!(switch[key], config[key]);
+            }
+            assert_eq!(switch["agentId"], "native");
+            assert_eq!(switch["messageId"], "message");
+            assert_eq!(switch["text"], "Review.");
+            assert!(switch.get("activeTurnBehavior").is_none());
             assert_eq!(config["cwd"], "/room");
             assert_eq!(
                 config["toolPolicy"],

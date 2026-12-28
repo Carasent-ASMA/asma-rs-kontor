@@ -169,10 +169,9 @@ pub fn paired(checkers: &[Model], advisors: &[Vec<Model>]) -> Vec<Model> {
     checkers
         .iter()
         .filter(|checker| {
-            advisors.iter().all(|list| {
-                list.iter()
-                    .any(|advisor| advisor.company != checker.company)
-            })
+            advisors
+                .iter()
+                .all(|list| list.iter().any(|advisor| advisor.independent_of(checker)))
         })
         .cloned()
         .collect()
