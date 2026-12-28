@@ -1448,6 +1448,40 @@ class SupervisedCorrectionTests(unittest.TestCase):
     def test_ordinary_history_cannot_restart_as_round_one(self):
         self.ordinary_reuse("failed")
 
+    def test_native_configured_restart(self):
+        self.native_restart("Resume working.", True)
+
+    def test_native_unverified_restart(self):
+        self.native_restart("Resume working. New task.", False)
+
+    def native_restart(self, text, valid):
+        case = self.make_native_case(hints=())
+        worker = case["worker"]
+        seat = self.world.agents[worker]
+        self.world.add_entry(seat, dict(type="user_message", messageId=str(uuid.uuid4()), text=text),
+                             "restart")
+        self.world.add_entry(seat, dict(type="assistant_message", text="Finished"), "restart")
+        self.world.close_worker(worker)
+        with patch.object(d.continuation, "resume_prompt", return_value="Resume working."):
+            if valid:
+                self.assertEqual(self.deliver(case["assignment"], case["placement"])["status"], "accepted")
+            else:
+                with self.assertRaisesRegex(ValueError, "unverified input|history proof"):
+                    self.deliver(case["assignment"], case["placement"])
+                self.assertFalse(self.world.requests())
+
+    def test_native_earlier_owner_hint(self):
+        self.prior_order("complete", hint=True)
+
+    def test_proven_limit_notice(self):
+        self.ordinary_reuse("zero")
+
+    def test_limit_notice_stored_before_quota_event(self):
+        self.ordinary_reuse("zero-before")
+
+    def test_unproven_limit_notice(self):
+        self.ordinary_reuse("fake-zero")
+
     def test_repeated_dispatched_brief(self):
         self.ordinary_reuse("repeat")
 
@@ -1456,6 +1490,15 @@ class SupervisedCorrectionTests(unittest.TestCase):
 
     def test_archived_direct_failure(self):
         self.ordinary_reuse("archived")
+
+    def test_archived_direct_other_writer_role(self):
+        self.ordinary_reuse("prior-role")
+
+    def test_archived_direct_missing_label(self):
+        self.ordinary_reuse("prior-label")
+
+    def test_archived_direct_other_workspace(self):
+        self.ordinary_reuse("prior-workspace")
 
     def test_archived_direct_success(self):
         self.ordinary_reuse("archived-success")
@@ -1527,17 +1570,24 @@ class SupervisedCorrectionTests(unittest.TestCase):
         first_expiry = datetime.fromisoformat(deadline)
         revision = self.original_commit
         findings = "Expected 42"
-        if outcome in ("archived", "archived-success"):
+        historical = outcome in ("archived", "archived-success", "prior-role", "prior-label", "prior-workspace")
+        if historical:
             previous = str(uuid.uuid4())
-            brief = f"DEV • SYN-2 • Previous job\nBaseline: {revision}\nExpires: {utc_after(299)}"
-            prior = self.write_assignment("prior-direct", "DEV", "implementation", "routine", brief)
+            prior_role = "SWE" if outcome == "prior-role" else "DEV"
+            brief = f"{prior_role} • SYN-2 • Previous job\nBaseline: {revision}\nExpires: {utc_after(299)}"
+            prior = self.write_assignment("prior-direct", prior_role, "implementation", "routine", brief)
             prepared = d.guidance.prepare(self.root, route, prior)
             self.record("prior-direct", executor=previous, assignment_id=prepared["assignment_id"],
                         outcome="verified" if outcome == "archived-success" else "failed",
                         evidence={"revision": revision})
-            self.native_worker(title="DEV • SYN-2 • Previous job", identity=previous,
+            self.native_worker(title=f"{prior_role} • SYN-2 • Previous job", identity=previous,
                                prompt=prepared["prompt"], terminal="Submitted")
-            self.world.agents[previous]["labels"]["role"] = "DEV"
+            prior_seat = self.world.agents[previous]
+            prior_seat["labels"]["role"] = prior_role
+            if outcome == "prior-workspace":
+                prior_seat["workspaceId"] = "old-workspace"
+            if outcome == "prior-label":
+                del prior_seat["labels"]["task"]
             self.world.archive_worker(previous)
         second = lead.BUILD_BRIEF if outcome == "repeat" else lead.FIX_BRIEF
         for goal, brief in (("build-01", lead.BUILD_BRIEF), ("ordinary-02", second)):
@@ -1561,6 +1611,17 @@ class SupervisedCorrectionTests(unittest.TestCase):
                         sender, "Check the boundary case too.", str(uuid.uuid4())), seat["current_turn"])
                 if outcome == "duplicate":
                     self.world.add_entry(seat, deepcopy(seat["entries"][-1]["item"]), seat["current_turn"])
+                if outcome in ("zero", "fake-zero", "zero-before"):
+                    if outcome == "zero":
+                        self.world.add_entry(seat, dict(type="assistant_message",
+                            text="[System Error] Rate limit exceeded\n\ncode: rate_limit"),
+                            seat["current_turn"])
+                    self.world.add_entry(seat, dict(type="user_message", messageId=str(uuid.uuid4()),
+                                                   text=d._ZERO_SUB_CONTINUE), "continuation")
+                    if outcome == "zero-before":
+                        self.world.add_entry(seat, dict(type="assistant_message",
+                            text="[System Error] Rate limit exceeded\n\ncode: rate_limit"),
+                            seat["current_turn"])
                 if outcome == "restart":
                     self.enterContext(patch.object(d.continuation, "resume_prompt", return_value="Resume working."))
                     self.world.add_entry(seat, dict(type="user_message", messageId=str(uuid.uuid4()),
@@ -1592,7 +1653,7 @@ class SupervisedCorrectionTests(unittest.TestCase):
                         LEAD, direct["prepared"]["prompt"], str(uuid.uuid4())), "direct")
                     self.world.add_entry(seat, dict(type="assistant_message", text="Done"), "direct")
                     self.world.write()
-        if outcome in ("replacement", "archived", "archived-success"):
+        if outcome == "replacement" or historical:
             self.assertEqual(len(self.world.agents), 2)
         else:
             self.assertTrue(attempt["correction"])
@@ -1654,7 +1715,7 @@ class SupervisedCorrectionTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "history proof"):
                     self.deliver(assignment, placement, binding=binding)
             self.assertEqual(len(self.world.requests()), before + 1)
-        elif outcome in ("verified", "late", "control", "repeat", "hint", "archived-success", "restart"):
+        elif outcome in ("verified", "late", "control", "repeat", "hint", "archived-success", "restart", "zero", "zero-before"):
             expected_workers = set(self.world.agents)
             self.assertEqual(self.deliver(assignment, placement, binding=binding)["status"], "accepted")
             self.assertEqual(self.state("explicit-03")["attempts"][-1]["agent_id"], worker)
@@ -1688,7 +1749,7 @@ class SupervisedCorrectionTests(unittest.TestCase):
                 self.deliver(assignment, placement, binding=binding)
             self.assertEqual(len(self.world.requests()), before)
 
-    def prior_order(self, outcome):
+    def prior_order(self, outcome, *, hint=False):
         revision = self.original_commit
         if outcome in ("descendant", "unlinked"):
             revision = self.commit_file("earlier.txt", "revision")
@@ -1718,6 +1779,9 @@ class SupervisedCorrectionTests(unittest.TestCase):
         entries, seat["entries"] = seat["entries"], []
         self.world.add_entry(seat, self.world.peer(
             LEAD, prior["prepared"]["prompt"], str(uuid.uuid4())), "earlier")
+        if hint:
+            self.world.add_entry(seat, self.world.peer(
+                LEAD, "Please include the empty case.", str(uuid.uuid4())), "earlier")
         for entry in entries:
             self.world.add_entry(seat, entry["item"], "original-turn")
         self.world.close_worker(worker)

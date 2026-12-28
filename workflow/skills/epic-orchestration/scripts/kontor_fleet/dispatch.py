@@ -1430,6 +1430,7 @@ def _native_predecessor(
     before_prompt = []
     prior_failures = []
     prior_prompts = []
+    prior_active = False
     ready = set()
     for index, row in enumerate(rows):
         if index and index - 1 in ready:
@@ -1456,14 +1457,15 @@ def _native_predecessor(
                     continue
                 if matches:
                     require(_prior_native_order(project, text) is None
-                            and not text.startswith(fields["role"] + " • "),
+                            and _hint_text(text),
                             "A later order supersedes the failed assignment.")
                     hints.append(_sha(text))
                 else:
                     prior = _prior_native_order(project, text)
                     if prior:
                         identity, goal, evidence, outcome = prior
-                        if not _same_work(text, fields["role"], place["task"]):
+                        prior_active = _same_work(text, fields["role"], place["task"])
+                        if not prior_active:
                             before_prompt.append(_sha(text))
                             continue
                         if outcome == "failed":
@@ -1475,7 +1477,7 @@ def _native_predecessor(
                         ):
                             prior_failures.clear()
                             prior_prompts.clear()
-                    require(prior is not None or text.endswith((
+                    require(prior is not None or (prior_active and _hint_text(text)) or text.endswith((
                         "Placement check only. Reply READY and stop.",
                         "Placement check only. No tools or task effects. Reply READY and end this turn.",
                     )),
@@ -1485,11 +1487,14 @@ def _native_predecessor(
             if sender != validated["agent_id"]:
                 raise DispatchError("Original engineer has ambiguous ownership inputs.")
             continue
-        if matches:
-            require(row.get("type") != "user_message",
+        if row.get("type") == "user_message":
+            require((matches or prior_active) and row.get("messageId")
+                    and _continuation_input(rows, index, validated["provider"] if matches else None)
+                    and _prior_native_order(project, row["text"]) is None,
                     "Original engineer has a later unverified input.")
-            if row.get("type") == "assistant_message":
-                terminal.append(row)
+            (hints if matches else before_prompt).append(guidance._hash([row["messageId"], row["text"]]))
+        if matches and row.get("type") == "assistant_message":
+            terminal.append(row)
     if len(matches) != 1:
         raise DispatchError("Original pinned parent prompt is missing or ambiguous.")
     require(retry or status == "closed" or len(rows) - 2 in ready,
@@ -1561,25 +1566,66 @@ def _native_predecessor(
     return proof, seat
 
 
+def _writer_roles(role):
+    return {"SWE", "DEV"} if role in ("SWE", "DEV") else {role}
+
+
+def _hint_text(text):
+    return not re.match(r"[^\n]+ • ", text)
+
+
+def _continuation_input(rows, index, provider):
+    """Recognize input in an existing order, never evidence of a settlement."""
+    item = rows[index]
+    if item.get("text") != _ZERO_SUB_CONTINUE:
+        return continuation.own_input(item)
+    # Paseo can persist the provider error just after the follow-up. Require
+    # an adjacent quota event, never scan through another job or user input.
+    if not provider:
+        return False
+    for step in (-1, 1):
+        other = index + step
+        if not 0 <= other < len(rows):
+            continue
+        event = rows[other]
+        if (step == -1 and other and event.get("type") == "plugin"
+                and event.get("pluginId") == "zerosub" and event.get("kind") == "zerosub-switch"
+                and (event.get("data") or {}).get("family") == provider):
+            event = rows[other - 1]
+        if continuation.quota_notice(provider, "error", event):
+            return True
+    return False
+
+
 def _same_work(text, role, task):
     """Use the pinned order's ticket and role, never a configuration fingerprint."""
     header = text.split("\n", 1)[0].split(" • ", 2)
     require(len(header) == 3 and re.fullmatch(r"[A-Z][A-Z0-9_-]*", header[0])
             and re.fullmatch(r"[A-Z][A-Z0-9_]*-[0-9]+", header[1]) and header[2].strip(),
             "Unproven earlier task relationship.")
-    return header[:2] == [role, task]
+    if header[1] == task and header[0] in _writer_roles(role):
+        require(header[0] == role, "Missing history proof for a change of writer role.")
+        return True
+    return False
 
 
-def _slot_orders(db, slot, current):
+def _slot_orders(db, slot, current, role, task):
     if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='dispatch'").fetchone():
         return {}
     orders = {}
     for goal, body in db.execute(
-        "SELECT goal,body FROM dispatch WHERE goal!=? AND json_extract(body,'$.slot')=? ORDER BY rowid",
-        (current, slot),
+        """SELECT goal,body FROM dispatch WHERE goal!=? AND
+           (json_extract(body,'$.slot')=? OR json_extract(body,'$.attempts[#-1].work_key[1]')=?)
+           ORDER BY rowid""",
+        (current, slot, task),
     ):
         row = direct._mapping(json.loads(body, object_pairs_hook=direct._unique))
         if _settled_unsent(db, goal, row):
+            continue
+        if row.get("slot") != slot:
+            prior_role, _ = row["attempts"][-1]["work_key"]
+            require(prior_role not in _writer_roles(role),
+                    "Missing history proof for a change of workspace.")
             continue
         require(row.get("phase") == "accepted" and row.get("attempts"),
                 "Missing history proof for another reservation.")
@@ -1594,11 +1640,16 @@ def _matching_workers(place, role):
     """Include closed and archived direct workers even without a dispatch row."""
     workers = set()
     for seat in _rows("ls", "-a", "-g", "--background"):
-        if seat.get("workspaceId") != place["workspace_id"]:
-            continue
         labels = direct._mapping(seat.get("labels"))
-        if labels.get("role") != role or labels.get("task") != place["task"]:
+        if labels.get("role") not in _writer_roles(role):
             continue
+        if seat.get("workspaceId") != place["workspace_id"]:
+            # Never read another workspace's timeline or infer a transfer.
+            require(labels.get("task") != place["task"],
+                    "Missing history proof for a change of workspace.")
+            continue
+        # In this slot a missing or changed label cannot disprove earlier
+        # work. Use the immutable ticket in each actual order.
         identity = _nonempty(seat.get("id"), "Missing worker identity for history proof.")
         require(identity not in workers, "Ambiguous worker history proof.")
         workers.add(identity)
@@ -1622,7 +1673,7 @@ def _reconcile_orders(project, place, validated, owner, current, reserved, *,
     """Match dispatch order to complete timelines. Re-read results after native I/O."""
     slot, worker = validated["slot"], validated["agent_id"]
     role, task = validated["role"], place["task"]
-    orders = _ledger_read(project, lambda db: _slot_orders(db, slot, current))
+    orders = _ledger_read(project, lambda db: _slot_orders(db, slot, current, role, task))
     agents = _matching_workers(place, role)
     require(worker in agents, "Missing current worker history proof.")
     deliveries = {}
@@ -1643,7 +1694,7 @@ def _reconcile_orders(project, place, validated, owner, current, reserved, *,
     def read(db):
         if not db.in_transaction:
             db.execute("BEGIN")
-        require(orders == _slot_orders(db, slot, current), "Dispatch history changed during readback.")
+        require(orders == _slot_orders(db, slot, current, role, task), "Dispatch history changed during readback.")
         relevant = set()
         hints = []
         latest = None
@@ -1654,7 +1705,8 @@ def _reconcile_orders(project, place, validated, owner, current, reserved, *,
             messages = set()
             recoveries = {}
             active = None
-            for item in rows:
+            provider = None
+            for index, item in enumerate(rows):
                 peer = _structured_parent_text(item)
                 if peer is None:
                     if item.get("type") == "user_message":
@@ -1666,7 +1718,7 @@ def _reconcile_orders(project, place, validated, owner, current, reserved, *,
                                     and recoveries.pop(message) == _sha(guidance._text(item.get("text"))),
                                     "Unconfirmed worker history proof.")
                         else:
-                            require(active and continuation.own_input(item)
+                            require(active and _continuation_input(rows, index, provider)
                                     and not _pinned_order(db, item["text"]),
                                     "Unconfirmed worker history proof.")
                             hints.append([agent, active, message, _sha(item["text"])])
@@ -1693,7 +1745,7 @@ def _reconcile_orders(project, place, validated, owner, current, reserved, *,
                     if text.endswith(("Placement check only. Reply READY and stop.",
                                       "Placement check only. No tools or task effects. Reply READY and end this turn.")):
                         continue
-                    require(active and not re.match(r"[^\n]+ • [^\n]+ • ", text),
+                    require(active and _hint_text(text),
                             "Unknown parent input in dispatched history proof.")
                     hints.append([agent, active, message, _sha(text)])
                     continue
@@ -1715,6 +1767,9 @@ def _reconcile_orders(project, place, validated, owner, current, reserved, *,
                         "Ambiguous order ownership or repeated history proof.")
                 seen_ids.add(identity)
                 active = identity
+                provider = attempt["provider"] if row else (
+                    validated["provider"] if identity == validated["failed_assignment_id"] else None
+                )
                 if agent == worker:
                     latest = identity
                 if row:
