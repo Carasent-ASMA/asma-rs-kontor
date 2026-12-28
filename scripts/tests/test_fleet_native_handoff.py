@@ -129,6 +129,8 @@ if sys.argv[1:] == ["api", "session.get", "--param", "sessionID=" + sid]:
     print(json.dumps(data["info"]))
 elif sys.argv[1:] == ["api", "GET", "/api/session/" + sid + "/message?limit=16&order=asc"]:
     print(json.dumps(data["page"]))
+elif sys.argv[1:] == ["api", "GET", "/api/session/" + sid + "/message?cursor=edge%2Ftoken"]:
+    print(json.dumps(data["edge"]))
 else:
     sys.exit(1)
 """
@@ -143,14 +145,33 @@ const info={id:sid, location:{directory:cwd}, time:{created:1}, model:ref};
 const input={type:"user", text:"context\ncontinue", id:"first"};
 const answer={type:"assistant", id:"second", model:ref, content:[{type:"text",text:"ok"}]};
 const request={sid,cwd,provider:"opencode",model:"vendor/demo-flash",effort:"max",blocks:["context","continue"]};
-const proof=(data, overrides={}, cursor={}, args={})=>{
+const boundary={previous:null,next:null};
+const proof=(data, overrides={}, cursor=boundary, args={})=>{
   writeFileSync("evidence.json", JSON.stringify({sid,info:{...info,...overrides},page:{data,cursor}}));
   return readProviderTurn({...request,...args});
 };
 const result=await proof([input,answer]);
 assert.equal(result.model,request.model);
 assert.equal(result.provider,request.provider);
-assert.equal((await proof([input],{}, {},{running:true})).pendingTurn,result.turn);
+// Captured CLI v2.6.4 structure, without provider identifiers or session text.
+const envelope={data:info}, cursors={previous:"edge/token",next:"edge/token"};
+const edge={data:[],cursor:{previous:null,next:null}};
+const wrapped=(data, raw=envelope, cursor=cursors, args={}, boundary=edge)=>{
+  writeFileSync("evidence.json",JSON.stringify({sid,info:raw,page:{data,cursor},edge:boundary}));
+  return readProviderTurn({...request,...args});
+};
+assert.deepEqual(await wrapped([input,answer]),result);
+assert.equal((await wrapped([input],envelope,cursors,{running:true})).pendingTurn,result.turn);
+for(const raw of [{data:null},{data:{...info,id:"other"}},{...info,data:info},{error:"failed",data:info}])
+  await assert.rejects(wrapped([input,answer],raw));
+for(const bad of [{...edge,data:[input]}, {data:[]},
+  {data:[],cursor:{previous:"more",next:null}}, {data:[],cursor:{}}, {data:[],cursor:{previous:null}}])
+  await assert.rejects(wrapped([input,answer],envelope,cursors,{},bad));
+for(const cursor of [{}, {previous:null}, {next:null}, {previous:"edge/token"}])
+  await assert.rejects(wrapped([input,answer],envelope,cursor));
+await assert.rejects(wrapped([input,answer],envelope,{previous:"unreadable",next:"edge/token"}));
+await assert.rejects(proof([input,answer],{},{previous:"older"}));
+assert.equal((await proof([input],{}, boundary,{running:true})).pendingTurn,result.turn);
 for (const rows of [
   [input], [answer,input], [input,input,answer], [{...input,text:"continue"},answer],
   [{...input,files:["extra"]},answer], [input,{...answer,error:{}}],
@@ -161,7 +182,6 @@ for (const rows of [
 for(const change of [{id:"other"},{parentID:"child"},{fork:{}},{revert:{}},
   {location:{directory:"elsewhere"}},{time:{archived:3}}])
   await assert.rejects(proof([input,answer],change));
-await assert.rejects(proof([input,answer],{},{previous:"older"}));
 await assert.rejects(proof([input,answer],{},{},{sid:"ses_../../other"}));
 """
         subprocess.run(

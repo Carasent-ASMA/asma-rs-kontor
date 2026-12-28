@@ -1723,13 +1723,20 @@ def _supervise(
             ):
                 pool = continuation.pool_hash(rows[-1])
                 receipt.update(status="interrupted")
+        creation = None
         if receipt["status"] == "reply_candidate":
             try:
                 requested = continuation.checkpoint(fields, rows[-1])
+                if requested and not (recovery or {}).get("attempts") and any(
+                    r.get("status") == "failed" for r in rows[3:]
+                ):
+                    require(info["Status"] == "idle", "Creation check still active.")
+                    creation = continuation.created_checkpoint(state, fields, place, rows)
                 proof = reply.proof(
                     state, attempt, place, title, labels, rows, terminal=terminal,
                     guarded_final=guarded and not requested,
                     issuing_final=issued_event and not requested,
+                    creation=creation,
                 )
                 require(state.get("reply_proof", proof) == proof, "Native reply changed.")
                 if checkpoint is not None:
@@ -1872,7 +1879,7 @@ def _supervise(
         offset = next(i for i in reversed(range(len(rows))) if rows[i]["type"] in reply.INPUT_TYPES)
         last = rows[-2] if pool else continuation.closing(info["Status"], rows, attempt["provider"])
         silent = last is continuation.CUT_OFF
-        reason = continuation.trigger(
+        reason = "checkpoint" if creation else continuation.trigger(
             fields,
             "error" if silent else info["Status"],
             rows[offset + 1 :] + ([last] if silent else []),
@@ -1905,6 +1912,8 @@ def _supervise(
                 )
             else:
                 work, seq = checkpoint["work"], checkpoint["seq"]
+            if creation:
+                require(work == creation.work, "Created file changed during native verification.")
             # A different failure or provider can require a different action
             # before the worker has a chance to write another byte.
             route_id = guidance._hash([attempt[k] for k in ("provider", "account", "model")])
@@ -1930,7 +1939,7 @@ def _supervise(
                 status == "checkpoint"
                 and checkpoint is None
                 and recovery.get("watch")
-                and "terminal_event_sha256" in proof
+                and ("terminal_event_sha256" in proof or creation and "terminal_commit_sha256" in proof)
             ):
                 require(proof["through"] == seq, "Checkpoint sequence changed.")
                 checkpoint = dict(
@@ -2134,6 +2143,14 @@ def _supervise(
                     (state["revision"], json.dumps(state, sort_keys=True), goal),
                 )
 
+        def current_work():
+            # Link count and ignored caches are outside the ordinary Git digest.
+            if creation:
+                return continuation.snapshot(
+                    place, allow_descendant=allow_descendant, created=creation.created
+                )
+            return continuation.snapshot(place, allow_descendant=allow_descendant)
+
         def reserve():
             nonlocal reserved
             authorize()
@@ -2144,8 +2161,7 @@ def _supervise(
             require(
                 not reserved
                 and datetime.now(timezone.utc) < deadline
-                and continuation.snapshot(place, allow_descendant=allow_descendant)
-                == (recovery["checkout"], work),
+                and current_work() == (recovery["checkout"], work),
                 "Native continuation preconditions changed.",
             )
             previous.append(record)
@@ -2158,8 +2174,7 @@ def _supervise(
                     _SLOW_CHECKS_EXPIRED,
                 )
                 require(
-                    continuation.snapshot(place, allow_descendant=allow_descendant)
-                    == (recovery["checkout"], work),
+                    current_work() == (recovery["checkout"], work),
                     "Work changed.",
                 )
                 if _verified_bundle(place):
@@ -2192,7 +2207,15 @@ def _supervise(
                     attempt, place, title, record, "switch", reserve=reserve
                 )
             else:
-                outcome = continuation.native_resume(attempt, place, title, record, reserve=reserve)
+                options = {}
+                if creation:
+                    options["created"] = continuation.CreatedResume(
+                        checkpoint["observation"], labels, recovery["seq"],
+                        (rows[0]["messageId"], _sha(rows[0]["text"])), creation.trace,
+                    )
+                outcome = continuation.native_resume(
+                    attempt, place, title, record, reserve=reserve, **options
+                )
         except (OSError, ValueError, KeyError, TypeError):
             if not reserved:
                 raise  # No issue permission was given. The next scan starts over.

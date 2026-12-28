@@ -537,6 +537,35 @@ the brief and request that exact reply after saving partial work. A
 `checkpoint` is unfinished. One such continuation requires changed
 files. Repeated worktree evidence stops recovery with `no_progress`.
 
+For a watched first checkpoint, a missing-file read or lookup can be
+reconciled when the same turn creates the named Python module at the
+clean checkout root and a Python check imports it, asserts against it
+and exits zero. The brief must name the module. End the check with a
+literal nonempty success message such as
+`print("OK")`. For an expected partial failure, print the message in
+the `NotImplementedError` handler. The complete output must match that
+message and its newline. A module can also print that line and exit
+early. This exception therefore covers only simple data transformations
+written as assignments and functions with a small set of built-ins.
+Imports, output, dynamic attribute access and unsupported syntax leave
+the checkpoint unconfirmed. The observer never runs the module.
+Use `python3 -B -E -S -` for the here-document to prevent inherited
+Python settings, site startup hooks and user-site hooks from disabling
+assertions or forging output. An invocation without those flags remains
+unconfirmed. The three ordered calls may include intervening
+assistant progress messages. Both native views must agree on that
+transcript and the turn. The shell must identify the original checkout.
+When OpenCode omits the directory from both views, its original
+session must confirm the exact input,
+ordered tool identities, command, workdir and successful exit. A reused
+seat or session cannot supply this checkpoint. The saved
+bytes must match the only new file, and no unexpected ignored checkout
+entry may remain. At observation, reservation and final
+release, it must still have one link and no competing cached bytecode.
+The checkpoint still requires a live completion event or a supported
+durable turn commitment. This evidence cannot settle the task, grant
+a handoff or supply a review decision.
+
 The qualified local Paseo client must confirm the same provider
 session, started turn, empty queue and absence of pending permissions.
 The original route must still be eligible and the checkout, timeline
