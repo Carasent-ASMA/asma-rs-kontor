@@ -292,8 +292,10 @@ def enrolled(*, published: tuple[Path, Path] | None = None, task: bool = False) 
             # project. A missing or unrelated nested project still blocks.
             conflicts = {path for path in unavailable if path.is_relative_to(root) and path != best[0]}
             if published is not None and best[0] == pin and root == repo:
-                conflicts = {path for path in conflicts
-                             if path in missing or path in changed or tracked.get(path) != {identity}}
+                conflicts = {
+                    path for path in conflicts
+                    if path in missing or path in changed or tracked.get(path) != {identity}
+                }
             if conflicts:
                 raise SelectionError("Matching project unavailable. Choose one with --config-dir" + detail)
             return best[0]
