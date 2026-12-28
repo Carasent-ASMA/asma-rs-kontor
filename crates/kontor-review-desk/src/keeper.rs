@@ -2332,6 +2332,7 @@ fn pending_subject_ids(p: &Pending) -> Vec<String> {
 struct Keeper<'a> {
     // Fresh GitHub evidence for every send, including retries and notices.
     tickets: BTreeMap<String, String>,
+    lead_claims: Option<BTreeMap<String, BTreeSet<String>>>,
     cfg: &'a Settings,
     paseo: &'a dyn PaseoTransport,
     now: Timestamp,
@@ -2864,6 +2865,11 @@ impl<'a> Keeper<'a> {
     }
 
     async fn verified_lead(&self, key: &str, chat: &str) -> Res<Option<PaseoAgent>> {
+        if self.state.prs.get(key).is_some_and(|p| {
+            p.retired.contains(chat) && p.origin.as_ref().is_some_and(|o| o.lead.chat != chat)
+        }) {
+            return Ok(None);
+        }
         let agent = fetch_exact(self.paseo, chat, &self.cfg.folder)
             .await?
             .filter(possible_lead);
@@ -4655,6 +4661,7 @@ async fn cycle(cfg: &Settings, paseo: &dyn PaseoTransport, gh: &Forge, now: Time
     let (state, reset) = load_state(&cfg.folder, state_file, log_file, now)?;
     let first_live = cfg.send && !cfg.folder.join(STATE).exists() && !cfg.folder.join(LOG).exists();
     let mut k = Keeper {
+        lead_claims: None,
         tickets: BTreeMap::new(),
         cfg,
         paseo,
@@ -4878,7 +4885,12 @@ async fn cycle(cfg: &Settings, paseo: &dyn PaseoTransport, gh: &Forge, now: Time
             } else {
                 None
             };
+            let ps = k.ps_or_default(&key);
             if let Some(why) = lookup
+                && (!pr.comments.is_empty()
+                    || !ps.active.is_empty()
+                    || ps.pending.is_some()
+                    || !ps.undelivered.is_empty())
                 && let Err(ask_error) = k.note_lookup_unknown(&key, why).await
             {
                 k.trouble(&key, Some(ask_error))?;
@@ -13509,6 +13521,7 @@ mod tests {
         let r = rig(true);
         let key = "example/demo#1";
         let k = Keeper {
+            lead_claims: None,
             tickets: BTreeMap::from([(key.into(), "KEY-1".into())]),
             cfg: &r.cfg,
             paseo: &r.paseo,
@@ -14447,6 +14460,7 @@ mod tests {
     fn r2_failed_update_runs_candidate_and_keeps_memory_unchanged() {
         let r = rig(true);
         let mut k = Keeper {
+            lead_claims: None,
             tickets: BTreeMap::new(),
             cfg: &r.cfg,
             paseo: &r.paseo,
@@ -16832,33 +16846,34 @@ mod tests {
         assert_eq!(r.paseo.calls().len(), 1);
         assert_eq!(handovers(&r.logs()).len(), 1);
     }
-    #[tokio::test]
-    async fn originating_builder_proves_an_epic_lead_and_survives_restart() {
+    fn origin_git(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args([
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
+    fn ownership_room() -> (Rig, PathBuf, PathBuf, Value) {
         let mut r = rig(true);
         r.cfg.only = vec!["example/demo#7".into()];
         let root = fs::canonicalize(r.home.path()).unwrap();
         let path = root.join(".worktrees/key-1/demo");
         fs::create_dir_all(&path).unwrap();
-        let git = |dir: &Path, args: &[&str]| {
-            let out = std::process::Command::new("git")
-                .current_dir(dir)
-                .args([
-                    "-c",
-                    "core.hooksPath=/dev/null",
-                    "-c",
-                    "user.name=Test",
-                    "-c",
-                    "user.email=test@example.invalid",
-                    "-c",
-                    "commit.gpgsign=false",
-                ])
-                .args(args)
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "{args:?}");
-            String::from_utf8(out.stdout).unwrap().trim().to_owned()
-        };
+        let git = origin_git;
         git(&root, &["init", "-q"]);
         git(
             &root,
@@ -16879,6 +16894,175 @@ mod tests {
         let mut pr = qa_pr(7, "KEY-1", &head);
         add_comment(&mut pr, entry("c1", "alice", at(1), "Fix", "MEMBER"));
         r.write(vec![pr.clone()]);
+        (r, root, path, pr)
+    }
+
+    fn origin_seat(r: &Rig, root: &Path, path: &Path, id: &str, exact: bool) {
+        let mut labels = vec![
+            ("test.cwd", root.to_str().unwrap()),
+            ("role", "LSA"),
+            ("jira.issue", "KEY-2"),
+        ];
+        if exact {
+            labels.extend([("task", "KEY-1"), ("pr", "example/demo#7")]);
+        }
+        r.paseo.agent(id, "idle", &labels, None, None, false);
+        r.paseo.agent(
+            &format!("builder-{id}"),
+            "closed",
+            &[
+                ("test.cwd", path.to_str().unwrap()),
+                ("role", "SWE"),
+                ("epic", "KEY-2"),
+                ("task", "KEY-1"),
+                ("orchestration", "paseo-direct"),
+            ],
+            Some(id),
+            None,
+            true,
+        );
+    }
+
+    #[tokio::test]
+    async fn originating_builder_requires_fresh_checkout_after_the_head_changes() {
+        let (r, root, path, mut pr) = ownership_room();
+        origin_seat(&r, &root, &path, "original", false);
+        r.cyc(2).await.unwrap();
+        assert_eq!(r.paseo.calls().len(), 1);
+        add_comment(&mut pr, entry("c2", "alice", at(3), "Second", "MEMBER"));
+        pr["headRefOid"] = json!("a".repeat(40));
+        r.write(vec![pr.clone()]);
+        r.cyc(4).await.unwrap();
+        assert_eq!(r.paseo.calls().len(), 1);
+        origin_git(&path, &["commit", "--allow-empty", "-m", "next"]);
+        pr["headRefOid"] = json!(origin_git(&path, &["rev-parse", "HEAD"]));
+        r.write(vec![pr]);
+        origin_git(
+            &root,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "git@github.com:example/other.git",
+            ],
+        );
+        r.cyc(5).await.unwrap();
+        assert_eq!(r.paseo.calls().len(), 1);
+        origin_git(
+            &root,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "git@github.com:example/demo.git",
+            ],
+        );
+        origin_git(&path, &["branch", "-m", "feat/KEY-1-different"]);
+        r.cyc(6).await.unwrap();
+        assert_eq!(r.paseo.calls().len(), 1);
+        origin_git(&path, &["branch", "-m", "feat/KEY-1-add"]);
+        let r = restart_keeper(r);
+        for n in [7, 8] {
+            r.cyc(n).await.unwrap();
+        }
+        let sent = r.paseo.delivered();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[1].chat, "original");
+    }
+
+    #[tokio::test]
+    async fn originating_builder_does_not_alert_on_an_empty_pr() {
+        let (r, root, path, pr) = ownership_room();
+        let head = pr["headRefOid"].as_str().unwrap();
+        r.write(vec![qa_pr(7, "KEY-1", head)]);
+        origin_seat(&r, &root, &path, "old", false);
+        r.paseo.archive("old");
+        for n in [1, 14] {
+            r.cyc(n).await.unwrap();
+        }
+        assert!(
+            r.state()
+                .prs
+                .get("example/demo#7")
+                .is_none_or(|p| p.owner_ask.is_none())
+        );
+        assert!(r.paseo.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn originating_builder_skips_inactive_history_for_one_explicit_successor() {
+        for archived in [true, false] {
+            let (r, root, path, _) = ownership_room();
+            origin_seat(&r, &root, &path, "former", false);
+            if archived {
+                r.paseo.archive("former");
+            } else {
+                r.paseo.inner.lock().unwrap().agents.remove("former");
+            }
+            origin_seat(&r, &root, &path, "current", true);
+            r.cyc(2).await.unwrap();
+            let r = restart_keeper(r);
+            r.cyc(3).await.unwrap();
+            let sent = r.paseo.delivered();
+            assert_eq!(sent.len(), 1, "archived={archived}");
+            assert_eq!(sent[0].chat, "current");
+        }
+    }
+
+    #[tokio::test]
+    async fn originating_builder_allows_proven_successor_after_departure_only() {
+        for archived in [true, false] {
+            let (r, root, path, mut pr) = ownership_room();
+            origin_seat(&r, &root, &path, "former", false);
+            r.cyc(2).await.unwrap();
+            assert_eq!(r.paseo.delivered()[0].chat, "former");
+            origin_seat(&r, &root, &path, "current", true);
+            add_comment(&mut pr, entry("c2", "alice", at(3), "Next", "MEMBER"));
+            r.write(vec![pr]);
+            r.cyc(4).await.unwrap();
+            assert_eq!(r.paseo.calls().len(), 1);
+            if archived {
+                r.paseo.archive("former");
+            } else {
+                r.paseo.inner.lock().unwrap().agents.remove("former");
+            }
+            let r = restart_keeper(r);
+            for n in [5, 6, 7] {
+                r.cyc(n).await.unwrap();
+            }
+            let state = r.state();
+            let ps = &state.prs["example/demo#7"];
+            assert!(ps.retired.contains("former"));
+            assert_eq!(ps.origin.as_ref().unwrap().lead.chat, "current");
+            let sent = r.paseo.delivered();
+            assert!(sent.len() > 1);
+            assert!(sent[1..].iter().all(|m| m.chat == "current"));
+            assert_eq!(
+                sent[1..].iter().filter(|m| m.text.contains("Next")).count(),
+                1
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn originating_builder_competing_pr_ignores_repository_case() {
+        let (r, root, path, _) = ownership_room();
+        origin_seat(&r, &root, &path, "current", false);
+        r.paseo.agent(
+            "rival",
+            "idle",
+            &[("role", "TPM"), ("task", "KEY-1"), ("pr", "Example/Demo#7")],
+            None,
+            None,
+            false,
+        );
+        r.cyc(2).await.unwrap();
+        assert!(r.paseo.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn originating_builder_proves_an_epic_lead_and_survives_restart() {
+        let (r, root, path, mut pr) = ownership_room();
         let builder = |id: &str, parent: &str| {
             r.paseo.agent(
                 id,

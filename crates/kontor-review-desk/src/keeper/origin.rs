@@ -91,16 +91,28 @@ impl Keeper<'_> {
         let Some(ticket) = find_ticket(&pr.branch, &self.cfg.ticket) else {
             return ensure(ps.origin.is_none(), LEAD_UNPROVEN);
         };
+        let mut replacing = false;
         if let Some(bound) = &ps.origin {
             ensure(
                 bound.reference.eq_ignore_ascii_case(&key)
                     && bound.ticket == ticket
-                    && bound.branch == pr.branch
-                    && !ps.retired.contains(&bound.lead.chat),
+                    && bound.branch == pr.branch,
                 LEAD_UNPROVEN,
             )?;
-            if bound.head == pr.head {
-                return self.check_competing_lead(&key, bound).await;
+            let current = fetch_exact(self.paseo, &bound.lead.chat, &self.cfg.folder).await?;
+            match current {
+                Some(a) if a.archived_at.is_none() => {
+                    ensure(
+                        !ps.retired.contains(&a.id) && bound.matches(&a, ticket, &key),
+                        LEAD_UNPROVEN,
+                    )?;
+                    if bound.head == pr.head {
+                        return self.check_competing_lead(&key, bound).await;
+                    }
+                }
+                // An incomplete native lookup returns an error above. Only a
+                // confirmed departure permits a different implementation parent.
+                _ => replacing = true,
             }
         } else if ps.selected.is_some()
             || ps.chat.is_some()
@@ -121,6 +133,8 @@ impl Keeper<'_> {
         )
         .await?;
         let mut proof: Option<Binding> = None;
+        let mut historical = false;
+        let mut exact = false;
         for builder in builders {
             let Some(parent) = builder.parent_agent_id() else {
                 continue;
@@ -140,16 +154,24 @@ impl Keeper<'_> {
             {
                 continue;
             }
-            let lead = fetch_exact(self.paseo, parent, folder)
-                .await?
-                .ok_or(LEAD_UNPROVEN)?;
-            if !checkout(&builder, &lead, ticket, pr) {
+            if ps.retired.contains(parent) {
+                historical = true;
                 continue;
             }
-            ensure(
-                role_allowed(&lead) && !ps.retired.contains(parent),
-                LEAD_UNPROVEN,
-            )?;
+            let Some(lead) = fetch_exact(self.paseo, parent, folder).await? else {
+                historical = true;
+                continue;
+            };
+            if lead.archived_at.is_some() {
+                historical = true;
+                continue;
+            }
+            if !checkout(&builder, &lead, ticket, pr) {
+                historical = true;
+                continue;
+            }
+            ensure(role_allowed(&lead), LEAD_UNPROVEN)?;
+            exact |= owns_pull(&lead, ticket, &key);
             let binding = Binding {
                 lead: LeadBinding::from_agent(&lead),
                 builder: builder.id.clone(),
@@ -161,10 +183,11 @@ impl Keeper<'_> {
             };
             ensure(
                 binding.matches(&lead, ticket, &key)
-                    && ps
-                        .origin
-                        .as_ref()
-                        .is_none_or(|o| o.lead == binding.lead && o.epic == binding.epic)
+                    && ps.origin.as_ref().is_none_or(|o| {
+                        o.epic == binding.epic
+                            && o.lead.role == binding.lead.role
+                            && (o.lead == binding.lead || replacing)
+                    })
                     && proof
                         .as_ref()
                         .is_none_or(|o| o.lead == binding.lead && o.epic == binding.epic),
@@ -173,26 +196,58 @@ impl Keeper<'_> {
             proof.get_or_insert(binding);
         }
         let Some(binding) = proof else {
-            return ensure(ps.origin.is_none(), LEAD_UNPROVEN);
+            return ensure(ps.origin.is_none() && !historical, LEAD_UNPROVEN);
         };
+        // Never choose by recency. When a parent has gone, its successor
+        // must have both the checkout proof above and an explicit PR claim.
+        let renewed = ps.origin.as_ref().is_some_and(|o| o.lead == binding.lead);
+        ensure(
+            (!historical && !replacing) || renewed || exact,
+            LEAD_UNPROVEN,
+        )?;
         self.check_competing_lead(&key, &binding).await?;
-        self.set(&key, |p| p.origin = Some(binding))
+        self.set(&key, |p| {
+            if replacing && let Some(old) = p.origin.take() {
+                p.retired.insert(old.lead.chat);
+                p.selected = Some(binding.lead.clone());
+            }
+            // Leave the old pending send and chat intact. The normal gone
+            // path accounts for the original delivery before any handover.
+            p.origin = Some(binding)
+        })
     }
 
-    async fn check_competing_lead(&self, key: &str, binding: &Binding) -> Res<()> {
-        for other in agents(
-            self.paseo,
-            &label_map(&[("pr", key)]),
-            false,
-            &self.cfg.folder,
-        )
-        .await?
-        {
-            ensure(
-                !role_allowed(&other) || other.id == binding.lead.chat,
-                LEAD_UNPROVEN,
-            )?;
+    async fn check_competing_lead(&mut self, key: &str, binding: &Binding) -> Res<()> {
+        // Paseo label filters compare exact strings, while GitHub repository
+        // names are case-insensitive. Build the active claim index once per poll.
+        if self.lead_claims.is_none() {
+            let mut claims = BTreeMap::<String, BTreeSet<String>>::new();
+            for role in ["LSA", "TPM"] {
+                for other in agents(
+                    self.paseo,
+                    &label_map(&[("role", role)]),
+                    false,
+                    &self.cfg.folder,
+                )
+                .await?
+                {
+                    if let Some(pr) = other.labels.get("pr") {
+                        claims
+                            .entry(pr.to_ascii_lowercase())
+                            .or_default()
+                            .insert(other.id);
+                    }
+                }
+            }
+            self.lead_claims = Some(claims);
         }
-        Ok(())
+        let claims = self
+            .lead_claims
+            .as_ref()
+            .and_then(|m| m.get(&key.to_ascii_lowercase()));
+        ensure(
+            claims.is_none_or(|ids| ids.iter().all(|id| id == &binding.lead.chat)),
+            LEAD_UNPROVEN,
+        )
     }
 }

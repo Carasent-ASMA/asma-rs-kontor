@@ -1589,9 +1589,14 @@ The native parent must be an active LSA or TPM whose task or epic matches the
 builder. The keeper stores the parent, builder, role, ticket, branch, full PR
 reference and commit in that PR's record before handing over any comment.
 It checks the recorded parent again before sending and requires fresh checkout
-evidence after a commit change. A competing lead, changed ticket, archived
-parent or incomplete lookup pauses that PR. The keeper retries its lookup
-even after asking the owner. No chat is renamed or relabelled.
+evidence after a commit change. A competing active lead, changed ticket or
+incomplete lookup pauses that PR. After a confirmed departure the keeper
+requires a unique active successor with the same role and epic, an explicit
+claim to the ticket and PR, and an independently verified builder checkout.
+Old archived builders cannot veto that proof. Repository names are compared
+without regard to case. The keeper accounts for outstanding messages before
+handing over work. It retries its lookup even after asking the owner, and
+does not ask about an empty PR. No chat is renamed or relabelled.
 
 For the existing explicit-label route a verified lead has role `LSA` or `TPM`, the ticket as `task` (or `epic` when
 there is no task), and `pr` equal to the exact full `owner/name#number`.
