@@ -567,6 +567,9 @@ def test_explicit_input_preserves_parent_traversal_and_refuses_empty(tmp_path, m
     (tmp_path / "link").symlink_to(config)
     assert _resolved_input(tmp_path / "link/../config") == config
     assert _resolved_input(config / "orchestration/..") == config
+    for tail in ("nonexistent/..", "nonexistent/../../config", "orchestration/orchestration.yml/.."):
+        with pytest.raises(OSError):
+            _resolved_input(config / tail)
     monkeypatch.setattr(sys, "argv", ["kontor_fleet", "--config-dir", "", "show"])
     with pytest.raises(SystemExit) as refused:
         main()
@@ -607,7 +610,7 @@ def test_entry_cache_isolated_from_settings_and_mutable_callers():
     assert direct._parsed.cache_info().misses == 2
 
 
-@pytest.mark.parametrize("key", ["0o17", "1e3"])
+@pytest.mark.parametrize("key", ["0o17", "1e3", ".5e1", "-.5e1", "+.5E1"])
 def test_identity_rejects_yaml_core_number(key):
     from kontor_fleet import direct
     assert not isinstance(direct.load_entry(f"key: {key}".encode())["key"], str)
@@ -626,3 +629,33 @@ def test_published_mirror_failure_reports_active_binding(tmp_path, monkeypatch):
             project.bind()
     assert enrolled() == project.config
     assert project.bind() == project.selected()
+
+
+@pytest.mark.parametrize("kind", ["tracked", "missing", "same", "nested"])
+def test_published_and_unavailable_registrations(tmp_path, monkeypatch, kind):
+    root = tmp_path.resolve()
+    monkeypatch.setenv("XDG_STATE_HOME", str(root / "state"))
+    (root / "state").mkdir()
+    repo = root / "release"
+    pin = configure(root / "cache", "ONE").resolve()
+    checkout = repo / "module"
+    checkout.mkdir(parents=True)
+    folder = {"same": repo / "config", "nested": repo / "other/config"}.get(kind, root / "other/config")
+    project = Project(configure(folder, "ONE" if kind == "same" else "TWO"))
+    project.bind()
+    if kind == "missing":
+        folder.rename(root / "moved")
+    else:
+        write_record(project, dict(binding_record(project), source="tracked"))
+    before = project.record.read_bytes()
+    for task in (False, True):
+        monkeypatch.chdir(root)
+        with pytest.raises(SelectionError):
+            enrolled(published=(repo, pin), task=task)
+        monkeypatch.chdir(checkout)
+        if kind == "nested":
+            with pytest.raises(SelectionError, match="unavailable"):
+                enrolled(published=(repo, pin), task=task)
+        else:
+            assert enrolled(published=(repo, pin), task=task) == pin
+    assert project.record.read_bytes() == before

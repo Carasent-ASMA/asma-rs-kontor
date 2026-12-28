@@ -189,7 +189,7 @@ def enrolled(*, published: tuple[Path, Path] | None = None, task: bool = False) 
     """
     found: set[Path] = set()
     missing: set[Path] = set()
-    tracked: set[Path] = set()
+    tracked: dict[Path, str] = {}
     projects = _state_root() / "kontor/projects"
     try:
         entries = sorted(projects.iterdir())
@@ -204,7 +204,9 @@ def enrolled(*, published: tuple[Path, Path] | None = None, task: bool = False) 
         value = registration.read(record)
         folder = Path(value["config_dir"])
         if value["source"] != "local":
-            tracked.add(folder)
+            if folder in tracked and tracked[folder] != value["project"]:
+                raise SelectionError("Conflicting tracked registrations.")
+            tracked[folder] = value["project"]
             continue
         try:
             info = folder.lstat()
@@ -236,7 +238,7 @@ def enrolled(*, published: tuple[Path, Path] | None = None, task: bool = False) 
                 f"Project record does not match the selected project: {record}"
             )
         found.add(folder)
-    if not found:
+    if not found and published is None:
         if missing:
             paths = ", ".join(str(path) for path in sorted(missing))
             raise SelectionError(f"Registered project config folder is missing: {paths}")
@@ -245,7 +247,7 @@ def enrolled(*, published: tuple[Path, Path] | None = None, task: bool = False) 
         raise Unregistered(
             "This computer has no registered private folders. Choose one with --config-dir."
         )
-    unavailable = missing | tracked
+    unavailable = missing | tracked.keys()
     # A verified release belongs to its source repository, never the
     # snapshot cache. Count it before applying the single-folder shortcut.
     release = None
@@ -281,7 +283,12 @@ def enrolled(*, published: tuple[Path, Path] | None = None, task: bool = False) 
             # An offline folder may be several levels below its catalog.
             # Never infer the scope from just the immediate parent.
             root = Path(*cwd.parts[:deepest])
-            if any(path.is_relative_to(root) and path != best[0] for path in unavailable):
+            # The tracked source of this verified release is the same
+            # project. A missing or unrelated nested project still blocks.
+            conflicts = {path for path in unavailable if path.is_relative_to(root) and path != best[0]}
+            if published is not None and best[0] == pin and root == repo:
+                conflicts = {path for path in conflicts if path in missing or tracked.get(path) != identity}
+            if conflicts:
                 raise SelectionError("Matching project unavailable. Choose one with --config-dir" + detail)
             return best[0]
     if published is not None:
@@ -501,7 +508,7 @@ class Project:
                 self._finish_publication(source, pin)
             except (OSError, SelectionError) as exc:
                 raise SelectionError(
-                    "The new configuration is active. Repeat fleet bind to finish the selector update."
+                    "The new configuration is active. Repeat the binding command to finish the selector update."
                 ) from exc
             return pin
 

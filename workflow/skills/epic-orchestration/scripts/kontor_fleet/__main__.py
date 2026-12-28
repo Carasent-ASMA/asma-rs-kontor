@@ -348,8 +348,12 @@ def _resolved_input(path: Path | None) -> Path | None:
     if path is None:
         return None
     absolute = path.expanduser().absolute()
+    if ".." in absolute.parts:
+        # Check traversal before realpath can erase a missing component.
+        traversed = absolute if absolute.name == ".." else absolute.parent
+        traversed.stat()
     if absolute.name == "..":
-        return absolute.resolve()
+        return absolute.resolve(strict=True)
     return absolute.parent.resolve() / absolute.name
 
 
@@ -675,7 +679,11 @@ def main() -> int:
         selected = os.environ.get("KONTOR_CONFIG_DIR", "").strip()
         if selected:
             args.config_dir = Path(selected)
-    args.config_dir = _resolved_input(args.config_dir)
+    try:
+        args.config_dir = _resolved_input(args.config_dir)
+    except (OSError, ValueError) as error:
+        print(_reason(error), file=sys.stderr)
+        return 1
     if args.action == "plan":
         try:
             return _run_plan(args)

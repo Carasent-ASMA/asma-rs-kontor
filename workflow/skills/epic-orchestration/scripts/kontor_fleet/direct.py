@@ -148,7 +148,7 @@ class _UniqueKeyLoader(getattr(yaml, "CSafeLoader", yaml.SafeLoader)):
                 return "tag:yaml.org,2002:str"
             if re.fullmatch(r"[+-]?0o[0-7]+", value):
                 return "tag:yaml.org,2002:int"
-            if re.fullmatch(r"[+-]?[0-9]+(?:[.][0-9]*)?[eE][+-]?[0-9]+", value):
+            if re.fullmatch(r"[+-]?(?:[0-9]+(?:[.][0-9]*)?|[.][0-9]+)[eE][+-]?[0-9]+", value):
                 return "tag:yaml.org,2002:float"
             if (tag == "tag:yaml.org,2002:timestamp"
                     or (tag == "tag:yaml.org,2002:bool" and value.lower() not in {"true", "false"})
