@@ -117,6 +117,7 @@ describe("chat topic naming", () => {
     const open = await s.open();
     expect(open.appendSystemPrompt[0]).toBe("Earlier");
     expect(open.appendSystemPrompt[1]).toContain("propose_chat_topic");
+    expect(open.appendSystemPrompt[1]).toContain("3–6 specific words and at most 48 characters");
     expect(open.appendSystemPrompt.join("\n")).toContain("set_chat_key");
     expect(open.appendSystemPrompt.join("\n")).not.toContain("kontor session key");
     expect(open.appendSystemPrompt.join("\n")).toContain("Pass correct only when the person says the existing key is wrong and should be replaced.");
@@ -350,6 +351,8 @@ describe("chat topic naming", () => {
     for (const raw of ["two words", "one two three four five six seven", "foo = bar", "one • two", "API KEY HERE", "use code 1234567", "x".repeat(44) + " a b c"])
       expect(cleanTopic(raw)).toBeNull();
     expect(cleanTopic(" blå  Québec  språk ")).toBe("BLÅ QUÉBEC SPRÅK");
+    expect(cleanTopic("Restore supervised corrections on clean branches")).toHaveLength(48);
+    expect(cleanTopic("Restore supervised corrections in clean checkouts")).toBeNull();
   });
 });
 
