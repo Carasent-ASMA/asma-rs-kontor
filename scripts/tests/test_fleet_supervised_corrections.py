@@ -1208,14 +1208,35 @@ class SupervisedCorrectionTests(unittest.TestCase):
         self.assertFalse(self.world.requests())
 
     def test_unsent_failed_reservation_releases_only_the_failed_assignment(self):
+        self.retry_unsent(False)
+
+    def test_unsent_after_readiness_keeps_idle_worker(self):
+        self.retry_unsent(True)
+
+    def test_unsent_after_readiness_keeps_closed_worker(self):
+        self.retry_unsent(True, close=True)
+
+    def retry_unsent(self, ready, close=False):
         case = self.make_native_case(hints=())
         worker = case["worker"]
         before = len(self.world.requests())
-        with patch.object(d, "_send_ready", side_effect=RuntimeError("interrupted")):
+        send = d._send_ready
+
+        def interrupt(*args, **kwargs):
+            if ready:
+                send(*args, **kwargs)
+                self.world.process_requests()
+                if close:
+                    self.world.close_worker(worker)
+                    self.world.write()
+            raise RuntimeError("interrupted")
+
+        with patch.object(d, "_send_ready", side_effect=interrupt):
             with self.assertRaisesRegex(RuntimeError, "interrupted"):
                 self.deliver(case["assignment"], case["placement"])
-        self.assertEqual(len(self.world.requests()), before)
-        self.assertFalse(self.world.agents[worker]["messages"])
+        self.assertEqual(len(self.world.requests()), before + int(ready))
+        self.assertEqual([m["kind"] for m in self.world.agents[worker]["messages"]],
+                         ["ready"] if ready else [])
         self.record(case["correction_goal"], executor=worker,
                     evidence={"revision": case["rejected"], "check": "never delivered"})
         assignment, placement, _ = self.native_bundle_and_intent(
@@ -1228,12 +1249,52 @@ class SupervisedCorrectionTests(unittest.TestCase):
         self.assertEqual(set(self.world.agents), {worker})
 
     def test_prior_failed_native_order_cannot_be_omitted(self):
+        self.prior_order("failed")
+
+    def test_different_scope_does_not_claim_this_history(self):
+        self.prior_order("other")
+
+    def test_prior_native_unsettled(self):
+        self.prior_order("missing")
+
+    def test_prior_native_intervention(self):
+        self.prior_order("intervention")
+
+    def test_prior_native_inconclusive(self):
+        self.prior_order("inconclusive")
+
+    def test_prior_native_reassessment(self):
+        self.prior_order("reassessed")
+
+    def test_complete_native_history_can_continue(self):
+        self.prior_order("complete")
+
+    def test_ordinary_history_cannot_restart_as_round_one(self):
+        row = {"slot": "same", "attempts": [{"correction": {"message_id": str(uuid.uuid4())}}]}
+        validated = {"intent": {}, "slot": "same", "history": [{}]}
+        with self.assertRaisesRegex(ValueError, "Ordinary correction"):
+            d._dispatch_predecessor(self.project, {}, validated, fields={}, owner=LEAD,
+                                    pin={}, row=row, retry=False, watch=None)
+
+    def prior_order(self, outcome):
         case = self.make_native_case()
         worker = case["worker"]
         prior = self.record_failed_guidance(
-            "prior-rejection", role="SWE", operation="implementation", risk="consequential",
+            "prior-rejection", role="SWE", operation="implementation",
+            risk="routine" if outcome == "other" else "consequential",
             brief="SWE • SYN-2 • Earlier failure", route=case["route"], executor=worker,
             verifier=str(uuid.uuid4()), evidence={"revision": self.original_commit})
+        # Vary only the earlier settlement in the isolated fixture ledger.
+        identity = prior["assignment_id"]
+        with d.guidance._history(d.guidance._config(self.root)[0]) as db:
+            if outcome == "missing":
+                db.execute("DELETE FROM results WHERE assignment_id=?", (identity,))
+            elif outcome in ("intervention", "inconclusive", "reassessed"):
+                db.execute("UPDATE results SET outcome=? WHERE assignment_id=?",
+                           ("verified" if outcome == "reassessed" else outcome, identity))
+                if outcome == "reassessed":
+                    db.execute("INSERT INTO reassessments VALUES (NULL,?,?,?,?,?)",
+                               (identity, prior["evidence_hash"], "a"*64, "b"*64, "c"*64))
         seat = self.world.agents[worker]
         entries, seat["entries"] = seat["entries"], []
         self.world.add_entry(seat, self.world.peer(
@@ -1241,7 +1302,20 @@ class SupervisedCorrectionTests(unittest.TestCase):
         for entry in entries:
             self.world.add_entry(seat, entry["item"], "original-turn")
         self.world.close_worker(worker)
-        with self.assertRaisesRegex(ValueError, "earlier failed"):
+        if outcome == "complete":
+            placement = json.loads(case["placement"].read_text())
+            correction = placement["correction"]
+            correction["round"] = 2
+            correction["rejection_history"][0]["round"] = 2
+            correction["rejection_history"].insert(0, dict(
+                assignment_id=identity, goal_id="prior-rejection", round=1,
+                evidence=prior["evidence_hash"], rejected_commit=self.original_commit,
+                evidence_path=str(self.root / "prior-rejection.failed-evidence.json")))
+            case["placement"].write_text(json.dumps(placement))
+        if outcome in ("other", "complete"):
+            self.assertEqual(self.deliver(case["assignment"], case["placement"])["status"], "accepted")
+            return
+        with self.assertRaisesRegex(ValueError, "earlier failed|earlier unsettled"):
             self.deliver(case["assignment"], case["placement"])
         self.assertFalse(self.world.requests())
 

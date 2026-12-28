@@ -186,8 +186,14 @@ or deadline, retain the worker, original order, ledger and failed result.
 Hand the evidence to the original placement owner to reconcile against the
 immutable record. Keep the correction on hold if either limit cannot be
 verified. Never infer those limits from the current checkout or extend them.
-An earlier failed native order requires reconciliation of the complete
-rejection history before a new correction can proceed.
+For earlier native orders on the same worker, Fleet checks the pinned scope
+and the effective result, including reassessments. A different verified scope
+does not contribute a rejection. Missing or unresolved results in the same
+scope hold the order. Include each earlier failure in order with its absolute
+`evidence_path`, recorded digest, assignment, goal and rejected revision.
+The original baseline and earlier deadline still apply. If an ordinary correction lacks the
+history proof needed to switch to explicit correction, keep it with the
+original owner for reconciliation. Never restart its count at round one.
 The new brief must contain the confirmed findings and rejected
 revision, and its placement must pin the rejected commit. Its original expiry
 and remaining budget cannot exceed the original assignment, and the
@@ -223,6 +229,9 @@ goal instead. If the worker's newest job was never sent, run that job's
 command again or record it as failed; that recorded failure does not block a
 later correction. Keep the failed reservation in the ledger and use a new
 intent ID. Only a proven unsent, settled failure releases the predecessor.
+A prior readiness exchange can be recognized only by its recorded reservation,
+owner, worker, exact message ID and text digest followed by READY. Preserve
+older reservations missing that proof for the original owner to reconcile.
 An uncertain or issued order still consumes it.
 
 ```sh

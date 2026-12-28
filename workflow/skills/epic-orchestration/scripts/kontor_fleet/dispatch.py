@@ -576,6 +576,7 @@ _HISTORY_ALIASES = {
     ),
     "goal_id": ("goal_id", "failed_goal_id", "predecessor_goal_id", "goal"),
     "evidence": ("evidence", "evidence_hash"),
+    "evidence_path": ("evidence_path",),
     "rejected_commit": ("rejected_commit", "rejected_revision", "commit"),
     "findings": ("findings",),
     "round": ("round",),
@@ -648,6 +649,8 @@ def _history_entry(raw: object, index: int) -> dict:
         _CORRECTION_COMMIT,
         "Invalid rejection history revision.",
     )
+    if "evidence_path" in entry:
+        _nonempty(entry["evidence_path"], "Invalid earlier evidence locator.")
     if "goal_id" in entry:
         entry["goal_id"] = _nonempty(
             entry["goal_id"], "Invalid rejection history goal."
@@ -915,6 +918,22 @@ def _ledger_supervised_parent(project: str, goal: str) -> str | None:
     return _ledger_read(project, read)
 
 
+def _settled_unsent(db, goal: str, state: dict) -> dict | None:
+    """Only the exact terminal, work-free reservation releases a predecessor."""
+    attempts = state.get("attempts")
+    if (not isinstance(attempts, list) or not attempts
+            or not all(isinstance(item, dict) for item in attempts) or not _never_sent(state)):
+        return None
+    last = attempts[-1]
+    settled = db.execute(
+        """SELECT 1 FROM pins p JOIN results r USING(assignment_id)
+           WHERE p.assignment_id=? AND p.goal_id=? AND p.prompt_hash=?
+           AND r.outcome='failed'""",
+        (last.get("assignment_id"), goal, last.get("prompt_hash")),
+    ).fetchone()
+    return last if settled else None
+
+
 def _ledger_correction_intent_used(
     project: str, intent_id: str, goal: str, assignment: str
 ) -> str | None:
@@ -941,18 +960,8 @@ def _ledger_correction_intent_used(
                 continue
             # Never reuse the intent. Release its predecessor only after a
             # terminal failure for the exact reservation, before order issue.
-            attempts = state.get("attempts")
-            if (_never_sent(state) and isinstance(attempts, list) and attempts
-                    and all(isinstance(item, dict) for item in attempts)):
-                last = attempts[-1]
-                settled = db.execute(
-                    """SELECT 1 FROM pins p JOIN results r USING(assignment_id)
-                       WHERE p.assignment_id=? AND p.goal_id=? AND p.prompt_hash=?
-                       AND r.outcome='failed'""",
-                    (last.get("assignment_id"), other, last.get("prompt_hash")),
-                ).fetchone()
-                if settled:
-                    continue
+            if _settled_unsent(db, other, state):
+                continue
             return str(other)
         return None
 
@@ -996,8 +1005,13 @@ def _ledger_rejection_history(project: str, history: list[dict]) -> None:
             raise DispatchError("Unknown rejection history.")
         for entry in history:
             row = db.execute(
-                """SELECT p.goal_id,r.outcome,r.evidence_hash
+                """SELECT p.goal_id,
+                          CASE WHEN a.assignment_id IS NULL THEN r.outcome
+                               WHEN r.outcome='verified' AND a.original_evidence_hash=r.evidence_hash
+                               THEN 'failed' END,
+                          coalesce(a.evidence_hash,r.evidence_hash)
                    FROM pins p LEFT JOIN results r USING(assignment_id)
+                   LEFT JOIN reassessments a USING(assignment_id)
                    WHERE p.assignment_id=?""",
                 (entry["assignment_id"],),
             ).fetchone()
@@ -1264,6 +1278,58 @@ def _worker_timeline(agent: str) -> dict:
     raise DispatchError("Incomplete original engineer timeline. Preserve work.")
 
 
+def _released_readiness(project: str, validated: dict, owner: str) -> dict[str, str]:
+    """Identify prior probes from the same worker, owner and rejected order."""
+    def read(db):
+        probes = {}
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='dispatch'").fetchone():
+            return probes
+        for goal, body in db.execute(
+            "SELECT goal,body FROM dispatch WHERE json_extract(body, '$.correction_proof.failed_assignment_id')=?",
+            (validated["failed_assignment_id"],),
+        ):
+            state = direct._mapping(json.loads(body, object_pairs_hook=direct._unique))
+            proof = state["correction_proof"]
+            if (proof.get("agent_id") != validated["agent_id"] or proof.get("prior_owner") != owner
+                    or proof.get("slot") != validated["slot"] or not proof.get("native")):
+                continue
+            attempt = _settled_unsent(db, goal, state)
+            if not attempt or attempt.get("agent_id") != validated["agent_id"]:
+                continue
+            message = state.get("correction_message_id")
+            digest = state.get("correction_readiness_hash")
+            if message and digest and message == (attempt.get("correction") or {}).get("message_id"):
+                require(message not in probes, "Ambiguous prior readiness.")
+                probes[message] = digest
+        return probes
+
+    return _ledger_read(project, read)
+
+
+def _prior_native_order(project, text, scope):
+    """Look up a unique immutable order and its effective settlement."""
+    rows = _ledger_read(project, lambda db: db.execute(
+        """SELECT p.assignment_id,p.scope,p.goal_id,r.outcome,r.evidence_hash,
+                  a.original_evidence_hash,a.evidence_hash
+           FROM pins p LEFT JOIN results r USING(assignment_id)
+           LEFT JOIN reassessments a USING(assignment_id)
+           WHERE p.prompt_hash=?""", (_sha(text),)
+    ).fetchall())
+    if not rows:
+        return None
+    require(len(rows) == 1, "Ambiguous earlier order.")
+    identity, prior_scope, goal, outcome, evidence, original, revised = rows[0]
+    require(isinstance(prior_scope, str) and _CORRECTION_DIGEST.fullmatch(prior_scope)
+            and guidance._hash([prior_scope, goal]) == identity, "Unproven earlier scope.")
+    if prior_scope != scope:
+        return ()
+    if revised is not None:
+        require(outcome == "verified" and original == evidence, "Invalid earlier reassessment.")
+        outcome, evidence = "failed", revised
+    require(outcome in ("verified", "failed"), "Native history contains an earlier unsettled order.")
+    return (identity, goal, evidence) if outcome == "failed" else ()
+
+
 def _native_predecessor(
     project: str,
     place: dict,
@@ -1280,13 +1346,10 @@ def _native_predecessor(
         raise DispatchError("Native correction requires the original live watch grant.")
     if watch.get("parent") != owner or not watch.get("parent_proof"):
         raise DispatchError("Native correction requires the exact live parent proof.")
-    seat, info, labels, title_hash, _status = _original_worker_seat(
-        place,
-        validated,
-        fields=fields,
-        owner=owner,
-        retry=retry,
-        native=True,
+    probes = _released_readiness(project, validated, owner)
+    seat, info, labels, title_hash, status = _original_worker_seat(
+        place, validated, fields=fields, owner=owner,
+        retry=retry or bool(probes), native=True,
     )
     timeline = _worker_timeline(validated["agent_id"])
     if timeline.get("agentId") != validated["agent_id"] or not isinstance(
@@ -1300,20 +1363,24 @@ def _native_predecessor(
     hints = []
     terminal = []
     before_prompt = []
-    require(validated["round"] == 1, "Native predecessor has no earlier correction proof.")
-    def known_order(text):
-        results = _ledger_read(project, lambda db: db.execute(
-            """SELECT r.outcome FROM pins p LEFT JOIN results r USING(assignment_id)
-               WHERE p.prompt_hash=?""", (_sha(text),)
-        ).fetchall())
-        require(not any(row[0] == "failed" for row in results),
-                "Native history contains an earlier failed order.")
-        return bool(results)
-
+    prior_failures = []
+    prior_prompts = []
+    ready = set()
     for index, row in enumerate(rows):
+        if index and index - 1 in ready:
+            continue
         peer = _structured_parent_text(row)
         if peer is not None:
             sender, text, message_id = peer
+            if matches and message_id in probes:
+                require(sender == owner and message_id not in reserved
+                        and _sha(text) == probes.pop(message_id)
+                        and terminal and index + 1 < len(rows)
+                        and rows[index + 1].get("type") == "assistant_message"
+                        and guidance._text(rows[index + 1].get("text")).strip() == "READY",
+                        "Unverified prior readiness exchange.")
+                ready.add(index)
+                continue
             if matches and message_id in reserved:
                 # Stop at this correction's own reserved input. Only the
                 # original native work before it is predecessor evidence.
@@ -1323,11 +1390,16 @@ def _native_predecessor(
                     matches.append((index, row))
                     continue
                 if matches:
-                    require(not known_order(text) and not text.startswith("SWE • "),
+                    require(_prior_native_order(project, text, pin["scope"]) is None
+                            and not text.startswith(fields["role"] + " • "),
                             "A later order supersedes the failed assignment.")
                     hints.append(_sha(text))
                 else:
-                    require(known_order(text) or text.endswith((
+                    prior = _prior_native_order(project, text, pin["scope"])
+                    if prior:
+                        prior_failures.append(prior)
+                        prior_prompts.append(text)
+                    require(prior is not None or text.endswith((
                         "Placement check only. Reply READY and stop.",
                         "Placement check only. No tools or task effects. Reply READY and end this turn.",
                     )),
@@ -1344,6 +1416,32 @@ def _native_predecessor(
                 terminal.append(row)
     if len(matches) != 1:
         raise DispatchError("Original pinned parent prompt is missing or ambiguous.")
+    require(retry or status == "closed" or len(rows) - 2 in ready,
+            "Original engineer is not terminally settled.")
+    expected = [(item["assignment_id"], item["goal_id"], item["evidence"])
+                for item in validated["history"][:-1]]
+    require(prior_failures == expected,
+            "Native history contains an earlier failed order or unproven rejection.")
+    for earlier, prompt in zip(validated["history"][:-1], prior_prompts, strict=True):
+        locator = Path(_nonempty(earlier.get("evidence_path"), "Missing earlier review evidence."))
+        require(locator.is_absolute(), "Expected an absolute earlier review evidence path.")
+        receipt, digest = guidance._json(locator, guidance._MAX_EVIDENCE_BYTES)
+        review = receipt.get("evidence")
+        require(digest == earlier["evidence"]
+                and receipt.get("assignment_id") == earlier["assignment_id"]
+                and receipt.get("outcome") == "failed"
+                and receipt.get("executor") == validated["agent_id"]
+                and isinstance(receipt.get("verifier"), str) and receipt["verifier"].strip()
+                and receipt["verifier"].strip().casefold() != validated["agent_id"].casefold()
+                and isinstance(review, dict) and review.get("revision") == earlier["rejected_commit"]
+                and review.get("module_placement") == validated["intent"].get("module_placement"),
+                "Earlier rejection has no matching independent evidence.")
+        baselines = [line[10:] for line in prompt.splitlines() if line.startswith("Baseline: ")]
+        require(baselines == [validated["original_commit"]], "Earlier assignment baseline changed.")
+        limits = [line[9:] for line in prompt.splitlines() if line.startswith("Expires: ")]
+        require(len(limits) == 1 and _utc_deadline(limits[0], "Missing earlier deadline.")
+                >= _utc_deadline(validated["original_expires_at"], "Invalid original deadline."),
+                "Correction extends an earlier deadline.")
     if not terminal:
         raise DispatchError("Original engineer has no terminal native work.")
     last_text = terminal[-1].get("text")
@@ -1435,6 +1533,8 @@ def _dispatch_predecessor(
         raise DispatchError("Correction failed assignment has no native attempt.")
     attempt = attempts[-1]
     if not prior:
+        require(not attempt.get("correction"),
+                "Ordinary correction lacks an earlier history proof. Hold for the original owner.")
         require(attempt.get("placement_commit") == validated["original_commit"]
                 and attempt.get("placement_expiry") == validated["original_expires_at"],
                 "Original placement limits are absent or changed. Hold this correction "
@@ -5127,6 +5227,7 @@ def _dispatch(
                 )
                 _uuid4(order_message_id, "Invalid correction order message ID.")
                 state["correction_message_id"] = message_id
+                state["correction_readiness_hash"] = _sha(check)
                 state["correction_order_message_id"] = order_message_id
                 state["correction_intent_id"] = validated["id"]
                 state["correction_proof"] = explicit_proof
