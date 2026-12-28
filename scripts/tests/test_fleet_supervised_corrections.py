@@ -1373,6 +1373,33 @@ class SupervisedCorrectionTests(unittest.TestCase):
     def test_ordinary_reuse_after_reassessed_work(self):
         self.ordinary_reuse("reassessed")
 
+    def test_late_reassessment_blocks_second_explicit_round(self):
+        self.ordinary_reuse("late")
+
+    def test_clean_second_explicit_round(self):
+        self.ordinary_reuse("control")
+
+    def test_after_ready_reassessment_blocks_order(self):
+        self.ordinary_reuse("during")
+
+    def test_final_reassessment_blocks_order(self):
+        self.ordinary_reuse("subscribe")
+
+    def test_superseded_failed_job_on_same_revision(self):
+        self.ordinary_reuse("superseded")
+
+    def test_replaced_worker_does_not_reset_failures(self):
+        self.ordinary_reuse("replacement")
+
+    def test_interleaved_direct_failure_blocks_round_one(self):
+        self.ordinary_reuse("interleaved")
+
+    def test_later_direct_order_supersedes_dispatched_job(self):
+        self.ordinary_reuse("direct-later")
+
+    def test_unrelated_ticket_can_be_separated(self):
+        self.prior_order("unrelated")
+
     def reassess(self, goal):
         original = self.root / f"{goal}.evidence.json"
         fields = json.loads(original.read_text())
@@ -1388,24 +1415,60 @@ class SupervisedCorrectionTests(unittest.TestCase):
     def ordinary_reuse(self, outcome):
         binding = lead.BINDING_BUILD
         route = self.route(binding)
-        deadline = utc_after(5200)
+        deadline = utc_after(4100 if outcome == "replacement" else 5200)
+        first_expiry = datetime.fromisoformat(deadline)
         revision = self.original_commit
         findings = "Expected 42"
         for goal, brief in (("build-01", lead.BUILD_BRIEF), ("ordinary-02", lead.FIX_BRIEF)):
+            if goal == "ordinary-02" and outcome == "replacement":
+                self.world.close_worker(worker)
+                self.world.account_override = "acct-red2"
+                deadline = utc_after(5500)
+                self.world.write()
+                route = self.route(binding)
             assignment = self.write_assignment(goal, "DEV", "implementation", "routine", brief)
             placement = self.write_placement(goal, commit=revision, bundle=None,
                                              digest=None, expires=deadline)
             self.assertEqual(self.deliver(assignment, placement, binding=binding)["status"], "accepted")
             attempt = self.state(goal)["attempts"][-1]
             worker = attempt["agent_id"]
-            revision = self.commit_file(goal + ".txt", goal)
+            if goal != "ordinary-02" or outcome != "superseded":
+                revision = self.commit_file(goal + ".txt", goal)
             self.finish(worker, "Committed " + goal)
             self.world.write()
-            result = "verified" if goal == "build-01" and outcome != "failed" else "failed"
+            result = ("verified" if goal == "build-01" and outcome not in
+                      ("failed", "superseded", "replacement") else "failed")
             _, evidence = self.record(goal, outcome=result, executor=worker,
-                                      evidence={"revision": revision, "findings": findings})
-        self.assertTrue(attempt["correction"])
-        self.assertEqual(set(self.world.agents), {worker})
+                                      evidence={"revision": revision, "findings": findings, "goal": goal})
+            if goal == "build-01":
+                original = (goal, attempt, evidence)
+                if outcome == "interleaved":
+                    direct = self.record_failed_guidance(
+                        "direct-01", role="DEV", operation="implementation", risk="routine",
+                        brief="DEV • SYN-2 • Independent order", route=route, executor=worker,
+                        verifier=str(uuid.uuid4()), evidence={"revision": revision})
+                    seat = self.world.agents[worker]
+                    self.world.add_entry(seat, self.world.peer(
+                        LEAD, direct["prepared"]["prompt"], str(uuid.uuid4())), "direct")
+                    self.world.add_entry(seat, dict(type="assistant_message", text="Done"), "direct")
+                    self.world.write()
+        if outcome == "replacement":
+            self.assertEqual(len(self.world.agents), 2)
+        else:
+            self.assertTrue(attempt["correction"])
+            self.assertEqual(set(self.world.agents), {worker})
+        if outcome == "direct-later":
+            direct = self.record_failed_guidance(
+                "direct-later", role="DEV", operation="implementation", risk="routine",
+                brief="DEV • SYN-2 • Later order", route=route, executor=worker,
+                verifier=str(uuid.uuid4()), evidence={"revision": revision})
+            seat = self.world.agents[worker]
+            self.world.add_entry(seat, self.world.peer(
+                LEAD, direct["prepared"]["prompt"], str(uuid.uuid4())), "later")
+            self.world.add_entry(seat, dict(type="assistant_message", text="Done"), "later")
+            self.world.write()
+        if outcome == "superseded":
+            goal, attempt, evidence = original
         if outcome == "reassessed":
             self.reassess("build-01")
         history = [dict(assignment_id=attempt["assignment_id"], goal_id=goal, evidence=evidence,
@@ -1422,14 +1485,64 @@ class SupervisedCorrectionTests(unittest.TestCase):
                       **{k: route[k] for k in ("account", "provider", "model", "effort", "policy_hash")})
         assignment = self.write_assignment("explicit-03", "DEV", "implementation", "routine",
             lead.FIX_BRIEF + f"\nFindings: {findings}\nRejected revision: {revision}")
+        expiry = utc_after(1100)
+        if outcome == "replacement":
+            expiry = (first_expiry + timedelta(seconds=802)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            intent["remaining_budget"] = 5000
         placement = self.write_placement("explicit-03", commit=revision, bundle=None,
-                                         digest=None, correction=intent, expires=utc_after(1100))
+                                         digest=None, correction=intent, expires=expiry)
         before = len(self.world.requests())
-        if outcome == "verified":
+        if outcome == "subscribe":
+            def adverse(*_args, **_kwargs):
+                self.reassess("build-01")
+                return True
+
+            with patch.object(d.follow, "subscribe", side_effect=adverse) as subscribe:
+                with self.assertRaisesRegex(ValueError, "history proof"):
+                    self.deliver(assignment, placement, binding=binding)
+                subscribe.assert_called_once()
+            self.assertEqual(len(self.world.requests()), before + 1)
+        elif outcome == "during":
+            send = d._send_ready
+
+            def reassess_after_ready(*args, **kwargs):
+                result = send(*args, **kwargs)
+                self.reassess("build-01")
+                return result
+
+            with patch.object(d, "_send_ready", side_effect=reassess_after_ready):
+                with self.assertRaisesRegex(ValueError, "history proof"):
+                    self.deliver(assignment, placement, binding=binding)
+            self.assertEqual(len(self.world.requests()), before + 1)
+        elif outcome in ("verified", "late", "control"):
             self.assertEqual(self.deliver(assignment, placement, binding=binding)["status"], "accepted")
             self.assertEqual(set(self.world.agents), {worker})
+            if outcome == "verified":
+                return
+            self.finish(worker, "Submitted revision")
+            self.world.write()
+            revision = self.commit_file("next.txt", "next")
+            _, evidence = self.record("explicit-03", executor=worker, evidence={"revision": revision})
+            identity = self.state("explicit-03")["attempts"][-1]["assignment_id"]
+            history.append(dict(assignment_id=identity, goal_id="explicit-03", evidence=evidence,
+                                rejected_commit=revision, findings=findings, round=2))
+            intent.update(id="correct-04", round=2, failed_assignment_id=identity,
+                          failed_goal_id="explicit-03", rejected_commit=revision, evidence=evidence,
+                          evidence_path=str(self.root / "explicit-03.evidence.json"), remaining_budget=900)
+            assignment = self.write_assignment("explicit-04", "DEV", "implementation", "routine",
+                lead.FIX_BRIEF + f"\nFindings: {findings}\nRejected revision: {revision}")
+            placement = self.write_placement("explicit-04", commit=revision, bundle=None,
+                                             digest=None, correction=intent, expires=utc_after(800))
+            if outcome == "late":
+                self.reassess("build-01")
+                before = len(self.world.requests())
+                with self.assertRaisesRegex(ValueError, "history proof"):
+                    self.deliver(assignment, placement, binding=binding)
+                self.assertEqual(len(self.world.requests()), before)
+            else:
+                self.assertEqual(self.deliver(assignment, placement, binding=binding)["status"], "accepted")
         else:
-            with self.assertRaisesRegex(ValueError, "Ordinary correction"):
+            with self.assertRaisesRegex(ValueError, "Ordinary correction|superseded|history proof"):
                 self.deliver(assignment, placement, binding=binding)
             self.assertEqual(len(self.world.requests()), before)
 
@@ -1443,7 +1556,8 @@ class SupervisedCorrectionTests(unittest.TestCase):
         prior = self.record_failed_guidance(
             "prior-rejection", role="SWE", operation="implementation",
             risk="routine" if outcome.endswith("other") else "consequential",
-            brief="Unknown" if outcome == "unproven" else "SWE • SYN-2 • Earlier failure",
+            brief={"unproven": "Unknown", "unrelated": "SWE • SYN-9 • Other ticket"}.get(
+                outcome, "SWE • SYN-2 • Earlier failure"),
             route=case["route"], executor=worker, verifier=str(uuid.uuid4()),
             evidence={"revision": revision,
                       "deadline": utc_after(3700) if outcome == "deadline-other" else None})
@@ -1482,7 +1596,7 @@ class SupervisedCorrectionTests(unittest.TestCase):
                 self.deliver(case["assignment"], case["placement"])
             self.assertFalse(self.world.requests())
             return
-        if outcome in ("complete-other", "complete", "descendant"):
+        if outcome in ("complete-other", "complete", "descendant", "unrelated"):
             self.assertEqual(self.deliver(case["assignment"], case["placement"])["status"], "accepted")
             return
         with self.assertRaisesRegex(ValueError, "earlier failed|earlier unsettled"):

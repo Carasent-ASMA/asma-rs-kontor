@@ -191,7 +191,15 @@ A different risk, route or policy cannot erase a rejection. A later adverse
 review supersedes a verified result, including for the current job. Keep an
 unknown relationship or unsettled result on hold. A verified correction
 closes only the failures linked to it by the accepted dispatch record.
-Unrelated successes do not clear failures.
+A direct success on the same commit cannot close an earlier failure.
+Before readiness and again before sending work, Fleet compares the
+reservations in the checkout slot with the workers’ complete timelines.
+It checks the latest order for the task and role across worker changes,
+including direct orders and later adverse reviews. A different ticket
+identified by a pinned order is separate. If a previous worker still has
+an unresolved failure, preserve that assignment and its original deadline.
+Return the evidence to its owner. Starting another worker cannot grant
+additional time.
 
 Include each outstanding failure in order with its recorded digest,
 assignment, goal and rejected revision. Supply an absolute `evidence_path`

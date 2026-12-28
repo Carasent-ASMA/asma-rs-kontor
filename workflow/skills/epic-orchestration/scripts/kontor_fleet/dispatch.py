@@ -1319,13 +1319,17 @@ def _released_readiness(project: str, validated: dict, owner: str) -> dict[str, 
 
 def _prior_native_order(project, text):
     """Look up a unique immutable order and its effective settlement."""
-    rows = _ledger_read(project, lambda db: db.execute(
+    return _ledger_read(project, lambda db: _pinned_order(db, text))
+
+
+def _pinned_order(db, text):
+    rows = db.execute(
         """SELECT p.assignment_id,p.scope,p.goal_id,r.outcome,r.evidence_hash,
                   a.original_evidence_hash,a.evidence_hash
            FROM pins p LEFT JOIN results r USING(assignment_id)
            LEFT JOIN reassessments a USING(assignment_id)
            WHERE p.prompt_hash=?""", (_sha(text),)
-    ).fetchall())
+    ).fetchall()
     if not rows:
         return None
     require(len(rows) == 1, "Ambiguous earlier order.")
@@ -1355,6 +1359,8 @@ def _linked_success(row, failures, identity, agent, slot, owner):
     attempts = row.get("attempts") or []
     attempt = attempts[-1] if attempts else {}
     return bool(failures and proof.get("lineage") == failures
+                and row.get("watch_intent") and row["watch_intent"] == (row.get("recovery") or {}).get("watch")
+                and row.get("parent_delivery") and (attempt.get("parent_input") or {}).get("owner") == owner
                 and proof.get("failed_assignment_id") == failures[-1][0]
                 and proof.get("prior_owner") == owner and proof.get("agent_id") == agent
                 and attempt.get("assignment_id") == identity and attempt.get("agent_id") == agent
@@ -1456,8 +1462,9 @@ def _native_predecessor(
                     prior = _prior_native_order(project, text)
                     if prior:
                         identity, goal, evidence, outcome = prior
-                        require(text.startswith(f"{fields['role']} • {place['task']} • "),
-                                "Unproven earlier task relationship.")
+                        if not _same_work(text, fields["role"], place["task"]):
+                            before_prompt.append(_sha(text))
+                            continue
                         if outcome == "failed":
                             prior_failures.append([identity, goal, evidence])
                             prior_prompts.append(text)
@@ -1553,41 +1560,124 @@ def _native_predecessor(
     return proof, seat
 
 
-def _verified_reuse(project, validated, owner):
-    """Replay the same worker's earlier reservations in dispatch order."""
-    def read(db):
-        return db.execute(
-            """SELECT goal,body FROM dispatch WHERE rowid < (
-                   SELECT rowid FROM dispatch WHERE goal=?)
-               AND json_extract(body,'$.slot')=?
-               AND json_extract(body,'$.attempts[#-1].agent_id')=?
-               ORDER BY rowid""",
-            (validated["failed_goal_id"], validated["slot"], validated["agent_id"]),
-        ).fetchall()
+def _same_work(text, role, task):
+    """Use the pinned order's ticket and role, never a configuration fingerprint."""
+    header = text.split("\n", 1)[0].split(" • ", 2)
+    require(len(header) == 3 and re.fullmatch(r"[A-Z][A-Z0-9_-]*", header[0])
+            and re.fullmatch(r"[A-Z][A-Z0-9_]*-[0-9]+", header[1]) and header[2].strip(),
+            "Unproven earlier task relationship.")
+    return header[:2] == [role, task]
 
-    outstanding = []
-    seen = False
-    for goal, body in _ledger_read(project, read):
+
+def _slot_orders(db, slot, current):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='dispatch'").fetchone():
+        return {}
+    orders = {}
+    for goal, body in db.execute(
+        "SELECT goal,body FROM dispatch WHERE goal!=? AND json_extract(body,'$.slot')=? ORDER BY rowid",
+        (current, slot),
+    ):
         row = direct._mapping(json.loads(body, object_pairs_hook=direct._unique))
-        if _never_sent(row) and _ledger_read(project, lambda db: _settled_unsent(db, goal, row)):
+        if _settled_unsent(db, goal, row):
             continue
-        attempt = _effective(row)
-        identity = attempt.get("assignment_id")
-        pin = _ledger_pin_result(project, identity)
-        if (row.get("phase") != "accepted" or not row.get("parent_delivery")
-                or (attempt.get("parent_input") or {}).get("owner") != owner
-                or attempt.get("agent_id") != validated["agent_id"]
-                or pin["goal_id"] != goal or pin["prompt_hash"] != attempt.get("prompt_hash")
-                or pin["outcome"] not in ("failed", "verified")):
-            return False
-        if not seen and attempt.get("correction"):
-            return False
-        seen = True
-        if pin["outcome"] == "failed":
-            outstanding.append([identity, goal, pin["evidence_hash"]])
-        elif _linked_success(row, outstanding, identity, validated["agent_id"], validated["slot"], owner):
-            outstanding.clear()
-    return seen and not outstanding
+        require(row.get("phase") == "accepted" and row.get("attempts"),
+                "Missing history proof for another reservation.")
+        attempt = row["attempts"][-1]
+        require(attempt.get("agent_id") and attempt.get("assignment_id") and attempt.get("accepted_id"),
+                "Incomplete dispatched history proof.")
+        orders[goal] = row
+    return orders
+
+
+def _reconcile_orders(project, place, validated, owner, current, reserved, *, final=False):
+    """Match dispatch order to complete timelines. Re-read results after native I/O."""
+    slot, worker = validated["slot"], validated["agent_id"]
+    role, task = validated["role"], place["task"]
+    orders = _ledger_read(project, lambda db: _slot_orders(db, slot, current))
+    agents = {worker}
+    for row in orders.values():
+        attempt = row["attempts"][-1]
+        if attempt.get("work_key", [role, task]) == [role, task]:
+            agents.add(attempt["agent_id"])
+    timelines = {}
+    for agent in sorted(agents):
+        rows = _worker_timeline(agent)["items"]
+        timelines[agent] = continuation.settle(
+            [direct._mapping(row) for row in rows if row.get("type") != "reasoning"]
+        )
+
+    def read(db):
+        if not db.in_transaction:
+            db.execute("BEGIN")
+        require(orders == _slot_orders(db, slot, current), "Dispatch history changed during readback.")
+        relevant = set()
+        latest = None
+        for agent, rows in timelines.items():
+            outstanding = []
+            seen = []
+            seen_ids = set()
+            for item in rows:
+                peer = _structured_parent_text(item)
+                if peer is None:
+                    require(item.get("type") != "user_message", "Unconfirmed worker history proof.")
+                    continue
+                sender, text, message = peer
+                if agent == worker and message in reserved:
+                    require(sender == owner, "Correction reservation has another owner.")
+                    continue
+                order = _pinned_order(db, text)
+                if order is None:
+                    # A placement probe is not work. Never ignore an unknown order.
+                    require(sender == owner and (
+                        text.endswith(("Placement check only. Reply READY and stop.",
+                                       "Placement check only. No tools or task effects. Reply READY and end this turn."))
+                        or (agent == worker and validated["failed_goal_id"] not in orders
+                            and not text.startswith(role + " • "))),
+                        "Unknown parent input in dispatched history proof.")
+                    continue
+                identity, goal, evidence, outcome = order
+                row = orders.get(goal)
+                if row:
+                    attempt = row["attempts"][-1]
+                    require(attempt["agent_id"] == agent and attempt["assignment_id"] == identity
+                            and attempt["accepted_id"] == message and attempt.get("prompt_hash") == _sha(text)
+                            and (attempt.get("parent_input") or {}).get("owner") == sender,
+                            "Timeline does not match the accepted dispatch.")
+                    seen.append(goal)
+                if not _same_work(text, role, task):
+                    continue
+                require(sender == owner and identity not in seen_ids,
+                        "Ambiguous order ownership or repeated history proof.")
+                seen_ids.add(identity)
+                if agent == worker:
+                    latest = identity
+                if row:
+                    relevant.add(goal)
+                if outcome == "failed":
+                    outstanding.append([identity, goal, evidence])
+                elif _linked_success(row, outstanding, identity, agent, slot, owner):
+                    outstanding.clear()
+            expected = [goal for goal, row in orders.items()
+                        if row["attempts"][-1]["agent_id"] == agent]
+            require(seen == expected, "Incomplete or reordered dispatched history proof.")
+            if agent == worker:
+                require(latest == validated["failed_assignment_id"],
+                        "A later order superseded the named failure.")
+            require(outstanding == (_lineage(validated["history"]) if agent == worker else []),
+                    "Ordinary correction or later reassessment lacks a complete history proof.")
+        sequence = [goal for goal in orders if goal in relevant]
+        if validated["failed_goal_id"] in orders:
+            require(sequence and sequence[-1] == validated["failed_goal_id"],
+                    "A later dispatch superseded the failed order.")
+        elif sequence:
+            require(orders[sequence[-1]]["attempts"][-1]["agent_id"] == worker,
+                    "Unproven relationship between dispatched and direct orders.")
+
+    if final:
+        # The caller holds the final admission transaction while checking
+        # settlements. Never perform native I/O while holding that transaction.
+        return read
+    _ledger_read(project, read)
 
 
 def _dispatch_predecessor(
@@ -1630,8 +1720,6 @@ def _dispatch_predecessor(
         raise DispatchError("Correction failed assignment has no native attempt.")
     attempt = attempts[-1]
     if not prior:
-        require(not attempt.get("correction") or _verified_reuse(project, validated, owner),
-                "Ordinary correction lacks an earlier history proof. Hold for the original owner.")
         require(attempt.get("placement_commit") == validated["original_commit"]
                 and attempt.get("placement_expiry") == validated["original_expires_at"],
                 "Original placement limits are absent or changed. Hold this correction "
@@ -1745,6 +1833,7 @@ def _explicit_predecessor(
             retry=retry,
             reserved_ids=reserved_ids,
         )
+    _reconcile_orders(project, place, validated, owner, fields["goal_id"], reserved_ids or set())
     return _dispatch_predecessor(
         project,
         place,
@@ -4822,6 +4911,12 @@ def _dispatch(
             allowed = False
         return allowed
 
+    def recheck_orders(*, final=False):
+        if explicit_correction:
+            require(explicit_validated is not None, "Missing correction history proof.")
+            reserved = {state.get("correction_message_id"), state.get("correction_order_message_id")}
+            return _reconcile_orders(project, place, explicit_validated, owner, goal, reserved, final=final)
+
     def correction_ready(attempt_value, route_value, closed=False):
         release_error = None
 
@@ -4874,6 +4969,7 @@ def _dispatch(
                     _explicit_worker_check(
                         place, attempt_value, owner, route=fresh
                     )
+                    recheck_orders()
                 else:
                     candidate = _vacant(
                         place,
@@ -5448,6 +5544,7 @@ def _dispatch(
             _deadline(place)
             attempt["placement_expiry"] = place["expires_at"]
             attempt["placement_commit"] = place["commit"]
+            attempt["work_key"] = [role, place["task"]]
             if "seat_scope" in state:
                 state["seat_labels"] = guidance._hash(attempt.get("reuse", {}).get("labels", labels))
                 state["seat_title"] = attempt.get("reuse", {}).get("title", _sha(title))
@@ -5675,10 +5772,13 @@ def _dispatch(
                 except Exception:
                     lead_subscribed = False
             check_inputs(strict=True)
+            history_check = recheck_orders(final=True)
             with guidance._history(project, wait=False) as db:
                 if enrolled:
                     _check_watch(db, goal, watch)
                 _check_pending(db, goal, slot, state)
+                if history_check:
+                    history_check(db)
             if initiator is not None:
                 _release_guarded(project, goal, state, authorize)
             _deadline(
