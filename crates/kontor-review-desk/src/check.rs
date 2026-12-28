@@ -1110,16 +1110,19 @@ pub(crate) async fn check_with(
     if let Mark::NotReviewed(reason) = &mut outcome.mark {
         for consultation in &consultations {
             if let Err(detail) = &consultation.report
-                && let Some(wait) = detail.rsplit("; ").find(|s| {
-                    matches!(
-                        *s,
-                        "no compatible in-place change for this model"
-                            | "Paseo cannot confirm a restricted same-chat switch"
-                    )
+                && let Some(wait) = detail.rsplit("; ").find_map(|s| match s {
+                    "no compatible in-place change for this model" => {
+                        Some("; no compatible same-chat model")
+                    }
+                    "Paseo cannot confirm a restricted same-chat switch" => {
+                        Some("; same-chat unavailable")
+                    }
+                    _ => None,
                 })
             {
-                reason.push_str("; ");
-                reason.push_str(wait);
+                // Keep the wait reason ahead of file paths in the short status.
+                let pos = reason.find(';').unwrap_or(reason.len());
+                reason.insert_str(pos, wait);
                 break;
             }
         }

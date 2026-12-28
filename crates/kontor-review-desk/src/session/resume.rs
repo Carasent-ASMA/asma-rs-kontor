@@ -1,6 +1,7 @@
 //! A limit belongs to an existing, already journalled turn. Never turn a lost
 //! reply to a switch into permission to create a second chat.
 use super::*;
+use kontor_runtime_paseo::wire::{covers_window, expand_to_sequences};
 
 #[derive(Clone, Debug)]
 pub(crate) struct Continuation {
@@ -100,31 +101,58 @@ impl Desk<'_> {
                 .await?;
             let parsed: PaseoTimelinePage =
                 serde_json::from_value(page.clone()).map_err(|e| e.to_string())?;
+            // A projected tool call can finish after other entries on the
+            // page. Only its recorded source sequences count as evidence.
             let first = parsed
                 .entries
-                .first()
-                .ok_or("the refusal is missing")?
-                .seq_start;
-            let last = parsed.entries.last().unwrap().seq_end;
+                .iter()
+                .map(|e| e.seq_start)
+                .min()
+                .ok_or("the refusal is missing")?;
+            let last = parsed
+                .entries
+                .iter()
+                .map(|e| e.seq_end)
+                .max()
+                .unwrap_or(first);
             if parsed.agent_id != chat
                 || parsed.direction != direction
                 || parsed.projection != PaseoProjection::Projected
                 || parsed.error.is_some()
                 || parsed.declared_break().is_some()
                 || (before.is_none() && parsed.has_newer)
-                || parsed.entries.iter().any(|e| e.seq_start > e.seq_end)
+                || parsed.entries.iter().any(|e| {
+                    e.seq_start > e.seq_end
+                        || e.source_seq_ranges.iter().any(|r| {
+                            r.start_seq > r.end_seq
+                                || r.start_seq < e.seq_start
+                                || r.end_seq > e.seq_end
+                        })
+                })
                 || parsed
-                    .entries
-                    .windows(2)
-                    .any(|w| w[0].seq_end.checked_add(1) != Some(w[1].seq_start))
+                    .start_cursor
+                    .as_ref()
+                    .is_some_and(|c| c.epoch != parsed.epoch || c.seq != first)
+                || parsed
+                    .end_cursor
+                    .as_ref()
+                    .is_some_and(|c| c.epoch != parsed.epoch || c.seq != last)
+                || !expand_to_sequences(&parsed.entries, first, last)
+                    .is_ok_and(|events| covers_window(&events, first, last))
                 || before
                     .as_ref()
                     .is_some_and(|c| parsed.epoch != c.epoch || last.checked_add(1) != Some(c.seq))
             {
                 return Err("the review history cannot be verified".into());
             }
+            // Keep the native plugin data. Read each folded event at its
+            // completion, as the transport does when expanding a timeline.
+            let entries = page["entries"].as_array_mut().ok_or("missing history")?;
+            entries.sort_by_key(|row| row["seqEnd"].as_u64());
+            if entries.windows(2).any(|w| w[0]["seqEnd"] == w[1]["seqEnd"]) {
+                return Err("duplicate review history position".into());
+            }
             if first <= seen {
-                let entries = page["entries"].as_array_mut().ok_or("missing history")?;
                 for newer in pages.into_iter().rev() {
                     entries.extend(newer);
                 }
@@ -136,12 +164,7 @@ impl Desk<'_> {
             if before.is_none() {
                 return Err("the saved review boundary is unavailable".into());
             }
-            pages.push(
-                page["entries"]
-                    .as_array_mut()
-                    .ok_or("missing history")?
-                    .split_off(0),
-            );
+            pages.push(std::mem::take(entries));
         }
         Err("the review history exceeded the read limit".into())
     }

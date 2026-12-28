@@ -2679,6 +2679,18 @@ mod rounds {
                                 entries.push(json!({"seqStart":next,"seqEnd":next,"item":{"type":"user_message","text":text}}));
                                 next += 1;
                             }
+                            if matches!(world.zero_case, "overlap" | "hole") {
+                                // A projected call has an opening and closing event.
+                                // Interleaved tool calls own the positions between them.
+                                entries.push(json!({"seqStart":next,"seqEnd":next+3,
+                                    "sourceSeqRanges":[{"startSeq":next,"endSeq":next},{"startSeq":next+3,"endSeq":next+3}],
+                                    "item":{"type":"tool_call","callId":"outer"}}));
+                                entries.push(json!({"seqStart":next+1,"seqEnd":next+1,"item":{"type":"reasoning"}}));
+                                if world.zero_case == "overlap" {
+                                    entries.push(json!({"seqStart":next+2,"seqEnd":next+2,"item":{"type":"tool_call","callId":"inner"}}));
+                                }
+                                next += 4;
+                            }
                             if matches!(world.zero_case, "long" | "disjoint") {
                                 for _ in 0..48 {
                                     entries.push(json!({"seqStart":next,"seqEnd":next,"item":{"type":"tool_call"}}));
@@ -5935,6 +5947,11 @@ bindings:
             resumed_case("long", true).await;
         }
         #[tokio::test]
+        async fn zero_sub_recovers_overlapping_tools_but_not_an_uncovered_sequence() {
+            resumed_case("hole", false).await;
+            resumed_case("overlap", true).await;
+        }
+        #[tokio::test]
         async fn advisor_switch_wait_explains_the_missing_role() {
             let h = Harness::new(&Plan {
                 reviewer: &["chk-a"],
@@ -5948,7 +5965,7 @@ bindings:
             let (state, text) = h.mark(1);
             assert_eq!(state, "ERROR");
             assert!(
-                text.contains("REV SEC") && text.contains("same-chat"),
+                text.contains("REV SEC") && text.contains("same-chat unavailable"),
                 "{text}"
             );
         }
