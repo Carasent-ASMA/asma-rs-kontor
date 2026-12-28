@@ -1,0 +1,2040 @@
+"""Supervised consequential corrections, native predecessors and Verified SWE."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+import uuid
+from copy import deepcopy
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(
+    0, str(Path(__file__).resolve().parents[2] / "workflow/skills/epic-orchestration/scripts")
+)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import test_fleet_lead_corrections as lead  # noqa: E402
+from kontor_fleet import dispatch as d, verified_qa, watcher  # noqa: E402
+
+PROBE_SUFFIX = lead.PROBE_SUFFIX
+LEAD = lead.LEAD
+GRANT = lead.GRANT
+BINDING_SWE = "team/example/implement"
+
+
+def sha_text(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def sha_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def utc_after(seconds: int) -> str:
+    moment = datetime.now(timezone.utc) + timedelta(seconds=seconds)
+    return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def write_swe_bundle(
+    bundle: Path,
+    *,
+    cwd: Path,
+    commit: str,
+    workspace: Path,
+    workspace_commit: str,
+    baseline: str | None = None,
+    layout: str = "tracked",
+    source_commit: str | None = None,
+    manifest: str | None = None,
+    workspace_digest: str | None = None,
+    module_digest: str | None = None,
+    mutate=None,
+) -> tuple[str, str]:
+    """Create one private canonical SWE bundle and return (digest, directive)."""
+    bundle = bundle.resolve()
+    if bundle.exists():
+        shutil.rmtree(bundle)
+    bundle.mkdir(mode=0o700)
+    links = bundle / "links"
+    links.mkdir(mode=0o700)
+    workspace_target = workspace / "AGENTS.md"
+    project_target = cwd / "AGENTS.md"
+    for name, target in (("0001", workspace_target), ("0002", project_target)):
+        (links / name).symlink_to(os.path.relpath(target, links))
+    lines = [
+        "Verified SWE v1",
+        f"Checkout: {cwd}",
+        f"Commit: {commit}",
+        f"Workspace: {workspace}",
+        f"Workspace-Commit: {workspace_commit}",
+        f"Layout: {layout}",
+    ]
+    if baseline is not None:
+        lines.append(f"Instruction-Baseline-Commit: {baseline}")
+    if layout == "materialized":
+        assert source_commit is not None and manifest is not None
+        lines.append(f"Materialization-Source-Commit: {source_commit}")
+        lines.append(f"Manifest-SHA256: {manifest}")
+    lines.append(
+        "Workspace-Guidance-Digest: "
+        + (workspace_digest or "1" * 64)
+    )
+    lines.append(
+        "Module-Guidance-Digest: "
+        + (module_digest or "2" * 64)
+    )
+    lines.extend(
+        [
+            "",
+            "# Verified SWE instructions",
+            "",
+            "Read the linked instructions before task work.",
+            "",
+            f"## Workspace instruction sources ({workspace})",
+            "",
+            f"- links/0001: AGENTS.md (sha256 {sha_file(workspace_target)})",
+            "",
+            f"## Project instruction sources ({cwd})",
+            "",
+            f"- links/0002: AGENTS.md (sha256 {sha_file(project_target)})",
+            "",
+        ]
+    )
+    text = "\n".join(lines)
+    if mutate is not None:
+        text = mutate(text)
+    doc = bundle / "SWE.md"
+    doc.write_text(text, encoding="utf-8")
+    doc.chmod(0o600)
+    digest = verified_qa.pin(bundle, cwd, commit, role="SWE")
+    return digest, verified_qa.directive(bundle, digest, role="SWE")
+
+
+def git(cwd: Path, *args: str) -> str:
+    return subprocess.check_output(
+        [
+            "git",
+            "-C",
+            str(cwd),
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            *args,
+        ],
+        stderr=subprocess.DEVNULL,
+    ).decode().strip()
+
+
+class SweBundleGuardTests(unittest.TestCase):
+    """Isolated SWE bundle validation, strict checkout and same-goal resumption."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="asma swe dispatcher ")
+        self.addCleanup(temp.cleanup)
+        self.base = Path(temp.name).resolve()
+        self.workspace = self.base / "workspace"
+        self.workspace.mkdir(mode=0o700)
+        git(self.workspace, "init", "-q", "-b", "main")
+        (self.workspace / "AGENTS.md").write_text("# Workspace\n", encoding="utf-8")
+        (self.workspace / "CLAUDE.md").write_text("@AGENTS.md\n", encoding="utf-8")
+        git(self.workspace, "add", "AGENTS.md", "CLAUDE.md")
+        git(self.workspace, "commit", "-qm", "workspace")
+        self.workspace_commit = git(self.workspace, "rev-parse", "HEAD")
+
+        self.repo = self.base / "repo"
+        self.repo.mkdir(mode=0o700)
+        git(self.repo, "init", "-q", "-b", "main")
+        (self.repo / "AGENTS.md").write_text("# Project\n", encoding="utf-8")
+        (self.repo / "CLAUDE.md").write_text("@AGENTS.md\n", encoding="utf-8")
+        (self.repo / "code.txt").write_text("base\n", encoding="utf-8")
+        git(self.repo, "add", ".")
+        git(self.repo, "commit", "-qm", "base")
+        self.original = git(self.repo, "rev-parse", "HEAD")
+        self.cwd = self.base / "checkout"
+        git(self.repo, "worktree", "add", "-q", "-b", "feature", str(self.cwd), self.original)
+        (self.cwd / "code.txt").write_text("change\n", encoding="utf-8")
+        git(self.cwd, "add", "code.txt")
+        git(self.cwd, "commit", "-qm", "change")
+        self.commit = git(self.cwd, "rev-parse", "HEAD")
+        self.bundle = self.base / "bundle"
+        self.digest, self.directive = write_swe_bundle(
+            self.bundle,
+            cwd=self.cwd,
+            commit=self.commit,
+            workspace=self.workspace,
+            workspace_commit=self.workspace_commit,
+        )
+        self.place = {
+            "cwd": str(self.cwd),
+            "commit": self.commit,
+            "swe_bundle": str(self.bundle),
+            "swe_digest": self.digest,
+        }
+
+    def test_pin_metadata_and_strict_checkout_bind_the_exact_identity(self):
+        metadata = verified_qa.swe_metadata(
+            self.bundle, self.cwd, self.commit, self.digest
+        )
+        self.assertEqual(metadata["Layout"], "tracked")
+        self.assertEqual(metadata["Workspace"], str(self.workspace))
+        self.assertIn("Verified SWE: before task work", self.directive)
+        self.assertIn("swe_digest " + self.digest, self.directive)
+        self.assertEqual(verified_qa.require_pin(self.place), self.digest)
+        identity = verified_qa.writer_checkout(self.cwd, self.commit, baseline=self.original)
+        self.assertEqual(identity["head"], self.commit)
+        self.assertEqual(identity["branch"], "feature")
+        self.assertEqual(identity["ref"], "refs/heads/feature")
+        self.assertEqual(identity["root"], str(self.cwd))
+        self.assertTrue(identity["git_dir"].endswith("/worktrees/checkout"))
+
+    def test_strict_refuses_dirt_and_resume_preserves_only_writer_progress(self):
+        (self.cwd / "code.txt").write_text("in progress\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Checkout is not clean"):
+            verified_qa.writer_checkout(self.cwd, self.commit)
+        resumed = verified_qa.writer_checkout(
+            self.cwd, self.commit, allow_work_changes=True, baseline=self.original
+        )
+        self.assertEqual(resumed["head"], self.commit)
+        self.assertEqual((self.cwd / "code.txt").read_text(), "in progress\n")
+        # A descendant commit on the same attached branch is genuine progress.
+        git(self.cwd, "add", "code.txt")
+        git(self.cwd, "commit", "-qm", "writer progress")
+        head = git(self.cwd, "rev-parse", "HEAD")
+        resumed = verified_qa.writer_checkout(
+            self.cwd, self.commit, allow_work_changes=True, baseline=self.original
+        )
+        self.assertEqual(resumed["head"], head)
+        # Detached HEAD and unrelated checked-out branches are refused.
+        git(self.cwd, "checkout", "-q", "--detach", head)
+        with self.assertRaisesRegex(ValueError, "Checkout or branch changed"):
+            verified_qa.writer_checkout(
+                self.cwd, self.commit, allow_work_changes=True, baseline=self.original
+            )
+        git(self.cwd, "checkout", "-q", "feature")
+
+    def test_instruction_drift_worktree_index_history_and_ignored_are_refused(self):
+        original = (self.cwd / "AGENTS.md").read_bytes()
+        (self.cwd / "AGENTS.md").write_text("# Drift\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Instruction drift"):
+            verified_qa.writer_checkout(
+                self.cwd, self.commit, allow_work_changes=True, baseline=self.original
+            )
+        (self.cwd / "AGENTS.md").write_bytes(original)
+        # A nested, differently cased instruction file is guarded at any depth.
+        nested = self.cwd / "pkg" / "claude.md"
+        nested.parent.mkdir()
+        nested.write_text("# Nested\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Instruction drift"):
+            verified_qa.writer_checkout(
+                self.cwd, self.commit, allow_work_changes=True, baseline=self.original
+            )
+        nested.unlink()
+        nested.parent.rmdir()
+        # Staged instruction changes are refused by the status/index check.
+        (self.cwd / "AGENTS.md").write_text("# Staged\n", encoding="utf-8")
+        git(self.cwd, "add", "AGENTS.md")
+        with self.assertRaisesRegex(ValueError, "Instruction drift"):
+            verified_qa.writer_checkout(
+                self.cwd, self.commit, allow_work_changes=True, baseline=self.original
+            )
+        git(self.cwd, "reset", "-q", "HEAD", "AGENTS.md")
+        (self.cwd / "AGENTS.md").write_bytes(original)
+        # Ignored local instruction overrides are refused even in strict mode.
+        (self.cwd / ".gitignore").write_text("AGENTS.override.md\n", encoding="utf-8")
+        git(self.cwd, "add", ".gitignore")
+        git(self.cwd, "commit", "-qm", "allow ignored override")
+        override = self.cwd / "AGENTS.override.md"
+        override.write_text("# Hidden\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Ignored native instruction entries"):
+            verified_qa.writer_checkout(
+                self.cwd,
+                git(self.cwd, "rev-parse", "HEAD"),
+                allow_work_changes=True,
+                baseline=self.original,
+            )
+        override.unlink()
+        # Committed instruction history drift is refused even if reverted later.
+        git(self.cwd, "checkout", "-q", "-b", "drift", self.commit)
+        (self.cwd / "AGENTS.md").write_text("# Drift commit\n", encoding="utf-8")
+        git(self.cwd, "add", "AGENTS.md")
+        git(self.cwd, "commit", "-qm", "drift")
+        (self.cwd / "AGENTS.md").write_bytes(original)
+        git(self.cwd, "add", "AGENTS.md")
+        git(self.cwd, "commit", "-qm", "revert")
+        with self.assertRaisesRegex(ValueError, "Instruction history drift"):
+            verified_qa.writer_checkout(
+                self.cwd,
+                self.commit,
+                allow_work_changes=True,
+                baseline=self.original,
+            )
+
+    def test_layout_metadata_and_link_custody_are_validated(self):
+        # Layout must match the committed manifest presence.
+        def materialized(text):
+            lines = text.splitlines()
+            lines[5] = "Layout: materialized"
+            lines.insert(6, "Materialization-Source-Commit: " + self.workspace_commit)
+            lines.insert(7, "Manifest-SHA256: " + "b" * 64)
+            return "\n".join(lines) + "\n"
+
+        digest, _ = write_swe_bundle(
+            self.bundle,
+            cwd=self.cwd,
+            commit=self.commit,
+            workspace=self.workspace,
+            workspace_commit=self.workspace_commit,
+            mutate=materialized,
+        )
+        with self.assertRaisesRegex(ValueError, "layout does not match"):
+            verified_qa.swe_metadata(self.bundle, self.cwd, self.commit, digest)
+        # A real materialized layout commits the manifest and source provenance.
+        (self.cwd / ".github").mkdir()
+        (self.cwd / ".github" / "agentic-config.lock.json").write_text("{}\n")
+        git(self.cwd, "add", ".github/agentic-config.lock.json")
+        git(self.cwd, "commit", "-qm", "materialized manifest")
+        materialized_commit = git(self.cwd, "rev-parse", "HEAD")
+        source = self.workspace_commit
+        digest, _ = write_swe_bundle(
+            self.bundle,
+            cwd=self.cwd,
+            commit=materialized_commit,
+            workspace=self.workspace,
+            workspace_commit=self.workspace_commit,
+            layout="materialized",
+            source_commit=source,
+            manifest="c" * 64,
+        )
+        metadata = verified_qa.swe_metadata(
+            self.bundle, self.cwd, materialized_commit, digest
+        )
+        self.assertEqual(metadata["Layout"], "materialized")
+        self.assertEqual(metadata["Materialization-Source-Commit"], source)
+        identity = verified_qa.writer_checkout(
+            self.cwd, materialized_commit
+        )
+        self.assertEqual(identity["head"], materialized_commit)
+        # Link identity changes break the owner pin and metadata links.
+        link = self.bundle / "links" / "0001"
+        target = os.readlink(link)
+        link.unlink()
+        link.symlink_to(target)
+        with self.assertRaisesRegex(ValueError, "owner pin"):
+            verified_qa.swe_metadata(self.bundle, self.cwd, materialized_commit, digest)
+        # QA and AUD pins stay separate and cannot use the SWE document.
+        with self.assertRaises(ValueError):
+            verified_qa.require_pin(
+                dict(self.place, qa_bundle=str(self.bundle), qa_digest=digest)
+            )
+
+
+
+from test_fleet_native_handoff import fake_cli  # noqa: E402
+
+
+POLICY = lead.POLICY.replace(
+    "rules:\n", f"  {BINDING_SWE}: build\nrules:\n"
+)
+TOOLING = lead.TOOLING.replace(
+    "slot_roles: {make: DEV, check: QA, chain: DEV}",
+    "slot_roles: {make: DEV, check: QA, chain: DEV, implement: SWE}",
+)
+
+
+@unittest.skipUnless(shutil.which("node"), "needs Node for the qualified client bridge")
+class SupervisedCorrectionTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.enterContext(
+            patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / "state")})
+        )
+        self.cli = fake_cli(self)
+        sdk = self.cli / "node_modules/@getpaseo/client/fixture.js"
+        sdk.write_text(lead.CLIENT)
+        self.enterContext(patch.object(d, "_SEND_READBACK_SECONDS", 0))
+        self.enterContext(patch.object(d, "_SWITCH_READBACK_SECONDS", 0))
+        self.enterContext(patch.object(d.direct, "MAX_AGE", 600))
+        self.enterContext(patch.dict(os.environ, {"PASEO_AGENT_ID": LEAD}))
+        self.config = self.root / "orchestration"
+        self.config.mkdir()
+        (self.config / "orchestration.yml").write_text(lead.SELECTOR)
+        (self.config / "fleet.yml").write_text(POLICY)
+        (self.config / "tooling.yml").write_text(TOOLING)
+        self.host = self.root / "host.yml"
+        self.host.write_text(lead.HOST)
+
+        self.cwd = self.root / "checkout"
+        origin = self.root / "source-repo"
+        origin.mkdir()
+        self.git_at(origin, "init", "-q", "-b", "test")
+        (origin / "base.txt").write_text("base\n")
+        (origin / "AGENTS.md").write_text("# Module instructions\n")
+        (origin / "CLAUDE.md").write_text("@AGENTS.md\n")
+        self.git_at(origin, "add", "--", "base.txt", "AGENTS.md", "CLAUDE.md")
+        self.git_at(origin, "commit", "-qm", "Base")
+        self.original_commit = self.git_at(origin, "rev-parse", "HEAD")
+        self.git_at(origin, "worktree", "add", "-q", "-b", "task", str(self.cwd))
+
+        self.workspace = self.root / "workspace"
+        self.workspace.mkdir()
+        self.git_at(self.workspace, "init", "-q", "-b", "main")
+        (self.workspace / "AGENTS.md").write_text("# Workspace instructions\n")
+        (self.workspace / "CLAUDE.md").write_text("@AGENTS.md\n")
+        self.git_at(self.workspace, "add", "AGENTS.md", "CLAUDE.md")
+        self.git_at(self.workspace, "commit", "-qm", "Workspace")
+        self.workspace_commit = self.git_at(self.workspace, "rev-parse", "HEAD")
+
+        self.world = lead.World(self, self.root, self.cli, self.cwd)
+        self.enterContext(
+            patch.object(d.direct.subprocess, "run", self.world.run_cli)
+        )
+        native = Path(lead.FORMATTER_PATH)
+        if native.is_file():
+            resolved = native.resolve(strict=True)
+            (self.cli / "formatter.js").symlink_to(resolved)
+            formatter = (
+                self.cli.parent
+                / "server/dist/server/server/agent/provider-switch/handoff-context.js"
+            )
+            formatter.parent.mkdir(parents=True, exist_ok=True)
+            formatter.symlink_to(resolved)
+            sdk_claude = self.cli / "node_modules/@anthropic-ai/claude-agent-sdk"
+            sdk_claude.mkdir(parents=True)
+            (sdk_claude / "package.json").write_text(
+                json.dumps({"type": "module", "exports": "./fixture.js"})
+            )
+            (sdk_claude / "fixture.js").write_text(lead.CLAUDE_SDK)
+            tool = self.cli / "opencode"
+            tool.write_text("#!" + sys.executable + "\n" + lead.OPENCODE_TOOL)
+            tool.chmod(0o700)
+            self.enterContext(
+                patch.dict(
+                    os.environ,
+                    PATH=str(self.cli) + os.pathsep + os.environ.get("PATH", ""),
+                )
+            )
+        self.world.write()
+
+    def git_at(self, cwd: Path, *args: str) -> str:
+        return subprocess.check_output(
+            [
+                "git",
+                "-C",
+                str(cwd),
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.org",
+                "-c",
+                "commit.gpgsign=false",
+                *args,
+            ],
+            stderr=subprocess.DEVNULL,
+        ).decode().strip()
+
+    @property
+    def project(self) -> str:
+        return d.guidance._config(self.root)[0]
+
+    @property
+    def policy_hash(self) -> str:
+        return hashlib.sha256(
+            (self.config / "fleet.yml").read_bytes()
+        ).hexdigest()
+
+    def state(self, goal: str) -> dict:
+        return d._read_state(self.project, goal, observe=True)
+
+    def route(self, binding: str = BINDING_SWE, *, unavailable=(), excluded=()):
+        self.world.write()
+        return d.direct.resolve_direct(
+            self.root,
+            self.host,
+            binding,
+            unavailable_accounts=tuple(unavailable),
+            excluded_vendors=tuple(excluded),
+        )
+
+    def mode(self, provider: str) -> str:
+        return d._policy(self.root, BINDING_SWE, "SWE")["modes"][provider]
+
+    def commit_file(self, name: str, text: str) -> str:
+        (self.cwd / name).write_text(text)
+        return self.world.commit_file(name, text)
+
+    def write_assignment(self, goal, role, operation, risk, brief) -> Path:
+        path = self.root / f"{goal}.assignment.json"
+        path.write_text(
+            json.dumps(
+                dict(
+                    goal_id=goal,
+                    role=role,
+                    operation=operation,
+                    risk=risk,
+                    brief=brief,
+                )
+            )
+        )
+        return path
+
+    def write_placement(
+        self,
+        goal: str,
+        *,
+        commit: str,
+        bundle: Path | None,
+        digest: str | None,
+        correction: dict | None = None,
+        task: str = "SYN-2",
+        ticket_topic: str | None = None,
+        epic: str = "SYN-1",
+        expires: str | None = None,
+    ) -> Path:
+        place = {
+            "cwd": str(self.cwd),
+            "commit": commit,
+            "project_id": "p",
+            "workspace_id": "w",
+            "task": task,
+            "expires_at": expires or lead.EXPIRES,
+        }
+        if ticket_topic is not None:
+            place["ticket_topic"] = ticket_topic
+        else:
+            place["epic"] = epic
+        if bundle is not None:
+            place["swe_bundle"] = str(bundle)
+            place["swe_digest"] = digest
+        if correction is not None:
+            place["correction"] = correction
+        path = self.root / f"{goal}.placement.json"
+        path.write_text(json.dumps(place))
+        return path
+
+    def deliver(
+        self,
+        assignment: Path,
+        placement: Path,
+        *,
+        binding: str = BINDING_SWE,
+        excluded: tuple[str, ...] = (),
+        supervise: bool = True,
+    ):
+        self.world.write()
+        return d.dispatch(
+            self.root,
+            self.host,
+            binding,
+            assignment,
+            placement,
+            (),
+            excluded,
+            lambda *_: None,
+            supervise=supervise,
+            watch_grant=lambda *_: self.world.grant,
+        )
+
+    def finish(self, worker: str, text: str) -> None:
+        """Complete the current worker turn with a native assistant message ID."""
+        agent = self.world.agents[worker]
+        self.world.add_entry(
+            agent,
+            dict(
+                type="assistant_message",
+                messageId=str(uuid.uuid4()),
+                text=text,
+            ),
+            agent["current_turn"],
+            metrics=True,
+        )
+        agent["status"] = "idle"
+        agent["lastError"] = None
+        self.world.write()
+
+    def record(
+        self,
+        goal: str,
+        *,
+        outcome: str = "failed",
+        executor: str | None = None,
+        verifier: str | None = None,
+        evidence: dict | None = None,
+    ) -> tuple[dict, str]:
+        assignment_id = self.state(goal)["attempts"][-1]["assignment_id"]
+        executor = executor or str(uuid.uuid4())
+        verifier = verifier or str(uuid.uuid4())
+        while verifier == executor:
+            verifier = str(uuid.uuid4())
+        fields = dict(
+            assignment_id=assignment_id,
+            outcome=outcome,
+            executor=executor,
+            verifier=verifier,
+        )
+        evidence_path = self.root / f"{goal}.evidence.json"
+        evidence_path.write_text(
+            json.dumps(dict(fields, evidence=evidence or {"check": goal}))
+        )
+        result_path = self.root / f"{goal}.result.json"
+        result_path.write_text(json.dumps(dict(fields, evidence_path=str(evidence_path))))
+        result = d.guidance.record(self.root, result_path)
+        return result, sha_file(evidence_path)
+
+    def record_failed_guidance(
+        self,
+        goal: str,
+        *,
+        role: str,
+        operation: str,
+        risk: str,
+        brief: str,
+        route: dict,
+        executor: str,
+        verifier: str,
+        evidence: dict,
+    ) -> dict:
+        assignment = self.write_assignment(goal, role, operation, risk, brief)
+        prepared = d.guidance.prepare(self.root, route, assignment)
+        evidence_path = self.root / f"{goal}.failed-evidence.json"
+        fields = dict(
+            assignment_id=prepared["assignment_id"],
+            outcome="failed",
+            executor=executor,
+            verifier=verifier,
+        )
+        evidence_path.write_text(json.dumps(dict(fields, evidence=evidence)))
+        result_path = self.root / f"{goal}.failed-result.json"
+        result_path.write_text(
+            json.dumps(dict(fields, evidence_path=str(evidence_path)))
+        )
+        recorded = d.guidance.record(self.root, result_path)
+        self.assertTrue(recorded["recorded"])
+        return {
+            "prepared": prepared,
+            "assignment_id": prepared["assignment_id"],
+            "evidence_hash": sha_file(evidence_path),
+        }
+
+    def native_worker(
+        self,
+        *,
+        title: str,
+        prompt: str,
+        terminal: str,
+        hints: tuple[str, ...] = (),
+        task: str = "SYN-2",
+        epic: str = "SYN-1",
+        provider: str = "codex",
+        model: str = "model-r",
+        mode: str = "auto-review",
+        effort: str = "high",
+        identity: str | None = None,
+    ) -> str:
+        identity = identity or str(uuid.uuid4())
+        self.world.worker(
+            identity,
+            title,
+            dict(
+                task=task,
+                role="SWE",
+                orchestration="paseo-direct",
+                epic=epic,
+            ),
+            provider=provider,
+            model=model,
+            mode=mode,
+            effort=effort,
+            parent=LEAD,
+        )
+        agent = self.world.agents[identity]
+        prompt_id = str(uuid.uuid4())
+        self.world.add_entry(
+            agent, self.world.peer(LEAD, prompt, prompt_id), "original-turn"
+        )
+        self.world.add_entry(
+            agent,
+            dict(
+                type="tool_call",
+                name="shell",
+                callId="original-call",
+                status="completed",
+                error=None,
+                detail=dict(type="shell", cwd=str(self.cwd), exitCode=0, command="true"),
+            ),
+            "original-turn",
+        )
+        self.world.add_entry(
+            agent,
+            dict(type="assistant_message", text=terminal),
+            "original-turn",
+        )
+        for index, hint in enumerate(hints, 1):
+            self.world.add_entry(
+                agent,
+                self.world.peer(LEAD, hint, str(uuid.uuid4())),
+                f"hint-{index}",
+            )
+        self.world.close_worker(identity)
+        return identity
+
+    def native_bundle_and_intent(
+        self,
+        *,
+        goal: str,
+        original_goal: str,
+        original_route: dict,
+        worker: str,
+        rejected_commit: str,
+        original_commit: str,
+        findings: str,
+        title: str,
+        history: list[dict] | None = None,
+        round_number: int = 1,
+        expires_seconds: int = 3600,
+        original_expires_seconds: int = 7200,
+        remaining_budget: int | None = None,
+        message_id: str | None = None,
+        workspace_digest: str | None = None,
+        module_digest: str | None = None,
+        failed_goal_id: str | None = None,
+        original_expires_at: str | None = None,
+    ) -> tuple[Path, Path, dict]:
+        wd = workspace_digest or ("3" * 64)
+        md = module_digest or ("4" * 64)
+        bundle = self.root / f"{goal}-bundle"
+        digest, directive = write_swe_bundle(
+            bundle,
+            cwd=self.cwd,
+            commit=rejected_commit,
+            workspace=self.workspace,
+            workspace_commit=self.workspace_commit,
+            baseline=original_commit,
+            workspace_digest=wd,
+            module_digest=md,
+        )
+        brief = (
+            f"{title}\n"
+            f"Findings: {findings}\n"
+            f"Rejected revision: {rejected_commit}\n"
+            f"{directive}"
+        )
+        assignment = self.write_assignment(
+            goal, "SWE", "implementation", "consequential", brief
+        )
+        route = original_route
+        intent = {
+            "id": f"correction-{goal}",
+            "failed_assignment_id": history[-1]["assignment_id"],
+            "failed_goal_id": (
+                failed_goal_id
+                if failed_goal_id is not None
+                else history[-1].get("_failed_goal_id", original_goal)
+            ),
+            "evidence": history[-1]["evidence"],
+            "rejected_commit": rejected_commit,
+            "findings": findings,
+            "prior_owner": LEAD,
+            "slot": d.guidance._hash(["p", "w"]),
+            "risk": "consequential",
+            "original_expires_at": original_expires_at or utc_after(original_expires_seconds),
+            "remaining_budget": (
+                remaining_budget
+                if remaining_budget is not None
+                else expires_seconds
+            ),
+            "rejection_history": [
+                {k: v for k, v in item.items() if not k.startswith("_")}
+                for item in (history or [])
+            ],
+            "agent_id": worker,
+            "role": "SWE",
+            "operation": "implementation",
+            "account": route["account"],
+            "provider": route["provider"],
+            "model": route["model"],
+            "effort": route["effort"],
+            "mode": self.mode(route["provider"]),
+            "binding_key": BINDING_SWE,
+            "policy_hash": route["policy_hash"],
+            "original_commit": original_commit,
+            "round": round_number,
+            "workspace_guidance_digest": wd,
+            "module_guidance_digest": md,
+        }
+        if message_id is not None:
+            intent["message_id"] = message_id
+        placement = self.write_placement(
+            goal,
+            commit=rejected_commit,
+            bundle=bundle,
+            digest=digest,
+            correction=intent,
+            expires=utc_after(expires_seconds),
+        )
+        return assignment, placement, intent
+
+    def make_native_case(
+        self,
+        *,
+        original_goal: str = "asma-9866-writer-instructions-01",
+        correction_goal: str = "asma-9866-writer-instructions-02",
+        findings: str = "B1 staged workspace entries",
+        hints: tuple[str, ...] = ("Loose hint one",),
+        terminal: str = "Implemented and committed the change.",
+        rejected_name: str = "rejected.txt",
+        rejected_text: str = "rejected work\n",
+        message_id: str | None = None,
+    ) -> dict:
+        worker = str(uuid.uuid4())
+        route = self.route()
+        title = "SWE • SYN-2 • Supervised corrections"
+        failed = self.record_failed_guidance(
+            original_goal,
+            role="SWE",
+            operation="implementation",
+            risk="consequential",
+            brief=f"{title}\nOriginal implementation.",
+            route=route,
+            executor=worker,
+            verifier=str(uuid.uuid4()),
+            evidence={"check": "initial"},
+        )
+        self.native_worker(
+            title=title,
+            prompt=failed["prepared"]["prompt"],
+            terminal=terminal,
+            hints=hints,
+            provider=route["provider"],
+            model=route["model"],
+            mode=self.mode(route["provider"]),
+            effort=route["effort"],
+            identity=worker,
+        )
+        rejected = self.commit_file(rejected_name, rejected_text)
+        history = [
+            {
+                "assignment_id": failed["assignment_id"],
+                "goal_id": original_goal,
+                "evidence": failed["evidence_hash"],
+                "rejected_commit": rejected,
+                "findings": findings,
+                "round": 1,
+            }
+        ]
+        message_id = message_id or str(uuid.uuid4())
+        assignment, placement, intent = self.native_bundle_and_intent(
+            goal=correction_goal,
+            original_goal=original_goal,
+            original_route=route,
+            worker=worker,
+            rejected_commit=rejected,
+            original_commit=self.original_commit,
+            findings=findings,
+            title="SWE • SYN-2 • Correct findings",
+            history=history,
+            message_id=message_id,
+        )
+        return dict(
+            worker=worker,
+            route=route,
+            title=title,
+            failed=failed,
+            rejected=rejected,
+            findings=findings,
+            history=history,
+            assignment=assignment,
+            placement=placement,
+            intent=intent,
+            original_goal=original_goal,
+            correction_goal=correction_goal,
+            message_id=message_id,
+        )
+
+    def test_synthetic_native_incident_correction_reaches_original_engineer(self):
+        original_goal = "asma-9866-writer-instructions-01"
+        correction_goal = "asma-9866-writer-instructions-02"
+        worker = str(uuid.uuid4())
+        route = self.route()
+        title = "SWE • SYN-2 • Supervised corrections"
+        original_brief = f"{title}\nOriginal implementation."
+        failed = self.record_failed_guidance(
+            original_goal,
+            role="SWE",
+            operation="implementation",
+            risk="consequential",
+            brief=original_brief,
+            route=route,
+            executor=worker,
+            verifier=str(uuid.uuid4()),
+            evidence={"check": "initial", "revision": self.original_commit},
+        )
+        self.native_worker(
+            title=title,
+            prompt=failed["prepared"]["prompt"],
+            terminal="Implemented and committed the change.",
+            hints=("Loose hint one", "Loose hint two"),
+            provider=route["provider"],
+            model=route["model"],
+            mode=self.mode(route["provider"]),
+            effort=route["effort"],
+            identity=worker,
+        )
+        rejected = self.commit_file("rejected.txt", "rejected work\n")
+        findings = "B1 staged workspace entries; B2 nested aliased instruction paths"
+        history = [
+            {
+                "assignment_id": failed["assignment_id"],
+                "goal_id": original_goal,
+                "evidence": failed["evidence_hash"],
+                "rejected_commit": rejected,
+                "findings": findings,
+                "round": 1,
+            }
+        ]
+        message_id = str(uuid.uuid4())
+        assignment, placement, intent = self.native_bundle_and_intent(
+            goal=correction_goal,
+            original_goal=original_goal,
+            original_route=route,
+            worker=worker,
+            rejected_commit=rejected,
+            original_commit=self.original_commit,
+            findings=findings,
+            title="SWE • SYN-2 • Correct findings",
+            history=history,
+            message_id=message_id,
+        )
+        before = set(self.world.agents)
+        receipt = self.deliver(assignment, placement)
+        self.assertEqual(receipt["status"], "accepted", receipt)
+        self.assertEqual(set(self.world.agents), before)
+        state = self.state(correction_goal)
+        self.assertEqual(state["attempts"][-1]["agent_id"], worker)
+        self.assertEqual(state["correction_intent_id"], intent["id"])
+        self.assertEqual(state["correction_proof"]["agent_id"], worker)
+        self.assertEqual(state["correction_proof"]["native"], True)
+        self.assertEqual(
+            state["correction_proof"]["failed_assignment_id"],
+            failed["assignment_id"],
+        )
+        self.assertEqual(state["attempts"][-1]["correction"]["message_id"], message_id)
+        messages = self.world.agents[worker]["messages"]
+        kinds = [m["kind"] for m in messages]
+        self.assertEqual(kinds, ["ready", "order"])
+        self.assertEqual(messages[0]["message_id"], message_id)
+        self.assertTrue(
+            messages[1]["text"].startswith("SWE • SYN-2 • Correct findings\n")
+        )
+        self.assertIn(findings, messages[1]["text"])
+        self.assertIn(rejected, messages[1]["text"])
+        self.assertIn("swe_digest ", messages[1]["text"])
+        # No replacement worker can be started and native labels are preserved.
+        self.assertEqual(len(self.world.agents), 1)
+        self.assertEqual(state["attempts"][-1]["correction"]["labels"]["role"], "SWE")
+        self.assertNotIn("operation", state["attempts"][-1]["correction"]["labels"])
+        self.assertNotIn("attempt", state["attempts"][-1]["correction"]["labels"])
+        self.assertEqual(state["swe_identity"]["branch"], "task")
+
+    def test_consecutive_rejections_keep_original_engineer_and_history(self):
+        original_goal = "asma-9866-writer-instructions-01"
+        first = "asma-9866-writer-instructions-02"
+        second = "asma-9866-writer-instructions-03"
+        worker = str(uuid.uuid4())
+        route = self.route()
+        title = "SWE • SYN-2 • Supervised corrections"
+        failed = self.record_failed_guidance(
+            original_goal,
+            role="SWE",
+            operation="implementation",
+            risk="consequential",
+            brief=f"{title}\nOriginal implementation.",
+            route=route,
+            executor=worker,
+            verifier=str(uuid.uuid4()),
+            evidence={"check": "initial"},
+        )
+        self.native_worker(
+            title=title,
+            prompt=failed["prepared"]["prompt"],
+            terminal="Initial implementation.",
+            provider=route["provider"],
+            model=route["model"],
+            mode=self.mode(route["provider"]),
+            effort=route["effort"],
+            identity=worker,
+        )
+        rejected1 = self.commit_file("rejected1.txt", "first rejected\n")
+        findings1 = "B1 staged workspace entries"
+        history1 = [
+            {
+                "assignment_id": failed["assignment_id"],
+                "goal_id": original_goal,
+                "evidence": failed["evidence_hash"],
+                "rejected_commit": rejected1,
+                "findings": findings1,
+                "round": 1,
+            }
+        ]
+        assignment1, placement1, intent1 = self.native_bundle_and_intent(
+            goal=first,
+            original_goal=original_goal,
+            original_route=route,
+            worker=worker,
+            rejected_commit=rejected1,
+            original_commit=self.original_commit,
+            findings=findings1,
+            title="SWE • SYN-2 • Correct findings",
+            history=history1,
+        )
+        self.assertEqual(self.deliver(assignment1, placement1)["status"], "accepted")
+        self.assertIn("order", [m["kind"] for m in self.world.agents[worker]["messages"]])
+        # Round one correction fails independent review and is recorded failed.
+        self.finish(worker, "Fixed B1, ready for re-verification.")
+        self.world.write()
+        recorded, evidence_hash = self.record(
+            first,
+            outcome="failed",
+            executor=worker,
+            verifier=str(uuid.uuid4()),
+            evidence={"revision": rejected1, "findings": "B1 still fails"},
+        )
+        self.assertTrue(recorded["recorded"])
+        rejected2 = self.commit_file("rejected2.txt", "second rejected\n")
+        findings2 = "B1 still fails when staged instructions are nested"
+        first_state = self.state(first)
+        history2 = [
+            *history1,
+            {
+                "assignment_id": first_state["attempts"][-1]["assignment_id"],
+                "goal_id": first,
+                "evidence": evidence_hash,
+                "rejected_commit": rejected2,
+                "findings": findings2,
+                "round": 2,
+            },
+        ]
+        assignment2, placement2, intent2 = self.native_bundle_and_intent(
+            goal=second,
+            original_goal=original_goal,
+            original_route=route,
+            worker=worker,
+            rejected_commit=rejected2,
+            original_commit=self.original_commit,
+            findings=findings2,
+            title="SWE • SYN-2 • Correct remaining findings",
+            history=history2,
+            round_number=2,
+            expires_seconds=1200,
+            remaining_budget=1200,
+            failed_goal_id=first,
+            original_expires_at=intent1["original_expires_at"],
+        )
+        before = set(self.world.agents)
+        receipt = self.deliver(assignment2, placement2)
+        self.assertEqual(receipt["status"], "accepted", receipt)
+        self.assertEqual(set(self.world.agents), before)
+        second_state = self.state(second)
+        self.assertEqual(second_state["attempts"][-1]["agent_id"], worker)
+        self.assertEqual(second_state["attempts"][-1]["correction"]["agent_id"], worker)
+        self.assertEqual(second_state["correction_intent_id"], intent2["id"])
+        self.assertEqual(
+            [m["kind"] for m in self.world.agents[worker]["messages"]],
+            ["ready", "order", "ready", "order"],
+        )
+        self.assertIn("B1 still fails when staged", self.world.agents[worker]["messages"][-1]["text"])
+        self.assertEqual(len(self.world.agents), 1)
+        # Shortened remaining budget is preserved and cannot be extended.
+        third_assignment, third_placement, _ = self.native_bundle_and_intent(
+            goal="asma-9866-writer-instructions-04",
+            original_goal=original_goal,
+            original_route=route,
+            worker=worker,
+            rejected_commit=rejected2,
+            original_commit=self.original_commit,
+            findings=findings2,
+            title="SWE • SYN-2 • Rejected budget",
+            history=history2,
+            round_number=2,
+            expires_seconds=7200,
+            remaining_budget=7200,
+            failed_goal_id=first,
+            original_expires_at=intent1["original_expires_at"],
+        )
+        with self.assertRaisesRegex(ValueError, "budget|expiry"):
+            self.deliver(third_assignment, third_placement)
+        self.assertEqual(len(self.world.agents), 1)
+
+    def test_unavailable_original_engineer_refuses_then_same_worker_recovers(self):
+        case = self.make_native_case(message_id=str(uuid.uuid4()))
+        worker = case["worker"]
+        # The original provider login/session is unavailable at native readiness.
+        self.world.agents[worker]["providerUnavailable"] = True
+        self.world.agents[worker]["lastError"] = "Provider unavailable"
+        self.world.write()
+        before_agents = set(self.world.agents)
+        before_requests = len(self.world.requests())
+        with self.assertRaisesRegex(ValueError, "unavailable"):
+            self.deliver(case["assignment"], case["placement"])
+        self.assertEqual(set(self.world.agents), before_agents)
+        self.assertEqual(len(self.world.requests()), before_requests)
+        self.assertEqual(self.world.agents[worker]["messages"], [])
+        state = self.state(case["correction_goal"])
+        self.assertEqual(state["phase"], "placing")
+        reserved = state["attempts"][-1]["correction"]
+        # Recovery keeps the exact original engineer and reserved message ID.
+        self.world.agents[worker]["providerUnavailable"] = False
+        self.world.agents[worker]["lastError"] = None
+        self.world.write()
+        receipt = self.deliver(case["assignment"], case["placement"])
+        self.assertEqual(receipt["status"], "accepted", receipt)
+        self.assertEqual(set(self.world.agents), before_agents)
+        messages = self.world.agents[worker]["messages"]
+        self.assertEqual([m["kind"] for m in messages], ["ready", "order"])
+        self.assertEqual(messages[0]["message_id"], case["message_id"])
+        self.assertEqual(messages[1]["message_id"], reserved["order_message_id"])
+        self.assertEqual(len(self.world.requests()), before_requests + 2)
+
+    def test_archived_deleted_busy_and_ambiguous_predecessors_fail_closed(self):
+        cases = [
+            ("archived", lambda c: self.world.archive_worker(c["worker"])),
+            ("deleted", lambda c: self.world.delete_worker(c["worker"])),
+            (
+                "busy",
+                lambda c: (
+                    self.world.agents[c["worker"]].update(
+                        status="running", activeTurn=dict(turnId="busy")
+                    ),
+                    self.world.write(),
+                ),
+            ),
+            (
+                "permission",
+                lambda c: (
+                    self.world.agents[c["worker"]].update(
+                        pendingPermissions=[dict(id="perm-1", tool="shell")]
+                    ),
+                    self.world.write(),
+                ),
+            ),
+            (
+                "extra-operation-label",
+                lambda c: (
+                    self.world.agents[c["worker"]]["labels"].update(
+                        operation=c["original_goal"]
+                    ),
+                    self.world.write(),
+                ),
+            ),
+            (
+                "missing-parent-label",
+                lambda c: (
+                    self.world.agents[c["worker"]]["labels"].pop(
+                        "paseo.parent-agent-id", None
+                    ),
+                    self.world.write(),
+                ),
+            ),
+        ]
+        make_case = self.make_native_case
+        for name, mutate in cases:
+            with self.subTest(case=name):
+                self.tearDown()
+                self.setUp()
+                case = make_case(message_id=str(uuid.uuid4()))
+                mutate(case)
+                before_agents = set(self.world.agents)
+                before_requests = len(self.world.requests())
+                before_messages = {
+                    identity: len(agent["messages"])
+                    for identity, agent in self.world.agents.items()
+                }
+                with self.assertRaises(ValueError):
+                    self.deliver(case["assignment"], case["placement"])
+                self.assertEqual(set(self.world.agents), before_agents)
+                self.assertEqual(len(self.world.requests()), before_requests)
+                for identity, count in before_messages.items():
+                    self.assertEqual(
+                        len(self.world.agents[identity]["messages"]), count
+                    )
+
+    def test_native_predecessor_requires_unique_pinned_prompt_and_terminal_work(self):
+        cases = [
+            ("wrong-prompt", "prompt", None),
+            ("error-terminal", "terminal", "[System Error] Connection reset by peer"),
+            ("no-terminal", "terminal", None),
+            ("duplicate-prompt", "duplicate", None),
+            ("earlier-hint", "earlier", None),
+        ]
+        for name, kind, value in cases:
+            with self.subTest(case=name):
+                self.tearDown()
+                self.setUp()
+                if kind == "prompt":
+                    case = self.make_native_case(message_id=str(uuid.uuid4()))
+                    # Replace the original parent prompt with a mismatched digest.
+                    agent = self.world.agents[case["worker"]]
+                    for entry in agent["entries"]:
+                        item = entry["item"]
+                        if item.get("name") == "agent_message" and item.get("callStatus") is None:
+                            text = item["agentMessage"]["text"]
+                            if text == case["failed"]["prepared"]["prompt"]:
+                                item["agentMessage"]["text"] = text + " changed"
+                    self.world.write()
+                elif kind == "terminal" and value is None:
+                    case = self.make_native_case(
+                        terminal="placeholder", message_id=str(uuid.uuid4())
+                    )
+                    agent = self.world.agents[case["worker"]]
+                    for entry in agent["entries"]:
+                        if entry["item"].get("type") == "assistant_message":
+                            entry["item"]["text"] = "   "
+                    self.world.write()
+                elif kind == "terminal":
+                    case = self.make_native_case(
+                        terminal=value, message_id=str(uuid.uuid4())
+                    )
+                elif kind == "duplicate":
+                    case = self.make_native_case(message_id=str(uuid.uuid4()))
+                    agent = self.world.agents[case["worker"]]
+                    self.world.add_entry(
+                        agent,
+                        self.world.peer(
+                            LEAD,
+                            case["failed"]["prepared"]["prompt"],
+                            str(uuid.uuid4()),
+                        ),
+                        "duplicate",
+                    )
+                    self.world.close_worker(case["worker"])
+                elif kind == "earlier":
+                    case = self.make_native_case(message_id=str(uuid.uuid4()))
+                    agent = self.world.agents[case["worker"]]
+                    earlier = self.world.peer(LEAD, "Earlier hint", str(uuid.uuid4()))
+                    agent["entries"].insert(
+                        0,
+                        dict(
+                            item=earlier,
+                            seqStart=0,
+                            seqEnd=0,
+                            provider=agent["provider"],
+                            timestamp="2025-12-31T23:59:59.000Z",
+                            turnId=None,
+                            sourceSeqRanges=[],
+                        ),
+                    )
+                    # Rebuild the reversed sequence to keep seq monotonic.
+                    for index, entry in enumerate(agent["entries"], 1):
+                        entry["seqStart"] = entry["seqEnd"] = index
+                        entry["sourceSeqRanges"] = [
+                            dict(startSeq=index, endSeq=index)
+                        ]
+                    self.world.close_worker(case["worker"])
+                before_agents = set(self.world.agents)
+                before_requests = len(self.world.requests())
+                with self.assertRaises(ValueError):
+                    self.deliver(case["assignment"], case["placement"])
+                self.assertEqual(set(self.world.agents), before_agents)
+                self.assertEqual(len(self.world.requests()), before_requests)
+                self.assertEqual(
+                    self.world.agents[case["worker"]]["messages"], []
+                )
+
+    def test_correction_intent_limits_risk_and_route_are_enforced(self):
+        mutations = [
+            ("risk", lambda i, c: i.update(risk="routine")),
+            ("owner", lambda i, c: i.update(prior_owner=str(uuid.uuid4()))),
+            ("slot", lambda i, c: i.update(slot="0" * 64)),
+            ("route", lambda i, c: i.update(account="acct-red2")),
+            ("binding", lambda i, c: i.update(binding_key="team/example/check")),
+            ("evidence", lambda i, c: i.update(evidence="0" * 64)),
+            ("rejected", lambda i, c: i.update(rejected_commit="0" * 40)),
+            ("findings", lambda i, c: i.update(findings="Unmentioned finding")),
+            ("history", lambda i, c: i["rejection_history"][0].update(round=2)),
+            (
+                "expired-original",
+                lambda i, c: i.update(original_expires_at="2020-01-01T00:00:00Z"),
+            ),
+            ("over-budget", lambda i, c: i.update(remaining_budget=999999)),
+        ]
+        for name, mutate in mutations:
+            with self.subTest(case=name):
+                self.tearDown()
+                self.setUp()
+                case = self.make_native_case(message_id=str(uuid.uuid4()))
+                intent = deepcopy(case["intent"])
+                mutate(intent, case)
+                placement = self.write_placement(
+                    case["correction_goal"],
+                    commit=case["rejected"],
+                    bundle=Path(json.loads(case["placement"].read_text())["swe_bundle"]),
+                    digest=json.loads(case["placement"].read_text())["swe_digest"],
+                    correction=intent,
+                    expires=json.loads(case["placement"].read_text())["expires_at"],
+                )
+                before_agents = set(self.world.agents)
+                before_requests = len(self.world.requests())
+                with self.assertRaises(ValueError):
+                    self.deliver(case["assignment"], placement)
+                self.assertEqual(set(self.world.agents), before_agents)
+                self.assertEqual(len(self.world.requests()), before_requests)
+
+    def test_consequential_admission_requires_live_supervision_and_parent(self):
+        case = self.make_native_case(message_id=str(uuid.uuid4()))
+        before_agents = set(self.world.agents)
+        before_requests = len(self.world.requests())
+        with self.assertRaisesRegex(ValueError, "supervised|supervision"):
+            self.deliver(case["assignment"], case["placement"], supervise=False)
+        self.assertEqual(set(self.world.agents), before_agents)
+        self.assertEqual(len(self.world.requests()), before_requests)
+
+        self.world.write()
+        with self.assertRaisesRegex(ValueError, "watcher grant"):
+            d.dispatch(
+                self.root,
+                self.host,
+                BINDING_SWE,
+                case["assignment"],
+                case["placement"],
+                (),
+                (),
+                lambda *_: None,
+                supervise=True,
+                watch_grant=lambda *_: None,
+            )
+        self.assertEqual(set(self.world.agents), before_agents)
+        self.assertEqual(len(self.world.requests()), before_requests)
+
+        with patch.dict(os.environ, {"PASEO_AGENT_ID": lead.LEAD_OTHER}):
+            with self.assertRaisesRegex(ValueError, "prior owner|parent|owner"):
+                self.deliver(case["assignment"], case["placement"])
+        self.assertEqual(set(self.world.agents), before_agents)
+        self.assertEqual(len(self.world.requests()), before_requests)
+
+        # A fresh consequential assignment without a supervised grant is refused
+        # before launch or readiness, with no label-as-authority fallback.
+        assignment = self.write_assignment(
+            "consequential-dev",
+            "DEV",
+            "implementation",
+            "consequential",
+            "DEV • SYN-2 • Supervised change\nDo the work.",
+        )
+        placement = self.root / "consequential-dev.placement.json"
+        placement.write_text(
+            json.dumps(
+                dict(
+                    cwd=str(self.cwd),
+                    commit=self.world.git("rev-parse", "HEAD"),
+                    project_id="p",
+                    workspace_id="w",
+                    epic="SYN-1",
+                    task="SYN-2",
+                    expires_at=lead.EXPIRES,
+                )
+            )
+        )
+        before_agents = set(self.world.agents)
+        with self.assertRaisesRegex(ValueError, "supervised|supervision"):
+            self.deliver(
+                assignment,
+                placement,
+                binding="team/example/make",
+                supervise=False,
+            )
+        self.assertEqual(set(self.world.agents), before_agents)
+
+    def test_interrupted_readiness_retry_reuses_reserved_message_ids(self):
+        case = self.make_native_case(message_id=str(uuid.uuid4()))
+        worker = case["worker"]
+        real = d._send_ready
+
+        def send_and_crash(*args, **kwargs):
+            real(*args, **kwargs)
+            self.world.process_requests()
+            raise RuntimeError("process died after readiness")
+
+        with patch.object(d, "_send_ready", side_effect=send_and_crash):
+            with self.assertRaisesRegex(RuntimeError, "process died after readiness"):
+                self.deliver(case["assignment"], case["placement"])
+        state = self.state(case["correction_goal"])
+        self.assertEqual(state["phase"], "placing")
+        correction = state["attempts"][-1]["correction"]
+        self.assertEqual(correction["message_id"], case["message_id"])
+        self.assertEqual(
+            [m["kind"] for m in self.world.agents[worker]["messages"]], ["ready"]
+        )
+        self.assertEqual(len(self.world.requests()), 1)
+        # Changing the reserved message ID on retry is refused before any effect.
+        placement_data = json.loads(case["placement"].read_text())
+        tampered_intent = deepcopy(case["intent"])
+        tampered_intent["message_id"] = str(uuid.uuid4())
+        tampered_data = dict(placement_data)
+        tampered_data["correction"] = tampered_intent
+        tampered = self.root / "tampered.placement.json"
+        tampered.write_text(json.dumps(tampered_data))
+        with self.assertRaisesRegex(
+            ValueError, "reserved message ID changed|original assignment, owner and pin"
+        ):
+            self.deliver(case["assignment"], tampered)
+        self.assertEqual(len(self.world.requests()), 1)
+        self.assertEqual(
+            [m["kind"] for m in self.world.agents[worker]["messages"]], ["ready"]
+        )
+        self.assertEqual(self.state(case["correction_goal"])["phase"], "placing")
+        # The retry reconciles the delivered readiness input and never replays it.
+        receipt = self.deliver(case["assignment"], case["placement"])
+        self.assertEqual(receipt["status"], "accepted", receipt)
+        messages = self.world.agents[worker]["messages"]
+        self.assertEqual([m["kind"] for m in messages], ["ready", "order"])
+        self.assertEqual(messages[0]["message_id"], case["message_id"])
+        self.assertEqual(messages[1]["message_id"], correction["order_message_id"])
+        self.assertEqual(len(self.world.requests()), 2)
+        self.assertEqual(len(self.world.agents), 1)
+        # Correction intent IDs belong to one correction goal only.
+        duplicate_brief = (
+            "SWE • SYN-2 • Duplicate correction\n"
+            f"Findings: {case['findings']}\n"
+            f"Rejected revision: {case['rejected']}\n"
+            + verified_qa.directive(
+                Path(placement_data["swe_bundle"]), placement_data["swe_digest"], role="SWE"
+            )
+        )
+        duplicate_assignment = self.write_assignment(
+            "duplicate-correction", "SWE", "implementation", "consequential", duplicate_brief
+        )
+        duplicate_placement = self.write_placement(
+            "duplicate-correction",
+            commit=case["rejected"],
+            bundle=Path(placement_data["swe_bundle"]),
+            digest=placement_data["swe_digest"],
+            correction=case["intent"],
+            expires=placement_data["expires_at"],
+        )
+        with self.assertRaisesRegex(ValueError, "already belongs to another goal"):
+            self.deliver(duplicate_assignment, duplicate_placement)
+        self.assertEqual(len(self.world.requests()), 2)
+        self.assertEqual(len(self.world.agents), 1)
+
+    def test_readonly_observation_preserves_the_single_original_engineer(self):
+        case = self.make_native_case(message_id=str(uuid.uuid4()))
+        receipt = self.deliver(case["assignment"], case["placement"])
+        self.assertEqual(receipt["status"], "accepted", receipt)
+        worker = case["worker"]
+        before_agents = set(self.world.agents)
+        before_messages = deepcopy(self.world.agents[worker]["messages"])
+        before_requests = len(self.world.requests())
+        observed = d.dispatch(
+            self.root,
+            self.host,
+            BINDING_SWE,
+            case["assignment"],
+            case["placement"],
+            (),
+            (),
+            lambda *_: None,
+            observe=True,
+        )
+        self.assertIn(
+            observed["status"],
+            ("accepted", "reply_candidate", "running"),
+        )
+        self.assertEqual(set(self.world.agents), before_agents)
+        self.assertEqual(self.world.agents[worker]["messages"], before_messages)
+        self.assertEqual(len(self.world.requests()), before_requests)
+
+    @unittest.skipUnless(
+        lead.HAS_FORMATTER and shutil.which("node"),
+        "needs the qualified Paseo formatter and Node",
+    )
+    def test_provider_auth_recovery_moves_same_engineer_without_replacement(self):
+        policy = POLICY.replace(
+            f"{BINDING_SWE}: build", f"{BINDING_SWE}: chain-opencode"
+        )
+        (self.config / "fleet.yml").write_text(policy)
+        case = self.make_native_case(message_id=str(uuid.uuid4()))
+        worker = case["worker"]
+        self.assertEqual(case["route"]["provider"], "opencode")
+        receipt = self.deliver(case["assignment"], case["placement"])
+        self.assertEqual(receipt["status"], "accepted", receipt)
+        self.assertEqual(self.world.agents[worker]["provider"], "opencode")
+        # The original provider account hits its usage limit after the order.
+        self.world.usage_limit(worker)
+        self.assertIn(
+            "order", [m["kind"] for m in self.world.agents[worker]["messages"]]
+        )
+        before_agents = set(self.world.agents)
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("PASEO_AGENT_ID", None)
+            results = d.supervision.sweep(
+                self.root,
+                lambda *_: None,
+                lambda *_: GRANT,
+                watch_grant=lambda *_: GRANT,
+            )
+        state = self.state(case["correction_goal"])
+        self.assertEqual(len(self.world.agents), 1)
+        self.assertEqual(set(self.world.agents), before_agents)
+        self.assertEqual(self.world.agents[worker]["provider"], "claude")
+        self.assertEqual(len(self.world.switch_calls), 1)
+        self.assertEqual(state["attempts"][-1]["agent_id"], worker)
+        self.assertEqual(len(state["recovery"]["attempts"]), 1)
+        step = state["recovery"]["attempts"][0]
+        self.assertEqual(step["switch"]["source"]["provider"], "opencode")
+        self.assertEqual(step["switch"]["target"]["provider"], "claude")
+        self.assertIn("accepted_id", step)
+        self.assertIn(
+            results[0]["status"] if results else "accepted",
+            ("accepted", "history_unconfirmed"),
+        )
+        recorded, _ = self.record(
+            case["correction_goal"],
+            outcome="verified",
+            executor=worker,
+            verifier=str(uuid.uuid4()),
+            evidence={"revision": case["rejected"], "check": "provider recovery"},
+        )
+        self.assertTrue(recorded["recorded"])
+        self.assertEqual(len(self.world.agents), 1)
+
+    def test_materialized_layout_correction_and_watcher_drift_refusal(self):
+        # Materialized baseline carries the committed generation manifest; the
+        # correction baseline is that qualified materialized revision.
+        (self.cwd / ".github").mkdir()
+        (self.cwd / ".github" / "agentic-config.lock.json").write_text("{}\n")
+        self.git_at(self.cwd, "add", ".github/agentic-config.lock.json")
+        self.git_at(self.cwd, "commit", "-qm", "materialized baseline")
+        materialized_base = self.world.git("rev-parse", "HEAD")
+        worker = str(uuid.uuid4())
+        route = self.route()
+        title = "SWE • SYN-2 • Supervised corrections"
+        original_brief = f"{title}\nMaterialized original implementation."
+        failed = self.record_failed_guidance(
+            "materialized-01",
+            role="SWE",
+            operation="implementation",
+            risk="consequential",
+            brief=original_brief,
+            route=route,
+            executor=worker,
+            verifier=str(uuid.uuid4()),
+            evidence={"check": "initial"},
+        )
+        self.native_worker(
+            title=title,
+            prompt=failed["prepared"]["prompt"],
+            terminal="Initial materialized implementation.",
+            provider=route["provider"],
+            model=route["model"],
+            mode=self.mode(route["provider"]),
+            effort=route["effort"],
+            identity=worker,
+        )
+        rejected = self.commit_file("materialized-rejected.txt", "rejected\n")
+        findings = "Generated/materialized guidance drift"
+        history = [
+            {
+                "assignment_id": failed["assignment_id"],
+                "goal_id": "materialized-01",
+                "evidence": failed["evidence_hash"],
+                "rejected_commit": rejected,
+                "findings": findings,
+                "round": 1,
+            }
+        ]
+        wd, md = "5" * 64, "6" * 64
+        bundle = self.root / "materialized-bundle"
+        digest, directive = write_swe_bundle(
+            bundle,
+            cwd=self.cwd,
+            commit=rejected,
+            workspace=self.workspace,
+            workspace_commit=self.workspace_commit,
+            baseline=materialized_base,
+            layout="materialized",
+            source_commit=self.workspace_commit,
+            manifest="7" * 64,
+            workspace_digest=wd,
+            module_digest=md,
+        )
+        brief = (
+            "SWE • SYN-2 • Correct materialized findings\n"
+            f"Findings: {findings}\nRejected revision: {rejected}\n"
+            f"{directive}"
+        )
+        assignment = self.write_assignment(
+            "materialized-02", "SWE", "implementation", "consequential", brief
+        )
+        intent = {
+            "id": "correction-materialized-02",
+            "failed_assignment_id": failed["assignment_id"],
+            "failed_goal_id": "materialized-01",
+            "evidence": failed["evidence_hash"],
+            "rejected_commit": rejected,
+            "findings": findings,
+            "prior_owner": LEAD,
+            "slot": d.guidance._hash(["p", "w"]),
+            "risk": "consequential",
+            "original_expires_at": utc_after(7200),
+            "remaining_budget": 3600,
+            "rejection_history": history,
+            "agent_id": worker,
+            "role": "SWE",
+            "operation": "implementation",
+            "account": route["account"],
+            "provider": route["provider"],
+            "model": route["model"],
+            "effort": route["effort"],
+            "mode": self.mode(route["provider"]),
+            "binding_key": BINDING_SWE,
+            "policy_hash": route["policy_hash"],
+            "original_commit": materialized_base,
+            "round": 1,
+            "workspace_guidance_digest": wd,
+            "module_guidance_digest": md,
+        }
+        placement = self.write_placement(
+            "materialized-02",
+            commit=rejected,
+            bundle=bundle,
+            digest=digest,
+            correction=intent,
+            expires=utc_after(3600),
+        )
+        receipt = self.deliver(assignment, placement)
+        self.assertEqual(receipt["status"], "accepted", receipt)
+        state = self.state("materialized-02")
+        self.assertEqual(state["attempts"][-1]["agent_id"], worker)
+        self.assertEqual(len(self.world.agents), 1)
+        # Same-goal resumption permits proven writer progress outside instruction
+        # paths, while a fresh qualification of the same checkout stays strict.
+        (self.cwd / "writer-progress.txt").write_text("progress\n")
+        self.world.agents[worker]["status"] = "idle"
+        self.world.agents[worker]["current_turn"] = None
+        self.world.write()
+        with self.assertRaisesRegex(ValueError, "Checkout is not clean"):
+            d.continuation.snapshot(json.loads(placement.read_text()))
+        d.continuation.snapshot(json.loads(placement.read_text()), allow_descendant=True)
+        observed = d.dispatch(
+            self.root,
+            self.host,
+            BINDING_SWE,
+            assignment,
+            placement,
+            (),
+            (),
+            lambda *_: None,
+            observe=True,
+        )
+        self.assertEqual(observed["status"], "accepted", observed)
+        self.assertEqual((self.cwd / "writer-progress.txt").read_text(), "progress\n")
+        # Instruction drift in the materialized checkout is refused at observation.
+        agents_before = set(self.world.agents)
+        requests_before = len(self.world.requests())
+        (self.cwd / ".github" / "agentic-config.lock.json").write_text(
+            "{\"changed\": true}\n"
+        )
+        with self.assertRaisesRegex(ValueError, "Instruction drift"):
+            d.dispatch(
+                self.root,
+                self.host,
+                BINDING_SWE,
+                assignment,
+                placement,
+                (),
+                (),
+                lambda *_: None,
+                observe=True,
+            )
+        self.assertEqual(set(self.world.agents), agents_before)
+        self.assertEqual(len(self.world.requests()), requests_before)
+        self.assertEqual(len(self.world.agents), 1)
+        self.assertEqual((self.cwd / "writer-progress.txt").read_text(), "progress\n")
+
+    def test_swe_writer_role_cannot_use_reviewer_pins_or_formal_review(self):
+        case = self.make_native_case(message_id=str(uuid.uuid4()))
+        worker = case["worker"]
+        placement_data = json.loads(case["placement"].read_text())
+        # SWE role with a QA bundle is refused before any native effect.
+        qa_bundle = self.root / "qa-control"
+        qa_bundle.mkdir(mode=0o700)
+        qa_links = qa_bundle / "links"
+        qa_links.mkdir(mode=0o700)
+        source = self.root / "qa-source.md"
+        source.write_text("review\n")
+        (qa_links / "0001").symlink_to(os.path.relpath(source, qa_links))
+        qa_doc = qa_bundle / "QA.md"
+        qa_doc.write_text(
+            f"Verified QA v1\nCheckout: {self.cwd}\nCommit: {case['rejected']}\n"
+            "Read links/0001.\n"
+        )
+        qa_doc.chmod(0o600)
+        qa_digest = verified_qa.pin(qa_bundle, self.cwd, case["rejected"])
+        mixed = dict(placement_data)
+        mixed.pop("swe_bundle")
+        mixed.pop("swe_digest")
+        mixed["qa_bundle"] = str(qa_bundle)
+        mixed["qa_digest"] = qa_digest
+        path = self.root / "mixed.placement.json"
+        path.write_text(json.dumps(mixed))
+        before_agents = set(self.world.agents)
+        before_requests = len(self.world.requests())
+        with self.assertRaisesRegex(ValueError, "Verified QA requires"):
+            self.deliver(case["assignment"], path)
+        # QA role with a SWE bundle is likewise refused.
+        qa_assignment = self.write_assignment(
+            "qa-misbind",
+            "QA",
+            "independent-verification",
+            "routine",
+            "QA • SYN-2 • Independent verification\n" + verified_qa.directive(qa_bundle, qa_digest),
+        )
+        swe_place = dict(placement_data)
+        swe_place.pop("correction", None)
+        swe_place["correction"] = None
+        # Role QA placement has QA pin fields removed; it cannot borrow SWE pins.
+        qa_place = dict(swe_place)
+        qa_place.pop("correction")
+        path2 = self.root / "qa-swe-mixed.placement.json"
+        path2.write_text(json.dumps(qa_place))
+        with self.assertRaisesRegex(ValueError, "Verified SWE requires"):
+            self.deliver(qa_assignment, path2, binding="team/example/check")
+        # SWE cannot be assigned an independent reviewer operation or formal review.
+        reviewer_assignment = self.write_assignment(
+            "swe-reviewer",
+            "SWE",
+            "independent-verification",
+            "routine",
+            case["title"] + "\nReviewer operation.\n"
+            + verified_qa.directive(
+                Path(placement_data["swe_bundle"]),
+                placement_data["swe_digest"],
+                role="SWE",
+            ),
+        )
+        reviewer_place = dict(placement_data)
+        reviewer_place.pop("correction")
+        reviewer_path = self.root / "swe-reviewer.placement.json"
+        reviewer_path.write_text(json.dumps(reviewer_place))
+        with self.assertRaisesRegex(ValueError, "SWE"):
+            self.deliver(reviewer_assignment, reviewer_path)
+        # Formal review binding is refused for SWE bundles.
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("PASEO_AGENT_ID", None)
+            with self.assertRaisesRegex(ValueError, "formal review"):
+                d.dispatch(
+                    self.root,
+                    self.host,
+                    BINDING_SWE,
+                    case["assignment"],
+                    case["placement"],
+                    (),
+                    (),
+                    lambda *_: None,
+                    supervise=True,
+                    require_watch=True,
+                    bind_review=lambda *_: "formal",
+                    watch_grant=lambda *_: GRANT,
+                )
+        self.assertEqual(set(self.world.agents), before_agents)
+        self.assertEqual(len(self.world.requests()), before_requests)
+        self.assertEqual(self.world.agents[worker]["messages"], [])
+
+    def test_ledger_row_correction_reuses_recorded_engineer_and_fresh_bundle(self):
+        route = self.route()
+        original_goal = "ledger-swe-01"
+        correction_goal = "ledger-swe-02"
+        wd, md = "1" * 64, "2" * 64
+        original_bundle = self.root / "ledger-original-bundle"
+        digest, directive = write_swe_bundle(
+            original_bundle,
+            cwd=self.cwd,
+            commit=self.original_commit,
+            workspace=self.workspace,
+            workspace_commit=self.workspace_commit,
+            workspace_digest=wd,
+            module_digest=md,
+        )
+        original_brief = (
+            "SWE • SYN-2 • Initial implementation\n"
+            "Implement the supervised change.\n"
+            f"{directive}"
+        )
+        original_assignment = self.write_assignment(
+            original_goal, "SWE", "implementation", "consequential", original_brief
+        )
+        original_placement = self.write_placement(
+            original_goal,
+            commit=self.original_commit,
+            bundle=original_bundle,
+            digest=digest,
+        )
+        receipt = self.deliver(original_assignment, original_placement)
+        self.assertEqual(receipt["status"], "accepted", receipt)
+        self.assertEqual(len(self.world.agents), 1)
+        worker = next(iter(self.world.agents))
+        self.assertEqual(self.state(original_goal)["attempts"][-1]["agent_id"], worker)
+        self.assertEqual(self.world.agents[worker]["labels"]["role"], "SWE")
+        self.assertIn("operation", self.world.agents[worker]["labels"])
+        rejected = self.commit_file("ledger-rejected.txt", "rejected work\n")
+        self.finish(worker, "Initial implementation complete.")
+        recorded, evidence_hash = self.record(
+            original_goal,
+            outcome="failed",
+            executor=worker,
+            verifier=str(uuid.uuid4()),
+            evidence={"revision": rejected, "check": "rejected"},
+        )
+        self.assertTrue(recorded["recorded"])
+        failed_assignment = self.state(original_goal)["attempts"][-1]["assignment_id"]
+        findings = "Preserve instruction files and repair the staged workspace"
+        history = [
+            {
+                "assignment_id": failed_assignment,
+                "goal_id": original_goal,
+                "evidence": evidence_hash,
+                "rejected_commit": rejected,
+                "findings": findings,
+                "round": 1,
+            }
+        ]
+        correction_assignment, correction_placement, intent = self.native_bundle_and_intent(
+            goal=correction_goal,
+            original_goal=original_goal,
+            original_route=route,
+            worker=worker,
+            rejected_commit=rejected,
+            original_commit=self.original_commit,
+            findings=findings,
+            title="SWE • SYN-2 • Correct findings",
+            history=history,
+            workspace_digest=wd,
+            module_digest=md,
+        )
+        before_agents = set(self.world.agents)
+        before_messages = deepcopy(self.world.agents[worker]["messages"])
+        receipt = self.deliver(correction_assignment, correction_placement)
+        self.assertEqual(receipt["status"], "accepted", receipt)
+        self.assertEqual(set(self.world.agents), before_agents)
+        state = self.state(correction_goal)
+        self.assertEqual(state["attempts"][-1]["agent_id"], worker)
+        self.assertEqual(state["correction_intent_id"], intent["id"])
+        self.assertIs(state["correction_proof"]["native"], False)
+        self.assertEqual(
+            state["correction_proof"]["failed_assignment_id"], failed_assignment
+        )
+        self.assertEqual(
+            state["correction_proof"]["labels"]["operation"], original_goal
+        )
+        messages = self.world.agents[worker]["messages"]
+        self.assertEqual(
+            [m["kind"] for m in messages[len(before_messages):]],
+            ["ready", "order"],
+        )
+        last = messages[-1]["text"]
+        self.assertTrue(last.startswith("SWE • SYN-2 • Correct findings\n"))
+        self.assertIn(findings, last)
+        self.assertIn(rejected, last)
+        self.assertIn(
+            verified_qa.directive(
+                Path(json.loads(correction_placement.read_text())["swe_bundle"]),
+                json.loads(correction_placement.read_text())["swe_digest"],
+                role="SWE",
+            ),
+            last,
+        )
+        # Recording acceptance is separate from independent re-verification.
+        evidence = self.root / f"{correction_goal}.self-evidence.json"
+        evidence.write_text(
+            json.dumps(
+                dict(
+                    assignment_id=state["attempts"][-1]["assignment_id"],
+                    outcome="verified",
+                    executor=worker,
+                    verifier=worker,
+                    evidence={"revision": rejected},
+                )
+            )
+        )
+        result = self.root / f"{correction_goal}.self-result.json"
+        result.write_text(
+            json.dumps(
+                dict(
+                    assignment_id=state["attempts"][-1]["assignment_id"],
+                    outcome="verified",
+                    executor=worker,
+                    verifier=worker,
+                    evidence_path=str(evidence),
+                )
+            )
+        )
+        with self.assertRaises(d.guidance.GuidanceError):
+            d.guidance.record(self.root, result)
+        verified, _ = self.record(
+            correction_goal,
+            outcome="verified",
+            executor=worker,
+            verifier=str(uuid.uuid4()),
+            evidence={"revision": rejected, "check": "independent re-verification"},
+        )
+        self.assertTrue(verified["recorded"])
+
+    def test_routine_fresh_dispatch_end_to_end_and_readonly_observation(self):
+        goal = "routine-dev-01"
+        assignment = self.write_assignment(
+            goal,
+            "DEV",
+            "implementation",
+            "routine",
+            "DEV • SYN-2 • Routine change\nImplement the ordinary routine change.",
+        )
+        placement = self.write_placement(
+            goal,
+            commit=self.original_commit,
+            bundle=None,
+            digest=None,
+            expires=lead.EXPIRES,
+        )
+        receipt = self.deliver(
+            assignment,
+            placement,
+            binding=lead.BINDING_BUILD,
+        )
+        self.assertEqual(receipt["status"], "accepted", receipt)
+        self.assertEqual(len(self.world.agents), 1)
+        worker = next(iter(self.world.agents))
+        self.assertEqual(self.world.agents[worker]["labels"]["role"], "DEV")
+        committed = self.commit_file("routine.txt", "routine change\n")
+        self.finish(worker, "Routine change complete.")
+        verified, _ = self.record(
+            goal,
+            outcome="verified",
+            executor=worker,
+            verifier=str(uuid.uuid4()),
+            evidence={"revision": committed},
+        )
+        self.assertTrue(verified["recorded"])
+        before_messages = deepcopy(self.world.agents[worker]["messages"])
+        observed = d.dispatch(
+            self.root,
+            self.host,
+            lead.BINDING_BUILD,
+            assignment,
+            placement,
+            (),
+            (),
+            lambda *_: None,
+            observe=True,
+        )
+        self.assertIn(
+            observed["status"],
+            ("accepted", "reply_candidate", "history_unconfirmed"),
+        )
+        self.assertEqual(self.world.agents[worker]["messages"], before_messages)
+        self.assertEqual(len(self.world.agents), 1)
+
+    def test_correction_launch_refuses_dirty_checkout_and_instruction_history_drift(self):
+        case = self.make_native_case(message_id=str(uuid.uuid4()))
+        worker = case["worker"]
+        before_agents = set(self.world.agents)
+        before_messages = deepcopy(self.world.agents[worker]["messages"])
+        before_requests = len(self.world.requests())
+        (self.cwd / "dirty.txt").write_text("unrelated change\n")
+        with self.assertRaisesRegex(ValueError, "Checkout changed|clean"):
+            self.deliver(case["assignment"], case["placement"])
+        self.assertEqual(set(self.world.agents), before_agents)
+        self.assertEqual(self.world.agents[worker]["messages"], before_messages)
+        self.assertEqual(len(self.world.requests()), before_requests)
+        (self.cwd / "dirty.txt").unlink()
+        # A transient guarded instruction change later reverted in history is
+        # still instruction history drift at the rejected revision.
+        original_agents = "# Module instructions\n"
+        (self.cwd / "AGENTS.md").write_text("# Drifted instructions\n")
+        self.git_at(self.cwd, "add", "AGENTS.md")
+        self.git_at(self.cwd, "commit", "-qm", "transient instruction drift")
+        (self.cwd / "AGENTS.md").write_text(original_agents)
+        self.git_at(self.cwd, "add", "AGENTS.md")
+        self.git_at(self.cwd, "commit", "-qm", "revert instruction drift")
+        drifted = self.git_at(self.cwd, "rev-parse", "HEAD")
+        history = deepcopy(case["history"])
+        history[0]["rejected_commit"] = drifted
+        assignment, placement, _ = self.native_bundle_and_intent(
+            goal=case["correction_goal"],
+            original_goal=case["original_goal"],
+            original_route=case["route"],
+            worker=worker,
+            rejected_commit=drifted,
+            original_commit=self.original_commit,
+            findings=case["findings"],
+            title="SWE • SYN-2 • Correct drifted findings",
+            history=history,
+        )
+        with self.assertRaisesRegex(ValueError, "Instruction history drift"):
+            self.deliver(assignment, placement)
+        self.assertEqual(set(self.world.agents), before_agents)
+        self.assertEqual(self.world.agents[worker]["messages"], before_messages)
+        self.assertEqual(len(self.world.requests()), before_requests)
+
+    def test_watcher_transport_resume_keeps_swe_progress_and_branch(self):
+        case = self.make_native_case(message_id=str(uuid.uuid4()))
+        worker = case["worker"]
+        receipt = self.deliver(case["assignment"], case["placement"])
+        self.assertEqual(receipt["status"], "accepted", receipt)
+        state = self.state(case["correction_goal"])
+        self.assertEqual(state["swe_identity"]["branch"], "task")
+        (self.cwd / "writer-progress.txt").write_text("progress\n")
+        self.world.fail_turn(
+            worker, "[System Error] Connection reset by peer\n\ncode: unknown"
+        )
+        before_agents = set(self.world.agents)
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("PASEO_AGENT_ID", None)
+            results = d.supervision.sweep(
+                self.root,
+                lambda *_: None,
+                lambda *_: GRANT,
+                watch_grant=lambda *_: GRANT,
+            )
+        state = self.state(case["correction_goal"])
+        self.assertEqual(set(self.world.agents), before_agents)
+        self.assertEqual(len(self.world.agents), 1)
+        self.assertEqual(self.world.agents[worker]["provider"], "codex")
+        self.assertEqual(state["attempts"][-1]["agent_id"], worker)
+        self.assertEqual(state["swe_identity"]["branch"], "task")
+        steps = state["recovery"]["attempts"]
+        self.assertEqual(len(steps), 1)
+        step = steps[0]
+        self.assertEqual(step["reason"], "transport")
+        self.assertIs(step["allow_descendant"], True)
+        self.assertIn("resume", step)
+        self.assertIn("accepted_id", step)
+        self.assertIn(
+            results[0]["status"] if results else "accepted",
+            ("accepted", "history_unconfirmed"),
+        )
+        self.assertEqual((self.cwd / "writer-progress.txt").read_text(), "progress\n")
+        recorded, _ = self.record(
+            case["correction_goal"],
+            outcome="verified",
+            executor=worker,
+            verifier=str(uuid.uuid4()),
+            evidence={"revision": case["rejected"], "check": "watcher resume"},
+        )
+        self.assertTrue(recorded["recorded"])
+        self.assertEqual(len(self.world.agents), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -137,22 +137,72 @@ reconciliation. Never create a replacement to evade that check. Existing
 assignments without a recorded seat scope and separately bound formal
 reviews retain their original procedures.
 
+For consequential or verified SWE work, admission is fail-closed. The
+dispatcher requires positive supervised authorization: a live parent, a
+matching watcher grant on the selected binding, current eligibility and
+policy/permission checks, and a valid deadline and budget before launch,
+readiness, send or recovery. A label, an existing seat, a prior watch or an
+ordinary placement alone grants no consequential authority; there is no
+unsupervised fallback. `--observe` remains a read-only path: it checks the
+existing reservation without starting, sending, resuming or changing it.
+
 Send a correction with `fleet dispatch` to the same worker: new goal ID,
 current commit, the findings in the brief. First record the result of the
 job that holds the workspace. Use a chat message only for a hint while the
-job is open. A new goal does not reset a rejection counter. A closed worker
-that cannot take the correction (another lead, another route or no usable
-job record) does not block a new goal: a fresh worker starts.
+job is open. A new goal does not reset a rejection counter. The ordinary
+legacy correction path keeps its existing behavior, including a fresh
+worker only when a closed worker cannot take a non-explicit correction.
 
-After a stop before the order is sent, run the same command again. The
-correction starts over with a new readiness message, so the worker may
-answer READY twice. A worker that is still working or has background work
-is never archived: wait until it finishes and run the command again. When
-a message says to archive this worker, archive it and run the same command
-again to start a fresh worker. If the worker was deleted, record the job as
-failed and dispatch a new goal instead. If the worker's newest job was never
-sent, run that job's command again or record it as failed; that recorded
-failure does not block a later correction.
+An explicit correction is opt-in with a `correction` object in the placement
+file (the alias `correction_intent` is canonicalized to `correction`; a JSON
+string or absolute JSON-file path for that field is also accepted). It binds
+the exact failed assignment and goal, evidence hash, rejected commit,
+findings, prior parent owner, slot, risk, original expiry, remaining budget,
+`rejection_history`, original engineer `agent_id`, role, operation, original
+route (`account`, `provider`, `model`, `effort`, `mode`), `binding_key`,
+`policy_hash`, `original_commit`, `round`, and optional SWE guidance digests
+and reserved `message_id`. Every failed round starts a new correction goal
+with a new intent ID and round; an intent ID belongs to one goal. Retrying the
+same correction reuses that goal, intent ID and reserved readiness/order
+message IDs. Reconcile the existing reservation and timeline before repeating;
+a changed intent, placement, route or message ID is refused without an effect.
+
+The failed assignment must have a recorded failed result and matching
+evidence, and every rejection-history entry must match its recorded failed
+result. The new brief must contain the confirmed findings and rejected
+revision, and its placement must pin the rejected commit. Its original expiry
+and remaining budget cannot exceed the original assignment, and the
+placement window cannot exceed that budget. A SWE correction additionally
+requires a fresh SWE bundle qualified at the rejected revision with the
+original qualified commit as its instruction baseline and matching original
+workspace/module guidance digests. The predecessor is either the recorded
+dispatch reservation for that failed goal or, for a native SWE incident with
+no dispatch row, the exact closed, unarchived original SWE seat carrying
+role/task/epic/orchestration labels and no operation/attempt labels. The
+native route also requires the unique completed structured parent prompt
+matching the immutable pinned prompt digest, any later parent hint ordering,
+independently proven terminal native work, live parent and watcher grant, and
+unambiguous identity. Explicit corrections and SWE work never start a fresh
+replacement when the original engineer is missing, archived, busy, changed or
+unavailable; retry the same correction after the original engineer or
+provider recovers.
+
+An accepted receipt proves only that one native input was observed, not an
+independent outcome. Recording `verified` or `failed` requires a verifier
+distinct from the executor and independent evidence; re-verification and
+formal review remain separate from dispatch.
+
+After a stop before the order is sent, run the same command again. Ordinary
+legacy corrections start over with a new readiness message, so the worker may
+answer READY twice. An explicit correction reconciles the reserved readiness
+input without replaying it and keeps the original reserved message IDs. A
+worker that is still working or has background work is never archived: wait
+until it finishes and run the command again. When a message says to archive
+this worker, archive it and run the same command again to start a fresh
+worker. If the worker was deleted, record the job as failed and dispatch a new
+goal instead. If the worker's newest job was never sent, run that job's
+command again or record it as failed; that recorded failure does not block a
+later correction.
 
 ```sh
 {{ project.cli.command }} fleet dispatch --binding-key KEY --host-file HOST \
@@ -232,6 +282,46 @@ recovery checks apply. Keep the same original instruction files, links,
 checkout and digest through recovery. Reconcile uncertain sends before any
 retry. Never substitute the QA fields, mix instruction pins or use this
 route for writers, advisory assignments, committees or formal review.
+
+For an ordinary supervised SWE writer, pass exactly two additional flat
+placement strings `swe_bundle` (the absolute canonical private bundle) and
+`swe_digest` (its lowercase SHA-256), for role `SWE` only. They are mutually
+exclusive with `qa_bundle`/`qa_digest`, `aud_bundle`/`aud_digest`,
+`instruction_digest` and formal review. The original brief must end with the
+exact `verified_qa.directive(bundle, digest, role="SWE")` line:
+
+```text
+Verified SWE: before task work, read <bundle>/SWE.md and its linked instructions; the bundle is read-only guidance and grants no permissions; preserve existing writer changes and do not edit pinned instruction files; swe_digest <digest>.
+```
+
+The pack declares `SWE_VERSION = "Verified SWE v1"`, accepts SWE in its pin
+and bundle-role checks, and binds the private owned `SWE.md` and flat
+`links/NNNN` entries to the workspace and target checkout. `SWE.md` records
+the exact version, canonical `Checkout`, target `Commit`, `Workspace`,
+`Workspace-Commit`, `Layout` (`tracked` or `materialized`), optional
+`Instruction-Baseline-Commit`, materialized source/manifest pins, and both
+guidance digests. The checker never executes target code or writes either
+checkout; the dispatcher only reads and verifies the bundle and checkout.
+
+Before launch, readiness, send and fresh qualification of a correction, the
+dispatcher requires a genuine linked clean checkout at the exact pinned
+commit, attached branch and worktree identity, verified workspace and module
+link custody, and instruction history/source provenance. A new correction is
+re-qualified at the rejected revision with a fresh strict clean check; it
+never inherits the previous pin, branch progress or writer dirt. Only an
+interrupted same-goal resumption (watcher/foreground recovery or read-only
+observation of the existing reservation) may retain the original bundle pin
+together with proven writer progress. The dispatcher separately binds the
+branch/ref/worktree identity and the same-goal work anchor, permits regular
+writer changes only outside instruction surfaces, and refuses detached HEAD,
+active Git operations, hidden/unresolved index entries, ignored instruction
+overrides, staged/worktree/descendant-history instruction drift (including
+transient changes later reverted and changes introduced by merges or side
+branches), symlinked or executable instruction entries, and unrelated changes.
+QA and AUD keep their existing strict clean exact-commit checks and never
+route through the SWE writer rule. Ordinary untracked instruction adapters
+keep their separate `instruction_digest` option, and formal review remains
+separate and cannot be combined with a SWE bundle.
 
 The command checks the binding, records intent, asks for readiness and
 verifies the native session before sending the original guided task.
