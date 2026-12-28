@@ -2648,7 +2648,8 @@ mod rounds {
                 "fetch_agent_timeline_request" => {
                     let id = text(&message["agentId"]);
                     let agent = world.agents.iter().find(|agent| agent.id == id).unwrap();
-                    let seq = agent.turn * 3 + 1;
+                    let crossing = world.zero_case.starts_with("cross-");
+                    let seq = if crossing { 5 } else { agent.turn * 3 + 1 };
                     let mut entries = vec![
                         json!({"item":{"type":"assistant_message","text":agent.answer},"seqStart":seq,"seqEnd":seq}),
                     ];
@@ -2706,20 +2707,71 @@ mod rounds {
                         }
                         world.sends += 1;
                     }
-                    let earlier = message["direction"] == "before";
-                    let more = entries.len() > 40 && !earlier;
-                    if more {
-                        entries = entries.split_off(entries.len() - 40);
-                    }
-                    if earlier {
-                        let from = message["cursor"]["seq"].as_u64().unwrap();
-                        entries.retain(|e| {
-                            e["seqEnd"].as_u64().unwrap() + u64::from(world.zero_case == "disjoint")
-                                < from
-                        });
-                    }
-                    json!({"agentId":id,"direction":message["direction"],"projection":"projected","epoch":"first","entries":entries,
+                    if crossing && entries.len() == 3 {
+                        // The refusal at 5 is already visible on the middle page,
+                        // but only the oldest call can account for position 7.
+                        let (start, mut end, rows) = match message["cursor"]["seq"].as_u64() {
+                            None => {
+                                entries[2]["seqStart"] = json!(9);
+                                entries[2]["seqEnd"] = json!(9);
+                                (
+                                    8,
+                                    9,
+                                    vec![
+                                        json!({"seqStart":8,"seqEnd":8,"item":{"type":"reasoning"}}),
+                                        entries[2].clone(),
+                                    ],
+                                )
+                            }
+                            Some(8) => (
+                                3,
+                                7,
+                                vec![
+                                    json!({"seqStart":3,"seqEnd":3,"item":{"type":"tool_call"}}),
+                                    json!({"seqStart":4,"seqEnd":4,"item":{"type":"reasoning"}}),
+                                    entries[0].clone(),
+                                    entries[1].clone(),
+                                ],
+                            ),
+                            Some(3) => {
+                                let finish = if world.zero_case == "cross-hole" {
+                                    2
+                                } else {
+                                    7
+                                };
+                                (
+                                    1,
+                                    2,
+                                    vec![
+                                        json!({"seqStart":1,"seqEnd":1,"item":{"type":"reasoning"}}),
+                                        json!({"seqStart":2,"seqEnd":finish,"item":{"type":"tool_call"}}),
+                                    ],
+                                )
+                            }
+                            other => panic!("unexpected cursor {other:?}"),
+                        };
+                        if start == 3 && world.zero_case == "cross-cursor" {
+                            end -= 1;
+                        }
+                        json!({"agentId":id,"direction":message["direction"],"projection":"projected","epoch":"first","entries":rows,
+                            "startCursor":{"epoch":"first","seq":start},"endCursor":{"epoch":"first","seq":end},"hasOlder":start>1})
+                    } else {
+                        let earlier = message["direction"] == "before";
+                        let more = entries.len() > 40 && !earlier;
+                        if more {
+                            entries = entries.split_off(entries.len() - 40);
+                        }
+                        if earlier {
+                            let from = message["cursor"]["seq"].as_u64().unwrap();
+                            entries.retain(|e| {
+                                e["seqEnd"].as_u64().unwrap()
+                                    + u64::from(world.zero_case == "disjoint")
+                                    < from
+                            });
+                        }
+                        json!({"agentId":id,"direction":message["direction"],"projection":"projected","epoch":"first","entries":entries,
                         "startCursor":{"epoch":"first","seq":entries[0]["seqStart"]},"hasOlder":more})
+                    }
                 }
                 "set_agent_model_request" => {
                     let id = text(&message["agentId"]);
@@ -5950,6 +6002,12 @@ bindings:
         async fn zero_sub_recovers_overlapping_tools_but_not_an_uncovered_sequence() {
             resumed_case("hole", false).await;
             resumed_case("overlap", true).await;
+        }
+        #[tokio::test]
+        async fn zero_sub_fills_a_later_page_only_with_verified_older_calls() {
+            resumed_case("cross-hole", false).await;
+            resumed_case("cross-cursor", false).await;
+            resumed_case("cross-complete", true).await;
         }
         #[tokio::test]
         async fn advisor_switch_wait_explains_the_missing_role() {

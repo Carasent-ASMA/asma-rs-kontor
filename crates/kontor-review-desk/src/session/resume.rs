@@ -77,7 +77,9 @@ impl Desk<'_> {
     /// long resumed turn. Never splice different agents or timeline epochs.
     async fn latest(&self, chat: &str, seen: u64) -> Result<Value, String> {
         let mut before: Option<kontor_runtime_paseo::wire::PaseoTimelineCursor> = None;
-        let mut pages = Vec::new();
+        let mut newest = None;
+        let mut history = Vec::new();
+        let mut rows = Vec::new();
         for _ in 0..64 {
             let direction = if before.is_some() {
                 PaseoDirection::Before
@@ -101,28 +103,41 @@ impl Desk<'_> {
                 .await?;
             let parsed: PaseoTimelinePage =
                 serde_json::from_value(page.clone()).map_err(|e| e.to_string())?;
-            // A projected tool call can finish after other entries on the
-            // page. Only its recorded source sequences count as evidence.
+            // A Before page owns the starts below its cursor. Its calls
+            // can finish in newer windows, filling their apparent gaps.
             let first = parsed
                 .entries
-                .iter()
-                .map(|e| e.seq_start)
-                .min()
-                .ok_or("the refusal is missing")?;
-            let last = parsed
-                .entries
-                .iter()
-                .map(|e| e.seq_end)
-                .max()
-                .unwrap_or(first);
+                .first()
+                .ok_or("the refusal is missing")?
+                .seq_start;
+            let high = *newest.get_or_insert_with(|| {
+                parsed
+                    .entries
+                    .iter()
+                    .map(|e| e.seq_end)
+                    .max()
+                    .unwrap_or(first)
+            });
+            let upper = match &before {
+                Some(cursor) => cursor.seq.checked_sub(1).ok_or("invalid history cursor")?,
+                None => high,
+            };
             if parsed.agent_id != chat
                 || parsed.direction != direction
                 || parsed.projection != PaseoProjection::Projected
                 || parsed.error.is_some()
                 || parsed.declared_break().is_some()
                 || (before.is_none() && parsed.has_newer)
+                || parsed.epoch.is_empty()
+                || before.as_ref().is_some_and(|c| parsed.epoch != c.epoch)
+                || parsed
+                    .entries
+                    .windows(2)
+                    .any(|w| w[0].seq_start >= w[1].seq_start)
                 || parsed.entries.iter().any(|e| {
-                    e.seq_start > e.seq_end
+                    e.seq_start > upper
+                        || e.seq_end > high
+                        || e.seq_start > e.seq_end
                         || e.source_seq_ranges.iter().any(|r| {
                             r.start_seq > r.end_seq
                                 || r.start_seq < e.seq_start
@@ -136,35 +151,32 @@ impl Desk<'_> {
                 || parsed
                     .end_cursor
                     .as_ref()
-                    .is_some_and(|c| c.epoch != parsed.epoch || c.seq != last)
-                || !expand_to_sequences(&parsed.entries, first, last)
-                    .is_ok_and(|events| covers_window(&events, first, last))
-                || before
-                    .as_ref()
-                    .is_some_and(|c| parsed.epoch != c.epoch || last.checked_add(1) != Some(c.seq))
+                    .is_some_and(|c| c.epoch != parsed.epoch || c.seq != upper)
+                || (parsed.has_older && parsed.start_cursor.is_none())
             {
                 return Err("the review history cannot be verified".into());
             }
-            // Keep the native plugin data. Read each folded event at its
-            // completion, as the transport does when expanding a timeline.
+            history.extend(parsed.entries);
             let entries = page["entries"].as_array_mut().ok_or("missing history")?;
-            entries.sort_by_key(|row| row["seqEnd"].as_u64());
-            if entries.windows(2).any(|w| w[0]["seqEnd"] == w[1]["seqEnd"]) {
-                return Err("duplicate review history position".into());
-            }
-            if first <= seen {
-                for newer in pages.into_iter().rev() {
-                    entries.extend(newer);
+            rows.append(entries);
+            if first <= seen && seen <= high {
+                let events = expand_to_sequences(&history, first, high)
+                    .map_err(|_| "conflicting or oversized review history")?;
+                if covers_window(&events, first, high) {
+                    // Keep native plugin data, ordered by completion across
+                    // the whole read, including calls from older windows.
+                    rows.sort_by_key(|row| row["seqEnd"].as_u64());
+                    if rows.windows(2).any(|w| w[0]["seqEnd"] == w[1]["seqEnd"]) {
+                        return Err("duplicate review history position".into());
+                    }
+                    *entries = rows;
+                    return Ok(page);
                 }
-                return Ok(page);
             }
-            before = parsed.start_cursor.filter(|c| {
-                parsed.has_older && !c.epoch.is_empty() && c.epoch == parsed.epoch && c.seq == first
-            });
+            before = parsed.start_cursor.filter(|_| parsed.has_older);
             if before.is_none() {
                 return Err("the saved review boundary is unavailable".into());
             }
-            pages.push(std::mem::take(entries));
         }
         Err("the review history exceeded the read limit".into())
     }
