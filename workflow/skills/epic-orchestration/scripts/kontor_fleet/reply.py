@@ -308,8 +308,14 @@ def proof(
             raise ValueError("Rechecked commands changed.")
         if trace:
             # Resumed turns also check the anchor in dispatch._guard_work.
-            if not previous and continuation.snapshot(place)[0] != recovery["checkout"]:
-                raise ValueError("Checkout changed during a recheck.")
+            if not previous:
+                role = continuation.verified_qa.bundle_role(place)
+                if role == "SWE":
+                    observed = continuation.snapshot(place, allow_descendant=True)[0]
+                else:
+                    observed = continuation.snapshot(place)[0]
+                if observed != recovery["checkout"]:
+                    raise ValueError("Checkout changed during a recheck.")
             operation["rechecked"] = trace
     if review_probe is not None:
         operation["through"] = saved["through"]

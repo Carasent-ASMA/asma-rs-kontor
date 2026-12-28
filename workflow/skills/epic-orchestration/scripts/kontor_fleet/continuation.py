@@ -230,9 +230,27 @@ def snapshot(
 ) -> tuple[str, str]:
     """Read a linked checkout without stashing, resetting or staging anything."""
     root = Path(place["cwd"])
-    bundle_pin = verified_qa.require_pin(place) if verified_qa.bundle_role(place) else None
+    bundle_role = verified_qa.bundle_role(place)
+    bundle_pin = verified_qa.require_pin(place) if bundle_role else None
+    swe_identity = None
     if bundle_pin:
-        verified_qa.checkout(root, place["commit"], timeout=timeout)
+        if bundle_role == "SWE":
+            metadata = verified_qa.swe_metadata(
+                Path(place["swe_bundle"]), root, place["commit"], bundle_pin
+            )
+            baseline = metadata.get("Instruction-Baseline-Commit") or place["commit"]
+            identity = verified_qa.writer_checkout(
+                root,
+                place["commit"],
+                timeout=timeout,
+                allow_work_changes=allow_descendant,
+                baseline=baseline,
+            )
+            swe_identity = {
+                key: identity[key] for key in ("branch", "ref", "root", "git_dir")
+            }
+        else:
+            verified_qa.checkout(root, place["commit"], timeout=timeout)
     if any(
         os.environ.get(k) for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR")
     ):
@@ -263,7 +281,7 @@ def snapshot(
         raise ValueError("Checkout or branch changed.")
     head = git("rev-parse", "HEAD").strip().decode()
     if head != place["commit"]:
-        if bundle_pin or not allow_descendant:
+        if (bundle_pin and bundle_role != "SWE") or not allow_descendant:
             raise ValueError("Checkout or branch changed.")
         try:
             ancestor = git("merge-base", place["commit"], head).strip().decode()
@@ -291,9 +309,11 @@ def snapshot(
         data = work_changes(place, data)
         anchor = guidance._hash([anchor, place["instruction_digest"]])
     if bundle_pin:
-        if data:
+        if data and not (bundle_role == "SWE" and allow_descendant):
             raise ValueError("Checkout is not clean.")
         anchor = guidance._hash([anchor, bundle_pin])
+        if swe_identity is not None:
+            anchor = guidance._hash([anchor, swe_identity])
     digest = hashlib.sha256(data)
     for row in data.split(b"\0"):
         if not row:
