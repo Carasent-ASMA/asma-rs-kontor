@@ -107,7 +107,7 @@ impl Keeper<'_> {
                         LEAD_UNPROVEN,
                     )?;
                     if bound.head == pr.head {
-                        return self.check_competing_lead(&key, bound).await;
+                        return self.check_competing_lead(&key, &bound.lead).await;
                     }
                 }
                 // An incomplete native lookup returns an error above. Only a
@@ -196,7 +196,25 @@ impl Keeper<'_> {
             proof.get_or_insert(binding);
         }
         let Some(binding) = proof else {
-            return ensure(ps.origin.is_none() && !historical, LEAD_UNPROVEN);
+            // A stale checkout is not evidence against a verified PR label.
+            // Never downgrade an existing origin to labels after it changes.
+            ensure(ps.origin.is_none(), LEAD_UNPROVEN)?;
+            if historical {
+                let (choice, _) = find_lead(self.paseo, ticket, &key, None, &ps, folder)
+                    .await?
+                    .ok_or(LEAD_UNPROVEN)?;
+                let active = fetch_exact(self.paseo, &choice.chat, folder)
+                    .await?
+                    .ok_or(LEAD_UNPROVEN)?;
+                ensure(
+                    active.archived_at.is_none()
+                        && owns_pull(&active, ticket, &key)
+                        && choice == LeadBinding::from_agent(&active),
+                    LEAD_UNPROVEN,
+                )?;
+                self.check_competing_lead(&key, &choice).await?;
+            }
+            return Ok(());
         };
         // Never choose by recency. When a parent has gone, its successor
         // must have both the checkout proof above and an explicit PR claim.
@@ -205,7 +223,8 @@ impl Keeper<'_> {
             (!historical && !replacing) || renewed || exact,
             LEAD_UNPROVEN,
         )?;
-        self.check_competing_lead(&key, &binding).await?;
+        ensure(!replacing || !renewed, LEAD_UNPROVEN)?;
+        self.check_competing_lead(&key, &binding.lead).await?;
         self.set(&key, |p| {
             if replacing && let Some(old) = p.origin.take() {
                 p.retired.insert(old.lead.chat);
@@ -217,7 +236,7 @@ impl Keeper<'_> {
         })
     }
 
-    async fn check_competing_lead(&mut self, key: &str, binding: &Binding) -> Res<()> {
+    async fn check_competing_lead(&mut self, key: &str, binding: &LeadBinding) -> Res<()> {
         // Paseo label filters compare exact strings, while GitHub repository
         // names are case-insensitive. Build the active claim index once per poll.
         if self.lead_claims.is_none() {
@@ -246,7 +265,7 @@ impl Keeper<'_> {
             .as_ref()
             .and_then(|m| m.get(&key.to_ascii_lowercase()));
         ensure(
-            claims.is_none_or(|ids| ids.iter().all(|id| id == &binding.lead.chat)),
+            claims.is_none_or(|ids| ids.iter().all(|id| id == &binding.chat)),
             LEAD_UNPROVEN,
         )
     }

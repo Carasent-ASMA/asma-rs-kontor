@@ -1593,7 +1593,11 @@ evidence after a commit change. A competing active lead, changed ticket or
 incomplete lookup pauses that PR. After a confirmed departure the keeper
 requires a unique active successor with the same role and epic, an explicit
 claim to the ticket and PR, and an independently verified builder checkout.
-Old archived builders cannot veto that proof. Repository names are compared
+Old archived builders cannot veto that proof. Before an origin is bound, a
+missing or stale checkout still permits the existing explicit-label route
+when just one active lead claims this PR and passes the ticket and role
+checks. That route does not establish a checkout binding or override a
+previously recorded one. Repository names are compared
 without regard to case. The keeper accounts for outstanding messages before
 handing over work. It retries its lookup even after asking the owner, and
 does not ask about an empty PR. No chat is renamed or relabelled.

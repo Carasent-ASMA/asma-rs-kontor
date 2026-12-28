@@ -16990,6 +16990,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn originating_builder_preserves_a_unique_active_label_on_first_discovery() {
+        for mode in ["shared", "unpushed", "archived", "missing"] {
+            let (r, root, path, _) = ownership_room();
+            if matches!(mode, "shared" | "unpushed") {
+                origin_seat(
+                    &r,
+                    if mode == "shared" { &path } else { &root },
+                    &path,
+                    "current",
+                    true,
+                );
+                if mode == "unpushed" {
+                    origin_git(&path, &["commit", "--allow-empty", "-m", "local"]);
+                }
+            } else {
+                origin_seat(&r, &root, &path, "former", false);
+                if mode == "archived" {
+                    r.paseo.archive("former");
+                } else {
+                    r.paseo.inner.lock().unwrap().agents.remove("former");
+                }
+                r.paseo.agent(
+                    "current",
+                    "idle",
+                    &[("task", "KEY-1"), ("pr", "Example/Demo#7"), ("role", "LSA")],
+                    None,
+                    None,
+                    false,
+                );
+            }
+            r.cyc(2).await.unwrap();
+            let r = restart_keeper(r);
+            r.cyc(3).await.unwrap();
+            let sent = r.paseo.delivered();
+            assert_eq!(sent.len(), 1, "{mode}");
+            assert_eq!(sent[0].chat, "current");
+            assert!(r.state().prs["example/demo#7"].origin.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn originating_builder_stale_checkout_cannot_revive_or_choose_between_claimants() {
+        for archived in [true, false] {
+            let (r, _, path, _) = ownership_room();
+            origin_seat(&r, &path, &path, "former", true);
+            if archived {
+                r.paseo.archive("former");
+            } else {
+                r.paseo.agent(
+                    "rival",
+                    "idle",
+                    &[("task", "KEY-1"), ("pr", "Example/Demo#7"), ("role", "LSA")],
+                    None,
+                    None,
+                    false,
+                );
+            }
+            r.cyc(2).await.unwrap();
+            assert!(r.paseo.calls().is_empty());
+        }
+    }
+
+    #[tokio::test]
     async fn originating_builder_skips_inactive_history_for_one_explicit_successor() {
         for archived in [true, false] {
             let (r, root, path, _) = ownership_room();
