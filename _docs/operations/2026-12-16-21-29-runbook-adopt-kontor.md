@@ -153,14 +153,15 @@ Use a disposable copy of the forecast task. Give each trial a unique run ID. Let
 | Checkpoint | Situation | What to observe | Evidence |
 | --- | --- | --- | --- |
 | 20:20–20:35 | The connection drops and the worker cannot continue. | The supervisor confirms the saved result before resuming or handing off to one verified successor. If it cannot confirm the outcome, the affected step waits. | [Recovery rules](../../workflow/skills/epic-orchestration/references/fleet-selection.md#recovery-after-a-supervisor-or-provider-stops), [seat takeover](../../workflow/skills/seat-takeover/SKILL.md#resume-vs-replacement) |
-| Stop case | In a separate trial, withdraw permission to resume after the result is saved. | Recovery stops before a second send. The hold is visible and exactly one result exists for that run ID. | [Dispatch tests](../../scripts/tests/test_fleet_dispatch.py) |
+| Unrelated work and alerts | Start a second, independent task before the interruption. Leave the first result unconfirmed and let the agreed recovery window expire. | The second task keeps running. The human team receives an alert identifying the blocked check and what it needs to resume. | [Pre-delivery checks](2026-12-16-20-10-runbook-prepare-kontor-for-work.md#8-prove-the-first-delivery) |
+| Stop case | In a separate trial, send “pause” in the worker’s chat after the result is saved and before recovery starts. | The supervisor sees the new instruction and sends no automatic retry. Exactly one result exists for that run ID. | [Pause during recovery](../../scripts/tests/test_fleet_dispatch.py#L1863-L1886) |
 | 22:10 | QA rejects the timestamp defect. | The same eligible builder corrects it. A separate reviewer checks the corrected commit. | [Review and gates](../../_docs/WORKFLOW.md#35-review-and-gates) |
 | Required advice | A specialist needed for the review is offline. | Completed checks stay recorded. The decision waits until the missing advice arrives. | [PR review profile](../../workflow/skills/pr-review/SKILL.md), [review-desk tests](../../crates/kontor-review-desk/src/live.rs) |
 | 07:30 | The results are ready for release. | The release request returns to you because release authority was reserved. | [Delegation levels](../../_docs/GLOSSARY.md#delegation-levels) |
 
 The [v0.4.1 changelog](../../CHANGELOG.md) records review continuity during advisor outages and recovery that follows the active worker. A [later test](../../scripts/tests/test_fleet_dispatch.py) checks that Kontor recognizes a stopped local OpenCode connection. Detection does not prove recovery on your host.
 
-**Readiness decision.** Treat this tested scope as ready for L3 only when every row matches the result you recorded. If any row fails, keep that scope supervised or paused, record the gap and repeat the rehearsal after you change the setup. A pass covers only the tested task, hosts, accounts and limits.
+**Readiness decision.** Treat this tested scope as ready for L3 only when every result you record matches its row. If any row fails, keep that scope supervised or paused, record the gap and repeat the rehearsal after you change the setup. A pass covers only the tested task, hosts, accounts and limits.
 
 ## L4. Continuous ownership
 
