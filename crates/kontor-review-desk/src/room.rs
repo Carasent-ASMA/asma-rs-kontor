@@ -291,7 +291,7 @@ fn prepare_files(
     let visible = change
         .split(|byte| *byte == 0)
         .collect::<Vec<_>>()
-        .join(&b"\0"[..]);
+        .join(&b"\\0"[..]);
     let path = room.join("change.diff");
     if existing {
         if path.is_symlink() || fs::read(&path).map_err(|e| e.to_string())? != visible {
@@ -658,6 +658,15 @@ mod tests {
             assert!(unreadable.iter().any(|f| f.path == path), "{path}");
         }
         assert!(!fs::read(room.join("change.diff")).unwrap().contains(&0));
+        prepare_files(&bare, &pr, &room, true).unwrap();
+        let original = fs::read(room.join("change.diff")).unwrap();
+        fs::write(room.join("change.diff"), "another review").unwrap();
+        assert!(prepare_files(&bare, &pr, &room, true).is_err());
+        assert_eq!(
+            fs::read_to_string(room.join("change.diff")).unwrap(),
+            "another review"
+        );
+        fs::write(room.join("change.diff"), original).unwrap();
         assert!(
             fs::read_to_string(room.join("change.diff"))
                 .unwrap()

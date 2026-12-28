@@ -663,12 +663,29 @@ fn check_session(
 fn refuses(text: &str) -> bool {
     let from = match text.rfind(CUT_MARKER) {
         Some(at) => &text[at..],
-        None if text.len() < 300 => text,
+        None if text.len() <= 1000 => text,
         None => return false,
     };
     let message = from.to_ascii_lowercase();
+    if ["hit your ", "reached your "].iter().any(|phrase| {
+        message.split_once(phrase).is_some_and(|(_, tail)| {
+            tail.split_whitespace()
+                .take(6)
+                .any(|word| word.trim_matches(|c: char| !c.is_alphabetic()) == "limit")
+        })
+    }) {
+        return true;
+    }
     [
         "hit your limit",
+        "weekly limit reached",
+        "session limit reached",
+        "monthly limit reached",
+        "out of usage",
+        "out of credits",
+        "out of extra usage",
+        "spending cap",
+        "spending limit",
         "usage limit",
         "rate limit reached",
         "rate limit exceeded",
@@ -727,6 +744,15 @@ mod tests {
     #[test]
     fn ordinary_mentions_of_limits_are_not_quota_refusals() {
         assert!(!refuses("I need to inspect the pagination limit."));
+        for line in [
+            "You've hit your session limit",
+            "Weekly limit reached",
+            "You have reached your current weekly limit",
+            "You're out of usage credits",
+        ] {
+            assert!(refuses(line), "{line}");
+        }
+        assert!(!refuses("The weekly limit setting is documented."));
         assert!(!refuses("There is a rate limit in the client."));
         assert!(refuses("You've hit your org's monthly spend limit"));
         assert!(refuses("[System Error] rate_limit"));

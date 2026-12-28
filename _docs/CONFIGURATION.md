@@ -1205,7 +1205,14 @@ exhaustion. The desk can then try the next eligible model in that role's
 chain. On the same account it changes the model in place before sending the
 prompt. Across providers it uses one native Paseo switch with the target's
 read-only settings and the prompt. Both paths require Paseo 0.22.4 or later
-with request receipts. An uncertain change or mismatched readback holds the
+with request receipts. Paseo 0.22.4 inherits the original chat's tool policy
+on a native switch. The desk checks the target restrictions again, including
+the tool policy if the server reports it. Interim ZeroSub text is ignored until
+the chat rests. A new refusal waits for a new account decision. An incompatible
+same-provider effort is skipped before spending a slot. A failed continuation
+never grants permission to launch a replacement. A timeout can request a stop
+only after confirming the running chat still belongs to this review.
+An uncertain change or mismatched readback holds the
 attempt. If the chain is exhausted, the attempt retains the limited chat,
 role, model, last turn and workspace. A later retry verifies the original
 workspace, pull request, diff, review attempt and native chat before sending.

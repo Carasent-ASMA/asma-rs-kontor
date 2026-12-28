@@ -296,6 +296,16 @@ async fn first_report(
                 launched,
             };
         }
+        if let Some(turn) = continuation.as_ref() {
+            if !turn.compatible(model) {
+                failures.push("no compatible in-place change for this model".to_owned());
+                continue;
+            }
+            if desk.switch_support().await.is_err() {
+                failures.push("Paseo cannot confirm a restricted same-chat switch".to_owned());
+                break;
+            }
+        }
         if let Err(error) = daily.spend(&model.model) {
             return match error {
                 SpendError::Limit => Search {
@@ -690,7 +700,16 @@ pub(crate) async fn check_with(
         } else if checker_finish == Finish::Stopped {
             STOPPED
         } else {
-            "no checker available"
+            failures
+                .last()
+                .filter(|reason| {
+                    matches!(
+                        reason.as_str(),
+                        "no compatible in-place change for this model"
+                            | "Paseo cannot confirm a restricted same-chat switch"
+                    )
+                })
+                .map_or("no checker available", String::as_str)
         };
         let outcome = Outcome {
             mark: Mark::NotReviewed(reason.to_owned()),

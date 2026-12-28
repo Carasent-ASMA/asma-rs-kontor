@@ -2363,6 +2363,10 @@ mod rounds {
     #[derive(Debug, Default)]
     struct World {
         zero_resumed: bool,
+        zero_interim: bool,
+        zero_relapse: bool,
+        old_paseo: bool,
+        switched_running: usize,
         bad_move: bool,
         sends: usize,
         says: BTreeMap<(String, String), Says>,
@@ -2406,7 +2410,7 @@ mod rounds {
     #[async_trait::async_trait]
     impl PaseoTransport for Paseo {
         async fn server_identity(&self) -> RuntimeResult<PaseoServerInfo> {
-            Ok(serde_json::from_value(json!({"serverId": "srv", "version": "0.22.4","features":{"agentRequestReceipts":true}})).unwrap())
+            Ok(serde_json::from_value(json!({"serverId": "srv", "version": if self.0.lock().unwrap().old_paseo {"0.21.0"} else {"0.22.4"},"features":{"agentRequestReceipts":true}})).unwrap())
         }
 
         async fn run(&self, command: &PaseoCommand) -> RuntimeResult<PaseoOutput> {
@@ -2578,9 +2582,11 @@ mod rounds {
                     let seat = world.agents[index].seat.clone();
                     let says = world.says.get(&(model.clone(), seat.clone())).cloned();
                     let bad = world.bad_move;
+                    let running = world.switched_running;
                     let a = &mut world.agents[index];
                     assert!(!a.active);
                     assert!(message["providerOptions"].is_object());
+                    a.running = running;
                     a.options = message["providerOptions"].clone();
                     a.mode = message["modeId"].clone();
                     a.effort = message["thinkingOptionId"].clone();
@@ -2602,13 +2608,16 @@ mod rounds {
                 }
                 "fetch_agent_request" => {
                     let id = text(&message["agentId"]);
+                    let interim = world.zero_interim && world.sends == 2;
                     let (status, finished) = {
                         let agent = world
                             .agents
                             .iter_mut()
                             .find(|agent| agent.id == id)
                             .unwrap();
-                        let status = if agent.lost {
+                        let status = if interim {
+                            "running"
+                        } else if agent.lost {
                             "lost"
                         } else if agent.running > 0 {
                             agent.running -= 1;
@@ -2646,7 +2655,19 @@ mod rounds {
                             "family":"claude","from":"one","to":if resumed{"two"}else{"one"},"reason":if resumed{"limit"}else{"exhausted"},"outcome":if resumed{"switched"}else{"stayed"},
                             "continued":resumed,"continuedIn":null,"toProvider":null,"toFamily":null}}}));
                         if resumed && world.sends > 0 {
-                            entries.push(json!({"seqStart":seq+2,"seqEnd":seq+2,"item":{"type":"assistant_message","text":checker("","")}}));
+                            let message = if world.zero_relapse {
+                                "You've hit your session limit".to_owned()
+                            } else if world.zero_interim && world.sends == 1 {
+                                "Working".to_owned()
+                            } else {
+                                checker("", "")
+                            };
+                            entries.push(json!({"seqStart":seq+2,"seqEnd":seq+2,"item":{"type":"assistant_message","text":message}}));
+                            if world.zero_relapse {
+                                entries.push(json!({"seqStart":seq+3,"seqEnd":seq+3,"item":{"type":"plugin","pluginId":"zerosub","kind":"zerosub-switch","version":1,"data":{
+                                    "family":"claude","from":"two","to":"two","reason":"exhausted","outcome":"stayed",
+                                    "continued":false,"continuedIn":null,"toProvider":null,"toFamily":null}}}));
+                            }
                         }
                         world.sends += 1;
                     }
@@ -5827,6 +5848,59 @@ bindings:
         }
 
         #[tokio::test]
+        async fn unsupported_switch_is_not_an_unaccounted_session() {
+            let h = Harness::new(&PLAN);
+            h.world().old_paseo = true;
+            h.says("chk-a", "REV A", Says::Refuse);
+            h.pr(1, &[("plain.rs", b"fn a() {}")]);
+            let mut shift = h.shift();
+            h.round(&mut shift).await.unwrap();
+            assert_eq!(h.mark(1).0, "ERROR");
+            assert!(h.mark(1).1.contains("same-chat"), "{:?}", h.mark(1));
+            let before = review_chats(&h, "REV A");
+            assert_eq!(before.len(), 1);
+            h.world().old_paseo = false;
+            h.edit(|state| state["prs"][0]["status"]["createdAt"] = json!(test_timestamp_old()));
+            h.round(&mut shift).await.unwrap();
+            assert_eq!(h.mark(1).0, "SUCCESS");
+            assert_eq!(
+                review_chats(&h, "REV A"),
+                vec![(before[0].0.clone(), "chk-b".into())]
+            );
+        }
+
+        #[tokio::test]
+        async fn zero_sub_progress_is_not_a_finished_review() {
+            let h = Harness::new(&PLAN);
+            h.world().zero_resumed = true;
+            h.world().zero_interim = true;
+            h.says("chk-a", "REV A", Says::Refuse);
+            h.pr(1, &[("plain.rs", b"fn a() {}")]);
+            h.round(&mut h.shift()).await.unwrap();
+            assert_eq!(h.mark(1).0, "SUCCESS");
+            assert_eq!(h.reviews().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn zero_sub_second_limit_requires_exhaustion_before_switch() {
+            let h = Harness::new(&PLAN);
+            h.world().zero_resumed = true;
+            h.world().zero_relapse = true;
+            h.says("chk-a", "REV A", Says::Refuse);
+            h.pr(1, &[("plain.rs", b"fn a() {}")]);
+            h.round(&mut h.shift()).await.unwrap();
+            assert_eq!(h.mark(1).0, "SUCCESS");
+            assert_eq!(
+                h.reviews(),
+                vec![
+                    ("REV A".into(), "chk-a".into()),
+                    ("REV A".into(), "chk-b".into())
+                ]
+            );
+            assert_eq!(review_chats(&h, "REV A").len(), 1);
+        }
+
+        #[tokio::test]
         async fn zero_sub_continues_without_a_second_vendor_or_prompt() {
             let h = Harness::new(&PLAN);
             h.world().zero_resumed = true;
@@ -5837,6 +5911,68 @@ bindings:
             assert_eq!(h.reviews(), vec![("REV A".into(), "chk-a".into())]);
             assert_eq!(h.mark(1).0, "SUCCESS");
         }
+        #[tokio::test]
+        async fn a_continued_turn_timeout_requests_cleanup_without_another_launch() {
+            let h = Harness::new(&PLAN);
+            let desk = crate::session::Desk::open(
+                &h.paseo,
+                "project",
+                &h.dir,
+                "room",
+                std::time::Duration::from_millis(180),
+                &["a".into(), "b".into()],
+            )
+            .await
+            .unwrap();
+            let first = Model {
+                company: "a".into(),
+                provider: "claude".into(),
+                model: "first".into(),
+                effort: Some("xhigh".into()),
+            };
+            let second = Model {
+                company: "b".into(),
+                provider: "opencode".into(),
+                model: "b/second".into(),
+                effort: Some("max".into()),
+            };
+            h.says("first", "REV A", Says::Refuse);
+            let labels = BTreeMap::from([("reviewAttempt".to_owned(), "one".to_owned())]);
+            let failure = desk
+                .review(&first, "REV A", &labels, "review", |_| {
+                    Err::<(), _>("limited".to_owned())
+                })
+                .await
+                .unwrap_err();
+            let turn = *failure.continuation.unwrap();
+            let chat = h.world().agents[0].id.clone();
+            assert!(!turn.compatible(&Model {
+                effort: None,
+                ..first.clone()
+            }));
+            let before = desk
+                .resume(turn.clone(), &second, "review", |_| Ok(()), || true)
+                .await
+                .unwrap_err();
+            assert_eq!(before.disposition, crate::session::Disposition::Stopped);
+            assert!(h.world().agents[0].previous.is_empty());
+            h.world().switched_running = 10000;
+            let err = desk
+                .resume(turn, &second, "review", |_| Ok(()), || false)
+                .await
+                .unwrap_err();
+            assert_eq!(err.disposition, crate::session::Disposition::Uncertain);
+            let w = h.world();
+            assert_eq!(w.agents.len(), 1);
+            assert!(
+                w.ran
+                    .iter()
+                    .any(|a| a.contains(&chat) && a.contains("stop")),
+                "{:?}",
+                w.ran
+            );
+        }
+
         #[tokio::test]
         async fn exhausted_claude_can_move_to_an_independent_opencode_model_in_place() {
             let h = Harness::new(&PLAN);

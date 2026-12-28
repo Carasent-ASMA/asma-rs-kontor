@@ -12,6 +12,12 @@ pub(crate) struct Continuation {
 }
 
 impl Continuation {
+    pub(crate) fn compatible(&self, target: &Model) -> bool {
+        self.model.provider != target.provider
+            || (self.model.effort == target.effort
+                && (target.model != self.model.model || target.company == self.model.company))
+    }
+
     pub(crate) fn saved(&self, desk: &Desk<'_>, role: &str) -> crate::attempt::Limited {
         crate::attempt::Limited {
             attempt: String::new(),
@@ -43,6 +49,14 @@ impl Continuation {
 }
 
 fn verify_target(value: &Value, id: &str, workspace: &str) -> Result<(), String> {
+    // The native switch copies the source toolPolicy. It is not a target
+    // argument on 0.22.4. Reject any conflicting projection when present.
+    if value
+        .get("toolPolicy")
+        .is_some_and(|policy| *policy != serde_json::json!({"preapproved":[],"unmatched":"deny"}))
+    {
+        return Err("the review tool policy changed".into());
+    }
     if value["id"] != id
         || value["workspaceId"] != workspace
         || !value["archivedAt"].is_null()
@@ -96,39 +110,71 @@ impl Desk<'_> {
         let until = Instant::now() + self.timeout.min(Duration::from_secs(300));
         loop {
             if self.stopped() || Instant::now() >= until {
+                self.stop_running_turn(chat, model, limits, labels).await;
                 return Err("waiting for ZeroSub to settle this account".into());
             }
             let page = self.latest(chat).await?;
             let parsed: PaseoTimelinePage =
                 serde_json::from_value(page.clone()).map_err(|e| e.to_string())?;
-            if exhausted(&page, *seen, "claude") {
-                if last_words(&parsed, *seen).is_some() {
-                    return Err("the account outcome conflicts with a later turn".into());
+            // Account continuations can stream progress and then hit a second
+            // limit. Only a settled answer following its own switch is a report.
+            if self.resting(chat, model, limits, labels).await? {
+                let mut boundary = *seen;
+                let mut continued = false;
+                for row in page["entries"].as_array().ok_or("missing history")? {
+                    let seq = row["seqEnd"].as_u64().ok_or("missing history position")?;
+                    if seq <= *seen {
+                        continue;
+                    }
+                    let item = &row["item"];
+                    if item["type"] == "user_message" {
+                        return Err("the account outcome conflicts with a later turn".into());
+                    }
+                    if item["type"] == "plugin"
+                        && item["pluginId"] == "zerosub"
+                        && item["kind"] == "zerosub-switch"
+                        && item["version"] == 1
+                        && item["data"]["family"] == "claude"
+                        && item["data"]["continued"] == true
+                        && item["data"]["continuedIn"].is_null()
+                    {
+                        boundary = seq;
+                        continued = true;
+                    }
                 }
-                self.current(chat, model, limits, labels).await?;
-                return Ok(None);
-            }
-            if let Some((words, seq)) = last_words(&parsed, *seen) {
-                self.current(chat, model, limits, labels).await?;
-                let row = page["entries"].as_array().and_then(|rows| {
-                    rows.iter().rev().find(|e| {
-                        e["item"]["pluginId"] == "zerosub" && e["item"]["kind"] == "zerosub-switch"
-                    })
-                });
-                if !row.is_some_and(|r| {
-                    r["seqEnd"].as_u64().is_some_and(|s| s > *seen && s < seq)
-                        && r["item"]["type"] == "plugin"
-                        && r["item"]["version"] == 1
-                        && r["item"]["data"]["family"] == "claude"
-                        && r["item"]["data"]["continued"] == true
-                        && r["item"]["data"]["continuedIn"].is_null()
-                }) {
-                    return Err("the resumed turn was not confirmed by ZeroSub".into());
+                if let Some((words, seq)) = last_words(&parsed, boundary) {
+                    if !continued {
+                        return Err("the resumed turn was not confirmed by ZeroSub".into());
+                    }
+                    if !refuses(&words) {
+                        *seen = seq;
+                        return read(&words).map(Some);
+                    }
+                    // Wait for ZeroSub's decision about this new refusal.
+                    *seen = seq;
                 }
-                *seen = seq;
-                return read(&words).map(Some);
+                if exhausted(&page, *seen, "claude") && *seen >= boundary {
+                    return Ok(None);
+                }
             }
             tokio::time::sleep(POLL).await;
+        }
+    }
+
+    // Cleanup never authorizes another launch. Only stop a known, still
+    // running turn after the room, attempt, provider and restrictions match.
+    async fn stop_running_turn(
+        &self,
+        chat: &str,
+        model: &Model,
+        limits: &Value,
+        labels: &BTreeMap<String, String>,
+    ) {
+        if matches!(
+            self.checked_status(chat, model, limits, labels).await,
+            Ok(PaseoAgentStatus::Running | PaseoAgentStatus::Initializing)
+        ) {
+            let _ = self.paseo.run(&PaseoCommand::agent_stop(chat)).await;
         }
     }
 
@@ -153,6 +199,32 @@ impl Desk<'_> {
         limits: &Value,
         labels: &BTreeMap<String, String>,
     ) -> Result<(), String> {
+        if !self.resting(chat, model, limits, labels).await? {
+            return Err("the previous turn is still running".into());
+        }
+        Ok(())
+    }
+
+    async fn resting(
+        &self,
+        chat: &str,
+        model: &Model,
+        limits: &Value,
+        labels: &BTreeMap<String, String>,
+    ) -> Result<bool, String> {
+        Ok(matches!(
+            self.checked_status(chat, model, limits, labels).await?,
+            PaseoAgentStatus::Idle | PaseoAgentStatus::Error
+        ))
+    }
+
+    async fn checked_status(
+        &self,
+        chat: &str,
+        model: &Model,
+        limits: &Value,
+        labels: &BTreeMap<String, String>,
+    ) -> Result<PaseoAgentStatus, String> {
         let response: Value = self
             .read(|| PaseoRpc::agent_fetch(id(), chat), "PaseoAgentAnswer")
             .await?;
@@ -170,13 +242,7 @@ impl Desk<'_> {
         {
             return Err("the review identity or effective provider settings changed".into());
         }
-        if !matches!(
-            check_session(agent, model, &self.room, limits, true)?,
-            PaseoAgentStatus::Idle | PaseoAgentStatus::Error
-        ) {
-            return Err("the previous turn is still running".into());
-        }
-        Ok(())
+        check_session(agent, model, &self.room, limits, true)
     }
 
     async fn change(
@@ -223,10 +289,23 @@ impl Desk<'_> {
         held: impl Fn() -> bool,
     ) -> Result<(T, Seat), AskFailure> {
         let uncertain = |r| AskFailure::new(r, Disposition::Uncertain);
+        let mut changed = false;
         let options = self
-            .move_once(&from, target, prompt, held)
+            .move_once(&from, target, prompt, held, &mut changed)
             .await
-            .map_err(uncertain)?;
+            .map_err(|reason| {
+                // STOP before the first write cannot have moved the chat.
+                if !changed
+                    && matches!(
+                        reason.as_str(),
+                        "the review was held before continuation" | "the desk was stopped"
+                    )
+                {
+                    AskFailure::new(reason, Disposition::Stopped)
+                } else {
+                    uncertain(reason)
+                }
+            })?;
         let chat = &from.agent;
         let mut seen = from.seen;
         let result = self
@@ -248,6 +327,12 @@ impl Desk<'_> {
                     seconds: from.started.elapsed().as_secs(),
                 },
             ));
+        }
+        if let Err(reason) = &result
+            && reason != LIMIT
+        {
+            self.stop_running_turn(chat, target, &options, &from.labels)
+                .await;
         }
         self.current(chat, target, &options, &from.labels)
             .await
@@ -275,15 +360,7 @@ impl Desk<'_> {
         }
     }
 
-    async fn move_once(
-        &self,
-        from: &Continuation,
-        target: &Model,
-        prompt: &str,
-        held: impl Fn() -> bool,
-    ) -> Result<Value, String> {
-        let chat = &from.agent;
-        check_companies(&self.companies, &target.company, &target.model)?;
+    pub(crate) async fn switch_support(&self) -> Result<(), String> {
         let server = self
             .paseo
             .server_identity()
@@ -297,6 +374,20 @@ impl Desk<'_> {
         {
             return Err("Paseo cannot confirm a restricted same-chat switch".into());
         }
+        Ok(())
+    }
+
+    async fn move_once(
+        &self,
+        from: &Continuation,
+        target: &Model,
+        prompt: &str,
+        held: impl Fn() -> bool,
+        changed: &mut bool,
+    ) -> Result<Value, String> {
+        let chat = &from.agent;
+        check_companies(&self.companies, &target.company, &target.model)?;
+        self.switch_support().await?;
         let request_for = |m: &Model| {
             PaseoRpc::review_provider_switch(
                 id(),
@@ -322,7 +413,8 @@ impl Desk<'_> {
         let page = self.latest(chat).await?;
         let parsed: PaseoTimelinePage =
             serde_json::from_value(page.clone()).map_err(|e| e.to_string())?;
-        if !last_words(&parsed, 0).is_some_and(|(words, seq)| seq == from.seen && refuses(&words))
+        if !last_words(&parsed, from.seen.saturating_sub(1))
+            .is_some_and(|(words, seq)| seq == from.seen && refuses(&words))
             || parsed
                 .entries
                 .iter()
@@ -339,9 +431,7 @@ impl Desk<'_> {
         )
         .await?;
         if target.provider == from.model.provider {
-            if from.model.effort != target.effort
-                || (target.model == from.model.model && target.company != from.model.company)
-            {
+            if !from.compatible(target) {
                 return Err("the account has no compatible model change".into());
             }
             if target.model != from.model.model {
@@ -351,6 +441,7 @@ impl Desk<'_> {
                     &held,
                 )
                 .await?;
+                *changed = true;
                 self.current(chat, target, &options, &from.labels).await?;
             }
             self.change(
@@ -396,4 +487,17 @@ fn exhausted(page: &Value, seen: u64, provider: &str) -> bool {
         && ["delivery", "allowLimited", "sameConversation"]
             .iter()
             .all(|k| data.get(*k).is_none())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn projected_tool_policy_cannot_replace_review_restrictions() {
+        let mut agent = serde_json::json!({"id":"one","workspaceId":"work",
+            "toolPolicy":{"preapproved":[],"unmatched":"deny"}});
+        assert!(verify_target(&agent, "one", "work").is_ok());
+        agent["toolPolicy"]["unmatched"] = serde_json::json!("allow");
+        assert!(verify_target(&agent, "one", "work").is_err());
+    }
 }
