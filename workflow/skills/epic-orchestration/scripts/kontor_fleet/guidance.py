@@ -91,11 +91,13 @@ def _config(config_dir: Path, *, include_settings: bool = False) -> tuple[str, d
         raise GuidanceError("Cannot verify the selected guidance configuration.") from None
 
 
-def _json(path: Path, limit: int = 128 * 1024) -> tuple[dict, str]:
+def _json(path: Path, limit: int = 128 * 1024, *, private=False) -> tuple[dict, str]:
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, "rb") as source:
             info = os.fstat(fd)
+            if private and (info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_nlink != 1):
+                raise GuidanceError("Expected private recovery evidence.")
             if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= limit:
                 raise GuidanceError("Expected a bounded regular file.")
             raw = source.read(limit + 1)
@@ -420,9 +422,50 @@ def _review_write(db, goal, effect):
         db.execute("DELETE FROM review_writes WHERE goal=?", (goal,))
 
 
+_RECOVER = {"kind", "assignment_id", "goal_id", "brief", "prompt"}
+
+
+def _recover_work(config_dir: Path, result: Path) -> dict:
+    """Restore only a derived index. Never accept a replacement ticket or a verdict."""
+    fields, _ = _json(result, _MAX_EVIDENCE_BYTES, private=True)
+    if fields.keys() != _RECOVER or fields["kind"] != "recover-work-v1":
+        raise GuidanceError("Expected original assignment evidence.")
+    identity, goal = _sha(fields["assignment_id"]), _text(fields["goal_id"])
+    brief, prompt = _text(fields["brief"]), _text(fields["prompt"])
+    project = _config(config_dir)[0]
+    # Both files must belong to the local ledger owner. Recovery never
+    # re-routes, creates a pin or claims to identify a live placement owner.
+    _state_file(project, create=False)
+    with _history(project) as db:
+        row = db.execute("SELECT scope,brief_hash,prompt_hash FROM pins WHERE assignment_id=? AND goal_id=?",
+                         (identity, goal)).fetchone()
+        digest = hashlib.sha256(prompt.encode()).hexdigest()
+        if (not row or _hash([row[0], goal]) != identity or row[1:] != (_hash(brief), digest)
+                or not prompt.startswith(brief + "\n\n")):
+            raise GuidanceError("Original assignment, brief and prompt must match the same pin.")
+        header = brief.splitlines()[0].split(" • ", 2)
+        if (len(header) != 3 or not header[2].strip()
+                or not re.fullmatch(r"[A-Z][A-Z0-9_-]*", header[0])
+                or not re.fullmatch(r"[A-Z][A-Z0-9_]*-[0-9]+", header[1])):
+            raise GuidanceError("Original order has no proven role and ticket. Hold for its owner.")
+        work = (digest, work_hash(header[0], header[1]))
+        prior = db.execute("SELECT prompt_hash,work_hash FROM pin_work WHERE assignment_id=?",
+                           (identity,)).fetchone()
+        if prior is None:
+            db.execute("INSERT INTO pin_work VALUES (?,?,?)", (identity, *work))
+        elif prior != work:
+            raise GuidanceError("Assignment work scope changed.")
+        return dict(assignment_id=identity, recovered=prior is None, recorded=False)
+
+
 def record(config_dir: Path, result: Path) -> dict:
     """Settle once or append an adverse reassessment. Exact retries are no-ops."""
-    fields = _fields(result, _RESULT, _REASSESSMENT)
+    request, _ = _json(result)
+    if request.keys() == _RECOVER:
+        return _recover_work(config_dir, result)
+    if request.keys() not in (_RESULT, _REASSESSMENT):
+        raise GuidanceError("Unexpected or missing guidance fields.")
+    fields = {k: _text(v) for k, v in request.items()}
     identity = _sha(fields["assignment_id"])
     outcome = fields["outcome"]
     evidence = Path(fields["evidence_path"])

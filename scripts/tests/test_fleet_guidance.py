@@ -305,6 +305,48 @@ class GuidanceTests(unittest.TestCase):
         self.prepare("unrelated", operation="other")
         self.assertEqual(self.requests[-1]["history"], [])
 
+    def test_recover_original_work_without_reissuing_or_recomputing_route(self):
+        brief = "DEV • SYN-3 • Original assignment"
+        pin = self.prepare("recover", role="DEV", brief=brief)
+        self.record(pin, outcome="failed")
+        project = guidance._config(self.root)[0]
+        with guidance._history(project) as db:
+            db.execute("DROP TABLE pin_work")
+            before = list(db.execute("SELECT * FROM results"))
+        values = dict(kind="recover-work-v1", assignment_id=pin["assignment_id"], goal_id="recover",
+                      prompt=pin["prompt"], brief=brief)
+        proof = self.root / "scope.json"
+        for change in (dict(goal_id="other"), dict(assignment_id="c"*64),
+                       dict(prompt="changed"), dict(brief=brief.replace("3", "4"))):
+            write(proof, dict(values, **change))
+            proof.chmod(0o600)
+            with self.assertRaises(ValueError):
+                guidance.record(self.root, proof)
+        write(proof, values)
+        proof.chmod(0o644)
+        with self.assertRaises(ValueError):
+            guidance.record(self.root, proof)
+        proof.chmod(0o600)
+        self.tooling.write_text("guidance: {minimum: structured}\n")
+        for expected in (True, False):
+            self.assertEqual(guidance.record(self.root, proof)["recovered"], expected)
+        with guidance._history(project) as db:
+            self.assertEqual(list(db.execute("SELECT * FROM results")), before)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM pins").fetchone()[0], 1)
+        self.assertEqual(len(self.requests), 1)
+
+    def test_recovery_cannot_invent_an_untyped_ticket(self):
+        brief = "No task metadata"
+        pin = self.prepare("untyped", role="DEV", brief=brief)
+        proof = write(self.root / "untyped.json", dict(
+            kind="recover-work-v1", assignment_id=pin["assignment_id"], goal_id="untyped",
+            brief=brief, prompt=pin["prompt"]))
+        proof.chmod(0o600)
+        with self.assertRaisesRegex(ValueError, "no proven role"):
+            guidance.record(self.root, proof)
+        with guidance._history(guidance._config(self.root)[0]) as db:
+            self.assertFalse(db.execute("SELECT * FROM pin_work").fetchall())
+
     def test_work_digest_survives_exact_replay_without_persisting_the_brief(self):
         brief = "DEV • SYN-7821 • Private job"
         pin = self.prepare("scope", role="DEV", brief=brief)

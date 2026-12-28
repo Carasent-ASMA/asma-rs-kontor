@@ -1612,12 +1612,52 @@ def _same_work(text, role, task, outcome):
     return False
 
 
-def _unresolved_work(db, role, task):
-    """A failed direct assignment need not have a dispatch row or a visible seat.
+def _closed_orders(db):
+    """Derive closure from immutable supervised orders and effective verdicts only."""
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='dispatch' AND type='table'").fetchone():
+        return set()
+    closed = set()
+    for goal, body in db.execute(
+        "SELECT goal,body FROM dispatch WHERE json_type(body,'$.correction_proof')='object'"
+    ):
+        state = direct._mapping(json.loads(body, object_pairs_hook=direct._unique))
+        proof = state["correction_proof"]
+        chain = proof.get("lineage")
+        if not chain or not state.get("attempts"):
+            continue
+        attempt = state["attempts"][-1]
+        owner = proof.get("prior_owner")
+        worker = proof.get("agent_id")
+        identity = attempt.get("assignment_id")
+        slot = state.get("slot")
+        if not (owner and worker and identity and slot and attempt.get("accepted_id")
+                and proof.get("round") == len(chain) and chain[-1][1] == proof.get("failed_goal_id")
+                and chain[-1][2] == proof.get("evidence")
+                and _linked_success(state, chain, identity, worker, slot, owner)
+                and _verified_elsewhere(db, attempt, goal)):
+            continue
+        # A changed or newly reassessed verdict cannot be absorbed by an
+        # earlier success. Each original evidence digest must still match.
+        members = set()
+        for prior, earlier, digest in chain:
+            result = db.execute("""SELECT r.outcome,r.evidence_hash,a.original_evidence_hash,a.evidence_hash
+                                   FROM pins p JOIN results r USING(assignment_id)
+                                   LEFT JOIN reassessments a USING(assignment_id)
+                                   WHERE p.assignment_id=? AND p.goal_id=?""", (prior, earlier)).fetchone()
+            if not result or _effective_result(*result) != ("failed", digest) or prior in members:
+                break
+            members.add(prior)
+        else:
+            closed.update(members)
+            closed.add(identity)
+    return closed
 
-    Account for every applicable adverse result, including reassessments,
-    from the same transaction as the final decision. A missing legacy key
-    can only be resolved by matching the original order in allowed history.
+
+def _unresolved_work(db, role, task, current, closed):
+    """Read pins first. Neither missing results nor missing workers prove non-delivery.
+
+    Account for uncertain delivery, adverse results and reassessments in
+    the final transaction. Use only original orders to resolve old scope.
     """
     scoped = db.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='pin_work'"
@@ -1629,12 +1669,14 @@ def _unresolved_work(db, role, task):
     ).fetchone()
     rows = db.execute(f"""SELECT p.assignment_id,p.goal_id,p.prompt_hash,r.outcome,r.evidence_hash,
                                   a.original_evidence_hash,a.evidence_hash,{fields}
-                           FROM results r JOIN pins p USING(assignment_id)
+                           FROM pins p LEFT JOIN results r USING(assignment_id)
                            LEFT JOIN reassessments a USING(assignment_id) {join}
-                           WHERE r.outcome!='verified' OR a.assignment_id IS NOT NULL""")
+                           WHERE r.outcome IS NULL OR r.outcome!='verified' OR a.assignment_id IS NOT NULL""")
     required = set()
     key = guidance.work_hash(role, task)
     for identity, goal, prompt, outcome, evidence, original, revised, work, pinned in rows:
+        if identity in closed or (goal == current and outcome is None):
+            continue
         if work is not None:
             require(prompt == pinned, "Changed assignment history proof.")
             if work != key:
@@ -1653,12 +1695,12 @@ def _unresolved_work(db, role, task):
     return required
 
 
-def _verified_elsewhere(db, attempt):
+def _verified_elsewhere(db, attempt, goal):
     row = db.execute("""SELECT r.outcome,r.evidence_hash,a.original_evidence_hash,a.evidence_hash
                         FROM results r JOIN pins p USING(assignment_id)
                         LEFT JOIN reassessments a USING(assignment_id)
-                        WHERE p.assignment_id=? AND p.prompt_hash=?""",
-                     (attempt.get("assignment_id"), attempt.get("prompt_hash"))).fetchone()
+                        WHERE p.assignment_id=? AND p.prompt_hash=? AND p.goal_id=?""",
+                     (attempt.get("assignment_id"), attempt.get("prompt_hash"), goal)).fetchone()
     return row is not None and _effective_result(*row)[0] == "verified"
 
 
@@ -1666,6 +1708,7 @@ def _slot_orders(db, slot, current, role, task):
     if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='dispatch'").fetchone():
         return {}
     orders = {}
+    closed = _closed_orders(db)
     for goal, body in db.execute(
         """SELECT goal,body FROM dispatch WHERE goal!=? AND
            (json_extract(body,'$.slot')=? OR json_extract(body,'$.attempts[#-1].work_key[1]')=?)
@@ -1678,7 +1721,9 @@ def _slot_orders(db, slot, current, role, task):
         if row.get("slot") != slot:
             prior_role, _ = row["attempts"][-1]["work_key"]
             if prior_role in _writer_roles(role):
-                require(row.get("phase") == "accepted" and _verified_elsewhere(db, row["attempts"][-1]),
+                attempt = row["attempts"][-1]
+                require(row.get("phase") == "accepted" and (
+                    attempt.get("assignment_id") in closed or _verified_elsewhere(db, attempt, goal)),
                         "Missing history proof for a change of workspace.")
             continue
         require(row.get("phase") == "accepted" and row.get("attempts"),
@@ -1727,7 +1772,10 @@ def _reconcile_orders(project, place, validated, owner, current, reserved, *,
     """Match dispatch order to complete timelines. Re-read results after native I/O."""
     slot, worker = validated["slot"], validated["agent_id"]
     role, task = validated["role"], place["task"]
-    orders = _ledger_read(project, lambda db: _slot_orders(db, slot, current, role, task))
+    def snapshot(db):
+        db.execute("BEGIN")
+        return _slot_orders(db, slot, current, role, task), _closed_orders(db)
+    orders, completed = _ledger_read(project, snapshot)
     agents = _matching_workers(place, role)
     require(worker in agents, "Missing current worker history proof.")
     deliveries = {}
@@ -1736,7 +1784,7 @@ def _reconcile_orders(project, place, validated, owner, current, reserved, *,
         message = attempt["accepted_id"]
         require(message not in deliveries, "Duplicate accepted dispatch identity.")
         deliveries[message] = attempt["assignment_id"]
-        if attempt.get("work_key", [role, task]) == [role, task]:
+        if attempt.get("work_key", [role, task]) == [role, task] and attempt["assignment_id"] not in completed:
             require(attempt["agent_id"] in agents, "Missing dispatched worker history proof.")
     timelines = {}
     for agent in sorted(agents):
@@ -1749,7 +1797,9 @@ def _reconcile_orders(project, place, validated, owner, current, reserved, *,
         if not db.in_transaction:
             db.execute("BEGIN")
         require(orders == _slot_orders(db, slot, current, role, task), "Dispatch history changed during readback.")
-        unresolved = _unresolved_work(db, role, task)
+        closed = _closed_orders(db)
+        require(closed == completed, "Changed closure history proof.")
+        unresolved = _unresolved_work(db, role, task, current, closed)
         relevant = set()
         hints = []
         latest = None
@@ -1820,7 +1870,7 @@ def _reconcile_orders(project, place, validated, owner, current, reserved, *,
                             "Timeline does not match the accepted dispatch.")
                     seen.append(goal)
                     recoveries = _recovery_inputs(row)
-                related = _same_work(text, role, task, outcome)
+                related = identity not in closed and _same_work(text, role, task, outcome)
                 if pending_owner:
                     require(not related and sender == pending_owner, "Unconfirmed readiness history proof.")
                     pending_owner = None
@@ -1836,7 +1886,7 @@ def _reconcile_orders(project, place, validated, owner, current, reserved, *,
                 seen_ids.add(identity)
                 if agent == worker:
                     latest = identity
-                if row:
+                if row and identity not in closed:
                     relevant.add(goal)
                 if outcome == "failed":
                     outstanding.append([identity, goal, evidence])
@@ -1852,7 +1902,11 @@ def _reconcile_orders(project, place, validated, owner, current, reserved, *,
                         "A later order superseded the named failure.")
             require(outstanding == (_lineage(validated["history"]) if agent == worker else []),
                     "Ordinary correction or later reassessment lacks a complete history proof.")
-        require(not unresolved, "Missing history proof for an unresolved prior assignment.")
+        if unresolved:
+            raise DispatchError(
+                "Missing history proof for an unresolved prior assignment. Reconcile the original "
+                "pin with its owner before retrying: " + min(unresolved)
+            )
         sequence = [goal for goal in orders if goal in relevant]
         if validated["failed_goal_id"] in orders:
             require(sequence and sequence[-1] == validated["failed_goal_id"],

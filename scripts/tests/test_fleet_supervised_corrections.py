@@ -1500,6 +1500,69 @@ class SupervisedCorrectionTests(unittest.TestCase):
     def test_archived_direct_other_workspace(self):
         self.ordinary_reuse("prior-workspace")
 
+    def test_pending_missing_role(self):
+        self.ordinary_reuse("pending-hidden")
+
+    def test_pending_moved_worker(self):
+        self.ordinary_reuse("pending-moved")
+
+    def test_pending_other_task(self):
+        self.ordinary_reuse("other-pending")
+
+    def test_legacy_recovered_other_task(self):
+        self.ordinary_reuse("other-restored")
+
+    def test_closed_prior_workspace(self):
+        self.separate_after_verified(moved=True)
+
+    def test_closed_prior_same_workspace(self):
+        self.separate_after_verified(moved=False)
+
+    def test_reassessed_prior_workspace(self):
+        self.separate_after_verified(moved=True, reverse=True)
+
+    def separate_after_verified(self, *, moved, reverse=False):
+        first = self.make_native_case(hints=(), original_goal="first-build", correction_goal="first-repair")
+        self.assertEqual(self.deliver(first["assignment"], first["placement"])["status"], "accepted")
+        self.finish(first["worker"], "Completed correction.")
+        self.world.write()
+        fixed = self.commit_file("fixed.txt", "fixed")
+        self.record("first-repair", executor=first["worker"], outcome="verified", evidence={"revision": fixed})
+        if reverse:
+            self.reassess("first-repair")
+        self.world.archive_worker(first["worker"])
+        self.original_commit = fixed
+        later = self.make_native_case(hints=(), original_goal="later-build", correction_goal="later-repair",
+                                     rejected_name="second.txt", rejected_text="new work")
+        self.assertNotEqual(first["worker"], later["worker"])
+        if moved:
+            inspect = self.world.paseo
+
+            def workspace(args):
+                response = inspect(args)
+                if args[:2] == ["workspace", "ls"]:
+                    spaces = json.loads(response.stdout)
+                    spaces[0]["workspaceId"] = "w2"
+                    response.stdout = json.dumps(spaces)
+                return response
+
+            self.enterContext(patch.object(self.world, "paseo", side_effect=workspace))
+            self.world.agents[later["worker"]]["workspaceId"] = "w2"
+            data = json.loads(later["placement"].read_text())
+            data["workspace_id"] = "w2"
+            data["correction"]["slot"] = d.guidance._hash(["p", "w2"])
+            later["placement"].write_text(json.dumps(data))
+        self.world.write()
+        before = len(self.world.requests())
+        if reverse:
+            with self.assertRaisesRegex(ValueError, "history proof"):
+                self.deliver(later["assignment"], later["placement"])
+            self.assertEqual(len(self.world.requests()), before)
+        else:
+            result = self.deliver(later["assignment"], later["placement"])
+            self.assertEqual(result["status"], "accepted")
+            self.assertEqual(len(self.world.requests()), before + 2)
+
     def test_continuity_missing_role(self):
         self.ordinary_reuse("missing-role")
 
@@ -1612,6 +1675,7 @@ class SupervisedCorrectionTests(unittest.TestCase):
             "changed-role-verified", "other-hint", "other-restart", "other-lead", "other-unknown",
             "other-failed", "legacy-moved",
         )
+        historical = historical or outcome in ("pending-hidden", "pending-moved", "other-pending", "other-restored")
         if historical:
             previous = str(uuid.uuid4())
             prior_role = "SWE" if outcome in ("prior-role", "changed-role-verified") else "DEV"
@@ -1633,6 +1697,22 @@ class SupervisedCorrectionTests(unittest.TestCase):
                 prior_seat["workspaceId"] = "old-workspace"
             if outcome == "prior-label":
                 del prior_seat["labels"]["task"]
+            if outcome in ("pending-hidden", "pending-moved", "other-pending", "other-restored"):
+                with d.guidance._history(d.guidance._config(self.root)[0]) as db:
+                    if outcome == "other-restored":
+                        db.execute("DELETE FROM pin_work WHERE assignment_id=?", (prepared["assignment_id"],))
+                    else:
+                        db.execute("DELETE FROM results WHERE assignment_id=?", (prepared["assignment_id"],))
+                if outcome != "pending-hidden":
+                    prior_seat["workspaceId"] = "w0"
+                else:
+                    prior_seat["labels"]["role"] = "QA"
+                if outcome == "other-restored":
+                    recovery = self.root / "scope-recovery.json"
+                    recovery.write_text(json.dumps(dict(kind="recover-work-v1", goal_id="prior-direct",
+                        assignment_id=prepared["assignment_id"], brief=brief, prompt=prepared["prompt"])))
+                    recovery.chmod(0o600)
+                    self.assertTrue(d.guidance.record(self.root, recovery)["recovered"])
             if outcome == "missing-role":
                 del prior_seat["labels"]["role"]
             if outcome == "reader-label":
@@ -1792,7 +1872,7 @@ class SupervisedCorrectionTests(unittest.TestCase):
             self.assertEqual(len(self.world.requests()), before + 1)
         elif outcome in ("verified", "late", "control", "repeat", "hint", "archived-success", "restart", "zero", "zero-before",
                          "other-restart", "other-hint", "other-lead", "other-failed", "moved-verified",
-                         "changed-role-verified"):
+                         "changed-role-verified", "other-pending", "other-restored"):
             expected_workers = set(self.world.agents)
             self.assertEqual(self.deliver(assignment, placement, binding=binding)["status"], "accepted")
             self.assertEqual(self.state("explicit-03")["attempts"][-1]["agent_id"], worker)
