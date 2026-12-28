@@ -355,6 +355,8 @@ class Watcher:
         return proof
 
     def _selected(self) -> Path:
+        if isinstance(self.tracker, Project):
+            return self.tracker.selected()
         if not self.tracker.selector.is_absolute():
             raise ValueError("Expected an absolute watcher selector.")
         _owned(self.tracker.selector, private=True)

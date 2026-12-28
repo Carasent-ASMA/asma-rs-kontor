@@ -77,19 +77,36 @@ pub fn resolve_with(
     flag: Option<&Path>,
     cwd: Option<&Path>,
 ) -> Result<Selection, String> {
-    let flag = flag.filter(|path| !path.as_os_str().is_empty());
-    let environment = lookup("KONTOR_CONFIG_DIR")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from);
+    let expand = |path: &Path| -> Result<PathBuf, String> {
+        if path.as_os_str().is_empty() {
+            return Err("--config-dir requires a folder".into());
+        }
+        if let Ok(tail) = path.strip_prefix("~") {
+            return lookup("HOME")
+                .map(PathBuf::from)
+                .filter(|home| home.is_absolute())
+                .map(|home| home.join(tail))
+                .ok_or_else(|| "HOME must be an absolute path".into());
+        }
+        Ok(path.to_path_buf())
+    };
     if let Some(path) = flag {
         return Ok(Selection {
-            root: explicit_root(path, cwd)?,
+            root: explicit_root(&expand(path)?, cwd)?,
             origin: Origin::Flag,
             registration: None,
             project: None,
         });
     }
-    if let Some(path) = environment {
+    if let Some(value) = lookup("KONTOR_CONFIG_DIR") {
+        let value = value
+            .to_str()
+            .ok_or("KONTOR_CONFIG_DIR is not valid UTF-8")?
+            .trim();
+        if value.is_empty() {
+            return registered_config(&lookup, cwd);
+        }
+        let path = expand(Path::new(value))?;
         return Ok(Selection {
             root: explicit_root(&path, cwd)?,
             origin: Origin::Environment,
@@ -116,6 +133,8 @@ fn explicit_root(selected: &Path, cwd: Option<&Path>) -> Result<PathBuf, String>
     } else {
         return Err("selected config folder does not exist or cannot be read".to_owned());
     };
+    // Drop trailing slash and dot without folding parent traversal across links.
+    let candidate: PathBuf = candidate.components().collect();
     if candidate.is_symlink() {
         return Err(format!(
             "selected config folder is a link: {}",
@@ -213,9 +232,11 @@ fn registered_config(
     records.sort();
     let mut candidates = BTreeMap::new();
     let mut missing = Vec::new();
+    let mut tracked = Vec::new();
     for record in records {
         let registration = read_registration(&record)?;
         if registration.source != "local" {
+            tracked.push(registration.config_dir);
             continue;
         }
         match verified_folder(registration)? {
@@ -240,6 +261,7 @@ fn registered_config(
         }
         return Err(UNREGISTERED.to_owned());
     }
+    missing.extend(tracked);
     let choices: Vec<&Candidate> = candidates.values().collect();
     // An offline registration still owns its scope. With more than one
     // registration, demand positive workspace evidence even for the last survivor.
@@ -253,14 +275,13 @@ fn registered_config(
         });
     }
     let chosen = choose_registered(cwd, &choices)?;
-    if let (Some(here), Some(root)) = (cwd, project_root(chosen)) {
-        if missing
+    // An unavailable config can sit several levels below its catalog.
+    if let Some(root) = project_root(chosen)
+        && missing
             .iter()
-            .filter_map(|folder| folder.parent())
-            .any(|parent| parent.starts_with(&root) && here.starts_with(parent))
-        {
-            return Err("a matching project is unavailable; choose one with --config-dir".into());
-        }
+            .any(|path| path != &chosen.root && path.starts_with(&root))
+    {
+        return Err("a matching project is unavailable; choose one with --config-dir".into());
     }
     Ok(Selection {
         root: chosen.root.clone(),

@@ -597,9 +597,13 @@ def test_folder_is_only_guessed_when_one_is_registered(kontor, monkeypatch, caps
     other.bind()
     code, out, _ = standalone(monkeypatch, capsys, "apply")
     assert code == 1 and "2 registered private folders" in json.loads(out)["reason"]
-    # A folder that no longer exists, or that follows a repository, is no choice.
+    # One remaining folder is insufficient without evidence of its workspace.
     other.config.rename(kontor.state / "gone")
-    assert standalone(monkeypatch, capsys, "apply")[0] == 0
+    before = kontor.project.selector.read_bytes()
+    code, out, _ = standalone(monkeypatch, capsys, "apply")
+    assert code == 1 and "--config-dir" in json.loads(out)["reason"]
+    assert kontor.project.selector.read_bytes() == before
+    assert standalone(monkeypatch, capsys, "--config-dir", str(kontor.config), "apply")[0] == 0
     record = json.loads(kontor.project.record.read_text())
     kontor.project.record.write_text(json.dumps(dict(record, source="tracked")))
     code, out, _ = standalone(monkeypatch, capsys, "apply")

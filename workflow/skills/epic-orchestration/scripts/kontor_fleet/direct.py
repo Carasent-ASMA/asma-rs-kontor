@@ -137,6 +137,28 @@ class _UniqueKeyLoader(getattr(yaml, "CSafeLoader", yaml.SafeLoader)):
         return super().construct_mapping(node, deep=deep)
 
 
+class _EntryLoader(_UniqueKeyLoader):
+    """Match Rust YAML scalar types for the project entry only."""
+
+    def resolve(self, kind, value, implicit):
+        tag = super().resolve(kind, value, implicit)
+        if kind is yaml.ScalarNode and implicit[0]:
+            if (tag == "tag:yaml.org,2002:timestamp"
+                    or (tag == "tag:yaml.org,2002:bool" and value.lower() not in {"true", "false"})
+                    or (tag in {"tag:yaml.org,2002:int", "tag:yaml.org,2002:float"}
+                        and ("_" in value or ":" in value))):
+                return "tag:yaml.org,2002:str"
+        return tag
+
+
+def load_entry(data: bytes) -> dict:
+    """Keep policy and tooling YAML on their existing loaders."""
+    try:
+        return _mapping(yaml.load(data, Loader=_EntryLoader))
+    except yaml.YAMLError:
+        raise DirectRouteError("Invalid YAML configuration.") from None
+
+
 @lru_cache(maxsize=32)
 def _parsed(data: bytes) -> object:
     return yaml.load(data, Loader=_UniqueKeyLoader)

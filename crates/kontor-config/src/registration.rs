@@ -9,27 +9,61 @@ use std::fs::{self, File};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
-use serde::de::{Error as _, MapAccess, Visitor};
+use serde::de::{Deserialize, Deserializer, Error as _, MapAccess, SeqAccess, Visitor};
 use serde_json::Value as Json;
 
 /// Registration keys must be unambiguous, including in legacy records.
 struct Fields;
+struct Field(Json);
+
+impl<'de> Deserialize<'de> for Field {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(Fields).map(Field)
+    }
+}
 
 impl<'de> Visitor<'de> for Fields {
-    type Value = serde_json::Map<String, Json>;
+    type Value = Json;
+
+    fn visit_str<E>(self, value: &str) -> Result<Json, E> {
+        Ok(value.into())
+    }
+    fn visit_bool<E>(self, value: bool) -> Result<Json, E> {
+        Ok(value.into())
+    }
+    fn visit_unit<E>(self) -> Result<Json, E> {
+        Ok(Json::Null)
+    }
+    fn visit_u64<E>(self, value: u64) -> Result<Json, E> {
+        Ok(value.into())
+    }
+    fn visit_i64<E>(self, value: i64) -> Result<Json, E> {
+        Ok(value.into())
+    }
+    fn visit_f64<E>(self, value: f64) -> Result<Json, E> {
+        Ok(value.into())
+    }
+
+    fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Json, S::Error> {
+        let mut items = Vec::new();
+        while let Some(Field(value)) = seq.next_element()? {
+            items.push(value);
+        }
+        Ok(Json::Array(items))
+    }
 
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("a project registration object")
     }
 
     fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
-        let mut fields = Self::Value::new();
-        while let Some((key, value)) = map.next_entry::<String, Json>()? {
+        let mut fields = serde_json::Map::new();
+        while let Some((key, Field(value))) = map.next_entry::<String, Field>()? {
             if fields.insert(key, value).is_some() {
                 return Err(M::Error::custom("duplicate registration field"));
             }
         }
-        Ok(fields)
+        Ok(Json::Object(fields))
     }
 }
 
@@ -141,8 +175,18 @@ pub fn read_registration(record: &Path) -> Result<Registration, String> {
         .and_then(Json::as_str)
         .filter(|value| matches!(*value, "local" | "tracked"))
         .ok_or_else(|| format!("project record is unreadable: {}", record.display()))?;
+    if let Some(pin) = object.get("pending_snapshot")
+        && (source != "local" || !pin.as_str().is_some_and(is_sha256))
+    {
+        return Err(format!("invalid pending snapshot: {}", record.display()));
+    }
     let folder = PathBuf::from(config_dir);
-    if !folder.is_absolute() {
+    if !folder.is_absolute()
+        || folder.components().collect::<PathBuf>().as_os_str() != folder.as_os_str()
+        || folder
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+    {
         return Err(format!(
             "project record does not name an absolute folder: {}",
             record.display()

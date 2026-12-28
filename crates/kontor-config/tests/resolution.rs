@@ -499,3 +499,82 @@ fn ambiguous_record_or_linked_registration_is_rejected() {
     std::os::unix::fs::symlink(outside, dir).unwrap();
     assert!(read_registration(&record).is_err());
 }
+
+#[test]
+fn missing_nested_or_tracked_project_never_inherits_another_default() {
+    let world = World::new();
+    let outer = world.project("outer", "OUTER", &[("project", "org/outer")], true);
+    let inner = outer.root.join("inner");
+    fs::create_dir_all(&inner).unwrap();
+    world.register("outer", &outer);
+    let other = world.project("other", "OTHER", &[("project", "org/other")], true);
+    world.record(
+        "other",
+        json!({"source":"local","project":other.identity,"config_dir":inner.join("ops/kontor")}),
+    );
+    assert!(world.resolve(None, Some(&inner)).is_err());
+    world.record(
+        "other",
+        json!({"source":"tracked","project":other.identity,"config_dir":other.config}),
+    );
+    assert!(world.resolve(None, Some(&other.root)).is_err());
+    assert_eq!(
+        world.resolve(None, Some(&outer.root)).unwrap().root,
+        outer.config
+    );
+}
+
+#[test]
+fn reject_ambiguous_record_extensions_and_invalid_publication() {
+    let world = World::new();
+    let p = world.project("one", "ONE", &[("project", "org/one")], true);
+    let record = world.register("one", &p);
+    let raw = fs::read_to_string(&record).unwrap();
+    for extension in [
+        r#""extra":[{"x":1,"x":2}]"#,
+        r#""pending_snapshot":"unknown""#,
+        r#""extra":1e400"#,
+    ] {
+        fs::write(&record, format!("{{{extension},{}", &raw[1..])).unwrap();
+        assert!(read_registration(&record).is_err(), "{extension}");
+    }
+    fs::write(&record, raw.replace("/", "//")).unwrap();
+    assert!(read_registration(&record).is_err());
+}
+
+#[test]
+fn explicit_inputs_share_physical_path_and_home_semantics() {
+    let world = World::new();
+    let p = world.project("one", "ONE", &[("project", "org/one")], true);
+    let alias = world.home.join("link");
+    symlink(&p.config, &alias).unwrap();
+    for name in ["link/", "link/.", ""] {
+        assert!(
+            world
+                .resolve(Some(Path::new(name)), Some(&world.home))
+                .is_err()
+        );
+    }
+    assert_eq!(
+        world
+            .resolve(Some(Path::new("link/../config")), Some(&world.home))
+            .unwrap()
+            .root,
+        p.config
+    );
+    fs::create_dir(world.home.join("config")).unwrap();
+    let lookup = world.lookup();
+    let selected = resolve_with(
+        |name| {
+            if name == "KONTOR_CONFIG_DIR" {
+                Some(" ~/config ".into())
+            } else {
+                lookup(name)
+            }
+        },
+        None,
+        Some(&p.root),
+    )
+    .unwrap();
+    assert_eq!(selected.root, world.home.join("config"));
+}

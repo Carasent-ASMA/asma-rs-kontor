@@ -433,6 +433,71 @@ def test_missing_workspace_never_selects_a_foreign_default(tmp_path, monkeypatch
     assert enrolled() == (tmp_path / "TWO/config").resolve()
 
 
+@pytest.mark.parametrize("tracked", [False, True])
+def test_nested_or_tracked_project_never_inherits_parent(tmp_path, monkeypatch, tracked):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path.resolve()))
+    for key, root in [("OUTER", tmp_path/"outer"), ("INNER", tmp_path/"outer/app")]:
+        config = configure(root / "ops/kontor", key).resolve()
+        (root / "modules.yml").write_text("modules: []\n")
+        file = config / "orchestration/orchestration.yml"
+        doc = yaml.safe_load(file.read_text())
+        doc["project"]["repository_catalog"] = "modules.yml"
+        file.write_text(yaml.safe_dump(doc))
+        owner = Project(config)
+        owner.bind()
+    if tracked:
+        write_record(owner, dict(binding_record(owner), source="tracked"))
+    else:
+        config.rename(config.with_name("offline"))
+    monkeypatch.chdir(root)
+    with pytest.raises(SelectionError):
+        enrolled()
+
+
+@pytest.mark.parametrize("first", [True, False])
+def test_interrupted_publication_keeps_old_selection(tmp_path, monkeypatch, first):
+    from kontor_fleet import registration
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path.resolve()))
+    old = Project(configure(tmp_path / "old", "ONE").resolve())
+    if not first:
+        before = old.bind()
+    new = Project(configure(tmp_path / "new", "ONE").resolve())
+    (new.config / "changed.yml").write_text("new: true\n")
+    def interrupt(*args):
+        if not first:
+            assert old.selected() == before
+        raise KeyboardInterrupt
+    with monkeypatch.context() as local:
+        local.setattr(registration, "write", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            new.bind(rebind=True)
+    if first:
+        assert not new.selector.exists() and not new.record.exists()
+    else:
+        assert enrolled() == old.config and old.selected() == before
+    assert new.bind(rebind=True) == new.selected()
+
+
+def test_interrupted_selector_mirror_recovers_committed_snapshot(tmp_path, monkeypatch):
+    from kontor_fleet import tracking
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path.resolve()))
+    old = Project(configure(tmp_path / "old", "ONE").resolve())
+    before = old.bind()
+    new = Project(configure(tmp_path / "new", "ONE").resolve())
+    (new.config / "changed.yml").write_text("new: true\n")
+    def interrupt(*args):
+        raise KeyboardInterrupt
+    with monkeypatch.context() as local:
+        local.setattr(tracking, "write_selection", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            new.bind(rebind=True)
+    assert enrolled() == new.config
+    committed = new.selected()
+    assert committed != before
+    assert new.bind() == new.selected() == committed
+    assert new.selector.read_text().strip() == str(committed)
+
+
 def test_rebind_readers_never_see_failed_proposal(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path.resolve()))
     old = Project(configure(tmp_path / "old", "ONE").resolve())
@@ -478,5 +543,40 @@ def test_invalid_source_and_linked_project_are_refused(tmp_path, monkeypatch):
     outside = tmp_path / "outside"
     project.state.rename(outside)
     project.state.symlink_to(outside)
+    with pytest.raises(SelectionError):
+        enrolled()
+
+
+@pytest.mark.parametrize("key", ["ON", "NO", "2026-12-28", "1_000"])
+def test_identity_uses_yaml_core_strings(tmp_path, monkeypatch, key):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path.resolve()))
+    config = configure(tmp_path / "one", "ONE").resolve()
+    entry = config / "orchestration/orchestration.yml"
+    entry.write_text(entry.read_text().replace("key: ONE", f"key: {key}").replace("org/ONE", "yes"))
+    project = Project(config)
+    project.bind()
+    assert enrolled() == config
+    entry.write_text(entry.read_text().replace(f"key: {key}", f"key: '{key}'").replace(": yes", ": 'yes'"))
+    assert Project(config).identity == project.identity
+
+
+def test_explicit_input_preserves_parent_traversal_and_refuses_empty(tmp_path, monkeypatch):
+    from kontor_fleet.__main__ import _resolved_input
+    config = configure(tmp_path / "inner/config", "ONE").resolve()
+    (tmp_path / "link").symlink_to(config)
+    assert _resolved_input(tmp_path / "link/../config") == config
+    monkeypatch.setattr(sys, "argv", ["kontor_fleet", "--config-dir", "", "show"])
+    with pytest.raises(SystemExit) as refused:
+        main()
+    assert refused.value.code == 2
+
+
+@pytest.mark.parametrize("extension", ['"extra": [{"x":1,"x":2}]', '"extra":NaN',
+                                       '"extra":1e400', '"pending_snapshot":"unknown"'])
+def test_invalid_extra_fields_fail_closed(tmp_path, monkeypatch, extension):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path.resolve()))
+    project = Project(configure(tmp_path / "one", "ONE").resolve())
+    project.bind()
+    project.record.write_text("{" + extension + "," + project.record.read_text()[1:])
     with pytest.raises(SelectionError):
         enrolled()

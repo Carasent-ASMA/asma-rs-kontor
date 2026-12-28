@@ -34,8 +34,9 @@ When several local projects are registered, a command selects the registered
 folder whose `project.repository_catalog` workspace is the deepest ancestor of
 the current folder. Otherwise it refuses and names all candidate folders.
 A missing local registration still counts when checking ambiguity. Selecting
-a surviving project requires a positive workspace match. Tracked registrations
-remain separate from local defaults. A plain fleet show reads the selected pin.
+a surviving project requires a positive workspace match. If an unavailable or
+tracked folder is inside that workspace, choose the folder explicitly. Tracked
+registrations remain separate from local defaults. A plain fleet show reads the selected pin.
 Use show --sync to refresh it. An explicit path may traverse a machine alias in
 an ancestor directory. The named configuration folder itself must be real.
 
@@ -56,6 +57,7 @@ existing project state root. Schema version 1 carries:
 | `config_dir` | Absolute configuration folder recorded by the owner. The live folder must still canonicalize to this exact path. |
 | `project` | 64-character lowercase SHA-256 digest of compact, sorted JSON `{"key": project.key, "resource_roots": project.resource_roots}` from `orchestration/orchestration.yml`. The identity deliberately excludes the folder path so an explicit rebind can move a project while keeping its state and retained snapshots. |
 | `source` | `local` or `tracked`. |
+| `pending_snapshot` | Optional local snapshot digest while the selector mirror is being updated. |
 
 Tracked bindings keep their existing `repo`, `branch`, `config_path`, `origin`
 and `shared_fleet` fields. A record is a regular file owned by the effective
@@ -76,10 +78,15 @@ schema version 1. Repeating the same binding is idempotent and upgrades a legacy
 unversioned record to version 1. Changing `config_dir`, `source`,
 `shared_fleet`, repository or branch requires explicit `--rebind`
 (`bind(rebind=True)`); without it the existing record is left byte-for-byte
-unchanged. A failed rebind restores the previous record bytes atomically so a
-failed selection never leaves a new binding in place. Installation leaves the
-folder unselected until this explicit bind; `project-init` writes only the
-starter files.
+unchanged. Local binding validates a retained snapshot before replacing
+`source.json` with the new folder and its snapshot in one operation. An
+interruption before replacement leaves the old selection intact. After
+replacement, readers use `pending_snapshot` until the writer updates the
+selector and removes that field. A repeat bind or sync completes an
+interrupted update under the selection lock. Inspection never repairs state.
+
+Installation leaves the folder unselected until explicit bind. `project-init`
+writes only the starter files.
 
 `kontor fleet bind` accepts `--rebind`. In a terminal with no selected or
 registered folder, the workflow program prompts once for the configuration

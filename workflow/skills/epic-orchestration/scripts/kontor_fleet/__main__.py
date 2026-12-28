@@ -39,6 +39,12 @@ from .project import (  # noqa: E402
 )
 
 
+def _config_path(value: str) -> Path:
+    if not value:
+        raise ValueError("--config-dir needs PATH.")
+    return Path(value)
+
+
 class _Once(argparse.Action):
     def __call__(self, parser, namespace, values, option_string=None):
         if getattr(namespace, self.dest, None) is not None:
@@ -48,7 +54,7 @@ class _Once(argparse.Action):
 
 def _commands() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m kontor_fleet", description=__doc__, allow_abbrev=False)
-    parser.add_argument("--config-dir", type=Path, action=_Once, help="Required, except for apply and plan.")
+    parser.add_argument("--config-dir", type=_config_path, action=_Once, help="Required, except for apply and plan.")
     parser.add_argument("--project-key", action=_Once, help="Tracker project key; overrides the selected config folder's key.")
     commands = parser.add_subparsers(dest="action", required=True)
     checkpoint = commands.add_parser("checkpoint", allow_abbrev=False, help="Manage one Direct owner checkpoint.")
@@ -121,7 +127,7 @@ def _commands() -> argparse.ArgumentParser:
         help="Validate and project plan dependency graphs.",
         description="Commands: validate, sync, render, export and check-changes.",
     )
-    plan.add_argument("--config-dir", type=Path, action=_Once, dest="plan_config_dir")
+    plan.add_argument("--config-dir", type=_config_path, action=_Once, dest="plan_config_dir")
     plan.add_argument("--project-key", action=_Once, dest="plan_project_key")
     plan.add_argument("options", nargs=argparse.REMAINDER, metavar="operation")
     return parser
@@ -129,7 +135,7 @@ def _commands() -> argparse.ArgumentParser:
 
 def _plan_config_key(folder: Path) -> str:
     """Read only project.tracker.project_key from the selected config folder."""
-    folder = Path(folder).expanduser().resolve()
+    folder = _folder(_resolved_input(folder))
     entry = folder / "orchestration/orchestration.yml"
     if not entry.is_file():
         raise ValueError("selected config folder has no orchestration/orchestration.yml")
@@ -170,9 +176,9 @@ def _plan_arguments(args: argparse.Namespace) -> tuple[list[str], str | None]:
                 index += 1
                 if index >= len(options):
                     raise ValueError("--config-dir needs PATH.")
-                config_dir = Path(options[index])
+                config_dir = _config_path(options[index])
             else:
-                config_dir = Path(token.split("=", 1)[1])
+                config_dir = _config_path(token.split("=", 1)[1])
             index += 1
             continue
         if token == "--project-key" or token.startswith("--project-key="):
@@ -195,7 +201,7 @@ def _plan_arguments(args: argparse.Namespace) -> tuple[list[str], str | None]:
         if config_dir is None:
             selected = os.environ.get("KONTOR_CONFIG_DIR")
             if selected and selected.strip():
-                config_dir = Path(selected)
+                config_dir = Path(selected.strip())
         if config_dir is None:
             config_dir = enrolled()
         project_key = _plan_config_key(config_dir)
@@ -341,7 +347,7 @@ def _resolved_input(path: Path | None) -> Path | None:
     """
     if path is None:
         return None
-    absolute = Path(os.path.abspath(path.expanduser()))
+    absolute = path.expanduser().absolute()
     return absolute.parent.resolve() / absolute.name
 
 

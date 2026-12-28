@@ -59,7 +59,7 @@ def _config(config_dir: Path, *, include_settings: bool = False) -> tuple[str, d
     try:
         root = config_dir.resolve(strict=True)
         path = direct._reference(root, "orchestration/orchestration.yml")
-        data = direct._mapping(direct.load_settings(path.read_bytes()))
+        data = direct.load_entry(path.read_bytes())
         project = direct._mapping(data.get("project"))
         roots = direct._mapping(project.get("resource_roots"))
         if data.get("schema_version") != 1 or not roots:

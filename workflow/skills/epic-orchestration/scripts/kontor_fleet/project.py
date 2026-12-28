@@ -35,6 +35,10 @@ class Unregistered(SelectionError):
     """No verified local project registration is available."""
 
 
+class TrackedOnly(Unregistered):
+    """Local selection cannot substitute another source for tracked projects."""
+
+
 def _folder(path: Path) -> Path:
     if not path.is_absolute() or path.resolve(strict=True) != path or not path.is_dir():
         raise SelectionError("Expected an existing absolute directory without links.")
@@ -57,7 +61,7 @@ def _yaml(data: bytes) -> dict:
 
 
 def _fleet(root: Path) -> Path:
-    entry = _yaml(_regular(root / ENTRY))
+    entry = direct.load_entry(_regular(root / ENTRY))
     project = direct._mapping(entry.get("project"))
     if entry.get("schema_version") != 1 or entry.get("fleet") != project.get("fleet"):
         raise SelectionError("Inconsistent project configuration.")
@@ -133,7 +137,7 @@ def _catalog_name(project: dict) -> str | None:
 def _entry_identity(folder: Path) -> str:
     """The project identity from the entry alone, matching the Rust resolver."""
     try:
-        entry = _yaml(_regular(folder / ENTRY))
+        entry = direct.load_entry(_regular(folder / ENTRY))
         version = entry.get("schema_version")
         if type(version) is not int or version != 1:
             raise ValueError("unsupported orchestration schema_version")
@@ -163,7 +167,7 @@ def _entry_identity(folder: Path) -> str:
 
 def _workspace_root(folder: Path) -> Path | None:
     try:
-        entry = _yaml(_regular(folder / ENTRY))
+        entry = direct.load_entry(_regular(folder / ENTRY))
         project = direct._mapping(entry.get("project"))
     except (OSError, ValueError):
         return None
@@ -185,6 +189,7 @@ def enrolled() -> Path:
     """
     found: set[Path] = set()
     missing: set[Path] = set()
+    tracked: set[Path] = set()
     projects = _state_root() / "kontor/projects"
     try:
         entries = sorted(projects.iterdir())
@@ -197,9 +202,10 @@ def enrolled() -> Path:
         if not directory.is_dir() or not os.path.lexists(record):
             continue
         value = registration.read(record)
-        if value["source"] != "local":
-            continue
         folder = Path(value["config_dir"])
+        if value["source"] != "local":
+            tracked.add(folder)
+            continue
         try:
             info = folder.lstat()
         except FileNotFoundError:
@@ -234,10 +240,13 @@ def enrolled() -> Path:
         if missing:
             paths = ", ".join(str(path) for path in sorted(missing))
             raise SelectionError(f"Registered project config folder is missing: {paths}")
+        if tracked:
+            raise TrackedOnly("Tracked project present. Choose the folder with --config-dir.")
         raise Unregistered(
             "This computer has no registered private folders. Choose one with --config-dir."
         )
-    if len(found) == 1 and not missing:
+    unavailable = missing | tracked
+    if len(found) == 1 and not unavailable:
         return next(iter(found))
     cwd = Path.cwd().resolve()
     matches: list[tuple[int, Path]] = []
@@ -249,8 +258,10 @@ def enrolled() -> Path:
         deepest = max(depth for depth, _ in matches)
         best = [folder for depth, folder in matches if depth == deepest]
         if len(best) == 1:
-            if any(cwd.is_relative_to(path.parent) and len(path.parent.parts) >= deepest
-                   for path in missing):
+            # An offline folder may be several levels below its catalog.
+            # Never infer the scope from just the immediate parent.
+            root = Path(*cwd.parts[:deepest])
+            if any(path.is_relative_to(root) and path != best[0] for path in unavailable):
                 raise SelectionError("Matching project unavailable. Choose one with --config-dir.")
             return best[0]
     choices = ", ".join(str(folder) for folder in sorted(found))
@@ -437,7 +448,7 @@ class Project:
                 raise
 
     def _bind_local(self, source: dict, created: bool, rebind: bool) -> Path:
-        """Validate with the proposed profile privately. Publish source.json last."""
+        """Validate privately, then commit the binding and snapshot together."""
         with tracking.selection_lock(self.selector):
             if created:
                 if os.path.lexists(self.selector) or os.path.lexists(self.state / "releases/follow.json"):
@@ -456,21 +467,20 @@ class Project:
                         raise SelectionError("A tracked source requires a separate verified enrollment.")
                 elif not registration.is_legacy(existing):
                     return self.current(force=True, _locked=True)
-            previous = _regular(self.selector) if os.path.lexists(self.selector) else None
+            if os.path.lexists(self.selector):
+                _regular(self.selector)
             pin = self._local_pin(source)
-            changed = previous != f"{pin}\n".encode()
-            if changed:
-                tracking.write_selection(self.selector, pin)
-            try:
-                registration.write(self.record, source)
-            except (OSError, ValueError):
-                if changed:
-                    if previous is None:
-                        self.selector.unlink()
-                    else:
-                        registration.write_bytes(self.selector, previous)
-                raise
+            # source.json is the commit point. Until its compatibility mirror
+            # is durable, every reader can recover the selected pin here.
+            registration.write(self.record, dict(source, pending_snapshot=pin.name))
+            self._finish_publication(source, pin)
             return pin
+
+    def _finish_publication(self, source: dict, pin: Path) -> None:
+        """Idempotently complete an interrupted publish under the selector lock."""
+        if not os.path.lexists(self.selector) or _regular(self.selector) != f"{pin}\n".encode():
+            tracking.write_selection(self.selector, pin)
+        registration.write(self.record, registration.binding(source))
 
     def current(
         self, *, force: bool = False, before_select: Callable[[Path], None] | None = None,
@@ -494,10 +504,14 @@ class Project:
         with lock:
             if self._profile() != source:
                 raise SelectionError("Binding changed during selection.")
+            if "pending_snapshot" in source:
+                committed = self._retained(source["pending_snapshot"], source)
+                self._finish_publication(source, committed)
+                source = registration.binding(source)
             pin = self._local_pin(source)
             if before_select is not None:
                 before_select(pin)
-            if not self.selector.exists() or self.selector.read_text().strip() != str(pin):
+            if not os.path.lexists(self.selector) or _regular(self.selector) != f"{pin}\n".encode():
                 tracking.write_selection(self.selector, pin)
             return pin
 
@@ -527,12 +541,16 @@ class Project:
 
     def selected(self) -> Path:
         """Read the recorded selector without refreshing the source or writing a pin."""
-        _private(self.state)
+        source = self._profile()
+        if "pending_snapshot" in source:
+            return self._retained(source["pending_snapshot"], source)
         info = self.selector.lstat()
         if info.st_uid != os.getuid() or info.st_nlink != 1 or info.st_mode & 0o077:
             raise SelectionError("Unsafe project selector.")
         raw = _regular(self.selector).decode("utf-8").removesuffix("\n")
-        pin = self.retained(Path(raw).name)
+        pin = self._retained(Path(raw).name, source)
+        if self._profile() != source:
+            raise SelectionError("Binding changed during inspection.")
         if raw != str(pin):
             raise SelectionError("Invalid snapshot selector.")
         return pin
@@ -576,7 +594,7 @@ class Project:
     @staticmethod
     def check_admission(pin: Path) -> None:
         """Respect explicit project stops before a new grant or enrollment."""
-        project = direct._mapping(_yaml(_regular(pin / ENTRY))["project"])
+        project = direct._mapping(direct.load_entry(_regular(pin / ENTRY))["project"])
         if "capacity" in project:
             limits = direct._mapping(project["capacity"])
             for key in ("max_delivery_seats", "max_parallel_tasks", "start_admission"):

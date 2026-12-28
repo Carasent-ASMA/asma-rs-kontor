@@ -40,13 +40,25 @@ def validate(value: object) -> dict:
         raise SelectionError("Project registration has no usable config folder.")
     if not Path(folder).is_absolute():
         raise SelectionError("Project registration does not name an absolute folder.")
+    if folder.startswith("//") or str(Path(folder)) != folder or ".." in Path(folder).parts:
+        raise SelectionError("Project registration requires a canonical folder.")
     project = value.get("project")
     if not isinstance(project, str) or not _PROJECT_ID.fullmatch(project):
         raise SelectionError("Project registration has no valid project identity.")
     source = value.get("source")
     if not isinstance(source, str) or source not in {"local", "tracked"}:
         raise SelectionError("Project registration has an unknown source.")
+    if "pending_snapshot" in value and (
+        source != "local" or not isinstance(value["pending_snapshot"], str)
+        or not _PROJECT_ID.fullmatch(value["pending_snapshot"])
+    ):
+        raise SelectionError("Invalid pending snapshot.")
     return value
+
+
+def binding(value: dict) -> dict:
+    """A pending mirror is publication state, independent of the folder binding."""
+    return {k: v for k, v in value.items() if k != "pending_snapshot"}
 
 
 def is_legacy(value: dict) -> bool:
@@ -61,7 +73,7 @@ def with_version(value: dict) -> dict:
 
 def same_binding(left: dict, right: dict) -> bool:
     """Compare two registrations ignoring only a legacy missing version."""
-    return with_version(validate(left)) == with_version(validate(right))
+    return binding(with_version(validate(left))) == binding(with_version(validate(right)))
 
 
 def read(path: Path) -> dict:
@@ -80,6 +92,7 @@ def read(path: Path) -> dict:
         raise SelectionError(f"Project record is writable by group or others: {path}")
     try:
         value, _ = guidance._json(path, limit=MAX_RECORD_BYTES)
+        json.dumps(value, allow_nan=False)
     except (OSError, ValueError, guidance.GuidanceError):
         raise SelectionError(UNREADABLE_RECORD) from None
     return validate(value)
