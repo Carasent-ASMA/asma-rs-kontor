@@ -5527,7 +5527,10 @@ def _dispatch(
     def unavailable_routes():
         # Keep the exhausted sources out only on this proved continuation.
         proof = explicit_proof or state.get("correction_proof") or {}
-        return unavailable + failed + tuple(proof.get("retired", []))
+        # Preserve duplicate-input rejection while allowing a caller to name
+        # an account already excluded by the authenticated switch history.
+        blocked = unavailable + failed
+        return blocked + tuple(account for account in proof.get("retired", []) if account not in blocked)
 
     def correction_ready(attempt_value, route_value, closed=False):
         release_error = None

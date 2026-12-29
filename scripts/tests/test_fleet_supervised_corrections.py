@@ -576,6 +576,7 @@ class SupervisedCorrectionTests(unittest.TestCase):
         *,
         binding: str = BINDING_SWE,
         excluded: tuple[str, ...] = (),
+        unavailable: tuple[str, ...] = (),
         supervise: bool = True,
     ):
         self.world.write()
@@ -585,7 +586,7 @@ class SupervisedCorrectionTests(unittest.TestCase):
             binding,
             assignment,
             placement,
-            (),
+            unavailable,
             excluded,
             lambda *_: None,
             supervise=supervise,
@@ -2757,7 +2758,7 @@ class SupervisedCorrectionTests(unittest.TestCase):
         last = dict(keys, account="c", provider="last")
 
         def step(source, target, sid, dest):
-            return dict(accepted_id=dest, switch=dict(id=dest, source=source, target=target,
+            return dict(accepted_id=dest, switch=dict(id=dest, source=dict(source), target=dict(target),
                 session=sid, intent=dict(composed="order", blocks="proof"),
                 admission=dict(composed="order", session=dest,
                                destination=dict(target, blocks="proof"))))
@@ -2768,7 +2769,15 @@ class SupervisedCorrectionTests(unittest.TestCase):
                                  attempts=[step(keys, fresh, "first", "mid"), step(fresh, last, "mid", "end")]))
         intent = dict(last, agent_id="worker", failed_assignment_id="pin")
         self.assertEqual(d._admitted_route(row, intent)[1], ["a", "b"])
+        with self.assertRaises(d.DispatchError):
+            d._admitted_route(row, dict(intent, account="a"))
+        same = deepcopy(row)
+        switch = same["recovery"]["attempts"][-1]["switch"]
+        switch["target"]["provider"] = switch["admission"]["destination"]["provider"] = fresh["provider"]
+        with self.assertRaises(d.DispatchError):
+            d._admitted_route(same, dict(intent, provider=fresh["provider"]))
         for path in ("phase", "attempts.0.assignment_id", "attempts.0.agent_id", "watch_intent",
+                     "recovery.attempts.1.switch.source.account",
                      "switch_intent", "recovery.attempts.1.switch.session", "recovery.attempts.1.accepted_id",
                      "recovery.attempts.0.switch.admission.destination.model",
                      "recovery.attempts.0.switch.admission.destination.blocks",
@@ -2787,7 +2796,11 @@ class SupervisedCorrectionTests(unittest.TestCase):
     def test_failed_switched_writer_keeps_proof_and_uses_admitted_route(self):
         self.switched_writer(reject=True)
 
-    def switched_writer(self, *, reject):
+    @unittest.skipUnless(lead.HAS_FORMATTER and shutil.which("node"), "needs handoff formatter and Node")
+    def test_switched_account_also_explicitly_unavailable(self):
+        self.switched_writer(reject=True, explicit=True)
+
+    def switched_writer(self, *, reject, explicit=False):
         policy = POLICY.replace(
             f"{BINDING_SWE}: build", f"{BINDING_SWE}: chain-opencode"
         )
@@ -2884,7 +2897,8 @@ class SupervisedCorrectionTests(unittest.TestCase):
                 findings="Third failure", title="SWE • SYN-2 • Correct remaining findings", history=history,
                 round_number=3, expires_seconds=840, remaining_budget=840, failed_goal_id="next-round",
                 original_expires_at=case["intent"]["original_expires_at"])
-            self.assertEqual(self.deliver(job, place)["status"], "accepted")
+            unavailable = (case["route"]["account"],) if explicit else ()
+            self.assertEqual(self.deliver(job, place, unavailable=unavailable)["status"], "accepted")
             last = self.state("round-three")["attempts"][-1]
             self.assertEqual((last["agent_id"], last["provider"]), (worker, target["provider"]))
             return
