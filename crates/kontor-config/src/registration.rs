@@ -180,6 +180,26 @@ pub fn read_registration(record: &Path) -> Result<Registration, String> {
     {
         return Err(format!("invalid pending snapshot: {}", record.display()));
     }
+    if let Some(legacy) = object.get("legacy_watch_config_dir") {
+        let valid = source == "local"
+            && legacy.as_str().is_some_and(|value| {
+                let folder = Path::new(value);
+                !value.trim().is_empty()
+                    && !value.contains('\0')
+                    && !value.starts_with("//")
+                    && folder.is_absolute()
+                    && folder.components().collect::<PathBuf>().as_os_str() == folder.as_os_str()
+                    && !folder
+                        .components()
+                        .any(|part| part == std::path::Component::ParentDir)
+            });
+        if !valid {
+            return Err(format!(
+                "invalid legacy watcher configuration folder: {}",
+                record.display()
+            ));
+        }
+    }
     let folder = PathBuf::from(config_dir);
     if !folder.is_absolute()
         || folder.components().collect::<PathBuf>().as_os_str() != folder.as_os_str()

@@ -492,13 +492,19 @@ class Project:
     def _raw_profile(self, *, replacing_local: bool = False) -> dict:
         _private(self.state)
         value = registration.read(self.record)
+        legacy = registration.is_legacy(value)
+        stored_folder = value["config_dir"]
         try:
-            value["config_dir"] = str(_record_folder(Path(value["config_dir"])))
+            canonical = str(_record_folder(Path(stored_folder)))
         except (OSError, SelectionError, RuntimeError):
-            if not replacing_local or value["source"] != "local" or value["config_dir"] == str(self.config):
+            if not replacing_local or value["source"] != "local" or stored_folder == str(self.config):
                 raise
             # The old path supplies no authority. An explicit rebind still
             # requires the same registered identity and a verified new path.
+        else:
+            value["config_dir"] = canonical
+            if legacy and value["source"] == "local" and stored_folder != canonical:
+                value[registration.LEGACY_WATCH_CONFIG_DIR] = stored_folder
         if value["source"] == "tracked" and "repo" in value:
             value["repo"] = str(_record_folder(Path(value["repo"])))
         return value
@@ -630,6 +636,7 @@ class Project:
     def _bind_local(self, source: dict, created: bool, rebind: bool) -> Path:
         """Validate privately, then commit the binding and snapshot together."""
         with tracking.selection_lock(self.selector):
+            record_source = source
             if created:
                 if os.path.lexists(self.selector) or os.path.lexists(self.state / "releases/follow.json"):
                     raise SelectionError(_RETIRED)
@@ -645,16 +652,39 @@ class Project:
                         )
                     if existing["source"] != "local":
                         raise SelectionError("A tracked source requires a separate verified enrollment.")
-                elif not registration.is_legacy(existing) and existing == registration.read(self.record):
-                    return self.current(force=True, _locked=True)
+                else:
+                    legacy_valid = True
+                    if (
+                        existing["source"] == "local"
+                        and registration.LEGACY_WATCH_CONFIG_DIR in existing
+                    ):
+                        try:
+                            self._legacy_watch_folder(existing)
+                        except SelectionError:
+                            legacy_valid = False
+                        else:
+                            record_source = dict(
+                                source,
+                                **{
+                                    registration.LEGACY_WATCH_CONFIG_DIR: existing[
+                                        registration.LEGACY_WATCH_CONFIG_DIR
+                                    ]
+                                },
+                            )
+                    if (
+                        legacy_valid
+                        and not registration.is_legacy(existing)
+                        and existing == registration.read(self.record)
+                    ):
+                        return self.current(force=True, _locked=True)
             if os.path.lexists(self.selector):
                 _regular(self.selector)
             pin = self._local_pin(source)
             # source.json is the commit point. Until its compatibility mirror
             # is durable, every reader can recover the selected pin here.
-            registration.write(self.record, dict(source, pending_snapshot=pin.name))
+            registration.write(self.record, dict(record_source, pending_snapshot=pin.name))
             try:
-                self._finish_publication(source, pin)
+                self._finish_publication(record_source, pin)
             except (OSError, SelectionError) as exc:
                 raise SelectionError(
                     "The new configuration is active. Repeat the binding command to finish the selector update."
@@ -791,6 +821,21 @@ class Project:
             if limits["start_admission"] > limits["max_parallel_tasks"]:
                 raise SelectionError("Invalid project admission limit.")
 
+    def _legacy_watch_folder(self, profile: dict) -> str | None:
+        """Prove a migrated spelling still names the one registered folder."""
+        if registration.LEGACY_WATCH_CONFIG_DIR not in profile:
+            return None
+        folder = profile[registration.LEGACY_WATCH_CONFIG_DIR]
+        try:
+            actual = physical_folder(Path(folder))
+        except (OSError, SelectionError, RuntimeError):
+            raise SelectionError("Legacy watcher configuration folder cannot be verified.") from None
+        if actual != self.config:
+            raise SelectionError(
+                "Legacy watcher configuration folder does not match the registered folder."
+            )
+        return folder
+
     def local_watch_origin(self, pin: Path, *, retained: bool) -> str:
         """Verify a local selection without promoting edits or creating snapshots."""
         self.check_watch_state()
@@ -811,7 +856,12 @@ class Project:
             or self.selected() != selected
         ):
             raise SelectionError("Local configuration is not the selected snapshot.")
-        return guidance._hash(registration.watch_binding(profile))
+        legacy_folder = self._legacy_watch_folder(profile)
+        if legacy_folder is None:
+            return guidance._hash(registration.watch_binding(profile))
+        return guidance._hash(
+            registration.watch_binding(profile, config_dir=legacy_folder)
+        )
 
     def report(self, pin: Path) -> dict:
         profile = self._profile()

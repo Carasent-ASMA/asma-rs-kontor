@@ -64,6 +64,7 @@ version 1 carries:
 | `project` | 64-character lowercase SHA-256 digest of compact, sorted JSON `{"key": project.key, "resource_roots": project.resource_roots}` from `orchestration/orchestration.yml`. The identity deliberately excludes the folder path so an explicit rebind can move a project while keeping its state and retained snapshots. |
 | `source` | `local` or `tracked`. |
 | `pending_snapshot` | Optional local snapshot digest while the selector mirror is being updated. |
+| `legacy_watch_config_dir` | Optional local migration-only spelling retained from a released unversioned record whose stored `config_dir` named the same physical folder through an equivalent case, Unicode or supported macOS volume alias. It is never used to select or resolve the folder, must still prove the same registered physical folder, and is dropped when the binding changes. An unavailable, linked or conflicting spelling fails closed. |
 
 Tracked bindings keep their existing `repo`, `branch`, `config_path`, `origin`
 and `shared_fleet` fields. A record is a regular file owned by the effective
@@ -94,11 +95,29 @@ selector and removes that field. A repeat bind or sync completes an
 interrupted update under the selection lock. Inspection never repairs state.
 
 A local watcher grant's `origin` hashes only the stable binding fields:
-canonical `config_dir`, `project`, `source` and optional `shared_fleet`. It
-ignores `schema_version`, `pending_snapshot`, unrelated metadata and canonical
-alias spelling. A grant made before an equivalent legacy upgrade, a repeated
-bind or a completed interrupted publication therefore remains valid. Changing
-the folder, shared fleet or source changes the origin and revokes the grant.
+`config_dir`, `project`, `source` and optional `shared_fleet`. It ignores
+`schema_version`, `pending_snapshot` and unrelated metadata. On disk `config_dir`
+is canonical. When a released unversioned record stored an equivalent physical
+alias spelling (case, Unicode normalization or a supported macOS data-volume
+spelling), an unchanged upgrade may retain that original spelling only as
+`legacy_watch_config_dir`; the origin keeps using it only after re-proving that
+it still names the same registered physical folder for the same project,
+source and optional shared fleet. It never selects or redirects the folder. A
+missing, linked or conflicting retained spelling fails closed; a changed
+folder, shared fleet or source drops the migration note and changes the origin,
+revoking the grant. A grant made before an equivalent legacy upgrade, a
+repeated bind or a completed interrupted publication therefore remains valid
+while the binding is unchanged.
+
+Only released unversioned bind records carrying the stable binding fields are
+grandfathered. Unreleased schema-version-1 development builds that hashed
+`schema_version` (and other fields) into the origin are not; grants written by
+them still require re-authorization. A legacy record already rewritten to
+canonical schema version 1 without the migration note has lost its original
+spelling, and a legacy record carrying an unrelated field its old origin hashed
+is not covered either; both need one-time re-authorization. Repeating `bind`
+after a retained spelling fails verification drops the note and lets a new
+grant use the canonical origin.
 
 Installation leaves the folder unselected until explicit bind. `project-init`
 writes only the starter files.
@@ -222,7 +241,8 @@ The contract is exercised without live host state by synthetic isolated
 directories:
 
 - `cargo drive … test -p kontor-config` covers schema 1, legacy read, future and
-  malformed refusal, identity vectors matching Python, precedence, relative
+  malformed refusal, legacy watcher migration note validation without folder
+  selection, identity vectors matching Python, precedence, relative
   input, wrong identity directory refusal scoped to its workspace, absolute
   `HOME` and `~` expansion rules, symlink/path changes, missing folders,
   multiple workspaces and old ASMA pointer exclusion.
@@ -232,15 +252,19 @@ directories:
   resolver, including broken `project.cli.env_file` being skipped,
   `--rebind` forwarding and misplaced-record refusal.
 - `scripts/tests/test_fleet_registration.py` covers versioned writes, legacy
-  upgrade, stable watcher origin fields, flushed record writes, atomic failed
-  rebind, folder move rebind, malformed/foreign/linked/misplaced records and
-  folders, missing-folder naming, workspace choice, `HOME` and `~` refusal
-  parity, read-only `show` overrides with explicit `--sync`, interrupted
-  publication with retained snapshots and a second project, relative Python
-  bind, registered `show`/`plan`, and interactive/non-interactive bind.
+  upgrade, stable watcher origin fields, released legacy alias origins across
+  normal, case, Unicode and macOS volume spellings, repeated bind, interrupted
+  publication, retained pins, alias redirect/rebind refusal and unreleased
+  schema refusal, flushed record writes, atomic failed rebind, folder move
+  rebind, malformed/foreign/linked/misplaced records and folders, missing-folder
+  naming, workspace choice, `HOME` and `~` refusal parity, read-only `show`
+  overrides with explicit `--sync`, interrupted publication with retained
+  snapshots and a second project, relative Python bind, registered
+  `show`/`plan`, and interactive/non-interactive bind.
 - `scripts/tests/test_fleet_local_watch.py` covers local grant survival across
-  a legacy upgrade, repeated bind and interrupted publication, alias/metadata
-  stability, and shared-fleet or source revocation.
+  a legacy upgrade, repeated bind and interrupted publication, released legacy
+  alias grant survival and revocation, alias/metadata stability, and
+  shared-fleet or source revocation.
 - Existing Python workflow suites (`test_fleet_project.py`,
   `test_fleet_apply.py`, `test_fleet_commands.py`,
   `test_fleet_project_checkpoint.py`, `test_plan_commands.py`) cover unchanged

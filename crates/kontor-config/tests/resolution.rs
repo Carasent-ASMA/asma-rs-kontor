@@ -296,6 +296,49 @@ fn legacy_unversioned_records_remain_readable_and_unsupported_versions_refuse() 
 }
 
 #[test]
+fn legacy_watch_migration_note_is_validated_and_never_selects_folder() {
+    let world = World::new();
+    let one = world.project("one", "ONE", &[("project", "org/one")], false);
+    let valid = world.record(
+        "one",
+        json!({
+            "schema_version": REGISTRATION_SCHEMA_VERSION,
+            "config_dir": one.config,
+            "project": one.identity,
+            "source": "local",
+            "legacy_watch_config_dir": "/other/spelling",
+        }),
+    );
+    let registration = read_registration(&valid).expect("valid migration note");
+    assert_eq!(registration.config_dir, one.config);
+    assert_eq!(
+        world.resolve(None, Some(&world.base)).unwrap().root,
+        one.config
+    );
+    for (name, value) in [
+        (
+            "relative",
+            json!({"schema_version": 1, "config_dir": one.config, "project": one.identity, "source": "local", "legacy_watch_config_dir": "relative"}),
+        ),
+        (
+            "parent",
+            json!({"schema_version": 1, "config_dir": one.config, "project": one.identity, "source": "local", "legacy_watch_config_dir": "/tmp/../etc"}),
+        ),
+        (
+            "tracked",
+            json!({"schema_version": 1, "config_dir": one.config, "project": one.identity, "source": "tracked", "legacy_watch_config_dir": one.config}),
+        ),
+        (
+            "wrong-type",
+            json!({"schema_version": 1, "config_dir": one.config, "project": one.identity, "source": "local", "legacy_watch_config_dir": []}),
+        ),
+    ] {
+        let record = world.record(name, value);
+        assert!(read_registration(&record).is_err(), "{name}");
+    }
+}
+
+#[test]
 fn project_mismatch_and_symlink_path_changes_refuse_by_name() {
     let world = World::new();
     let one = world.project("one", "ONE", &[("project", "org/one")], false);

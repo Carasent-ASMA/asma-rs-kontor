@@ -67,8 +67,12 @@ Kontor YAML; a harness-owned file is a generated projection instead.
   `HOME`; other leading `~name` spellings are refused. Schema version 1
   records carry `schema_version`, the absolute canonical `config_dir`, the
   project identity digest and `source`; legacy unversioned records remain
-  readable and upgrade atomically on a repeated bind. The directory name below
-  `projects/` must equal the record's `project` identity; a stale or copied
+  readable and upgrade atomically on a repeated bind. A local legacy record
+  whose stored folder was an equivalent physical alias may retain that original
+  spelling as `legacy_watch_config_dir` only for its inherited watcher grant
+  origin; it never selects or resolves the folder, must still prove the same
+  physical directory, and is dropped when the binding changes. The directory
+  name below `projects/` must equal the record's `project` identity; a stale or copied
   record under another directory is held unavailable as misplaced without
   blocking an unrelated project. Missing and tracked folders still
   count when determining project scope. A surviving local folder requires a
@@ -3589,11 +3593,23 @@ Without `--config-dir` or `KONTOR_CONFIG_DIR`, `bind` uses the verified
 registration or asks once for the folder in a terminal. A repeated identical
 bind is safe and upgrades a legacy unversioned record; a changed binding
 requires `--rebind` and leaves the previous record in place if it fails.
-A watcher grant binds the stable local fields (canonical folder, project
-identity, source and optional shared fleet), not schema version, publication
-state or unrelated metadata. An equivalent legacy upgrade, repeated bind or
-completed interrupted publication therefore preserves an existing grant; a
-changed folder, shared fleet or source still revokes it.
+A watcher grant binds the stable local fields (folder, project identity,
+source and optional shared fleet), not schema version, publication state or
+unrelated metadata. The record's folder stays canonical. For a released
+unversioned legacy record whose stored folder was an equivalent physical alias
+(case, Unicode normalization or a supported macOS data-volume spelling), an
+unchanged upgrade may retain that original spelling only as
+`legacy_watch_config_dir` and keeps using it in the inherited origin only while
+it re-proves the same registered physical folder and binding; it never selects
+or redirects the folder. An equivalent legacy upgrade, repeated bind or
+completed interrupted publication therefore preserves such a genuine grant; a
+changed folder, shared fleet or source, a missing, linked or conflicting
+retained spelling, or a grant whose unreleased schema-version-1 origin hashed
+`schema_version` still stops supervision. A legacy record already rewritten to
+canonical schema version 1 without the retained spelling, or carrying an
+unrelated field its old origin hashed, needs one-time re-authorization;
+repeating `bind` after a retained spelling fails verification drops the note and
+lets a new grant use the canonical origin.
 
 For an independent local folder use `bind` alone. To consume a common
 fleet, pass `--shared-fleet "$FLEET_FILE"` when binding that local project.

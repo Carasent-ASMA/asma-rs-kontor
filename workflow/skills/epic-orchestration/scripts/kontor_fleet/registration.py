@@ -21,6 +21,7 @@ from .tracking import SelectionError
 
 SCHEMA_VERSION = 1
 MAX_RECORD_BYTES = 64 * 1024
+LEGACY_WATCH_CONFIG_DIR = "legacy_watch_config_dir"
 UNREADABLE_RECORD = (
     "A project record on this computer is unreadable. Choose the folder with --config-dir."
 )
@@ -48,6 +49,19 @@ def validate(value: object) -> dict:
     source = value.get("source")
     if not isinstance(source, str) or source not in {"local", "tracked"}:
         raise SelectionError("Project registration has an unknown source.")
+    if LEGACY_WATCH_CONFIG_DIR in value:
+        legacy = value[LEGACY_WATCH_CONFIG_DIR]
+        if (
+            source != "local"
+            or not isinstance(legacy, str)
+            or not legacy.strip()
+            or "\x00" in legacy
+            or not Path(legacy).is_absolute()
+            or legacy.startswith("//")
+            or str(Path(legacy)) != legacy
+            or ".." in Path(legacy).parts
+        ):
+            raise SelectionError("Invalid legacy watcher configuration folder.")
     if "pending_snapshot" in value and (
         source != "local" or not isinstance(value["pending_snapshot"], str)
         or not _PROJECT_ID.fullmatch(value["pending_snapshot"])
@@ -72,11 +86,17 @@ def with_version(value: dict) -> dict:
 
 
 def same_binding(left: dict, right: dict) -> bool:
-    """Compare two registrations ignoring only a legacy missing version."""
-    return binding(with_version(validate(left))) == binding(with_version(validate(right)))
+    """Compare two registrations ignoring a legacy missing version and migration note."""
+
+    def comparable(value: dict) -> dict:
+        result = binding(with_version(validate(value)))
+        result.pop(LEGACY_WATCH_CONFIG_DIR, None)
+        return result
+
+    return comparable(left) == comparable(right)
 
 
-def watch_binding(value: dict) -> dict:
+def watch_binding(value: dict, *, config_dir: str | None = None) -> dict:
     """Return the stable local binding fields a watcher grant depends on.
 
     Schema version, publication state and unrelated metadata never change the
@@ -86,8 +106,18 @@ def watch_binding(value: dict) -> dict:
     validated = validate(value)
     if validated["source"] != "local":
         raise SelectionError("Expected a local project.")
+    if config_dir is not None and (
+        not isinstance(config_dir, str)
+        or not config_dir.strip()
+        or "\x00" in config_dir
+        or not Path(config_dir).is_absolute()
+        or config_dir.startswith("//")
+        or str(Path(config_dir)) != config_dir
+        or ".." in Path(config_dir).parts
+    ):
+        raise SelectionError("Invalid legacy watcher configuration folder.")
     stable = {
-        "config_dir": validated["config_dir"],
+        "config_dir": validated["config_dir"] if config_dir is None else config_dir,
         "project": validated["project"],
         "source": validated["source"],
     }

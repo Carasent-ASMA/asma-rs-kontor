@@ -16,7 +16,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "workflow/skills/epic-orchestration/scripts"))
-from kontor_fleet import registration  # noqa: E402
+from kontor_fleet import guidance, registration  # noqa: E402
 from kontor_fleet.__main__ import main  # noqa: E402
 from kontor_fleet.project import (  # noqa: E402
     OtherConfiguration,
@@ -874,6 +874,235 @@ def test_bind_propagates_unexpected_filesystem_errors(tmp_path, monkeypatch):
     with pytest.raises(OSError) as exc:
         b.bind()
     assert exc.value.errno == errno.EIO and not b.record.exists()
+
+
+def _legacy_alias(root, variant):
+    normal = configure(root / "Work/config", "ONE")
+    if variant in {"composed", "decomposed"}:
+        normal = normal.rename(normal.with_name("café"))
+    if variant == "leaf":
+        alias = normal.with_name("CONFIG")
+    elif variant == "parent":
+        alias = normal.parent.with_name("work") / normal.name
+    elif variant == "composed":
+        alias = normal
+    elif variant == "decomposed":
+        import unicodedata
+
+        alias = normal.with_name(unicodedata.normalize("NFD", normal.name))
+    elif variant == "volume":
+        alias = Path("/System/Volumes/Data") / normal.relative_to("/")
+    else:
+        alias = normal
+    if alias != normal and (not alias.exists() or not alias.samefile(normal)):
+        pytest.skip(f"filesystem does not expose the {variant} alias")
+    return normal, alias
+
+
+@pytest.mark.parametrize(
+    "variant", ["normal", "leaf", "parent", "composed", "decomposed", "volume"]
+)
+def test_legacy_alias_watch_origin_survives_upgrade_and_publication(
+    tmp_path, monkeypatch, variant
+):
+    root = tmp_path.resolve()
+    monkeypatch.setenv("XDG_STATE_HOME", str(root / "state"))
+    (root / "state").mkdir()
+    normal, alias = _legacy_alias(root, variant)
+    project = Project(alias)
+    pin = project.bind()
+    legacy = {
+        "config_dir": str(alias),
+        "project": project.identity,
+        "source": "local",
+    }
+    write_record(project, legacy)
+    old_origin = guidance._hash(legacy)
+    saved = project.record.read_bytes()
+    assert project.local_watch_origin(pin, retained=False) == old_origin
+    assert project.record.read_bytes() == saved
+
+    assert project.bind() == pin
+    upgraded = json.loads(project.record.read_text())
+    assert upgraded["schema_version"] == 1
+    assert upgraded["config_dir"] == str(project.config)
+    if str(alias) != str(project.config):
+        assert upgraded["legacy_watch_config_dir"] == str(alias)
+    else:
+        assert "legacy_watch_config_dir" not in upgraded
+    assert project.local_watch_origin(pin, retained=False) == old_origin
+    assert project.bind() == pin
+    assert project.local_watch_origin(pin, retained=False) == old_origin
+
+    write_record(project, legacy)
+    with monkeypatch.context() as local:
+        local.setattr(
+            Project,
+            "_finish_publication",
+            lambda *args: (_ for _ in ()).throw(OSError("interrupted")),
+        )
+        with pytest.raises(SelectionError, match="active.*bind"):
+            project.bind()
+    pending = json.loads(project.record.read_text())
+    assert pending["schema_version"] == 1 and "pending_snapshot" in pending
+    assert pending["config_dir"] == str(project.config)
+    assert project.local_watch_origin(pin, retained=False) == old_origin
+    assert project.bind() == pin
+    finished = json.loads(project.record.read_text())
+    assert "pending_snapshot" not in finished
+    assert finished["config_dir"] == str(project.config)
+    assert project.local_watch_origin(pin, retained=False) == old_origin
+
+    (normal / "pending.yml").write_text("pending: true\n")
+    with pytest.raises(SelectionError, match="not the selected snapshot"):
+        project.local_watch_origin(pin, retained=False)
+    latest = project.bind()
+    assert latest != pin
+    assert project.local_watch_origin(latest, retained=False) == old_origin
+    with pytest.raises(SelectionError, match="Expected the selected local snapshot"):
+        project.local_watch_origin(pin, retained=False)
+    assert project.local_watch_origin(pin, retained=True) == old_origin
+
+
+def test_legacy_alias_watch_origin_revokes_on_changes_and_redirects(tmp_path, monkeypatch):
+    root = tmp_path.resolve()
+    monkeypatch.setenv("XDG_STATE_HOME", str(root / "state"))
+    (root / "state").mkdir()
+    normal, alias = _legacy_alias(root, "leaf")
+    shared = root / "shared.yml"
+    shutil.copyfile(normal / "orchestration/fleet.yml", shared)
+    project = Project(alias)
+    pin = project.bind(shared=shared)
+    legacy = {
+        "config_dir": str(alias),
+        "project": project.identity,
+        "source": "local",
+        "shared_fleet": str(shared),
+    }
+    write_record(project, legacy)
+    old_origin = guidance._hash(legacy)
+    project.bind(shared=shared)
+    good = json.loads(project.record.read_text())
+
+    other_shared = root / "other.yml"
+    shutil.copyfile(shared, other_shared)
+    write_record(project, dict(good, shared_fleet=str(other_shared)))
+    assert project.local_watch_origin(pin, retained=False) != old_origin
+    write_record(project, {k: v for k, v in good.items() if k != "shared_fleet"})
+    assert project.local_watch_origin(pin, retained=False) != old_origin
+    write_record(project, dict(good, source="tracked"))
+    with pytest.raises(SelectionError):
+        project.local_watch_origin(pin, retained=False)
+    write_record(project, dict(good, project="0" * 64))
+    with pytest.raises(OtherConfiguration):
+        project.local_watch_origin(pin, retained=False)
+    write_record(project, dict(good, config_dir=str(normal.parent)))
+    with pytest.raises(OtherConfiguration):
+        project.local_watch_origin(pin, retained=False)
+    write_record(project, dict(good, schema_version=2))
+    with pytest.raises(SelectionError, match="Unsupported project registration"):
+        project.local_watch_origin(pin, retained=False)
+    write_record(project, dict(good, previous_origin="0" * 64))
+    assert project.local_watch_origin(pin, retained=False) == old_origin
+    write_record(project, good)
+
+    copy = root / "copy/config"
+    shutil.copytree(project.config, copy)
+    write_record(project, dict(good, legacy_watch_config_dir=str(copy)))
+    with pytest.raises(SelectionError, match="does not match the registered folder"):
+        project.local_watch_origin(pin, retained=False)
+    assert project.bind(shared=shared) == pin
+    repaired = json.loads(project.record.read_text())
+    assert "legacy_watch_config_dir" not in repaired
+    assert repaired["config_dir"] == str(project.config)
+    assert project.local_watch_origin(pin, retained=False) != old_origin
+    link = root / "linked-config"
+    link.symlink_to(project.config, target_is_directory=True)
+    write_record(project, dict(good, legacy_watch_config_dir=str(link)))
+    with pytest.raises(SelectionError, match="cannot be verified"):
+        project.local_watch_origin(pin, retained=False)
+    traversal = str(normal.parent / ".." / normal.parent.name / normal.name)
+    write_record(project, dict(good, legacy_watch_config_dir=traversal))
+    with pytest.raises(SelectionError, match="Invalid legacy watcher"):
+        project.local_watch_origin(pin, retained=False)
+    write_record(project, good)
+    assert project.local_watch_origin(pin, retained=False) == old_origin
+
+    local = configure(root / "Other/config", "TWO")
+    local_alias = local.with_name("CONFIG")
+    if not local_alias.exists() or not local_alias.samefile(local):
+        pytest.skip("filesystem does not expose case alias")
+    second = Project(local_alias)
+    second_pin = second.bind()
+    second_legacy = {
+        "config_dir": str(local_alias),
+        "project": second.identity,
+        "source": "local",
+    }
+    write_record(second, second_legacy)
+    second_origin = guidance._hash(second_legacy)
+    assert second.local_watch_origin(second_pin, retained=False) == second_origin
+    second.bind()
+    second_good = json.loads(second.record.read_text())
+    added = root / "added.yml"
+    shutil.copyfile(local / "orchestration/fleet.yml", added)
+    write_record(second, dict(second_good, shared_fleet=str(added)))
+    assert second.local_watch_origin(second_pin, retained=False) != second_origin
+
+
+def test_unreleased_schema_alias_grant_is_not_grandfathered(tmp_path, monkeypatch):
+    root = tmp_path.resolve()
+    monkeypatch.setenv("XDG_STATE_HOME", str(root / "state"))
+    (root / "state").mkdir()
+    _, alias = _legacy_alias(root, "leaf")
+    project = Project(alias)
+    pin = project.bind()
+    unreleased = {
+        "schema_version": 1,
+        "config_dir": str(alias),
+        "project": project.identity,
+        "source": "local",
+    }
+    write_record(project, unreleased)
+    old_origin = guidance._hash(unreleased)
+    assert project.local_watch_origin(pin, retained=False) != old_origin
+    project.bind()
+    upgraded = json.loads(project.record.read_text())
+    assert upgraded["config_dir"] == str(project.config)
+    assert "legacy_watch_config_dir" not in upgraded
+    assert project.local_watch_origin(pin, retained=False) != old_origin
+
+
+def test_legacy_alias_rebind_drops_migration_and_copy_bind_is_refused(tmp_path, monkeypatch):
+    root = tmp_path.resolve()
+    monkeypatch.setenv("XDG_STATE_HOME", str(root / "state"))
+    (root / "state").mkdir()
+    _, alias = _legacy_alias(root, "leaf")
+    project = Project(alias)
+    pin = project.bind()
+    legacy = {
+        "config_dir": str(alias),
+        "project": project.identity,
+        "source": "local",
+    }
+    write_record(project, legacy)
+    old_origin = guidance._hash(legacy)
+    project.bind()
+    migrated = project.record.read_bytes()
+    moved = root / "moved/config"
+    shutil.copytree(project.config, moved)
+    other = Project(moved)
+    with pytest.raises(SelectionError, match="cannot be silently replaced"):
+        other.bind()
+    assert project.record.read_bytes() == migrated
+    assert project.local_watch_origin(pin, retained=False) == old_origin
+    other.bind(rebind=True)
+    record = json.loads(other.record.read_text())
+    assert record["config_dir"] == str(other.config)
+    assert "legacy_watch_config_dir" not in record
+    assert other.local_watch_origin(other.selected(), retained=False) != old_origin
+    with pytest.raises(OtherConfiguration):
+        project.local_watch_origin(pin, retained=False)
 
 
 def test_local_watch_origin_tracks_only_stable_binding_fields(tmp_path, monkeypatch):
