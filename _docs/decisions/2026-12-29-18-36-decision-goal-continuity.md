@@ -17,7 +17,7 @@
 The historical verifier could establish the rejected revision and still
 demand a separate root goal, countdown and allocation for the correction.
 The direct lead could neither issue that authority nor derive it from the
-earlier objective. The [audit](../audits/2026-12-29-18-36-audit-delivery-authority.md)
+earlier objective. The delivery authority audit
 records why this matters.
 
 ## Decision

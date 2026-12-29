@@ -5,7 +5,7 @@ at `62bb06dc`. The last column identifies the evidence and the least
 burdensome recovery. Each row identifies the protected interest, the actual
 risk, overlap with other checks, who can resolve it and the decision that
 would warrant human involvement. Fleet filenames refer to the
-[direct implementation](../../workflow/skills/epic-orchestration/scripts/kontor_fleet/).
+direct implementation in `workflow/skills/epic-orchestration/scripts/kontor_fleet/`.
 
 | Control and disposition | Who could be harmed and why the control matters | Overlap, recovery and decision |
 |---|---|---|
