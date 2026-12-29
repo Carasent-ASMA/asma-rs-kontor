@@ -6085,6 +6085,7 @@ def _dispatch(
     explicit_proof = None
     explicit_seat = None
     correction_worker = None
+    correction_nonce = None
     correction_retry = False
     skip_correction = False
     restarted = False
@@ -6134,6 +6135,9 @@ def _dispatch(
                     state.get("correction_intent_id") == intent["id"],
                     "Correction intent changed.",
                 )
+                if "delivery" in state:
+                    # This exact readiness/order pair already owns its debit.
+                    correction_nonce = previous_attempt["nonce"]
                 if isinstance(previous_correction.get("message_id"), str):
                     state["correction_message_id"] = previous_correction["message_id"]
                 if isinstance(previous_correction.get("order_message_id"), str):
@@ -6386,7 +6390,7 @@ def _dispatch(
             **{k: guide[k] for k in ("assignment_id", "prompt_hash", "level")},
         )
         if placing:
-            attempt = dict(pin, nonce=os.urandom(16).hex())
+            attempt = dict(pin, nonce=correction_nonce or os.urandom(16).hex())
             if state.get("parent_delivery"):
                 attempt["parent_probe"] = True
             if role in ("DEV", "SWE"):

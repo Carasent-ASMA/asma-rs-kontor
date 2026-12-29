@@ -142,6 +142,8 @@ class DeliveryTests(unittest.TestCase):
         changed = json.loads(place.read_text())
         del changed["delivery_id"]
         place.write_text(json.dumps(changed))
+        result = delivery.preflight(self.h.root, fixture.BINDING_SWE, job, place)
+        self.assertEqual(result["reason"], "mandate_mismatch")
         with self.assertRaisesRegex(ValueError, "delivery"):
             self.h.deliver(job, place)
         self.assertEqual(self.charges(), 1)
@@ -166,6 +168,13 @@ class DeliveryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "deadline"):
             self.deliver()
         self.assertFalse(self.h.world.agents)
+
+    def test_static_scope_includes_writer_and_excludes_derived_session(self):
+        fields = json.loads(self.job.read_text())
+        place = json.loads(self.place.read_text())
+        expected = delivery._scope(fields, place)
+        self.assertEqual(expected, delivery._scope(fields, dict(place, session_cwd="/catalog")))
+        self.assertNotEqual(expected, delivery._scope(fields, dict(place, cwd="/another")))
 
     def test_preflight_no_state_change(self):
         def files():
@@ -235,3 +244,34 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(seen[0]["recovery"]["reason"], "cancelled")
         self.assertEqual(self.charges(), 1)
         self.assertFalse(self.h.world.switch_calls)
+
+    def readiness_restart(self, after):
+        self.grant = authorize(self.h, self.job, self.place,
+                               limits=dict(financial=[2, 0, 1], compute=[2, 0, 1]))
+        _, job, place = self.prepare_correction()
+        send = d._send_ready
+
+        def crash(*args):
+            if after:
+                send(*args)
+                self.h.world.process_requests()
+            raise RuntimeError("lost readiness process")
+
+        with patch.object(d, "_send_ready", side_effect=crash), self.assertRaises(RuntimeError):
+            self.h.deliver(job, place)
+        before = self.h.state("fix")
+        self.assertEqual(before["phase"], "placing")
+        self.assertEqual(self.charges(), 2)
+        self.now += 301
+        self.assertEqual(self.h.deliver(job, place)["status"], "accepted")
+        current = self.h.state("fix")
+        self.assertEqual(current["delivery"]["effect"], before["delivery"]["effect"])
+        self.assertEqual(current["correction_order_message_id"], before["correction_order_message_id"])
+        self.assertGreater(current["delivery"]["generation"], before["delivery"]["generation"])
+        self.assertEqual(self.charges(), 2)
+
+    def test_crash_before_readiness_does_not_charge_twice(self):
+        self.readiness_restart(False)
+
+    def test_crash_after_readiness_does_not_charge_twice(self):
+        self.readiness_restart(True)

@@ -37,10 +37,27 @@ def stamp(seconds):
     return datetime.fromtimestamp(seconds, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+_CONDITION = {
+    "existing_order": "original_effect_reconciled",
+    "lease_expired": "original_effect_reconciled",
+    "missing_reservation": "original_reservation_verified",
+    "ledger_busy": "stable_ledger_snapshot",
+    "ledger_unavailable": "stable_ledger_snapshot",
+    "spend_evidence_changed": "original_debits_verified",
+    "missing_history": "original_order_and_receipt_verified",
+    "checkout_owner_changed": "original_writer_verified",
+    "checkout_occupied": "writer_settled",
+    "checkout_changed": "pinned_revision_verified",
+    "transfer_not_delegated": "original_worker_eligible",
+    "invalid_placement": "valid_placement",
+}
+
+
 class Hold(ValueError):
     def __init__(self, reason, action, *, notify=False, terminal=False):
+        condition = "stop" if terminal else _CONDITION.get(reason, "original_authority_verified")
         self.fact = dict(status="terminal" if terminal else "held", reason=reason,
-                         owner="placement_owner", condition=action, action=action, notify=notify)
+                         owner="placement_owner", condition=condition, action=action, notify=notify)
         super().__init__(f"Delivery {reason}. {action}")
 
 
@@ -110,6 +127,12 @@ def _binding(terms, project, binding, owner, place, fields):
                      "transfer_not_delegated")
 
 
+def _scope(fields, place):
+    # Only the live dispatcher derives session_cwd from the verified catalog.
+    # Its full reservation separately fences that native workspace.
+    return guidance._hash([fields, {k: v for k, v in place.items() if k != "session_cwd"}])
+
+
 def bind(project, fields, place, binding, watch, state, *, observe):
     identity = place.get("delivery_id")
     if identity is None:
@@ -130,9 +153,9 @@ def bind(project, fields, place, binding, watch, state, *, observe):
     _binding(terms, project, binding, watch["parent"], place, fields)
     if not prior:
         state["delivery"] = dict(id=identity, goal=goal, ceiling=place["expires_at"],
-                                 scope=guidance._hash([fields, place]), lease_until=0)
+                                 scope=_scope(fields, place), lease_until=0)
     else:
-        _require(prior["scope"] == guidance._hash([fields, place]))
+        _require(prior["scope"] == _scope(fields, place))
     return terms
 
 
@@ -274,7 +297,7 @@ def _preview(db, project, binding, fields, place):
             result["phase"] = existing["phase"]
             if token := existing.get("delivery"):
                 _require(token["id"] == place.get("delivery_id")
-                         and token["scope"] == guidance._hash([fields, place]))
+                         and token["scope"] == _scope(fields, place))
                 terms = _current(project, goal, existing)
                 _binding(terms, project, binding, os.environ.get("PASEO_AGENT_ID"), place, fields)
                 result.update(deadline=token["ceiling"], lease_expired=now() >= token["lease_until"],
