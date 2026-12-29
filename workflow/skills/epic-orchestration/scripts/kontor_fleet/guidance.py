@@ -554,7 +554,14 @@ def _verify_supervised_result(db, fields):
     if not (correction or state.get("supervisor_scope") or attempt.get("consequential_writer")):
         return
     if state.get("phase") != "accepted":
-        return
+        from .dispatch import _never_sent
+
+        # A work-free refusal can release only its own unused reservation.
+        # An uncertain send cannot become evidence for a successor.
+        if (_never_sent(state) and fields["outcome"] == "failed"
+                and fields["assignment_id"] == attempt.get("assignment_id")):
+            return
+        raise GuidanceError("Reconcile supervised delivery before recording a result.")
     verifier = fields["verifier"]
     owner = (attempt.get("parent_input") or {}).get("owner")
     if (fields["assignment_id"] != attempt["assignment_id"] or fields["executor"] != attempt["agent_id"]

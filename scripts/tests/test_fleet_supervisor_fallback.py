@@ -49,6 +49,30 @@ class SupervisorFallback(unittest.TestCase):
             self.dispatch("invented")
         self.assertFalse(self.host.world.agents)
 
+    def test_unacknowledged_send_cannot_authorize_replacement(self):
+        save = d._save
+
+        def interrupt(project, goal, state, phase, **kwargs):
+            if phase == "accepted":
+                raise RuntimeError("interrupted")
+            save(project, goal, state, phase, **kwargs)
+
+        with patch.object(d, "_save", side_effect=interrupt), self.assertRaises(RuntimeError):
+            self.dispatch("initial", original=True)
+        host = self.host
+        worker, = host.world.agents
+        host.world.process_requests()
+        host.finish(worker, "Finished.")
+        self.assertEqual(host.state("initial")["phase"], "sending")
+        with self.assertRaisesRegex(ValueError, "Reconcile"):
+            host.record("initial", verifier=worker)
+        with self.assertRaisesRegex(ValueError, "Reconcile"):
+            host.record("initial", executor=worker)
+        self.dispatch("initial", original=True)
+        self.assertEqual(host.state("initial")["phase"], "accepted")
+        host.record("initial", executor=worker)
+        self.assertEqual(len(host.world.agents), 1)
+
     def test_supervisor_cannot_certify_its_own_replacement(self):
         self.original(None)
         with self.assertRaisesRegex(ValueError, "independent native verifier"):
