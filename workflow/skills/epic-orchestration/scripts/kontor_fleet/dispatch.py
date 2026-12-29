@@ -2129,6 +2129,22 @@ def _slot_orders(db, slot, current, role, task):
         attempt = row["attempts"][-1]
         require(attempt.get("agent_id") and attempt.get("assignment_id") and attempt.get("accepted_id"),
                 "Incomplete dispatched history proof.")
+        if "work_key" not in attempt and db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='pin_work'"
+        ).fetchone():
+            # Pre-index dispatches share a slot with readers. Use only the
+            # exact recovered pin, never mutable labels or a title. Keep the
+            # delivery in the snapshot for duplicate and timeline checks.
+            indexed = db.execute(
+                """SELECT p.scope,w.work_hash FROM pins p JOIN pin_work w USING(assignment_id,prompt_hash)
+                   WHERE p.goal_id=? AND p.assignment_id=? AND p.prompt_hash=?""",
+                (goal, attempt["assignment_id"], attempt.get("prompt_hash")),
+            ).fetchone()
+            if indexed:
+                require(guidance._hash([indexed[0], goal]) == attempt["assignment_id"],
+                        "Unproven recovered dispatch scope.")
+                if guidance._sha(indexed[1]) != guidance.work_hash(role, task):
+                    attempt["work_key"] = None  # separate in this read only
         orders[goal] = row
     return orders
 

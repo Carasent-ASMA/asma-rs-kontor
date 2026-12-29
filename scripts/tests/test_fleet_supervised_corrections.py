@@ -2143,6 +2143,38 @@ class SupervisedCorrectionTests(unittest.TestCase):
                 self.assertFalse(d.guidance.separated(db, identity, d._sha(prompt), "SYN-2"))
                 self.assertIn(identity, d._unresolved_work(db, "SWE", "SYN-2", None, set()))
 
+    def test_same_slot_reader_requires_exact_pre_upgrade_proof(self):
+        goal = "old-qa"
+        brief = "QA • SYN-2 • Check the change"
+        job = self.write_assignment(goal, "QA", "verification", "routine", brief)
+        place = self.write_placement(goal, commit=self.original_commit, bundle=None, digest=None)
+        route = self.route(lead.BINDING_CHECK)
+        pin = d.guidance.prepare(self.root, route, job)
+        self.assertEqual(self.deliver(job, place, binding=lead.BINDING_CHECK, excluded=("red",))["status"], "accepted")
+        self.world.process_requests()
+        state = self.state(goal)
+        attempt = state["attempts"][-1]
+        reader = attempt["agent_id"]
+        self.finish(reader, "Review complete")
+        self.record(goal, executor=reader, outcome="verified")
+        self.world.close_worker(reader)
+        self.world.write()
+        attempt.pop("work_key")
+        with d.guidance._history(self.project) as db:
+            db.execute("UPDATE dispatch SET body=? WHERE goal=?", (json.dumps(state), goal))
+            db.execute("DELETE FROM pin_work WHERE assignment_id=?", (pin["assignment_id"],))
+        case = self.make_native_case(hints=())
+        with self.assertRaisesRegex(ValueError, "Missing dispatched worker history proof"):
+            self.deliver(case["assignment"], case["placement"])
+        scope = d.guidance._scope(self.root, route, dict(role="QA", operation="verification", risk="routine"))
+        proof = self.root / "recover.json"
+        proof.write_text(json.dumps(dict(kind="recover-work-v1", scope=scope, goal_id=goal,
+                                         assignment_id=pin["assignment_id"], prompt=pin["prompt"], brief=brief)))
+        proof.chmod(0o600)
+        self.assertTrue(d.guidance.record(self.root, proof)["recovered"])
+        self.assertEqual(self.deliver(case["assignment"], case["placement"])["status"], "accepted")
+        self.assertEqual(self.state(goal), state)
+
     def test_recovery_continues_beside_short_reader_title(self):
         self.concurrent_order(legacy=False, title="QA • Check the work")
 
