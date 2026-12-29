@@ -583,36 +583,26 @@ def checkout(cwd: Path, commit: str, timeout: float = 15) -> None:
         raise ValueError("Checkout or branch changed.")
 
 
-_SWE_GUARDED_DIRS = frozenset(
-    {
-        ".github",
-        ".agents",
-        ".claude",
-        ".cursor",
-        ".asma",
-        ".dsh",
-        ".codex",
-        ".opencode",
-    }
-)
-_SWE_GUARDED_NAMES = frozenset(
-    {
-        "agents.md",
-        "agents.override.md",
-        "agents.local.md",
-        "claude.md",
-        "claude.local.md",
-        "opencode.json",
-        "opencode.jsonc",
-        ".mcp.json",
-    }
-)
+_WRITER_DIRS = {".agents", ".claude", ".cursor", ".asma", ".dsh", ".codex", ".opencode", ".gemini"}
+_WRITER_NAMES = {
+    "agents.md", "agents.override.md", "agents.local.md", "claude.md",
+    "claude.local.md", "gemini.md", "opencode.json", "opencode.jsonc", ".mcp.json",
+}
+_GITHUB_INPUTS = {
+    "instructions", "rules", "agents", "prompts", "skills", "hooks", "chatmodes",
+    "copilot-instructions.md",
+    "agent-policy-routing.md", "agentic-config.lock.json", "scripts/check-agentic-config.py",
+}
+
+
+# Git must enumerate every guarded input even when a project ignores it.
+_SWE_GUARDED_DIRS = _WRITER_DIRS | {".github", ".vscode"}
 _SWE_IGNORED_SPECS = tuple(
     dict.fromkeys(
         [
-            *sorted(_SWE_GUARDED_NAMES),
+            *sorted(_WRITER_NAMES),
             *sorted(_SWE_GUARDED_DIRS),
-            *[f":(glob,icase)**/{name}" for name in sorted(_SWE_GUARDED_NAMES)],
+            *[f":(glob,icase)**/{name}" for name in sorted(_WRITER_NAMES)],
             *[f":(glob,icase)**/{name}" for name in sorted(_SWE_GUARDED_DIRS)],
             *[f":(glob,icase)**/{name}/**" for name in sorted(_SWE_GUARDED_DIRS)],
         ]
@@ -645,17 +635,6 @@ _SWE_LINK_LINE = re.compile(
 _SWE_SCOPE_LINE = re.compile(r"^## (Workspace|Project) instruction sources \((.*)\)$")
 
 
-_WRITER_DIRS = {".agents", ".claude", ".cursor", ".asma", ".dsh", ".codex", ".opencode"}
-_WRITER_NAMES = {
-    "agents.md", "agents.override.md", "agents.local.md", "claude.md",
-    "claude.local.md", "opencode.json", "opencode.jsonc", ".mcp.json",
-}
-_GITHUB_INPUTS = {
-    "instructions", "rules", "agents", "prompts", "skills", "copilot-instructions.md",
-    "agent-policy-routing.md", "agentic-config.lock.json", "scripts/check-agentic-config.py",
-}
-
-
 def _swe_instruction_path(relative: str) -> bool:
     parts = relative.replace("\\", "/").casefold().split("/")
     if any(part in {"", ".", ".."} for part in parts):
@@ -663,6 +642,8 @@ def _swe_instruction_path(relative: str) -> bool:
     if parts[-1] in _WRITER_NAMES or any(part in _WRITER_DIRS for part in parts):
         return True
     for index, part in enumerate(parts):
+        if part == ".vscode" and parts[index + 1:] in ([], ["mcp.json"]):
+            return True
         if part == ".github":
             tail = parts[index + 1:]
             if not tail or tail[0] in _GITHUB_INPUTS or "/".join(tail) in _GITHUB_INPUTS:
@@ -934,11 +915,14 @@ def swe_metadata(bundle: Path, cwd: Path, commit: str, digest: str | None = None
             raise ValueError("Verified SWE target checkout is not at the pinned commit.")
         writer_checkout(checkout_path, commit, allow_work_changes=True,
                         baseline=metadata.get("Instruction-Baseline-Commit") or commit)
-    has_manifest = _swe_git_ok(
-        checkout_path, "cat-file", "-e", f"{commit}:.github/agentic-config.lock.json"
-    )
+    manifest_ref = f"{commit}:.github/agentic-config.lock.json"
+    has_manifest = _swe_git_ok(checkout_path, "cat-file", "-e", manifest_ref)
     if (metadata["Layout"] == "materialized") != has_manifest:
         raise ValueError("Verified SWE layout does not match the target checkout.")
+    if has_manifest:
+        data = _swe_git(checkout_path, "cat-file", "blob", manifest_ref)
+        if hashlib.sha256(data).hexdigest() != manifest:
+            raise ValueError("Verified SWE manifest does not match the pinned commit.")
     links = bundle_path / "links"
     try:
         names = sorted(entry.name for entry in os.scandir(links))
@@ -968,6 +952,7 @@ def swe_metadata(bundle: Path, cwd: Path, commit: str, digest: str | None = None
         targets[name] = (target, target_sha)
     scopes = {"Workspace": workspace, "Project": checkout_path}
     seen_links: set[str] = set()
+    linked_scopes: set[str] = set()
     seen_scopes: set[str] = set()
     current_scope: str | None = None
     for line in lines[body_start:]:
@@ -1005,7 +990,8 @@ def swe_metadata(bundle: Path, cwd: Path, commit: str, digest: str | None = None
         except (OSError, RuntimeError, ValueError):
             raise ValueError("Verified SWE link entry does not match its checkout.") from None
         seen_links.add(name)
-    if seen_links != set(names) or seen_scopes != {"Workspace", "Project"}:
+        linked_scopes.add(current_scope)
+    if seen_links != set(names) or linked_scopes != set(scopes):
         raise ValueError("Verified SWE links do not match the recorded guidance.")
     return metadata
 
