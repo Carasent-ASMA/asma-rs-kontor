@@ -1085,6 +1085,52 @@ class SupervisedCorrectionTests(unittest.TestCase):
                        pin["prompt_hash"], d.guidance.work_hash("SWE", "SYN-9")))
         self.transport_recovery(case["worker"], case["correction_goal"], other_agents=1)
 
+    def test_old_unlabelled_rejection_retains_the_same_scope(self):
+        self.old_order("SYN-2", visible=False)
+
+    def test_old_unlabelled_rejection_survives_a_risk_change(self):
+        self.old_order("SYN-2", visible=True)
+
+    def test_visible_legacy_order_releases_another_ticket(self):
+        self.old_order("SYN-9", visible=True)
+
+    def old_order(self, ticket, *, visible):
+        route = self.route(lead.BINDING_BUILD)
+        old = self.write_assignment("prior-direct", "DEV", "implementation", "consequential",
+                                    f"DEV • {ticket} • Historical task")
+        pin = d.guidance.prepare(self.root, route, old)
+        old.unlink()
+        worker = str(uuid.uuid4())
+        self.record("prior-direct", executor=worker, assignment_id=pin["assignment_id"])
+        if visible:
+            self.native_worker(title=f"DEV • {ticket} • Historical task", identity=worker, task=ticket,
+                               prompt=pin["prompt"], terminal="Submitted")
+            self.world.agents[worker]["labels"]["role"] = "DEV"
+            self.world.archive_worker(worker)
+        with d.guidance._history(self.project) as db:
+            db.execute("DROP TABLE pin_work")
+            db.execute("DROP TABLE IF EXISTS legacy_pins")
+        risk = "routine" if visible and ticket == "SYN-2" else "consequential"
+        job = self.write_assignment("next", "DEV", "implementation", risk, lead.BUILD_BRIEF)
+        place = self.write_placement("next", commit=self.original_commit, bundle=None,
+                                     digest=None, expires=utc_after(3300))
+        if ticket == "SYN-2":
+            with self.assertRaisesRegex(ValueError, "explicit correction"):
+                self.deliver(job, place, binding=lead.BINDING_BUILD)
+            self.assertFalse(self.world.requests())
+        else:
+            self.assertEqual(self.deliver(job, place, binding=lead.BINDING_BUILD)["status"], "accepted")
+
+    def test_consequential_order_binds_verifier_and_worker(self):
+        job = self.write_assignment("one", "DEV", "implementation", "consequential", lead.BUILD_BRIEF)
+        place = self.write_placement("one", commit=self.original_commit, bundle=None,
+                                     digest=None, expires=utc_after(3300))
+        self.deliver(job, place, binding=lead.BINDING_BUILD)
+        worker = self.state("one")["attempts"][-1]["agent_id"]
+        for executor, verifier in ((str(uuid.uuid4()), worker), (worker, LEAD), (worker, "alias")):
+            with self.assertRaisesRegex(ValueError, "independent"):
+                self.record("one", executor=executor, verifier=verifier, outcome="verified")
+
     def test_pre_upgrade(self):
         route = self.route(lead.BINDING_BUILD)
         old = self.write_assignment("syn-9-old", "DEV", "implementation", "routine",
@@ -3698,6 +3744,21 @@ class SupervisedCorrectionTests(unittest.TestCase):
             for changes in (dict(accepted_id=str(uuid.uuid4())), dict(prompt_hash="0"*64)):
                 with self.assertRaisesRegex(ValueError, "placement owner"):
                     d._legacy_limits({}, context, dict(attempt, **changes), LEAD)
+
+    def test_reissued_bundle_cannot_move_the_catalog_baseline(self):
+        create = self.native_bundle_and_intent
+
+        def moved(**kwargs):
+            (self.workspace / "AGENTS.md").write_text("Changed instructions\n")
+            self.git_at(self.workspace, "add", "AGENTS.md")
+            self.git_at(self.workspace, "commit", "-qm", "Change catalog")
+            self.workspace_commit = self.git_at(self.workspace, "rev-parse", "HEAD")
+            kwargs["workspace_digest"] = "a" * 64
+            return create(**kwargs)
+
+        with patch.object(self, "native_bundle_and_intent", side_effect=moved):
+            with self.assertRaisesRegex(ValueError, "Original workspace or instruction"):
+                self.test_ledger_row_correction_reuses_recorded_engineer_and_fresh_bundle()
 
     def test_ledger_row_correction_reuses_recorded_engineer_and_fresh_bundle(self):
         route = self.route()

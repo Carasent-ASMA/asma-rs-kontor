@@ -383,6 +383,15 @@ def _swe_bundle_metadata(place: dict, digest: str, *, resume: bool) -> dict[str,
     )
 
 
+def _instruction_scope(place):
+    """A new module revision may not silently replace the approved instructions."""
+    meta = _swe_bundle_metadata(place, verified_qa.require_pin(place), resume=False)
+    return guidance._hash([meta.get(key) for key in (
+        "Workspace", "Workspace-Commit", "Workspace-Guidance-Digest",
+        "Module-Guidance-Digest", "Layout", "Manifest-SHA256",
+    )])
+
+
 def _verified_identity(place: dict, *, resume: bool = False) -> dict | None:
     """Recheck the owner pin and checkout before an effect."""
     role = _verified_bundle_role(place)
@@ -1913,7 +1922,7 @@ def _unused_refusal(state, identity, prompt):
 
 
 def _unresolved_work(db, role, task, current, closed, *, slot=None, intent_id=None, retained=None,
-                     goal_id=None, brief_hash=None, lineage=()):
+                     goal_id=None, brief_hash=None, lineage=(), scope=None):
     """Read pins first. Neither missing results nor missing workers prove non-delivery.
 
     Account for uncertain delivery, adverse results and reassessments in
@@ -1934,7 +1943,7 @@ def _unresolved_work(db, role, task, current, closed, *, slot=None, intent_id=No
                            WHERE r.outcome IS NULL OR r.outcome!='verified' OR a.assignment_id IS NOT NULL""").fetchall()
     required = set()
     key = guidance.work_hash(role, task)
-    isolated = legacy.custody(db, task, slot=slot, goal=goal_id or current, brief=brief_hash, lineage=lineage)
+    isolated = legacy.custody(db, task, slot=slot, goal=goal_id or current, brief=brief_hash, lineage=lineage, scope=scope)
     for identity, goal, prompt, outcome, evidence, original, revised, work, pinned in rows:
         if goal == current:
             job = dispatch and db.execute("SELECT body FROM dispatch WHERE goal=?", (goal,)).fetchone()
@@ -1979,7 +1988,9 @@ def direct_guidance(path, route, assignment, *, issue=False):
     """Do not turn a preview into an unresolved second writer on the same work."""
     def needs_dispatch(db, role, task):
         fields = guidance._fields(assignment, guidance._ASSIGNMENT)
-        return _unresolved_work(db, role, task, None, _closed_orders(db), retained=retained,
+        original = {k: fields[k] for k in ("role", "operation", "risk")}
+        scope = guidance._hash(guidance._scope(path, route, original))
+        return _unresolved_work(db, role, task, None, _closed_orders(db), retained=retained, scope=scope,
                                 goal_id=fields["goal_id"], brief_hash=guidance._hash(fields["brief"]))
 
     retained = guidance.retained_work(path, assignment, lambda _: [route]) if issue else None
@@ -1997,7 +2008,7 @@ def _writer_admission(db, goal, state):
         return
     pending = _unresolved_work(db, role, task, None, _closed_orders(db),
                                retained=state.get("retained_work"), goal_id=goal, slot=state.get("slot"),
-                               brief_hash=attempt.get("brief_hash"))
+                               brief_hash=attempt.get("brief_hash"), scope=attempt.get("guidance_scope"))
     # A manual pin on its own is not a reservation. Only the exact pending
     # reservation being rechecked can account for the current order.
     if state.get("revision", 0) and db.execute(
@@ -2093,6 +2104,43 @@ def _matching_workers(place, role):
     return workers
 
 
+def _legacy_witnesses(project, place, role, scope):
+    """Read only local writer orders, after placement and checkout verification."""
+    def missing(db):
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='legacy_pins'").fetchone():
+            return []
+        return db.execute("""SELECT assignment_id,goal_id,scope,brief_hash,prompt_hash
+            FROM legacy_pins JOIN pins USING(assignment_id,goal_id,brief_hash,prompt_hash)
+            LEFT JOIN results USING(assignment_id) LEFT JOIN reassessments a USING(assignment_id)
+            WHERE (outcome IS NULL OR outcome!='verified' OR a.assignment_id IS NOT NULL)
+            AND NOT EXISTS (SELECT 1 FROM pin_work w WHERE w.assignment_id=pins.assignment_id)""").fetchall()
+
+    pending = _ledger_read(project, missing)
+    if not pending:
+        return {}
+    found = {}
+    task = place["task"]
+    for worker in _matching_workers(place, role):
+        for item in _worker_timeline(worker)["items"]:
+            message = _structured_parent_text(item)
+            if not message:
+                continue
+            text = message[1]
+            digest = _sha(text)
+            for identity, goal, original, brief, prompt in pending:
+                if digest != prompt or identity != guidance._hash([original, goal]):
+                    continue
+                header = guidance._order_header(role, text, project_key=task.partition("-")[0])
+                # A changed role or policy can add a hold but cannot prove separation.
+                if original == scope and header and any(
+                    guidance._hash(text[:m.start()]) == brief for m in re.finditer("\n\n", text)
+                ):
+                    found[identity] = [goal, prompt, guidance.work_hash(role, header[1])]
+                elif not header or header[1] == task:
+                    found[identity] = [goal, prompt, guidance.work_hash(role, task)]
+    return found
+
+
 def _recovery_inputs(row):
     inputs = {}
     for step in (row.get("recovery") or {}).get("attempts", []):
@@ -2153,7 +2201,8 @@ def _reconcile_orders(project, place, validated, owner, current, reserved, *,
         require(not ((closed ^ completed) & relevant_ids), "Changed closure history proof.")
         unresolved = _unresolved_work(db, role, task, current, closed, slot=slot, intent_id=validated["id"],
                                       retained=validated.get("retained_work"),
-                                      lineage=[entry["assignment_id"] for entry in validated["history"]])
+                                      lineage=[entry["assignment_id"] for entry in validated["history"]],
+                                      scope=validated.get("original_scope"))
         # Seal only the relevant failures. A proven foreign order can be
         # settled or reindexed without invalidating an active correction.
         pending = unresolved.copy()
@@ -2295,6 +2344,7 @@ def _reconcile_orders(project, place, validated, owner, current, reserved, *,
             )
         if capture is not None:
             capture["pending_digest"] = _pending_digest(db, pending)
+            capture["original_scope"] = validated["original_scope"]
             reviewed = [identity for identity, _, _ in lineage
                         if guidance.reviewed_origin(db, identity, db.execute(
                             "SELECT prompt_hash FROM pins WHERE assignment_id=?", (identity,)
@@ -2376,6 +2426,9 @@ def _dispatch_predecessor(
     ):
         raise DispatchError("Correction failed assignment has no native attempt.")
     attempt = attempts[-1]
+    if "instruction_scope" in attempt:
+        require(attempt["instruction_scope"] == _instruction_scope(place),
+                "Original workspace or instruction sources changed.")
     if not prior:
         require((attempt.get("placement_commit") == validated["original_commit"]
                  or ("placement_commit" not in attempt and attempt.get("accepted_id")))
@@ -2480,6 +2533,7 @@ def _explicit_predecessor(
     if watch is None or binding not in settings.get("watch_bindings", []):
         raise DispatchError("Correction requires an authorized supervised binding.")
     pin = _correction_guidance(project, path, validated)
+    validated["original_scope"] = pin["scope"]
     row = _ledger_dispatch_row(project, validated["failed_goal_id"])
     if row is None:
         proof, seat = _native_predecessor(
@@ -4853,7 +4907,7 @@ def _check_pending(db, goal, slot, state):
     role, task = attempt["work_key"]
     pending = _unresolved_work(db, role, task, None, _closed_orders(db),
                                retained=state.get("retained_work"), slot=slot, goal_id=goal,
-                               lineage=[entry[0] for entry in proof["lineage"]])
+                               lineage=[entry[0] for entry in proof["lineage"]], scope=proof.get("original_scope"))
     for identity in proof.get("reviewed_origins", []):
         pin = db.execute("SELECT prompt_hash FROM pins WHERE assignment_id=?", (identity,)).fetchone()
         require(pin and guidance.reviewed_origin(db, identity, pin[0]) == task, "Changed assignment origin.")
@@ -6199,6 +6253,14 @@ def _dispatch(
             attempt = dict(pin, nonce=os.urandom(16).hex())
             if state.get("parent_delivery"):
                 attempt["parent_probe"] = True
+            if role in ("DEV", "SWE"):
+                original = {k: fields[k] for k in ("role", "operation", "risk")}
+                guidance_scope = guidance._hash(guidance._scope(path, route, original))
+                attempt["guidance_scope"] = guidance_scope
+                if not explicit_correction:
+                    witnesses = _legacy_witnesses(project, place, role, guidance_scope)
+                    for prior, proof in witnesses.items():
+                        state.setdefault("retained_work", {}).setdefault(prior, proof)
             if explicit_correction:
                 require(
                     explicit_validated is not None and explicit_proof is not None,
@@ -6373,6 +6435,10 @@ def _dispatch(
             attempt["placement_commit"] = place["commit"]
             attempt["work_key"] = [role, place["task"]]
             attempt["brief_hash"] = guidance._hash(fields["brief"])
+            if consequential and role in ("DEV", "SWE"):
+                attempt["consequential_writer"] = True
+            if bundle_role == "SWE":
+                attempt["instruction_scope"] = _instruction_scope(place)
             if "seat_scope" in state:
                 state["seat_labels"] = guidance._hash(attempt.get("reuse", {}).get("labels", labels))
                 state["seat_title"] = attempt.get("reuse", {}).get("title", _sha(title))

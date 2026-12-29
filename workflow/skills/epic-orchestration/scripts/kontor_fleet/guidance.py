@@ -542,6 +542,25 @@ def _lead_note(db: sqlite3.Connection, goal: str) -> dict:
     return {}
 
 
+def _verify_writer_result(db, fields):
+    """A supervised writer may never attest to its own work under an alias."""
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='dispatch'").fetchone():
+        return
+    row = db.execute("""SELECT d.body FROM pins p JOIN dispatch d ON p.goal_id=d.goal
+                        WHERE p.assignment_id=?""", (fields["assignment_id"],)).fetchone()
+    state = json.loads(row[0]) if row else {}
+    correction = state.get("correction_proof") or {}
+    attempt = (state.get("attempts") or [{}])[-1]
+    if not (correction or attempt.get("consequential_writer")) or state.get("phase") != "accepted":
+        return
+    verifier = fields["verifier"]
+    owner = (attempt.get("parent_input") or {}).get("owner")
+    if (fields["assignment_id"] != attempt["assignment_id"] or fields["executor"] != attempt["agent_id"]
+            or not re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", verifier)
+            or verifier in (owner, correction.get("prior_owner"), correction.get("original_agent_id"))):
+        raise GuidanceError("Require the assigned worker and an independent native verifier.")
+
+
 def _reassess(db: sqlite3.Connection, fields: dict, digest: str, payload_hash: str) -> dict:
     """Append a counterexample to a verified result. It cannot reopen the goal."""
     from . import legacy
@@ -908,6 +927,7 @@ def record(config_dir: Path, result: Path) -> dict:
     payload_hash = _hash(payload)
     project, _ = _config(config_dir)
     with _history(project) as db:
+        _verify_writer_result(db, fields)
         if "original_evidence_hash" in fields:
             return _reassess(db, fields, digest, payload_hash)
         row = db.execute(
@@ -930,14 +950,6 @@ def record(config_dir: Path, result: Path) -> dict:
             ).fetchone():
                 job = db.execute("SELECT body FROM dispatch WHERE goal=?", (goal,)).fetchone()
                 state = json.loads(job[0]) if job else {}
-                correction = state.get("correction_proof")
-                if correction and state.get("phase") == "accepted":
-                    attempt = state["attempts"][-1]
-                    verifier = fields["verifier"]
-                    if (identity != attempt["assignment_id"] or fields["executor"] != attempt["agent_id"]
-                            or not re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", verifier)
-                            or verifier in (correction["prior_owner"], correction.get("original_agent_id"))):
-                        raise GuidanceError("Require the assigned worker and an independent native verifier.")
                 if state.get("separation_review") and outcome == "verified":
                     attempt = state["attempts"][-1]
                     proof = state.get("reply_proof") or {}

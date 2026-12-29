@@ -43,7 +43,7 @@ def park(db, goal, identity, digest):
                      f"Failed assignments, goals and evidence: {json.dumps(failures)}. {action}")
 
 
-def custody(db, task, *, slot, goal, brief, lineage):
+def custody(db, task, *, slot, goal, brief, lineage, scope):
     """Keep pre-index orders in their own custody unless there is a link.
 
     A goal token can only add a hold. It never proves an origin, a release,
@@ -53,6 +53,13 @@ def custody(db, task, *, slot, goal, brief, lineage):
     if "legacy_pins" not in tables:
         return set()
     linked = set(lineage)
+    if scope:
+        # A historical adverse verdict in the same original guidance scope
+        # needs a positive witness before it can be considered separate.
+        linked.update(row[0] for row in db.execute("""
+            SELECT assignment_id FROM pins JOIN results USING(assignment_id)
+            LEFT JOIN reassessments a USING(assignment_id)
+            WHERE scope=? AND (outcome!='verified' OR a.assignment_id IS NOT NULL)""", (scope,)))
     if slot and "dispatch" in tables:
         for (body,) in db.execute("SELECT body FROM dispatch WHERE json_extract(body,'$.slot')=?", (slot,)):
             linked.update(a.get("assignment_id") for a in json.loads(body).get("attempts", []))

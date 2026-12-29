@@ -185,7 +185,7 @@ findings, prior parent owner, slot, risk, original expiry, remaining budget,
 `rejection_history`, original engineer `agent_id`, role, operation, original
 route (`account`, `provider`, `model`, `effort`, `mode`), `binding_key`,
 `policy_hash`, `original_commit`, `round`, and optional SWE guidance digests
-and reserved `message_id`. Every failed round starts a new correction goal
+and reserved `message_id`. Each authorized correction starts a new goal
 with a new intent ID and round; an intent ID belongs to one goal. Retrying the
 same correction reuses that goal, intent ID and reserved readiness/order
 message IDs. Reconcile the existing reservation and timeline before repeating;
@@ -211,12 +211,16 @@ closed and either archived or unavailable and that the replacement is
 an empty eligible session of the same parent in the same workspace on
 the approved route. A missing timeline, pending permission or expired
 deadline holds the order. Use the assigned worker ID and an independent
-native verifier ID for settlement. Keep the decision with the placement.
+native verifier ID for initial consequential settlement, correction and
+reassessment. A new bundle must retain the originally approved catalog
+commit and instruction digests. Keep the decision with the placement.
 
 A ledger upgrade freezes the identities of pre-index guidance pins. Those
 advisory records keep their own unresolved status. They hold related work
-when a goal, exact brief, checkout reservation, native order, review or
-rejection chain connects it. A ticket in a historical goal can add a hold
+when a goal, exact brief, checkout reservation, local native order, review
+or rejection chain connects it. An unresolved adverse result in the same
+guidance scope requires positive proof of separation. Fleet checks pinned
+orders in the authorized workspace even for archived builders. A ticket in a historical goal can add a hold
 but cannot prove clearance. Unlinked pre-index records have no authority
 over another assignment. Newly missing indexes require reconciliation.
 
