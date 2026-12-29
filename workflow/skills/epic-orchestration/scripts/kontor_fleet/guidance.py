@@ -12,6 +12,7 @@ import os
 import re
 import sqlite3
 import stat
+import uuid
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
@@ -178,6 +179,9 @@ def _history(project: str, *, wait: bool = True) -> Iterator[sqlite3.Connection]
                 assignment_id TEXT PRIMARY KEY, cutoff INTEGER NOT NULL)""")
             # Preserve the original work scope without storing the prompt, ticket
             # or worker labels. Old pins remain valid and are never rewritten.
+            from . import legacy
+
+            legacy.snapshot(db)
             db.execute("""CREATE TABLE IF NOT EXISTS pin_work (
                 assignment_id TEXT PRIMARY KEY, prompt_hash TEXT NOT NULL,
                 work_hash TEXT NOT NULL)""")
@@ -236,12 +240,31 @@ def policy_content(config_dir, expected):
     return None
 
 
-def _order_header(role: str, brief: str) -> list[str]:
+def _project_key(root: Path) -> str | None:
+    path = direct._reference(root, "orchestration/orchestration.yml")
+    selector = direct._mapping(direct.load_settings(path.read_bytes()))
+    project = direct._mapping(selector.get("project"))
+    tracker = direct._mapping(project.get("tracker", {}))
+    key = _text(tracker.get("project_key", project.get("key")))
+    return key if re.fullmatch(r"[A-Z][A-Z0-9_]*", key) else None
+
+
+def _order_header(role: str, brief: str, *, project_key=None) -> list[str]:
     header = brief.splitlines()[0].split(" • ", 2)
     if (len(header) != 3 or header[0] != role or not header[2].strip()
+            or (project_key is not None and header[1].partition("-")[0] != project_key)
             or not re.fullmatch(r"[A-Z][A-Z0-9_]*-[0-9]+", header[1])):
         return []
     return header
+
+
+def _delivery_configured(root):
+    try:
+        (root / "orchestration/tooling.yml").lstat()
+    except FileNotFoundError:
+        return False
+    path = direct._reference(root, "orchestration/tooling.yml")
+    return "direct_delivery" in direct._mapping(direct.load_settings(path.read_bytes()))
 
 
 def _configured_role(root, scope):
@@ -311,7 +334,7 @@ def retained_work(config_dir, assignment, routes):
                     or _hash([scope, goal]) != identity):
                 continue
             role = fields["role"]
-            header = _order_header(role, brief)
+            header = _order_header(role, brief, project_key=_project_key(config_dir))
             for route in routes(role):
                 original_scope = _scope(config_dir, route, fields)
                 if _hash(original_scope) != scope:
@@ -338,6 +361,15 @@ def prepare(config_dir: Path, route: dict, assignment: Path, *, reserve=None, pr
     if not re.fullmatch(r"[A-Za-z0-9._:/-]{1,256}", goal):
         raise GuidanceError("Expected a stable goal identifier.")
     scope = _scope(config_dir, route, fields)
+    header = _order_header(fields["role"], brief, project_key=_project_key(config_dir))
+    if preview is True and reserve is None and not _delivery_configured(config_dir):
+        # A project can inspect a route without adopting direct delivery.
+        # Never let unbound metadata create a reader exemption or a work order.
+        if fields["role"] in ("SWE", "DEV") and not header:
+            raise GuidanceError("Writer orders need a matching role and ticket in the first line.")
+        return dict(goal_id=goal, proposal_only=True, dispatch_required=True,
+                    native_actuation_authorized=False,
+                    reason="Use the project's existing placement procedure.")
     if preview is not None or reserve is not None:
         _bound_role(config_dir, scope)
         bound = True
@@ -352,7 +384,7 @@ def prepare(config_dir: Path, route: dict, assignment: Path, *, reserve=None, pr
     scope_id = _hash(scope)
     identity = _hash([scope_id, goal])
     if preview is True and fields["role"] in ("SWE", "DEV"):
-        if not _order_header(fields["role"], brief):
+        if not header:
             raise GuidanceError("Writer orders need a matching role and ticket in the first line.")
         # A route preview must neither publish an executable prompt nor
         # create a ledger. Issue manual guidance explicitly after placement.
@@ -364,7 +396,6 @@ def prepare(config_dir: Path, route: dict, assignment: Path, *, reserve=None, pr
             "SELECT brief_hash, cutoff, profile, level, prompt_hash FROM pins WHERE assignment_id=?",
             (identity,),
         ).fetchone()
-        header = _order_header(fields["role"], brief)
         if not pin and fields["role"] in ("SWE", "DEV") and not header:
             raise GuidanceError("Writer orders need a matching role and ticket in the first line.")
         if pin and pin[0] != _hash(brief):
@@ -513,6 +544,8 @@ def _lead_note(db: sqlite3.Connection, goal: str) -> dict:
 
 def _reassess(db: sqlite3.Connection, fields: dict, digest: str, payload_hash: str) -> dict:
     """Append a counterexample to a verified result. It cannot reopen the goal."""
+    from . import legacy
+
     identity = fields["assignment_id"]
     original = _sha(fields["original_evidence_hash"])
     path = Path(fields["original_evidence_path"])
@@ -558,6 +591,7 @@ def _reassess(db: sqlite3.Connection, fields: dict, digest: str, payload_hash: s
         "evidence_hash": digest,
         "recorded": previous is None,
         **_lead_note(db, goal[0] if goal else None),
+        **legacy.park(db, goal[0], identity, digest),
     }
 
 
@@ -623,12 +657,17 @@ _SEPARATION = _RECOVER | {"separate_from", "owner", "basis_sha256"}
 _ORIGIN = _RECOVER | {"original_ticket", "owner", "basis_sha256"}
 
 
-def _original_vendor(root, scope):
+def _original_policy(root, scope):
     raw = direct._fleet_bytes(root)
     if hashlib.sha256(raw).hexdigest() != scope["policy_hash"]:
-        raise GuidanceError("Restore the original fleet policy to verify the contributor.")
-    models = direct._mapping(direct.load_settings(raw)["models"])
-    vendors = {direct._name(item["vendor"]) for item in models.values()
+        raise GuidanceError("Use fleet result --pin SNAPSHOT with the original retained fleet.")
+    return raw
+
+
+def _original_vendor(root, scope):
+    raw = _original_policy(root, scope)
+    models = direct._mapping(direct._mapping(direct.load_settings(raw)).get("models"))
+    vendors = {direct._name(item.get("vendor")) for item in models.values()
                if direct._mapping(item).get("id") == scope["model"]}
     if len(vendors) != 1:
         raise GuidanceError("Unproven contributor vendor.")
@@ -646,7 +685,7 @@ def _settlement(db, identity):
                       (identity,)).fetchone()
 
 
-def _reviewed_separation(db, review_id, ticket, owner_hash, marker, basis, vendor):
+def _reviewed_separation(db, review_id, ticket, owner_hash, marker, basis, vendor, *, parent=None):
     """Require a settled supervised AUD reply for this one owner decision."""
     fail = "Missing or changed independent separation review."
     result = _settlement(db, review_id)
@@ -671,6 +710,7 @@ def _reviewed_separation(db, review_id, ticket, owner_hash, marker, basis, vendo
     seal = proof.pop("return_readback_sha256", None)
     reviewer = _text(attempt.get("agent_id"))
     if (job.get("phase") != "accepted" or job.get("audit_owner") != owner_hash
+            or (parent is not None and job.get("audit_parent_proof") != parent)
             or job.get("audit_basis") != basis or job.get("audit_exclusion") != vendor
             or not job.get("watch_intent") or "review_supersession" in job
             or _hash(reviewer.casefold()) == owner_hash
@@ -689,10 +729,12 @@ def _reviewed_separation(db, review_id, ticket, owner_hash, marker, basis, vendo
     if not db.execute("SELECT 1 FROM results WHERE assignment_id=? AND payload_hash=?",
                       (review_id, _hash(payload))).fetchone():
         raise GuidanceError(fail)
-    return _hash([seal, result])
+    # Old decisions did not bind the parent session. Their seals cannot
+    # match this version and remain visible as history for a fresh audit.
+    return _hash([seal, result, job.get("audit_parent_proof")])
 
 
-def _separate(db, fields, role, identity, goal, digest, root):
+def _separate(db, fields, role, identity, goal, digest, root, parent):
     """Keep independent scope evidence separate from the original order and outcome."""
     origin = "original_ticket" in fields
     ticket = _text(fields["original_ticket" if origin else "separate_from"])
@@ -700,9 +742,16 @@ def _separate(db, fields, role, identity, goal, digest, root):
     if owner != os.environ.get("PASEO_AGENT_ID"):
         raise GuidanceError("The live audit parent must confirm this decision.")
     title = fields["brief"].splitlines()[0]
-    if (role not in ("DEV", "SWE") or re.search(r"[A-Z][A-Z0-9_]*-[0-9]+", title)
-            or title.startswith(("SWE • ", "DEV • ")) and not title.startswith(role + " • ")
-            or not re.fullmatch(r"[A-Z][A-Z0-9_]*-[0-9]+", ticket) or owner.strip() != owner
+    key = _project_key(root)
+    if key is None:
+        raise GuidanceError("An independent scope review requires the tracker project key.")
+    pattern = re.compile(r"\b" + re.escape(key) + r"-[0-9]+\b")
+    mentions = set(pattern.findall(title))
+    # Prose can contradict an independent claim, never establish one. A
+    # complete, bound header already has the stronger recover-work route.
+    conflict = bool(mentions - {ticket}) if origin else ticket in mentions
+    if (role not in ("DEV", "SWE") or conflict or _order_header(role, title, project_key=key)
+            or not pattern.fullmatch(ticket) or owner.strip() != owner
             or db.execute("SELECT 1 FROM pin_work WHERE assignment_id=?", (identity,)).fetchone()):
         raise GuidanceError("Only an unclassified original writer can request separation.")
     # A dispatched job already has a placement owner and an original scope.
@@ -717,7 +766,8 @@ def _separate(db, fields, role, identity, goal, digest, root):
     if fields["kind"] in ("propose-separation-v1", "propose-origin-v1"):
         return dict(recorded=False, review_response=marker, exclude_vendor=vendor)
     review_id = _sha(fields["review_assignment_id"])
-    seal = _reviewed_separation(db, review_id, ticket, owner_hash, marker, basis, vendor)
+    seal = _reviewed_separation(db, review_id, ticket, owner_hash, marker, basis, vendor,
+                                parent=_sha(parent))
     # Keep the previous experimental table untouched. Its receipts lack vendor
     # and evidence binding and cannot qualify an order under this contract.
     db.execute("""CREATE TABLE IF NOT EXISTS reviewed_work (
@@ -726,9 +776,9 @@ def _separate(db, fields, role, identity, goal, digest, root):
     values = (identity, digest, ticket, int(origin), snapshot, owner_hash, basis, vendor, review_id, seal)
     previous = db.execute("SELECT * FROM reviewed_work WHERE review_id=?", (review_id,)).fetchone()
     if previous is None:
-        if db.execute("""SELECT 1 FROM reviewed_work WHERE assignment_id=?
-                         AND (origin=1 OR ?=1) AND (origin!=? OR task!=?)""",
-                      (identity, int(origin), int(origin), ticket)).fetchone():
+        known, excluded = _effective_reviews(db, identity, digest)
+        if ((origin and (ticket in excluded or known not in (None, ticket)))
+                or (not origin and known == ticket)):
             raise GuidanceError("Conflicting reviewed assignment history.")
         db.execute("INSERT INTO reviewed_work VALUES (?,?,?,?,?,?,?,?,?,?)", values)
     elif previous != values:
@@ -737,25 +787,44 @@ def _separate(db, fields, role, identity, goal, digest, root):
                 classified=previous is None and origin, assignment_id=identity)
 
 
-def separated(db, identity, prompt, ticket):
-    """A proven origin protects its own ticket. Negative proof covers only one other ticket."""
+def _effective_reviews(db, identity, prompt):
+    """Read the same live facts when proposing a change and using a decision."""
+    known, excluded = None, set()
     if not db.execute("SELECT 1 FROM sqlite_master WHERE name='reviewed_work' AND type='table'").fetchone():
-        return False
+        return known, excluded
+    current = _hash(_settlement(db, identity))
     rows = db.execute("""SELECT task,origin,snapshot,owner_hash,basis,vendor,review_id,receipt
                          FROM reviewed_work WHERE assignment_id=? AND prompt_hash=?""",
                       (identity, prompt))
     for task, origin, snapshot, owner_hash, basis, vendor, review_id, receipt in rows:
-        if (origin and task == ticket) or (not origin and task != ticket):
-            continue
-        if snapshot != _hash(_settlement(db, identity)):
+        if snapshot != current:
             continue
         review = _settlement(db, review_id)
         if not review or review[0] != "verified" or review[2] is not None:
             continue
         marker = _challenge(identity, prompt, task, owner_hash, basis, snapshot, vendor, origin)
-        if receipt == _reviewed_separation(db, review_id, task, owner_hash, marker, basis, vendor):
-            return True
-    return False
+        if receipt != _reviewed_separation(db, review_id, task, owner_hash, marker, basis, vendor):
+            continue
+        if origin:
+            if known not in (None, task):
+                raise GuidanceError("Conflicting reviewed assignment history.")
+            known = task
+        else:
+            excluded.add(task)
+    if known in excluded:
+        raise GuidanceError("Conflicting reviewed assignment history.")
+    return known, excluded
+
+
+def reviewed_origin(db, identity, prompt):
+    """A positive, current audit of the original order, never an inferred ticket."""
+    return _effective_reviews(db, identity, prompt)[0]
+
+
+def separated(db, identity, prompt, ticket):
+    """A proven origin protects its own ticket. Negative proof covers only one other ticket."""
+    known, excluded = _effective_reviews(db, identity, prompt)
+    return known != ticket if known is not None else ticket in excluded
 
 
 def _recover_work(config_dir: Path, result: Path) -> dict:
@@ -766,9 +835,18 @@ def _recover_work(config_dir: Path, result: Path) -> dict:
     identity, goal = _sha(fields["assignment_id"]), _text(fields["goal_id"])
     brief, prompt = _text(fields["brief"]), _text(fields["prompt"])
     project = _config(config_dir)[0]
-    # Both files must belong to the local ledger owner. Recovery never
-    # re-routes, creates a pin or claims to identify a live placement owner.
+    # Both files must belong to the local ledger owner. Restoring the
+    # original work index never re-routes or creates an assignment.
     _state_file(project, create=False)
+    parent = None
+    if fields["kind"] in ("confirm-origin-v1", "separate-work-v1"):
+        from . import supervision
+
+        owner = _text(fields["owner"])
+        if owner != os.environ.get("PASEO_AGENT_ID"):
+            raise GuidanceError("The live audit parent must confirm this decision.")
+        # Verify the same native session as dispatch before locking the ledger.
+        parent = supervision.parent_identity(owner)
     with _history(project) as db:
         row = db.execute("SELECT scope,brief_hash,prompt_hash FROM pins WHERE assignment_id=? AND goal_id=?",
                          (identity, goal)).fetchone()
@@ -781,8 +859,9 @@ def _recover_work(config_dir: Path, result: Path) -> dict:
             raise GuidanceError("Original role and assignment scope must match the pin and title.")
         role = _text(scope.get("role"))
         if fields["kind"] != "recover-work-v1":
-            return _separate(db, fields, role, identity, goal, digest, config_dir)
-        header = _order_header(role, brief)
+            return _separate(db, fields, role, identity, goal, digest, config_dir, parent)
+        header = _order_header(role, brief, project_key=_project_key(config_dir))
+        _original_policy(config_dir, scope)
         _bound_role(config_dir, scope)
         if not _reader(config_dir, scope, brief) and not header:
             if " • " in brief.splitlines()[0]:
@@ -800,6 +879,8 @@ def _recover_work(config_dir: Path, result: Path) -> dict:
 
 def record(config_dir: Path, result: Path) -> dict:
     """Settle once or append an adverse reassessment. Exact retries are no-ops."""
+    from . import legacy
+
     request, _ = _json(result, _MAX_EVIDENCE_BYTES, recovery=True)
     if request == {"kind": "inventory-work-v1"}:
         return _inventory(config_dir)
@@ -852,8 +933,13 @@ def record(config_dir: Path, result: Path) -> dict:
                 if state.get("separation_review") and outcome == "verified":
                     attempt = state["attempts"][-1]
                     proof = state.get("reply_proof") or {}
-                    if _hash(fields["verifier"].strip().casefold()) == state.get("audit_owner"):
-                        raise GuidanceError("A separation verifier must be independent of the parent.")
+                    verifier = fields["verifier"]
+                    try:
+                        canonical = str(uuid.UUID(verifier, version=4))
+                    except ValueError:
+                        canonical = None
+                    if canonical != verifier or _hash(verifier) == state.get("audit_owner"):
+                        raise GuidanceError("Use an independent verifier's full native ID.")
                     if (fields["executor"] != attempt.get("agent_id")
                             or identity != attempt.get("assignment_id")
                             or proof.get("result_sha256") != state["separation_review"]
@@ -911,4 +997,5 @@ def record(config_dir: Path, result: Path) -> dict:
             "evidence_hash": digest,
             "recorded": previous is None,
             **_lead_note(db, goal),
+            **(legacy.park(db, goal, identity, digest) if outcome == "failed" else {}),
         }

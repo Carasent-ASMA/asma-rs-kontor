@@ -82,6 +82,9 @@ This issues a real pin unless prior work requires supervised reconciliation.
 Reconcile uncertain delivery with the original owner. Never mark a draft
 verified to remove a hold.
 New SWE and DEV orders require the matching role and ticket on the first line.
+Projects without `direct_delivery` can preview a route for their existing
+placement procedure. The preview creates no assignment and returns no prompt.
+A malformed delivery configuration or a conflicting role still stops the preview.
 
 For a manual handoff with a prompt, after placement readback, send
 `guidance.prompt` intact as the task
@@ -272,8 +275,12 @@ overrides), `role`, `operation`, `risk`, `policy_hash`, `provider`, `model`,
 `binding_key` and `effort`. Its digest must match the stored assignment,
 and a writer title must match the original role and ticket. A known reader
 role can be confirmed from this scope even with a short or missing title.
-A contradictory writer title stops recovery. Run `kontor fleet result --result <file>` in
-the original project. Keep this file private. Never put prompt text on
+A contradictory writer title stops recovery. Run `kontor fleet result --result <file>`
+in the original project. For a registered project whose selection has
+changed, use `kontor fleet result --result <file> --pin SNAPSHOT` for
+recovery and scope review. Choose the retained snapshot with the original
+fleet digest and role binding. This leaves the active selection unchanged.
+Keep this file private. Never put prompt text on
 the command line. This checks the original scope, goal, brief and full
 prompt hashes without regenerating guidance under changed settings. It
 stores only the derived index. The first success reports `recovered=true`,
@@ -284,15 +291,19 @@ brief, pin or result to fill a gap.
 
 #### Proving the scope of a manual order
 
-The role must match the configured delivery binding. This applies to a
-preview, an issued order and the recovery of an old work digest. Readers
+The role must match the original delivery binding. Readers
 may use a short title. A writer title on a reader order is a conflict.
 Keep missing or contradictory evidence with the original owner. Never
 change a title or reconstruct a prompt to make an order eligible.
 
-An untitled or short-titled manual DEV or SWE order with no ticket in its
-title and no dispatch record may need independent review. Choose one of
-two kinds of proof. With proof of the original ticket, the order continues
+For a manual DEV or SWE order without a usable header or dispatch
+record, use independent review. Ordinary text such as UTF-8, SHA-256 or
+GPT-5 cannot establish the ticket. A reference to a ticket in the configured
+tracker project prevents a contradictory claim, including a request to
+separate the order from that ticket. A matching role and complete ticket
+header already qualify for `recover-work-v1`.
+
+Choose one of two kinds of proof. With proof of the original ticket, the order continues
 to protect that ticket. With proof that the order is unrelated to only one
 ticket, it still protects every other ticket. Neither decision proves that
 a particular assignment can be transferred or that a result can be ignored.
@@ -318,16 +329,20 @@ a particular assignment can be transferred or that a result can be ignored.
 3. Require the observed terminal reply and a separately verified result.
    A parent notification cannot establish this. The verifier must be
    independent of both the native auditor and the proposing parent.
-   The executor is the native auditor ID. Supply exactly `separation_review`
+   Use the verifier's full native UUID and the auditor's native ID as
+   executor. Supply exactly `separation_review`
    (SHA-256 of the challenge) and `return_readback_sha256` from the observed
    reply proof as the result evidence.
-4. From the same parent repeat step 1 using `confirm-origin-v1` or
+4. From the same live parent session repeat step 1 using `confirm-origin-v1` or
    `separate-work-v1` respectively, adding `review_assignment_id` for this
    audit. The first write reports `classified=true` or `separated=true`.
    An exact replay reports false. After an uncertain write reconcile the
    same request. Preserve the inventory and the original order. A changed
-   outcome or adverse reassessment requires a fresh review. Prior receipts
-   lacking vendor and evidence checks cannot establish scope.
+   outcome or adverse reassessment requires a fresh review. Fleet retains
+   all prior decisions. Only current, independently verified decisions
+   constrain a new one. A separation can coexist with proof of a different
+   origin. Conflicting current decisions stop the change. Prior receipts
+   lacking parent, vendor and evidence checks cannot establish scope.
 
 This decision cannot authorize dispatch, transfer ownership, close a failure
 or extend a deadline. An issued manual order without delivery proof still

@@ -19,14 +19,24 @@ sys.path.insert(
 )
 from kontor_fleet import guidance  # noqa: E402
 
+POLICY = b"""schema_version: 2
+domains: {local: {provider: local}}
+models: {example: {id: example/v1, vendor: red}}
+chains: {build: [[example]]}
+bindings: {team/example/build: build}
+"""
 ROUTE = dict(
     provider="local",
     model="example/v1",
     effort="high",
     binding_key="team/example/build",
-    policy_hash="a" * 64,
+    policy_hash=hashlib.sha256(POLICY).hexdigest(),
 )
-PROJECT = "schema_version: 1\nproject: {key: TEST, resource_roots: {a: org/a, b: org/b}}\n"
+PROJECT = """schema_version: 1
+fleet: orchestration/fleet.yml
+project: {key: SYN, fleet: orchestration/fleet.yml, resource_roots: {a: org/a, b: org/b}}
+"""
+VERIFIER = "00000000-0000-4000-8000-000000000003"
 
 
 def write(path: Path, fields: dict) -> Path:
@@ -42,12 +52,16 @@ class GuidanceTests(unittest.TestCase):
         self.entry = self.root / "orchestration/orchestration.yml"
         self.entry.parent.mkdir()
         self.entry.write_text(PROJECT)
+        self.fleet = self.entry.with_name("fleet.yml")
+        self.fleet.write_bytes(POLICY)
         self.tooling = self.entry.with_name("tooling.yml")
         self.tooling.write_text("direct_delivery:\n  roles: {team/example/build: DEV}\n")
         self.state = self.root / "state"
         env = patch.dict(os.environ, XDG_STATE_HOME=str(self.state))
         env.start()
         self.addCleanup(env.stop)
+        from kontor_fleet import supervision
+        self.enterContext(patch.object(supervision, "parent_identity", return_value="f"*64))
         self.requests = []
         self.override = {}
         cli = patch.object(subprocess, "run", side_effect=self.cli)
@@ -369,9 +383,140 @@ class GuidanceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "contradicts"):
             self.prepare("contradiction", role="QA", brief="SWE • SYN-3 • Change code")
 
+    def test_resolve_without_delivery_is_only_a_preview(self):
+        from kontor_fleet import __main__ as cli
+        path = write(self.root / "order.json", dict(
+            goal_id="writer", role="DEV", operation="build", risk="consequential",
+            brief="DEV • SYN-9 • Record the check"))
+        args = cli._commands().parse_args([
+            "--config-dir", str(self.root), "resolve", "--binding-key", ROUTE["binding_key"],
+            "--assignment", str(path)])
+        self.enterContext(patch.object(cli.direct, "resolve_direct", return_value=ROUTE))
+        self.enterContext(patch.object(cli.watcher, "check_handoff"))
+        self.tooling.write_text("{}")
+        for missing in (False, True):
+            if missing:
+                self.tooling.unlink()
+            result = cli.run(args)["guidance"]
+            self.assertTrue(result["proposal_only"])
+            self.assertNotIn("prompt", result)
+            self.assertNotIn("assignment_id", result)
+            self.assertFalse(self.requests)
+        self.assertFalse((self.state / "kontor/guidance").exists())
+        for bad in ("null", "{}", "{roles: {team/example/build: QA}}"):
+            self.tooling.write_text("direct_delivery: " + bad)
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                cli.run(args)
+
+    def test_recovery_requires_a_matching_fleet_and_role_with_retained_pin(self):
+        from kontor_fleet import __main__ as cli
+        # The project enrollment must be disjoint from the machine state.
+        config = self.root / "project"
+        config.mkdir()
+        self.entry.parent.rename(config / "orchestration")
+        self.root = config
+        self.fleet = config / "orchestration/fleet.yml"
+        self.tooling = config / "orchestration/tooling.yml"
+        self.state.mkdir()
+        project = cli.Project(config)
+        saved = project.bind()
+        brief = "DEV • SYN-3 • Earlier order"
+        pin = self._legacy_writer("original", brief)
+        proof = write(self.root / "proof.json", dict(
+            kind="recover-work-v1", scope=self.original_scope(), goal_id="original",
+            brief=brief, **pin))
+        proof.chmod(0o600)
+        args = ["--config-dir", str(config), "result", "--result", str(proof)]
+        self.tooling.write_text("direct_delivery: {roles: {team/example/build: QA}}")
+        project.current()
+        with self.assertRaisesRegex(ValueError, "binding"):
+            cli.run(cli._commands().parse_args(args))
+        self.tooling.write_bytes((saved / "orchestration/tooling.yml").read_bytes())
+        self.fleet.write_bytes(POLICY + b"# changed policy")
+        changed = project.current()
+        with self.assertRaisesRegex(ValueError, "--pin"):
+            cli.run(cli._commands().parse_args(args))
+        self.assertTrue(cli.run(cli._commands().parse_args(args + ["--pin", saved.name]))["recovered"])
+        self.assertEqual(project.selected(), changed)
+
+    def test_original_contributor_requires_unique_vendor_and_policy(self):
+        self.assertEqual(guidance._original_vendor(self.root, ROUTE), "red")
+        with self.assertRaisesRegex(ValueError, "--pin"):
+            guidance._original_vendor(self.root, dict(ROUTE, policy_hash="e"*64))
+        for models in ("{}", "{one: {id: example/v1, vendor: red}, two: {id: example/v1, vendor: blue}}",
+                       "{one: {id: example/v1}}"):
+            data = ("models: " + models).encode()
+            self.fleet.write_bytes(data)
+            route = dict(ROUTE, policy_hash=hashlib.sha256(data).hexdigest())
+            with self.subTest(models=models), self.assertRaises(ValueError):
+                guidance._original_vendor(self.root, route)
+
+    def _manual_proposal(self, goal, brief):
+        self.enterContext(patch.dict(os.environ, PASEO_AGENT_ID="owner"))
+        pin = self._legacy_writer(goal, brief)
+        return dict(goal_id=goal, brief=brief, scope=self.original_scope(),
+                    owner="owner", basis_sha256="e"*64, **pin)
+
+    def _decision(self, fields, ticket, *, origin, review=None):
+        if origin:
+            kind = "confirm-origin-v1" if review else "propose-origin-v1"
+            request = dict(fields, kind=kind, original_ticket=ticket)
+        else:
+            kind = "separate-work-v1" if review else "propose-separation-v1"
+            request = dict(fields, kind=kind, separate_from=ticket)
+        if review:
+            request["review_assignment_id"] = review["assignment_id"]
+        path = write(self.root / "proposal.json", request)
+        path.chmod(0o600)
+        return guidance.record(self.root, path)
+
+    def test_manual_title_only_conflicts_with_a_known_project_ticket(self):
+        for i, title in enumerate(("Reformat UTF-8 notes", "Add SHA-256 check", "Move to GPT-5 routing",
+                                   "Fix the parser for SYN-9", "DEV • SYN-9: Fix parser")):
+            fields = self._manual_proposal("manual-" + str(i), title)
+            with self.subTest(title=title):
+                self.assertIn("review_response", self._decision(fields, "SYN-9", origin=True))
+                self.assertIn("review_response", self._decision(fields, "SYN-2", origin=False))
+                if "SYN-9" in title:
+                    for ticket, origin in (("SYN-9", False), ("SYN-2", True)):
+                        with self.assertRaises(ValueError):
+                            self._decision(fields, ticket, origin=origin)
+        with self.assertRaises(ValueError):
+            self._decision(fields, "GPT-5", origin=True)
+
+    def test_effective_reviews_exclude_obsolete_evidence_and_preserve_prior_decisions(self):
+        fields = self._manual_proposal("legacy", "DEV • An old order")
+        project = guidance._config(self.root)[0]
+        # Isolate the conflict rule. The full AUD transport and receipt are
+        # checked in the legacy chore test and supervised dispatch tests.
+        self.enterContext(patch.object(guidance, "_reviewed_separation", return_value="seal"))
+        def confirm(goal, ticket, *, origin=True):
+            pin = self.prepare(goal)
+            receipt = self.record(pin, prefix=goal)
+            self._decision(fields, ticket, origin=origin, review=pin)
+            return pin, receipt
+
+        confirm("negative", "SYN-2", origin=False)
+        with self.assertRaisesRegex(ValueError, "Conflicting"):
+            confirm("conflict-negative", "SYN-2")
+        wrong, first = confirm("wrong", "SYN-9")
+        with self.assertRaisesRegex(ValueError, "Conflicting"):
+            confirm("conflict-origin", "SYN-3")
+        with self.assertRaisesRegex(ValueError, "Conflicting"):
+            confirm("conflict-reverse", "SYN-9", origin=False)
+        guidance.record(self.root, self.adverse(wrong, first, source="wrong"))
+        confirm("corrected", "SYN-3")
+        self.record(fields, outcome="failed", prefix="legacy")
+        confirm("fresh", "SYN-2")
+        with guidance._history(project) as db:
+            digest = hashlib.sha256(fields["prompt"].encode()).hexdigest()
+            self.assertEqual(guidance.reviewed_origin(db, fields["assignment_id"], digest), "SYN-2")
+            self.assertTrue(guidance.separated(db, fields["assignment_id"], digest, "SYN-3"))
+            self.assertFalse(guidance.separated(db, fields["assignment_id"], digest, "SYN-2"))
+            self.assertEqual(db.execute("SELECT count(*) FROM reviewed_work").fetchone(), (4,))
+
     def test_legacy_chore_needs_independent_ticket_specific_evidence(self):
         from kontor_fleet import dispatch
-        self.enterContext(patch.object(guidance, "_original_vendor", return_value="red"))
         pin = self._legacy_writer("legacy", "Fix the notes")
         identity = pin["assignment_id"]
         project = guidance._config(self.root)[0]
@@ -418,7 +563,7 @@ class GuidanceTests(unittest.TestCase):
                      terminal_event_sha256="c"*64)
         proof["return_readback_sha256"] = guidance._hash(proof)
         job = dict(phase="accepted", scope="s", watch_intent="d"*64,
-                   audit_owner=guidance._hash("owner"), reply_proof=proof,
+                   audit_owner=guidance._hash("owner"), audit_parent_proof="f"*64, reply_proof=proof,
                    audit_basis="e"*64, audit_exclusion="red",
                    separation_review=proof["result_sha256"],
                    attempts=[dict(work_key=["AUD","SYN-9"], assignment_id=rid,
@@ -428,7 +573,11 @@ class GuidanceTests(unittest.TestCase):
             db.execute("INSERT INTO dispatch VALUES ('audit',1,?)", (json.dumps(job),))
         with self.assertRaises(ValueError):
             self.record(review, executor="auditor", verifier="checker")
-        result = self.record(review, executor="auditor", verifier="checker",
+        with self.assertRaisesRegex(ValueError, "independent"):
+            self.record(review, executor="auditor", verifier="Checker Display Name",
+                        payload=dict(separation_review=proof["result_sha256"],
+                                     return_readback_sha256=proof["return_readback_sha256"]))
+        result = self.record(review, executor="auditor", verifier=VERIFIER,
                              payload=dict(separation_review=proof["result_sha256"],
                                           return_readback_sha256=proof["return_readback_sha256"]))
         for change in (dict(separate_from="SYN-8"), dict(owner="auditor"), dict(basis_sha256="f"*64),
@@ -438,6 +587,7 @@ class GuidanceTests(unittest.TestCase):
         with patch.dict(os.environ, PASEO_AGENT_ID="other"), self.assertRaises(ValueError):
             apply()
         for k, value in (("audit_owner",guidance._hash("other")), ("watch_intent",None),
+                         ("audit_parent_proof",None), ("audit_parent_proof","a"*64),
                          ("audit_exclusion","other"), ("audit_basis","f"*64), ("phase","sending")):
             with guidance._history(project) as db:
                 db.execute("UPDATE dispatch SET body=?", (json.dumps(dict(job,**{k:value})),))
@@ -516,7 +666,8 @@ class GuidanceTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT outcome FROM results WHERE assignment_id=?", (identity,)).fetchone(), ("failed",))
 
     def test_new_writer_requires_matching_role_and_ticket(self):
-        for brief in ("No task metadata", "QA • SYN-3 • Reviewer", "DEV • x • Title"):
+        for brief in ("No task metadata", "QA • SYN-3 • Reviewer", "DEV • x • Title",
+                      "DEV • UTF-8 • Encode", "DEV • SHA-256 • Digest", "DEV • GPT-5 • Route"):
             with self.subTest(brief=brief), self.assertRaisesRegex(ValueError, "role and ticket"):
                 self.prepare("bad", role="DEV", brief=brief)
         with guidance._history(guidance._config(self.root)[0]) as db:
