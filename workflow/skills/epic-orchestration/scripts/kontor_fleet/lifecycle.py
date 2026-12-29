@@ -1,0 +1,312 @@
+"""Project a settled writer receipt into a supervised, read-only review order.
+
+The private envelope is the issuer. The lead can prepare and dispatch a child
+but cannot issue an extension through an assignment, CLI option or prompt.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import tempfile
+from pathlib import Path
+
+from . import delivery as d, guidance, reconciliation, verified_qa
+
+OPERATIONS = {"QA": "independent-verification", "AUD": "evidence-audit"}
+
+
+def validate(terms, extension):
+    d._require("tasks" in terms and isinstance(extension, dict)
+               and extension.keys() - {"excluded_vendors", "planned", "repository"} == {"schema", "terms_hash", "authorization", "reviewers"}
+               and extension["schema"] == "kontor/lifecycle@1"
+               and extension["terms_hash"] == guidance._hash(terms), "goal_changed")
+    guidance._sha(extension["authorization"])
+    from . import direct
+
+    if "excluded_vendors" in extension:
+        d._require(isinstance(extension["excluded_vendors"], list))
+        direct._names(extension["excluded_vendors"])
+    d._require(("planned" in extension) == ("repository" in extension))
+    if "planned" in extension:
+        d._require(Path(guidance._text(extension["repository"])).is_absolute())
+        planned = extension["planned"]
+        d._require(isinstance(planned, dict) and planned and len(terms["tasks"]) == 1
+                   and planned.keys().isdisjoint(terms["tasks"]))
+        template, = terms["tasks"].values()
+        d._require(template["role"] == "SWE")
+        paths = {template["cwd"]}
+        for name, cwd in planned.items():
+            guidance._text(name)
+            path = Path(guidance._text(cwd))
+            d._require(path.is_absolute() and ".." not in path.parts and cwd not in paths)
+            paths.add(cwd)
+    roles = extension["reviewers"]
+    d._require(isinstance(roles, dict) and roles and roles.keys() <= OPERATIONS.keys())
+    for spec in roles.values():
+        d._require(isinstance(spec, dict) and spec.keys() == {"binding", "routes"})
+        guidance._text(spec["binding"])
+        routes = spec["routes"]
+        d._require(isinstance(routes, list) and (routes or "provider_route" not in terms["limits"]))
+        for route in routes:
+            d._require(isinstance(route, dict) and route.keys() == d._ROUTE)
+            for key, value in route.items():
+                if key != "effort" or value is not None:
+                    guidance._text(value)
+
+
+def adopt(identity, lifecycle):
+    """Trusted publisher only, under exclusive custody of the private goal.
+
+    Validate before atomic replacement. An existing adoption is idempotent.
+    The operator retains the prior record and authorization evidence privately.
+    """
+    record = d._read(identity, envelope=True)
+    from . import supervision
+
+    with supervision.owner(record["terms"]["project"], "publish-" + identity) as held:
+        d._require(held, "publisher_busy")
+        return _publish(identity, lifecycle, record)
+
+
+def _publish(identity, lifecycle, record):
+    terms = record["terms"]
+    validate(terms, lifecycle)
+    d._time(terms["deadline"] or d._NO_DEADLINE)
+    digest = guidance._hash(lifecycle)
+    with d._snapshot(terms["project"]) as db:
+        for task in terms["tasks"]:
+            enrolled, expected = d._enrolled(db, terms["project"], terms["epic"], task)
+            d._require(enrolled == identity and expected in (None, lifecycle["terms_hash"]))
+        if "planned" in lifecycle:
+            d._require(expected == lifecycle["terms_hash"], "missing_history")
+            if "lifecycle" not in record:
+                source, = terms["tasks"].values()
+                d._require(_repository(source["cwd"]) == lifecycle["repository"], "checkout_changed")
+            for name in lifecycle["planned"]:
+                other, _ = d._enrolled(db, terms["project"], terms["epic"], name)
+                d._require(other in (None, identity), "overlapping_goals")
+        d._budget(db, identity, terms, debit=1)
+        if "lifecycle" in record:
+            d._require(record["lifecycle"] == lifecycle, "goal_changed")
+            return digest
+        dest = d._folder() / (identity + ".json")
+        raw = json.dumps(dict(record, lifecycle=lifecycle), sort_keys=True).encode()
+        d._require(len(raw) <= 128 * 1024)
+        with tempfile.NamedTemporaryFile(dir=dest.parent, delete=False) as out:
+            tmp = Path(out.name)
+            out.write(raw)
+            out.flush()
+            os.fsync(out.fileno())
+        try:
+            d._require(d._read(identity, envelope=True) == record, "goal_changed")
+            os.replace(tmp, dest)
+            fd = os.open(dest.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            d._require(d._read(identity, envelope=True) == dict(record, lifecycle=lifecycle), "goal_changed")
+        finally:
+            tmp.unlink(missing_ok=True)
+    return digest
+
+
+def planned_owner(db, project, epic, task):
+    """Discover explicit extensions to a narrow historical task via its original pin."""
+    found = None
+    for identity, expected in db.execute("""
+        SELECT DISTINCT json_extract(body,'$.delivery.id'), json_extract(body,'$.delivery.terms_hash')
+        FROM dispatch WHERE json_extract(body,'$.attempts[#-1].writer_epic')=?
+          AND json_type(body,'$.delivery.terms_hash')='text'
+    """, (epic,)):
+        if identity == d.goal_id(project, epic):
+            continue
+        path = d._folder() / (guidance._sha(identity) + ".json")
+        if not path.exists():
+            continue
+        raw, _ = guidance._json(path, private=True)
+        if task in raw.get("lifecycle", {}).get("planned", {}):
+            terms = d._read(identity, expected=expected)
+            d._require(found is None and terms["project"] == project and terms["epic"] == epic,
+                       "overlapping_goals")
+            found = identity
+    return found
+
+
+def _repository(path):
+    return reconciliation._git(path, "rev-parse", "--path-format=absolute", "--git-common-dir").decode().strip()
+
+
+def planned_task(record, place):
+    """Bind late workspace placement only in the named checkout of the authorized repository."""
+    task = place["task"]
+    source, = record["terms"]["tasks"].values()
+    root = Path(record["lifecycle"]["planned"][task])
+    d._require(str(root) == place["cwd"] and root.resolve(strict=True) == root and (root / ".git").is_file())
+    d._require(_repository(root) == record["lifecycle"]["repository"], "checkout_changed")
+    intent = json.loads(place.get("correction", "{}"))
+    d._require("checkpoint_path" not in intent)
+    return dict(cwd=str(root), workspace_id=place["workspace_id"], binding=source["binding"],
+                baseline=intent.get("original_commit", place["commit"]),
+                operation=source["operation"], role=source["role"])
+
+
+def extension(identity, *, expected=None):
+    value = d._read(identity, envelope=True).get("lifecycle")
+    if expected is not None:
+        d._require(value and guidance._hash(value) == expected, "goal_changed")
+    return value
+
+
+def check_route(spec, route):
+    if spec["routes"]:
+        d._require(any(all(route.get(k) == v for k, v in allowed.items())
+                       for allowed in spec["routes"]), "resource_route_changed")
+
+
+def _writer(db, identity, task):
+    """Do not fall back to a superseded success, even when a later send is uncertain."""
+    d._require(db is not None, "missing_history")
+    rows = db.execute("""
+        SELECT goal,body FROM dispatch
+         WHERE json_extract(body,'$.delivery.id')=? AND json_extract(body,'$.delivery.task')=?
+           AND json_type(body,'$.delivery.review') IS NULL
+         ORDER BY rowid DESC
+    """, (identity, task))
+    from .dispatch import _settled_unsent
+
+    for goal, body in rows:
+        state = json.loads(body)
+        if _settled_unsent(db, goal, state):
+            continue
+        attempt = state["attempts"][-1]
+        assignment = attempt["assignment_id"]
+        receipt = db.execute("""
+            SELECT r.evidence_hash FROM pins p JOIN results r USING(assignment_id)
+             LEFT JOIN reassessments a USING(assignment_id)
+             WHERE p.goal_id=? AND p.assignment_id=? AND r.outcome='verified'
+               AND a.assignment_id IS NULL
+        """, (goal, assignment)).fetchone()
+        d._require(state["phase"] == "accepted" and receipt and attempt.get("accepted_id")
+                   and attempt["work_key"] in (["SWE", task], ["DEV", task]), "writer_unsettled")
+        return assignment, receipt[0], attempt["agent_id"], state["delivery"]["ceiling"], state["slot"]
+    raise d.Hold("missing_history", "Recover the original writer and its independent settlement.")
+
+
+def anchor(db, identity, task, role, commit, path):
+    assignment, digest, agent, ceiling, slot = _writer(db, identity, task)
+    receipt, actual = guidance._json(Path(path), guidance._MAX_EVIDENCE_BYTES)
+    d._require(actual == digest and receipt["assignment_id"] == assignment
+               and receipt["outcome"] == "verified" and receipt["executor"] == agent
+               and receipt["verifier"] != agent and receipt["evidence"]["revision"] == commit,
+               "checkpoint_mismatch")
+    return _next(db, identity, dict(role=role, revision=commit, writer=assignment, builder=agent, slot=slot,
+                                    evidence=digest, ceiling=ceiling))
+
+
+def _next(db, identity, review):
+    """Only proven non-delivery can allocate a successor for the same verdict."""
+    from .dispatch import _settled_unsent
+
+    while True:
+        goal = child_id(identity, review)
+        row = db.execute("SELECT body FROM dispatch WHERE goal=?", (goal,)).fetchone()
+        if not row:
+            return review
+        state = json.loads(row[0])
+        prior = _settled_unsent(db, goal, state)
+        if not prior:
+            return review
+        d._require(state.get("delivery", {}).get("review") == review, "checkpoint_mismatch")
+        review = dict(review, predecessor=prior["assignment_id"])
+
+
+def contributors(db, pin, identity, task):
+    """All admitted writer models, including those before a provider switch."""
+    models = set()
+    vendors = set(extension(identity).get("excluded_vendors", []))
+    for (body,) in db.execute("""
+        SELECT body FROM dispatch WHERE json_extract(body,'$.delivery.id')=?
+        AND json_extract(body,'$.delivery.task')=? AND json_type(body,'$.delivery.review') IS NULL
+    """, (identity, task)):
+        state = json.loads(body)
+        for attempt in state["attempts"]:
+            policy = (attempt.get("writer_policy")
+                      or attempt.get("correction", {}).get("labels", {}).get("fleet")
+                      or state.get("correction_proof", {}).get("policy_hash"))
+            if not policy:
+                # Pre-upgrade initial orders pinned the original guidance scope.
+                from . import direct
+
+                source = d._read(identity)["tasks"][task]
+                policy = hashlib.sha256(direct._fleet_bytes(pin)).hexdigest()
+                route = dict(attempt, binding_key=source["binding"], policy_hash=policy)
+                fields = dict(role=source["role"], operation=source["operation"], risk="consequential")
+                scope = guidance._hash(guidance._scope(pin, route, fields))
+                d._require(attempt.get("guidance_scope") == scope and db.execute(
+                    "SELECT 1 FROM pins WHERE assignment_id=? AND scope=?",
+                    (attempt["assignment_id"], scope)).fetchone(), "missing_history")
+            models.add((policy, attempt["model"]))
+        for step in (state.get("recovery") or {}).get("attempts", []):
+            if "switch" in step:
+                models.add((policy, step["switch"]["target"]["model"]))
+    d._require(models, "missing_history")
+    for policy, model in models:
+        vendors.add(guidance._original_vendor(pin, dict(model=model, policy_hash=policy)))
+    return vendors
+
+
+def child_id(identity, review):
+    return "review-" + guidance._hash([identity, review])
+
+
+def fence(db, identity, task, goal, review):
+    assignment, digest, agent, ceiling, slot = _writer(db, identity, task)
+    d._require(agent == review["builder"] and slot == review["slot"]
+               and (assignment, digest, ceiling) == (review["writer"], review["evidence"], review["ceiling"])
+               and child_id(identity, review) == goal, "checkpoint_mismatch")
+    base = {k: v for k, v in review.items() if k != "predecessor"}
+    d._require(_next(db, identity, base) == review, "checkpoint_mismatch")
+
+
+def cycle(pin, epic, task, role, brief, bundle, evidence):
+    """Read-only preparation. The normal dispatcher repeats admission at use."""
+    project = guidance._config(pin)[0]
+    with d._snapshot(project) as db:
+        identity, expected = d._enrolled(db, project, epic, task)
+        d._require(identity, "missing_authority")
+        record = d._read(identity, expected=expected, envelope=True)
+        terms = record["terms"]
+        d._require(terms["epic"] == epic and terms["project"] == project)
+        spec = record.get("lifecycle", {}).get("reviewers", {}).get(role)
+        d._require(spec, "review_not_delegated")
+        source = terms["tasks"].get(task)
+        if not source:
+            cwd = record["lifecycle"].get("planned", {}).get(task)
+            d._require(cwd, "authority_mismatch")
+            writer = _writer(db, identity, task)[0]
+            workspace, = db.execute("""
+                SELECT json_extract(body,'$.attempts[#-1].writer_workspace')
+                FROM dispatch JOIN pins ON goal_id=goal WHERE assignment_id=?
+            """, (writer,)).fetchone()
+            source = dict(cwd=cwd, workspace_id=guidance._text(workspace))
+        root = Path(source["cwd"])
+        commit = reconciliation._git(root, "rev-parse", "HEAD").decode().strip()
+        review = anchor(db, identity, task, role, commit, evidence)
+        vendors = contributors(db, pin, identity, task)
+        d._time(review["ceiling"])
+        d._budget(db, identity, terms, debit=1)
+    verified_qa.checkout(root, commit)
+    digest = verified_qa.pin(bundle, root, commit, role=role)
+    line = verified_qa.directive(bundle, digest, role=role)
+    body = guidance._read_bytes(brief, 96 * 1024).decode().rstrip()
+    d._require(body.startswith(f"{role} • {task} • "))
+    job = dict(goal_id=child_id(identity, review), role=role, risk="consequential",
+               operation=OPERATIONS[role], brief=f"{body}\nReviewed revision: {commit}\n{line}")
+    place = dict(epic=epic, task=task, project_id=terms["project_id"], workspace_id=source["workspace_id"],
+                 cwd=str(root), commit=commit, writer_receipt=str(evidence), delivery_id=identity,
+                 expires_at=review["ceiling"])
+    place.update({role.lower()+"_bundle": str(bundle), role.lower()+"_digest": digest})
+    return dict(binding=spec["binding"], assignment=job, placement=place, excluded_vendors=sorted(vendors),
+                proposal_only=True, native_actuation_authorized=False)

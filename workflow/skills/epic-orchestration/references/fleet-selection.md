@@ -139,7 +139,7 @@ lease, reconstruct a receipt or approve the same correction twice.
 
 Use the private delivery directory and file protections below. The trusted
 publisher records the existing authorization independently of the worker.
-Use exactly `status` and `terms`. The initial status is `active`. Set
+Start with `status` and `terms`. The initial status is `active`. Set
 `paused` to suspend new effects and restore `active` only on authorized
 resume. Respect stopped, cancelled, revoked and completed states. Do not
 delete a stop or change terms in place. A status change stops new effects.
@@ -180,6 +180,87 @@ Fleet derives the applicable ceiling and reserves the effect under the
 original delivery ID. The same live parent, watch grant, verified
 instructions, current policy, independent checks and P12 rules apply.
 A static preflight does not send work or prove available provider funds.
+
+#### Repeat independent checks
+
+A full delivery goal includes verification and rework through acceptance.
+At publication bind the permitted reviewer roles to that goal. For an
+existing active goal, authenticate the adoption decision and verify the
+original scope, limits, assignment history, outstanding effects and live
+owner first. Preserve the original file privately. Under exclusive
+publication custody the trusted operator calls
+`kontor_fleet.lifecycle.adopt(identity, lifecycle)` with the existing goal
+ID and the following fields in `lifecycle`.
+
+| Field | Source |
+| --- | --- |
+| `schema` | `kontor/lifecycle@1` |
+| `terms_hash` | Canonical digest of the existing `terms` using `kontor_fleet.guidance._hash` |
+| `authorization` | SHA-256 of the independently authenticated adoption evidence |
+| `planned` and `repository` | Optional for a pinned single SWE task. Map each additional approved task ID to its exact future absolute checkout path. Pin the original absolute Git common directory as `repository`. Verify the repository and task list independently before publishing. |
+| `excluded_vendors` | Optional additional contributing vendors from work outside the recorded dispatch chain. Fleet also requires every recorded writer vendor. |
+| `reviewers` | Map each delegated role (`QA`, `AUD` or both) to its selected `binding` and `routes`. Each route names the exact `account`, `provider`, `model`, `mode` and `effort`. Use an empty list only under numeric limits allowing selected eligible routes. |
+
+A digest identifies evidence. It cannot authenticate an issuer. Keep
+publication isolated from workers. Serialize publication and stops under
+the same supervision owner lock keyed by project and `publish-<identity>`.
+A planned checkout must be a linked worktree of the same repository.
+Use its registered workspace, original project, lead, route, role, grant
+and existing resource pool. Each planned task starts once with a supervised
+writer. Its first placement pins the baseline and workspace for subsequent
+recovery and reviews. Never add undelegated tasks by inferring a key range.
+Verify the saved record and reconcile
+the original ledger before sending. Retain the original owner, deadlines,
+replacement policy, spending and all failed or unsettled work. Never
+adopt a stopped or expired goal to clear a hold. A one-use grant remains
+spent. An independently delegated goal can cover the next check without
+extending that grant. On upgrade use [read-only inspection](#read-only-inspection)
+to verify the workflow pair and pending work before switching readers.
+
+When the writer still holds the checkout, verify a frozen commit in a
+separate clean linked checkout using the project's authorized independent
+procedure. Confirm the same tree, eligible verifier, instructions and
+evidence access. Keep the original reservation until the outcome is
+independently recorded. Never free it by reporting success first. If the
+project has no eligible path to the frozen inputs, repair that capability
+in isolation under the existing grant or hold the check.
+
+After writer settlement, locate the verified writer receipt. Check its
+`evidence.revision` against the current commit. Generate the verified
+bundle for that revision. Prepare a plain text brief with the required
+first line, goal, constraints, findings to recheck and evidence requested. Omit the final
+bundle directive. The installed command appends it.
+
+```sh
+kontor-fleet --config-dir "$CONFIG" cycle --epic "$EPIC" --task "$TASK" \
+  --role AUD --brief "$BRIEF" --bundle "$BUNDLE_DIRECTORY" \
+  --evidence "$WRITER_RECEIPT"
+```
+
+Use `QA` for a delegated verification. Save the returned `assignment` and
+`placement` privately. With the returned `binding`, run preflight and
+[supervised dispatch](#dispatch-a-new-routine-assignment). Pass all
+contributor vendor exclusions. Check live capacity, watch, effective
+permissions and funding. Preparing inputs grants no permission and
+sends nothing. Observe the same reservation on interruption. A closed
+reviewer with a confirmed reply can still supply evidence. Reconcile
+uncertain replies before replacing an unavailable reviewer.
+
+Record each assignment outcome and the distinct gate verdict. For a
+delivered review, include `role`, `revision` and `verdict` (lowercase
+`pass`, `reject` or `hold`) alongside the report evidence in the receipt's
+`evidence` object. The parent may verify the reviewer's delivery. The
+builder cannot settle that review. Preserve
+a rejection even when the auditor performed its job correctly. For a
+confirmed defect, reassess the affected successful writer result, attach
+the failure evidence and dispatch a correction. Recheck the corrected
+revision independently, then repeat the rejected audit on that revision.
+Continue to [formal review](#supervised-formal-review) through its own
+authorized operation where required. Keep approval, release, installation,
+regression and parent receipt as separate obligations. Only close after
+all required evidence is reconciled. Before rolling back to a reader that
+cannot interpret the extension, drain its effects and retain the complete
+goal and ledger together. Never restore old accounting over current work.
 
 #### Existing single-order records
 
@@ -406,15 +487,20 @@ by its original assignment, records the failed goals and evidence digests,
 and reports `escalated=true` once. Replays return the same episode. Keep
 one decision brief with the owner. Do not post running review updates.
 A changed goal, worker, role or provider cannot reset the counter. The live
-placement owner may authorize at most two further executions under P12
-when new evidence supports a safe correction. After the fourth rejection
-keep the episode parked for human disposition.
+placement owner makes the bounded recovery decision under P12. On a goal
+with lifecycle delegation, record fresh evidence, the diagnosis, what
+will change in the repair strategy and how to test it. Use a new reason
+for each such decision. Authorize one follow-up at a time while those
+conditions and the original limits hold. A count alone requires no new
+human decision. Hold unchanged or inconclusive attempts for evidence.
+Without lifecycle delegation the original two-follow-up bound still
+applies. Respect the existing terminal hold after the fourth rejection.
 
 For a bounded follow-up or an authorized transfer, the original live
 parent includes `recovery_authorization` inside the correction. Set
 `owner` to the original parent ID, `goal` to the new goal, `evidence`
 to the exact failure receipt digest, `reason` to the evidence-backed
-decision, and `worker` to the original worker ID. For transfer only,
+recovery decision, and `worker` to the original worker ID. For transfer only,
 use the designated replacement ID for `worker` and keep `agent_id`
 on the rejected engineer. The owner can instead specify `"worker": "auto"`
 for a single goal. Fleet tries the original engineer first, then a single

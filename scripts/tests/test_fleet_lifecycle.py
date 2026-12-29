@@ -1,0 +1,229 @@
+"""Real linked Git, Fleet CAS, guidance and settlement with the local provider double."""
+import json
+import os
+import unittest
+
+import test_fleet_delivery as leases
+import test_fleet_goal as goals
+from kontor_fleet import delivery, guidance, lifecycle
+
+AUD = "team/example/audit"
+QA = "team/example/check"
+
+
+class LifecycleTests(unittest.TestCase):
+    def setUp(self):
+        case = self.case = leases.DeliveryTests()
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        h = self.h = case.h
+        config = h.config / "tooling.yml"
+        config.write_text(config.read_text().replace("check: QA", "check: QA, audit: AUD"))
+        policy = h.config / "fleet.yml"
+        policy.write_text(policy.read_text().replace("rules:", f"  {AUD}: check\nrules:"))
+        self.goal = case.grant = goals.delegate(case.grant, case.place, limits=dict(financial=[110, 20, 10], compute=[1000, 0, 100]))
+        self.terms = json.loads(self.goal.read_text())["terms"]
+        self.extension = dict(schema="kontor/lifecycle@1", terms_hash=guidance._hash(self.terms),
+                              authorization="b"*64, reviewers={
+                                  "AUD": dict(binding=AUD, routes=[]), "QA": dict(binding=QA, routes=[])})
+        self.history = []
+
+    def adopt(self):
+        for _ in range(2):
+            self.assertEqual(lifecycle.adopt(self.goal.stem, self.extension), guidance._hash(self.extension))
+
+    def settle(self, goal, value):
+        h = self.h
+        worker = self.case.worker
+        h.finish(worker, "Implementation ready.")
+        commit = h.commit_file("value", str(value))
+        h.record(goal, outcome="verified", executor=worker, evidence={"revision": commit})
+        h.world.close_worker(worker)
+        h.world.write()
+        self.receipt = h.root / (goal+".evidence.json")
+        self.commit = commit
+        self.writer = goal
+
+    def propose(self, role="AUD"):
+        h = self.h
+        bundle = h.root / (role + self.commit)
+        if not bundle.exists():
+            bundle.mkdir(mode=0o700)
+            (bundle / "links").mkdir(mode=0o700)
+            brief = h.root / role
+            brief.write_text(f"{role} • SYN-2 • Review the change\nCheck the implementation.")
+            (bundle / "links/0001").symlink_to(os.path.relpath(brief, bundle / "links"))
+            doc = bundle / (role + ".md")
+            doc.write_text(f"Verified {role} v1\nCheckout: {h.cwd}\nCommit: {self.commit}\nRead links/0001.\n")
+            doc.chmod(0o600)
+        return lifecycle.cycle(h.root, "SYN-1", "SYN-2", role, h.root / role, bundle, self.receipt)
+
+    def files(self, proposal):
+        files = []
+        for key in ("assignment", "placement"):
+            path = self.h.root / key
+            path.write_text(json.dumps(proposal[key]))
+            files.append(path)
+        return files
+
+    def verify(self, role, verdict):
+        h = self.h
+        proposal = self.propose(role)
+        self.assertEqual(self.propose(role), proposal)
+        job, placement = self.files(proposal)
+        goal = proposal["assignment"]["goal_id"]
+        binding = proposal["binding"]
+        preview = delivery.preflight(h.root, binding, job, placement)
+        self.assertEqual(preview["status"], "ready", preview)
+        dispatch = h.deliver(job, placement, binding=binding, excluded=("red",))
+        self.assertEqual(dispatch["status"], "accepted")
+        reviewer = h.state(goal)["attempts"][-1]["agent_id"]
+        self.assertNotEqual(reviewer, self.case.worker)
+        h.world.process_requests()
+        h.finish(reviewer, verdict)
+        result, digest = h.record(goal, outcome="verified", executor=reviewer,
+                                  evidence={"revision": self.commit, "verdict": verdict, "role": role})
+        self.assertTrue(result["recorded"])
+        h.world.close_worker(reviewer)
+        h.world.write()
+        self.assertEqual(delivery.preflight(h.root, binding, job, placement)["reason"], "existing_order")
+        return reviewer, digest
+
+    def correct(self, auditor, digest, strategy):
+        h = self.h
+        receipt = json.loads(self.receipt.read_text())
+        failed = dict(assignment_id=receipt["assignment_id"], outcome="failed", executor=self.case.worker,
+                      verifier=auditor, original_evidence_hash=leases.fixture.sha_file(self.receipt))
+        path = h.root / (self.writer+"-adverse-evidence.json")
+        path.write_text(json.dumps(dict(failed, evidence={"revision": self.commit, "audit": digest})))
+        request = h.root / "reassess.json"
+        request.write_text(json.dumps(dict(failed, original_evidence_path=str(self.receipt), evidence_path=str(path))))
+        guidance.record(h.root, request)
+        with self.assertRaisesRegex(ValueError, "writer_unsettled"):
+            self.propose()
+        n = len(self.history)+1
+        self.history.append(dict(assignment_id=receipt["assignment_id"], goal_id=self.writer,
+                                 evidence=leases.fixture.sha_file(path), rejected_commit=self.commit,
+                                 findings=strategy, round=n))
+        goal = f"correct-{n}"
+        job, place, _ = h.native_bundle_and_intent(
+            goal=goal, original_goal=self.writer, original_route=h.route(), worker=self.case.worker,
+            rejected_commit=self.commit, original_commit=h.original_commit, findings=strategy,
+            title="SWE • SYN-2 • Repair", history=self.history, round_number=n,
+            workspace_digest="1"*64, module_digest="2"*64)
+        raw = json.loads(place.read_text())
+        raw.pop("expires_at")
+        intent = raw["correction"]
+        intent.pop("remaining_budget")
+        intent.pop("original_expires_at")
+        if n >= 2:
+            intent["recovery_authorization"] = dict(owner=leases.LEAD, worker=self.case.worker, goal=goal,
+                                                      evidence=intent["evidence"], reason=strategy)
+        place.write_text(json.dumps(raw))
+        self.assertEqual(h.deliver(job, place)["status"], "accepted")
+        self.assertEqual(h.state(goal)["attempts"][-1]["agent_id"], self.case.worker)
+        h.world.process_requests()
+        self.settle(goal, n)
+
+    def test_repeat_independent_verification(self):
+        self.adopt()
+        self.case.start()
+        self.settle(self.case.root, 0)
+        for strategy in ("Repair validation", "Diagnose alias collision and change lookup order"):
+            self.verify("QA", "pass")
+            auditor, digest = self.verify("AUD", "reject")
+            self.case.now += 301
+            self.correct(auditor, digest, strategy)
+        self.verify("QA", "pass")
+        self.verify("AUD", "pass")
+        self.assertEqual(self.case.charges(), 9)
+        with delivery._snapshot(self.h.project) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM reassessments").fetchone(), (2,))
+            self.assertEqual(db.execute("SELECT count(*) FROM results").fetchone(), (9,))
+
+    def test_upgrade_retains_pins_stop_and_spend(self):
+        self.case.start()
+        self.settle(self.case.root, 0)
+        with self.assertRaisesRegex(ValueError, "review_not_delegated"):
+            self.propose()
+        with self.assertRaisesRegex(ValueError, "goal_changed"):
+            lifecycle.adopt(self.goal.stem, dict(self.extension, terms_hash="c"*64))
+        self.adopt()
+        self.assertEqual(self.case.charges(), 1)
+        proposal = self.propose()
+        record = json.loads(self.goal.read_text())
+        for status in ("paused", "revoked", "completed", "stopped"):
+            self.goal.write_text(json.dumps(dict(record, status=status)))
+            with self.assertRaisesRegex(ValueError, status):
+                self.propose()
+        self.goal.write_text(json.dumps(record))
+        for patch in ({"task": "SYN-3"}, {"cwd": "/"}, {"commit": self.h.original_commit},
+                      {"writer_receipt": str(self.goal)}, {"writer_receipt": ""}):
+            job, place = self.files(dict(proposal, placement=dict(proposal["placement"], **patch)))
+            self.assertNotEqual(delivery.preflight(self.h.root, AUD, job, place)["status"], "ready")
+        self.receipt.write_text(self.receipt.read_text()+" ")
+        with self.assertRaisesRegex(ValueError, "checkpoint_mismatch"):
+            self.propose()
+        self.assertEqual(self.case.charges(), 1)
+
+    def test_explicit_plan_extends_narrow_record_without_duplicating_authority(self):
+        case = goals.checkpoint.CheckpointRecovery()
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        h = case.host
+        goal = goals.delegate(case.grant(), case.place)
+        data = json.loads(goal.read_text())
+        terms = data["terms"]
+        name, = terms["tasks"]
+        terms["tasks"][name]["brief_hash"] = guidance._hash(json.loads(case.job.read_text())["brief"])
+        key = delivery.goal_id(h.project, terms["epic"], name)
+        narrow = goal.rename(goal.with_name(key+".json"))
+        narrow.write_text(json.dumps(data))
+        raw = json.loads(case.place.read_text())
+        raw.pop("delivery_id")
+        case.place.write_text(json.dumps(raw))
+        self.assertEqual(h.deliver(case.job, case.place)["status"], "accepted")
+        future = h.root / "future"
+        self.extension.update(planned={"SYN-3": str(future)}, terms_hash=guidance._hash(terms),
+                              repository=lifecycle._repository(h.cwd))
+        with self.assertRaisesRegex(ValueError, "checkout_changed"):
+            lifecycle.adopt(key, dict(self.extension, repository="/wrong"))
+        lifecycle.adopt(key, self.extension)
+        with delivery._snapshot(h.project) as db:
+            self.assertEqual(delivery._enrolled(db, h.project, terms["epic"], "SYN-3"),
+                             (key, self.extension["terms_hash"]))
+            self.assertEqual(delivery._enrolled(db, h.project, terms["epic"], "SYN-4"), (None, None))
+        h.git_at(h.cwd, "worktree", "add", "-q", "--detach", str(future), "HEAD")
+        place = {k: raw[k] for k in ("project_id", "commit", "epic")}
+        place.update(task="SYN-3", cwd=str(future), workspace_id="other")
+        delivery.inherit(h.project, place, None)
+        self.assertEqual(place["delivery_id"], key)
+        self.assertEqual(delivery.task_terms(place)["baseline"], place["commit"])
+        with self.assertRaises(ValueError):
+            delivery.task_terms(dict(place, cwd=str(h.cwd)))
+        with self.assertRaises(ValueError):
+            delivery.task_terms(dict(place, task="SYN-4"))
+
+    def test_contributor_and_verdict_separation(self):
+        self.adopt()
+        self.case.start()
+        self.settle(self.case.root, 0)
+        proposal = self.propose()
+        job, placement = self.files(proposal)
+        self.assertEqual(proposal["excluded_vendors"], ["red"])
+        with self.assertRaisesRegex(ValueError, "contributor"):
+            self.h.deliver(job, placement, binding=AUD, excluded=("green",))
+        self.assertEqual(self.case.charges(), 1)
+        goal = proposal["assignment"]["goal_id"]
+        self.h.deliver(job, placement, binding=AUD, excluded=("red",))
+        worker = self.h.state(goal)["attempts"][-1]["agent_id"]
+        self.h.world.process_requests()
+        self.h.finish(worker, "Verdict delivered.")
+        payload = dict(role="AUD", revision=self.commit, verdict="reject")
+        for change in (dict(role="QA"), dict(verdict="unknown"), dict(revision="f"*40)):
+            with self.assertRaises(ValueError):
+                self.h.record(goal, executor=worker, evidence=dict(payload, **change))
+        with self.assertRaises(ValueError):
+            self.h.record(goal, executor=worker, verifier=self.case.worker, evidence=payload)
+        self.assertTrue(self.h.record(goal, outcome="verified", executor=worker, verifier=leases.LEAD,
+                                     evidence=payload)[0]["recorded"])

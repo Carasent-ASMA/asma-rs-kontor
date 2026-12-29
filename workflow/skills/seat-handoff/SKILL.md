@@ -71,7 +71,9 @@ For a Paseo-direct assignment with a pinned guidance ID, the coordinator
 [records one independent observation](../epic-orchestration/references/fleet-selection.md#return-an-independent-observation)
 once the original outcome is known. Keep rework under the original goal.
 A verified handoff alone cannot establish delivery. Missing evidence stays
-visible and cannot earn credit or change a gate.
+visible and cannot earn credit or change a gate. When the writer still
+holds the checkout, use the [independent check procedure](../epic-orchestration/references/fleet-selection.md#repeat-independent-checks)
+to verify the frozen change before settlement.
 
 ## Admission gate-evidence dry-run
 
