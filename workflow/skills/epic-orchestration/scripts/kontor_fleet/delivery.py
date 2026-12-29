@@ -1,6 +1,6 @@
 """A delivery mandate, a short execution lease and a transport receipt are distinct.
 
-Only an independently published, private objective can enable rolling leases.
+A private goal can delegate many orders without a new grant per worker.
 Nothing in an assignment, a watcher tick or a historical pin creates a mandate.
 An execution is charged conservatively before releasing its first effect.
 """
@@ -67,31 +67,86 @@ def _require(value, reason="authority_mismatch"):
         raise Hold(reason, "Verify the original objective, owner and delegated limits.")
 
 
-def _read(identity):
+_GOAL = {"schema", "project", "project_id", "epic", "owner", "grant", "tasks",
+         "deadline", "limits", "lease_seconds", "replacement"}
+_TASK = {"workspace_id", "cwd", "binding", "baseline", "role", "operation"}
+_ROUTE = {"account", "provider", "model", "effort", "mode"}
+
+
+def _validate_goal(terms):
+    _require(terms.keys() == _GOAL and isinstance(terms["tasks"], dict) and terms["tasks"])
+    for key in ("project", "project_id", "epic", "owner", "grant"):
+        guidance._text(terms[key])
+    for name, task in terms["tasks"].items():
+        guidance._text(name)
+        _require(isinstance(task, dict) and _TASK <= task.keys() <= _TASK | {"review_sha256", "brief_hash"})
+        for key in _TASK:
+            guidance._text(task[key])
+        for key in ("review_sha256", "brief_hash"):
+            if key in task:
+                guidance._sha(task[key])
+        _require(task["role"] in ("SWE", "DEV") and Path(task["cwd"]).is_absolute())
+    limits = terms["limits"]
+    if isinstance(limits, dict) and limits.keys() == {"provider_route"}:
+        route = limits["provider_route"]
+        _require(isinstance(route, dict) and route.keys() == _ROUTE)
+        for key in _ROUTE:
+            if key != "effort" or route[key] is not None:
+                guidance._text(route[key])
+
+
+def goal_id(project, epic, task=None):
+    key = ["kontor/goal@1", project, epic]
+    if task is not None:
+        key.append(task)
+    return guidance._hash(key)
+
+
+def _folder():
+    root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+    _require(root.is_absolute() and not (root / "kontor").is_symlink())
+    return root / "kontor/delivery"
+
+
+def _read(identity, *, expected=None):
     """The path is machine-owned. No supplied path, checkout or command can install it."""
     identity = guidance._sha(identity)
-    root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
-    folder = root / "kontor/delivery"
+    folder = _folder()
     try:
         info = folder.lstat()
-        _require(root.is_absolute() and not (root / "kontor").is_symlink()
-                 and stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
+        _require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
                  and not info.st_mode & 0o077)
         record, _ = guidance._json(folder / (identity + ".json"), private=True)
         terms = record["terms"]
-        _require(record.keys() == {"terms", "status"} and isinstance(terms, dict)
-                 and guidance._hash(terms) == identity)
+        _require(record.keys() == {"terms", "status"} and isinstance(terms, dict))
+        delegated = terms.get("schema") == "kontor/goal@1"
+        if delegated:
+            if goal_id(terms["project"], terms["epic"]) != identity:
+                # A single historical migration cannot enlist unrelated future work.
+                name, = terms["tasks"]
+                task = terms["tasks"][name]
+                _require(goal_id(terms["project"], terms["epic"], name) == identity
+                         and "review_sha256" in task and "brief_hash" in task)
+            _require(expected is None or guidance._hash(terms) == expected, "goal_changed")
+        else:
+            _require(expected is None and guidance._hash(terms) == identity)
+        if record["status"] == "paused":
+            raise Hold("paused", "Wait for the goal owner to resume this objective.")
         if record["status"] in ("stopped", "revoked", "cancelled", "completed"):
             raise Hold(record["status"], "No further execution under this mandate.", terminal=True)
         _require(record["status"] == "active")
-        _require(set(terms) in (_REQUIRED, _REQUIRED | {"fresh_checkpoint"}))
+        if delegated:
+            _validate_goal(terms)
+        else:
+            _require(set(terms) in (_REQUIRED, _REQUIRED | {"fresh_checkpoint"}))
         _require(type(terms["lease_seconds"]) is int and 1 <= terms["lease_seconds"] <= 86400)
         _require(type(terms["replacement"]) is bool)
-        _require(isinstance(terms["limits"], dict)
-                 and terms["limits"].keys() == {"financial", "compute"})
-        for value in terms["limits"].values():
-            _require(isinstance(value, list) and len(value) == 3
-                     and all(type(n) is int and n >= 0 for n in value) and value[2] > 0)
+        limits = terms["limits"]
+        if not (delegated and isinstance(limits, dict) and limits.keys() == {"provider_route"}):
+            _require(isinstance(limits, dict) and limits.keys() == {"financial", "compute"})
+            for value in limits.values():
+                _require(isinstance(value, list) and len(value) == 3
+                         and all(type(n) is int and n >= 0 for n in value) and value[2] > 0)
         if terms["deadline"] is not None:
             _require(isinstance(terms["deadline"], str) and stamp(_utc(terms["deadline"])) == terms["deadline"])
         return terms
@@ -107,13 +162,154 @@ def _time(ceiling):
                    notify=True, terminal=True)
 
 
+def _enrolled(db, project, epic, task):
+    """Use the original receipts even if the private goal goes missing."""
+    identity = goal_id(project, epic)
+    candidate = None
+    if epic:
+        for key in (identity, goal_id(project, epic, task)):
+            try:
+                (_folder() / (key + ".json")).lstat()
+            except FileNotFoundError:
+                continue
+            _require(candidate is None, "overlapping_goals")
+            candidate = key
+    if db and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='dispatch'").fetchone():
+        pins = db.execute("""
+            SELECT DISTINCT json_extract(body,'$.delivery.id'), json_extract(body,'$.delivery.terms_hash')
+              FROM dispatch
+             WHERE json_extract(body,'$.delivery.terms_hash') IS NOT NULL
+               AND (json_extract(body,'$.delivery.id')=? OR EXISTS (
+                    SELECT 1 FROM json_each(body,'$.delivery.tasks') WHERE value=?))
+        """, (identity, task)).fetchall()
+        if pins:
+            _require(len(pins) == 1 and pins[0][0] in (identity, goal_id(project, epic, task))
+                     and candidate in (None, pins[0][0]), "mandate_mismatch")
+            return pins[0]
+    return candidate, None
+
+
+@contextmanager
+def _reader(project, inspection):
+    if inspection:
+        with _snapshot(project) as db:
+            yield db
+        return
+    # The live dispatcher may already hold SQLite locks. Never close a
+    # separate raw file descriptor to that inode inside the transaction.
+    try:
+        file = guidance._state_file(project, create=False)
+    except FileNotFoundError:
+        yield None
+        return
+    with closing(sqlite3.connect(file.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
+        db.execute("BEGIN")
+        yield db
+
+
+def inherit(project, raw, intent, *, observed=None, inspection=False):
+    """The issuer publishes once. Discovery, child bounds and retries are automatic."""
+    if observed is not None:
+        if token := observed.get("delivery"):
+            raw.setdefault("delivery_id", token["id"])
+            raw.setdefault("expires_at", token["ceiling"])
+            if intent is not None and "terms_hash" in token:
+                intent.setdefault("original_expires_at", observed["correction_proof"]["original_expires_at"])
+        return
+    with _reader(project, inspection) as db:
+        identity, expected = _enrolled(db, project, raw.get("epic"), raw["task"])
+        previous = None
+        if expected and intent:
+            row = db.execute("SELECT body FROM dispatch WHERE goal=?", (intent.get("failed_goal_id"),)).fetchone()
+            if row:
+                predecessor = json.loads(row[0])
+                if predecessor.get("delivery", {}).get("id") == identity:
+                    previous = predecessor
+    if not identity:
+        return
+    _require(raw.setdefault("delivery_id", identity) == identity, "mandate_mismatch")
+    terms = _read(identity, expected=expected)
+    _require(terms["project"] == project and terms["epic"] == raw.get("epic")
+             and raw["task"] in terms["tasks"])
+    if intent is not None:
+        ceiling = terms["deadline"] or _NO_DEADLINE
+        if previous:
+            # Preserve a tighter placement limit over the whole correction chain.
+            ceiling = previous["delivery"]["ceiling"]
+            original = previous.get("correction_proof", {}).get("original_expires_at", ceiling)
+        else:
+            original = ceiling
+        intent.setdefault("original_expires_at", original)
+        raw.setdefault("expires_at", min(ceiling, intent["original_expires_at"]))
+
+
+def fence(db, project, state):
+    """Recheck under the dispatcher transaction, including competing first orders."""
+    attempt = state["attempts"][-1]
+    role, task = attempt.get("work_key", (None, None))
+    if role not in ("SWE", "DEV"):
+        return
+    token = state.get("delivery", {})
+    identity, expected = _enrolled(db, project, attempt.get("writer_epic"), task)
+    if identity or "terms_hash" in token:
+        _require(identity and token.get("id") == identity and token.get("terms_hash")
+                 and (not expected or token["terms_hash"] == expected), "mandate_mismatch")
+        _lineage(db, identity, task, token["goal"], state.get("correction_proof"))
+
+
+def _lineage(db, identity, task, goal, correction):
+    """One root per task and one child per failed assignment, even after settlement."""
+    predecessor = (correction or {}).get("failed_assignment_id")
+    from .dispatch import _settled_unsent
+
+    for other, body in db.execute("""
+            SELECT goal, body FROM dispatch WHERE goal<>?
+              AND json_extract(body,'$.delivery.id')=?
+              AND json_extract(body,'$.delivery.task')=?
+              AND (? IS NULL OR json_extract(body,'$.correction_proof.failed_assignment_id')=?)
+        """, (goal, identity, task, predecessor, predecessor)):
+        if not _settled_unsent(db, other, json.loads(body)):
+            raise Hold("existing_lineage", "Reconcile the existing order and continue its recorded history.")
+
+
+def task_terms(place):
+    """Project a task from one immutable goal. Keep its ID for every charge and stop."""
+    terms = _read(place["delivery_id"])
+    if "tasks" not in terms:
+        return terms
+    name = place["task"]
+    _require(name in terms["tasks"])
+    task = terms["tasks"][name]
+    child = dict(terms, **task, task=name, risk="consequential", terms_hash=guidance._hash(terms))
+    intent = json.loads(place.get("correction", "{}"))
+    if "checkpoint_path" in intent:
+        _require("review_sha256" in task, "checkpoint_required")
+        # The goal binds only an authenticated review, never a proposed order.
+        # Reconciliation independently replays every fact and the original receipt.
+        review, digest = guidance._json(Path(intent["checkpoint_path"]), private=True)
+        _require(task.get("review_sha256") == digest, "checkpoint_mismatch")
+        anchor = {key: review[key] for key in (
+            "assignment_id", "evidence", "baseline", "revision", "current", "reviewer")}
+        if "context" in review:
+            anchor["context"] = review["context"]
+        child["fresh_checkpoint"] = dict(anchor, review_sha256=digest)
+    elif "review_sha256" in task:
+        _require(intent.get("round", 0) > 1, "checkpoint_required")
+    return child
+
+
 def _binding(terms, project, binding, owner, place, fields):
     _require(terms["project"] == project and terms["binding"] == binding and terms["owner"] == owner
              and all(terms[k] == place.get(k) for k in _SCOPE)
              and all(terms[k] == fields[k] for k in _ORDER))
     _require(_utc(place["expires_at"]) <= _utc(terms["deadline"] or _NO_DEADLINE))
     _time(place["expires_at"])
-    if "correction" not in place or terms.get("fresh_checkpoint") and fields["goal_id"] == terms["root_goal"]:
+    if "tasks" in terms:
+        if "correction" not in place:
+            _require(terms["baseline"] == place["commit"])
+        if "correction" not in place or "fresh_checkpoint" in terms:
+            _require("brief_hash" not in terms or terms["brief_hash"] == guidance._hash(fields["brief"]))
+    elif "correction" not in place or terms.get("fresh_checkpoint") and fields["goal_id"] == terms["root_goal"]:
         _require(terms["root_goal"] == fields["goal_id"]
                  and terms["brief_hash"] == guidance._hash(fields["brief"]))
         if "correction" not in place:
@@ -124,9 +320,10 @@ def _binding(terms, project, binding, owner, place, fields):
         intent = json.loads(place["correction"])
         _require(terms["baseline"] == intent["original_commit"])
         if "checkpoint_path" in intent:
-            _require(terms.get("fresh_checkpoint") and terms["deadline"]
-                     and fields["goal_id"] == terms["root_goal"]
-                     and _utc(place["expires_at"]) <= _utc(intent["original_expires_at"]) <= _utc(terms["deadline"]))
+            _require(terms.get("fresh_checkpoint") and ("tasks" in terms or (
+                terms["deadline"] and fields["goal_id"] == terms["root_goal"])))
+            _require(_utc(place["expires_at"]) <= _utc(intent["original_expires_at"])
+                     <= _utc(terms["deadline"] or _NO_DEADLINE))
         if decision := intent.get("recovery_authorization"):
             _require(terms["replacement"] or decision["worker"] == intent["agent_id"],
                      "transfer_not_delegated")
@@ -153,7 +350,7 @@ def bind(project, fields, place, binding, watch, state, *, observe):
     _require(watch and watch.get("parent") and watch.get("parent_proof")
              and fields["role"] in ("DEV", "SWE") and fields["risk"] == "consequential"
              and "epic" in place)
-    terms = _read(identity)
+    terms = task_terms(place)
     _require(terms["grant"] == watch["grant"])
     _binding(terms, project, binding, watch["parent"], place, fields)
     if not prior:
@@ -161,18 +358,24 @@ def bind(project, fields, place, binding, watch, state, *, observe):
                                  scope=_scope(fields, place), lease_until=0)
     else:
         _require(prior["scope"] == _scope(fields, place))
+    if "tasks" in terms:
+        token = state["delivery"]
+        _require(token.setdefault("terms_hash", terms["terms_hash"]) == terms["terms_hash"], "goal_changed")
+        token.update(tasks=sorted(terms["tasks"]), task=terms["task"])
     return terms
 
 
 def _current(project, goal, state):
     token = state["delivery"]
-    terms = _read(token["id"])
+    terms = _read(token["id"], expected=token.get("terms_hash"))
     _require(token["goal"] == goal and terms["project"] == project)
     return terms
 
 
 def check_notice(project, goal, state, request):
     terms = _current(project, goal, state)
+    if "tasks" in terms:
+        terms = dict(terms, binding=terms["tasks"][state["delivery"]["task"]]["binding"])
     _require(terms["owner"] == request["parent"] and terms["grant"] == request["grant"]
              and terms["binding"] == request["binding"]
              and state["watch_intent"] == guidance._hash(request))
@@ -181,7 +384,7 @@ def check_notice(project, goal, state, request):
 def check(state, *, release=False):
     token = state.get("delivery")
     if token:
-        _read(token["id"])
+        _read(token["id"], expected=token.get("terms_hash"))
         _time(token["ceiling"])
         if release and now() >= token["lease_until"]:
             raise Hold("lease_expired", "Reconcile this exact operation before renewal.", notify=True)
@@ -199,6 +402,9 @@ def _budget(db, identity, terms, *, debit=0):
             WHERE json_extract(body,'$.delivery.id')=?
         """, (identity,)).fetchone()[0]
         _require((high or 0) == count, "spend_evidence_changed")
+    if "provider_route" in terms["limits"]:
+        # Provider controls remain external. Never invent a balance or reset usage.
+        return dict(enforcement="provider_route", reserved_effects=count + debit)
     remaining = {}
     for name, (cap, consumed, unit) in terms["limits"].items():
         balance = cap - consumed - unit * (count + debit)
@@ -214,8 +420,14 @@ def window(state, ceiling):
     token = state.get("delivery")
     if not token:
         return ceiling
-    terms = _read(token["id"])
+    terms = _read(token["id"], expected=token.get("terms_hash"))
     return min(ceiling, token["ceiling"], stamp(now() + terms["lease_seconds"]))
+
+
+def check_route(terms, route):
+    allowed = terms["limits"].get("provider_route")
+    if allowed and any(route.get(key) != value for key, value in allowed.items()):
+        raise Hold("resource_route_changed", "Use the approved provider account, model and mode.")
 
 
 def reserve(db, project, goal, state, phase):
@@ -223,6 +435,9 @@ def reserve(db, project, goal, state, phase):
     token = state["delivery"]
     terms = _current(project, goal, state)
     _time(token["ceiling"])
+    if "tasks" in terms:
+        from .dispatch import _effective
+        check_route(terms, _effective(state))
     db.execute("""CREATE TABLE IF NOT EXISTS delivery_spend (
         mandate TEXT NOT NULL, effect TEXT NOT NULL, goal TEXT NOT NULL,
         PRIMARY KEY(mandate,effect))""")
@@ -260,7 +475,8 @@ def _snapshot(project):
     if any(Path(str(file) + suffix).exists() for suffix in ("-wal", "-shm", "-journal")):
         raise Hold("ledger_busy", "Retry after the active transaction.")
     with file.open("rb") as stream:
-        if stream.read(20)[18:] != bytes([1, 1]):
+        header = stream.read(20)
+        if header and header[18:] != bytes([1, 1]):
             raise Hold("ledger_busy", "Retry with a clean rollback-journal snapshot.")
     with closing(sqlite3.connect(file.as_uri()+"?mode=ro", uri=True, timeout=0)) as db:
         db.execute("PRAGMA query_only=ON")
@@ -277,7 +493,7 @@ def reconcile(project, goal, state, request):
         with _snapshot(project) as db:
             _require(db and db.execute("SELECT goal FROM slots WHERE slot=?",
                                         (state["slot"],)).fetchone() == (goal,), "checkout_owner_changed")
-            terms = _read(token["id"])
+            terms = _read(token["id"], expected=token.get("terms_hash"))
             remaining = _budget(db, token["id"], terms)
         expired = now() >= token["lease_until"]
         return dict(status="active", reason="lease_expired" if expired else "current",
@@ -303,8 +519,11 @@ def _preview(db, project, binding, fields, place, *, config_dir=None):
             if token := existing.get("delivery"):
                 _require(token["id"] == place.get("delivery_id")
                          and token["scope"] == _scope(fields, place))
-                terms = _current(project, goal, existing)
-                _binding(terms, project, binding, os.environ.get("PASEO_AGENT_ID"), place, fields)
+                terms = task_terms(place)
+                parent = os.environ.get("PASEO_AGENT_ID")
+                if not parent and "tasks" in terms:
+                    parent = terms["owner"]
+                _binding(terms, project, binding, parent, place, fields)
                 result.update(deadline=token["ceiling"], lease_expired=now() >= token["lease_until"],
                               remaining=_budget(db, token["id"], terms))
             if "recovery_events" in tables:
@@ -319,20 +538,27 @@ def _preview(db, project, binding, fields, place, *, config_dir=None):
             raise Hold("checkout_occupied", "Reconcile the active writer and its effects.")
     terms, remaining = {}, {}
     if identity := place.get("delivery_id"):
-        terms = _read(identity)
-        _binding(terms, project, binding, os.environ.get("PASEO_AGENT_ID"), place, fields)
+        terms = task_terms(place)
+        parent = os.environ.get("PASEO_AGENT_ID")
+        if not parent and "tasks" in terms:
+            parent = terms["owner"]  # Offline inspection only. bind() requires the live parent.
+        _binding(terms, project, binding, parent, place, fields)
+        if "tasks" in terms and "dispatch" in tables:
+            _lineage(db, identity, place["task"], goal, dispatch._correction(place))
         remaining = _budget(db, identity, terms, debit=1)
     if "correction" in place:
         if not db:
             raise Hold("missing_history", "Recover the original order and independent failure receipt.")
         intent = dispatch._correction(place)
         if "checkpoint_path" in intent:
-            if "dispatch" in tables and db.execute("""
-                    SELECT 1 FROM dispatch
+            if "dispatch" in tables:
+                for other, body in db.execute("""
+                    SELECT goal, body FROM dispatch
                     WHERE json_extract(body,'$.correction_proof.failed_assignment_id')=?
                     AND json_extract(body,'$.phase') IN ('placing','sending','accepted','resuming','checking')
-                    """, (intent["failed_assignment_id"],)).fetchone():
-                raise Hold("checkout_occupied", "Reconcile the earlier correction and its delivery.")
+                    """, (intent["failed_assignment_id"],)):
+                    if not dispatch._settled_unsent(db, other, json.loads(body)):
+                        raise Hold("checkout_occupied", "Reconcile the earlier correction and its delivery.")
             if config_dir is not None and "policy_hash" in intent:
                 scope = dispatch._correction_scope(project, config_dir, intent, intent["failed_goal_id"])
                 if (scope["assignment_id"] != intent["failed_assignment_id"]
@@ -356,7 +582,7 @@ def _preview(db, project, binding, fields, place, *, config_dir=None):
                         decision.update(history_to_reconcile=sorted(pending - {identity}),
                                         history_action="verify_native_orders_or_restore_original_work_indexes")
             return decision
-        if "checkpoint_path" in intent:
+        if "checkpoint_path" in intent or "tasks" in terms:
             try:
                 dispatch._correction_validate(
                     intent, fields=fields, place=place, path=config_dir, binding=binding,
@@ -374,7 +600,7 @@ def _preview(db, project, binding, fields, place, *, config_dir=None):
                 deadline=place["expires_at"], execution_authorized=False)
 
 
-def preflight(config_dir, binding, assignment, placement):
+def preflight(config_dir, binding, assignment, placement, *, route=None):
     """No enrollment, route refresh, native operation, schema migration or journal creation."""
     from . import dispatch
 
@@ -382,8 +608,11 @@ def preflight(config_dir, binding, assignment, placement):
         fields = guidance._fields(assignment, guidance._ASSIGNMENT)
         project = guidance._config(config_dir)[0]
         settings = dispatch._policy(config_dir, binding, fields["role"], live=False)
-        place = dispatch._resolved_place(placement, settings, inspection=True)
+        place = dispatch._resolved_place(placement, settings, inspection=True,
+                                         project=project, role=fields["role"])
         _require(fields["brief"].startswith(f"{fields['role']} • {place['task']} • "))
+        if route is not None and "delivery_id" in place:
+            check_route(_read(place["delivery_id"]), dict(route, mode=settings["modes"][route["provider"]]))
         with _snapshot(project) as db:
             return _preview(db, project, binding, fields, place, config_dir=config_dir)
     except Hold as error:

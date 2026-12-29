@@ -95,5 +95,14 @@ def inspect(
             return {**answer, **_held("stable_selection", "The saved selection or role changed.")}
     except _READ_ERRORS:
         return {**answer, **_held("stable_selection", "Verify the saved selection and role.")}
+    # Retain independent placement diagnostics even when the host has no route.
+    if placement is not None and facts.get("remaining", {}).get("enforcement") == "provider_route":
+        try:
+            facts = preflight(pin, binding, assignment, placement, route=route)
+        except _READ_ERRORS:
+            facts = _held("valid_placement", "Reconcile placement and delivery evidence.")
+        answer["placement"] = facts
+        if facts.get("status") != "ready":
+            answer["status"] = "held"
     answer["route"] = route
     return answer

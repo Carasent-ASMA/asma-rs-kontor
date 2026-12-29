@@ -320,7 +320,7 @@ def _correction_normalize(raw) -> dict:
     return result
 
 
-def _placement(placement, *, inspection=False):
+def _placement(placement, *, inspection=False, project=None, role=None, observed=None):
     raw, _ = guidance._json(Path(placement))
     intents = []
     for key in ("correction", "correction_intent"):
@@ -328,6 +328,8 @@ def _placement(placement, *, inspection=False):
             intents.append(_correction_normalize(raw.pop(key)))
     if len(intents) == 2 and intents[0] != intents[1]:
         raise guidance.GuidanceError("Conflicting correction intent fields.")
+    if project and role in ("SWE", "DEV") and "task" in raw:
+        delivery.inherit(project, raw, intents[0] if intents else None, observed=observed, inspection=inspection)
     if "delivery_id" in raw and "expires_at" not in raw:
         # An omitted operational timeout inherits only the independently
         # authorized hard ceiling. Legacy orders must still carry their limit.
@@ -376,8 +378,8 @@ def _correction(place: dict) -> dict | None:
     return value
 
 
-def _resolved_place(placement, settings, *, inspection=False):
-    place = _placement(placement, inspection=inspection)
+def _resolved_place(placement, settings, **options):
+    place = _placement(placement, **options)
     return _named_place(place, settings)
 
 
@@ -716,7 +718,12 @@ def _correction_validate(
     mode: str | None = None,
 ) -> dict:
     """Validate one explicit, idempotent correction intent against trusted inputs."""
-    missing = sorted(_CORRECTION_ROOT - set(intent))
+    required = _CORRECTION_ROOT
+    if "remaining_budget" not in intent and "delivery_id" in place and "tasks" in delivery._read(place["delivery_id"]):
+        # A fixed absolute ceiling replaces the redundant countdown. Keep the
+        # proof identical across slow checks and interrupted readiness retries.
+        required = required - {"remaining_budget"}
+    missing = sorted(required - set(intent))
     if missing:
         raise DispatchError("Incomplete correction intent.")
     unknown = sorted(set(intent) - _CORRECTION_ROOT - _CORRECTION_OPTIONAL)
@@ -840,20 +847,21 @@ def _correction_validate(
         raise DispatchError("Original assignment budget expired.")
     if place_expires <= now or place_expires > original_expires:
         raise DispatchError("Correction cannot extend the original budget.")
-    budget = intent["remaining_budget"]
-    if isinstance(budget, str) and re.fullmatch(r"[0-9]+", budget):
-        budget = int(budget)
-    if type(budget) is not int or budget <= 0:
-        raise DispatchError("Correction remaining budget is invalid.")
-    intent = dict(intent, remaining_budget=budget)
-    original_remaining = (original_expires - now).total_seconds()
-    # The persisted reservation already binds the original duration and deadline.
-    if budget > original_remaining + 1 and not _has_reservation(
-        guidance._config(path)[0], fields["goal_id"]
-    ):
-        raise DispatchError("Correction remaining budget exceeds the original budget.")
-    if (place_expires - now).total_seconds() > budget + 1:
-        raise DispatchError("Correction expiry exceeds the remaining budget.")
+    if "remaining_budget" in intent:
+        budget = intent["remaining_budget"]
+        if isinstance(budget, str) and re.fullmatch(r"[0-9]+", budget):
+            budget = int(budget)
+        if type(budget) is not int or budget <= 0:
+            raise DispatchError("Correction remaining budget is invalid.")
+        intent = dict(intent, remaining_budget=budget)
+        original_remaining = (original_expires - now).total_seconds()
+        # The persisted reservation already binds the original duration and deadline.
+        if budget > original_remaining + 1 and not _has_reservation(
+            guidance._config(path)[0], fields["goal_id"]
+        ):
+            raise DispatchError("Correction remaining budget exceeds the original budget.")
+        if (place_expires - now).total_seconds() > budget + 1:
+            raise DispatchError("Correction expiry exceeds the remaining budget.")
     history = intent["rejection_history"]
     if not isinstance(history, list) or not history:
         raise DispatchError("Correction requires the rejection history.")
@@ -930,7 +938,7 @@ def _correction_validate(
         "operation": intent["operation"],
         "risk": intent["risk"],
         "original_expires_at": intent["original_expires_at"],
-        "remaining_budget": intent["remaining_budget"],
+        "remaining_budget": intent.get("remaining_budget"),
     }
 
 
@@ -1222,7 +1230,7 @@ def _correction_guidance(
     if "checkpoint_path" in intent:
         from . import reconciliation
 
-        terms = delivery._read(place["delivery_id"])
+        terms = delivery.task_terms(place)
         decision = _ledger_read(project, lambda db: reconciliation.inspect(
             db, place, fresh_checkpoint=terms.get("fresh_checkpoint")))
         if decision:
@@ -1833,7 +1841,7 @@ def _native_predecessor(
         "effort": validated["intent"]["effort"],
         "mode": validated["intent"]["mode"],
         "original_expires_at": validated["intent"]["original_expires_at"],
-        "remaining_budget": validated["intent"]["remaining_budget"],
+        "remaining_budget": validated["remaining_budget"],
     }
     return proof, seat
 
@@ -2502,7 +2510,8 @@ def _dispatch_predecessor(
                 and prior.get("history") in (_history_digest(prefix), guidance._hash(prefix))
                 and prior.get("original_commit") == validated["original_commit"]
                 and prior.get("original_expires_at") == validated["original_expires_at"]
-                and validated["remaining_budget"] <= prior["remaining_budget"],
+                and (prior["remaining_budget"] is None or validated["remaining_budget"] is None
+                     or validated["remaining_budget"] <= prior["remaining_budget"]),
                 "Correction history or original limits changed.")
     elif prefix:
         raise DispatchError("Missing proof of earlier correction history.")
@@ -2600,7 +2609,7 @@ def _dispatch_predecessor(
         "effort": intent["effort"],
         "mode": intent["mode"],
         "original_expires_at": intent["original_expires_at"],
-        "remaining_budget": intent["remaining_budget"],
+        "remaining_budget": intent.get("remaining_budget"),
     }
     if prior and "checkpoint" in prior:
         proof["checkpoint"] = prior["checkpoint"]
@@ -2635,8 +2644,8 @@ def _explicit_predecessor(
     row = _ledger_dispatch_row(project, validated["failed_goal_id"])
     if row is None:
         if "delivery_id" in place:
-            terms = delivery._read(place["delivery_id"])
-            require(terms.get("fresh_checkpoint") and terms["root_goal"] == fields["goal_id"]
+            terms = delivery.task_terms(place)
+            require(terms.get("fresh_checkpoint") and ("tasks" in terms or terms["root_goal"] == fields["goal_id"])
                     and validated["original_expires_at"] <= (terms["deadline"] or delivery._NO_DEADLINE),
                     "Missing independent authorization for the historical checkpoint.")
             validated["fresh_checkpoint"] = terms["fresh_checkpoint"]
@@ -2908,6 +2917,7 @@ def _save(project: str, goal: str, state: dict, phase: str, *, watch=None, accep
     # the last durable phase remains checking and the next owner revalidates.
     with guidance._history(project, wait=phase != "resuming" and accepting is None) as db:
         if phase == "placing" and pins:
+            delivery.fence(db, project, state)
             _writer_admission(db, goal, state)
         for persist in pins:
             persist(db)
@@ -4928,7 +4938,7 @@ def dispatch(
         "Watcher enrollment requires supervision; nothing was started.",
     )
     # Fail closed before creating a host copy, owner lease, pin or readiness probe.
-    candidate = _placement(placement, inspection=True)
+    candidate = _placement(placement, inspection=True, project=project, role=fields["role"])
     if "checkpoint_path" in (_correction(candidate) or {}):
         decision = delivery.preflight(path, binding, assignment, placement)
         if decision.get("status") != "ready" and decision.get("reason") != "existing_order":
@@ -4988,7 +4998,7 @@ def dispatch(
                 raise DispatchError(
                     "Cannot verify the parent Paseo agent; nothing was started."
                 ) from None
-            _require_clean_checkout(_resolved_place(placement, settings))
+            _require_clean_checkout(_resolved_place(placement, settings, project=project, role=fields["role"]))
             request.update(grant=grant, parent=parent, parent_proof=parent_proof)
         elif grant:
             request["grant"] = grant
@@ -5131,7 +5141,9 @@ def _dispatch(
     )
     supervise = supervise and not observe
     fields = guidance._fields(assignment, guidance._ASSIGNMENT)
-    declared = _placement(placement)
+    project, _ = guidance._config(path)
+    observed = _read_state(project, fields["goal_id"], True) if observe else None
+    declared = _placement(placement, project=project, role=fields["role"], observed=observed)
     if "instruction_digest" in declared:
         require(
             bind_review is None and sealed_review is None and (observe or watch)
@@ -5281,7 +5293,6 @@ def _dispatch(
             "Consequential assignment requires the live parent.",
         )
     check = _probe_text(title)
-    project, _ = guidance._config(path)
     require(observe or lease == (project, goal), "Assignment owner changed.")
     # The watcher and a passive reader follow work that an earlier fleet started.
     # The watch grant checks the current fleet. A new route still needs its own.
@@ -5344,7 +5355,7 @@ def _dispatch(
             and _policy(path, binding, role, live=live) == settings
             and direct._sources(path, host)[1:] == (entry, policy, host_data)
             and guidance._fields(assignment, guidance._ASSIGNMENT) == fields
-            and _placement(placement) == declared
+            and _placement(placement, project=project, role=role, observed=observed) == declared
             and os.environ.get("PASEO_AGENT_ID") == (None if orphan is not None else owner),
             "Original assignment changed.",
         )
@@ -6624,6 +6635,8 @@ def _dispatch(
             attempt["placement_expiry"] = place["expires_at"]
             attempt["placement_commit"] = place["commit"]
             attempt["work_key"] = [role, place["task"]]
+            if role in ("SWE", "DEV"):
+                attempt["writer_epic"] = place.get("epic")
             attempt["brief_hash"] = guidance._hash(fields["brief"])
             if consequential and role in ("DEV", "SWE"):
                 attempt["consequential_writer"] = True
