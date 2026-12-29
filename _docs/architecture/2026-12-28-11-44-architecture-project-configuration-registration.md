@@ -19,11 +19,12 @@ records or session-prompt activation; those remain with their owning tasks.
 ### Precedence
 
 1. Explicit `--config-dir <path>`. A relative path resolves once against the
-   invocation working directory. A leading `~` or `~/...` expands against an
-   absolute `HOME`; other leading `~name` spellings and a missing, empty or
-   relative `HOME` refuse by name.
+   invocation working directory. Leading `.` components normalize before the
+   home rule, so `./~name` refuses and `./~/...` expands. A leading `~` or
+   `~/...` expands against an absolute `HOME`; other leading `~name` spellings
+   and a missing, empty or relative `HOME` refuse by name.
 2. `KONTOR_CONFIG_DIR`. A relative value resolves once against the invocation
-   working directory with the same `~` rules.
+   working directory with the same `~` and `.` rules.
 3. The verified private project registration for the current machine.
 
 There is no fourth step. The current working directory, another project, a
@@ -40,7 +41,10 @@ a surviving project requires a positive workspace match. If an unavailable or
 tracked folder is inside that workspace, choose the folder explicitly. Tracked
 registrations remain separate from local defaults. A plain fleet show reads the selected pin.
 Use show --sync to refresh it. An explicit path may traverse a machine alias in
-an ancestor directory. The named configuration folder itself must be real.
+an ancestor directory. The named configuration folder itself must be real. A
+typed case, Unicode or supported macOS data-volume spelling of a registered
+folder is verified against its on-disk spelling and counts as the project's own
+folder in the workflow program; a final directory link is never followed.
 
 ### Registration record
 
@@ -78,21 +82,38 @@ the record.
 `project.key` and nonempty `project.resource_roots`. Changing either key or
 roots changes the project identity and is refused for an existing registration.
 Symlinked records or folders and paths that resolve somewhere else are refused.
+Both readers reject a NUL or non-canonical spelling in `config_dir` or
+`legacy_watch_config_dir` and any lone Unicode surrogate, failing selection
+closed on malformed input. An explicit local bind may drop an invalid local
+`legacy_watch_config_dir` while requiring every other field to validate,
+allowing a malformed migration note to be repaired.
 
 ### Binding and rebind
 
 `Project.bind()` / `python -m kontor_fleet bind` / `kontor fleet bind` writes
 schema version 1. Repeating the same binding is idempotent and upgrades a legacy
-unversioned record to version 1. Older binaries can inspect the upgraded
-record but may reject a repeat bind. Preserve the original record and
-matching selector for rollback. A changed local folder or shared fleet
-requires explicit `--rebind` (`bind(rebind=True)`). Source type, tracked
-repository and branch changes are refused. Preserve the existing enrollment. Local binding validates a retained snapshot before replacing
+unversioned record to version 1. Before the first upgrade with a changed
+workflow pack, finish or reconcile pending supervised work with the matching old
+worker, stop it, and save the matching `source.json`, `selected` selector and
+installed runtime for rollback. Older binaries can inspect an upgraded canonical
+record but may reject a repeat bind. An old grant origin that hashed the whole
+record, an alias-spelled old worker whose recorded folder changed, and every
+job-bound grant whose pack code digest changed no longer match after the bind.
+Qualify the newly installed job and runtime and obtain separate operator
+authorization before resuming supervision; grants tied to changed code do not
+survive. Stop consumers and restore the saved record, selector and runtime
+without overwriting unrelated state to roll back. A changed local folder or
+shared fleet requires explicit `--rebind` (`bind(rebind=True)`). Source type,
+tracked repository and branch changes are refused. Preserve the existing
+enrollment. Local binding validates a retained snapshot before replacing
 `source.json` with the new folder and its snapshot in one operation. An
-interruption before replacement leaves the old selection intact. After
-replacement, readers use `pending_snapshot` until the writer updates the
-selector and removes that field. A repeat bind or sync completes an
-interrupted update under the selection lock. Inspection never repairs state.
+interruption before replacement leaves the old selection intact; a directory
+flush failure after replacement reports that the new binding is already active.
+After replacement, readers use `pending_snapshot` until the writer updates the
+selector and removes that field. A repeat bind or sync completes an interrupted
+update under the selection lock. Record and selector writes are atomic and
+flushed, including their parent directory where supported. Inspection never
+repairs state.
 
 A local watcher grant's `origin` hashes only the stable binding fields:
 `config_dir`, `project`, `source` and optional `shared_fleet`. It ignores
@@ -105,9 +126,12 @@ it still names the same registered physical folder for the same project,
 source and optional shared fleet. It never selects or redirects the folder. A
 missing, linked or conflicting retained spelling fails closed; a changed
 folder, shared fleet or source drops the migration note and changes the origin,
-revoking the grant. A grant made before an equivalent legacy upgrade, a
-repeated bind or a completed interrupted publication therefore remains valid
-while the binding is unchanged.
+so the previous grant no longer matches. Rebinding away and back recomputes the
+prior canonical origin, so a temporary move is not a revocation mechanism; a
+dropped alias note does not return. A grant made before an equivalent legacy
+upgrade, a repeated bind or a completed interrupted publication therefore keeps
+the same record origin while the binding is unchanged. Preserving that record
+origin does not preserve a job-bound grant across changed pack files.
 
 Only released unversioned bind records carrying the stable binding fields are
 grandfathered. Unreleased schema-version-1 development builds that hashed
@@ -118,6 +142,11 @@ spelling, and a legacy record carrying an unrelated field its old origin hashed
 is not covered either; both need one-time re-authorization. Repeating `bind`
 after a retained spelling fails verification drops the note and lets a new
 grant use the canonical origin.
+
+`watcher.py` keeps scheduled job identity strict: the installed command must
+use the exact canonical on-disk `--config-dir` spelling, and its digest covers
+the job bytes, interpreter and every `kontor_fleet/*.py` module. A job with an
+alias-spelled folder is refused and must be rewritten before qualification.
 
 Installation leaves the folder unselected until explicit bind. `project-init`
 writes only the starter files.
@@ -185,9 +214,10 @@ record validation and atomic writes for the installable workflow program.
 `__main__.py` uses it for relative input resolution, interactive bind and the
 registered fallback for every local action (`show`, `resolve`, `dispatch`,
 `result`, `recover`, `tick`, `authorize-recovery`, `defaults`, `edit`, `apply`,
-`bind`, `plan`, `checkpoint`). The Python resolver validates the same record
-schema, path identity, symlink refusal and workspace selection as
-`kontor-config`.
+`bind`, `plan`, `checkpoint`). An equivalent on-disk spelling of a registered
+folder routes through that project's machine selection; other folders remain
+one-off overrides. The Python resolver validates the same record schema, path
+identity, symlink refusal and workspace selection as `kontor-config`.
 
 ## Consumer inventory
 
@@ -241,11 +271,12 @@ The contract is exercised without live host state by synthetic isolated
 directories:
 
 - `cargo drive … test -p kontor-config` covers schema 1, legacy read, future and
-  malformed refusal, legacy watcher migration note validation without folder
-  selection, identity vectors matching Python, precedence, relative
-  input, wrong identity directory refusal scoped to its workspace, absolute
-  `HOME` and `~` expansion rules, symlink/path changes, missing folders,
-  multiple workspaces and old ASMA pointer exclusion.
+  malformed refusal including NUL `config_dir`, invalid/NUL/non-canonical legacy
+  migration note syntax, lone surrogate escapes, legacy watcher migration note
+  validation without folder selection, identity vectors matching Python,
+  precedence, relative input, wrong identity directory refusal scoped to its
+  workspace, absolute `HOME` and `~`/`./~` expansion rules, symlink/path
+  changes, missing folders, multiple workspaces and old ASMA pointer exclusion.
 - `kontor-cli` tests `config_command.rs`, `config_selection.rs`,
   `config_shell.rs`, `cli_env.rs`, `workspace_cli.rs`, `fleet_apply.rs` and
   `plan.rs` cover the same selection through real CLI boundaries and the JSON
@@ -253,14 +284,26 @@ directories:
   `--rebind` forwarding and misplaced-record refusal.
 - `scripts/tests/test_fleet_registration.py` covers versioned writes, legacy
   upgrade, stable watcher origin fields, released legacy alias origins across
-  normal, case, Unicode and macOS volume spellings, repeated bind, interrupted
-  publication, retained pins, alias redirect/rebind refusal and unreleased
-  schema refusal, flushed record writes, atomic failed rebind, folder move
-  rebind, malformed/foreign/linked/misplaced records and folders, missing-folder
-  naming, workspace choice, `HOME` and `~` refusal parity, read-only `show`
-  overrides with explicit `--sync`, interrupted publication with retained
-  snapshots and a second project, relative Python bind, registered
-  `show`/`plan`, and interactive/non-interactive bind.
+  normal, case, composed/decomposed Unicode and macOS volume spellings, repeated
+  bind, interrupted publication, retained pins, alias redirect/rebind refusal
+  and unreleased schema refusal, flushed record and selector writes, directory
+  flush diagnostics before and after commit, invalid legacy note syntax and
+  tracked notes, NUL `config_dir`, lone surrogate refusal and bind repair,
+  atomic failed rebind, folder move rebind, malformed/foreign/linked/misplaced
+  records and folders, missing-folder naming, workspace choice, `HOME` and
+  `~`/`./~` refusal parity, read-only `show` overrides with explicit `--sync`,
+  interrupted publication with retained snapshots and a second project,
+  relative Python bind, registered `show`/`plan`, and interactive/non-interactive
+  bind.
+- `scripts/tests/test_fleet_commands.py` covers direct CLI alias routing for
+  `show`, `show --sync`, retained pins, `dispatch`, `dispatch --observe`,
+  `tick`, `recover` and `authorize-recovery` through both `--config-dir` and
+  `KONTOR_CONFIG_DIR` across case, Unicode and macOS volume spellings, plus
+  linked, missing, malformed, copy-override, other-project and second-owner
+  controls.
+- `scripts/tests/test_fleet_watcher.py` covers strict installed tick argv for a
+  canonical folder, refusal of an alias-spelled job, job bytes and pack module
+  code digests in the scheduled job identity.
 - `scripts/tests/test_fleet_local_watch.py` covers local grant survival across
   a legacy upgrade, repeated bind and interrupted publication, released legacy
   alias grant survival and revocation, alias/metadata stability, and
@@ -270,6 +313,10 @@ directories:
   `test_fleet_project_checkpoint.py`, `test_plan_commands.py`) cover unchanged
   snapshots, application, selection and checkpoint behavior.
 
+A disposable upgrade probe against the released reader verified that a new bind
+changes an old reader's full-record origin and refuses an alias-spelled old
+worker, and that restoring the saved record and selector restores the old
+origin.
 Not tested here: live host installation/restart, daemon/service adoption
 (TASK-002), Paseo plugin identity/activation migration (TASK-003) and the ASMA
 CLI compatibility checkout change (separate repository task checkout). The

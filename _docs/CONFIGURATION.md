@@ -64,13 +64,15 @@ Kontor YAML; a harness-owned file is a generated projection instead.
   roots must be absolute; a missing, empty or relative `HOME` is refused.
   Explicit paths resolve a relative value once against the invocation folder
   and expand only a leading `~` or `~/...` component against an absolute
-  `HOME`; other leading `~name` spellings are refused. Schema version 1
-  records carry `schema_version`, the absolute canonical `config_dir`, the
-  project identity digest and `source`; legacy unversioned records remain
-  readable and upgrade atomically on a repeated bind. A local legacy record
-  whose stored folder was an equivalent physical alias may retain that original
-  spelling as `legacy_watch_config_dir` only for its inherited watcher grant
-  origin; it never selects or resolves the folder, must still prove the same
+  `HOME`; leading `.` components normalize first, so `./~name` is refused and
+  `./~/...` expands, and other leading `~name` spellings are refused. Schema
+  version 1 records carry `schema_version`, the absolute canonical
+  `config_dir`, the project identity digest and `source`; legacy unversioned
+  records remain readable and upgrade atomically on a repeated bind. A local
+  legacy record whose stored folder was an equivalent physical alias may retain
+  that original spelling as `legacy_watch_config_dir` only for its inherited
+  watcher grant origin; it never selects or resolves the folder, must still
+  prove the same
   physical directory, and is dropped when the binding changes. The directory
   name below `projects/` must equal the record's `project` identity; a stale or copied
   record under another directory is held unavailable as misplaced without
@@ -79,9 +81,10 @@ Kontor YAML; a harness-owned file is a generated projection instead.
   matching workspace when there are other registrations. If an unavailable
   or tracked project could also own that workspace, specify the folder
   explicitly. Diagnostics list the unavailable and tracked paths.
-  A relative-path, malformed, unsupported-version, unreadable, symlinked,
-  foreign-owned or group/other-writable record refuses the selection by name,
-  even when another good record exists. A folder whose path changed, is a link,
+  A relative-path, malformed (including NUL or lone Unicode surrogate),
+  unsupported-version, unreadable, symlinked, foreign-owned or
+  group/other-writable record refuses the selection by name, even when another
+  good record exists. A folder whose path changed, is a link,
   or whose entry `project.key`/`resource_roots` identity differs from the
   record cannot select that project. A changed identity or conflicting
   ownership keeps the affected folder unavailable. An unrelated project
@@ -99,7 +102,10 @@ Kontor YAML; a harness-owned file is a generated projection instead.
   ownership of a folder to a different project. After a change to the key
   or resource roots, keep separate projects in separate workspaces.
   A second folder inside a conflicted workspace does not remove the conflict.
-  Case, Unicode and volume aliases of the same directory have one owner.
+  Case, Unicode and volume aliases of the same directory have one owner. The
+  direct workflow CLI treats a verified case, Unicode or supported macOS
+  data-volume spelling of a registered folder as that project's own folder and
+  uses its machine selection without following a final link.
 
   For a single mistaken change, restore the original key and roots. For a
   deliberate change or duplicate local or tracked registrations, first
@@ -3593,7 +3599,7 @@ Without `--config-dir` or `KONTOR_CONFIG_DIR`, `bind` uses the verified
 registration or asks once for the folder in a terminal. A repeated identical
 bind is safe and upgrades a legacy unversioned record; a changed binding
 requires `--rebind` and leaves the previous record in place if it fails.
-A watcher grant binds the stable local fields (folder, project identity,
+A local watcher grant binds the stable local fields (folder, project identity,
 source and optional shared fleet), not schema version, publication state or
 unrelated metadata. The record's folder stays canonical. For a released
 unversioned legacy record whose stored folder was an equivalent physical alias
@@ -3602,14 +3608,29 @@ unchanged upgrade may retain that original spelling only as
 `legacy_watch_config_dir` and keeps using it in the inherited origin only while
 it re-proves the same registered physical folder and binding; it never selects
 or redirects the folder. An equivalent legacy upgrade, repeated bind or
-completed interrupted publication therefore preserves such a genuine grant; a
-changed folder, shared fleet or source, a missing, linked or conflicting
-retained spelling, or a grant whose unreleased schema-version-1 origin hashed
-`schema_version` still stops supervision. A legacy record already rewritten to
-canonical schema version 1 without the retained spelling, or carrying an
-unrelated field its old origin hashed, needs one-time re-authorization;
-repeating `bind` after a retained spelling fails verification drops the note and
-lets a new grant use the canonical origin.
+completed interrupted publication therefore preserves that record origin for a
+grant without a job binding; a changed folder, shared fleet or source, a
+missing, linked or conflicting retained spelling, or a grant whose unreleased
+schema-version-1 origin hashed `schema_version` still stops supervision. A
+legacy record already rewritten to canonical schema version 1 without the
+retained spelling, or carrying an unrelated field its old origin hashed, needs
+one-time re-authorization; repeating `bind` after a retained spelling fails
+verification drops the note and lets a new grant use the canonical origin.
+Rebinding to another folder and back recomputes the earlier canonical origin;
+do not rely on a temporary move to revoke a stored grant, and a dropped alias
+note does not return.
+
+Before running the first `bind` with a changed workflow pack, finish or
+reconcile pending supervised work with the matching old worker, stop that
+worker and save the matching `source.json`, `selected` selector and installed
+runtime for rollback. Then bind with the new pack. An old reader can still
+inspect an upgraded canonical record, but a grant origin that hashed the whole
+old record, an alias-spelled worker whose recorded folder changed, and every
+job-bound grant whose pack code digest changed no longer match. Qualify the
+newly installed job and runtime and obtain separate operator authorization
+before resuming supervision; grants tied to the changed code do not survive.
+To roll back, stop consumers and restore the saved record, selector and
+runtime without overwriting unrelated state.
 
 For an independent local folder use `bind` alone. To consume a common
 fleet, pass `--shared-fleet "$FLEET_FILE"` when binding that local project.
@@ -3743,11 +3764,13 @@ private folder with the same flag-variable-registered rule as other local
 commands; `kontor fleet bind` enrolls one folder. Repeating the same bind is
 idempotent, a changed binding requires `--rebind`, and in a terminal with no
 selected or registered folder the bind asks once for the folder. The workflow
-program's direct CLI resolves the same registration for its local actions. A registered project
-folder uses that project's machine selection; any other chosen folder is read
-directly for that call and never changes the machine's saved selection. Naming
-the registered project folder explicitly with `--config-dir` still counts as
-the machine's own folder. An unchanged saved snapshot of a registered project is
+program's direct CLI resolves the same registration for its local actions. A
+registered project folder uses that project's machine selection; naming it
+explicitly with `--config-dir` or `KONTOR_CONFIG_DIR`, including through an
+equivalent case, Unicode or supported macOS data-volume spelling, still counts
+as the machine's own folder without following a final link. Any other chosen
+folder is read directly for that call and never changes the machine's saved
+selection. An unchanged saved snapshot of a registered project is
 also accepted as `--config-dir` or `KONTOR_CONFIG_DIR`: `show`, `resolve`,
 `result`, `dispatch` and `dispatch --observe` use that snapshot without
 refreshing it or moving the saved selection, and `recover` and
@@ -3985,7 +4008,11 @@ tick
 ```
 
 The job label must match the plist in the user's LaunchAgents folder. Use
-the project's explicit absolute state root for `XDG_STATE_HOME` in both the CLI and the job.
+the canonical on-disk spelling of the configuration folder in the job's
+`--config-dir`. The installed-job check compares the exact argv, including that
+spelling, and refuses case, Unicode or volume aliases even though the direct
+CLI accepts them. Use the project's explicit absolute state root for
+`XDG_STATE_HOME` in both the CLI and the job.
 Set `PATH` in the job environment to approved absolute directories providing
 `git`, `node`, `paseo` and `kontor`. Recovery runs `kontor` by name to select a
 replacement. The worker checks its own path before authorization. If the
@@ -4014,11 +4041,15 @@ matching environment. A manual invocation cannot take over. Idle scans
 use local state without contacting the service manager or a model.
 
 The new `kontor/direct-supervision@2` amendment binds the job definition,
-interpreter and package files. Compatible configuration updates still use
-the project selector. If the runtime or job changes, retain or restore
-the original installation to reconcile pending work. A fresh amendment
-only covers future assignments. Previous amendments and project-specific
-adapters keep their own contracts. Never convert an existing grant.
+interpreter and package files. The digest covers every `kontor_fleet/*.py`
+module, so a workflow pack upgrade changes the job identity. Compatible
+configuration updates still use the project selector. If the runtime or job
+changes, retain or restore the original installation to reconcile pending
+work, and follow the pre-bind reconciliation, saved state, new-job
+qualification and fresh authorization order under Independent project roots.
+A fresh amendment only covers future assignments. Previous amendments and
+project-specific adapters keep their own contracts. Never convert an existing
+grant.
 
 ### Supervising a local project
 

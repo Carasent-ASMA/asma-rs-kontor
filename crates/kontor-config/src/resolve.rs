@@ -81,13 +81,17 @@ pub fn resolve_with(
         if path.as_os_str().is_empty() {
             return Err("--config-dir requires a folder".into());
         }
-        if let Some(Component::Normal(first)) = path.components().next()
+        let leading: PathBuf = path
+            .components()
+            .skip_while(|part| matches!(part, Component::CurDir))
+            .collect();
+        if let Some(Component::Normal(first)) = leading.components().next()
             && first.as_encoded_bytes().starts_with(b"~")
         {
             if first.as_encoded_bytes() != b"~" {
                 return Err("Only ~ and ~/... home expansion is supported.".into());
             }
-            let tail = path
+            let tail = leading
                 .strip_prefix("~")
                 .map_err(|_| "Only ~ and ~/... home expansion is supported.".to_owned())?;
             return lookup("HOME")

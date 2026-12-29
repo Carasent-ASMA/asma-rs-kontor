@@ -22,16 +22,37 @@ from .tracking import SelectionError
 SCHEMA_VERSION = 1
 MAX_RECORD_BYTES = 64 * 1024
 LEGACY_WATCH_CONFIG_DIR = "legacy_watch_config_dir"
-UNREADABLE_RECORD = (
-    "A project record on this computer is unreadable. Choose the folder with --config-dir."
-)
 _PROJECT_ID = re.compile(r"[0-9a-f]{64}\Z")
+
+
+def _unreadable(path: Path) -> str:
+    return f"Project record is unreadable: {path}"
+
+
+def _has_surrogate(value: object) -> bool:
+    """Whether JSON text or a key contains a lone Unicode surrogate."""
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            return True
+        return False
+    if isinstance(value, dict):
+        return any(
+            _has_surrogate(key) or _has_surrogate(item)
+            for key, item in value.items()
+        )
+    if isinstance(value, list):
+        return any(_has_surrogate(item) for item in value)
+    return False
 
 
 def validate(value: object) -> dict:
     """Validate one registration mapping and return it unchanged."""
     if not isinstance(value, dict) or not all(isinstance(key, str) for key in value):
         raise SelectionError("Invalid project registration record.")
+    if _has_surrogate(value):
+        raise SelectionError("Project registration contains invalid Unicode.")
     if "schema_version" in value:
         version = value["schema_version"]
         if type(version) is not int or version != SCHEMA_VERSION:
@@ -41,7 +62,12 @@ def validate(value: object) -> dict:
         raise SelectionError("Project registration has no usable config folder.")
     if not Path(folder).is_absolute():
         raise SelectionError("Project registration does not name an absolute folder.")
-    if folder.startswith("//") or str(Path(folder)) != folder or ".." in Path(folder).parts:
+    if (
+        "\x00" in folder
+        or folder.startswith("//")
+        or str(Path(folder)) != folder
+        or ".." in Path(folder).parts
+    ):
         raise SelectionError("Project registration requires a canonical folder.")
     project = value.get("project")
     if not isinstance(project, str) or not _PROJECT_ID.fullmatch(project):
@@ -131,14 +157,37 @@ def matches_identity_directory(record: Path, value: dict) -> bool:
     return record.parent.name == value["project"]
 
 
-def read(path: Path) -> dict:
-    """Read and validate one private registration record without following links."""
+def _repair_local_note(value: object) -> dict | None:
+    """Drop an invalid local migration note only while an explicit bind rewrites it."""
+    if not (
+        isinstance(value, dict)
+        and value.get("source") == "local"
+        and LEGACY_WATCH_CONFIG_DIR in value
+    ):
+        return None
+    candidate = {
+        key: item for key, item in value.items() if key != LEGACY_WATCH_CONFIG_DIR
+    }
+    if _has_surrogate(candidate):
+        return None
+    try:
+        return validate(candidate)
+    except SelectionError:
+        return None
+
+
+def read(path: Path, *, repair_legacy_note: bool = False) -> dict:
+    """Read and validate one private registration record without following links.
+
+    ``repair_legacy_note`` is used only by an explicit local bind. It may drop
+    an invalid migration note while requiring every other field to validate.
+    """
     try:
         if path.parent.is_symlink():
             raise SelectionError(f"Linked project registration: {path.parent}")
         info = path.lstat()
     except OSError:
-        raise SelectionError(UNREADABLE_RECORD) from None
+        raise SelectionError(_unreadable(path)) from None
     if not stat.S_ISREG(info.st_mode):
         raise SelectionError(f"Project record is not a regular file: {path}")
     if info.st_uid != os.getuid():
@@ -149,8 +198,20 @@ def read(path: Path) -> dict:
         value, _ = guidance._json(path, limit=MAX_RECORD_BYTES)
         json.dumps(value, allow_nan=False)
     except (OSError, ValueError, guidance.GuidanceError):
-        raise SelectionError(UNREADABLE_RECORD) from None
-    return validate(value)
+        raise SelectionError(_unreadable(path)) from None
+    if _has_surrogate(value):
+        repaired = _repair_local_note(value) if repair_legacy_note else None
+        if repaired is None:
+            raise SelectionError(_unreadable(path))
+        return repaired
+    try:
+        return validate(value)
+    except SelectionError:
+        if repair_legacy_note:
+            repaired = _repair_local_note(value)
+            if repaired is not None:
+                return repaired
+        raise
 
 
 def write(path: Path, value: dict) -> None:

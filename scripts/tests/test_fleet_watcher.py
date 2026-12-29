@@ -923,6 +923,76 @@ def test_mismatched_watch_never_rotates_or_retires_work(installed, interrupted, 
     assert interrupted.calls == []
 
 
+def test_project_worker_keeps_job_argv_strict_and_hashes_job_bytes(
+    tmp_path, monkeypatch
+):
+    import plistlib
+
+    from test_fleet_project import configure
+
+    root = tmp_path.resolve()
+    normal = configure(root / "Work/config", "ONE").resolve()
+    alias = normal.with_name("CONFIG")
+    if not alias.exists() or not alias.samefile(normal):
+        pytest.skip("filesystem does not expose case alias")
+    bins = root / "bin"
+    bins.mkdir()
+    for name in ("git", "node", "paseo", "kontor"):
+        stub = bins / name
+        stub.write_text("#!/bin/sh\nexit 97\n")
+        stub.chmod(0o700)
+    entry = Path(watcher.__file__).resolve().with_name("__main__.py")
+    env = {key: "stub" for key in watcher._JOB_ENV}
+    env.update(XDG_STATE_HOME=str(root / "state"), PATH=str(bins))
+    job = {
+        "Label": "fixture.tick",
+        "EnvironmentVariables": env,
+        "ProgramArguments": [
+            sys.executable, "-I", "-B", str(entry),
+            "--config-dir", str(normal), "tick", "--label", "fixture.tick",
+        ],
+    }
+    raw = plistlib.dumps(job)
+    accepted = watcher._project_job(root / "fixture.plist", raw, job, normal)
+    assert accepted.argv[5] == str(normal)
+    with pytest.raises(ValueError, match="tick command"):
+        watcher._project_job(
+            root / "fixture.plist",
+            raw,
+            {**job, "ProgramArguments": [
+                *job["ProgramArguments"][:5], str(alias), *job["ProgramArguments"][6:]
+            ]},
+            normal,
+        )
+    assert watcher._project_job(
+        root / "fixture.plist", raw, job, normal
+    ).digest == accepted.digest
+    assert watcher._project_job(
+        root / "fixture.plist", raw + b"\n", job, normal
+    ).digest != accepted.digest
+
+    package = root / "package"
+    package.mkdir()
+    (package / "__init__.py").write_text("")
+    temp_entry = package / "__main__.py"
+    temp_entry.write_text("# project worker\n")
+    module = package / "watcher.py"
+    module.write_text("# first revision\n")
+    monkeypatch.setattr(watcher, "__file__", str(package / "__init__.py"))
+    temp_job = {
+        **job,
+        "ProgramArguments": [
+            sys.executable, "-I", "-B", str(temp_entry),
+            "--config-dir", str(normal), "tick", "--label", "fixture.tick",
+        ],
+    }
+    temp_raw = plistlib.dumps(temp_job)
+    first = watcher._project_job(root / "fixture.plist", temp_raw, temp_job, normal)
+    module.write_text("# second revision\n")
+    second = watcher._project_job(root / "fixture.plist", temp_raw, temp_job, normal)
+    assert first.digest != second.digest
+
+
 def test_standalone_cli_keeps_one_project_and_holds_a_changed_runtime(installed, tmp_path, monkeypatch):
     from test_fleet_local_watch import local_job
 

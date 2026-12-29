@@ -103,6 +103,9 @@ _RETIRED = (
     "retired, verify its original backup and restore only its source.json to "
     "the original empty location. Preserve the selector and history."
 )
+_ACTIVE_BIND = (
+    "The new configuration is active. Repeat the binding command to finish the selector update."
+)
 
 
 def _recovery(records: list[Path]) -> str:
@@ -489,9 +492,11 @@ class Project:
             raise SelectionError("This folder is not a retained snapshot.")
         return owner
 
-    def _raw_profile(self, *, replacing_local: bool = False) -> dict:
+    def _raw_profile(
+        self, *, replacing_local: bool = False, repair_legacy_note: bool = False
+    ) -> dict:
         _private(self.state)
-        value = registration.read(self.record)
+        value = registration.read(self.record, repair_legacy_note=repair_legacy_note)
         legacy = registration.is_legacy(value)
         stored_folder = value["config_dir"]
         try:
@@ -641,7 +646,9 @@ class Project:
                 if os.path.lexists(self.selector) or os.path.lexists(self.state / "releases/follow.json"):
                     raise SelectionError(_RETIRED)
             else:
-                existing = self._raw_profile(replacing_local=rebind)
+                existing = self._raw_profile(
+                    replacing_local=rebind, repair_legacy_note=True
+                )
                 if existing["project"] != self.identity:
                     raise OtherConfiguration("This identity belongs to another configuration directory.")
                 if not registration.same_binding(existing, source):
@@ -671,24 +678,35 @@ class Project:
                                     ]
                                 },
                             )
-                    if (
-                        legacy_valid
-                        and not registration.is_legacy(existing)
-                        and existing == registration.read(self.record)
-                    ):
-                        return self.current(force=True, _locked=True)
+                    if legacy_valid and not registration.is_legacy(existing):
+                        try:
+                            unchanged = existing == registration.read(self.record)
+                        except SelectionError:
+                            unchanged = False
+                        if unchanged:
+                            return self.current(force=True, _locked=True)
             if os.path.lexists(self.selector):
                 _regular(self.selector)
             pin = self._local_pin(source)
             # source.json is the commit point. Until its compatibility mirror
             # is durable, every reader can recover the selected pin here.
-            registration.write(self.record, dict(record_source, pending_snapshot=pin.name))
+            pending = dict(record_source, pending_snapshot=pin.name)
+            try:
+                registration.write(self.record, pending)
+            except (OSError, SelectionError) as exc:
+                try:
+                    active = registration.read(self.record) == registration.with_version(
+                        registration.validate(pending)
+                    )
+                except (OSError, ValueError):
+                    active = False
+                if active:
+                    raise SelectionError(_ACTIVE_BIND) from exc
+                raise
             try:
                 self._finish_publication(record_source, pin)
             except (OSError, SelectionError) as exc:
-                raise SelectionError(
-                    "The new configuration is active. Repeat the binding command to finish the selector update."
-                ) from exc
+                raise SelectionError(_ACTIVE_BIND) from exc
             return pin
 
     def _finish_publication(self, source: dict, pin: Path) -> None:
@@ -828,7 +846,7 @@ class Project:
         folder = profile[registration.LEGACY_WATCH_CONFIG_DIR]
         try:
             actual = physical_folder(Path(folder))
-        except (OSError, SelectionError, RuntimeError):
+        except (OSError, SelectionError, RuntimeError, ValueError):
             raise SelectionError("Legacy watcher configuration folder cannot be verified.") from None
         if actual != self.config:
             raise SelectionError(

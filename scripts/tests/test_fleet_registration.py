@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import io
 import json
 import os
@@ -118,6 +119,122 @@ def test_rebind_moves_one_project_without_changing_identity(tmp_path, monkeypatc
 
 
 @pytest.mark.parametrize(
+    "note",
+    [
+        "relative/path",
+        "/tmp/../etc",
+        "//private/tmp",
+        "///private/tmp",
+        "/private//tmp",
+        "/private/tmp/",
+        "/private/./tmp",
+        "/private/tmp/.",
+        "/private/tmp/a\x00b",
+    ],
+)
+def test_registration_rejects_invalid_legacy_watch_note_syntax(
+    tmp_path, monkeypatch, note
+):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path.resolve()))
+    config = configure(tmp_path / "one/configs", "ONE").resolve()
+    project = Project(config)
+    project.bind()
+    write_record(project, dict(binding_record(project), legacy_watch_config_dir=note))
+    with pytest.raises(SelectionError, match="Invalid legacy watcher"):
+        registration.read(project.record)
+
+
+def test_registration_rejects_legacy_watch_note_on_tracked_source(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path.resolve()))
+    config = configure(tmp_path / "one/configs", "ONE").resolve()
+    project = Project(config)
+    project.bind()
+    write_record(
+        project,
+        dict(
+            binding_record(project),
+            source="tracked",
+            legacy_watch_config_dir=str(config),
+        ),
+    )
+    with pytest.raises(SelectionError, match="Invalid legacy watcher"):
+        registration.read(project.record)
+
+
+def test_registration_rejects_nul_in_config_dir(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path.resolve()))
+    root = tmp_path.resolve()
+    config = configure(root / "one/configs", "ONE").resolve()
+    project = Project(config)
+    project.bind()
+    other = Project(configure(root / "two/configs", "TWO").resolve())
+    other.bind()
+    write_record(project, dict(binding_record(project), config_dir=str(config) + "\x00"))
+    with pytest.raises(SelectionError, match="canonical folder"):
+        registration.read(project.record)
+    with pytest.raises(SelectionError):
+        enrolled()
+
+
+@pytest.mark.parametrize("surrogate", ["\ud800", "\udfff"])
+def test_registration_rejects_lone_surrogates_like_rust(
+    tmp_path, monkeypatch, surrogate
+):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path.resolve()))
+    config = configure(tmp_path / "one/configs", "ONE").resolve()
+    project = Project(config)
+    project.bind()
+    for body in (
+        dict(binding_record(project), legacy_watch_config_dir=str(config) + surrogate),
+        dict(binding_record(project), config_dir=str(config) + surrogate),
+    ):
+        write_record(project, body)
+        with pytest.raises(SelectionError, match="unreadable") as raised:
+            registration.read(project.record)
+        assert str(project.record) in str(raised.value)
+        assert surrogate not in str(raised.value)
+
+
+@pytest.mark.parametrize("rebind", [False, True])
+def test_bind_repairs_invalid_surrogate_note_and_revokes_old_origin(
+    tmp_path, monkeypatch, rebind
+):
+    root = tmp_path.resolve()
+    monkeypatch.setenv("XDG_STATE_HOME", str(root / "state"))
+    (root / "state").mkdir()
+    _, alias = _legacy_alias(root, "leaf")
+    project = Project(alias)
+    pin = project.bind()
+    legacy = {
+        "config_dir": str(alias),
+        "project": project.identity,
+        "source": "local",
+    }
+    write_record(project, legacy)
+    old_origin = guidance._hash(legacy)
+    assert project.bind() == pin
+    migrated = json.loads(project.record.read_text())
+    assert migrated["config_dir"] == str(project.config)
+    assert migrated["legacy_watch_config_dir"] == str(alias)
+    assert project.local_watch_origin(pin, retained=False) == old_origin
+
+    write_record(
+        project,
+        dict(migrated, legacy_watch_config_dir=str(alias) + "\ud800"),
+    )
+    with pytest.raises(SelectionError, match="unreadable"):
+        project.local_watch_origin(pin, retained=False)
+    assert project.bind(rebind=rebind) == pin
+    repaired = json.loads(project.record.read_text())
+    assert "legacy_watch_config_dir" not in repaired
+    assert repaired["config_dir"] == str(project.config)
+    assert project.local_watch_origin(pin, retained=False) != old_origin
+    assert registration.read(project.record)["config_dir"] == str(project.config)
+
+
+@pytest.mark.parametrize(
     ("body", "message"),
     [
         ({"schema_version": 99}, "Unsupported project registration schema_version."),
@@ -154,6 +271,8 @@ def test_registration_rejects_unreadable_linked_or_writable_records(tmp_path, mo
     with pytest.raises(SelectionError, match="unreadable") as raised:
         registration.read(project.record)
     assert "SECRET_BODY" not in str(raised.value)
+    assert str(project.record) in str(raised.value)
+    assert "--config-dir" not in str(raised.value)
 
     project.record.write_bytes(original)
     project.record.chmod(0o666)
@@ -876,20 +995,19 @@ def test_bind_propagates_unexpected_filesystem_errors(tmp_path, monkeypatch):
     assert exc.value.errno == errno.EIO and not b.record.exists()
 
 
-def _legacy_alias(root, variant):
-    normal = configure(root / "Work/config", "ONE")
+def _legacy_alias(root, variant, key="ONE"):
+    normal = configure(root / "Work/config", key)
     if variant in {"composed", "decomposed"}:
-        normal = normal.rename(normal.with_name("café"))
-    if variant == "leaf":
+        import unicodedata
+
+        stored = unicodedata.normalize("NFD" if variant == "composed" else "NFC", "café")
+        normal = normal.rename(normal.with_name(stored))
+        typed = unicodedata.normalize("NFC" if variant == "composed" else "NFD", "café")
+        alias = normal.with_name(typed)
+    elif variant == "leaf":
         alias = normal.with_name("CONFIG")
     elif variant == "parent":
         alias = normal.parent.with_name("work") / normal.name
-    elif variant == "composed":
-        alias = normal
-    elif variant == "decomposed":
-        import unicodedata
-
-        alias = normal.with_name(unicodedata.normalize("NFD", normal.name))
     elif variant == "volume":
         alias = Path("/System/Volumes/Data") / normal.relative_to("/")
     else:
@@ -1215,6 +1333,77 @@ def test_record_write_fsyncs_content_and_directory(tmp_path, monkeypatch):
     assert calls == ([True, False] if os.name == "posix" else [True])
 
 
+def test_selector_write_fsyncs_content_and_directory(tmp_path, monkeypatch):
+    from kontor_fleet import tracking
+
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path.resolve()))
+    project = Project(configure(tmp_path / "one/configs", "ONE").resolve())
+    pin = project.bind()
+    real_fsync = os.fsync
+    calls = []
+
+    def fsync(fd):
+        calls.append(stat.S_ISREG(os.fstat(fd).st_mode))
+        real_fsync(fd)
+
+    with monkeypatch.context() as local:
+        local.setattr(tracking.os, "fsync", fsync)
+        tracking.write_selection(project.selector, pin)
+    assert calls == ([True, False] if os.name == "posix" else [True])
+    assert project.selector.read_text() == f"{pin}\n"
+
+
+def test_record_directory_flush_failure_reports_active_binding(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path.resolve()))
+    root = tmp_path.resolve()
+    old = Project(configure(root / "old", "ONE"))
+    old.bind()
+    new = Project(configure(root / "new", "ONE"))
+    (new.config / "changed.yml").write_text("changed: true\n")
+    real_fsync = os.fsync
+
+    def fsync(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError(errno.EIO, "injected directory fsync failure")
+        return real_fsync(fd)
+
+    with monkeypatch.context() as local:
+        local.setattr(registration.os, "fsync", fsync)
+        with pytest.raises(SelectionError, match="active.*bind"):
+            new.bind(rebind=True)
+    record = json.loads(new.record.read_text())
+    assert record["config_dir"] == str(new.config)
+    assert "pending_snapshot" in record
+    assert new.selected() == new.retained(record["pending_snapshot"])
+    assert new.bind() == new.selected()
+    assert "pending_snapshot" not in json.loads(new.record.read_text())
+
+
+def test_record_replace_failure_before_commit_is_not_reported_active(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path.resolve()))
+    root = tmp_path.resolve()
+    old = Project(configure(root / "old", "ONE"))
+    old_pin = old.bind()
+    original = old.record.read_bytes()
+    new = Project(configure(root / "new", "ONE"))
+    (new.config / "changed.yml").write_text("changed: true\n")
+    real_replace = os.replace
+
+    def replace(source, target):
+        if Path(target).name == "source.json":
+            raise OSError(errno.EIO, "injected replace failure")
+        return real_replace(source, target)
+
+    with monkeypatch.context() as local:
+        local.setattr(registration.os, "replace", replace)
+        with pytest.raises(OSError) as raised:
+            new.bind(rebind=True)
+    assert "active. Repeat the binding" not in str(raised.value)
+    assert new.record.read_bytes() == original
+    assert old.selected() == old_pin
+    assert new.bind(rebind=True) == new.selected()
+
+
 def test_home_expansion_and_default_state_root_require_absolute_home(
     tmp_path, monkeypatch, capsys
 ):
@@ -1258,16 +1447,19 @@ def test_home_expansion_and_default_state_root_require_absolute_home(
     monkeypatch.setenv("XDG_STATE_HOME", str(root / "state"))
     assert _resolved_input(Path("~")) == home
     assert _resolved_input(Path("~/config")) == home / "config"
+    assert _resolved_input(Path("./~/config")) == home / "config"
     (root / "~user/config").mkdir(parents=True)
-    with pytest.raises(ValueError, match="home expansion"):
-        _resolved_input(Path("~user/config"))
-    monkeypatch.setattr(
-        sys, "argv", ["kontor_fleet", "--config-dir", "~user/config", "show"]
-    )
-    assert main() == 1
-    captured = capsys.readouterr()
-    assert "home expansion" in captured.err
-    assert "Traceback" not in captured.err
+    for refused in (Path("~user/config"), Path("./~user/config")):
+        with pytest.raises(ValueError, match="home expansion"):
+            _resolved_input(refused)
+    for refused in ("~user/config", "./~user/config"):
+        monkeypatch.setattr(
+            sys, "argv", ["kontor_fleet", "--config-dir", refused, "show"]
+        )
+        assert main() == 1
+        captured = capsys.readouterr()
+        assert "home expansion" in captured.err
+        assert "Traceback" not in captured.err
 
 
 def test_show_override_on_second_project_is_read_only_until_sync(tmp_path, monkeypatch, capsys):

@@ -202,6 +202,7 @@ pub fn read_registration(record: &Path) -> Result<Registration, String> {
     }
     let folder = PathBuf::from(config_dir);
     if !folder.is_absolute()
+        || config_dir.contains('\0')
         || folder.components().collect::<PathBuf>().as_os_str() != folder.as_os_str()
         || folder
             .components()

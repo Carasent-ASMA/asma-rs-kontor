@@ -36,6 +36,7 @@ from .project import (  # noqa: E402
     _regular,
     _yaml,
     enrolled,
+    physical_folder,
 )
 
 
@@ -228,11 +229,15 @@ def _run_plan(args: argparse.Namespace) -> int:
 def _target(config: Path) -> tuple[Project | None, bool, Path]:
     """Recognise the registered machine folder; every other chosen folder is one-off."""
     folder = _folder(config)
-    owner = Project.snapshot_owner(folder)
-    if owner is not None:
-        return owner, False, folder
     try:
-        project = Project(folder, create_state=False)
+        physical = physical_folder(folder)
+    except FileNotFoundError:
+        return None, False, folder
+    owner = Project.snapshot_owner(physical)
+    if owner is not None:
+        return owner, False, physical
+    try:
+        project = Project(physical, create_state=False)
     except FileNotFoundError:
         return None, False, folder
     if not (project.record.exists() or project.record.is_symlink()):
@@ -241,7 +246,7 @@ def _target(config: Path) -> tuple[Project | None, bool, Path]:
         project._profile()
     except OtherConfiguration:
         return None, False, folder
-    return project, project.config == folder, folder
+    return project, True, project.config
 
 
 def _override_report(folder: Path) -> dict:

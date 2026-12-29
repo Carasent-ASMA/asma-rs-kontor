@@ -613,7 +613,9 @@ def test_folder_is_only_guessed_when_one_is_registered(kontor, monkeypatch, caps
     kontor.project.record.write_text(json.dumps(record))
     other.record.write_text("broken")
     code, out, err = standalone(monkeypatch, capsys, "apply")
-    assert code == 1 and "unreadable. Choose the folder" in json.loads(out)["reason"]
+    reason = json.loads(out)["reason"]
+    assert code == 1 and "unreadable" in reason and str(other.record) in reason
+    assert "--config-dir" not in reason
     assert "Folder:" not in err
     code, out, _ = standalone(monkeypatch, capsys, "--config-dir", str(kontor.config), "apply")
     assert (code, json.loads(out)) == (0, dict(status="unchanged"))

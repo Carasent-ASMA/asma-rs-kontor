@@ -332,10 +332,70 @@ fn legacy_watch_migration_note_is_validated_and_never_selects_folder() {
             "wrong-type",
             json!({"schema_version": 1, "config_dir": one.config, "project": one.identity, "source": "local", "legacy_watch_config_dir": []}),
         ),
+        (
+            "nul",
+            json!({"schema_version": 1, "config_dir": one.config, "project": one.identity, "source": "local", "legacy_watch_config_dir": "/tmp/a\u{0000}b"}),
+        ),
+        (
+            "double-slash",
+            json!({"schema_version": 1, "config_dir": one.config, "project": one.identity, "source": "local", "legacy_watch_config_dir": "//tmp/config"}),
+        ),
+        (
+            "trailing-slash",
+            json!({"schema_version": 1, "config_dir": one.config, "project": one.identity, "source": "local", "legacy_watch_config_dir": "/tmp/config/"}),
+        ),
+        (
+            "trailing-dot",
+            json!({"schema_version": 1, "config_dir": one.config, "project": one.identity, "source": "local", "legacy_watch_config_dir": "/tmp/config/."}),
+        ),
+        (
+            "inner-double",
+            json!({"schema_version": 1, "config_dir": one.config, "project": one.identity, "source": "local", "legacy_watch_config_dir": "/tmp//config"}),
+        ),
     ] {
         let record = world.record(name, value);
         assert!(read_registration(&record).is_err(), "{name}");
     }
+}
+
+#[test]
+fn nul_config_dir_is_rejected_and_holds_selection() {
+    let world = World::new();
+    let one = world.project("one", "ONE", &[("project", "org/one")], true);
+    let two = world.project("two", "TWO", &[("project", "org/two")], true);
+    world.register("two", &two);
+    let record = world.record(
+        "one",
+        json!({
+            "schema_version": REGISTRATION_SCHEMA_VERSION,
+            "config_dir": format!("{}\u{0000}", one.config.display()),
+            "project": one.identity,
+            "source": "local",
+        }),
+    );
+    let error = read_registration(&record).unwrap_err();
+    assert!(error.contains("absolute folder"), "{error}");
+    assert!(world.resolve(None, Some(&two.root)).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn lone_surrogate_escape_is_unreadable_like_python() {
+    let world = World::new();
+    let one = world.project("one", "ONE", &[("project", "org/one")], false);
+    let directory = world.state.join("kontor/projects").join(&one.identity);
+    fs::create_dir_all(&directory).unwrap();
+    let record = directory.join("source.json");
+    let body = format!(
+        r#"{{"schema_version":1,"config_dir":"{}","project":"{}","source":"local","legacy_watch_config_dir":"/tmp/\ud800"}}"#,
+        one.config.display(),
+        one.identity
+    );
+    fs::write(&record, body).unwrap();
+    fs::set_permissions(&record, fs::Permissions::from_mode(0o600)).unwrap();
+    let error = read_registration(&record).unwrap_err();
+    assert!(error.contains("unreadable"), "{error}");
+    assert!(!error.contains("ud800"), "{error}");
 }
 
 #[test]
@@ -805,21 +865,17 @@ fn home_expansion_and_default_state_root_require_absolute_home_and_supported_til
     }
     let literal = world.base.join("~user/config");
     fs::create_dir_all(&literal).unwrap();
-    let error = resolve_with(
-        world.lookup(),
-        Some(Path::new("~user/config")),
-        Some(&world.base),
-    )
-    .unwrap_err();
-    assert!(error.contains("home expansion"), "{error}");
+    for refused in ["~user/config", "./~user/config"] {
+        let error =
+            resolve_with(world.lookup(), Some(Path::new(refused)), Some(&world.base)).unwrap_err();
+        assert!(error.contains("home expansion"), "{refused}: {error}");
+    }
     fs::create_dir_all(world.home.join("config")).unwrap();
-    let selected = resolve_with(
-        world.lookup(),
-        Some(Path::new("~/config")),
-        Some(&world.base),
-    )
-    .unwrap();
-    assert_eq!(selected.root, world.home.join("config"));
+    for expanded in ["~/config", "./~/config"] {
+        let selected =
+            resolve_with(world.lookup(), Some(Path::new(expanded)), Some(&world.base)).unwrap();
+        assert_eq!(selected.root, world.home.join("config"), "{expanded}");
+    }
     let bare = resolve_with(world.lookup(), Some(Path::new("~")), Some(&world.base)).unwrap();
     assert_eq!(bare.root, world.home);
     let error = resolve_with(

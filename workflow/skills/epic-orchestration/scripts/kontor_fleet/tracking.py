@@ -41,14 +41,25 @@ def selection_lock(selector: Path) -> Iterator[None]:
 
 
 def write_selection(target: Path, path: Path) -> None:
-    """Persist one already validated absolute explicit selection."""
+    """Persist one already validated absolute explicit selection durably."""
 
     target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with tempfile.TemporaryDirectory(dir=target.parent) as staging:
         temporary = Path(staging) / target.name
-        temporary.write_text(f"{path}\n", encoding="utf-8")
-        temporary.chmod(0o600)
+        with open(temporary, "w", encoding="utf-8") as output:
+            output.write(f"{path}\n")
+            output.flush()
+            temporary.chmod(0o600)
+            os.fsync(output.fileno())
         os.replace(temporary, target)
+        if os.name == "posix":
+            directory = os.open(
+                target.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+            )
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
 
 
 _MAX_AGE = 300

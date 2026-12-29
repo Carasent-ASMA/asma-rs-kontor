@@ -20,10 +20,29 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Malformed, future-version, symlinked, moved, wrong-project, misplaced,
   missing-volume and ambiguous inputs refuse by name; the working directory,
   another project and the old ASMA pointer never select a folder. A missing or
-  relative `HOME` and unsupported `~name` expansion refuse by name, and local
-  watcher grants survive an equivalent legacy upgrade or repeated bind.
-  `kontor config resolve` exposes the verified selection as read-only
-  versioned JSON for non-Rust consumers.
+  relative `HOME` and unsupported `~name` expansion refuse by name, including
+  normalized `./~name`. Direct workflow CLI actions recognise a verified case,
+  Unicode or supported macOS volume spelling of the registered folder as the
+  project's own folder without following a final link; scheduled worker jobs
+  still require the exact canonical `--config-dir` spelling. A released legacy
+  watcher grant's record origin survives an equivalent upgrade, repeated bind
+  or interrupted publication, but a job-bound grant or any grant across changed
+  workflow pack files still needs fresh authorization. Before the first
+  upgraded bind, reconcile pending supervised work with the matching old worker
+  and save the record and selector for rollback; the contract documents
+  old-reader limits and new-job qualification. `kontor config resolve` exposes
+  the verified selection as read-only versioned JSON for non-Rust consumers.
+
+### Fixed
+
+- Fleet registration diagnostics name the unreadable record path without
+  suggesting `--config-dir` when `bind` must read every record, report an
+  already-active new binding when the post-replace directory flush fails, and
+  flush selector contents and directory. Python and Rust readers agree on
+  rejecting NUL and lone surrogates and on `./~` expansion, and an explicit
+  local bind can drop an invalid migration note while still validating every
+  other field. The alias-watcher legacy-spelling test now exercises a real
+  composed/decomposed pair (ASMA-9860).
 
 ## [0.4.1] - 2026-12-27
 

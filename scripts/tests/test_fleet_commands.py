@@ -1092,3 +1092,281 @@ def test_refusal_reason_does_not_echo_parser_text():
     reason = _reason(direct.yaml.YAMLError("SECRET-PARSER-TEXT"))
     assert reason == "Invalid YAML configuration."
     assert "SECRET-PARSER-TEXT" not in reason
+
+
+def _alias_world(tmp_path, monkeypatch, variant, *, watcher_label=None):
+    from test_fleet_registration import _legacy_alias
+
+    root = tmp_path.resolve()
+    monkeypatch.setenv("XDG_STATE_HOME", str(root / "state"))
+    (root / "state").mkdir()
+    normal, alias = _legacy_alias(root, variant)
+    write_host(normal)
+    if watcher_label is not None:
+        write_watcher(normal, label=watcher_label)
+    machine = Project(normal)
+    pin = machine.bind()
+    return root, normal, alias, machine, pin
+
+
+def _selected_alias_invoke(monkeypatch, capsys, selector, alias, *args):
+    if selector == "environment":
+        monkeypatch.setenv("KONTOR_CONFIG_DIR", str(alias))
+        return invoke(monkeypatch, capsys, *args)
+    monkeypatch.delenv("KONTOR_CONFIG_DIR", raising=False)
+    return invoke(monkeypatch, capsys, "--config-dir", str(alias), *args)
+
+
+@pytest.mark.parametrize("selector", ["flag", "environment"])
+@pytest.mark.parametrize("variant", ["leaf", "parent", "composed", "decomposed", "volume"])
+def test_registered_alias_show_retained_and_sync_use_machine_selection(
+    tmp_path, monkeypatch, capsys, selector, variant
+):
+    _, normal, alias, machine, pin = _alias_world(tmp_path, monkeypatch, variant)
+    before = tree(machine.state)
+
+    code, out, err = _selected_alias_invoke(
+        monkeypatch, capsys, selector, alias, "show"
+    )
+    assert code == 0, err
+    shown = json.loads(out)
+    assert shown["source"] == "local"
+    assert shown["config_dir"] == str(pin)
+    assert shown["snapshot"] == pin.name
+    assert tree(machine.state) == before
+
+    code, out, err = _selected_alias_invoke(
+        monkeypatch, capsys, selector, alias, "show", "--pin", pin.name
+    )
+    assert code == 0, err
+    retained = json.loads(out)
+    assert retained["config_dir"] == str(pin)
+    assert retained["snapshot"] == pin.name
+    assert tree(machine.state) == before
+
+    (normal / "pending.yml").write_text("pending: true\n")
+    code, out, err = _selected_alias_invoke(
+        monkeypatch, capsys, selector, alias, "show"
+    )
+    assert code == 0, err
+    assert json.loads(out)["snapshot"] == pin.name
+    assert tree(machine.state) == before
+
+    code, out, err = _selected_alias_invoke(
+        monkeypatch, capsys, selector, alias, "show", "--sync"
+    )
+    assert code == 0, err
+    refreshed = json.loads(out)
+    assert refreshed["source"] == "local"
+    assert refreshed["snapshot"] != pin.name
+    assert refreshed["config_dir"] == str(machine.selected())
+    assert refreshed["snapshot"] == machine.selected().name
+    assert refreshed["policy_hash"] == sha(
+        (machine.selected() / "orchestration/fleet.yml").read_bytes()
+    )
+
+
+@pytest.mark.parametrize("selector", ["flag", "environment"])
+@pytest.mark.parametrize("variant", ["leaf", "parent", "composed", "decomposed", "volume"])
+def test_registered_alias_dispatch_tick_and_recover_route_to_owner(
+    tmp_path, monkeypatch, capsys, selector, variant
+):
+    root, normal, alias, machine, pin = _alias_world(
+        tmp_path, monkeypatch, variant, watcher_label="example.watcher"
+    )
+    assignment, placement = inputs(root)
+    dispatched = []
+
+    def observe(path, host, binding, assignment_path, placement_path, unavailable, excluded, check, **kwargs):
+        dispatched.append((path, host, binding, assignment_path, placement_path, kwargs))
+        return {"status": "accepted"}
+
+    monkeypatch.setattr(dispatch, "dispatch", observe)
+    for observe_only in (False, True):
+        command = ["dispatch", "--binding-key", BINDING,
+                   "--assignment", str(assignment), "--placement", str(placement)]
+        if observe_only:
+            command.append("--observe")
+        code, out, err = _selected_alias_invoke(
+            monkeypatch, capsys, selector, alias, *command
+        )
+        assert code == 0, err
+        assert dispatched[-1][0] == pin
+        assert dispatched[-1][5]["observe"] is observe_only
+        answer = json.loads(out)
+        assert answer["config_dir"] == str(pin)
+        assert answer["snapshot"] == pin.name
+        assert machine.selected() == pin
+
+    ticks = []
+    monkeypatch.setattr(
+        watcher.Watcher,
+        "tick",
+        lambda self: ticks.append(
+            (self.tracker.config, self.standing.label, self.standing.config, self.schema)
+        ) or [],
+    )
+    code, out, err = _selected_alias_invoke(
+        monkeypatch, capsys, selector, alias, "tick"
+    )
+    assert code == 0, err
+    assert json.loads(out) == []
+    assert ticks[-1] == (
+        machine.config, "example.watcher", machine.config, watcher._SCHEMA
+    )
+
+    recovered = []
+
+    def recover(self, selected, digest):
+        recovered.append(
+            (
+                self.tracker.config,
+                self.standing.label,
+                self.standing.config,
+                selected,
+                digest,
+            )
+        )
+        return []
+
+    monkeypatch.setattr(watcher.Watcher, "recover", recover)
+    digest = "a" * 64
+    code, out, err = _selected_alias_invoke(
+        monkeypatch, capsys, selector, alias, "recover", "--digest", digest
+    )
+    assert code == 0, err
+    assert recovered[-1] == (
+        machine.config,
+        "example.watcher",
+        machine.config,
+        pin,
+        digest,
+    )
+
+    authorized = []
+
+    def authorize(self, selected, standing, bindings):
+        authorized.append(
+            (self.tracker.config, self.standing.label, selected, standing, bindings)
+        )
+        return {"digest": "c" * 64}
+
+    monkeypatch.setattr(watcher.Watcher, "authorize", authorize)
+    code, out, err = _selected_alias_invoke(
+        monkeypatch,
+        capsys,
+        selector,
+        alias,
+        "authorize-recovery",
+        "--standing-sha256",
+        "b" * 64,
+        "--binding-key",
+        BINDING,
+    )
+    assert code == 0, err
+    assert authorized[-1] == (
+        machine.config,
+        "example.watcher",
+        pin,
+        "b" * 64,
+        (BINDING,),
+    )
+
+
+@pytest.mark.parametrize("selector", ["flag", "environment"])
+def test_registered_alias_controls_refuse_links_malformed_and_unregistered(
+    tmp_path, monkeypatch, capsys, selector
+):
+    root = tmp_path.resolve()
+    monkeypatch.setenv("XDG_STATE_HOME", str(root / "state"))
+    (root / "state").mkdir()
+    normal = configure(root / "Work/config", "ONE").resolve()
+    write_host(normal)
+    machine = Project(normal)
+    pin = machine.bind()
+    before = tree(machine.state)
+
+    link = root / "linked-config"
+    link.symlink_to(normal, target_is_directory=True)
+    code, out, err = _selected_alias_invoke(
+        monkeypatch, capsys, selector, link, "show"
+    )
+    assert code == 1 and json.loads(out)["status"] == "held"
+    assert "link" in err.lower()
+    assert tree(machine.state) == before
+
+    missing = root / "missing/config"
+    code, out, err = _selected_alias_invoke(
+        monkeypatch, capsys, selector, missing, "show"
+    )
+    assert code == 1 and json.loads(out)["status"] == "held"
+    assert tree(machine.state) == before
+
+    original = machine.record.read_bytes()
+    machine.record.write_text("{broken")
+    machine.record.chmod(0o600)
+    code, out, err = _selected_alias_invoke(
+        monkeypatch, capsys, selector, normal, "show"
+    )
+    assert code == 1 and json.loads(out)["status"] == "held"
+    assert "unreadable" in err.lower()
+    assert str(machine.record) in err
+    assert machine.record.read_bytes() == b"{broken"
+    machine.record.write_bytes(original)
+    machine.record.chmod(0o600)
+
+    copy = root / "copy"
+    shutil.copytree(machine.config, copy)
+    copy_alias = copy.with_name("COPY")
+    if not copy_alias.exists() or not copy_alias.samefile(copy):
+        copy_alias = copy
+    code, out, err = _selected_alias_invoke(
+        monkeypatch, capsys, selector, copy_alias, "show"
+    )
+    assert code == 0
+    shown = json.loads(out)
+    assert shown["source"] == "override"
+    assert Path(shown["config_dir"]).samefile(copy)
+    assert machine.selected() == pin and tree(machine.state) == before
+
+    other = configure(root / "Other/config", "TWO").resolve()
+    other_alias = other.with_name("CONFIG")
+    if not other_alias.exists() or not other_alias.samefile(other):
+        other_alias = other
+    code, out, err = _selected_alias_invoke(
+        monkeypatch, capsys, selector, other_alias, "show"
+    )
+    assert code == 0 and json.loads(out)["source"] == "override"
+    assert machine.selected() == pin and tree(machine.state) == before
+    code, out, err = _selected_alias_invoke(
+        monkeypatch, capsys, selector, other_alias, "show", "--sync"
+    )
+    assert code == 0 and json.loads(out)["source"] == "override"
+    assert machine.selected() == pin and tree(machine.state) == before
+
+
+@pytest.mark.parametrize("variant", ["leaf", "composed", "decomposed"])
+def test_registered_alias_selects_its_own_owner_not_another_project(
+    tmp_path, monkeypatch, capsys, variant
+):
+    from test_fleet_registration import _legacy_alias
+
+    root, normal, alias, machine, pin = _alias_world(tmp_path, monkeypatch, variant)
+    other_root = root / "other"
+    other_root.mkdir()
+    other_normal, other_alias = _legacy_alias(other_root, variant, "TWO")
+    write_host(other_normal)
+    other = Project(other_normal)
+    other_pin = other.bind()
+    first_before = tree(machine.state)
+
+    code, out, err = _selected_alias_invoke(
+        monkeypatch, capsys, "flag", other_alias, "show"
+    )
+    assert code == 0, err
+    shown = json.loads(out)
+    assert shown["project"] == other.identity
+    assert shown["snapshot"] == other_pin.name
+    assert shown["config_dir"] == str(other_pin)
+    assert tree(machine.state) == first_before
+    assert machine.selected() == pin and other.selected() == other_pin
