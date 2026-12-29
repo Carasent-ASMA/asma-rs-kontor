@@ -1157,6 +1157,47 @@ class SupervisedCorrectionTests(unittest.TestCase):
     def test_automatic_fallback_reuses_idle_session(self):
         self.auto_builder("idle")
 
+    def running_parent(self):
+        before = d._rows
+
+        def listed(*args):
+            rows = before(*args)
+            if args[0] == "ls" and "--label" not in args and rows:
+                rows.append(dict(id=LEAD, workspaceId=rows[0]["workspaceId"],
+                                 labels=dict(role="LSA"), status="running", waitingOn=0))
+            return rows
+
+        self.enterContext(patch.object(d, "_rows", side_effect=listed))
+
+    def test_automatic_fallback_allows_its_live_supervisor(self):
+        self.running_parent()
+        self.auto_builder("fresh")
+
+    def test_only_the_busy_parent_is_exempt(self):
+        seat = dict(id=LEAD, workspaceId="w", labels=dict(role="LSA"), status="running", waitingOn=0)
+        with patch.object(d, "_rows", return_value=[seat]):
+            for change in (dict(id=str(uuid.uuid4())), dict(labels=dict(role="DEV")), dict(waitingOn=1)):
+                with self.subTest(change=change), self.assertRaises(ValueError), patch.dict(seat, change):
+                    d._vacant(dict(workspace_id="w"), "SWE", set(), coordinating_parent=LEAD)
+
+    def test_closed_verified_swe_reuses_original_session(self):
+        self.running_parent()
+        bundle = self.root / "bundle"
+        digest, directive = write_swe_bundle(
+            bundle, cwd=self.cwd, commit=self.original_commit, workspace=self.workspace,
+            workspace_commit=self.workspace_commit)
+        for goal in ("initial", "followup"):
+            job = self.write_assignment(goal, "SWE", "implementation", "consequential",
+                                        f"SWE • SYN-2 • {goal}\n{directive}")
+            place = self.write_placement(goal, commit=self.original_commit, bundle=bundle, digest=digest)
+            self.assertEqual(self.deliver(job, place)["status"], "accepted")
+            worker, = self.world.agents
+            self.world.process_requests()
+            self.finish(worker, "Finished")
+            self.record(goal, executor=worker, outcome="verified")
+            self.world.close_worker(worker)
+            self.world.write()
+
     def test_automatic_fallback_creates_once(self):
         self.auto_builder("fresh")
 

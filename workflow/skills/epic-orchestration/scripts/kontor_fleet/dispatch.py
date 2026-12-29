@@ -1362,6 +1362,13 @@ def _unavailable(seat):
             and (seat.get("archivedAt") or seat.get("providerUnavailable") is True))
 
 
+def _coordinating_parent(seat, owner):
+    """Only the authenticated parent may be busy issuing this very placement."""
+    return bool(owner and seat.get("id") == owner and seat.get("status") == "running"
+                and seat.get("waitingOn") == 0
+                and direct._mapping(seat.get("labels")).get("role") not in ("DEV", "SWE"))
+
+
 def _select_builder(place, validated):
     """A live eligible original always wins. Never replace uncertainty."""
     original = validated["agent_id"]
@@ -1376,6 +1383,8 @@ def _select_builder(place, validated):
         if seat.get("workspaceId") != place["workspace_id"] or seat.get("id") == original or seat.get("archivedAt"):
             continue
         labels = direct._mapping(seat.get("labels"))
+        if _coordinating_parent(seat, validated["prior_owner"]):
+            continue
         require(not _working(seat), "Existing worker is busy. Preserve its reservation.")
         if labels.get("role") != validated["role"]:
             continue
@@ -3241,6 +3250,7 @@ def _vacant(
     allow_reuse=False,
     allow_correction=False,
     known=None,
+    coordinating_parent=None,
     project: str | None = None,
 ) -> dict | None:
     duplicate = (
@@ -3263,6 +3273,8 @@ def _vacant(
             continue
         labels = direct._mapping(seat.get("labels"))
         status = seat.get("status")
+        if _coordinating_parent(seat, coordinating_parent):
+            continue
         if status == "error" and seat.get("id") in stopped:
             continue
         if allow_correction and labels.get("role") == role:
@@ -5238,6 +5250,10 @@ def _dispatch(
             "with a verified watcher grant and live parent.",
         )
 
+    # A live issuing supervisor is expected in a shared checkout. Other
+    # running occupants still hold the workspace against concurrent changes.
+    coordinating_parent = owner if consequential and not orphan and role in ("SWE", "DEV") else None
+
     def check_inputs(*, strict=False):
         require(
             guidance._config(path)[0] == project
@@ -5907,6 +5923,7 @@ def _dispatch(
                         place,
                         role,
                         {a["agent_id"] for a in attempts if a is not attempt_value},
+                        coordinating_parent=coordinating_parent,
                         allow_correction=True,
                         project=project,
                     )
@@ -6182,6 +6199,7 @@ def _dispatch(
             else:
                 seat = _vacant(
                     place, role, {a["agent_id"] for a in attempts},
+                    coordinating_parent=coordinating_parent,
                     known=_last_seat(project, state) if not attempts and "seat_scope" in state else None,
                     allow_reuse=bool(
                         not attempts and not owner and role != "SWE" and "seat_scope" in state and watch
@@ -6563,7 +6581,8 @@ def _dispatch(
                     if attempt.get("replacement_launch"):
                         require(_select_builder(place, explicit_validated) == "new",
                                 "A builder became available before launch.")
-                        _vacant(place, role, {explicit_validated["agent_id"]}, project=project)
+                        _vacant(place, role, {explicit_validated["agent_id"]}, project=project,
+                                coordinating_parent=owner)
                         recheck_orders()
                         guard()
                         _deadline(place)
@@ -6640,6 +6659,7 @@ def _dispatch(
                 place,
                 role,
                 {a["agent_id"] for a in attempts[:-1]},
+                coordinating_parent=coordinating_parent,
                 ready=info["Id"],
                 allow_correction="correction" in attempt,
                 project=project,
@@ -6734,6 +6754,7 @@ def _dispatch(
                     place,
                     role,
                     expected - {info["Id"]},
+                    coordinating_parent=coordinating_parent,
                     ready=info["Id"],
                     allow_correction="correction" in attempt,
                     project=project,
