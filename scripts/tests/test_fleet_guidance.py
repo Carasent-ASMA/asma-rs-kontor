@@ -403,6 +403,13 @@ class GuidanceTests(unittest.TestCase):
             self.assertNotIn("assignment_id", result)
             self.assertFalse(self.requests)
         self.assertFalse((self.state / "kontor/guidance").exists())
+        outside = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.dict(os.environ, XDG_STATE_HOME=outside))
+        args.issue_guidance = True
+        manual = cli.run(args)["guidance"]
+        self.assertIn("prompt", manual)
+        self.assertIn("assignment_id", manual)
+        self.assertEqual(cli.run(args)["guidance"], manual)
         for bad in ("null", "{}", "{roles: {team/example/build: QA}}"):
             self.tooling.write_text("direct_delivery: " + bad)
             with self.subTest(bad=bad), self.assertRaises(ValueError):

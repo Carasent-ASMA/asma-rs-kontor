@@ -1151,6 +1151,73 @@ class SupervisedCorrectionTests(unittest.TestCase):
     def test_second_rejection_parks_once(self):
         self.consecutive_rejections("park")
 
+    def test_automatic_fallback_favors_original(self):
+        self.auto_builder("original")
+
+    def test_automatic_fallback_reuses_idle_session(self):
+        self.auto_builder("idle")
+
+    def test_automatic_fallback_creates_once(self):
+        self.auto_builder("fresh")
+
+    def test_automatic_fallback_reconciles_interrupted_launch(self):
+        self.auto_builder("interrupted")
+
+    def test_automatic_fallback_refuses_busy_worker(self):
+        self.auto_builder("busy")
+
+    def auto_builder(self, mode):
+        case = self.make_native_case(hints=())
+        original = case["worker"]
+        seat = self.world.agents[original]
+        target = original
+        if mode == "busy":
+            seat.update(status="running", activeTurn=dict(turnId="busy"))
+            self.world.write()
+        elif mode != "original":
+            self.world.archive_worker(original)
+        if mode == "idle":
+            target = str(uuid.uuid4())
+            self.world.worker(target, seat["title"], seat["labels"], parent=LEAD,
+                              **{k: seat[k] for k in ("provider", "model", "effort", "mode")})
+            self.world.write()
+        place = json.loads(case["placement"].read_text())
+        intent = place["correction"]
+        intent.pop("message_id")
+        intent["recovery_authorization"] = dict(
+            owner=LEAD, worker="auto", goal=case["correction_goal"],
+            evidence=intent["evidence"], reason="Use existing authority on terminal unavailability.")
+        case["placement"].write_text(json.dumps(place))
+        def run():
+            return self.deliver(case["assignment"], case["placement"])
+        if mode == "busy":
+            with self.assertRaisesRegex(ValueError, "settled|busy"):
+                run()
+            self.assertEqual(set(self.world.agents), {original})
+            self.assertFalse(self.world.requests())
+            return
+        if mode == "interrupted":
+            start = d._start
+            def stop(*args):
+                start(*args)
+                raise RuntimeError("lost acknowledgement")
+            with patch.object(d, "_start", side_effect=stop), self.assertRaises(RuntimeError):
+                run()
+            self.assertEqual(len(self.world.agents), 2)
+        self.assertEqual(run()["status"], "accepted")
+        self.assertEqual(len(self.world.agents), 1 if mode == "original" else 2)
+        if mode in ("fresh", "interrupted"):
+            target, = set(self.world.agents) - {original}
+        state = self.state(case["correction_goal"])
+        self.assertEqual(state["attempts"][-1]["agent_id"], target)
+        self.assertEqual(state["correction_proof"]["agent_id"], target)
+        self.assertEqual(state["correction_proof"]["original_expires_at"], self.original_deadline)
+        self.assertEqual([m["kind"] for m in self.world.agents[target]["messages"]], ["ready", "order"])
+        self.finish(target, "Corrected.")
+        self.record(case["correction_goal"], executor=target, outcome="verified")
+        with d.guidance._history(self.project) as db:
+            self.assertIn(intent["failed_assignment_id"], d._closed_orders(db))
+
     def test_archived_replacement(self):
         case = self.make_native_case(hints=())
         original = case["worker"]
@@ -1759,6 +1826,20 @@ class SupervisedCorrectionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "original policy_hash"):
             self.deliver(case["assignment"], path)
         self.assertEqual(len(self.world.requests()), count)
+
+    def test_original_settings_prove_only_the_predecessor(self):
+        case = self.make_native_case(hints=())
+        prior = d.guidance._config(self.root, include_settings=True)[1]
+        (self.config / "tooling.yml").write_text(TOOLING + "\nguidance: {minimum: structured}\n")
+        path = case["placement"]
+        data = json.loads(path.read_text())
+        data["correction"]["original_settings"] = {"minimum": "invented"}
+        path.write_text(json.dumps(data))
+        with self.assertRaisesRegex(ValueError, "original guidance scope"):
+            self.deliver(case["assignment"], path)
+        data["correction"]["original_settings"] = prior
+        path.write_text(json.dumps(data))
+        self.assertEqual(self.deliver(case["assignment"], path)["status"], "accepted")
 
     def test_original_route_accepts_comment_only_edit(self):
         case = self.make_native_case(hints=())

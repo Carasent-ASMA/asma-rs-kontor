@@ -84,7 +84,9 @@ verified to remove a hold.
 New SWE and DEV orders require the matching role and ticket on the first line.
 Projects without `direct_delivery` can preview a route for their existing
 placement procedure. The preview creates no assignment and returns no prompt.
-A malformed delivery configuration or a conflicting role still stops the preview.
+An explicit manual issue still pins the prompt without granting delivery
+authority or certifying an unbound role. A malformed delivery configuration
+or a conflicting role stops both operations.
 
 For a manual handoff with a prompt, after placement readback, send
 `guidance.prompt` intact as the task
@@ -206,7 +208,12 @@ parent includes `recovery_authorization` inside the correction. Set
 to the exact failure receipt digest, `reason` to the evidence-backed
 decision, and `worker` to the original worker ID. For transfer only,
 use the designated replacement ID for `worker` and keep `agent_id`
-on the rejected engineer. Fleet verifies that the original worker is
+on the rejected engineer. The owner can instead specify `"worker": "auto"`
+for a single goal. Fleet tries the original engineer first, then a single
+eligible idle builder, then a new session under the same reservation only
+when the original has positively retired and no eligible session is live.
+Omit `message_id` for a fresh launch. Retry the same goal after interruption.
+Busy or ambiguous sessions hold the reservation. For transfer Fleet verifies that the original worker is
 closed and either archived or unavailable and that the replacement is
 an empty eligible session of the same parent in the same workspace on
 the approved route. A missing timeline, pending permission or expired
@@ -392,6 +399,9 @@ including an exact match to the recorded deadline and native prompt digest.
 A different ticket in the same original scope can be separated only with
 both the original brief and full message hashes. Missing proof stays held.
 
+If guidance preferences changed, copy the original scope’s `settings`
+object to `original_settings` in the correction intent. This must reproduce
+both stored predecessor hashes. Current guidance applies to the new goal.
 Keep the original policy hash in the correction intent. A comment edit
 is tolerated only if the prior exact policy bytes have a recorded digest
 of the same parsed content. The current grant, route, parent, permission
@@ -443,10 +453,9 @@ role/task/orchestration labels and the epic label only for an epic and no operat
 native route also requires the unique completed structured parent prompt
 matching the immutable pinned prompt digest, any later parent hint ordering,
 independently proven terminal native work, live parent and watcher grant, and
-unambiguous identity. Explicit corrections and SWE work never start a fresh
-replacement when the original engineer is missing, archived, busy, changed or
-unavailable; retry the same correction after the original engineer or
-provider recovers.
+unambiguous identity. Without a recovery decision the original engineer
+remains reserved. A missing identity or uncertain delivery always requires
+reconciliation.
 
 An accepted receipt proves only that one native input was observed, not an
 independent outcome. Recording `verified` or `failed` requires a verifier
@@ -911,6 +920,16 @@ resend the assignment, infer success from an edited file or continue
 past an unknown tool effect.
 
 ### Recovery after a supervisor or provider stops
+
+Resume the live supervisor first. When the prior supervised LSA or TPM
+assignment has an independent failure and its session is closed and archived,
+the live placement owner can use a fresh consequential goal with operation
+`recover-supervisor`. Set `supervisor_predecessor` in the placement to
+the failed assignment ID. Keep the original role, task, checkout, binding,
+grant and deadline. A live supervisor, an unresolved continuation, a pending
+permission, a missing original authority record or a repeated replacement
+blocks creation. The watcher alone cannot issue the order. Checkpoint
+ownership and authority over existing children do not transfer implicitly.
 
 For single-seat recovery set `direct_delivery.recovery_scope` to `fleet` in
 `orchestration/tooling.yml`. Team, advisor and Core Team leadership roles

@@ -370,7 +370,7 @@ def prepare(config_dir: Path, route: dict, assignment: Path, *, reserve=None, pr
         return dict(goal_id=goal, proposal_only=True, dispatch_required=True,
                     native_actuation_authorized=False,
                     reason="Use the project's existing placement procedure.")
-    if preview is not None or reserve is not None:
+    if reserve is not None or (preview is not None and _delivery_configured(config_dir)):
         _bound_role(config_dir, scope)
         bound = True
     else:

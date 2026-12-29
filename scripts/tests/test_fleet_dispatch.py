@@ -108,6 +108,7 @@ class Dispatch(unittest.TestCase):
         self.assertEqual(binding, BINDING)
         return dict(
             provider="other" if unavailable_accounts else "local",
+            binding_key=binding,
             account="two" if unavailable_accounts else "one",
             model="a/b",
             effort="high",

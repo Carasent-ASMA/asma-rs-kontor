@@ -1305,7 +1305,7 @@ class ConfigRefusalRenderTests(PackCase):
                         "__init__.py", "__main__.py", "apply.py", "continuation.py", "defaults.py",
                         "edit.py",
                         "project_checkpoint.py", "tpm_supervision.py",
-                        "direct.py", "dispatch.py", "follow.py", "foreground.py", "guidance.py", "project.py",
+                        "direct.py", "dispatch.py", "follow.py", "foreground.py", "guidance.py", "legacy.py", "project.py",
                         "notice.py", "release.py",
                         "replica.py", "reply.py", "review.py", "supervision.py", "tracking.py", "watcher.py",
                         "plan_graph.py", "plan_graph_scope.py", "verified_qa.py",
