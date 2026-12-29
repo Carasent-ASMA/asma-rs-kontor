@@ -1330,6 +1330,7 @@ class SupervisedCorrectionTests(unittest.TestCase):
         (self.cli / "event.json").write_text(json.dumps(dict(before=before, event=signal)))
 
     def check_reply(self, case, worker):
+        seat = self.world.agents[worker]
         place = d._placement(case["placement"])
         fields = d.guidance._fields(case["assignment"], d.guidance._ASSIGNMENT)
         state = self.state(case["correction_goal"])
@@ -2921,6 +2922,12 @@ class SupervisedCorrectionTests(unittest.TestCase):
             with patch.object(d.guidance, "prepare", side_effect=AssertionError("changed order")):
                 self.assertFalse(read())
         old.write_text(original)
+        with d.guidance._history(self.project) as db:
+            db.execute("UPDATE pins SET assignment_id=? WHERE assignment_id=?", ("e"*64, identity))
+        with patch.object(d.guidance, "prepare", side_effect=AssertionError("changed identity")):
+            self.assertFalse(read())
+        with d.guidance._history(self.project) as db:
+            db.execute("UPDATE pins SET assignment_id=? WHERE assignment_id=?", (identity, "e"*64))
         self.assertEqual(read(), witness)
         self.assertIn(identity, d.guidance._inventory(self.root)["unclassified"])
 
