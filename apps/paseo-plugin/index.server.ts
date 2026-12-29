@@ -29,6 +29,7 @@ import { contributeResponsibility } from "./server/responsibility";
 import { contributeKontorStatus } from "./server/kontor-status";
 import { contributeTokenomics } from "./server/tokenomics";
 import { contributeDesk } from "./server/pr-desk";
+import { contributeLiveDashboard } from "./server/live-dashboard";
 import { readInstalledNavigatorCapabilities } from "./server/session-navigator";
 import { contributeSessionSummaries } from "./server/session-summaries";
 import { contributeWorkCatalog } from "./server/work-catalog";
@@ -51,6 +52,7 @@ function composePlugin(server: PluginServerContext, trusted: TrustedCapabilities
   const permissionHome = resolvePaseoHomeAuthority();
   contributeTokenomics(server);
   contributeDesk(server);
+  const stopLiveDashboard = contributeLiveDashboard(server);
   contributeSessionLifecycle(server);
   contributeSessionQuestions(server, permissionHome);
   const stopPinnedPermissions = contributePinnedPermissionDisposition(server, { authority: permissionHome });
@@ -103,5 +105,5 @@ function composePlugin(server: PluginServerContext, trusted: TrustedCapabilities
   const stopPlacement = contributePlacement(server, floor.enabled);
   // Inert unless trusted composition supplied the protected authority.
   const stopGoalOperations = contributeGoalOperations(server, trusted.goalOperations);
-  return () => { stopChatTitles(); stopLimitSwitch(); sessionSwitch.stop(); stopSources(); stopStatus(); stopCatalog(); stopHooks(); stopPlacement(); stopPinnedPermissions(); stopCapacity(); stopFleet(); stopHostMonitor(); stopGoalOperations(); };
+  return () => { stopChatTitles(); stopLimitSwitch(); sessionSwitch.stop(); stopSources(); stopStatus(); stopCatalog(); stopLiveDashboard(); stopHooks(); stopPlacement(); stopPinnedPermissions(); stopCapacity(); stopFleet(); stopHostMonitor(); stopGoalOperations(); };
 }

@@ -118,6 +118,16 @@ describe("server entry floor mode", () => {
     desk.cleanup();
   });
 
+  it("registers the bounded live dashboard read once without new hooks or settings", () => {
+    const started = start();
+    expect(started.handlers.filter((name) => name === "live-dashboard.read")).toHaveLength(1);
+    expect(started.hooks).toEqual(HOOKS);
+    expect(started.events).toEqual(["agent.open.before", "agent.turn.after", "agent.turn.after", "workspace.created"]);
+    expect(started.settings).toEqual(["organization", "topic-offer", "limit-switch", "keyboard", "host-monitor"]);
+    const cleaned = started.cleanup();
+    expect(cleaned).toBeUndefined();
+  });
+
   it("registers the fleet page reads and its one apply handler once", () => {
     const started = start();
     expect(started.handlers.filter(name => name.startsWith("fleet.")).sort()).toEqual(["fleet.apply", "fleet.check", "fleet.read", "fleet.room"]);
