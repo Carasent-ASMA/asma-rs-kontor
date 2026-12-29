@@ -105,7 +105,7 @@ def _json(path: Path, limit: int = 128 * 1024, *, private=False, recovery=False)
             if len(raw) != info.st_size:
                 raise GuidanceError("The file changed while reading.")
         value = json.loads(raw.decode("utf-8"), object_pairs_hook=direct._unique)
-        if recovery and len(raw) > 128 * 1024 and direct._mapping(value).keys() != _RECOVER:
+        if recovery and len(raw) > 128 * 1024 and not _recovery_request(direct._mapping(value)):
             raise GuidanceError("Expected a bounded result file.")
         return direct._mapping(value), hashlib.sha256(raw).hexdigest()
     except GuidanceError:
@@ -244,6 +244,16 @@ def _order_header(role: str, brief: str) -> list[str]:
     return header
 
 
+def _reader(role, brief):
+    # Display aliases such as JUDGE do not establish a role. The role comes
+    # from the original hash-bound assignment, even on offline recovery.
+    if role not in {"QA", "AUD", "LSA", "SA", "BA", "UX", "UAT", "TW", "TPM"}:
+        return False
+    if brief.splitlines()[0].split(" • ", 1)[0] in ("DEV", "SWE"):
+        raise GuidanceError("Original role contradicts a writer order.")
+    return True
+
+
 def _scope(config_dir, route, fields):
     project, settings = _config(config_dir, include_settings=True)
     scope = {
@@ -292,7 +302,7 @@ def retained_work(config_dir, assignment, routes):
                 continue
             role = fields["role"]
             header = _order_header(role, brief)
-            if not header and (role not in ("QA", "AUD") or " • " in brief.splitlines()[0]):
+            if not header and not _reader(role, brief):
                 continue
             for route in routes(role):
                 if _hash(_scope(config_dir, route, fields)) != scope:
@@ -438,9 +448,9 @@ def prepare(config_dir: Path, route: dict, assignment: Path, *, reserve=None, pr
                 )
                 if reviewed:
                     connection.execute("INSERT INTO pin_reassessments VALUES (?,?)", (identity, reviewed))
-            # Only index an exact, typed order. A legacy pin can acquire this
-            # evidence on an exact replay after both hashes have been checked.
-            reader = fields["role"] in ("QA", "AUD") and " • " not in brief.splitlines()[0]
+            # Index the proven role even when a reader used a short title.
+            # Existing pins still require exact replay of both hashes.
+            reader = _reader(fields["role"], brief)
             if (header or reader) and body["prompt"].splitlines()[0] == brief.splitlines()[0]:
                 work = (body["prompt_hash"], work_hash(fields["role"], header[1] if header else ""))
                 prior = connection.execute("SELECT prompt_hash,work_hash FROM pin_work WHERE assignment_id=?",
@@ -553,6 +563,13 @@ def _review_write(db, goal, effect):
 _RECOVER = {"kind", "assignment_id", "goal_id", "brief", "prompt", "scope"}
 
 
+def _recovery_request(fields):
+    expected = {"recover-work-v1": _RECOVER, "propose-separation-v1": _SEPARATION,
+                "separate-work-v1": _SEPARATION | {"review_assignment_id"}}
+    kind = fields.get("kind")
+    return isinstance(kind, str) and fields.keys() == expected.get(kind)
+
+
 def _inventory(config_dir):
     """List unknown open pins for the ledger owner without reading native sessions."""
     project = _config(config_dir)[0]
@@ -577,10 +594,120 @@ def _inventory(config_dir):
         raise GuidanceError("Could not inspect the original guidance history.") from None
 
 
+_SEPARATION = _RECOVER | {"separate_from", "owner", "basis_sha256"}
+
+
+def _settlement(db, identity):
+    return db.execute("""SELECT r.outcome,r.evidence_hash,a.evidence_hash FROM results r
+                         LEFT JOIN reassessments a USING(assignment_id) WHERE r.assignment_id=?""",
+                      (identity,)).fetchone()
+
+
+def _reviewed_separation(db, review_id, ticket, owner_hash, marker):
+    """Require a settled supervised AUD reply for this one owner decision."""
+    fail = "Missing or changed independent separation review."
+    result = _settlement(db, review_id)
+    if not result or result[0] != "verified" or result[2] is not None:
+        raise GuidanceError(fail)
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='dispatch' AND type='table'").fetchone():
+        raise GuidanceError(fail)
+    row = db.execute("""SELECT p.goal_id,p.prompt_hash,d.body FROM pins p
+                        JOIN dispatch d ON d.goal=p.goal_id
+                        JOIN pin_work w ON w.assignment_id=p.assignment_id
+                        WHERE p.assignment_id=? AND w.prompt_hash=p.prompt_hash
+                        AND w.work_hash=?""", (review_id, work_hash("AUD", ticket))).fetchone()
+    if not row:
+        raise GuidanceError(fail)
+    goal, prompt, raw = row
+    job = direct._mapping(json.loads(raw, object_pairs_hook=direct._unique))
+    attempts = job.get("attempts")
+    if not isinstance(attempts, list) or not attempts:
+        raise GuidanceError(fail)
+    attempt = direct._mapping(attempts[-1])
+    proof = direct._mapping(job.get("reply_proof")).copy()
+    seal = proof.pop("return_readback_sha256", None)
+    reviewer = _text(attempt.get("agent_id"))
+    if (job.get("phase") != "accepted" or job.get("audit_owner") != owner_hash
+            or not job.get("watch_intent") or "review_supersession" in job
+            or _hash(reviewer.casefold()) == owner_hash
+            or attempt.get("work_key") != ["AUD", ticket]
+            or attempt.get("assignment_id") != review_id or attempt.get("prompt_hash") != prompt
+            or not attempt.get("accepted_id") or proof.get("input_id") != attempt["accepted_id"]
+            or seal != _hash(proof) or proof.get("input_sha256") != prompt
+            or not job.get("scope") or proof.get("scope") != job["scope"]
+            or proof.get("assignment_id") != review_id or proof.get("goal_id") != goal
+            or direct._mapping(proof.get("reviewer")).get("native_id") != reviewer
+            or not (proof.get("terminal_event_sha256") or proof.get("terminal_commit_sha256"))
+            or job.get("separation_review") != hashlib.sha256(marker.encode()).hexdigest()
+            or proof.get("result_sha256") != job["separation_review"]):
+        raise GuidanceError(fail)
+    payload = dict(separation_review=job["separation_review"], return_readback_sha256=seal)
+    if not db.execute("SELECT 1 FROM results WHERE assignment_id=? AND payload_hash=?",
+                      (review_id, _hash(payload))).fetchone():
+        raise GuidanceError(fail)
+    return _hash([seal, result])
+
+
+def _separate(db, fields, role, identity, goal, digest):
+    """Never assign a ticket to untyped work or change any existing result."""
+    ticket = _text(fields["separate_from"])
+    owner = _text(fields["owner"])
+    if owner != os.environ.get("PASEO_AGENT_ID"):
+        raise GuidanceError("The live audit parent must confirm this decision.")
+    if (role not in ("DEV", "SWE") or " • " in fields["brief"].splitlines()[0]
+            or not re.fullmatch(r"[A-Z][A-Z0-9_]*-[0-9]+", ticket) or owner.strip() != owner
+            or db.execute("SELECT 1 FROM pin_work WHERE assignment_id=?", (identity,)).fetchone()):
+        raise GuidanceError("Only an unclassified original writer can request separation.")
+    # A dispatched job already has a placement owner and an original scope.
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='dispatch'").fetchone():
+        if db.execute("SELECT 1 FROM dispatch WHERE goal=?", (goal,)).fetchone():
+            raise GuidanceError("Reconcile the original dispatch instead.")
+    key = work_hash(role, ticket)
+    snapshot = _hash(_settlement(db, identity))
+    owner_hash, basis = _hash(owner.casefold()), _sha(fields["basis_sha256"])
+    token = _hash(["separate-work-v1", identity, digest, key, owner_hash, basis, snapshot])
+    marker = "SEPARATE-WORK-V1 " + token
+    if fields["kind"] == "propose-separation-v1":
+        return dict(recorded=False, review_response=marker)
+    review_id = _sha(fields["review_assignment_id"])
+    seal = _reviewed_separation(db, review_id, ticket, owner_hash, marker)
+    db.execute("""CREATE TABLE IF NOT EXISTS work_separations (
+        assignment_id TEXT, work_hash TEXT, prompt_hash TEXT, snapshot TEXT,
+        owner_hash TEXT, basis TEXT, review_id TEXT UNIQUE, receipt TEXT,
+        PRIMARY KEY(assignment_id,work_hash,review_id))""")
+    values = (identity, key, digest, snapshot, owner_hash, basis, review_id, seal)
+    previous = db.execute("SELECT * FROM work_separations WHERE review_id=?", (review_id,)).fetchone()
+    if previous is None:
+        db.execute("INSERT INTO work_separations VALUES (?,?,?,?,?,?,?,?)", values)
+    elif previous != values:
+        raise GuidanceError("Separation review already used.")
+    return dict(recorded=False, separated=previous is None, assignment_id=identity)
+
+
+def separated(db, identity, prompt, ticket):
+    """Only the reviewed pair is separate. A changed verdict restores the hold."""
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='work_separations' AND type='table'").fetchone():
+        return False
+    rows = db.execute("""SELECT snapshot,owner_hash,basis,review_id,receipt FROM work_separations
+                         WHERE assignment_id=? AND prompt_hash=? AND work_hash=?""",
+                      (identity, prompt, work_hash("DEV", ticket)))
+    for snapshot, owner_hash, basis, review_id, receipt in rows:
+        if snapshot != _hash(_settlement(db, identity)):
+            continue
+        review = _settlement(db, review_id)
+        if not review or review[0] != "verified" or review[2] is not None:
+            continue
+        token = _hash(["separate-work-v1", identity, prompt, work_hash("DEV", ticket),
+                       owner_hash, basis, snapshot])
+        if receipt == _reviewed_separation(db, review_id, ticket, owner_hash, "SEPARATE-WORK-V1 " + token):
+            return True
+    return False
+
+
 def _recover_work(config_dir: Path, result: Path) -> dict:
     """Restore only a derived index. Never accept a replacement ticket or a verdict."""
     fields, _ = _json(result, _MAX_EVIDENCE_BYTES, private=True)
-    if fields.keys() != _RECOVER or fields["kind"] != "recover-work-v1":
+    if not _recovery_request(fields):
         raise GuidanceError("Expected original assignment evidence.")
     identity, goal = _sha(fields["assignment_id"]), _text(fields["goal_id"])
     brief, prompt = _text(fields["brief"]), _text(fields["prompt"])
@@ -595,16 +722,18 @@ def _recover_work(config_dir: Path, result: Path) -> dict:
         if (not row or _hash([row[0], goal]) != identity or row[1:] != (_hash(brief), digest)
                 or not prompt.startswith(brief + "\n\n")):
             raise GuidanceError("Original assignment, brief and prompt must match the same pin.")
-        header = brief.splitlines()[0].split(" • ", 2)
-        if (len(header) != 3 or not header[2].strip()
-                or not re.fullmatch(r"[A-Z][A-Z0-9_-]*", header[0])
-                or not re.fullmatch(r"[A-Z][A-Z0-9_]*-[0-9]+", header[1])):
-            raise GuidanceError("Original order has no proven role and ticket. Hold for its owner.")
         scope = direct._mapping(fields["scope"])
-        if (_hash(scope) != row[0] or scope.get("project") != project
-                or scope.get("role") != header[0]):
+        if _hash(scope) != row[0] or scope.get("project") != project:
             raise GuidanceError("Original role and assignment scope must match the pin and title.")
-        work = (digest, work_hash(header[0], header[1]))
+        role = _text(scope.get("role"))
+        if fields["kind"] != "recover-work-v1":
+            return _separate(db, fields, role, identity, goal, digest)
+        header = _order_header(role, brief)
+        if not header and not _reader(role, brief):
+            if " • " in brief.splitlines()[0]:
+                raise GuidanceError("Original role and assignment scope must match the pin and title.")
+            raise GuidanceError("Original order has no proven role and ticket. Hold for its owner.")
+        work = (digest, work_hash(role, header[1] if header else ""))
         prior = db.execute("SELECT prompt_hash,work_hash FROM pin_work WHERE assignment_id=?",
                            (identity,)).fetchone()
         if prior is None:
@@ -619,7 +748,7 @@ def record(config_dir: Path, result: Path) -> dict:
     request, _ = _json(result, _MAX_EVIDENCE_BYTES, recovery=True)
     if request == {"kind": "inventory-work-v1"}:
         return _inventory(config_dir)
-    if request.keys() == _RECOVER:
+    if _recovery_request(request):
         return _recover_work(config_dir, result)
     if request.keys() not in (_RESULT, _REASSESSMENT):
         raise GuidanceError("Unexpected or missing guidance fields.")
@@ -665,6 +794,16 @@ def record(config_dir: Path, result: Path) -> dict:
             ).fetchone():
                 job = db.execute("SELECT body FROM dispatch WHERE goal=?", (goal,)).fetchone()
                 state = json.loads(job[0]) if job else {}
+                if state.get("separation_review") and outcome == "verified":
+                    attempt = state["attempts"][-1]
+                    proof = state.get("reply_proof") or {}
+                    if (fields["executor"] != attempt.get("agent_id")
+                            or identity != attempt.get("assignment_id")
+                            or proof.get("result_sha256") != state["separation_review"]
+                            or not proof.get("return_readback_sha256")
+                            or payload != dict(separation_review=state["separation_review"],
+                                               return_readback_sha256=proof["return_readback_sha256"])):
+                        raise GuidanceError("Verify the exact observed separation decision.")
                 if "review_supersession" in state:
                     if (
                         state["phase"] != "superseded"

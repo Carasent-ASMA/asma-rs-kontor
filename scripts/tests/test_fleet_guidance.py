@@ -340,6 +340,97 @@ class GuidanceTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT COUNT(*) FROM pins").fetchone()[0], 1)
         self.assertEqual(len(self.requests), 1)
 
+    def test_reader_scope_is_independent_of_display_title(self):
+        from kontor_fleet import dispatch
+        for i, (role, brief) in enumerate((
+            ("QA", "QA • Check this"), ("AUD", "JUDGE • SYN-3 • Audit"),
+            ("SA", "Read and assess"), ("UAT", "UAT • Signoff"),
+            ("TPM", "Check"), ("BA", "Assess"), ("UX", "Read"),
+            ("TW", "Read"), ("LSA", "Review"),
+        )):
+            with self.subTest(role=role):
+                goal = "reader-" + str(i)
+                pin = self.prepare(goal, role=role, brief=brief)
+                self.record(pin, outcome="failed", prefix=goal)
+                project = guidance._config(self.root)[0]
+                with guidance._history(project) as db:
+                    self.assertFalse(dispatch._unresolved_work(db, "DEV", "SYN-3", None, set()))
+                    db.execute("DELETE FROM pin_work WHERE assignment_id=?", (pin["assignment_id"],))
+                scope = dict(self.original_scope(), role=role)
+                proof = write(self.root / "recover.json", dict(
+                    kind="recover-work-v1", scope=scope, assignment_id=pin["assignment_id"],
+                    goal_id=goal, brief=brief, prompt=pin["prompt"]))
+                proof.chmod(0o600)
+                self.assertTrue(guidance.record(self.root, proof)["recovered"])
+                self.assertFalse(guidance.record(self.root, proof)["recovered"])
+        with self.assertRaises(ValueError):
+            self.prepare("contradiction", role="QA", brief="SWE • SYN-3 • Change code")
+
+    def test_legacy_chore_needs_independent_ticket_specific_evidence(self):
+        from kontor_fleet import dispatch
+        pin = self._legacy_writer("legacy", "Fix the notes")
+        identity = pin["assignment_id"]
+        project = guidance._config(self.root)[0]
+        self.record(pin, outcome="failed", prefix="old", payload={"failed": True})
+        original = write(self.root / "legacy.assignment.json", dict(
+            goal_id="legacy", role="DEV", operation="build", risk="routine", brief="Fix the notes"))
+        with patch.object(guidance, "prepare", side_effect=AssertionError("untyped writer")):
+            self.assertFalse(guidance.retained_work(self.root, original, lambda _: [ROUTE]))
+        self.enterContext(patch.dict(os.environ, PASEO_AGENT_ID="owner"))
+        old = dict(kind="propose-separation-v1", assignment_id=identity, goal_id="legacy",
+                   scope=self.original_scope(), brief="Fix the notes", prompt=pin["prompt"],
+                   separate_from="SYN-9", owner="owner", basis_sha256="e"*64)
+        path = write(self.root / "proposal.json", old)
+        path.chmod(0o600)
+        marker = guidance.record(self.root, path)["review_response"]
+        def unresolved(ticket):
+            with guidance._history(project) as db:
+                return identity in dispatch._unresolved_work(db, "DEV", ticket, None, set())
+        self.assertTrue(unresolved("SYN-9"))
+        review = self.prepare("audit", role="AUD", brief="AUD • SYN-9 • Review " + marker)
+        rid = review["assignment_id"]
+        request = dict(old, kind="separate-work-v1", review_assignment_id=rid)
+        def apply(**changes):
+            return guidance.record(self.root, write(path, dict(request, **changes)))
+        with self.assertRaises(ValueError):
+            apply()
+        proof = dict(scope="s", assignment_id=rid, goal_id="audit",
+                     reviewer=dict(native_id="auditor", session_id="session"),
+                     input_id="input", input_sha256=review["prompt_hash"],
+                     result_sha256=hashlib.sha256(marker.encode()).hexdigest(),
+                     terminal_event_sha256="c"*64)
+        proof["return_readback_sha256"] = guidance._hash(proof)
+        job = dict(phase="accepted", scope="s", watch_intent="d"*64,
+                   audit_owner=guidance._hash("owner"), reply_proof=proof,
+                   separation_review=proof["result_sha256"],
+                   attempts=[dict(work_key=["AUD","SYN-9"], assignment_id=rid,
+                                  agent_id="auditor", accepted_id="input", prompt_hash=review["prompt_hash"])])
+        with guidance._history(project) as db:
+            db.execute("CREATE TABLE dispatch (goal TEXT PRIMARY KEY, revision INTEGER, body TEXT)")
+            db.execute("INSERT INTO dispatch VALUES ('audit',1,?)", (json.dumps(job),))
+        with self.assertRaises(ValueError):
+            self.record(review, executor="auditor", verifier="checker")
+        result = self.record(review, executor="auditor", verifier="checker",
+                             payload=dict(separation_review=proof["result_sha256"],
+                                          return_readback_sha256=proof["return_readback_sha256"]))
+        for change in (dict(separate_from="SYN-8"), dict(owner="auditor"), dict(basis_sha256="f"*64),
+                       dict(brief="altered"), dict(review_assignment_id=identity)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                apply(**change)
+        with patch.dict(os.environ, PASEO_AGENT_ID="other"), self.assertRaises(ValueError):
+            apply()
+        self.assertTrue(apply()["separated"])
+        self.assertFalse(apply()["separated"])
+        self.assertFalse(unresolved("SYN-9"))
+        self.assertTrue(unresolved("SYN-8"))
+        self.assertIn(identity, guidance._inventory(self.root)["unclassified"])
+        guidance.record(self.root, self.adverse(review, result, executor="auditor"))
+        self.assertTrue(unresolved("SYN-9"))
+        with self.assertRaises(ValueError):
+            apply()
+        with guidance._history(project) as db:
+            self.assertEqual(db.execute("SELECT outcome FROM results WHERE assignment_id=?", (identity,)).fetchone(), ("failed",))
+
     def test_new_writer_requires_matching_role_and_ticket(self):
         for brief in ("No task metadata", "QA • SYN-3 • Reviewer", "DEV • x • Title"):
             with self.subTest(brief=brief), self.assertRaisesRegex(ValueError, "role and ticket"):

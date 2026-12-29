@@ -1726,6 +1726,20 @@ def _readiness_text(text, *, legacy=False):
     title, _, body = text.partition("\n")
     if not re.fullmatch(r"[A-Z][A-Z0-9_-]* • [A-Z][A-Z0-9_]*-[0-9]+ • .+", title):
         return False
+    if legacy and body.startswith("Readiness only for fresh independent "):
+        ticket = title.split(" • ", 2)[1]
+        prefix = (f"Readiness only for fresh independent {ticket} verification. Confirm both exact "
+                  "SHA and tree pairs, role and independence, no outstanding activity. ")
+        stop = "No tool use, no testing, no task effects yet."
+        if body == prefix + stop:
+            return True
+        repo = r"[A-Za-z0-9_-]{1,100}/[A-Za-z0-9_.-]{1,100}"
+        revision = r" [a-f0-9]{40} tree [a-f0-9]{40}"
+        if re.fullmatch(re.escape(prefix) + repo + " dispatcher" + revision + " and " + repo +
+                        " checker" + revision + re.escape(". Prior rejections and holds remain. " + stop +
+                        " Reply READY with both pairs or report a conflict. Await the separately verified "
+                        "order from this parent."), body):
+            return True
     if legacy and (body == "Readiness only for your next assignment. No tools or task effects yet. Reply READY."
                    or body == ("Readiness only for fresh independent verification. Confirm both exact "
                                "SHA and tree pairs, role and independence, no outstanding activity. No tool use, "
@@ -1874,6 +1888,8 @@ def _unresolved_work(db, role, task, current, closed, *, slot=None, intent_id=No
         witness = (retained or {}).get(identity)
         if work is None and witness and witness[:2] == [goal, prompt]:
             work, pinned = witness[2], prompt
+        if work is None and guidance.separated(db, identity, prompt, task):
+            continue
         if work is not None:
             require(prompt == pinned, "Changed assignment history proof.")
             if work != key:
@@ -5067,6 +5083,7 @@ def _dispatch(
         return bool(
             owner
             and bind_review is None
+            and not state.get("separation_review")
             and not state.get("review_binding")
             and not state.get("review_required")
             and state.get("watch_intent")
@@ -5217,6 +5234,24 @@ def _dispatch(
         scope_fields.append("kontor/review-owner@1")
         if state.get("phase") in (None, "placing", "capacity") and not observe:
             require(bind_review is not None, "Resume with the original review owner.")
+    # A separation audit must observe the actual answer even with a live parent.
+    # Preserve the original observation contract on existing ordinary orders.
+    if state.get("separation_review") or (
+        not state["revision"] and not observe and role == "AUD"
+        and title == f"AUD • {place['task']} • Review legacy separation"
+    ):
+        lines = fields["brief"].splitlines()
+        require(
+            len(lines) >= 3 and re.fullmatch(r"SEPARATE-WORK-V1 [0-9a-f]{64}", lines[1])
+            and fields["operation"] == "evidence-audit" and not state.get("review_required")
+            and (observe or (supervise and _writer_watch(watch, owner) and direct._names(excluded))),
+            "Require a supervised independent separation audit.",
+        )
+        if not state["revision"]:
+            state["separation_review"] = _sha(lines[1])
+            state["audit_owner"] = guidance._hash(owner.casefold())
+        require(state["separation_review"] == _sha(lines[1]), "Audit decision changed.")
+        scope_fields.append(["kontor/separation-review@1", state["separation_review"], state["audit_owner"]])
     # Only prospective watches may recognize repaired final turns. A
     # rollback cannot silently reinterpret their observation contract.
     if state.get("watch_rechecks") is True or (
@@ -5319,7 +5354,7 @@ def _dispatch(
         guard()
         if not (state.get("review_binding") and "terminal_commit_sha256" in proof):
             _deadline({"expires_at": attempts[-1]["send_expiry"]})
-        if checkpoint is None and state.get("parent_delivery"):
+        if checkpoint is None and state.get("parent_delivery") and not state.get("separation_review"):
             # Keep an ordinary lead job watched until its result is recorded.
             return
         with guidance._history(project, wait=False) as db:

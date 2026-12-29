@@ -1296,7 +1296,11 @@ class SupervisedCorrectionTests(unittest.TestCase):
     def assert_final_reply(self, case):
         """A passive page is insufficient. Supply a correlated live SDK completion."""
         worker = case["worker"]
-        self.finish(worker, "Corrected and ready for independent verification.")
+        self.terminal_event(worker, "Corrected and ready for independent verification.")
+        self.check_reply(case, worker)
+
+    def terminal_event(self, worker, text):
+        self.finish(worker, text)
         sdk = self.cli / "node_modules/@getpaseo/client/fixture.js"
         start = "  fetchAgentTimeline:async(id,options)=>{"
         original = sdk.read_text()
@@ -1324,6 +1328,8 @@ class SupervisedCorrectionTests(unittest.TestCase):
             event=dict(type="turn_completed", provider=seat["provider"], turnId=turn,
                        metrics=tail["turnMetrics"])))
         (self.cli / "event.json").write_text(json.dumps(dict(before=before, event=signal)))
+
+    def check_reply(self, case, worker):
         place = d._placement(case["placement"])
         fields = d.guidance._fields(case["assignment"], d.guidance._ASSIGNMENT)
         state = self.state(case["correction_goal"])
@@ -1619,7 +1625,17 @@ class SupervisedCorrectionTests(unittest.TestCase):
         fresh = (title + "Readiness only for fresh independent verification. Confirm both exact "
                  "SHA and tree pairs, role and independence, no outstanding activity. No tool use, "
                  "no testing, no task effects yet. Reply READY with both pairs or report a conflict.")
-        for probe in (ack, ack.replace("read-only handoff", "read-only checker handoff"), fresh,
+        pair = (title + "Readiness only for fresh independent SYN-2 verification. Confirm both exact "
+                "SHA and tree pairs, role and independence, no outstanding activity. ")
+        short = pair + "No tool use, no testing, no task effects yet."
+        long = (pair + "org/worker dispatcher " + "a"*40 + " tree " + "b"*40 +
+                " and org/check checker " + "c"*40 + " tree " + "d"*40 +
+                ". Prior rejections and holds remain. No tool use, no testing, no task effects yet. "
+                "Reply READY with both pairs or report a conflict. Await the separately verified order from this parent.")
+        for changed in (long.replace("a"*40, "a"*39), long.replace("SYN-2 verification", "SYN-3 verification"),
+                        long.replace("org/check", "start work"), short.replace("No tool use", "Use tools")):
+            self.assertFalse(d._readiness_text(changed, legacy=True))
+        for probe in (short, long, ack, ack.replace("read-only handoff", "read-only checker handoff"), fresh,
                       title + "Readiness only for your next assignment. No tools or task effects yet. Reply READY.",
                       "Placement check only. No tools or task effects. Reply READY and end this turn."):
             with self.subTest(probe=probe):
@@ -1682,7 +1698,57 @@ class SupervisedCorrectionTests(unittest.TestCase):
     def test_recovery_continues_beside_identified_reader(self):
         self.concurrent_order(legacy=False)
 
-    def concurrent_order(self, *, legacy):
+    def test_supervised_separation_requires_observed_reply_and_verification(self):
+        (self.config / "tooling.yml").write_text(TOOLING.replace("check: QA", "check: AUD"))
+        goal, brief = "legacy", "Reformat documentation"
+        scope = d.guidance._scope(self.root, self.route(lead.BINDING_BUILD),
+                                  dict(role="DEV", operation="build", risk="routine"))
+        h = d.guidance._hash
+        identity = h([h(scope), goal])
+        prompt = brief + "\n\nOriginal guidance"
+        with d.guidance._history(self.project) as db:
+            db.execute("INSERT INTO pins VALUES (?,?,?,?,?,?,?,?)",
+                       (identity, h(scope), goal, h(brief), 0, "c"*64, "guided", d._sha(prompt)))
+        proposal = dict(kind="propose-separation-v1", scope=scope, assignment_id=identity,
+                        goal_id=goal, brief=brief, prompt=prompt, separate_from="SYN-2",
+                        owner=LEAD, basis_sha256="e"*64)
+        path = self.root / "proposal.json"
+        path.write_text(json.dumps(proposal))
+        path.chmod(0o600)
+        marker = d.guidance.record(self.root, path)["review_response"]
+        audit = self.write_assignment("audit", "AUD", "evidence-audit", "routine",
+                                      "AUD • SYN-2 • Review legacy separation\n" + marker +
+                                      "\nCheck the original evidence. Return only line two if unrelated.")
+        place = self.write_placement("audit", commit=self.original_commit, bundle=None,
+                                     digest=None, expires=utc_after(3300))
+        def run():
+            return self.deliver(audit, place, binding=lead.BINDING_CHECK, excluded=("red",))
+        self.assertEqual(run()["status"], "history_unconfirmed")
+        self.world.process_requests()
+        wait = d.reply.wait
+        def complete(state, attempt, labels, rows, seconds, *args, **kwargs):
+            self.terminal_event(attempt["agent_id"], marker)
+            return wait(state, attempt, labels, rows, 8)
+        with patch.object(d.reply, "wait", side_effect=complete):
+            self.assertEqual(run()["status"], "reply_observed")
+        state = self.state("audit")
+        attempt = state["attempts"][-1]
+        request = dict(proposal, kind="separate-work-v1", review_assignment_id=attempt["assignment_id"])
+        path.write_text(json.dumps(request))
+        with self.assertRaises(ValueError):
+            d.guidance.record(self.root, path)
+        self.record("audit", outcome="verified", executor=attempt["agent_id"],
+                    evidence=dict(separation_review=state["separation_review"],
+                                  return_readback_sha256=state["reply_proof"]["return_readback_sha256"]))
+        self.assertTrue(d.guidance.record(self.root, path)["separated"])
+        with d.guidance._history(self.project) as db:
+            self.assertTrue(d.guidance.separated(db, identity, d._sha(prompt), "SYN-2"))
+            self.assertFalse(d.guidance.separated(db, identity, d._sha(prompt), "SYN-3"))
+
+    def test_recovery_continues_beside_short_reader_title(self):
+        self.concurrent_order(legacy=False, title="QA • Check the work")
+
+    def concurrent_order(self, *, legacy, title="Unlabelled review"):
         goal = "first-01"
         job = self.write_assignment(goal, "SWE", "implementation", "routine",
                                     "SWE • SYN-2 • Build the change\nCommit one change.")
@@ -1693,7 +1759,7 @@ class SupervisedCorrectionTests(unittest.TestCase):
         worker = self.state(goal)["attempts"][-1]["agent_id"]
         self.world.fail_turn(worker, "[System Error] Connection reset by peer\n\ncode: unknown")
         before = len(self.world.requests())
-        review = self.write_assignment("reader", "QA", "verification", "routine", "Unlabelled review")
+        review = self.write_assignment("reader", "QA", "verification", "routine", title)
         route = self.route(lead.BINDING_CHECK)
         original = d._release_guarded
         injected = []
@@ -2752,6 +2818,112 @@ class SupervisedCorrectionTests(unittest.TestCase):
     def test_provider_auth_recovery_moves_same_engineer_without_replacement(self):
         self.switched_writer(reject=False)
 
+    def test_switch_proofs_cover_every_hop_and_earliest_exclusion(self):
+        settings = {"native_switch_bindings": ["build"]}
+        policy = d.guidance._hash(settings)
+        proof = dict(slot="slot", agent_id="worker", lineage=[])
+        rows, history, retired = {}, [], []
+        for index, account in enumerate("abcc"):
+            goal, pin = f"g{index}", f"a{index}"
+            route = dict(account=account, provider=account, mode="auto", effort="high", model="m")
+            attempt = dict(route, assignment_id=pin, agent_id="worker", accepted_id="input")
+            prior = dict(lineage=list(proof["lineage"]), switch_chain=deepcopy(history),
+                         retired=list(retired), failed_goal_id=f"g{index-1}", failed_assignment_id=f"a{index-1}")
+            row = dict(slot="slot", phase="accepted", attempts=[attempt], correction_proof=prior,
+                       watch_intent="watch", switch_intent=policy)
+            if index < 2:
+                destination = "bc"[index]
+                target = dict(route, account=destination, provider=destination)
+                step = dict(accepted_id="id", switch=dict(
+                    id="id", source=route, target=target, session="before",
+                    intent=dict(composed="order", blocks="proof"),
+                    admission=dict(composed="order", session="after", destination=dict(target, blocks="proof"))))
+                row["recovery"] = dict(attempts=[step], session="after", watch="watch", switch_policy=policy)
+                retired.append(account)
+                history.append([goal, d.guidance._hash(row["recovery"])])
+            rows[goal] = row
+            proof["lineage"].append([pin, goal, "digest"])
+
+        def check(orders=rows, current=route, config=settings, binding="build", chain=proof):
+            return d._switch_chain(orders, chain, current, config, binding)
+
+        self.assertEqual(check(), (history, ["a", "b"]))
+        for field, value in (("failed_goal_id", "g1"), ("failed_assignment_id", "a1"),
+                             ("lineage", []), ("retired", ["b"]), ("switch_chain", [])):
+            changed = deepcopy(rows)
+            changed["g3"]["correction_proof"][field] = value
+            with self.subTest(field=field), self.assertRaises(d.DispatchError):
+                check(changed)
+        with self.assertRaises(d.DispatchError):
+            check(binding="unknown")
+        with self.assertRaises(d.DispatchError):
+            check(config=dict(settings, revision=2))
+        with self.assertRaises(d.DispatchError):
+            check(current=dict(route, account="b"))
+        changed = deepcopy(rows)
+        changed["g3"]["attempts"][0]["account"] = "a"
+        with self.assertRaises(d.DispatchError):
+            check(changed)
+        changed = deepcopy(rows)
+        del changed["g2"]["correction_proof"]["switch_chain"]
+        with self.assertRaises(d.DispatchError):
+            check(changed)
+        changed["g2"]["correction_proof"]["handoff"] = history[-1][1]
+        self.assertEqual(check(changed), (history, ["a", "b"]))
+        changed = deepcopy(rows)
+        changed["g1"]["recovery"]["attempts"][0]["switch"]["target"]["account"] = "a"
+        with self.assertRaises(d.DispatchError):
+            check(changed, current=dict(route, account="a"), chain=dict(proof, lineage=proof["lineage"][:2]))
+
+    def test_retained_order_requires_original_file_and_exact_replay(self):
+        route = self.route(lead.BINDING_BUILD)
+        old = self.write_assignment("old", "DEV", "implementation", "routine", "DEV • SYN-9 • Earlier work")
+        pin = d.guidance.prepare(self.root, route, old)
+        identity = pin["assignment_id"]
+        with d.guidance._history(self.project) as db:
+            db.execute("DELETE FROM pin_work WHERE assignment_id=?", (identity,))
+
+        def read(selected=route):
+            return d.guidance.retained_work(self.root, old, lambda _: [selected])
+
+        witness = read()
+        self.assertEqual(list(witness), [identity])
+        with d.guidance._history(self.project) as db:
+            def pending(item):
+                return d._unresolved_work(db, "DEV", "SYN-2", None, set(), retained=item)
+            self.assertFalse(pending(witness))
+            for index in (0, 1):
+                wrong = deepcopy(witness)
+                wrong[identity][index] = "other"
+                self.assertEqual(pending(wrong), {identity})
+            db.execute("INSERT INTO pin_work VALUES (?,?,?)", (identity, "changed", witness[identity][2]))
+            with self.assertRaisesRegex(d.DispatchError, "Changed assignment"):
+                pending(witness)
+            db.execute("DELETE FROM pin_work WHERE assignment_id=?", (identity,))
+        backup = old.with_suffix(".kept")
+        old.rename(backup)
+        old.symlink_to(backup.name)
+        self.assertFalse(read())
+        old.unlink()
+        old.hardlink_to(backup)
+        self.assertFalse(read())
+        old.unlink()
+        backup.rename(old)
+        with patch.object(d.guidance, "prepare", side_effect=AssertionError("do not replay another route")):
+            self.assertFalse(read(dict(route, model="another")))
+        for field in ("assignment_id", "prompt_hash", "prompt"):
+            changed = dict(pin, **{field: pin[field] + "altered"})
+            with self.subTest(field=field), patch.object(d.guidance, "prepare", return_value=changed):
+                self.assertFalse(read())
+        original = old.read_text()
+        for key, value in (("brief", "DEV • SYN-2 • Rewritten"), ("goal_id", "forged")):
+            old.write_text(json.dumps(dict(json.loads(original), **{key: value})))
+            with patch.object(d.guidance, "prepare", side_effect=AssertionError("changed order")):
+                self.assertFalse(read())
+        old.write_text(original)
+        self.assertEqual(read(), witness)
+        self.assertIn(identity, d.guidance._inventory(self.root)["unclassified"])
+
     def test_switch_witnesses_are_bound_to_each_round(self):
         keys = dict(provider="old", model="m", mode="auto", account="a", effort="high")
         fresh = dict(keys, account="b", provider="new")
@@ -2800,7 +2972,15 @@ class SupervisedCorrectionTests(unittest.TestCase):
     def test_switched_account_also_explicitly_unavailable(self):
         self.switched_writer(reject=True, explicit=True)
 
-    def switched_writer(self, *, reject, explicit=False):
+    @unittest.skipUnless(lead.HAS_FORMATTER and shutil.which("node"), "needs handoff formatter and Node")
+    def test_renewal_never_returns_to_exhausted_account(self):
+        self.switched_writer(reject=True, interruption="limit")
+
+    @unittest.skipUnless(lead.HAS_FORMATTER and shutil.which("node"), "needs handoff formatter and Node")
+    def test_transport_recovery_keeps_prior_switch_for_next_round(self):
+        self.switched_writer(reject=True, interruption="transport")
+
+    def switched_writer(self, *, reject, explicit=False, interruption=None):
         policy = POLICY.replace(
             f"{BINDING_SWE}: build", f"{BINDING_SWE}: chain-opencode"
         )
@@ -2884,6 +3064,26 @@ class SupervisedCorrectionTests(unittest.TestCase):
             self.assertEqual(set(self.world.agents), {worker})
             second = self.state("next-round")["attempts"][-1]
             self.assertEqual(second["provider"], target["provider"])
+            if interruption:
+                before = len(self.world.requests())
+                if interruption == "limit":
+                    self.world.usage_limit(worker)
+                else:
+                    self.world.fail_turn(worker, "[System Error] Connection reset by peer\n\ncode: unknown")
+                with patch.dict(os.environ, {}, clear=False):
+                    os.environ.pop("PASEO_AGENT_ID", None)
+                    d.supervision.sweep(self.root, lambda *_: None, lambda *_: GRANT, watch_grant=lambda *_: GRANT)
+                self.assertEqual(len(self.world.switch_calls), 1)
+                self.assertEqual(set(self.world.agents), {worker})
+                self.assertEqual(self.world.agents[worker]["provider"], target["provider"])
+                steps = self.state("next-round")["recovery"]["attempts"]
+                if interruption == "limit":
+                    self.assertEqual(steps, [])
+                    self.assertEqual(len(self.world.requests()), before)
+                    return
+                self.assertEqual(len(steps), 1)
+                self.assertTrue(steps[0].get("accepted_id"))
+                self.assertEqual(len(self.world.requests()), before + 1)
             self.finish(worker, "Recheck the remaining finding.")
             self.world.close_worker(worker)
             revision = self.commit_file("round3.txt", "third")

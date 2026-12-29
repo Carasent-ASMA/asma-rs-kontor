@@ -226,7 +226,18 @@ order in authorized history or the original immutable evidence. An absent
 verdict is not proof of non-delivery. Uncertain orders remain held. Only
 a proven unused reservation can be excluded on that basis.
 
-For older records, keep each original assignment as `<goal-id>.assignment.json`
+Before installing over an existing project, inventory its unresolved orders and
+rehearse the recovery procedure below against an isolated copy of the ledger.
+Keep the original ledger and private evidence intact. Reconcile each assignment
+ID separately, even when two orders have the same goal. Prefer `recover-work-v1`
+with the original scope. Repeat the inventory and test both a related and an
+unrelated order in isolation. Report outstanding holds and obtain the required
+migration and target approvals before any live change.
+
+Automatic matching is a convenience when the fleet file is byte-identical,
+the same route is available and the original settings remain effective.
+Even a comment edit can change the fleet digest. For automatic matching,
+keep the original assignment as `<goal-id>.assignment.json`
 beside the invoked assignment. Use regular files owned by the caller. Fleet
 checks the original brief, project, settings, role, route, assignment ID
 and full replayed prompt against the ledger. A matching ticket preserves
@@ -235,6 +246,8 @@ can proceed. This check neither writes a new order nor changes old records.
 A missing file, changed scope or untyped writer brief requires the original
 owner to supply retained evidence. Never guess a ticket from a filename,
 current label or workspace. No other worker timeline is opened for replay.
+For a goal containing a colon or slash, files kept elsewhere, competing orders
+under one goal or a changed route, use the original scope procedure below.
 
 Dispatch publishes a new assignment pin and its reservation in one local
 transaction. A recorded readiness refusal applies only to the matching
@@ -257,16 +270,60 @@ from retained evidence. The original guidance scope object contains
 `project` (the project identity digest), `settings` (the original guidance
 overrides), `role`, `operation`, `risk`, `policy_hash`, `provider`, `model`,
 `binding_key` and `effort`. Its digest must match the stored assignment,
-and the original role must match the first line of the brief. Run `kontor fleet result --result <file>` in
+and a writer title must match the original role and ticket. A known reader
+role can be confirmed from this scope even with a short or missing title.
+A contradictory writer title stops recovery. Run `kontor fleet result --result <file>` in
 the original project. Keep this file private. Never put prompt text on
 the command line. This checks the original scope, goal, brief and full
 prompt hashes without regenerating guidance under changed settings. It
 stores only the derived index. The first success reports `recovered=true`,
 an identical replay reports false and both report `recorded=false`.
 No assignment, result, ownership, permission, deadline or budget changes.
-If the order lacks a typed first line or its evidence is unavailable,
-preserve the original hold for the placement owner. Do not construct a
-replacement brief, pin or result to fill a gap.
+If evidence is unavailable, keep the hold. Do not construct a replacement
+brief, pin or result to fill a gap.
+
+#### One unclassified writer and a separate ticket
+
+A ledger owner with the original evidence for an untitled DEV or SWE
+order can establish that it is unrelated to **one** ticket. This applies
+only to a manual order with no dispatch row or typed title. A missing
+verdict or a new label cannot establish separation.
+
+1. Retain the original owner's decision and the evidence identifying both
+   pieces of work privately. From the live audit parent, submit the same
+   six fields with `kind` set to `propose-separation-v1`. Add `separate_from`
+   (the other ticket), `owner` (the parent's native ID) and `basis_sha256`
+   (the digest of the retained decision and evidence). Use the same private
+   result command. The returned `review_response` is a challenge only.
+2. Use the project's approved independent AUD route with supervision,
+   the required risk, permission, watcher, instruction bundle and contributor
+   vendor exclusions. Use operation `evidence-audit`. The first line is
+   `AUD • <ticket> • Review legacy separation` with the other ticket inserted.
+   The second is the exact challenge. Provide the evidence location and
+   require the auditor to verify the original decision, digest, unrelated
+   work and independence. Return only the challenge on approval. Keep any
+   required bundle directive last. Missing or uncertain evidence stays held.
+3. Require the observed terminal reply and a separately verified result.
+   The executor is the native auditor ID. The independent result evidence
+   object has exactly two fields, `separation_review` (SHA-256 of the returned
+   challenge) and `return_readback_sha256` from the observed reply proof.
+   A parent notification alone is insufficient.
+4. From that same live parent repeat step 1 with `kind` set to
+   `separate-work-v1` and add `review_assignment_id` for this audit. Repeat
+   only the identical request after an uncertain write. A successful first
+   write reports `separated=true`. An exact replay reports false. The original
+   order remains visible in the inventory. A changed original result or an
+   adverse reassessment of the audit restores the hold.
+
+This decision cannot authorize dispatch, transfer ownership, close a failure
+or extend a deadline. An issued manual order without delivery proof still
+holds its own work. Keep its original prompt and reconcile delivery and the
+independent outcome before retrying. An archived failed worker, expired
+authorization or inconclusive result requires the owning workflow to resolve
+the incident. There is no automatic replacement or deadline reset. Preserve
+the worker and evidence. For completed and independently verified work,
+check reassessments and any remaining failures before normal retirement.
+
 If an older supervised job lacks the original commit field, its unique
 accepted parent message must prove the original baseline and expiry,
 including an exact match to the recorded deadline and native prompt digest.

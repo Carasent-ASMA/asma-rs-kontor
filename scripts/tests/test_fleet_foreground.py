@@ -125,7 +125,7 @@ def settle_assignment(local):
 
 
 @pytest.mark.parametrize("resumed", [False, True], ids=["original", "resume"])
-@pytest.mark.parametrize("event", ["completed", "lost", "stop", "settled"])
+@pytest.mark.parametrize("event", ["completed", "lost", "stop", "settled", "new_unknown"])
 def test_guarded_turn_keeps_one_listener_through_owner_checks(local, resumed, event):
     # The SDK transport is simulated. Keep the real wait, lease and reservation checks.
     wait = dispatch.reply.wait
@@ -133,6 +133,10 @@ def test_guarded_turn_keeps_one_listener_through_owner_checks(local, resumed, ev
 
     def listen(attempt, operation, recheck):
         assert operation["input"] == (local.reserved_id if resumed else "task")
+        if event == "new_unknown":
+            # New history holds another order, never observation of an existing effect.
+            with guidance._history(local.lease[0]) as db:
+                db.execute("INSERT INTO pins VALUES ('earlier','old','another','',0,'x','guided','y')")
         assert recheck() == "running"
         if event == "lost":
             return None
@@ -788,6 +792,8 @@ def test_caller_keeps_native_listener_across_dispatcher_exit(local, mode):
             status = recheck()
             if mode == "crash":
                 assert status == "running"
+                with guidance._history(local.lease[0]) as db:
+                    db.execute("INSERT INTO pins VALUES ('earlier','old','another','',0,'x','guided','y')")
                 local.a["info"]["Status"] = local.a["seat"]["status"] = "idle"
                 local.a["rows"].append(dict(type="assistant_message", text="Done.", messageId="reply"))
                 assert recheck() == "idle"
